@@ -245,6 +245,7 @@ def spans(labels,minimum):
 def segment_metrics(rows,policy):
     n=Counter({k:0 for k in ("truthSpans","predictedSpans","matchedSpans","correctSpans",
                             "wrongOrUnmatched","falseOnNull","shortTruthSpans")})
+    start_error=end_error=0
     for r in rows:
         t=spans(r["truth"],3);p=spans(decoded(r,policy),3)
         n["truthSpans"]+=len(t);n["predictedSpans"]+=len(p)
@@ -258,21 +259,27 @@ def segment_metrics(rows,policy):
         for _,i,j in sorted(pair,key=lambda x:(-x[0],x[1],x[2])):
             if i in usedp or j in usedt:continue
             usedp.add(i);usedt.add(j);n["matchedSpans"]+=1
-            n["correctSpans"]+=p[i][2]==t[j][2]
+            if p[i][2]==t[j][2]:
+                n["correctSpans"]+=1
+                start_error+=abs(p[i][0]-t[j][0]);end_error+=abs(p[i][1]-t[j][1])
         n["falseOnNull"]+=sum(int(np.mean(r["truth"][a:b]==0)>=.5) for a,b,_ in p)
     n["wrongOrUnmatched"]=n["predictedSpans"]-n["correctSpans"]
-    return {**dict(n),"jointNameF1":2*n["correctSpans"]/max(1,n["truthSpans"]+n["predictedSpans"])}
+    return {**dict(n),"jointNameF1":2*n["correctSpans"]/max(1,n["truthSpans"]+n["predictedSpans"]),
+            "matchedOnlyStartMAEGridSeconds":start_error*(STRIDE/FS)/n["correctSpans"] if n["correctSpans"] else None,
+            "matchedOnlyEndMAEGridSeconds":end_error*(STRIDE/FS)/n["correctSpans"] if n["correctSpans"] else None}
 
 
 def evaluate_streams(streams,source):
     from tools import research_activity_recgym_robust as robust
+    from tools import research_activity_recgym_segments as segments
     train=[prepare(s) for s in streams if s["split"]=="train"]
     cal=[prepare(s) for s in streams if s["split"]=="cal"]
-    reports={};models={};gates={};robust_gates={};cal_rows={}
+    reports={};models={};gates={};robust_gates={};cal_rows={};segment_gates={}
     for mode in ("motion","hybrid"):
         model,audit=fit(train,mode);models[mode]=model
         rows=predict(cal,mode,model);gates[mode]=calibrate(rows)
         cal_rows[mode]=rows;robust_gates[mode]=robust.calibrate(rows)
+        segment_gates[mode]=segments.calibrate(rows,robust_gates[mode])
         reports[mode]={"training":audit,"gate":gates[mode],
                       "calibrationRaw":window_metrics(rows,None),
                       "calibrationGuarded":window_metrics(rows,gates[mode]),
@@ -282,13 +289,16 @@ def evaluate_streams(streams,source):
                  reports[k]["calibrationGuarded"]["workoutPrecision"],k))
     robust_selected=max(reports,key=lambda k:(robust.report(cal_rows[k],robust_gates[k])["pooled"]["correctWorkout"],
                         robust_gates[k]["qualified"],k))
+    segment_selected=max(reports,key=lambda k:(segments.report(cal_rows[k],robust_gates[k],segment_gates[k])["spans"]["jointNameF1"],
+                        segment_gates[k]["qualified"],k))
     test=[prepare(s) for s in streams if s["split"]=="test"]
     for mode,model in models.items():
         rows=predict(test,mode,model)
         reports[mode].update(testRaw=window_metrics(rows,None),
                             testGuarded=window_metrics(rows,gates[mode]),
                             testSpans=segment_metrics(rows,gates[mode]),
-                            participantRobust=robust.evaluate_model(cal_rows[mode],rows,robust_gates[mode]))
+                            participantRobust=robust.evaluate_model(cal_rows[mode],rows,robust_gates[mode]),
+                            segmentConsolidation=segments.evaluate_model(cal_rows[mode],rows,robust_gates[mode],segment_gates[mode]))
     return {"scope":"RecGym normalized 20Hz wrist-only; source-independent, trained within RecGym",
             "sourceCitation":"Bian & Lukowicz (2025), UCI, 10.24432/C5PW4K, CC BY 4.0",
             "productionEligible":False,"timing":"sample order proxy; offline 4s window; no rep truth",
@@ -296,6 +306,8 @@ def evaluate_streams(streams,source):
             "labels":LABELS,"confusionColumns":[*LABELS,"@rejected"],
             "selectedFromCalibration":selected,"participantRobustSelectedFromCalibration":robust_selected,
             "participantRobustTiming":"trailing 1/3/5 posterior windows, offline centered 4s features",
+            "segmentSelectedFromCalibration":segment_selected,
+            "segmentConsolidationScope":"reused development 9/10; offline right-anchor gap fill; sample-order timing proxy",
             "results":reports}
 
 
