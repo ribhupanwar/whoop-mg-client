@@ -112,6 +112,33 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: bc.ax, ay: bc.ay, az: bc.az, gxDPS: bc.gx, gyDPS: bc.gy, gzDPS: bc.gz).exercise, .bicepCurl)
         XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: sq.ax, ay: sq.ay, az: sq.az, gxDPS: sq.gx, gyDPS: sq.gy, gzDPS: sq.gz).exercise, .squat)
 
+        // Verify remaining 8 of 12 exercises, partial-rep rejection & superset transition splitting
+        let cp = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.25, gyDC: 0.85, gzDC: 0.35, axAmp: 0.05, ayAmp: 0.05, azAmp: 0.55, gyroAmpDPS: 22)
+        let te = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.14, gyDC: 0.80, gzDC: 0.48, axAmp: 0.08, ayAmp: 0.55, azAmp: 0.20, gyroAmpDPS: 95)
+        let dl = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.22, gyDC: 0.88, gzDC: 0.38, axAmp: 0.05, ayAmp: 0.42, azAmp: 0.26, gyroAmpDPS: 8)
+        let lg = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.16, gyDC: 0.95, gzDC: 0.18, axAmp: 0.24, ayAmp: 0.48, azAmp: 0.06, gyroAmpDPS: 10)
+        let dr = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.36, gyDC: 0.68, gzDC: 0.62, axAmp: 0.45, ayAmp: 0.24, azAmp: 0.18, gyroAmpDPS: 34)
+        let lr = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.76, gyDC: 0.54, gzDC: 0.28, axAmp: 0.55, ayAmp: 0.22, azAmp: 0.08, gyroAmpDPS: 66)
+        let pu = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.58, gyDC: 0.18, gzDC: 0.78, axAmp: 0.08, ayAmp: 0.08, azAmp: 0.48, gyroAmpDPS: 4)
+        let pl = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.36, gyDC: 0.90, gzDC: 0.22, axAmp: 0.12, ayAmp: 0.48, azAmp: 0.08, gyroAmpDPS: 30)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: cp.ax, ay: cp.ay, az: cp.az, gxDPS: cp.gx, gyDPS: cp.gy, gzDPS: cp.gz).exercise, .chestPress)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: te.ax, ay: te.ay, az: te.az, gxDPS: te.gx, gyDPS: te.gy, gzDPS: te.gz).exercise, .tricepExtension)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: dl.ax, ay: dl.ay, az: dl.az, gxDPS: dl.gx, gyDPS: dl.gy, gzDPS: dl.gz).exercise, .deadlift)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: lg.ax, ay: lg.ay, az: lg.az, gxDPS: lg.gx, gyDPS: lg.gy, gzDPS: lg.gz).exercise, .lunge)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: dr.ax, ay: dr.ay, az: dr.az, gxDPS: dr.gx, gyDPS: dr.gy, gzDPS: dr.gz).exercise, .dumbbellRow)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: lr.ax, ay: lr.ay, az: lr.az, gxDPS: lr.gx, gyDPS: lr.gy, gzDPS: lr.gz).exercise, .lateralRaise)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: pu.ax, ay: pu.ay, az: pu.az, gxDPS: pu.gx, gyDPS: pu.gy, gzDPS: pu.gz).exercise, .pushUp)
+        XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: pl.ax, ay: pl.ay, az: pl.az, gxDPS: pl.gx, gyDPS: pl.gy, gzDPS: pl.gz).exercise, .pullUp)
+
+        let sup = GymExerciseIntelligence.analyzeSession(
+            ax: bp.ax + lr.ax, ay: bp.ay + lr.ay, az: bp.az + lr.az,
+            gxDPS: bp.gx + lr.gx, gyDPS: bp.gy + lr.gy, gzDPS: bp.gz + lr.gz,
+            sampleRateHz: 50.0
+        )
+        XCTAssertEqual(sup.sets.count, 2)
+        XCTAssertEqual(sup.sets[0].exercise, .benchPress)
+        XCTAssertEqual(sup.sets[1].exercise, .lateralRaise)
+
         let rest = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0, gyDC: 0, gzDC: 1.0, axAmp: 0.004, ayAmp: 0.004, azAmp: 0.004, gyroAmpDPS: 0.5)
         let summary = GymExerciseIntelligence.analyzeSession(
             ax: sp.ax + rest.ax + sp.ax,
@@ -154,20 +181,22 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(loaded[0].endUnix, 10_720)
         XCTAssertEqual(loaded[0].pausedSeconds, 30)
 
-        // Verify unbounded >72h & >256-row historical user workout retention (Item 7)
+        // Verify unbounded >72h & >256-row historical retention via bounded keyset pagination
         let batch = (0..<270).map { i in
             ContinuousActivityIntelligence.ContinuousSession(
                 startUnix: 100_000 + i * 3_600, endUnix: 100_000 + i * 3_600 + 600,
-                sport: i % 2 == 0 ? .walking : .strengthTraining, confidence: 0.85,
+                sport: i % 2 == 0 ? .walking : .outdoorCycling, confidence: 0.85,
                 provenance: .v18Only, meanHRBPM: 118, meanDynAccelG: 0.16,
                 pausedSeconds: 0, orientationChanges: 4, spectralConsistencyCPM: nil,
                 confirmedUnix: 100_000 + i * 3_600 + 75, detectionLatencyS: 75
             )
         }
         try db.persistContinuousWorkouts(source: "band-test", sessions: batch)
-        let retained = try db.queryContinuousWorkouts(source: "band-test")
-        XCTAssertEqual(retained.count, 271)
-        XCTAssertEqual(retained.first?.startUnix, 10_010)
+        let page1 = try db.queryContinuousWorkouts(source: "band-test", limit: 200)
+        let page2 = try db.queryContinuousWorkouts(source: "band-test", limit: 200, beforeStartUnix: page1.first?.startUnix)
+        XCTAssertEqual(page1.count, 200)
+        XCTAssertEqual(page2.count, 71)
+        XCTAssertEqual(page2.first?.startUnix, 10_010)
 
         // Unvalidated sport labels remain in shadow mode ("workout" for user UI, "walk"/"run" for ambulatory)
         let mappedWalk = AppStore.userFacingActivitySession(from: overlapBetter)

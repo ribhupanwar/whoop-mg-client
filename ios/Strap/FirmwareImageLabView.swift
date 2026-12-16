@@ -64,6 +64,9 @@ struct FirmwareImageLabView: View {
                             informationRow("Shadow vitals", value: "Resp \(summary.shadowVitals.respiratoryEligibleSeconds)s · SpO₂ \(summary.shadowVitals.spo2CandidateReadings)c")
                             if let cont = store.band.continuousActivityReport {
                                 informationRow("Auto workouts", value: "\(cont.continuousSessions.count) detected (\(cont.continuousSessions.first?.sport.rawValue ?? "none"))")
+                                if let gym = cont.gymSummary, !gym.sets.isEmpty {
+                                    informationRow("Shadow gym sets", value: "\(gym.sets.count) sets · \(gym.totalReps) reps (\(gym.sets.first?.exercise.rawValue ?? "unknown"))")
+                                }
                             }
                         }
                     } else {

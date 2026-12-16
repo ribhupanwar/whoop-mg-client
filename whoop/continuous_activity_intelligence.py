@@ -25,11 +25,17 @@ class SportKind(str, Enum):
     WALKING = "walking"
     RUNNING = "running"
     CYCLING = "cycling"
+    INDOOR_CYCLING = "indoor_cycling"
+    OUTDOOR_CYCLING = "outdoor_cycling"
     ELLIPTICAL = "elliptical"
     ROWING = "rowing"
     STRENGTH_TRAINING = "strength_training"
     STATIONARY_REST = "stationary_rest"
     UNKNOWN = "unknown"
+
+    @property
+    def is_cycling(self) -> bool:
+        return self in (SportKind.CYCLING, SportKind.INDOOR_CYCLING, SportKind.OUTDOOR_CYCLING)
 
 
 class MotionSourceProvenance(str, Enum):
@@ -172,15 +178,18 @@ def _score_window(
     if mean_accel >= 0.26 and step_spm >= 120.0:
         scores[SportKind.RUNNING] += 0.24
 
-    # Cycling: steady HR elevation + steady handlebars (low step rate & low burstiness & low orient flips)
+    # Cycling: steady HR elevation + steady handlebars; split Indoor vs Outdoor by road roughness/yaw
+    bike_score = 0.0
     if hr_lift >= 20.0 and step_spm < 18.0 and burst_ratio < 0.08:
-        scores[SportKind.CYCLING] += 0.40
+        bike_score += 0.40
     if 0.04 <= mean_accel <= 0.15 and burst_ratio < 0.08 and orient_changes <= 1 and step_spm < 25.0 and walk_frac < 0.30:
-        scores[SportKind.CYCLING] += 0.34
+        bike_score += 0.34
     if (10.0 <= mean_gyro <= 42.0 and step_spm < 25.0 and walk_frac < 0.30) or (
         spectral_cpm is not None and 60.0 <= spectral_cpm <= 115.0 and step_spm < 18.0 and burst_ratio < 0.08
     ):
-        scores[SportKind.CYCLING] += 0.26
+        bike_score += 0.26
+    is_outdoor_bike = orient_changes >= 1 or burst_ratio >= 0.025 or mean_gyro >= 28.0
+    scores[SportKind.OUTDOOR_CYCLING if is_outdoor_bike else SportKind.INDOOR_CYCLING] = bike_score
 
     # Elliptical: smooth bilateral swing without high impact jerk, elevated gyro + moderate steps/cadence
     if 28.0 <= mean_gyro <= 95.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10:
@@ -198,19 +207,19 @@ def _score_window(
     if hr_lift >= 18.0 and step_spm < 12.0 and burst_ratio < 0.08:
         scores[SportKind.ROWING] += 0.16
 
-    # Strength training / vigorous mixed other movement: intermittent bursts, orient shifts, or sustained vigorous accel/HR with non-running steps
+    # Strength training / vigorous mixed other movement: intermittent bursts, orient shifts, or sustained vigorous accel/HR
     non_smooth = orient_changes >= 1 or burst_ratio >= 0.06
-    if step_spm < 42.0 and (
+    if (step_spm < 42.0 and (
         (mean_accel >= 0.11 and (hr_lift >= 8.0 or orient_changes >= 2 or burst_ratio >= 0.08))
-        or (mean_accel >= 0.065 and hr_lift >= 13.0 and non_smooth)
+        or (mean_accel >= 0.062 and hr_lift >= 11.0 and (non_smooth or p90_dyn >= 0.075))
         or (mean_gyro >= 18.0 and (orient_changes >= 2 or burst_ratio >= 0.08))
-    ):
-        scores[SportKind.STRENGTH_TRAINING] += 0.54
+    )) or (step_spm < 68.0 and walk_frac < 0.45 and mean_accel >= 0.14 and non_smooth and hr_lift >= 7.0):
+        scores[SportKind.STRENGTH_TRAINING] += 0.56
     if mean_gyro >= 18.0 and step_spm < 35.0 and walk_frac < 0.25 and (orient_changes >= 1 or burst_ratio >= 0.08):
         scores[SportKind.STRENGTH_TRAINING] += 0.28
-    if p90_dyn >= 0.075 and hr_lift >= 12.0 and step_spm < 42.0:
+    if p90_dyn >= 0.070 and hr_lift >= 10.0 and step_spm < 68.0 and walk_frac < 0.45:
         scores[SportKind.STRENGTH_TRAINING] += 0.22
-    if mean_accel >= 0.065 and hr_lift >= 23.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
+    if mean_accel >= 0.062 and hr_lift >= 22.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
         scores[SportKind.STRENGTH_TRAINING] += 0.24
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
@@ -308,7 +317,7 @@ def detect_continuous_workouts(
             dyn = s.dynamic_accel_g if (s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g)) else 0.0
             hr_ok = 35 <= s.heart_rate <= 220 and (s.heart_rate - bhr) >= 14.0
             gait_ok = s.activity_class in (1, 2)
-            return dyn >= 0.065 or gait_ok or (hr_ok and dyn >= 0.035)
+            return dyn >= 0.060 or gait_ok or (hr_ok and dyn >= 0.030)
 
         while i_start < i_end and not _is_active_sec(i_start):
             i_start += 1
@@ -356,12 +365,16 @@ def detect_continuous_workouts(
                 st_vals = [s.step_motion_counter for s in span_samples if s.step_motion_counter is not None]
                 step_delta_val = (st_vals[-1] - st_vals[0]) if len(st_vals) >= 2 and st_vals[-1] >= st_vals[0] else 0
                 spm = step_delta_val / max(1.0, ref_dur / 60.0)
+                has_imu = any(p != MotionSourceProvenance.V18_ONLY for p in provs)
                 active_frac = len(kinds) / max(1, len(active))
+                min_frac = 0.40 if dom == SportKind.STRENGTH_TRAINING else 0.60
                 net_active_s = max(0, ref_dur - bridged_pause_seconds)
                 low_drive_brief = (mean_hr_val - base_used) < 28.0 and step_delta_val < 80 and net_active_s < 300
-                brief_ambiguous = (net_active_s < 300) and ((mean_hr_val - base_used) < 22.0) and (spm < 90.0)
+                low_hr_non_locomotor = (not has_imu) and mean_hr_val < 96.5 and step_delta_val < 120
+                brief_household = (not has_imu) and net_active_s < 270 and (mean_hr_val - base_used) < 36.0
+                excess_pause_non_imu = (not has_imu) and bridged_pause_seconds > 0.30 * max(1, ref_dur)
                 confirm_u = max(refined_start, causal_confirm_u if causal_confirm_u is not None else active[0][1])
-                if ref_dur >= min_duration_s and active_frac >= 0.60 and not low_drive_brief and not brief_ambiguous:
+                if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not brief_household and not excess_pause_non_imu:
                     sessions.append(
                         ContinuousWorkoutSession(
                             start_unix=refined_start,
@@ -391,20 +404,26 @@ def detect_continuous_workouts(
         causal_confirm_u = None
 
     onset_buf: list[tuple] = []
-    prev_pause_end: int | None = None
+    onset_miss = 0
     for row in windows:
         kind = row[2]
         is_rest_or_unknown = kind in (SportKind.STATIONARY_REST, SportKind.UNKNOWN)
         if not active:
             if not is_rest_or_unknown:
+                onset_miss = 0
                 onset_buf.append(row)
-                if onset_buf[-1][1] - onset_buf[0][0] + 1 >= confirm_s:
+                active_cnt = sum(1 for r in onset_buf if r[2] not in (SportKind.STATIONARY_REST, SportKind.UNKNOWN))
+                if onset_buf[-1][1] - onset_buf[0][0] + 1 >= confirm_s and active_cnt >= 2:
                     active = list(onset_buf)
                     causal_confirm_u = onset_buf[-1][1]
                     onset_buf = []
+                    onset_miss = 0
+            elif onset_buf and onset_miss < 1:
+                onset_miss += 1
+                onset_buf.append(row)
             else:
                 onset_buf = []
-            prev_pause_end = None
+                onset_miss = 0
             continue
 
         # Already inside an active workout

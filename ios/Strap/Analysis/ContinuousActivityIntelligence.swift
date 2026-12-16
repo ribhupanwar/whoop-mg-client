@@ -8,11 +8,15 @@ enum ContinuousActivityIntelligence {
         case walking
         case running
         case cycling
+        case indoorCycling = "indoor_cycling"
+        case outdoorCycling = "outdoor_cycling"
         case elliptical
         case rowing
         case strengthTraining = "strength_training"
         case stationaryRest = "stationary_rest"
         case unknown
+
+        var isCycling: Bool { self == .cycling || self == .indoorCycling || self == .outdoorCycling }
     }
 
     struct ContinuousSession: Codable, Equatable, Identifiable {
@@ -163,11 +167,14 @@ enum ContinuousActivityIntelligence {
         if stepSPM >= 142.0 { scores[.running, default: 0] += 0.42 }
         if meanAccel >= 0.26 && stepSPM >= 120.0 { scores[.running, default: 0] += 0.24 }
 
-        if hrLift >= 20.0 && stepSPM < 18.0 && burstRatio < 0.08 { scores[.cycling, default: 0] += 0.40 }
-        if (0.04...0.15).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 1 && stepSPM < 25.0 && walkFrac < 0.30 { scores[.cycling, default: 0] += 0.34 }
+        var bikeScore = 0.0
+        if hrLift >= 20.0 && stepSPM < 18.0 && burstRatio < 0.08 { bikeScore += 0.40 }
+        if (0.04...0.15).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 1 && stepSPM < 25.0 && walkFrac < 0.30 { bikeScore += 0.34 }
         if ((10.0...42.0).contains(meanGyro) && stepSPM < 25.0 && walkFrac < 0.30) || (spectralCPM.map { (60.0...115.0).contains($0) && stepSPM < 18.0 && burstRatio < 0.08 } ?? false) {
-            scores[.cycling, default: 0] += 0.26
+            bikeScore += 0.26
         }
+        let isOutdoorBike = orientChanges >= 1 || burstRatio >= 0.025 || meanGyro >= 28.0
+        scores[isOutdoorBike ? .outdoorCycling : .indoorCycling, default: 0] = bikeScore
 
         if (28.0...95.0).contains(meanGyro) && (0.09...0.26).contains(meanAccel) && burstRatio < 0.10 {
             scores[.elliptical, default: 0] += 0.44
@@ -187,14 +194,16 @@ enum ContinuousActivityIntelligence {
         }
 
         let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06
-        if stepSPM < 42.0 && (
+        if (stepSPM < 42.0 && (
             (meanAccel >= 0.11 && (hrLift >= 8.0 || orientChanges >= 2 || burstRatio >= 0.08))
-            || (meanAccel >= 0.065 && hrLift >= 13.0 && nonSmooth)
+            || (meanAccel >= 0.062 && hrLift >= 11.0 && (nonSmooth || p90Dyn >= 0.075))
             || (meanGyro >= 18.0 && (orientChanges >= 2 || burstRatio >= 0.08))
-        ) { scores[.strengthTraining, default: 0] += 0.54 }
+        )) || (stepSPM < 68.0 && walkFrac < 0.45 && meanAccel >= 0.14 && nonSmooth && hrLift >= 7.0) {
+            scores[.strengthTraining, default: 0] += 0.56
+        }
         if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (orientChanges >= 1 || burstRatio >= 0.08) { scores[.strengthTraining, default: 0] += 0.28 }
-        if p90Dyn >= 0.075 && hrLift >= 12.0 && stepSPM < 42.0 { scores[.strengthTraining, default: 0] += 0.22 }
-        if meanAccel >= 0.065 && hrLift >= 23.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
+        if p90Dyn >= 0.070 && hrLift >= 10.0 && stepSPM < 68.0 && walkFrac < 0.45 { scores[.strengthTraining, default: 0] += 0.22 }
+        if meanAccel >= 0.062 && hrLift >= 22.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
 
         let ranked = scores.sorted { $0.value > $1.value }
         let top = ranked[0]
@@ -283,7 +292,7 @@ enum ContinuousActivityIntelligence {
                 let dyn = (s.dynamicAccelG.flatMap { $0.isFinite ? $0 : nil }) ?? 0.0
                 let hrOK = (35...220).contains(s.heartRate) && (Double(s.heartRate) - baseHR) >= 14.0
                 let gaitOK = s.activityClass == 1 || s.activityClass == 2
-                return dyn >= 0.065 || gaitOK || (hrOK && dyn >= 0.035)
+                return dyn >= 0.060 || gaitOK || (hrOK && dyn >= 0.030)
             }
             while iStart < iEnd && !isActiveSec(iStart) { iStart += 1 }
             while iEnd > iStart && !isActiveSec(iEnd) { iEnd -= 1 }
@@ -314,12 +323,15 @@ enum ContinuousActivityIntelligence {
             let netActiveS = max(0, refDur - bridgedPauseSeconds)
             let refSteps = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }.compactMap(\.stepMotionCounter)
             let stepDeltaVal = (refSteps.first != nil && refSteps.last != nil && refSteps.last! >= refSteps.first!) ? (refSteps.last! - refSteps.first!) : 0
-            let spm = Double(stepDeltaVal) / max(1.0, Double(refDur) / 60.0)
+            let hasIMU = provs.contains { $0 != .unavailable }
             let activeFrac = Double(kinds.count) / Double(max(1, active.count))
+            let minFrac = dominant == .strengthTraining ? 0.40 : 0.60
             let lowDriveBrief = (meanHRVal - baseUsed) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
-            let briefAmbiguous = netActiveS < 300 && (meanHRVal - baseUsed) < 22.0 && spm < 90.0
+            let lowHRNonLocomotor = !hasIMU && meanHRVal < 96.5 && stepDeltaVal < 120
+            let briefHousehold = !hasIMU && netActiveS < 270 && (meanHRVal - baseUsed) < 36.0
+            let excessPauseNonIMU = !hasIMU && Double(bridgedPauseSeconds) > 0.30 * Double(max(1, refDur))
             let confirmU = max(refStart, causalConfirmU ?? first.eval.endUnix)
-            guard refDur >= minimumDurationS && activeFrac >= 0.60 && !lowDriveBrief && !briefAmbiguous else { return }
+            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !briefHousehold && !excessPauseNonIMU else { return }
             sessions.append(ContinuousSession(
                 startUnix: refStart,
                 endUnix: refEnd,
@@ -337,18 +349,26 @@ enum ContinuousActivityIntelligence {
             lastEmittedEnd = refEnd
         }
 
+        var onsetMiss = 0
         for row in windows {
             let inactive = row.eval.sport == .stationaryRest || row.eval.sport == .unknown
             if active.isEmpty {
                 if !inactive {
+                    onsetMiss = 0
                     onsetBuf.append(row)
-                    if let f = onsetBuf.first, row.eval.endUnix - f.eval.startUnix + 1 >= confirmS {
+                    let activeCnt = onsetBuf.filter { $0.eval.sport != .stationaryRest && $0.eval.sport != .unknown }.count
+                    if let f = onsetBuf.first, row.eval.endUnix - f.eval.startUnix + 1 >= confirmS && activeCnt >= 2 {
                         active = onsetBuf
                         causalConfirmU = row.eval.endUnix
                         onsetBuf.removeAll()
+                        onsetMiss = 0
                     }
+                } else if !onsetBuf.isEmpty && onsetMiss < 1 {
+                    onsetMiss += 1
+                    onsetBuf.append(row)
                 } else {
                     onsetBuf.removeAll()
+                    onsetMiss = 0
                 }
                 continue
             }

@@ -1153,12 +1153,14 @@ enum PhysiologicalFeatureProvider {
             let archiveRevision: Int
             let continuousSessions: [ContinuousActivityIntelligence.ContinuousSession]
             let telemetrySummary: FirmwareMotionTelemetry.Summary?
+            var gymSummary: GymExerciseIntelligence.Summary? = nil
         }
 
         func evaluateContinuousActivityAndGym(
             expectedDeviceID: String,
             restingHR: Double = 62.0,
-            minArchiveRevision: Int = 0
+            minArchiveRevision: Int = 0,
+            deepFrames: [[UInt8]] = []
         ) -> ContinuousActivityAndGymReport? {
             guard isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
                   clockReliable else { return nil }
@@ -1168,7 +1170,8 @@ enum PhysiologicalFeatureProvider {
                     deviceID: deviceID,
                     archiveRevision: archiveRevision,
                     continuousSessions: [],
-                    telemetrySummary: nil
+                    telemetrySummary: nil,
+                    gymSummary: nil
                 )
             }
             let sessions = ContinuousActivityIntelligence.detect(
@@ -1178,11 +1181,52 @@ enum PhysiologicalFeatureProvider {
                 restingHR: restingHR
             )
             let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
+
+            // Bounded incremental R21 gym analysis (max ~900 frames / 15 min) kept shadow-only
+            var gymSummary: GymExerciseIntelligence.Summary? = nil
+            if !deepFrames.isEmpty {
+                var imuRecords: [Gen5IMUBuffer] = []
+                for frame in deepFrames.suffix(900) {
+                    if let decoded = Gen5IMUBuffer.decode(frame),
+                       decoded.accelRailSampleCount == 0,
+                       decoded.gyroRailSampleCount == 0,
+                       decoded.accelerationG.count == 3,
+                       decoded.angularVelocityDPS.count == 3 {
+                        imuRecords.append(decoded)
+                    }
+                }
+                imuRecords.sort { $0.unix < $1.unix }
+                if let firstIMU = imuRecords.first {
+                    var ax: [Double] = [], ay: [Double] = [], az: [Double] = []
+                    var gx: [Double] = [], gy: [Double] = [], gz: [Double] = []
+                    for rec in imuRecords {
+                        let m = min(rec.accelerationG[0].count, min(rec.angularVelocityDPS[0].count, 100))
+                        guard m > 0 else { continue }
+                        ax.append(contentsOf: rec.accelerationG[0].prefix(m))
+                        ay.append(contentsOf: rec.accelerationG[1].prefix(m))
+                        az.append(contentsOf: rec.accelerationG[2].prefix(m))
+                        gx.append(contentsOf: rec.angularVelocityDPS[0].prefix(m))
+                        gy.append(contentsOf: rec.angularVelocityDPS[1].prefix(m))
+                        gz.append(contentsOf: rec.angularVelocityDPS[2].prefix(m))
+                    }
+                    if ax.count >= 200 {
+                        let summary = GymExerciseIntelligence.analyzeSession(
+                            ax: ax, ay: ay, az: az,
+                            gxDPS: gx, gyDPS: gy, gzDPS: gz,
+                            sampleRateHz: 100.0,
+                            startUnix: Double(firstIMU.unix),
+                            source: "r21_primary_100hz"
+                        )
+                        if !summary.sets.isEmpty { gymSummary = summary }
+                    }
+                }
+            }
             return ContinuousActivityAndGymReport(
                 deviceID: deviceID,
                 archiveRevision: archiveRevision,
                 continuousSessions: sessions,
-                telemetrySummary: telemetry
+                telemetrySummary: telemetry,
+                gymSummary: gymSummary
             )
         }
 

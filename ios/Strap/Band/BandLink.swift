@@ -8877,7 +8877,7 @@ final class BandLink: NSObject, ObservableObject {
                 let telemetry = deep
                 let imuEvidence = imu
                 let ecg = latestEcg
-                let hydratedContinuousWorkouts = (try? HistoryDatabase(url: self.archiveWriter.databaseURL).queryContinuousWorkouts(source: capturedDeviceID)) ?? []
+                let hydratedContinuousWorkouts = (try? HistoryDatabase(url: self.archiveWriter.databaseURL).queryContinuousWorkouts(source: capturedDeviceID, limit: 128)) ?? []
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     guard self.revisionHydrationGeneration == capturedGeneration,
@@ -9110,15 +9110,16 @@ final class BandLink: NSObject, ObservableObject {
             let continuousReport = provider.evaluateContinuousActivityAndGym(
                 expectedDeviceID: expectedDeviceID,
                 restingHR: matchedDay?.restingHR ?? 62.0,
-                minArchiveRevision: archiveRevAtStart
+                minArchiveRevision: archiveRevAtStart,
+                deepFrames: framesCopy
             )
             var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
             if let continuousReport, !continuousReport.continuousSessions.isEmpty,
                let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
                 try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
-                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID)) ?? continuousReport.continuousSessions
+                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? continuousReport.continuousSessions
             } else if let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
-                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID)) ?? []
+                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? []
             }
             _ = calendar
 

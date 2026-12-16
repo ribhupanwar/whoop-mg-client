@@ -126,8 +126,15 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         cyc = [_v18(2000 + t, hr=135, dyn=0.08, steps=10, gait=0, spectral_bin=120) for t in range(210)]
         sessions = detect_continuous_workouts(cyc, r22_tag6_by_unix=tag6_map, resting_hr=60.0)
         self.assertEqual(len(sessions), 1)
-        self.assertEqual(sessions[0].sport, SportKind.CYCLING)
+        self.assertEqual(sessions[0].sport, SportKind.INDOOR_CYCLING)
         self.assertEqual(sessions[0].provenance, MotionSourceProvenance.R22_TAG6_FALLBACK)
+
+        # Outdoor cycling with road gyro / micro-burst vibration (steady handlebars, higher burstiness)
+        out_cyc = [_v18(2500 + t, hr=138, dyn=(0.11 if t % 5 == 0 else 0.065), gx=0.10, gz=0.99, steps=10, gait=0, spectral_bin=120) for t in range(180)]
+        out_r21 = [R21SecondSummary(unix=2500 + t, accel_rms_g=0.09, gyro_rms_dps=32.0) for t in range(180)]
+        out_s = detect_continuous_workouts(out_cyc, out_r21, resting_hr=60.0)
+        self.assertEqual(len(out_s), 1)
+        self.assertEqual(out_s[0].sport, SportKind.OUTDOOR_CYCLING)
 
         # Running vs Rowing with R21
         run_v18 = [_v18(3000 + t, hr=160, dyn=0.35, steps=t * 3, gait=2) for t in range(180)]
@@ -152,6 +159,38 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(classify_exercise_window(*bp)[0], ExerciseKind.BENCH_PRESS)
         self.assertEqual(classify_exercise_window(*bc)[0], ExerciseKind.BICEP_CURL)
         self.assertEqual(classify_exercise_window(*sq)[0], ExerciseKind.SQUAT)
+
+        # Verify remaining 8 of 12 exercises + partial-rep rejection + superset transition split
+        cp = _synth_gym_wave(15, 50.0, 0.4, 0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)
+        te = _synth_gym_wave(15, 50.0, 0.4, 0.14, 0.80, 0.48, 0.08, 0.55, 0.20, 95.0)
+        dl = _synth_gym_wave(15, 50.0, 0.4, 0.22, 0.88, 0.38, 0.05, 0.42, 0.26, 8.0)
+        lg = _synth_gym_wave(15, 50.0, 0.4, 0.16, 0.95, 0.18, 0.24, 0.48, 0.06, 10.0)
+        dr = _synth_gym_wave(15, 50.0, 0.4, 0.36, 0.68, 0.62, 0.45, 0.24, 0.18, 34.0)
+        lr = _synth_gym_wave(15, 50.0, 0.4, 0.76, 0.54, 0.28, 0.55, 0.22, 0.08, 66.0)
+        pu = _synth_gym_wave(15, 50.0, 0.4, 0.58, 0.18, 0.78, 0.08, 0.08, 0.48, 4.0)
+        pl = _synth_gym_wave(15, 50.0, 0.4, 0.36, 0.90, 0.22, 0.12, 0.48, 0.08, 30.0)
+        self.assertEqual(classify_exercise_window(*cp)[0], ExerciseKind.CHEST_PRESS)
+        self.assertEqual(classify_exercise_window(*te)[0], ExerciseKind.TRICEP_EXTENSION)
+        self.assertEqual(classify_exercise_window(*dl)[0], ExerciseKind.DEADLIFT)
+        self.assertEqual(classify_exercise_window(*lg)[0], ExerciseKind.LUNGE)
+        self.assertEqual(classify_exercise_window(*dr)[0], ExerciseKind.DUMBBELL_ROW)
+        self.assertEqual(classify_exercise_window(*lr)[0], ExerciseKind.LATERAL_RAISE)
+        self.assertEqual(classify_exercise_window(*pu)[0], ExerciseKind.PUSH_UP)
+        self.assertEqual(classify_exercise_window(*pl)[0], ExerciseKind.PULL_UP)
+
+        # Partial reps (<45% ROM) following full reps must be rejected
+        full_w = _synth_gym_wave(12.5, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        half_w = _synth_gym_wave(5.0, 50.0, 0.4, 0.15, 0.90, 0.25, 0.02, 0.15, 0.02, 8.0)
+        part_sum = analyze_gym_session(full_w[0] + half_w[0], full_w[1] + half_w[1], full_w[2] + half_w[2],
+                                       full_w[3] + half_w[3], full_w[4] + half_w[4], full_w[5] + half_w[5], sample_rate_hz=50.0)
+        self.assertGreaterEqual(part_sum.sets[0].partial_reps_rejected, 1)
+        self.assertAlmostEqual(part_sum.sets[0].rep_count, 5, delta=1)
+
+        # Superset exercise transition with zero rest splits into 2 sets
+        sup = analyze_gym_session(bp[0] + lr[0], bp[1] + lr[1], bp[2] + lr[2], bp[3] + lr[3], bp[4] + lr[4], bp[5] + lr[5], sample_rate_hz=50.0)
+        self.assertEqual(len(sup.sets), 2)
+        self.assertEqual(sup.sets[0].exercise, ExerciseKind.BENCH_PRESS)
+        self.assertEqual(sup.sets[1].exercise, ExerciseKind.LATERAL_RAISE)
 
         quiet = _synth_gym_wave(15, 50.0, 0.4, 0.0, 0.0, 1.0, 0.005, 0.005, 0.005, 1.0)
         self.assertEqual(classify_exercise_window(*quiet)[0], ExerciseKind.UNKNOWN)

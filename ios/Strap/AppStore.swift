@@ -349,6 +349,8 @@ final class AppStore: ObservableObject {
         }
     }
 
+    static let detectedLabelOverrideKey = "strap.detected.activity.labels.v1"
+
     /// Maps continuous automatic workouts to user-facing `ActivitySession` entries while
     /// keeping unvalidated multi-sport & gym sub-labels in shadow mode (`"workout"`).
     static func userFacingActivitySession(from session: ContinuousActivityIntelligence.ContinuousSession) -> ActivitySession? {
@@ -357,7 +359,7 @@ final class AppStore: ObservableObject {
         switch session.sport {
         case .walking: userKind = "walk"
         case .running: userKind = "run"
-        case .cycling, .elliptical, .rowing, .strengthTraining, .stationaryRest, .unknown:
+        case .cycling, .indoorCycling, .outdoorCycling, .elliptical, .rowing, .strengthTraining, .stationaryRest, .unknown:
             userKind = "workout"
         }
         return ActivitySession(
@@ -369,6 +371,17 @@ final class AppStore: ObservableObject {
             walkTicks: session.sport == .walking ? session.durationS : 0,
             runTicks: session.sport == .running ? session.durationS : 0
         )
+    }
+
+    func setUserCorrectedActivity(_ session: ActivitySession, kind: ActivityKind) {
+        var map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
+        map["band-\(session.startUnix)"] = kind.rawValue
+        defaults.set(map, forKey: Self.detectedLabelOverrideKey)
+    }
+
+    func userCorrectedActivityKind(for session: ActivitySession) -> ActivityKind? {
+        let map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
+        return map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:))
     }
 
     private func syncContinuousDetectedActivities() {

@@ -2071,16 +2071,33 @@ final class HistoryDatabase {
         return rows
     }
 
-    /// Durable idempotent persistence of continuous automatic workouts with overlap
-    /// duplicate suppression and full multi-day user activity retention (no 72h/256-row truncation).
+    /// Incremental O(new) durable persistence of continuous automatic workouts.
+    /// Queries & deduplicates only the overlapping time window [minStart-600, maxEnd+600]
+    /// so historical workouts older than 72h are preserved without unbounded RAM growth.
     func persistContinuousWorkouts(
         source: String,
         sessions: [ContinuousActivityIntelligence.ContinuousSession]
     ) throws {
-        guard !source.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
-        let existing = try queryContinuousWorkouts(source: source, maxAgeSeconds: nil, limit: nil)
+        guard !source.isEmpty, !sessions.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
+        let minWin = (sessions.map(\.startUnix).min() ?? 0) - 600
+        let maxWin = (sessions.map(\.endUnix).max() ?? 0) + 600
         try transaction {
-            var merged: [ContinuousActivityIntelligence.ContinuousSession] = existing
+            let existingSt = try prepare("""
+                SELECT payload FROM continuous_activity_session
+                WHERE source = ? AND start_unix BETWEEN ? AND ?
+                ORDER BY start_unix ASC
+                """)
+            defer { sqlite3_finalize(existingSt) }
+            guard sqlite3_bind_text(existingSt, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(existingSt, 2, Int64(max(0, minWin))) == SQLITE_OK,
+                  sqlite3_bind_int64(existingSt, 3, Int64(maxWin)) == SQLITE_OK else { throw failure() }
+            var merged: [ContinuousActivityIntelligence.ContinuousSession] = []
+            while true {
+                let status = sqlite3_step(existingSt)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                merged.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(existingSt, column: 0)))
+            }
             for cand in sessions {
                 var replaced = false
                 for idx in merged.indices {
@@ -2099,9 +2116,11 @@ final class HistoryDatabase {
             }
             let ordered = merged.sorted { $0.startUnix < $1.startUnix }
             let maxEnd = ordered.map(\.endUnix).max() ?? 0
-            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ?")
+            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ? AND start_unix BETWEEN ? AND ?")
             defer { sqlite3_finalize(del) }
             guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(del, 2, Int64(max(0, minWin))) == SQLITE_OK,
+                  sqlite3_bind_int64(del, 3, Int64(maxWin)) == SQLITE_OK,
                   sqlite3_step(del) == SQLITE_DONE else { throw failure() }
 
             let ins = try prepare("INSERT OR REPLACE INTO continuous_activity_session (source, start_unix, sport, payload) VALUES (?, ?, ?, ?)")
@@ -2121,12 +2140,15 @@ final class HistoryDatabase {
         }
     }
 
+    /// Bounded keyset-paginated read of durable continuous workouts (`beforeStartUnix` pages backward).
     func queryContinuousWorkouts(
         source: String,
         maxAgeSeconds: Int? = nil,
-        limit: Int? = nil
+        limit: Int? = 128,
+        beforeStartUnix: Int? = nil
     ) throws -> [ContinuousActivityIntelligence.ContinuousSession] {
         guard !source.isEmpty else { return [] }
+        let pageLimit = max(1, min(limit ?? 128, 256))
         let latestSt = try prepare("SELECT MAX(start_unix) FROM continuous_activity_session WHERE source = ?")
         defer { sqlite3_finalize(latestSt) }
         guard sqlite3_bind_text(latestSt, 1, source, -1, transient) == SQLITE_OK,
@@ -2134,25 +2156,18 @@ final class HistoryDatabase {
               sqlite3_column_type(latestSt, 0) != SQLITE_NULL else { return [] }
         let latest = sqlite3_column_int64(latestSt, 0)
         let cutoff: Int64 = maxAgeSeconds.map { max(0, latest - Int64(max(1, $0))) } ?? 0
-        let sql = limit != nil
-            ? """
-              SELECT payload FROM continuous_activity_session
-              WHERE source = ? AND start_unix BETWEEN ? AND ?
-              ORDER BY start_unix DESC LIMIT ?
-              """
-            : """
-              SELECT payload FROM continuous_activity_session
-              WHERE source = ? AND start_unix BETWEEN ? AND ?
-              ORDER BY start_unix DESC
-              """
-        let st = try prepare(sql)
+        let upper: Int64 = beforeStartUnix.map { min(latest, Int64($0) - 1) } ?? latest
+        guard upper >= cutoff else { return [] }
+        let st = try prepare("""
+            SELECT payload FROM continuous_activity_session
+            WHERE source = ? AND start_unix BETWEEN ? AND ?
+            ORDER BY start_unix DESC LIMIT ?
+            """)
         defer { sqlite3_finalize(st) }
         guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
               sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
-              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK else { throw failure() }
-        if let limit {
-            guard sqlite3_bind_int(st, 4, Int32(max(1, limit))) == SQLITE_OK else { throw failure() }
-        }
+              sqlite3_bind_int64(st, 3, upper) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(pageLimit)) == SQLITE_OK else { throw failure() }
         var out: [ContinuousActivityIntelligence.ContinuousSession] = []
         while true {
             let status = sqlite3_step(st)
