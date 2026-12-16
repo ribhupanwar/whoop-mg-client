@@ -136,7 +136,11 @@ enum PreferencePlistReader {
         private static let alphabet: Set<UInt8> = Set(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=".utf8))
 
         private func feed(_ string: String) throws {
-            for byte in string.utf8 where XMLReader.alphabet.contains(byte) { base64.append(byte) }
+            for byte in string.utf8 {
+                if byte == 32 || byte == 9 || byte == 10 || byte == 13 { continue }
+                guard XMLReader.alphabet.contains(byte) else { throw PreferencePlistReader.fail() }
+                base64.append(byte)
+            }
             let usable = base64.count - base64.count % 4
             guard usable > 0 else { return }
             // Padding may only appear in the final group.
