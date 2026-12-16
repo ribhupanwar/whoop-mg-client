@@ -272,9 +272,9 @@ enum StrapBackup {
             try? fm.removeItem(at: staging)
             throw error
         }
-        if preview.isDisposable {
-            try fm.removeItem(at: preview.folder)
-        }
+        // Publication already succeeded; a temporary cleanup failure must not
+        // turn a committed restore into a reported staging failure.
+        discard(preview)
     }
     /// Removes the temporary tree of a preview the person declined. Never touches
     /// folders this module did not create, and is harmless after a successful stage.
