@@ -193,8 +193,8 @@ final class SkinTempAndRespirationAccuracyTests: XCTestCase {
     }
 
     func testDayContextRecipeInvalidationPreservesDailyKeyPrefix() {
-        XCTAssertEqual(DayContext.respirationRecipe, 7)
-        XCTAssertEqual(DayContext.temperaturePersistenceRecipe, 2)
+        XCTAssertEqual(DailyAnalysis.respirationRecipe, 7)
+        XCTAssertEqual(DailyAnalysis.temperaturePersistenceRecipe, 2)
         XCTAssertTrue(HistoryAnalysisCache.dailyKey("2026-12-12").hasPrefix("day-accuracy-v3:"))
     }
 }
