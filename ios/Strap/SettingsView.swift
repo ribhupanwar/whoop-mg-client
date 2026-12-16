@@ -641,6 +641,12 @@ struct SettingsView: View {
     private var healthPanel: some View {
         Panel {
             SectionTitle("Apple Health")
+            NavigationLink {
+                AppleWatchECGView()
+            } label: {
+                Label("Apple Watch ECG", systemImage: "waveform.path.ecg")
+            }
+
             Button {
                 store.setHealthKit(true)
             } label: {

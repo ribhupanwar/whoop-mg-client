@@ -105,6 +105,7 @@ final class HealthKitBridge: ObservableObject {
         }
         if ready { state = .ready }
     }
+    private var workoutsInFlight = Set<String>()
 
     /// Permissions for supported Health categories. Authorization does not
     /// itself publish values: each metric needs its own validated export path.
@@ -227,12 +228,16 @@ final class HealthKitBridge: ObservableObject {
         guard state == .ready, session.endUnix > session.startUnix,
               !isDetectedActivityDeleted(session) else { return }
         let id = Self.externalID(startUnix: session.startUnix)
+        guard workoutsInFlight.insert(id).inserted else { return }
+        defer { workoutsInFlight.remove(id) }
         guard let alreadySaved = await exists(id), !alreadySaved,
-              !isDetectedActivityDeleted(session) else { return }
+              state == .ready, !isDetectedActivityDeleted(session) else { return }
         let start = Date(timeIntervalSince1970: TimeInterval(session.startUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(session.endUnix + 1))
         var metadata: [String: Any] = [
             HKMetadataKeyExternalUUID: id,
+            HKMetadataKeySyncIdentifier: id,
+            HKMetadataKeySyncVersion: 1,
             Self.sourceKey: Self.detectedSource
         ]
         if session.steps > 0 {
@@ -274,12 +279,16 @@ final class HealthKitBridge: ObservableObject {
     func export(live record: LiveActivityRecord) async {
         guard state == .ready else { return }
         let id = Self.externalID(startUnix: record.startedUnix)
-        guard let alreadySaved = await exists(id), !alreadySaved else { return }
+        guard workoutsInFlight.insert(id).inserted else { return }
+        defer { workoutsInFlight.remove(id) }
+        guard let alreadySaved = await exists(id), !alreadySaved, state == .ready else { return }
         let start = Date(timeIntervalSince1970: TimeInterval(record.startedUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(record.endedUnix))
         guard end > start else { return }
         var metadata: [String: Any] = [
             HKMetadataKeyExternalUUID: id,
+            HKMetadataKeySyncIdentifier: id,
+            HKMetadataKeySyncVersion: 1,
             Self.sourceKey: "strap-live"
         ]
         if let meanHR = record.meanHR {
@@ -306,30 +315,49 @@ final class HealthKitBridge: ObservableObject {
             try await builder.beginCollection(at: start)
             try await builder.addMetadata(metadata)
             try await builder.endCollection(at: end)
+            guard state == .ready, !Task.isCancelled else {
+                builder.discardWorkout()
+                return
+            }
             _ = try await builder.finishWorkout()
         } catch {
-            state = .failed(error.localizedDescription)
+            if state == .ready { state = .failed(error.localizedDescription) }
         }
     }
 
-    /// Health has no built-in dedupe, so the external UUID is queried first.
+    static func workoutLookupPredicate(id: String, sourcePredicate: NSPredicate) -> NSPredicate {
+        NSCompoundPredicate(andPredicateWithSubpredicates: [
+            sourcePredicate,
+            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
+                                        operatorType: .equalTo, value: id)
+        ])
+    }
+
+    /// Keep compatibility with workouts saved before HealthKit sync IDs were added.
+    @MainActor
     private func exists(_ id: String) async -> Bool? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Bool?, Never>) in
-            let predicate = HKQuery.predicateForObjects(
-                withMetadataKey: HKMetadataKeyExternalUUID,
-                operatorType: .equalTo,
-                value: id
-            )
-            let query = HKSampleQuery(
-                sampleType: HKObjectType.workoutType(),
-                predicate: predicate,
-                limit: 1,
-                sortDescriptors: nil
-            ) { _, samples, error in
-                continuation.resume(returning: error == nil ? samples?.isEmpty == false : nil)
+        guard Bundle.main.bundleIdentifier != nil else { return nil }
+        let source = HKQuery.predicateForObjects(from: HKSource.default())
+        let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: source)
+        for attempt in 0..<3 {
+            guard state == .ready, !Task.isCancelled else { return nil }
+            do {
+                return try await withCheckedThrowingContinuation { continuation in
+                    let query = HKSampleQuery(sampleType: HKObjectType.workoutType(),
+                                              predicate: predicate, limit: 1, sortDescriptors: nil) {
+                        _, samples, error in
+                        if let error { continuation.resume(throwing: error) }
+                        else { continuation.resume(returning: samples?.isEmpty == false) }
+                    }
+                    store.execute(query)
+                }
+            } catch let error as HKError where error.code == .errorDatabaseInaccessible && attempt < 2 {
+                try? await Task.sleep(for: .milliseconds(250 * (attempt + 1)))
+            } catch {
+                return nil
             }
-            store.execute(query)
         }
+        return nil
     }
 
     // MARK: - OpenStrap Native Nightly RMSSD & Sleep Writer (Phase 14, AGPL-3.0 Attribution)
@@ -739,6 +767,7 @@ final class HealthKitBridge: ObservableObject {
             }
         }
     }
+
 }
 
 
