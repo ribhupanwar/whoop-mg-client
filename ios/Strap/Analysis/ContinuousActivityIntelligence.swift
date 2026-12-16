@@ -135,12 +135,8 @@ enum ContinuousActivityIntelligence {
         let runFrac = Double(telemetry.steps.runGaitSeconds) / Double(windowV18.count)
 
         let dynVals = windowV18.compactMap(\.dynamicAccelG).filter(\.isFinite).sorted()
-        let burstRatio: Double = {
-            guard !dynVals.isEmpty else { return 0 }
-            let p90 = dynVals[min(dynVals.count - 1, Int(0.90 * Double(dynVals.count)))]
-            let med = Stats.median(dynVals)
-            return p90 - med
-        }()
+        let p90Dyn = dynVals.isEmpty ? 0 : dynVals[min(dynVals.count - 1, Int(0.90 * Double(dynVals.count)))]
+        let burstRatio = dynVals.isEmpty ? 0 : p90Dyn - Stats.median(dynVals)
 
         let spectralCPM = telemetry.optical.medianSpectralPeakCPM
         let satFrac = Double(telemetry.optical.saturatedSeconds) / Double(windowV18.count)
@@ -321,7 +317,7 @@ enum ContinuousActivityIntelligence {
             let refDur = refEnd - refStart + 1
             let meanHRVal = Stats.mean(active.map(\.eval.meanHR))
             let netActiveS = max(0, refDur - bridgedPauseSeconds)
-            let refSteps = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }.compactMap(\.stepMotionCounter)
+            let refSteps = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }.compactMap(\.stepCounter)
             let stepDeltaVal = (refSteps.first != nil && refSteps.last != nil && refSteps.last! >= refSteps.first!) ? (refSteps.last! - refSteps.first!) : 0
             let hasIMU = provs.contains { $0 != .unavailable }
             let activeFrac = Double(kinds.count) / Double(max(1, active.count))
