@@ -449,6 +449,30 @@ class TestRecoverableRetransmission(TestCase):
         self.assertEqual(durable, authored)
         self.assertEqual(retry.stats.duplicate_frames_suppressed, 21)
 
+    def test_reconnect_preserves_rejected_frame_and_discarded_byte_totals(self):
+        engine = BlePacketReplayEngine(impairments=WireImpairmentConfig(
+            reconnect_every_n_chunks=3, random_seed=FIXED_SEED))
+        first = make_frame(make_v18_inner(unix=BASE_UNIX, record_index=1))
+        corrupt = first[:-1] + bytes([first[-1] ^ 1])
+        self.assertEqual(engine.feed_chunk(corrupt), [])
+        self.assertGreater(engine.stats.bad_frames, 0)
+        bad_before = engine.stats.bad_frames
+        dropped_before = engine.stats.dropped_bytes
+        # A partial frame is in flight when reconnect purges the parser.
+        self.assertEqual(engine.feed_chunk(first[:20]), [])
+        pending = engine.reassembler.pending
+        self.assertGreater(pending, 0)
+        second = make_v18_inner(unix=BASE_UNIX + 1, record_index=2)
+        recovered = engine.feed_chunk(make_frame(second))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0].raw_frame, second)
+        self.assertEqual(engine.stats.reconnect_events, 1)
+        self.assertEqual(engine.stats.bad_frames, bad_before)
+        self.assertGreaterEqual(engine.stats.dropped_bytes, dropped_before + pending)
+        engine.reset()
+        self.assertEqual(engine.stats.dropped_bytes, 0)
+        self.assertEqual(engine.stats.bad_frames, 0)
+
     def test_corrupt_candidate_rejected_and_next_intact_frame_recovered(self):
         first = make_v18_inner(unix=BASE_UNIX, record_index=1, hr=71)
         second = make_v18_inner(unix=BASE_UNIX + 1, record_index=2, hr=82)
