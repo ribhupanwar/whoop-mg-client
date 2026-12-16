@@ -1084,12 +1084,22 @@ enum PhysiologicalFeatureProvider {
                 ? Double(telemetry.steps.softwareMLPOverrideSeconds) / Double(totalProvSeconds)
                 : nil
             let tag6Rows = range.compactMap { v22ByUnix[$0] }
-            let zcRows = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
-            let meanZC: [Int]? = zcRows.isEmpty ? nil : [
-                zcRows.map { $0[0] }.reduce(0, +) / zcRows.count,
-                zcRows.map { $0[1] }.reduce(0, +) / zcRows.count,
-                zcRows.map { $0[2] }.reduce(0, +) / zcRows.count
-            ]
+            let zcRows: [[Int]] = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
+            let meanZC: [Int]?
+            if zcRows.isEmpty {
+                meanZC = nil
+            } else {
+                var sumX: Int = 0
+                var sumY: Int = 0
+                var sumZ: Int = 0
+                for row in zcRows {
+                    sumX += row[0]
+                    sumY += row[1]
+                    sumZ += row[2]
+                }
+                let count: Int = zcRows.count
+                meanZC = [sumX / count, sumY / count, sumZ / count]
+            }
             let tag6Jerks = tag6Rows.compactMap(\.tag6PeakJerkG)
             let meanTag6Jerk = tag6Jerks.isEmpty ? nil : Stats.mean(tag6Jerks)
 
