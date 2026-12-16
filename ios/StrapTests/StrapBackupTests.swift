@@ -79,7 +79,11 @@ final class StrapBackupTests: XCTestCase {
         // Use a separate second in the current container as well.
         try restored.commit([sample(300)])
         defaults.set(["100": [110, 190]], forKey: SleepCorrectionStore.defaultsKey)
-        try StrapBackup.stage(preview, support: destination)
+        XCTAssertFalse(fm.fileExists(atPath: preview.folder.path))
+        let repeatPreview = try StrapBackup.inspect(backup)
+        defer { StrapBackup.discard(repeatPreview) }
+        try StrapBackup.stage(repeatPreview, support: destination)
+        XCTAssertFalse(fm.fileExists(atPath: repeatPreview.folder.path))
         try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
         XCTAssertEqual(try restored.samples(from: 0, through: 300).count, 4)
         XCTAssertEqual(try restored.revisionEvidenceCounts(source: owner)[26], 1)
