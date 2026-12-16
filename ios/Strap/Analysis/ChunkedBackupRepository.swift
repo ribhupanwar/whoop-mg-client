@@ -146,18 +146,23 @@ struct ChunkedBackupRepository {
 
     /// Discards a snapshot that failed post-publication verification.
     func remove(_ id: String) throws {
+        try Self.validateID(id)
         try locked { try FileManager.default.removeItem(at: snapshotURL(id)) }
     }
 
     /// Streams every chunk of a snapshot and checks chunk and file digests.
     func verify(_ id: String) throws {
-        let snapshot = try decode(snapshotURL(id))
-        for file in snapshot.files { try assemble(file) { _ in } }
+        try Self.validateID(id)
+        try locked {
+            let snapshot = try decode(snapshotURL(id))
+            for file in snapshot.files { try assemble(file) { _ in } }
+        }
     }
 
     /// Rebuilds the snapshot's file tree. `destination` must not exist; it
     /// appears only after every file has verified.
     func materialize(_ id: String, to destination: URL) throws {
+        try Self.validateID(id)
         try locked {
             let fm = FileManager.default
             guard !fm.fileExists(atPath: destination.path) else {
@@ -265,6 +270,12 @@ struct ChunkedBackupRepository {
         chunksURL.appendingPathComponent(String(name.prefix(2)), isDirectory: true).appendingPathComponent(name)
     }
 
+    private static func validateID(_ id: String) throws {
+        guard isSafe(id), !id.contains("/") else {
+            throw Failure(message: "Unsafe backup snapshot identifier.")
+        }
+    }
+
     private func snapshotURL(_ id: String) -> URL { snapshotsURL.appendingPathComponent(id + ".json") }
 
     private func manifestURLs() throws -> [URL] {
@@ -275,7 +286,10 @@ struct ChunkedBackupRepository {
 
     private func decode(_ url: URL) throws -> Snapshot {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
-        guard snapshot.version == 1, snapshot.id + ".json" == url.lastPathComponent else {
+        guard snapshot.version == 1, snapshot.id + ".json" == url.lastPathComponent,
+              Self.isSafe(snapshot.id), !snapshot.id.contains("/"),
+              Set(snapshot.files.map(\.path)).count == snapshot.files.count,
+              snapshot.files.allSatisfy({ Self.isSafe($0.path) && $0.bytes >= 0 }) else {
             throw Failure(message: "Unsupported backup snapshot.")
         }
         return snapshot
@@ -328,7 +342,9 @@ struct ChunkedBackupRepository {
     private func load(_ name: String) throws -> Data {
         let damaged = Failure(message: "Backup data is missing or damaged.")
         guard name.count == 64, name.allSatisfy(\.isHexDigit) else { throw damaged }
-        let record = try Data(contentsOf: chunkURL(name))
+        let input = try FileHandle(forReadingFrom: chunkURL(name))
+        defer { try? input.close() }
+        let record = try input.read(upToCount: Self.chunkSize + 2) ?? Data()
         guard record.count > 1, record.count <= Self.chunkSize + 1 else { throw damaged }
         let payload = Data(record.dropFirst())
         let data: Data
