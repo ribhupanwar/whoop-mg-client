@@ -294,10 +294,40 @@ final class BackupEncryptionTests: XCTestCase {
         XCTAssertEqual(try repo.snapshots().map(\.version), [2, 1])
     }
 
+    /// A snapshot laid out by hand exactly as the pre-encryption store wrote it
+    /// (version 1 manifest, SHA-256 chunk name, codec byte 0), independent of the
+    /// current writer, so a change to the writer cannot silently change the contract.
+    func testHandWrittenLegacySnapshotRestoresAndSurvivesRetentionOfAnEncryptedRepository() throws {
+        let data = bytes(1_234, seed: 50)
+        let digest = BackupCrypto.hex(SHA256Probe.digest(data))
+        let chunkDirectory = repository.root.appendingPathComponent("chunks/" + String(digest.prefix(2)))
+        let snapshotDirectory = repository.root.appendingPathComponent("snapshots")
+        try FileManager.default.createDirectory(at: chunkDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapshotDirectory, withIntermediateDirectories: true)
+        try (Data([0]) + data).write(to: chunkDirectory.appendingPathComponent(digest))
+        let id = "0000000001000-" + UUID().uuidString
+        let manifestJSON = """
+        {"version":1,"id":"\(id)","createdAt":0,"files":[{"path":"legacy.bin","bytes":\(data.count),"sha256":"\(digest)","chunks":["\(digest)"]}]}
+        """
+        try Data(manifestJSON.utf8).write(to: snapshotDirectory.appendingPathComponent(id + ".json"))
+
+        XCTAssertNoThrow(try repository.verify(id))
+        XCTAssertEqual(try restored(repository, id, "legacy.bin"), data)
+        let repo = encrypted()
+        XCTAssertEqual(try restored(repo, id, "legacy.bin"), data)
+        // It is the only snapshot, so retention keeps it, and a newer encrypted one
+        // beside it never makes its chunk look orphaned.
+        try repo.prune(olderThan: .distantFuture)
+        try put("a", bytes(2_000, seed: 51))
+        _ = try commit(["a"], repo, at: day)
+        try repo.cleanup()
+        XCTAssertEqual(try restored(repo, id, "legacy.bin"), data)
+    }
+
     func testEnabledEncryptionFailsClosedInsteadOfWritingPlaintext() throws {
         try put("a", bytes(3_000, seed: 25))
         let store = InMemoryBackupKeyStore()
-        _ = try BackupEncryptionManager(store: store).enable(repository: repository)
+        _ = try BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true).enable(repository: repository)
         assertThrowsKeyRequired(try commit(["a"], repository))   // keys not attached
         XCTAssertTrue(chunkFiles().isEmpty)
     }
@@ -306,7 +336,7 @@ final class BackupEncryptionTests: XCTestCase {
 
     func testRecoveryKeyRestoresAfterReinstallOnAFreshKeychain() throws {
         let store = InMemoryBackupKeyStore()
-        let manager = BackupEncryptionManager(store: store)
+        let manager = BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true)
         let recovery = try manager.enable(repository: repository)
         var repo = repository!
         repo.keys = try XCTUnwrap(manager.keys(repositoryRoot: repo.root))
@@ -316,7 +346,7 @@ final class BackupEncryptionTests: XCTestCase {
 
         // Reinstall / new iPhone: empty Keychain, repository folder and recovery key survive.
         let fresh = InMemoryBackupKeyStore()
-        let freshManager = BackupEncryptionManager(store: fresh)
+        let freshManager = BackupEncryptionManager(store: fresh, recoveryWorkflowAvailable: true)
         XCTAssertNil(try freshManager.keys(repositoryRoot: repo.root))
         let sloppy = recovery.lowercased().replacingOccurrences(of: "-", with: " ")
         let recovered = try freshManager.recover(repositoryRoot: repo.root, recoveryKey: sloppy)
@@ -330,10 +360,10 @@ final class BackupEncryptionTests: XCTestCase {
     }
 
     func testWrongOrMistypedRecoveryKeyIsRejectedWithoutTouchingKeychain() throws {
-        let manager = BackupEncryptionManager(store: InMemoryBackupKeyStore())
+        let manager = BackupEncryptionManager(store: InMemoryBackupKeyStore(), recoveryWorkflowAvailable: true)
         let recovery = try manager.enable(repository: repository)
         let fresh = InMemoryBackupKeyStore()
-        let other = BackupEncryptionManager(store: fresh)
+        let other = BackupEncryptionManager(store: fresh, recoveryWorkflowAvailable: true)
         // A well-formed key for some other repository.
         XCTAssertThrowsError(try other.recover(repositoryRoot: repository.root,
                                                recoveryKey: BackupRecoveryKey.generate().displayString))
@@ -360,7 +390,7 @@ final class BackupEncryptionTests: XCTestCase {
 
     func testEnableNeverReplacesAKeyThatBackupsDependOn() throws {
         let store = InMemoryBackupKeyStore()
-        let manager = BackupEncryptionManager(store: store)
+        let manager = BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true)
         _ = try manager.enable(repository: repository)
         XCTAssertThrowsError(try manager.enable(repository: repository), "already enabled")
         var repo = repository!
@@ -372,17 +402,35 @@ final class BackupEncryptionTests: XCTestCase {
         XCTAssertThrowsError(try manager.enable(repository: repository))
     }
 
+    func testEncryptionCannotBeActivatedUntilTheRecoveryWorkflowShips() throws {
+        XCTAssertFalse(BackupEncryptionManager.recoveryWorkflowShipped)
+        let store = InMemoryBackupKeyStore()
+        let manager = BackupEncryptionManager(store: store)
+        XCTAssertFalse(manager.recoveryWorkflowAvailable)
+        XCTAssertThrowsError(try manager.enable(repository: repository))
+        XCTAssertNil(store.key)
+        XCTAssertFalse(manager.isEnabled(repositoryRoot: repository.root))
+        // Backups stay in the unencrypted, backward-compatible format.
+        try put("a", bytes(1_000, seed: 40))
+        XCTAssertEqual(try commit(["a"]).snapshot.version, 1)
+        // The daily backup path never creates keys or an envelope on its own.
+        _ = DailyLocalBackup.repository(in: base.appendingPathComponent("daily"), keyStore: store)
+        XCTAssertNil(store.key)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: BackupEncryptionManager.envelopeURL(base.appendingPathComponent("daily/repository")).path))
+    }
+
     func testEnableRollsBackWhenKeychainCannotSave() throws {
         let store = InMemoryBackupKeyStore()
         store.failSave = true
-        XCTAssertThrowsError(try BackupEncryptionManager(store: store).enable(repository: repository))
-        XCTAssertFalse(BackupEncryptionManager(store: store).isEnabled(repositoryRoot: repository.root))
+        XCTAssertThrowsError(try BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true).enable(repository: repository))
+        XCTAssertFalse(BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true).isEnabled(repositoryRoot: repository.root))
         XCTAssertNil(store.key)
     }
 
     func testStaleEnableWithNoEncryptedSnapshotsMayBeRepeated() throws {
         let store = InMemoryBackupKeyStore()
-        let manager = BackupEncryptionManager(store: store)
+        let manager = BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true)
         _ = try manager.enable(repository: repository)
         store.key = nil   // e.g. interrupted before the person recorded the recovery key
         XCTAssertNoThrow(try manager.enable(repository: repository))
@@ -391,7 +439,7 @@ final class BackupEncryptionTests: XCTestCase {
 
     func testKeychainKeyBelongingToAnotherRepositoryIsIgnored() throws {
         let store = InMemoryBackupKeyStore()
-        let manager = BackupEncryptionManager(store: store)
+        let manager = BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true)
         _ = try manager.enable(repository: repository)
         store.key = BackupCrypto.random(32)
         XCTAssertNil(try manager.keys(repositoryRoot: repository.root))

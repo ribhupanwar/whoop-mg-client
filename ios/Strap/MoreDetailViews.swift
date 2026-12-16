@@ -678,7 +678,10 @@ struct DataManagementView: View {
                 } catch { restoreStatus = error.localizedDescription }
                 restorePreview = nil
             }
-            Button("Cancel", role: .cancel) { restorePreview = nil }
+            Button("Cancel", role: .cancel) {
+                if let preview = restorePreview { StrapBackup.discard(preview) }
+                restorePreview = nil
+            }
         } message: { Text(restorePreview?.description ?? "") }
     }
 

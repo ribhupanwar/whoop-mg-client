@@ -271,6 +271,13 @@ enum StrapBackup {
             throw error
         }
     }
+    /// Removes the temporary tree of a preview the person declined. Never touches
+    /// folders this module did not create, and is harmless after a successful stage.
+    static func discard(_ preview: Preview) {
+        guard preview.isDisposable else { return }
+        try? FileManager.default.removeItem(at: preview.folder)
+    }
+
     private static func sameVolume(_ a: URL, _ b: URL) throws -> Bool {
         let keys: Set<URLResourceKey> = [.volumeIdentifierKey]
         guard let x = try a.resourceValues(forKeys: keys).volumeIdentifier as? NSObject,

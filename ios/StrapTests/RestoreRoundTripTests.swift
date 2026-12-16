@@ -302,7 +302,7 @@ final class RestoreRoundTripTests: XCTestCase {
         let directory = support.appendingPathComponent("daily-backups")
         let store = InMemoryBackupKeyStore()
         let plain = DailyLocalBackup.repository(in: directory, keyStore: store)
-        let recovery = try BackupEncryptionManager(store: store).enable(repository: plain)
+        let recovery = try BackupEncryptionManager(store: store, recoveryWorkflowAvailable: true).enable(repository: plain)
         let repository = DailyLocalBackup.repository(in: directory, keyStore: store)
         XCTAssertNotNil(repository.keys)
         try publish(f, repository: repository, now: Date())

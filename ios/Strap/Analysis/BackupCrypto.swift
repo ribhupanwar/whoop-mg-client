@@ -232,7 +232,15 @@ struct KeychainBackupKeyStore: BackupKeyStoring {
 // MARK: - Manager
 
 /// Encryption state is "enabled" exactly when the repository holds a key envelope.
+///
+/// Encryption is never activated automatically and `enable` is refused until a
+/// workflow exists that (1) shows the recovery key, (2) makes the person confirm
+/// they recorded it, and (3) accepts it again on restore. Until that ships,
+/// `recoveryWorkflowShipped` stays false, so no envelope can be created and every
+/// backup remains in the compatible unencrypted format. Flip it only together with
+/// that workflow; tests opt in explicitly through `recoveryWorkflowAvailable`.
 struct BackupEncryptionManager {
+    static let recoveryWorkflowShipped = false
     struct Envelope: Codable, Equatable {
         let version: Int
         let keyID: String
@@ -241,6 +249,7 @@ struct BackupEncryptionManager {
     }
 
     let store: BackupKeyStoring
+    var recoveryWorkflowAvailable = BackupEncryptionManager.recoveryWorkflowShipped
 
     static func envelopeURL(_ root: URL) -> URL {
         root.appendingPathComponent("keys", isDirectory: true).appendingPathComponent("key-envelope.json")
@@ -250,7 +259,7 @@ struct BackupEncryptionManager {
         FileManager.default.fileExists(atPath: Self.envelopeURL(root).path)
     }
 
-    func envelope(repositoryRoot root: URL) throws -> Envelope? {
+    func loadEnvelope(repositoryRoot root: URL) throws -> Envelope? {
         guard isEnabled(repositoryRoot: root) else { return nil }
         let envelope = try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: Self.envelopeURL(root)))
         guard envelope.version == 1 else { throw ChunkedBackupRepository.Failure(message: "Unsupported backup key envelope.") }
@@ -267,6 +276,10 @@ struct BackupEncryptionManager {
     /// envelope durably, and returns the recovery key to show exactly once.
     /// Refuses to replace a key that existing encrypted backups depend on.
     func enable(repository: ChunkedBackupRepository) throws -> String {
+        guard recoveryWorkflowAvailable else {
+            throw ChunkedBackupRepository.Failure(
+                message: "Backup encryption is not available until the recovery-key workflow is released.")
+        }
         let root = repository.root
         if isEnabled(repositoryRoot: root) {
             let stale = (try? store.masterKey()) == nil && !repository.hasEncryptedSnapshots()
@@ -290,7 +303,7 @@ struct BackupEncryptionManager {
     /// Keys for this repository from the Keychain, or nil when encryption is not
     /// enabled or the Keychain has no key (reinstall / new phone → use `recover`).
     func keys(repositoryRoot root: URL) throws -> BackupKeys? {
-        guard let envelope = try envelope(repositoryRoot: root),
+        guard let envelope = try loadEnvelope(repositoryRoot: root),
               let master = try store.masterKey() else { return nil }
         let keys = try BackupKeys(master: master)
         guard keys.keyID == envelope.keyID else { return nil }   // Keychain holds a different repository's key.
@@ -299,7 +312,7 @@ struct BackupEncryptionManager {
 
     /// Unwraps the repository key with the recovery key and restores it to the Keychain.
     func recover(repositoryRoot root: URL, recoveryKey text: String) throws -> BackupKeys {
-        guard let envelope = try envelope(repositoryRoot: root) else {
+        guard let envelope = try loadEnvelope(repositoryRoot: root) else {
             throw ChunkedBackupRepository.Failure(message: "This backup is not encrypted.")
         }
         let recovery = try BackupRecoveryKey(parsing: text)
