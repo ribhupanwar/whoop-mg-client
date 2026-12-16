@@ -4,10 +4,12 @@ import math
 import struct
 import unittest
 
+from whoop.accuracy.quality import SensorQualityMonitor
 from whoop.firmware_telemetry import analyze_window
 from whoop.records import (
     RecordHeader,
     V18Sample,
+    V22ResearchRecord,
     V22Tag6WireFields,
     decode_v18,
 )
@@ -154,6 +156,30 @@ class TestFirmwareMotionTelemetry(unittest.TestCase):
         self.assertAlmostEqual(summary.optical.median_psnr_a, 16.0, places=4)
         self.assertEqual(summary.optical.nonzero_spectral_peak_seconds, 2)
         self.assertAlmostEqual(summary.optical.median_spectral_peak_cpm, 110.0 * 0.732421875, places=4)
+
+    def test_v22_tag5_dedup_tag8_opacity_and_sensor_quality_monitor_integration(self):
+        hdr = RecordHeader(version=22, flags=0x80, record_index=1, unix=500, subsec_q15=0)
+        tag5_body = bytearray(163)
+        tag5_body[0] = 5
+        tag5_body[1] = 0
+        tag5 = V22ResearchRecord(header=hdr, tag=5, raw_body=bytes(tag5_body))
+        tag8_body = bytearray(163)
+        tag8_body[0] = 8
+        tag8 = V22ResearchRecord(header=hdr, tag=8, raw_body=bytes(tag8_body))
+        self.assertTrue(tag5.is_optical_ring_copy_of_r26)
+        self.assertTrue(tag8.is_unsupported_opaque_tag8)
+
+        samples = [
+            _v18_sample(1_000 + i, gx=0.0, gy=0.0, steps=i, sw_override=(0x10 if i < 10 else 0), spectral_bin=110, status0=(0x1000 if i == 0 else 0))
+            for i in range(65)
+        ]
+        report = SensorQualityMonitor().assess_samples(samples)
+        self.assertEqual(report.optical_quality_median, 210.0)
+        self.assertEqual(report.optical_saturated_count, 1)
+        self.assertEqual(report.sw_step_override_count, 10)
+        self.assertAlmostEqual(report.spectral_peak_cpm_median, round(110.0 * 0.732421875, 2), places=2)
+        self.assertEqual(report.respiratory_eligible_seconds, 65)
+        self.assertTrue(any("Optical saturation" in msg for msg in report.issues))
 
 
 if __name__ == "__main__":

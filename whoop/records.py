@@ -1280,6 +1280,11 @@ class V22Tag6WireFields:
         )
 
     @property
+    def axis_zero_crossings(self) -> tuple[int, int, int]:
+        """X/Y/Z sign-change zero-crossings around window mean (0x000b1b04..0x000b1b50)."""
+        return self.axis_activity_counters_raw
+
+    @property
     def dynamic_accel_peak_jerk_g(self) -> float | None:
         """Max adjacent 25 Hz sample-to-sample magnitude delta |mag[i] - mag[i-1]| in g."""
         axes = self.acceleration_g
@@ -1317,6 +1322,16 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def is_optical_ring_copy_of_r26(self) -> bool:
+        """True for R22 Tag-5 copies of the 72B PIP ring buffer shared with R26."""
+        return self.tag == 5 and len(self.raw_body) == 163 and self.raw_body[1] == 0
+
+    @property
+    def is_unsupported_opaque_tag8(self) -> bool:
+        """Tag 8 has no wire body serializer in Maverick 50.41.1.0; keep opaque."""
+        return self.tag == 8
 
     @property
     def tag3_firmware_layout(self) -> V22Tag3FirmwareLayout | None:

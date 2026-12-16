@@ -62,6 +62,53 @@ enum FirmwareMotionTelemetry {
         let motion: MotionIntensityFallbackSummary
     }
 
+    enum MotionSourceProvenance: String, Codable, Equatable {
+        case r21Primary = "r21_primary_100hz"
+        case r22Tag6Fallback = "r22_tag6_25hz_fallback"
+        case unavailable = "unavailable"
+    }
+
+    struct MotionSourceSelection: Codable, Equatable {
+        let provenance: MotionSourceProvenance
+        let r21Seconds: Int
+        let r22Tag6Seconds: Int
+        let r22Tag5DuplicateSuppressedCount: Int
+        let selectedMeanMovementG: Double?
+    }
+
+    struct ShadowVitalQualityEvidence: Codable, Equatable {
+        let respiratoryEligibleSeconds: Int
+        let spo2CandidateReadings: Int
+        let spo2SaturatedCount: Int
+        let spo2DiagnosticCount: Int
+    }
+
+    static func shadowVitalQuality(_ samples: [V18Sample]) -> ShadowVitalQualityEvidence {
+        let ordered = canonicalByUnix(samples)
+        var respEligible = 0
+        var spo2Readings = 0
+        var spo2Sat = 0
+        var spo2Diag = 0
+        for s in ordered {
+            if s.wearing, (35...120).contains(s.heartRate),
+               let g = s.dynamicAccelG, g.isFinite, g >= 0, g <= 0.06 {
+                respEligible += 1
+            }
+            switch s.spo2CandidateKind {
+            case .pct: spo2Readings += 1
+            case .saturated: spo2Sat += 1
+            case .diagnostic: spo2Diag += 1
+            case .absent: break
+            }
+        }
+        return ShadowVitalQualityEvidence(
+            respiratoryEligibleSeconds: respEligible,
+            spo2CandidateReadings: spo2Readings,
+            spo2SaturatedCount: spo2Sat,
+            spo2DiagnosticCount: spo2Diag
+        )
+    }
+
     private static func percentile(_ sorted: [Double], _ q: Double) -> Double? {
         guard !sorted.isEmpty else { return nil }
         if sorted.count == 1 { return sorted[0] }

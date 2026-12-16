@@ -134,6 +134,15 @@ struct Gen5V22Record: Equatable {
             return (mean(axes[0]), mean(axes[1]), mean(axes[2]))
         }
 
+        /// Firmware 0x000b1b04..0x000b1b50 stores X/Y/Z sign-change zero-crossings
+        /// around the 25-sample window mean at rawBody[155..157].
+        var axisZeroCrossings: (x: Int, y: Int, z: Int)? {
+            guard axisActivityCountersRaw.count == 3 else { return nil }
+            return (Int(axisActivityCountersRaw[0]),
+                    Int(axisActivityCountersRaw[1]),
+                    Int(axisActivityCountersRaw[2]))
+        }
+
         /// Peak adjacent sample-to-sample magnitude delta |mag[i] - mag[i-1]| in g.
         var dynamicAccelPeakJerkG: Double? {
             let axes = accelerationG
@@ -328,4 +337,14 @@ struct Gen5V22Record: Equatable {
             rawBody: Array(bytes[tagOffset..<innerLength])
         )
     }
+
+    /// True when this R22 record is Tag 5 (0x000b19fa PIP ring copy of the same
+    /// 72-byte buffer emitted natively by R26 0x0009879e). Consumers must suppress
+    /// duplicate optical attribution when R26 covers that epoch/second.
+    var isOpticalRingCopyOfR26: Bool { tag == 5 && rawBody.count == 163 && rawBody[1] == 0 }
+
+    /// Maverick 50.41.1.0 enables the R22 v8 packet emitter via `enable_r22_v8_packets`,
+    /// while 0x000b17ec..0x000b1be4 writes only body tags 1..6 and 9 (with saturating
+    /// uint8 queue counters in 0x000b1bec). Any hypothetical tag == 8 body stays opaque.
+    var isUnsupportedOpaqueTag8: Bool { tag == 8 }
 }

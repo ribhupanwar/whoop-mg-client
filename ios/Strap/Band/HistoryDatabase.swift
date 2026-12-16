@@ -125,6 +125,9 @@ final class HistoryDatabase {
                 // atomically alongside raw revision_evidence so full-night Sleep Staging, Activity,
                 // and SpO2 quality gates consume V21 across full 72h windows on relaunch.
                 try execute("CREATE TABLE IF NOT EXISTS imu_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
+                // Bounded per-second R22 Tag-6 fallback, Tag-5/R26 dedup, and Tag-9/8 status
+                // derived incrementally alongside revision_evidence without duplicating raw frames.
+                try execute("CREATE TABLE IF NOT EXISTS firmware_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -1794,6 +1797,10 @@ final class HistoryDatabase {
                let summary = PhysiologicalFeatureProvider.V21SecondSummary.from(frame: b) {
                 try upsertIMUSecondSummary(source: source, summary: summary)
             }
+            if !isCrossTransportEquivalent && rowChanges > 0 && revision == 22,
+               let v22 = Gen5V22Record.decode(b) {
+                try upsertFirmwareSecondSummary(source: source, record: v22)
+            }
         }
         return outcome
     }
@@ -1931,6 +1938,80 @@ final class HistoryDatabase {
             var decoded = try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
                 from: blob(st, column: 0))
             decoded.hasConflictingFrames = decoded.hasConflictingFrames || sqlite3_column_int(st, 1) != 0
+            rows.append(decoded)
+        }
+        rows.reverse()
+        return rows
+    }
+
+    struct FirmwareSecondSummary: Codable, Equatable {
+        let unix: Int
+        let tag: UInt8
+        var hasTag6Accel: Bool = false
+        var tag6PeakJerkG: Double? = nil
+        var tag6MeanGravityG: [Double]? = nil
+        var tag6AxisZeroCrossings: [Int]? = nil
+        var isOpticalRingCopyOfR26: Bool = false
+        var isUnsupportedOpaqueTag8: Bool = false
+        var queuedOpticalChannel: UInt8? = nil
+    }
+
+    private func upsertFirmwareSecondSummary(source: String, record: Gen5V22Record) throws {
+        let tag6 = record.tag6WireFields
+        let summary = FirmwareSecondSummary(
+            unix: Int(record.header.unix),
+            tag: record.tag,
+            hasTag6Accel: tag6 != nil,
+            tag6PeakJerkG: tag6?.dynamicAccelPeakJerkG,
+            tag6MeanGravityG: tag6?.meanGravityG.map { [$0.x, $0.y, $0.z] },
+            tag6AxisZeroCrossings: tag6?.axisZeroCrossings.map { [$0.x, $0.y, $0.z] },
+            isOpticalRingCopyOfR26: record.isOpticalRingCopyOfR26,
+            isUnsupportedOpaqueTag8: record.isUnsupportedOpaqueTag8,
+            queuedOpticalChannel: record.queuedOptical?.channel
+        )
+        let encoded = try encoder.encode(summary)
+        let st = try prepare("INSERT OR REPLACE INTO firmware_second_summary (source, unix, payload) VALUES (?, ?, ?)")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, Int64(summary.unix)) == SQLITE_OK else { throw failure() }
+        let bindStatus = encoded.withUnsafeBytes {
+            sqlite3_bind_blob(st, 3, $0.baseAddress, Int32(encoded.count), transient)
+        }
+        guard bindStatus == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+    }
+
+    func queryFirmwareSecondSummaries(
+        source: String,
+        maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
+        limit: Int = 259_200
+    ) throws -> [FirmwareSecondSummary] {
+        guard !source.isEmpty else { return [] }
+        let cappedLimit = max(1, min(limit, 259_200))
+        let latestSt = try prepare("SELECT MAX(unix) FROM firmware_second_summary WHERE source = ?")
+        defer { sqlite3_finalize(latestSt) }
+        guard sqlite3_bind_text(latestSt, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_step(latestSt) == SQLITE_ROW else { return [] }
+        guard sqlite3_column_type(latestSt, 0) != SQLITE_NULL else { return [] }
+        let latest = sqlite3_column_int64(latestSt, 0)
+        let age = Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds)))
+        let cutoff = max(0, latest - age)
+
+        let st = try prepare("""
+            SELECT payload FROM firmware_second_summary
+            WHERE source = ? AND unix BETWEEN ? AND ?
+            ORDER BY unix DESC LIMIT ?
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
+        var rows: [FirmwareSecondSummary] = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            let decoded = try decoder.decode(FirmwareSecondSummary.self, from: blob(st, column: 0))
             rows.append(decoded)
         }
         rows.reverse()

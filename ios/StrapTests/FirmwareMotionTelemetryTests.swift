@@ -113,4 +113,111 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
         XCTAssertEqual(summary.optical.nonzeroSpectralPeakSeconds, 2)
         XCTAssertEqual(try XCTUnwrap(summary.optical.medianSpectralPeakCPM), 110.0 * 0.732421875, accuracy: 1e-4)
     }
+
+    func testR22Tag5DedupTag8OpacityAndDataQualityIntegration() throws {
+        let header = BandRecordHeader(version: 22, flags: 0x80, recordIndex: 1, unix: 500, subsecQ15: 0)
+        var tag5Body = [UInt8](repeating: 0, count: 163)
+        tag5Body[0] = 5
+        tag5Body[1] = 0
+        let tag5 = Gen5V22Record(header: header, tag: 5, rawBody: tag5Body)
+        var tag8Body = [UInt8](repeating: 0, count: 163)
+        tag8Body[0] = 8
+        let tag8 = Gen5V22Record(header: header, tag: 8, rawBody: tag8Body)
+        XCTAssertTrue(tag5.isOpticalRingCopyOfR26)
+        XCTAssertTrue(tag8.isUnsupportedOpaqueTag8)
+
+        let xs = [Int16](repeating: 0, count: 25)
+        let ys = [Int16](repeating: 0, count: 25)
+        let zs = (0..<25).map { $0 % 2 == 0 ? Int16(4096) : Int16(5120) }
+        let tag6 = Gen5V22Record.Tag6WireFields(
+            prefixHalfwordRaw: 0, prefixByteRaw: 0,
+            accelerationAxesRaw: [xs, ys, zs],
+            axisActivityCountersRaw: [1, 2, 24],
+            suffixByteRaw: 0, suffixHalfwordRaw: 0, opaqueTail: [0, 0]
+        )
+        let zc = try XCTUnwrap(tag6.axisZeroCrossings)
+        XCTAssertEqual(zc.z, 24)
+    }
+
+    func testHistoryDatabasePersistsAndQueriesFirmwareSecondSummary() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: dbURL)
+
+        var inner = [UInt8](repeating: 0, count: 176)
+        inner[0] = 0x2F
+        inner[1] = 22
+        inner[7] = 0xE8; inner[8] = 0x03  // unix = 1000
+        inner[13] = 6  // tag 6
+        inner[14] = 0  // sub 0
+        // Set first Z sample at offset 13+105 = 118 to 4096 and second to 5120
+        inner[118] = 0x00; inner[119] = 0x10
+        inner[120] = 0x00; inner[121] = 0x14
+        inner[13 + 157] = 19  // Z axis zero crossing counter
+        _ = try db.commitRevisionEvidence(source: "band-test", frames: [inner])
+        let summaries = try db.queryFirmwareSecondSummaries(source: "band-test")
+        XCTAssertEqual(summaries.count, 1)
+        XCTAssertTrue(summaries[0].hasTag6Accel)
+        XCTAssertEqual(summaries[0].tag6AxisZeroCrossings?.last, 19)
+    }
+
+    func testActivityFeatureQuerySelectsR22FallbackAndDataQualitySurfacesTelemetry() {
+        let rows = [
+            sample(100, gx: 0.0, gy: 0.0, steps: 10, gait: 1, swOverride: 0, spectralBin: 100),
+            sample(101, gx: 0.0, gy: 0.0, steps: 20, gait: 1, swOverride: 0x10, spectralBin: 120),
+        ]
+        var inner = [UInt8](repeating: 0, count: 176)
+        inner[0] = 0x2F; inner[1] = 22
+        inner[7] = 100; inner[13] = 6; inner[14] = 0
+        inner[13 + 105] = 0x00; inner[13 + 106] = 0x10  // Z=4096
+        inner[13 + 107] = 0x00; inner[13 + 108] = 0x14  // Z=5120
+        let tag6Rec = Gen5V22Record.decode(inner)!
+        let snapshot = PhysiologicalFeatureProvider.Snapshot(
+            deviceID: "band-test",
+            archiveRevision: 1,
+            hydrationGeneration: 1,
+            builtAtUnix: 200,
+            clockReliable: true,
+            droppedImplausibleClockRecords: 0,
+            v18ByUnix: Dictionary(uniqueKeysWithValues: rows.map { ($0.unix, $0) }),
+            imuByUnix: [:],
+            v20ByUnix: [:],
+            v22ByUnix: [100: PhysiologicalFeatureProvider.V22SecondSummary(
+                unix: 100, tag: 6, hasKnownLayout: true, hasOpticalWindow: false,
+                ambiguousOpticalWindows: 0, accelCenteredRMSG: tag6Rec.tag6WireFields?.dynamicAccelPeakJerkG,
+                motionDeltaRaw: nil, channelStateRaw: nil, primaryFlagsRaw: nil
+            )],
+            v26ByUnix: [:],
+            ecgByUnix: [:],
+            v20RespiratoryBursts: [],
+            v26RespiratoryBursts: []
+        )
+        let activity = ActivitySession(
+            startUnix: 100, endUnix: 101, kind: "walk", steps: 10, meanHR: 62, walkTicks: 2, runTicks: 0
+        )
+        let query = snapshot.queryActivity(expectedDeviceID: "band-test", session: activity)
+        XCTAssertEqual(query.motionSourceProvenance, .r22Tag6Fallback)
+        XCTAssertNotNil(query.selectedMovementG)
+        XCTAssertNotNil(query.softwareMLPStepOverrideFraction)
+        XCTAssertNotNil(query.spectralHarmonicMedianCPM)
+
+        let captureSummary = CaptureSummary(
+            sampleCount: 2, wearingCount: 2, firstUnix: 100, lastUnix: 101, spanSeconds: 2,
+            lastHeartRate: 62, heartRateMin: 62, heartRateMax: 62, heartRateMean: 62,
+            heartRateSeries: [62], restingHeartRate: nil,
+            hrv: .empty, hrvWindowSeconds: 0,
+            respiration: RespRate(breathsPerMinute: nil, reason: "insufficient", beats: 2, windows: 0),
+            spo2: Spo2Summary(pct: nil, readings: 0, saturated: 0, diagnostic: 0, reason: nil),
+            sleepPeriods: [], sleepStaging: nil, activities: [], awakeStress: nil, outsideWorkoutStress: nil,
+            stressSeries: nil, stressEngineV2: nil,
+            skinTempMean: nil, skinTempMin: nil, skinTempMax: nil, motionMeanG: nil, steps: 10, strain: 0
+        )
+        let qualityItems = DataQuality.inspect(captureSummary, snapshot: snapshot)
+        XCTAssertTrue(qualityItems.contains { $0.name == "Motion source provenance" })
+        XCTAssertTrue(qualityItems.contains { $0.name == "PPG harmonic reference (inner[97])" })
+        XCTAssertTrue(qualityItems.contains { $0.name.contains("Respiration") })
+        XCTAssertTrue(qualityItems.contains { $0.name.contains("SpO₂") })
+    }
 }

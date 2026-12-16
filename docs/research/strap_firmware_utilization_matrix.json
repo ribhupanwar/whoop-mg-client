@@ -8,9 +8,9 @@
   },
   "summary": {
     "total_entries": 20,
-    "consumed_production": 7,
-    "decoded_partial_or_research_only": 8,
-    "undecoded_or_untransmitted": 5
+    "consumed_production": 13,
+    "decoded_partial_or_research_only": 4,
+    "undecoded_or_untransmitted": 3
   },
   "entries": [
     {
@@ -45,33 +45,33 @@
       "python_decoder": "whoop/records.py:V18Sample.gravity_g",
       "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.gravityXG/YG/ZG",
       "persistence": "history.sqlite:history_sample (JSON gravityXG/YG/ZG)",
-      "consumers": ["whoop/health.py (_run_is_deeply_quiescent)", "ios/Strap/Analysis/HistoryAnalysisCache.swift (hash only)"],
+      "consumers": ["whoop/health.py (_run_is_deeply_quiescent)", "whoop/firmware_telemetry.py", "ios/Strap/Analysis/FirmwareMotionTelemetry.swift", "ios/Strap/Analysis/PhysiologicalFeatureProvider.swift"],
       "validation_status": "verified_exact_lag0_20790s_0.0g_error",
-      "remaining_opportunity": "HIGH: Derive 5s orientation transitions (0x000b2574 thresholds) and stationary_flat gate across gap-free windows for activity vs rest/posture disambiguation."
+      "remaining_opportunity": "Integrated into FirmwareMotionTelemetry 5s orientation transitions & stationary flatness."
     },
     {
       "id": "r18_step_counter",
       "revision": "R18",
       "packet_field": "inner[49..50] u16 step_motion_counter",
       "firmware_producer": "ICM-45686 EDMP OR 0x000bc030 SW 51->32->32->1 MLP override",
-      "python_decoder": "whoop/records.py:V18Sample.step_motion_counter",
-      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.stepCounter",
-      "persistence": "history.sqlite:history_sample (JSON stepCounter)",
-      "consumers": ["whoop/activity.py", "ios/Strap/Analysis/Activities.swift", "ios/Strap/Analysis/DailyStepLedger.swift"],
+      "python_decoder": "whoop/records.py:V18Sample.step_motion_counter, step_source_provenance",
+      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.stepCounter, stepSourceProvenance",
+      "persistence": "history.sqlite:history_sample (JSON stepCounter, auxiliaryDiagnostics)",
+      "consumers": ["whoop/activity.py", "whoop/firmware_telemetry.py", "whoop/accuracy/quality.py", "ios/Strap/Analysis/Activities.swift", "ios/Strap/Analysis/DailyStepLedger.swift", "ios/Strap/Analysis/FirmwareMotionTelemetry.swift"],
       "validation_status": "verified_with_2.70pct_sw_override_rate_across_1577646_r18",
-      "remaining_opportunity": "MEDIUM: Surface inner[56]&0x10 alongside stepCounter so step provenance (HW EDMP vs SW MLP) is never conflated."
+      "remaining_opportunity": "Integrated: HW-EDMP vs SW-MLP step provenance surfaced across decoders, quality, and UI diagnostics."
     },
     {
       "id": "r18_sw_step_override_bit",
       "revision": "R18",
       "packet_field": "inner[56] bit 4 (0x10) sw_step_override",
       "firmware_producer": "0x000bc030 SW step selector MLP (ema 0.7 >= 0.24)",
-      "python_decoder": "whoop/records.py:V18Sample.auxiliary_diagnostic_bytes[8]",
-      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18AuxiliaryDiagnostics.stepOverrideCandidate",
+      "python_decoder": "whoop/records.py:V18Sample.step_source_provenance (auxiliary_byte 56)",
+      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.stepSourceProvenance",
       "persistence": "history.sqlite:history_sample (base64 auxiliaryDiagnostics)",
-      "consumers": ["ios/Strap/Analysis/NativeSensorSnapshot.swift (diagnostics only)", "whoop/research_firmware_motion_contract.py (adapter)"],
+      "consumers": ["whoop/firmware_telemetry.py", "whoop/accuracy/quality.py", "ios/Strap/Analysis/FirmwareMotionTelemetry.swift", "ios/Strap/Analysis/PhysiologicalFeatureProvider.swift", "ios/Strap/Analysis/DataQuality.swift"],
       "validation_status": "verified_42628_of_1577646_r18_frames_on_95D19041",
-      "remaining_opportunity": "MEDIUM: Propagate into PR #640 JOINT_DOMAIN research features to explain gait-0 vs nonzero-step transitions."
+      "remaining_opportunity": "Integrated across Python SensorQualityMonitor and Swift ActivityFeatureQuery / DataQuality."
     },
     {
       "id": "r18_step_cadence_edmp",
@@ -114,24 +114,24 @@
       "revision": "R18",
       "packet_field": "inner[32] u8 (full frame byte 40)",
       "firmware_producer": "0x000aeaec 29-tree ensemble -> 0x000ad668",
-      "python_decoder": "whoop/records.py:V18Sample.auxiliary_diagnostic_bytes[5] (unnamed)",
-      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18AuxiliaryDiagnostics.cardiacStatusRaw",
+      "python_decoder": "whoop/records.py:V18Sample.optical_quality_raw",
+      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.opticalQualityRaw",
       "persistence": "history.sqlite:history_sample (base64 auxiliaryDiagnostics)",
-      "consumers": ["ios/Strap/Analysis/PhysiologicalFeatureProvider.swift (opticalQuality)", "ios/Strap/Analysis/NativeSensorSnapshot.swift"],
-      "validation_status": "verified_byte32_disambiguated_from_frame32",
-      "remaining_opportunity": "MEDIUM: Expose named optical_quality property in Python V18Sample and use strictly for PPG confidence/motion-artifact gating."
+      "consumers": ["whoop/accuracy/quality.py (SensorQualityMonitor)", "ios/Strap/Analysis/DataQuality.swift", "ios/Strap/Analysis/FirmwareMotionTelemetry.swift", "ios/Strap/FirmwareImageLabView.swift"],
+      "validation_status": "verified_byte32_disambiguated_and_integrated",
+      "remaining_opportunity": "Integrated across Python/iOS decoders, SensorQualityMonitor, DataQuality, and Firmware Lab."
     },
     {
       "id": "r18_spectral_peak_inner97",
       "revision": "R18",
       "packet_field": "inner[97] u8 FFT bin index (0.732421875 cpm/bin, clamp [0, 255])",
       "firmware_producer": "0x000ae404 (250x 25 Hz -> 2048 RFFT) -> 0x000b4074 (21s median/rate-limit harmonic matcher) -> 0x000a8b24",
-      "python_decoder": "whoop/records.py:V18Sample.auxiliary_diagnostic_bytes[9] (raw byte only); research_firmware_motion_contract.py (decoded)",
-      "ios_decoder": "ios/Strap/Protocol/V18Record.swift (packed in auxiliaryDiagnostics bytes array at index 9; unnamed)",
-      "persistence": "history.sqlite:history_sample (base64 auxiliaryDiagnostics, null on legacy rows)",
-      "consumers": ["None in production Python or iOS Swift"],
-      "validation_status": "verified_exact_formula_and_1313_nonzero_in_20790_paired_r18_r21_s",
-      "remaining_opportunity": "HIGH (bounded <= 186.77 cpm): Periodic cadence signal on R18-only recordings; secondary to R21 100 Hz FFT when R21 is present."
+      "python_decoder": "whoop/records.py:V18Sample.spectral_peak_bin, spectral_peak_cpm",
+      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.spectralPeakBinRaw, spectralPeakCPM",
+      "persistence": "history.sqlite:history_sample (base64 auxiliaryDiagnostics)",
+      "consumers": ["whoop/firmware_telemetry.py", "whoop/accuracy/quality.py", "ios/Strap/Analysis/PhysiologicalFeatureProvider.swift (ActivityFeatureQuery)", "ios/Strap/Analysis/DataQuality.swift", "ios/Strap/FirmwareImageLabView.swift"],
+      "validation_status": "verified_exact_formula_and_integrated_as_ppg_harmonic_reference",
+      "remaining_opportunity": "Integrated as PPG motion-harmonic cadence reference (explicitly separated from rep counting)."
     },
     {
       "id": "r18_optical_stats_98_101",
@@ -160,26 +160,26 @@
     {
       "id": "r22_tag6_decimated_accel",
       "revision": "R22",
-      "packet_field": "tag 6 body[5..154] 25x3 i16 accel (25 Hz) + body[155..157] axis counters",
-      "firmware_producer": "0x000b1bec / 0x000987e0",
-      "python_decoder": "whoop/records.py:decode_v22 -> V22ResearchRecord.tag6_wire_fields",
-      "ios_decoder": "ios/Strap/Protocol/Gen5V22Record.swift -> Tag6WireFields",
-      "persistence": "history.sqlite:revision_evidence (if present)",
-      "consumers": ["ios/Strap/Analysis/Activities.swift (v22MovementG)", "ios/Strap/Analysis/HealthMonitor.swift (v22ByUnix)"],
-      "validation_status": "verified_pr627_and_phase2",
-      "remaining_opportunity": "MEDIUM: 25 Hz accel fallback when full R21 is disabled."
+      "packet_field": "tag 6 body[5..154] 25x3 i16 accel (25 Hz) + body[155..157] X/Y/Z zero-crossings",
+      "firmware_producer": "0x000b1a74 -> 0x000987e0",
+      "python_decoder": "whoop/records.py:decode_v22 -> V22Tag6WireFields.acceleration_g, axis_zero_crossings, dynamic_accel_peak_jerk_g",
+      "ios_decoder": "ios/Strap/Protocol/Gen5V22Record.swift -> Tag6WireFields.accelerationG, axisZeroCrossings, dynamicAccelPeakJerkG",
+      "persistence": "history.sqlite:revision_evidence (rev=22), firmware_second_summary",
+      "consumers": ["ios/Strap/Band/HistoryDatabase.swift (firmware_second_summary)", "ios/Strap/Analysis/PhysiologicalFeatureProvider.swift (R22 fallback in queryActivity)", "ios/Strap/FirmwareImageLabView.swift"],
+      "validation_status": "verified_pr627_and_tag6_fallback_integrated",
+      "remaining_opportunity": "Integrated as explicit fallback source (r22Tag6Fallback) when R21 100 Hz IMU is absent."
     },
     {
       "id": "r22_tag8_error_counters",
       "revision": "R22",
-      "packet_field": "tag 8 PCONF-gated error counters (enable_r22_v8_packets)",
-      "firmware_producer": "0x000b1bec (file 0x068bec)",
-      "python_decoder": "whoop/records.py:decode_v22 (raw tag bytes only)",
-      "ios_decoder": "ios/Strap/Protocol/Gen5V22Record.swift (unknown/raw tag)",
-      "persistence": "None dedicated",
-      "consumers": ["None"],
-      "validation_status": "firmware_verified_phase3",
-      "remaining_opportunity": "NONE (internal optical/motion saturation error diagnostics only)."
+      "packet_field": "enable_r22_v8_packets gates R22 v8 packet family; 0x000b1bec saturating queue counters <= 60 (dispatches Tag 9 / Tag 4)",
+      "firmware_producer": "0x000b1bec (file 0x068bec); no separate tag=8 body writer in 50.41.1.0",
+      "python_decoder": "whoop/records.py:V22ResearchRecord.is_unsupported_opaque_tag8",
+      "ios_decoder": "ios/Strap/Protocol/Gen5V22Record.swift -> isUnsupportedOpaqueTag8",
+      "persistence": "history.sqlite:firmware_second_summary (isUnsupportedOpaqueTag8 flag)",
+      "consumers": ["ios/Strap/FirmwareImageLabView.swift"],
+      "validation_status": "firmware_verified_50_41_disassembly",
+      "remaining_opportunity": "Complete: Tag-8 remains safely quarantined as opaque; Tag-5 PIP copies are deduplicated against R26."
     },
     {
       "id": "r22_tags_1_2_3_4_5_9",
