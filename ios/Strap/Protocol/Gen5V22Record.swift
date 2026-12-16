@@ -118,6 +118,43 @@ struct Gen5V22Record: Equatable {
 
         /// The inspected writer zero-extends an input byte. Diagnostic only.
         var suffixHighByteZero: Bool { suffixHalfwordRaw <= 0xFF }
+
+        /// 25 Hz 3-axis acceleration scaled at verified 1/4096 g/LSB.
+        var accelerationG: [[Double]] {
+            let scale = 1.0 / 4096.0
+            return accelerationAxesRaw.map { axis in axis.map { Double($0) * scale } }
+        }
+
+        var meanGravityG: (x: Double, y: Double, z: Double)? {
+            let axes = accelerationG
+            guard axes.count == 3, !axes[0].isEmpty, !axes[1].isEmpty, !axes[2].isEmpty else {
+                return nil
+            }
+            func mean(_ values: [Double]) -> Double { values.reduce(0, +) / Double(values.count) }
+            return (mean(axes[0]), mean(axes[1]), mean(axes[2]))
+        }
+
+        /// Peak adjacent sample-to-sample magnitude delta |mag[i] - mag[i-1]| in g.
+        var dynamicAccelPeakJerkG: Double? {
+            let axes = accelerationG
+            guard axes.count == 3, axes[0].count >= 2,
+                  axes[0].count == axes[1].count, axes[1].count == axes[2].count else {
+                return nil
+            }
+            var prevMag: Double? = nil
+            var peak: Double = 0
+            for idx in 0..<axes[0].count {
+                let x = axes[0][idx]
+                let y = axes[1][idx]
+                let z = axes[2][idx]
+                let mag = (x * x + y * y + z * z).squareRoot()
+                if let prev = prevMag {
+                    peak = max(peak, abs(mag - prev))
+                }
+                prevMag = mag
+            }
+            return peak
+        }
     }
 
     var tag6WireFields: Tag6WireFields? {

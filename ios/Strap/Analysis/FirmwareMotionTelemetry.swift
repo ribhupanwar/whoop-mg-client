@@ -1,0 +1,246 @@
+import Foundation
+
+/// Clean-room Maverick firmware telemetry aggregation across verified R18 and R22 fields.
+/// Aggregates 5s orientation transitions (0x000b2574), hardware EDMP vs software MLP step
+/// provenance (inner[56] & 0x10), optical quality/saturation, inner[97] PPG harmonic cadence,
+/// and R22 Tag-6 25 Hz acceleration fallback without altering Sleep V1, HRV, Recovery, Strain,
+/// BLE, temperature, or respiration paths.
+enum FirmwareMotionTelemetry {
+    static let orientDeltaXG = 0.20
+    static let orientDeltaYG = 0.12
+    static let stationaryFlatXG = 0.10
+    static let stationaryFlatYG = 0.50
+
+    struct OrientationAndStillnessSummary: Codable, Equatable {
+        let validGravitySeconds: Int
+        let stationaryFlatSeconds: Int
+        let stationaryFlatFraction: Double?
+        let evaluableFiveSecondPairs: Int
+        let orientationChange5sCount: Int
+        let orientationChange5sRate: Double?
+    }
+
+    struct StepProvenanceSummary: Codable, Equatable {
+        let totalStepDelta: Int
+        let hardwareEDMPStepDelta: Int
+        let softwareMLPOverrideStepDelta: Int
+        let hardwareEDMPSeconds: Int
+        let softwareMLPOverrideSeconds: Int
+        let unknownProvenanceSeconds: Int
+        let walkGaitSeconds: Int
+        let runGaitSeconds: Int
+        let medianEDMPCadenceRaw: Double?
+    }
+
+    struct OpticalAndSpectralQualitySummary: Codable, Equatable {
+        let opticalQualitySampleCount: Int
+        let medianOpticalQualityRaw: Double?
+        let saturatedSeconds: Int
+        let nonSaturatedSeconds: Int
+        let validPSNRASeconds: Int
+        let medianPSNRA: Double?
+        let validPSNRBSeconds: Int
+        let medianPSNRB: Double?
+        let nonzeroSpectralPeakSeconds: Int
+        let medianSpectralPeakCPM: Double?
+        let p90SpectralPeakCPM: Double?
+    }
+
+    struct MotionIntensityFallbackSummary: Codable, Equatable {
+        let r18AccelSeconds: Int
+        let medianPeakJerkG: Double?
+        let p95PeakJerkG: Double?
+        let r22Tag6Count: Int
+        let r22Tag6MedianPeakJerkG: Double?
+    }
+
+    struct Summary: Codable, Equatable {
+        let uniqueSeconds: Int
+        let orientation: OrientationAndStillnessSummary
+        let steps: StepProvenanceSummary
+        let optical: OpticalAndSpectralQualitySummary
+        let motion: MotionIntensityFallbackSummary
+    }
+
+    private static func percentile(_ sorted: [Double], _ q: Double) -> Double? {
+        guard !sorted.isEmpty else { return nil }
+        if sorted.count == 1 { return sorted[0] }
+        let clamped = min(max(q, 0.0), 1.0)
+        let pos = clamped * Double(sorted.count - 1)
+        let lo = Int(floor(pos))
+        let hi = min(sorted.count - 1, lo + 1)
+        let frac = pos - Double(lo)
+        return sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    }
+
+    private static func canonicalByUnix(_ samples: [V18Sample]) -> [V18Sample] {
+        var dedup: [Int: V18Sample] = [:]
+        dedup.reserveCapacity(samples.count)
+        for sample in samples {
+            let unix = Int(sample.header.unix)
+            if let existing = dedup[unix] {
+                if sample.header.recordIndex >= existing.header.recordIndex {
+                    dedup[unix] = sample
+                }
+            } else {
+                dedup[unix] = sample
+            }
+        }
+        return dedup.keys.sorted().compactMap { dedup[$0] }
+    }
+
+    static func evaluateOrientationAndStillness(_ ordered: [V18Sample]) -> OrientationAndStillnessSummary {
+        var byUnixGravity: [Int: (x: Double, y: Double, z: Double)] = [:]
+        var flatCount = 0
+
+        for sample in ordered {
+            guard let gx = sample.gravityXG, gx.isFinite,
+                  let gy = sample.gravityYG, gy.isFinite,
+                  let gz = sample.gravityZG, gz.isFinite else {
+                continue
+            }
+            let unix = Int(sample.header.unix)
+            byUnixGravity[unix] = (gx, gy, gz)
+            if abs(gx) < stationaryFlatXG && abs(gy) < stationaryFlatYG {
+                flatCount += 1
+            }
+        }
+
+        var evaluable = 0
+        var changes = 0
+        for (unix, cur) in byUnixGravity {
+            guard (1...5).allSatisfy({ byUnixGravity[unix - $0] != nil }),
+                  let prev5 = byUnixGravity[unix - 5] else {
+                continue
+            }
+            evaluable += 1
+            if abs(cur.x - prev5.x) >= orientDeltaXG || abs(cur.y - prev5.y) >= orientDeltaYG {
+                changes += 1
+            }
+        }
+
+        let validN = byUnixGravity.count
+        return OrientationAndStillnessSummary(
+            validGravitySeconds: validN,
+            stationaryFlatSeconds: flatCount,
+            stationaryFlatFraction: validN > 0 ? Double(flatCount) / Double(validN) : nil,
+            evaluableFiveSecondPairs: evaluable,
+            orientationChange5sCount: changes,
+            orientationChange5sRate: evaluable > 0 ? Double(changes) / Double(evaluable) : nil
+        )
+    }
+
+    static func summarizeStepProvenance(_ ordered: [V18Sample]) -> StepProvenanceSummary {
+        var totalDelta = 0
+        var hwDelta = 0
+        var swDelta = 0
+        var hwSeconds = 0
+        var swSeconds = 0
+        var unknownSeconds = 0
+        var walkTicks = 0
+        var runTicks = 0
+        var cadences: [Double] = []
+        var prevStep: Int? = nil
+
+        for sample in ordered {
+            let provenance = sample.stepSourceProvenance
+            switch provenance {
+            case .hardwareEDMP: hwSeconds += 1
+            case .softwareMLP: swSeconds += 1
+            case .unknown: unknownSeconds += 1
+            }
+
+            if sample.activityClass == 1 { walkTicks += 1 }
+            else if sample.activityClass == 2 { runTicks += 1 }
+
+            if let cadence = sample.stepCadence, cadence > 0, cadence < 255 {
+                cadences.append(Double(cadence))
+            }
+
+            if let curStep = sample.stepCounter, curStep >= 0 {
+                if let prev = prevStep {
+                    let delta = curStep >= prev ? (curStep - prev) : curStep
+                    totalDelta += delta
+                    switch provenance {
+                    case .hardwareEDMP: hwDelta += delta
+                    case .softwareMLP: swDelta += delta
+                    case .unknown: break
+                    }
+                }
+                prevStep = curStep
+            }
+        }
+
+        return StepProvenanceSummary(
+            totalStepDelta: totalDelta,
+            hardwareEDMPStepDelta: hwDelta,
+            softwareMLPOverrideStepDelta: swDelta,
+            hardwareEDMPSeconds: hwSeconds,
+            softwareMLPOverrideSeconds: swSeconds,
+            unknownProvenanceSeconds: unknownSeconds,
+            walkGaitSeconds: walkTicks,
+            runGaitSeconds: runTicks,
+            medianEDMPCadenceRaw: cadences.isEmpty ? nil : Stats.median(cadences)
+        )
+    }
+
+    static func summarizeOpticalAndSpectralQuality(_ ordered: [V18Sample]) -> OpticalAndSpectralQualitySummary {
+        var qualities: [Double] = []
+        var sat = 0
+        var nonSat = 0
+        var psnrA: [Double] = []
+        var psnrB: [Double] = []
+        var spectral: [Double] = []
+
+        for sample in ordered {
+            if let q = sample.opticalQualityRaw { qualities.append(Double(q)) }
+            if let isSat = sample.opticalSaturated {
+                if isSat { sat += 1 } else { nonSat += 1 }
+            }
+            if let a = sample.availablePSNRA { psnrA.append(Double(a)) }
+            if let b = sample.availablePSNRB { psnrB.append(Double(b)) }
+            if let cpm = sample.spectralPeakCPM, cpm > 0 { spectral.append(cpm) }
+        }
+
+        let spectralSorted = spectral.sorted()
+        return OpticalAndSpectralQualitySummary(
+            opticalQualitySampleCount: qualities.count,
+            medianOpticalQualityRaw: qualities.isEmpty ? nil : Stats.median(qualities),
+            saturatedSeconds: sat,
+            nonSaturatedSeconds: nonSat,
+            validPSNRASeconds: psnrA.count,
+            medianPSNRA: psnrA.isEmpty ? nil : Stats.median(psnrA),
+            validPSNRBSeconds: psnrB.count,
+            medianPSNRB: psnrB.isEmpty ? nil : Stats.median(psnrB),
+            nonzeroSpectralPeakSeconds: spectralSorted.count,
+            medianSpectralPeakCPM: spectralSorted.isEmpty ? nil : Stats.median(spectralSorted),
+            p90SpectralPeakCPM: percentile(spectralSorted, 0.90)
+        )
+    }
+
+    static func analyze(
+        _ samples: [V18Sample],
+        tag6Records: [Gen5V22Record.Tag6WireFields] = []
+    ) -> Summary {
+        let ordered = canonicalByUnix(samples)
+        let accels = ordered.compactMap { s -> Double? in
+            guard let g = s.dynamicAccelG, g.isFinite, g >= 0 else { return nil }
+            return g
+        }.sorted()
+        let tag6Jerks = tag6Records.compactMap { $0.dynamicAccelPeakJerkG }.filter { $0.isFinite }.sorted()
+
+        return Summary(
+            uniqueSeconds: ordered.count,
+            orientation: evaluateOrientationAndStillness(ordered),
+            steps: summarizeStepProvenance(ordered),
+            optical: summarizeOpticalAndSpectralQuality(ordered),
+            motion: MotionIntensityFallbackSummary(
+                r18AccelSeconds: accels.count,
+                medianPeakJerkG: accels.isEmpty ? nil : Stats.median(accels),
+                p95PeakJerkG: percentile(accels, 0.95),
+                r22Tag6Count: tag6Records.count,
+                r22Tag6MedianPeakJerkG: tag6Jerks.isEmpty ? nil : Stats.median(tag6Jerks)
+            )
+        )
+    }
+}
