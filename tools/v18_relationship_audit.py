@@ -22,6 +22,24 @@ sys.path.insert(0, str(ROOT))
 
 from whoop import compact_capture
 from whoop.framing import FrameReassembler, GEN5_PROFILE
+from whoop.v18_spectral_reference import count_v18_spectral_source
+from whoop.v18_spectral_fit_evidence import count_r28_candidate, count_v18_spectral_fit
+from whoop.reference_motion_source import count_reference_motion_source
+from whoop.reference_record_layout import count_reference_record_layout, reference_layout_metadata
+from whoop.reference_ipa_revision_groups import count_ipa_revision_group, ipa_revision_group_metadata
+from whoop.reference_ipa_packet_registry import (
+    count_ipa_legacy_type, ipa_legacy_type_metadata,
+    count_ipa_extended_type, ipa_extended_type_metadata,
+)
+from whoop.reference_ipa_imu_layout import count_reference_imu_shape, ipa_imu_layout_metadata
+from whoop.reference_ipa_realtime_steps import count_realtime_steps_shape, realtime_steps_metadata
+from whoop.reference_ipa_sensor_dispatch import count_reference_sensor_dispatch, sensor_dispatch_metadata
+from whoop.reference_config_summary import (
+    count_reference_config_summary, reference_config_summary_metadata,
+)
+from whoop.reference_spectral_frequency import (
+    count_reference_spectral_gait, reference_grid_metadata,
+)
 from whoop.accuracy.v18_writer_evidence import SOURCE_IMAGE_SHA256, accumulate_writer_evidence
 
 # Full fixed-layout census; unlabelled bytes remain opaque.
@@ -68,6 +86,9 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
     if len(inner) != 112 or inner[:2] != b"\x2f\x12":
         return
     counts["v18_occurrences"] += 1
+    count_v18_spectral_source(inner, counts)
+    count_v18_spectral_fit(inner, counts)
+    count_reference_spectral_gait(inner, counts)
     accumulate_writer_evidence(inner, counts)
     for name, a, b in (
         ("b24_b28_bit6", (inner[24] >> 6) & 1, (inner[28] >> 6) & 1),
@@ -179,6 +200,16 @@ class MemberAudit:
             self.reassemblers[route] = FrameReassembler(GEN5_PROFILE)
         for inner in self.reassemblers[route].feed(payload):
             self.counts["wire_crc_verified"] += 1
+            count_r28_candidate(inner, self.counts)
+            count_reference_motion_source(inner, self.counts)
+            count_reference_record_layout(inner, self.counts)
+            count_ipa_revision_group(inner, self.counts)
+            count_ipa_legacy_type(inner, self.counts)
+            count_ipa_extended_type(inner, self.counts)
+            count_reference_imu_shape(inner, self.counts)
+            count_realtime_steps_shape(inner, self.counts)
+            count_reference_sensor_dispatch(inner, self.counts)
+            count_reference_config_summary(inner, self.counts)
             hs = decode_history_start_wire(inner)
             if hs is not None:
                 self.counts["history_start_wire_frames"] += 1
@@ -350,6 +381,15 @@ def audit_archive(path):
         "scope": "ZIP JSONL and compact members; verified wire occurrences only",
         "static_writer_reference": {"firmware": "50.41.1.0", "sha256": SOURCE_IMAGE_SHA256,
                                     "comparison_only": True, "record_provenance_verified": False},
+        "reference_spectral_grid": reference_grid_metadata(),
+        "reference_record_layout": reference_layout_metadata(),
+        "reference_ipa_revision_groups": ipa_revision_group_metadata(),
+        "reference_ipa_legacy_types": ipa_legacy_type_metadata(),
+        "reference_ipa_extended_types": ipa_extended_type_metadata(),
+        "reference_ipa_imu_layout": ipa_imu_layout_metadata(),
+        "reference_ipa_realtime_steps": realtime_steps_metadata(),
+        "reference_ipa_sensor_dispatch": sensor_dispatch_metadata(),
+        "reference_config_summary": reference_config_summary_metadata(),
         "totals": dict(totals),
         "firmware_marker_cohorts": {key: dict(value) for key, value in sorted(cohorts.items())},
         "target_byte_histograms": {str(k): dict(v) for k, v in histograms.items()},
