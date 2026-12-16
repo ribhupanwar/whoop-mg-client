@@ -70,7 +70,7 @@ jobs:
           python -m tools.research_activity_quality_overlap --self-test
           python -m tools.research_activity_quality_edges --self-test
           python -m unittest tests.test_activity_recofit_count_evidence tests.test_activity_recofit_boundary_rescue -v
-          python -m unittest tests.test_activity_count_crossfit tests.test_activity_local_boundaries tests.test_activity_recgym tests.test_activity_recgym_acquire tests.test_activity_recgym_robust -v
+          python -m unittest tests.test_activity_count_crossfit tests.test_activity_local_boundaries tests.test_activity_recgym tests.test_activity_recgym_acquire tests.test_activity_recgym_robust tests.test_activity_recgym_segments -v
       - name: Acquire validated RecGym data and replay
         shell: bash
         run: |
