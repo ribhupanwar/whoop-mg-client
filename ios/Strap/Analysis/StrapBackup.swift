@@ -9,7 +9,7 @@ enum StrapBackup {
         let folder: URL
         let manifest: PersistenceDiagnostics.Manifest
         /// True when `folder` is a temporary tree this module created for the
-        /// preview. Staging may then move it into place instead of copying it.
+        /// preview. The caller may discard it after staging or cancellation.
         var isDisposable = false
         var description: String {
             "\(manifest.database?.rows ?? 0) SQLite records plus retained legacy/capture evidence · \(manifest.files.filter { !$0.path.hasPrefix("source-inventory/") }.count) files. Existing raw seconds and storage keys are retained. Conflicting collections are kept in the recovery archive, not silently replaced. Apply on next app launch."
@@ -260,15 +260,11 @@ enum StrapBackup {
         guard !FileManager.default.fileExists(atPath: pending.path) else { throw failure("A restore is already pending. Restart STRAP to finish it.") }
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         // Copy to a unique sibling, then atomically publish the pending request.
+        // Do not consume the validated preview: callers may retry after a
+        // recoverable activation failure, and moveItem can surface a misleading
+        // ENOENT while removing a source tree on simulator/APFS paths.
         let staging = support.appendingPathComponent("restore-staging-" + UUID().uuidString)
         do {
-            if preview.isDisposable, (try? sameVolume(preview.folder, support)) == true {
-                // The verified preview tree is ours alone: rename it into place
-                // instead of writing a second full copy. Rename is atomic, and
-                // a failure leaves the preview intact for a retry.
-                try fm.moveItem(at: preview.folder, to: pending)
-                return
-            }
             try fm.copyItem(at: preview.folder, to: staging)
             try fm.moveItem(at: staging, to: pending)
         } catch {
@@ -283,13 +279,6 @@ enum StrapBackup {
     static func discard(_ preview: Preview) {
         guard preview.isDisposable else { return }
         try? FileManager.default.removeItem(at: preview.folder)
-    }
-
-    private static func sameVolume(_ a: URL, _ b: URL) throws -> Bool {
-        let keys: Set<URLResourceKey> = [.volumeIdentifierKey]
-        guard let x = try a.resourceValues(forKeys: keys).volumeIdentifier as? NSObject,
-              let y = try b.resourceValues(forKeys: keys).volumeIdentifier as? NSObject else { return false }
-        return x.isEqual(y)
     }
 
     static func streamSamples(_ url: URL, accept: ([V18Sample]) throws -> Void) throws {

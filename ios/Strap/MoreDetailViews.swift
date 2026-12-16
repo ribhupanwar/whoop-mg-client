@@ -674,6 +674,7 @@ struct DataManagementView: View {
                 do {
                     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     try StrapBackup.stage(preview, support: support)
+                    StrapBackup.discard(preview)
                     restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
                 } catch { restoreStatus = error.localizedDescription }
                 restorePreview = nil

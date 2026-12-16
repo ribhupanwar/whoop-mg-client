@@ -106,7 +106,11 @@ enum BandMetricsStorage {
                 guard sqlite3_blob_read(blob, &buffer, Int32(count), Int32(offset)) == SQLITE_OK else {
                     throw BandMetricsStorage.failure(db)
                 }
-                try body(Data(buffer[0..<count]))
+                // Foundation's base64 encoder creates autoreleased temporary
+                // objects.  Draining them for every bounded SQLite read keeps a
+                // large payload from accumulating until the outer key-level
+                // autorelease pool is released.
+                try autoreleasepool { try body(Data(buffer[0..<count])) }
                 offset += count
             }
         }
