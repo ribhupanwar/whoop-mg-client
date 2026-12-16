@@ -272,14 +272,16 @@ def segment_metrics(rows,policy):
 def evaluate_streams(streams,source):
     from tools import research_activity_recgym_robust as robust
     from tools import research_activity_recgym_segments as segments
+    from tools import research_activity_recgym_class_gates as class_gates
     train=[prepare(s) for s in streams if s["split"]=="train"]
     cal=[prepare(s) for s in streams if s["split"]=="cal"]
-    reports={};models={};gates={};robust_gates={};cal_rows={};segment_gates={}
+    reports={};models={};gates={};robust_gates={};cal_rows={};segment_gates={};class_policies={}
     for mode in ("motion","hybrid"):
         model,audit=fit(train,mode);models[mode]=model
         rows=predict(cal,mode,model);gates[mode]=calibrate(rows)
         cal_rows[mode]=rows;robust_gates[mode]=robust.calibrate(rows)
         segment_gates[mode]=segments.calibrate(rows,robust_gates[mode])
+        class_policies[mode]=class_gates.calibrate(rows,robust_gates[mode],segment_gates[mode])
         reports[mode]={"training":audit,"gate":gates[mode],
                       "calibrationRaw":window_metrics(rows,None),
                       "calibrationGuarded":window_metrics(rows,gates[mode]),
@@ -291,6 +293,7 @@ def evaluate_streams(streams,source):
                         robust_gates[k]["qualified"],k))
     segment_selected=max(reports,key=lambda k:(segments.report(cal_rows[k],robust_gates[k],segment_gates[k])["spans"]["jointNameF1"],
                         segment_gates[k]["qualified"],k))
+    class_selected=max(reports,key=lambda k:(class_gates.report(cal_rows[k],robust_gates[k],segment_gates[k],class_policies[k])["candidate"]["spans"]["jointNameF1"],class_policies[k]["qualified"],k))
     test=[prepare(s) for s in streams if s["split"]=="test"]
     for mode,model in models.items():
         rows=predict(test,mode,model)
@@ -298,7 +301,8 @@ def evaluate_streams(streams,source):
                             testGuarded=window_metrics(rows,gates[mode]),
                             testSpans=segment_metrics(rows,gates[mode]),
                             participantRobust=robust.evaluate_model(cal_rows[mode],rows,robust_gates[mode]),
-                            segmentConsolidation=segments.evaluate_model(cal_rows[mode],rows,robust_gates[mode],segment_gates[mode]))
+                            segmentConsolidation=segments.evaluate_model(cal_rows[mode],rows,robust_gates[mode],segment_gates[mode]),
+                            classGateRecovery=class_gates.evaluate_model(cal_rows[mode],rows,robust_gates[mode],segment_gates[mode],class_policies[mode]))
     return {"scope":"RecGym normalized 20Hz wrist-only; source-independent, trained within RecGym",
             "sourceCitation":"Bian & Lukowicz (2025), UCI, 10.24432/C5PW4K, CC BY 4.0",
             "productionEligible":False,"timing":"sample order proxy; offline 4s window; no rep truth",
@@ -307,6 +311,8 @@ def evaluate_streams(streams,source):
             "selectedFromCalibration":selected,"participantRobustSelectedFromCalibration":robust_selected,
             "participantRobustTiming":"trailing 1/3/5 posterior windows, offline centered 4s features",
             "segmentSelectedFromCalibration":segment_selected,
+            "classGateSelectedFromCalibration":class_selected,
+            "classGateScope":"reused development 9/10; calibration-only class gates; never overwrite accepted windows",
             "segmentConsolidationScope":"reused development 9/10; offline right-anchor gap fill; sample-order timing proxy",
             "results":reports}
 
