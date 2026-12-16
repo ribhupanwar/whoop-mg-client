@@ -4,11 +4,34 @@ import Foundation
 /// off the Bluetooth/UI queue. Encoding failures keep the last valid value.
 final class BackgroundPreferencesWriter {
     private let defaults: UserDefaults
-    private let queue = DispatchQueue(label: "strap.preferences.snapshots", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "strap.preferences.snapshots", qos: .userInitiated,
+                                      autoreleaseFrequency: .workItem)
+    private let backlogLock = NSLock()
+    private var pendingOperations = 0
+
+    /// Report exponentially spaced queue pressure without dropping snapshots,
+    /// changing completion order or weakening the sleep evidence vault.
+    private func enqueue(_ work: @escaping () -> Void) {
+        backlogLock.lock()
+        pendingOperations += 1
+        let depth = pendingOperations
+        queue.async { [self] in
+            defer {
+                backlogLock.lock()
+                pendingOperations -= 1
+                backlogLock.unlock()
+            }
+            work()
+        }
+        backlogLock.unlock()
+        if depth >= 32 && (depth & (depth - 1)) == 0 {
+            BLEDiagnosticLog.shared.log("preferencesSnapshotBacklog pending=\(depth)")
+        }
+    }
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     func write<Value: Encodable>(_ value: Value, forKey key: String, completion: ((Bool) -> Void)? = nil) {
-        queue.async {
+        enqueue {
             let saved: Bool
             do {
                 let data = try JSONEncoder().encode(value)
@@ -22,7 +45,7 @@ final class BackgroundPreferencesWriter {
         }
     }
     func remove(forKey key: String) {
-        queue.async {
+        enqueue {
             do {
                 if SleepRecoveryVault.keys.contains(key), let previous = self.defaults.data(forKey: key) {
                     try SleepRecoveryVault.preserve(previous, key: key)

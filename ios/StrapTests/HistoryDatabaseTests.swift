@@ -1093,3 +1093,49 @@ extension HistoryDatabaseTests {
         XCTAssertEqual(bursts.map(\.endUnix), [UInt32(baseUnix + 39), UInt32(baseUnix + 79)])
     }
 }
+
+
+extension HistoryDatabaseTests {
+    func testStreamingLegacyMigrationAcrossBatchesMatchesExistingRecordSelection() throws {
+        let legacy = directory.appendingPathComponent("history-stream.json")
+        let expectedURL = directory.appendingPathComponent("expected.sqlite")
+        var rows = (1000..<2500).reversed().map { historySample($0) }
+        rows.append(historySample(1000, rr: [900, 920]))
+        rows.append(historySample(1700, hr: 0, rr: [800, 900]))
+        rows.append(historySample(2499, rr: [900, 910, 920]))
+        let original = try JSONEncoder().encode(rows)
+        try original.write(to: legacy)
+        let expected = try HistoryDatabase(url: expectedURL)
+        try expected.commit(rows)
+        let migrated = try HistoryDatabase(url: url)
+        try migrated.migrateLegacyJSON(at: legacy)
+        XCTAssertEqual(try migrated.samples(from: 0, through: 3000),
+                       try expected.samples(from: 0, through: 3000))
+        XCTAssertEqual(try migrated.historySampleCount(), 1500)
+        XCTAssertEqual(try migrated.metadata("legacy_json_imported"), "1")
+        XCTAssertEqual(try Data(contentsOf: legacy), original)
+    }
+
+    func testStreamingLegacyMigrationRollsBackAllEarlierBatchesOnTrailingDamage() throws {
+        let legacy = directory.appendingPathComponent("history-stream.json")
+        let rows = (1000..<1800).map { historySample($0) }
+        let valid = try JSONEncoder().encode(rows)
+        var damaged = Data(valid.dropLast())
+        damaged.append(contentsOf: ",{".utf8)
+        try damaged.write(to: legacy)
+        let database = try HistoryDatabase(url: url)
+        let preexisting = historySample(3000)
+        try database.commit([preexisting])
+        try database.migrateLegacyJSON(at: legacy)
+        XCTAssertEqual(try database.samples(from: 0, through: 4000), [preexisting])
+        XCTAssertNil(try database.metadata("legacy_json_imported"))
+        let evidence = legacy.deletingPathExtension()
+            .appendingPathExtension("invalid-\(PersistenceDiagnostics.digest(damaged)).json")
+        XCTAssertEqual(try Data(contentsOf: evidence), damaged)
+        XCTAssertEqual(try Data(contentsOf: legacy), damaged)
+        try valid.write(to: legacy)
+        try database.migrateLegacyJSON(at: legacy)
+        XCTAssertEqual(try database.historySampleCount(), 801)
+        XCTAssertEqual(try database.metadata("legacy_json_imported"), "1")
+    }
+}

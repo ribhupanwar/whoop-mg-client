@@ -800,27 +800,43 @@ final class HistoryDatabase {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
             try transaction {
-                try LegacyJSONArrayReader.forEachBatch(V18Sample.self, at: url) { rows in
-                    _ = try insert(rows)
+                // Check again inside the transaction to avoid racing a second
+                // connection that just completed the same migration.
+                guard try metadata("legacy_json_imported") == nil else { return }
+                var batch: [V18Sample] = []
+                var encodedBytes = 0
+                let batchLimit = 256
+                let byteLimit = 1024 * 1024
+                func flushBatch() throws {
+                    guard !batch.isEmpty else { return }
+                    _ = try self.insert(batch)
+                    batch.removeAll(keepingCapacity: true)
+                    encodedBytes = 0
                 }
+                try LegacyJSONObjectArray.read(url) { data in
+                    if batch.count >= batchLimit || encodedBytes > byteLimit - data.count {
+                        try flushBatch()
+                    }
+                    let row = try autoreleasepool { try self.decoder.decode(V18Sample.self, from: data) }
+                    batch.append(row)
+                    encodedBytes += data.count
+                    if encodedBytes >= byteLimit { try flushBatch() }
+                }
+                try flushBatch()
+                // The parser has now validated the entire outer array, including
+                // the last delimiter and trailing bytes. A failure rolls back
+                // every earlier batch; original legacy bytes remain untouched.
                 try setMetadata("legacy_json_imported", value: "1")
             }
-        } catch let error as LegacyJSONArrayReader.Failure {
-            // Even a malformed final record rolls back every batch and leaves
-            // the migration marker unset. Hash the source without loading it.
-            let digest = try PersistenceDiagnostics.fileRecord(url, relativePath: url.lastPathComponent).sha256
-            let prefix: String
-            switch error {
-            case .malformed: prefix = "invalid-"
-            case .oversizedRecord: prefix = "oversized-"
-            }
-            let backup = url.deletingPathExtension().appendingPathExtension(prefix + digest + ".json")
+        } catch let error as DecodingError {
+            // Hash in chunks; do not allocate the malformed file just to name
+            // its evidence copy. Keep raw BLE writes available and retry later.
+            let hash = try PersistenceDiagnostics.fileRecord(url, relativePath: url.lastPathComponent).sha256
+            let backup = url.deletingPathExtension().appendingPathExtension("invalid-\(hash).json")
             if !FileManager.default.fileExists(atPath: backup.path) {
                 try FileManager.default.copyItem(at: url, to: backup)
             }
-            // Keep original evidence and allow raw BLE writes. Retry on
-            // reopen; an unsupported record is never marked as imported.
-            return
+            BLEDiagnosticLog.shared.log("legacy JSON migration deferred: \(error.localizedDescription)")
         }
     }
 
@@ -914,11 +930,10 @@ final class HistoryDatabase {
     }
     func cached<T: Decodable>(_ type: T.Type, key: String, fingerprint: String) throws -> T? {
         guard let data = try cachedPayload(key: key, fingerprint: fingerprint) else { return nil }
-        return autoreleasepool { try? decoder.decode(type, from: data) }
+        return try? decoder.decode(type, from: data) // Obsolete derived caches may be recomputed.
     }
 
-    /// The same serialized bytes can serve both durable L2 and bounded L1.
-    /// Never decode and re-encode a checkpoint just to promote it to memory.
+    /// Share the exact persisted bytes with the memory cache, without a second encode.
     func cachedPayload(key: String, fingerprint: String) throws -> Data? {
         let s = try prepare("SELECT result FROM analysis_checkpoint WHERE key = ? AND fingerprint = ?")
         defer { sqlite3_finalize(s) }
@@ -928,12 +943,13 @@ final class HistoryDatabase {
         guard status == SQLITE_ROW else { throw failure() }
         return try blob(s, column: 0)
     }
+
     func cache<T: Encodable>(_ result: T, key: String, fingerprint: String) throws {
-        let data = try autoreleasepool { try encoder.encode(result) }
-        try cachePayload(data, key: key, fingerprint: fingerprint)
+        try cacheEncoded(encoder.encode(result), key: key, fingerprint: fingerprint)
     }
 
-    func cachePayload(_ data: Data, key: String, fingerprint: String) throws {
+    /// Encoded checkpoint supplied by the same analysis worker.
+    func cacheEncoded(_ data: Data, key: String, fingerprint: String) throws {
         let s = try prepare("INSERT INTO analysis_checkpoint (key, fingerprint, result) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET fingerprint=excluded.fingerprint, result=excluded.result WHERE analysis_checkpoint.fingerprint IS NOT excluded.fingerprint OR analysis_checkpoint.result IS NOT excluded.result")
         defer { sqlite3_finalize(s) }
         sqlite3_bind_text(s, 1, key, -1, transient); sqlite3_bind_text(s, 2, fingerprint, -1, transient)
@@ -1420,9 +1436,9 @@ final class HistoryDatabase {
         var previous = Int.min
         for row in rows {
             if row.unix < previous {
-                return rows.enumerated()
-                    .sorted { ($0.element.unix, $0.offset) < ($1.element.unix, $1.offset) }
-                    .map { $0.element }
+                // Swift 5.8+ guarantees stable sorting. Equal seconds keep
+                // input order without allocating an indexed tuple array.
+                return rows.sorted { $0.unix < $1.unix }
             }
             previous = row.unix
         }
@@ -1487,18 +1503,26 @@ final class HistoryDatabase {
         return progress
     }
     func migrateLegacyLiveRR(_ samples: [LiveSample]) throws -> Int {
+        try migrateLegacyLiveRR(.samples(samples))
+    }
+
+    func migrateLegacyLiveRR(_ input: LegacyLiveRRInput) throws -> Int {
         try transaction {
             if try metadata("legacy_live_rr_preferences_imported") == nil {
-                // Keep the existing all-or-nothing migration marker, but do
-                // not create a second full-size array of legacy notifications.
-                var offset = 0
-                while offset < samples.count {
-                    let end = offset + min(2000, samples.count - offset)
-                    try autoreleasepool {
-                        _ = try insertLiveRR(samples[offset..<end].map { try LiveRRRecord.legacy($0) })
-                    }
-                    offset = end
+                // The complete input must validate before committing its
+                // receipt. Each batch is bounded even for oversized preferences.
+                var rows: [LiveRRRecord] = []
+                rows.reserveCapacity(256)
+                func flushBatch() throws {
+                    guard !rows.isEmpty else { return }
+                    try autoreleasepool { _ = try self.insertLiveRR(rows) }
+                    rows.removeAll(keepingCapacity: true)
                 }
+                try input.forEach { sample in
+                    rows.append(try LiveRRRecord.legacy(sample))
+                    if rows.count == 256 { try flushBatch() }
+                }
+                try flushBatch()
                 try setMetadata("legacy_live_rr_preferences_imported", value: "1")
             }
             return try liveRRCount()
@@ -1525,10 +1549,26 @@ final class HistoryDatabase {
         }
     }
     @discardableResult
-    func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
+    func commitLiveRR<Rows: Collection>(_ rows: Rows) throws -> Int where Rows.Element == LiveRRRecord {
         guard !rows.isEmpty else { return 0 }
         return try transaction { try insertLiveRR(rows) }
     }
+    /// A replay receipt and its original RR identities commit together.
+    /// Retained segment files are immutable evidence and are not deleted here.
+    func hasLiveRRRetryReceipt(_ digest: String) throws -> Bool {
+        try metadata("live_rr_retry:" + digest) == "1"
+    }
+
+    @discardableResult
+    func commitLiveRRRetrySegment(_ rows: [LiveRRRecord], digest: String) throws -> Int {
+        try transaction {
+            guard try !hasLiveRRRetryReceipt(digest) else { return 0 }
+            let inserted = try insertLiveRR(rows)
+            try setMetadata("live_rr_retry:" + digest, value: "1")
+            return inserted
+        }
+    }
+
     /// Row count without decoding or materializing any payload.
     func historySampleCount() throws -> Int {
         let statement = try prepare("SELECT COUNT(*) FROM history_sample")
@@ -1590,7 +1630,7 @@ final class HistoryDatabase {
         }
     }
 
-    private func insertLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
+    private func insertLiveRR<Rows: Collection>(_ rows: Rows) throws -> Int where Rows.Element == LiveRRRecord {
         let statement = try prepare("INSERT OR IGNORE INTO live_rr_record(source_id, unix, payload) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(statement) }
         var changed = 0
@@ -1598,7 +1638,8 @@ final class HistoryDatabase {
             sqlite3_reset(statement); sqlite3_clear_bindings(statement)
             sqlite3_bind_text(statement, 1, row.id, -1, transient)
             sqlite3_bind_int64(statement, 2, Int64(row.sample.unix))
-            bind(try encoder.encode(row), to: statement, column: 3)
+            let payload = try autoreleasepool { try encoder.encode(row) }
+            bind(payload, to: statement, column: 3)
             guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
             changed += Int(sqlite3_changes(db))
         }
@@ -2052,8 +2093,10 @@ final class HistoryDatabase {
     func imuSecondSummaries(
         source: String,
         maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
-        limit: Int = 259_200
+        limit: Int = 259_200,
+        shouldContinue: () -> Bool = { true }
     ) throws -> [PhysiologicalFeatureProvider.V21SecondSummary] {
+        guard shouldContinue() else { throw CancellationError() }
         guard !source.isEmpty,
               let latestRaw = try revisionEvidenceLatest(source: source, revision: 21),
               latestRaw.isFinite, latestRaw >= 0, latestRaw < Double(UInt32.max) + 1 else { return [] }
@@ -2065,6 +2108,7 @@ final class HistoryDatabase {
         if sqlite3_db_readonly(db, "main") == 0 {
             try advanceIMUSummaryBackfill(source: source, cutoff: max(0, latest - retainedAge), latest: latest)
         }
+        guard shouldContinue() else { throw CancellationError() }
         let st = try prepare("""
             SELECT s.payload, EXISTS(
                 SELECT 1 FROM revision_evidence_conflict c
@@ -2081,14 +2125,18 @@ final class HistoryDatabase {
               sqlite3_bind_int(st, 4, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
         var rows: [PhysiologicalFeatureProvider.V21SecondSummary] = []
         while true {
+            if rows.count.isMultiple(of: 256), !shouldContinue() { throw CancellationError() }
             let status = sqlite3_step(st)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
-            var decoded = try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
-                from: blob(st, column: 0))
+            var decoded = try autoreleasepool {
+                try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+                                   from: blob(st, column: 0))
+            }
             decoded.hasConflictingFrames = decoded.hasConflictingFrames || sqlite3_column_int(st, 1) != 0
             rows.append(decoded)
         }
+        guard shouldContinue() else { throw CancellationError() }
         rows.reverse()
         return rows
     }
@@ -2274,7 +2322,9 @@ final class HistoryDatabase {
     /// so consumer pipelines never double-count identical seconds.
     func latestRevisionFrames(source: String,
                               revisions: [UInt8],
-                              limitPerRevision: Int = 64) throws -> [[UInt8]] {
+                              limitPerRevision: Int = 64,
+                              shouldContinue: () -> Bool = { true }) throws -> [[UInt8]] {
+        guard shouldContinue() else { throw CancellationError() }
         guard !source.isEmpty else { return [] }
         let limit = max(1, min(limitPerRevision, 512))
         let fetchLimit = limit * 2
@@ -2294,39 +2344,44 @@ final class HistoryDatabase {
             guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
                   sqlite3_bind_int(st, 2, Int32(rev)) == SQLITE_OK,
                   sqlite3_bind_int(st, 3, Int32(fetchLimit)) == SQLITE_OK else { throw failure() }
-            var dedupedByKey: [RowKey: (epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = [:]
-            var keyOrder: [RowKey] = []
+            // ORDER BY epoch/subsec/sequence makes each identity contiguous.
+            // Deduplicate at the tail instead of retaining a dictionary and an
+            // ordered key array for every revision. Preserve first-row tie
+            // behavior and the original preference for historical transport.
+            var lastKey: RowKey?
+            var accepted = 0
+            var scanned = 0
             while true {
+                if scanned.isMultiple(of: 256), !shouldContinue() { throw CancellationError() }
                 let status = sqlite3_step(st)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
+                scanned += 1
                 let epoch = sqlite3_column_int64(st, 0)
                 let subsec = Int(sqlite3_column_int(st, 1))
                 let seq = sqlite3_column_int64(st, 2)
-                let data = try blob(st, column: 3)
-                let bytes = [UInt8](data)
                 let key = RowKey(revision: rev, epoch: epoch, subsec: subsec, seq: seq)
-                if let existing = dedupedByKey[key] {
-                    if existing.bytes.first != 0x2F && bytes.first == 0x2F {
-                        dedupedByKey[key] = (epoch, subsec, seq, bytes)
+                if lastKey != key {
+                    if accepted >= limit { break }
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    rows.append((epoch, subsec, seq, bytes))
+                    accepted += 1
+                    lastKey = key
+                } else if rows.last?.bytes.first != 0x2F {
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    if bytes.first == 0x2F {
+                        rows[rows.count - 1] = (epoch, subsec, seq, bytes)
                     }
-                } else {
-                    if keyOrder.count >= limit { break }
-                    keyOrder.append(key)
-                    dedupedByKey[key] = (epoch, subsec, seq, bytes)
-                }
-            }
-            for key in keyOrder {
-                if let item = dedupedByKey[key] {
-                    rows.append(item)
                 }
             }
         }
+        guard shouldContinue() else { throw CancellationError() }
         rows.sort {
             if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
             if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
             return $0.seq < $1.seq
         }
+        guard shouldContinue() else { throw CancellationError() }
         return rows.map(\.bytes)
     }
 
@@ -2359,7 +2414,9 @@ final class HistoryDatabase {
                                 revisions: [UInt8],
                                 startUnix: Int64,
                                 endUnixExclusive: Int64,
-                                maxFramesPerRevision: Int = 36_000) throws -> [[UInt8]] {
+                                maxFramesPerRevision: Int = 36_000,
+                                shouldContinue: () -> Bool = { true }) throws -> [[UInt8]] {
+        guard shouldContinue() else { throw CancellationError() }
         guard !source.isEmpty, !revisions.isEmpty, endUnixExclusive > startUnix else { return [] }
         let limit = max(1, min(maxFramesPerRevision, 86_400))
         let fetchLimit = limit * 2
@@ -2387,39 +2444,44 @@ final class HistoryDatabase {
                   sqlite3_bind_int64(st, 3, startUnix) == SQLITE_OK,
                   sqlite3_bind_int64(st, 4, endUnixExclusive) == SQLITE_OK,
                   sqlite3_bind_int(st, 5, Int32(fetchLimit)) == SQLITE_OK else { throw failure() }
-            var dedupedByKey: [RowKey: (epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = [:]
-            var keyOrder: [RowKey] = []
+            // ORDER BY epoch/subsec/sequence makes each identity contiguous.
+            // Deduplicate at the tail instead of retaining a dictionary and an
+            // ordered key array for every revision. Preserve first-row tie
+            // behavior and the original preference for historical transport.
+            var lastKey: RowKey?
+            var accepted = 0
+            var scanned = 0
             while true {
+                if scanned.isMultiple(of: 256), !shouldContinue() { throw CancellationError() }
                 let status = sqlite3_step(st)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
+                scanned += 1
                 let epoch = sqlite3_column_int64(st, 0)
                 let subsec = Int(sqlite3_column_int(st, 1))
                 let seq = sqlite3_column_int64(st, 2)
-                let data = try blob(st, column: 3)
-                let bytes = [UInt8](data)
                 let key = RowKey(revision: rev, epoch: epoch, subsec: subsec, seq: seq)
-                if let existing = dedupedByKey[key] {
-                    if existing.bytes.first != 0x2F && bytes.first == 0x2F {
-                        dedupedByKey[key] = (epoch, subsec, seq, bytes)
+                if lastKey != key {
+                    if accepted >= limit { break }
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    rows.append((epoch, subsec, seq, bytes))
+                    accepted += 1
+                    lastKey = key
+                } else if rows.last?.bytes.first != 0x2F {
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    if bytes.first == 0x2F {
+                        rows[rows.count - 1] = (epoch, subsec, seq, bytes)
                     }
-                } else {
-                    if keyOrder.count >= limit { break }
-                    keyOrder.append(key)
-                    dedupedByKey[key] = (epoch, subsec, seq, bytes)
-                }
-            }
-            for key in keyOrder {
-                if let item = dedupedByKey[key] {
-                    rows.append(item)
                 }
             }
         }
+        guard shouldContinue() else { throw CancellationError() }
         rows.sort {
             if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
             if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
             return $0.seq < $1.seq
         }
+        guard shouldContinue() else { throw CancellationError() }
         return rows.map(\.bytes)
     }
 
