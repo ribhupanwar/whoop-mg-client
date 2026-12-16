@@ -55,7 +55,42 @@ enum StrapBackup {
         return min(UInt64(availableBytes - reserve), ceiling)
     }
 
+    /// Restores from an automatic incremental snapshot manifest. Every chunk and
+    /// file digest is verified while the tree is rebuilt in a temporary folder,
+    /// then the rebuilt tree goes through the same manifest, path, checksum and
+    /// preference validation as a ZIP before it can be staged.
+    static func inspectSnapshot(_ manifestURL: URL) throws -> Preview {
+        let directory = manifestURL.deletingLastPathComponent()
+        guard manifestURL.pathExtension == "json", directory.lastPathComponent == "snapshots" else {
+            throw failure("Unsupported backup snapshot.")
+        }
+        let repository = ChunkedBackupRepository(root: directory.deletingLastPathComponent())
+        let id = manifestURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
+        do {
+            try repository.materialize(id, to: folder)
+            return try validate(folder)
+        } catch {
+            try? fm.removeItem(at: folder)
+            try? fm.removeItem(at: folder.appendingPathExtension("partial"))
+            throw error
+        }
+    }
+
+    /// Newest automatic snapshot that fully verifies. A damaged newer snapshot is
+    /// skipped (and reported only if none verifies), never partially restored.
+    static func inspectLatestAutomatic(support: URL) throws -> Preview {
+        let repository = DailyLocalBackup.repository(in: support.appendingPathComponent("daily-backups", isDirectory: true))
+        var firstError: Error?
+        for url in repository.manifestFilesNewestFirst().prefix(5) {
+            do { return try inspectSnapshot(url) } catch { firstError = firstError ?? error }
+        }
+        throw firstError ?? failure("No automatic backup is available.")
+    }
+
     static func inspect(_ url: URL) throws -> Preview {
+        if url.pathExtension.lowercased() == "json" { return try inspectSnapshot(url) }
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -115,7 +150,7 @@ enum StrapBackup {
     static func validate(_ folder: URL, allowJournal: Bool = false) throws -> Preview {
         let preview = try validateFiles(folder, allowJournal: allowJournal)
         // Do not retain the decoded preference payload after verification.
-        try autoreleasepool { _ = try readPreferences(folder) }
+        try autoreleasepool { _ = try preferenceKeys(folder) }
         return preview
     }
 
@@ -154,15 +189,35 @@ enum StrapBackup {
         return Preview(folder: folder, manifest: manifest)
     }
 
-    private static func readPreferences(_ folder: URL) throws -> [String: Any] {
-        try autoreleasepool {
-            let data = try Data(contentsOf: folder.appendingPathComponent("persisted-records.plist"), options: .mappedIfSafe)
-            let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
-            guard let preferences = plist as? [String: Any], preferences.keys.allSatisfy(PersistenceDiagnostics.permittedKey) else {
-                throw failure("Backup contains unsupported settings.")
+    /// Streaming validation pass: every key must be allowlisted and unique and
+    /// the file well formed. Large values are consumed in pieces and dropped.
+    private static func preferenceKeys(_ folder: URL) throws -> [String] {
+        var keys: [String] = []
+        var visitor = PreferencePlistReader.Visitor()
+        visitor.begin = { keys.append($0) }
+        visitor.value = { key, _ in keys.append(key) }
+        try PreferencePlistReader.visit(folder.appendingPathComponent("persisted-records.plist"),
+                                        isAllowed: PersistenceDiagnostics.permittedKey, visitor)
+        return keys
+    }
+
+    /// Delivers wanted preferences one at a time. A `Data` value is assembled
+    /// only for the key being delivered, so peak memory is one value.
+    private static func forEachPreference(_ folder: URL, wanted: Set<String>,
+                                          _ body: (String, Any) throws -> Void) throws {
+        var current: (key: String, data: Data)?
+        var visitor = PreferencePlistReader.Visitor()
+        visitor.begin = { key in if wanted.contains(key) { current = (key, Data()) } }
+        visitor.chunk = { piece in if current != nil { current?.data.append(piece) } }
+        visitor.end = { _ in
+            if let finished = current {
+                current = nil
+                try autoreleasepool { try body(finished.key, finished.data) }
             }
-            return preferences
         }
+        visitor.value = { key, value in if wanted.contains(key) { try autoreleasepool { try body(key, value) } } }
+        try PreferencePlistReader.visit(folder.appendingPathComponent("persisted-records.plist"),
+                                        isAllowed: PersistenceDiagnostics.permittedKey, visitor)
     }
     static func stage(_ preview: Preview, support: URL) throws {
         _ = try validate(preview.folder)
@@ -220,9 +275,26 @@ enum StrapBackup {
         let fm = FileManager.default
         let pending = support.appendingPathComponent("restore-pending", isDirectory: true)
         guard fm.fileExists(atPath: pending.path) else { return }
-        // Verify hashes and paths, then decode the allowlisted plist once.
-        let preview = try validateFiles(pending, allowJournal: true)
-        let preferences = try readPreferences(pending)
+        // Remove interrupted staging copies; no live writer exists yet.
+        for entry in (try? fm.contentsOfDirectory(atPath: support.path)) ?? [] where entry.hasPrefix("restore-staging-") {
+            try? fm.removeItem(at: support.appendingPathComponent(entry))
+        }
+        // Verify hashes and paths, then stream-validate the allowlisted plist.
+        let journalExists = fm.fileExists(atPath: pending.appendingPathComponent("restore-journal.json").path)
+        let preview: Preview
+        do { preview = try validateFiles(pending, allowJournal: true) }
+        catch {
+            // A staged backup that never began activation and fails validation
+            // can never succeed. Set it aside so startup is not blocked forever.
+            if !journalExists {
+                let rejected = support.appendingPathComponent("restore-rejected-" + UUID().uuidString, isDirectory: true)
+                if (try? fm.moveItem(at: pending, to: rejected)) != nil {
+                    throw failure("The staged backup failed validation and was set aside. Existing records are unchanged.")
+                }
+            }
+            throw error
+        }
+        let restoredKeys = try preferenceKeys(pending)
         let journalURL = pending.appendingPathComponent("restore-journal.json")
         let database = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
         func destination(_ path: String) -> URL {
@@ -255,16 +327,16 @@ enum StrapBackup {
             if try database.metadata("restore:" + journal.token) == "committed" {
                 // Repair preference delivery if the process stopped after the
                 // SQLite commit. Never replace an existing value on replay.
-                for key in journal.absentKeys where defaults.object(forKey: key) == nil {
-                    defaults.set(preferences[key], forKey: key)
-                }
+                let missing = Set(journal.absentKeys.filter { key in autoreleasepool { defaults.object(forKey: key) == nil } })
+                try forEachPreference(pending, wanted: missing) { key, value in defaults.set(value, forKey: key) }
                 guard defaults.synchronize() else { throw failure("Cannot finish restored preferences.") }
                 try finish(journal.token)
                 return
             }
             try rollback(journal)
         }
-        let absent = preferences.keys.filter { defaults.object(forKey: $0) == nil }.sorted()
+        let absent = restoredKeys.filter { key in autoreleasepool { defaults.object(forKey: key) == nil } }.sorted()
+        let absentSet = Set(absent)
         let files = preview.manifest.files.filter { record in
             allowedPath(record.path) && !["persisted-records.plist", "history.sqlite", "strap-history-v18.json"].contains(record.path)
                 && !fm.fileExists(atPath: destination(record.path).path)
@@ -291,7 +363,7 @@ enum StrapBackup {
                     try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,
                                         relativePath: file.path, token: journal.token)
                 }
-                for key in absent { defaults.set(preferences[key], forKey: key) }
+                try forEachPreference(pending, wanted: absentSet) { key, value in defaults.set(value, forKey: key) }
                 guard defaults.synchronize() else { throw failure("Cannot persist restored preferences; SQLite restore rolled back.") }
             }
         } catch {

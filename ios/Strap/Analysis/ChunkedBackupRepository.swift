@@ -139,6 +139,11 @@ struct ChunkedBackupRepository {
         try manifestURLs().map(decode).sorted { $0.id > $1.id }
     }
 
+    /// Published snapshot manifests, newest first, from file names only.
+    func manifestFilesNewestFirst() -> [URL] {
+        ((try? manifestURLs()) ?? []).sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
     /// Creation date of the newest published snapshot, from file names only.
     func newestDate() -> Date? {
         ((try? manifestURLs()) ?? []).compactMap(Self.date(of:)).max()

@@ -274,20 +274,30 @@ enum PersistenceDiagnostics {
     struct PreferenceSource {
         let keys: [String]
         let load: (String) throws -> Any?
+        /// Keys that must contribute nothing, including identity evidence.
+        var excluded: Set<String> = []
 
         static func defaults(_ defaults: UserDefaults = .standard, excluding: Set<String> = []) -> PreferenceSource {
             let keys = PersistenceDiagnostics.permittedKeys
                 .union([DeviceIdentityEvidence.preferredBandIDKey]).subtracting(excluding).sorted()
-            return PreferenceSource(keys: keys) { key in
+            return PreferenceSource(keys: keys, load: { key in
+                guard !excluding.contains(key) else { return nil }
                 try PersistenceDiagnostics.requireMemoryHeadroom(PersistenceDiagnostics.availableMemoryBytes())
                 return defaults.object(forKey: key)
-            }
+            }, excluded: excluding)
         }
 
         static func dictionary(_ values: [String: Any]) -> PreferenceSource {
-            PreferenceSource(keys: values.keys.sorted()) { values[$0] }
+            PreferenceSource(keys: values.keys.sorted(), load: { values[$0] })
         }
     }
+
+    /// Identifiers withheld from anonymized diagnostics. These are the keys the
+    /// app really stores (`BandLink.Keys.preferredBandID` and `.cachedSerial`);
+    /// the earlier literals did not match them, so nothing was excluded.
+    static let anonymizedExclusions: Set<String> = [
+        DeviceIdentityEvidence.preferredBandIDKey, "strap.band.cached_serial_number"
+    ]
 
     /// Capture only the allowlisted records and the identity hash input.
     /// Materializes every value at once; exports use `PreferenceSource.defaults`.
@@ -558,6 +568,9 @@ enum PersistenceDiagnostics {
             }
             try writer.finish()
             finished = true
+            // An anonymized export carries no paired-band identity evidence, and
+            // must not fall back to reading it from defaults either.
+            if source.excluded.contains(DeviceIdentityEvidence.preferredBandIDKey) { return (nil, records) }
             let preferred = try source.load(DeviceIdentityEvidence.preferredBandIDKey)
             let identifier = DeviceIdentityEvidence.preferredBandID(
                 preferences: preferred.map { [DeviceIdentityEvidence.preferredBandIDKey: $0] } ?? [:],

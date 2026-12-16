@@ -562,6 +562,27 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
 
+                    Button {
+                        restoreStatus = "Verifying latest automatic backup…"
+                        Task {
+                            do {
+                                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                                restorePreview = try await Task.detached(priority: .userInitiated) {
+                                    try StrapBackup.inspectLatestAutomatic(support: support)
+                                }.value
+                            } catch { restoreStatus = error.localizedDescription }
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "clock.arrow.circlepath")
+                            Text("Restore Latest Automatic Backup")
+                                .font(StrapTypography.body(13.5, weight: .semibold))
+                            Spacer()
+                        }
+                        .foregroundStyle(Color.appAccent)
+                        .padding(.vertical, 6)
+                    }
+
                     if let restoreStatus {
                         Text(restoreStatus)
                             .font(StrapTypography.body(11))
@@ -636,7 +657,7 @@ struct DataManagementView: View {
         .fileImporter(isPresented: $showWhoopImporter, allowedContentTypes: [.zip, .commaSeparatedText, .plainText]) { result in
             importWhoopFile(result)
         }
-        .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip]) { result in
+        .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip, .json]) { result in
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -1431,7 +1452,7 @@ struct DiagnosticsSupportView: View {
                 let url = try await Task.detached(priority: .utility) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
                         preferenceSource: {
-                            .defaults(excluding: anonymize ? ["strap.band.preferredID", "strap.band.cachedSerial"] : [])
+                            .defaults(excluding: anonymize ? PersistenceDiagnostics.anonymizedExclusions : [])
                         }, fullBackup: false, cancellation: progress) { stage in
                             DispatchQueue.main.async {
                                 if diagnosticProgress === progress { diagnosticStage = stage }
