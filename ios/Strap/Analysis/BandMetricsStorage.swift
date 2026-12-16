@@ -130,6 +130,12 @@ enum BandMetricsStorage {
         guard FileManager.default.fileExists(atPath: support.appendingPathComponent(filename).path) else { return try body(nil) }
         let db = try open(support: support, readOnly: true)
         defer { sqlite3_close(db) }
+        // System SQLite on macOS/iOS may map most of a large blob even when it
+        // is consumed through sqlite3_blob_read. That makes process footprint
+        // scale with the payload despite bounded Swift buffers. Backups are a
+        // sequential, read-only workload, so disable mmap and cap the pager to
+        // 1 MiB before pinning the snapshot transaction.
+        try execute("PRAGMA query_only=ON; PRAGMA mmap_size=0; PRAGMA cache_size=-1024", db)
         try execute("BEGIN", db)
         defer { try? execute("ROLLBACK", db) }
         guard try hasSnapshotTable(db) else { return try body(nil) }
