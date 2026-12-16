@@ -232,19 +232,26 @@ enum StrapBackup {
     /// only for the key being delivered, so peak memory is one value.
     private static func forEachPreference(_ folder: URL, wanted: Set<String>,
                                           _ body: (String, Any) throws -> Void) throws {
-        var current: (key: String, data: Data)?
-        var visitor = PreferencePlistReader.Visitor()
-        visitor.begin = { key in if wanted.contains(key) { current = (key, Data()) } }
-        visitor.chunk = { piece in if current != nil { current?.data.append(piece) } }
-        visitor.end = { _ in
-            if let finished = current {
-                current = nil
-                try autoreleasepool { try body(finished.key, finished.data) }
+        // `Visitor` stores escaping closures, so a non-escaping `body` cannot be
+        // captured directly. The visit completes synchronously before this
+        // returns, so `body` never actually outlives the call.
+        try withoutActuallyEscaping(body) { deliver in
+            var current: (key: String, data: Data)?
+            var visitor = PreferencePlistReader.Visitor()
+            visitor.begin = { key in if wanted.contains(key) { current = (key, Data()) } }
+            visitor.chunk = { piece in if current != nil { current?.data.append(piece) } }
+            visitor.end = { _ in
+                if let finished = current {
+                    current = nil
+                    try autoreleasepool { try deliver(finished.key, finished.data) }
+                }
             }
+            visitor.value = { key, value in
+                if wanted.contains(key) { try autoreleasepool { try deliver(key, value) } }
+            }
+            try PreferencePlistReader.visit(folder.appendingPathComponent("persisted-records.plist"),
+                                            isAllowed: PersistenceDiagnostics.permittedKey, visitor)
         }
-        visitor.value = { key, value in if wanted.contains(key) { try autoreleasepool { try body(key, value) } } }
-        try PreferencePlistReader.visit(folder.appendingPathComponent("persisted-records.plist"),
-                                        isAllowed: PersistenceDiagnostics.permittedKey, visitor)
     }
     static func stage(_ preview: Preview, support: URL) throws {
         _ = try validate(preview.folder)

@@ -35,6 +35,10 @@ final class DashboardHistoryMemoizer {
     private var union: [DayMetrics] = []
     private var lastLocal: [String: DayMetrics] = [:]
     private var lastImported: [String: WhoopImportedDay] = [:]
+    /// Recovery reads every local day, including repeated keys, so a day-keyed
+    /// diff cannot attribute a change among duplicates. While duplicates exist
+    /// (now or in the previous revision) every cached score is discarded.
+    private var lastHadDuplicateKeys = false
     private var dirtyLog: DirtyLog?
     private var recoveryContext: RecoveryContext?
     private var scores: [String: Score] = [:]
@@ -60,6 +64,7 @@ final class DashboardHistoryMemoizer {
         if self.revision == revision { return union }
         let newLocal = Dictionary(local.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let previous = self.revision
+        let hasDuplicateKeys = newLocal.count != local.count
         var changed = Set<String>()
         if previous != nil {
             for (key, value) in newLocal where lastLocal[key] != value { changed.insert(key) }
@@ -84,13 +89,18 @@ final class DashboardHistoryMemoizer {
                 }
             }
             incrementalUpdates += 1
-            note(from: previous, to: revision, dirtyFrom: changed.min())
+            note(from: previous, to: revision,
+                 dirtyFrom: (hasDuplicateKeys || lastHadDuplicateKeys) ? "" : changed.min())
         } else {
             union = Self.fullUnion(local: newLocal, imported: imported)
             fullRebuilds += 1
-            if let previous { note(from: previous, to: revision, dirtyFrom: changed.min()) } else { dirtyLog = nil }
+            if let previous {
+                note(from: previous, to: revision,
+                     dirtyFrom: (hasDuplicateKeys || lastHadDuplicateKeys) ? "" : changed.min())
+            } else { dirtyLog = nil }
         }
         lastChangedKeys = changed
+        lastHadDuplicateKeys = hasDuplicateKeys
         lastLocal = newLocal
         lastImported = imported
         self.revision = revision

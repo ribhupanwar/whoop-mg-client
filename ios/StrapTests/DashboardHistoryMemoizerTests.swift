@@ -181,4 +181,36 @@ final class DashboardHistoryMemoizerTests: XCTestCase {
         score(8.5, utc); XCTAssertEqual(evaluations, 2)
         score(8.5, tokyo); XCTAssertEqual(evaluations, 3)
     }
+
+    /// Recovery reads every local day, repeated keys included, so a change that
+    /// a key-indexed diff cannot attribute must discard all cached scores.
+    func testDuplicateLocalDayKeysDiscardEveryCachedRecoveryScore() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let memo = DashboardHistoryMemoizer()
+        let base = keys(1...20).map { day($0) }
+        let r1 = DashboardHistoryMemoizer.Revision(local: 1, imported: 1)
+        _ = memo.days(revision: r1, local: base, imported: [:])
+        let date = calendar.date(from: DateComponents(year: 2026, month: 11, day: 3))!
+        var evaluations = 0
+        func score(_ r: DashboardHistoryMemoizer.Revision) {
+            _ = memo.recovery(revision: r, sleepNeedHours: 8, calendar: calendar, date: date) { evaluations += 1; return 1 }
+        }
+        score(r1)
+        // A repeated key appears, even though its last value is unchanged.
+        let r2 = DashboardHistoryMemoizer.Revision(local: 2, imported: 1)
+        _ = memo.days(revision: r2, local: base + [day("2026-11-19")], imported: [:])
+        score(r2)
+        XCTAssertEqual(evaluations, 2, "duplicates make the change unattributable")
+        // The duplicate disappears again: still unattributable for one step.
+        let r3 = DashboardHistoryMemoizer.Revision(local: 3, imported: 1)
+        _ = memo.days(revision: r3, local: base, imported: [:])
+        score(r3)
+        XCTAssertEqual(evaluations, 3)
+        // With no duplicates on either side attribution resumes.
+        let r4 = DashboardHistoryMemoizer.Revision(local: 4, imported: 1)
+        _ = memo.days(revision: r4, local: base, imported: [:])
+        score(r4)
+        XCTAssertEqual(evaluations, 3)
+    }
 }
