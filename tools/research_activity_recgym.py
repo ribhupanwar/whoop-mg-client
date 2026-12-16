@@ -40,7 +40,7 @@ def read_rows(stream,check_census=True):
     idcol="Subject" if "Subject" in fields else "Object"
     if len(fields)!=len(set(fields)) or not set((idcol,"Session","Position","Workout",*COLS))<=set(fields):
         raise ValueError("unexpected RecGym CSV schema: "+str(fields))
-    groups={};counts=Counter();people=defaultdict(set);positions=Counter()
+    groups={};counts=Counter();people=defaultdict(set);positions=Counter();source_positions=Counter()
     total=0
     for r in reader:
         total+=1
@@ -49,7 +49,11 @@ def read_rows(stream,check_census=True):
         who,day=int(r[idcol]),int(r["Session"])
         if who not in ROLE or day not in range(1,6):
             raise ValueError("invalid source participant or session")
-        pos=r["Position"].strip().casefold()
+        source_pos=r["Position"].strip().casefold()
+        # Author's downloaded CSV uses "leg" for the calf-position sensor.
+        # Preserve the original label census; neither leg nor calf is wrist data.
+        source_positions[source_pos]+=1
+        pos="calf" if source_pos=="leg" else source_pos
         if pos not in {"wrist","pocket","calf"}:
             raise ValueError("unknown sensor position: "+pos)
         positions[pos]+=1;people[who].add(day)
@@ -78,7 +82,8 @@ def read_rows(stream,check_census=True):
     if not output:raise ValueError("no wrist streams")
     return output,{"sourceRows":total,"metadataRows":EXPECTED_ROWS,
                    "metadataRowCountMatches":total==EXPECTED_ROWS,
-                   "positions":dict(positions),"wristRows":sum(counts.values()),
+                   "positions":dict(positions),"sourcePositionLabels":dict(source_positions),
+                   "wristRows":sum(counts.values()),
                    "wristSessions":len(output),"wristPeople":len({s["person"] for s in output}),
                    "wristLabelSamples":{LABELS[k]:v for k,v in counts.items()},
                    "columns":fields,"identityColumn":idcol}
