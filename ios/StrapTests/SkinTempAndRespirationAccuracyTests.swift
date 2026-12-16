@@ -77,7 +77,8 @@ final class SkinTempAndRespirationAccuracyTests: XCTestCase {
         let funnel = NightTemperature.funnel(rows, session: session)
         let celsius = try XCTUnwrap(funnel.candidateCelsius)
         XCTAssertEqual(celsius, 34.4, accuracy: 0.01)
-        XCTAssertEqual(funnel.aggregationStrategy, "trimmed-mean-10")
+        XCTAssertEqual(funnel.aggregationStrategy, "representative-median")
+        XCTAssertEqual(funnel.thermalShadow?.postWarmupStillTrimmedC ?? .nan, 34.4, accuracy: 0.01)
         XCTAssertNotNil(funnel.thermalShadow)
     }
 

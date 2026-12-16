@@ -1925,25 +1925,7 @@ def night_skin_temperature(
     if session_span >= 7200 and covered_thirds(eligible) < 2:
         return None, len(eligible)
 
-    selected = eligible
-    if session_span >= 3600:
-        cutoff = start_unix + 900
-        post = [x for x in eligible if x[0] >= cutoff]
-        post_still = [x for x in post if x[2] <= 0.015]
-        if len(post_still) >= required_s and (session_span < 7200 or covered_thirds(post_still) >= 2):
-            selected = post_still
-        elif len(post) >= required_s and (session_span < 7200 or covered_thirds(post) >= 2):
-            selected = post
-        else:
-            all_still = [x for x in eligible if x[2] <= 0.015]
-            if len(all_still) >= required_s and (session_span < 7200 or covered_thirds(all_still) >= 2):
-                selected = all_still
-
-    temps = sorted(x[1] for x in selected)
-    if len(temps) >= 20:
-        trim = len(temps) // 10
-        return statistics.mean(temps[trim : len(temps) - trim]), len(eligible)
-    return statistics.median(temps), len(eligible)
+    return statistics.median(x[1] for x in eligible), len(eligible)
 
 
 @dataclass

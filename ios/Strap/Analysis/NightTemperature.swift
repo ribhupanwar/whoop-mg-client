@@ -16,6 +16,7 @@ enum NightTemperature {
     /// cross-night regression did not generalize to <= 0.15C without overfitting.
     struct ThermalFluxShadowReport: Codable, Equatable {
         let steadySkinMedianC: Double?
+        let postWarmupStillTrimmedC: Double?
         let ambientAux1MedianC: Double?
         let cellAux2MedianC: Double?
         let skinMinusAmbientC: Double?
@@ -45,7 +46,7 @@ enum NightTemperature {
         var coveredThirds = 0
         var postWarmupStillSeconds = 0
         var warmupSkippedSeconds = 0
-        var aggregationStrategy = "trimmed-mean-10"
+        var aggregationStrategy = "representative-median"
         var thermalShadow: ThermalFluxShadowReport? = nil
     }
 
@@ -114,9 +115,10 @@ enum NightTemperature {
             return result
         }
 
-        // Warm-up and quiet-stillness refinement on sessions >= 1 hour when representative
-        // post-warmup coverage remains sufficient (reduces transient cold/movement bias).
-        var selected = allEligible
+        // Compute verified median across representative overnight eligible samples;
+        // retain post-warmup stillness + 10% trimmed mean strictly in shadow mode
+        // because held-out accuracy did not improve over representative median.
+        var shadowSlice = allEligible
         if sessionSpan >= warmupSkipSpanSeconds {
             let warmupCutoff = session.startUnix + warmupDurationSeconds
             let postWarmup = allEligible.filter { $0.unix >= warmupCutoff }
@@ -127,36 +129,39 @@ enum NightTemperature {
             let stillThirds = countThirds(postWarmupStill)
             let postWarmupThirds = countThirds(postWarmup)
             if postWarmupStill.count >= requiredSeconds && (sessionSpan < minimumOvernightSpanSeconds || stillThirds >= minimumCoveredThirds) {
-                selected = postWarmupStill
+                shadowSlice = postWarmupStill
             } else if postWarmup.count >= requiredSeconds && (sessionSpan < minimumOvernightSpanSeconds || postWarmupThirds >= minimumCoveredThirds) {
-                selected = postWarmup
+                shadowSlice = postWarmup
             } else {
                 let allStill = allEligible.filter { $0.motion <= quietEquilibriumMotionG }
                 if allStill.count >= requiredSeconds && (sessionSpan < minimumOvernightSpanSeconds || countThirds(allStill) >= minimumCoveredThirds) {
-                    selected = allStill
+                    shadowSlice = allStill
                 }
             }
         }
 
-        let temps = selected.map(\.temp).sorted()
-        if temps.count >= 20 {
-            let trim = temps.count / 10
-            let sliced = Array(temps[trim..<(temps.count - trim)])
-            result.candidateCelsius = Stats.mean(sliced)
-            result.aggregationStrategy = "trimmed-mean-10"
+        let tempsAll = allEligible.map(\.temp)
+        result.candidateCelsius = Stats.median(tempsAll)
+        result.aggregationStrategy = "representative-median"
+
+        let shadowSorted = shadowSlice.map(\.temp).sorted()
+        let shadowTrimmedC: Double?
+        if shadowSorted.count >= 20 {
+            let trim = shadowSorted.count / 10
+            shadowTrimmedC = Stats.mean(Array(shadowSorted[trim..<(shadowSorted.count - trim)]))
         } else {
-            result.candidateCelsius = Stats.median(temps)
-            result.aggregationStrategy = "median-short-fixture"
+            shadowTrimmedC = Stats.median(shadowSorted)
         }
 
-        let aux1 = selected.compactMap(\.aux1).filter { $0.isFinite && (-20...80).contains($0) }
-        let aux2 = selected.compactMap(\.aux2).filter { $0.isFinite && (-20...80).contains($0) }
-        if !aux1.isEmpty || !aux2.isEmpty {
+        let aux1 = shadowSlice.compactMap(\.aux1).filter { $0.isFinite && (-20...80).contains($0) }
+        let aux2 = shadowSlice.compactMap(\.aux2).filter { $0.isFinite && (-20...80).contains($0) }
+        if !aux1.isEmpty || !aux2.isEmpty || shadowTrimmedC != nil {
             let steadySkin = result.candidateCelsius
             let a1Med = aux1.isEmpty ? nil : Stats.median(aux1)
             let a2Med = aux2.isEmpty ? nil : Stats.median(aux2)
             result.thermalShadow = ThermalFluxShadowReport(
                 steadySkinMedianC: steadySkin,
+                postWarmupStillTrimmedC: shadowTrimmedC,
                 ambientAux1MedianC: a1Med,
                 cellAux2MedianC: a2Med,
                 skinMinusAmbientC: steadySkin.flatMap { s in a1Med.map { s - $0 } },
