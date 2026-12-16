@@ -74,6 +74,19 @@ class TestRespRateFromRR(unittest.TestCase):
         self.assertEqual(result.beats, 600)
         self.assertGreaterEqual(result.windows, 2)
 
+    def test_two_short_stretches_separated_by_empty_rr_are_not_joined(self):
+        rows = (rsa_series(0, 140, 15)
+                + [sample(i, ()) for i in range(140, 160)]
+                + rsa_series(160, 140, 15))
+        self.assertIsNone(resp_rate_from_rr(rows).breaths_per_min)
+
+    def test_minimum_continuous_beat_time_is_not_wall_clock_duration(self):
+        rows = [replace(sample(i, [800]), heart_rate=75) for i in range(150)]
+        result = resp_rate_from_rr(rows)
+        self.assertIsNone(result.breaths_per_min)
+        self.assertEqual(result.windows, 0)
+        self.assertIn("no continuous R-R segment met", result.reason)
+
     def test_replayed_invalid_padding_cannot_displace_valid_beats(self):
         good = sample(0, [900, 920])
         bad = sample(0, [900, 0, 65535])

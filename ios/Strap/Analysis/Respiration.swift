@@ -82,7 +82,34 @@ enum Respiration {
         var overcountedWindows = 0
         var undercoveredWindows = 0
 
+        // A short analysis window must never bridge a sustained loss of R-R
+        // observations. Retain naturally empty seconds, but split at runs
+        // longer than the established local gap tolerance.
+        var beatContinuousStretches: [[V18Sample]] = []
         for stretch in stretches {
+            var start = 0
+            var i = 0
+            while i < stretch.count {
+                guard stretch[i].rrIntervalsMS.isEmpty else { i += 1; continue }
+                let gapStart = i
+                while i < stretch.count && stretch[i].rrIntervalsMS.isEmpty { i += 1 }
+                if Double(i - gapStart) > gapToleranceS {
+                    if gapStart > start { beatContinuousStretches.append(Array(stretch[start..<gapStart])) }
+                    start = i
+                }
+            }
+            if start < stretch.count { beatContinuousStretches.append(Array(stretch[start...])) }
+        }
+
+        for stretch in beatContinuousStretches {
+            // Preserve the legacy minimum continuous evidence requirement even
+            // though spectral windows now use a shorter wall-clock grid.
+            let minimumEvidenceS = windowS / 2.0
+            let beatDurationS = stretch.reduce(0.0) { sum, row in
+                sum + Double(row.rrIntervalsMS.reduce(0, +)) / 1000.0
+            }
+            guard Double(stretch.count) >= minimumEvidenceS,
+                  beatDurationS + 1e-9 >= minimumEvidenceS else { continue }
             var offset = 0
             while offset + wallClockWindowS <= stretch.count {
                 let winSlice = stretch[offset..<(offset + wallClockWindowS)]

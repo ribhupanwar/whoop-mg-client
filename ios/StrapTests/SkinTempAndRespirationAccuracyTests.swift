@@ -93,7 +93,7 @@ final class SkinTempAndRespirationAccuracyTests: XCTestCase {
     // MARK: - Baseline protection against partial overnight fixtures
 
     func testPartialEightHourNightDoesNotContaminatePersonalTemperatureBaseline() {
-        let baseStart = 1_798_000_000
+        let baseStart = 1_793_491_200 // 2026-11-01 00:00:00 UTC, matching the fixture's keys
         var days: [DayMetrics] = []
         // 7 representative nights at 34.0C (75% overnight coverage).
         for idx in 0..<7 {

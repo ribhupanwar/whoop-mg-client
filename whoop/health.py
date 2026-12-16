@@ -1708,7 +1708,29 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
     overcounted_windows = 0
     undercovered_windows = 0
 
+    # Split at sustained R-R dropout; short natural empty-second runs remain.
+    beat_continuous_stretches: list[list[V18Sample]] = []
     for stretch in stretches:
+        start = i = 0
+        while i < len(stretch):
+            if stretch[i].rr_intervals_ms:
+                i += 1
+                continue
+            gap_start = i
+            while i < len(stretch) and not stretch[i].rr_intervals_ms:
+                i += 1
+            if i - gap_start > RSA_GAP_TOLERANCE_S:
+                if gap_start > start:
+                    beat_continuous_stretches.append(stretch[start:gap_start])
+                start = i
+        if start < len(stretch):
+            beat_continuous_stretches.append(stretch[start:])
+
+    for stretch in beat_continuous_stretches:
+        minimum_evidence_s = RSA_WINDOW_S / 2.0
+        beat_duration_s = sum(sum(row.rr_intervals_ms) for row in stretch) / 1000.0
+        if len(stretch) < minimum_evidence_s or beat_duration_s + 1e-9 < minimum_evidence_s:
+            continue
         for offset in range(0, len(stretch) - win_s + 1, win_s):
             win = stretch[offset : offset + win_s]
             start_u = win[0].unix
@@ -1884,7 +1906,9 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
           if undercovered_windows else
           ("no usable RSA peak train - no qualifying respiratory modulation in the eligible R-R windows"
            if attempted_windows > 0 else
-           f"no usable RSA peak train - longest unbroken stretch {longest_unbroken_s} s, short of {min_required_s} s (needs a continuous still or sleep R-R window)"))),
+           (f"no usable RSA peak train - longest unbroken stretch {longest_unbroken_s} s, short of {min_required_s} s (needs a continuous still or sleep R-R window)"
+            if longest_unbroken_s < min_required_s else
+            f"no usable RSA peak train - no continuous R-R segment met the {min_required_s} s analysis window requirements")))),
         total_beats,
         0,
     )
