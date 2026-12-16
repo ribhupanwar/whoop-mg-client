@@ -71,6 +71,70 @@ struct Gen5V22Record: Equatable {
             channelRaw: rawBody[120], opaqueTail: Array(rawBody[121..<163]))
     }
 
+    /// Raw tag-5 reference writer view. The writer copies ring bytes 4..<72
+    /// into body bytes 2..<70. No physical freshness or validity claim.
+    struct Tag5WireFields: Equatable {
+        let embeddedWordRaw: UInt32
+        let prefixHalfwordsRaw: [UInt16]
+        let anchorBits: UInt32
+        let deltasRaw: [Int16]
+        let suffixWordRaw: UInt32
+        let suffixHalfwordRaw: UInt16
+        let sourceFlagRaw: UInt8
+        let sourceProcessingResultRaw: UInt8
+        let copiedRingSuffixRaw: [UInt8]
+        let opaqueTail: [UInt8]
+    }
+
+    var tag5WireFields: Tag5WireFields? {
+        guard rawBody.count == 163, tag == 5, rawBody[0] == 5,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        return Tag5WireFields(embeddedWordRaw: u32(2),
+            prefixHalfwordsRaw: [u16(6), u16(8)], anchorBits: u32(10),
+            deltasRaw: (0..<24).map { Int16(bitPattern: u16(14 + 2 * $0)) },
+            suffixWordRaw: u32(62), suffixHalfwordRaw: u16(66),
+            sourceFlagRaw: rawBody[68], sourceProcessingResultRaw: rawBody[69],
+            copiedRingSuffixRaw: Array(rawBody[2..<70]),
+            opaqueTail: Array(rawBody[70..<163]))
+    }
+
+    /// Raw tag-6 offsets corroborated by the pinned 50.41.1.0 writer.
+    /// No new calibration, timestamps or availability rules are inferred.
+    /// The last two body bytes remain opaque, not assumed zero padding.
+    struct Tag6WireFields: Equatable {
+        let prefixHalfwordRaw: UInt16
+        let prefixByteRaw: UInt8
+        let accelerationAxesRaw: [[Int16]]
+        let axisActivityCountersRaw: [UInt8]
+        let suffixByteRaw: UInt8
+        let suffixHalfwordRaw: UInt16
+        let opaqueTail: [UInt8]
+
+        /// The inspected writer zero-extends an input byte. Diagnostic only.
+        var suffixHighByteZero: Bool { suffixHalfwordRaw <= 0xFF }
+    }
+
+    var tag6WireFields: Tag6WireFields? {
+        guard rawBody.count == 163, tag == 6, rawBody[0] == 6,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        let axes = [5, 55, 105].map { start in
+            (0..<25).map { Int16(bitPattern: u16(start + 2 * $0)) }
+        }
+        return Tag6WireFields(prefixHalfwordRaw: u16(2), prefixByteRaw: rawBody[4],
+            accelerationAxesRaw: axes, axisActivityCountersRaw: Array(rawBody[155..<158]),
+            suffixByteRaw: rawBody[158], suffixHalfwordRaw: u16(159),
+            opaqueTail: Array(rawBody[161..<163]))
+    }
+
     var queuedOptical: QueuedOptical? {
         // rawBody begins at inner 13 (frame absolute 21).
         guard rawBody.count == 163, rawBody[0] == 9, rawBody[1] == 0,
@@ -95,6 +159,8 @@ struct Gen5V22Record: Equatable {
         let innerOffset: Int
         let firstADC: Int32
         let deltas: [Int16]
+        // Outside the tag-3 writer's delta loop; preserve without interpreting.
+        var unassignedTrailingWordRaw: UInt16? = nil
         var firstAmbiguousIndex: Int? {
             deltas.firstIndex { $0 == Int16.min || $0 == Int16.max }.map { $0 + 1 }
         }
@@ -109,6 +175,40 @@ struct Gen5V22Record: Equatable {
         }
     }
 
+    /// Candidate layout from the pinned 50.41.1.0 tag-3 writer. The
+    /// writer stores 23 deltas per anchor; intervening words are not written
+    /// by that routine. Research-only until packet and version linkage.
+    struct Tag3FirmwareLayout: Equatable {
+        let windows: [OpticalWindow]
+        let unwrittenWordsRaw: [UInt16]
+        let signalWordsRaw: [UInt32]
+        let metadataWordsRaw: [UInt16]
+        let flagsRaw: [UInt8]
+        let opaqueTail: [UInt8]
+    }
+
+    var tag3FirmwareLayout: Tag3FirmwareLayout? {
+        guard rawBody.count == 163, tag == 3, rawBody[0] == 3,
+              rawBody[1] == 0 else { return nil }
+        func u16(_ i: Int) -> UInt16 {
+            UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(u16(i)) | UInt32(u16(i + 2)) << 16
+        }
+        let windows = [2, 54].map { offset in
+            OpticalWindow(innerOffset: offset + Self.tagOffset,
+                          firstADC: Int32(bitPattern: u32(offset)),
+                          deltas: (0..<23).map { Int16(bitPattern: u16(offset + 4 + 2 * $0)) })
+        }
+        return Tag3FirmwareLayout(windows: windows,
+            unwrittenWordsRaw: [u16(52), u16(104)],
+            signalWordsRaw: (0..<5).map { u32(106 + 4 * $0) },
+            metadataWordsRaw: [u16(126), u16(128), u16(130)],
+            flagsRaw: [rawBody[132], rawBody[133]],
+            opaqueTail: Array(rawBody[134..<163]))
+    }
+
     struct TaggedFields: Equatable {
         let windows: [OpticalWindow]
         let embeddedUnix: UInt32?
@@ -121,6 +221,21 @@ struct Gen5V22Record: Equatable {
     /// Capture-backed layouts 1...6 from OpenStrap. Treat a nonzero
     /// subversion as opaque. In particular, tag 5 carries the earlier PIP
     /// record's timestamp and must not reuse metadata from its stale tail.
+    /// Alternate historical 24-delta interpretation, retained only for raw
+    /// research comparisons. The existing writer-prefix view remains primary.
+    var legacyTag3Windows: [OpticalWindow]? {
+        guard tag == 3, rawBody.count == 163, rawBody[1] == 0 else { return nil }
+        func u16(_ offset: Int) -> UInt16 {
+            let i = offset - 13
+            return UInt16(rawBody[i]) | UInt16(rawBody[i + 1]) << 8
+        }
+        return [15, 67].map { offset in
+            let bits = UInt32(u16(offset)) | UInt32(u16(offset + 2)) << 16
+            return OpticalWindow(innerOffset: offset, firstADC: Int32(bitPattern: bits),
+                deltas: (0..<24).map { Int16(bitPattern: u16(offset + 4 + 2 * $0)) })
+        }
+    }
+
     var taggedFields: TaggedFields? {
         guard rawBody.count == 163, rawBody[1] == 0, Self.knownTags.contains(tag) else { return nil }
         func byte(_ inner: Int) -> UInt8 { rawBody[inner - 13] }
@@ -134,9 +249,10 @@ struct Gen5V22Record: Equatable {
             let value = Double(Float(bitPattern: u32(inner)))
             return value.isFinite ? value : nil
         }
-        func window(_ offset: Int, _ count: Int) -> OpticalWindow {
+        func window(_ offset: Int, _ count: Int, unassignedWord: UInt16? = nil) -> OpticalWindow {
             let deltas = (0..<count).map { Int16(bitPattern: u16(offset + 4 + 2 * $0)) }
-            return OpticalWindow(innerOffset: offset, firstADC: Int32(bitPattern: u32(offset)), deltas: deltas)
+            return OpticalWindow(innerOffset: offset, firstADC: Int32(bitPattern: u32(offset)),
+                                 deltas: deltas, unassignedTrailingWordRaw: unassignedWord)
         }
         switch tag {
         case 1, 2, 4:
@@ -144,7 +260,11 @@ struct Gen5V22Record: Equatable {
                                 motionDeltaRaw: float(121), channelStateRaw: u16(137),
                                 primaryFlagsRaw: byte(143), accelerationAxesG: [])
         case 3:
-            return TaggedFields(windows: [window(15, 24), window(67, 24)], embeddedUnix: nil,
+            // Firmware 0x6893e/0x6896e writes 23 deltas per window;
+            // 0x4f7e0 copies the full tagged body into the R22 envelope.
+            // Decode only the written prefix; keep the two extra words raw.
+            return TaggedFields(windows: [window(15, 23, unassignedWord: u16(65)),
+                                          window(67, 23, unassignedWord: u16(117))], embeddedUnix: nil,
                                 motionDeltaRaw: float(123), channelStateRaw: u16(139),
                                 primaryFlagsRaw: byte(145), accelerationAxesG: [])
         case 5:

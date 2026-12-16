@@ -131,6 +131,126 @@ class V18DirectZipTests(unittest.TestCase):
             self.assertEqual(c["b97_nonzero_both_psnr_80"], 1)
             self.assertEqual(result["target_byte_histograms"]["71"], {6: 2})
 
+    def test_reference_spectral_code_counts_use_only_crc_verified_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            rows = []
+            for code in (0, 33, 33, 255):
+                payload = bytearray(v18())
+                payload[97] = code
+                payload[100:102] = b"\x80\x80" if code == 33 else b"\x01\x02"
+                rows.append(raw(build_frame(payload)))
+            # An explicit decoded-frame mirror cannot count as raw proof.
+            rows.append({"event": "frame", "uuid": CHANNEL, "inner_hex": bytes(payload).hex()})
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/spectrum.jsonl", jsonl(*rows))
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["b97_reference_occurrences"], 4)
+            self.assertEqual(c["b97_reference_zero_trials"], 1)
+            self.assertEqual(c["b97_reference_interior_trials"], 2)
+            self.assertEqual(c["b97_reference_ceiling_trials"], 1)
+            self.assertEqual(c["b97_code_33_trials"], 2)
+            self.assertEqual(c["b97_code_33_both_psnr_80"], 2)
+            self.assertEqual(c["b97_reference_ceiling_neither_psnr_80"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertEqual(c["b97_nonzero_trials"], 3)
+
+    def test_reference_spectral_grid_and_gait_wire_integration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            a = bytearray(v18())
+            a[97], a[55] = 0, 2
+            a[51:53] = (255).to_bytes(2, "little")
+            b = bytearray(a)
+            b[97], b[55] = 144, 1
+            b[51:53] = (256).to_bytes(2, "little")
+            bad = build_frame(a)
+            bad = bad[:-1] + bytes([bad[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    raw(build_frame(a)), raw(build_frame(b)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": a.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(bad)))
+            result = audit_archive(path)
+            self.assertFalse(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["reference_spectral_gait_occurrences"], 2)
+            self.assertEqual(c["reference_spectral_zero_gait_2_cadence_ff"], 1)
+            self.assertEqual(c["reference_spectral_interior_gait_1_cadence_wide"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+            grid = result["reference_spectral_grid"]
+            self.assertEqual(grid["reference_real_fft_points"], 2048)
+            self.assertEqual(grid["reference_bin_cycles_per_minute"], 0.732421875)
+            self.assertFalse(grid["physical_frequency_verified"])
+
+    def test_spectral_fit_and_r28_candidates_require_crc_verified_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            payload = bytearray(v18())
+            payload[73] = 8
+            payload[25] = 8
+            payload[97] = 33
+            r28 = b"\x2f\x1c" + bytes(14)
+            live = b"\x2b\x1c" + bytes(18)
+            event = b"\x31\x1c" + bytes(14)
+            broken = build_frame(r28)
+            broken = broken[:-1] + bytes([broken[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/a.jsonl", jsonl(
+                    raw(build_frame(payload)), raw(build_frame(r28)),
+                    raw(build_frame(live)), raw(build_frame(event)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": r28.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(broken)))
+            report = audit_archive(path)
+            self.assertFalse(report["complete"])
+            c = report["totals"]
+            self.assertEqual(c["spectral_fit_occurrences"], 1)
+            self.assertEqual(c["spectral_fit_state_2_b25_bit3_1"], 1)
+            self.assertEqual(c["spectral_fit_state_2_b97_code_33"], 1)
+            self.assertEqual(c["r28_history_candidate_occurrences"], 1)
+            self.assertEqual(c["r28_history_candidate_inner_len_16"], 1)
+            self.assertEqual(c["r28_live_candidate_occurrences"], 1)
+            self.assertEqual(c["r28_live_candidate_inner_len_20"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+
+    def test_reference_motion_census_uses_wire_only_and_separates_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            history = bytearray(1232)
+            history[:2] = b"\x2f\x15"
+            history[16:18] = (99).to_bytes(2, "little")
+            history[622:624] = (99).to_bytes(2, "little")
+            live = bytearray(history)
+            live[0] = 0x2B
+            live[16:18] = (100).to_bytes(2, "little")
+            broken = build_frame(history)
+            broken = broken[:-1] + bytes([broken[-1] ^ 1])
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/motion.jsonl", jsonl(
+                    raw(build_frame(history)), raw(build_frame(live)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": history.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(broken)))
+            result = audit_archive(path)
+            self.assertFalse(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["r21_reference_motion_history_occurrences"], 1)
+            self.assertEqual(c["r21_reference_motion_history_short_accel"], 1)
+            self.assertEqual(c["r21_reference_motion_history_declared_positions"], 99)
+            self.assertEqual(c["r21_reference_motion_history_reference_hold_positions"], 1)
+            self.assertEqual(c["r21_reference_motion_live_occurrences"], 1)
+            self.assertEqual(c["r21_reference_motion_live_full_accel"], 1)
+            self.assertEqual(c["r21_reference_motion_live_declared_positions"], 100)
+            self.assertEqual(c["r21_reference_motion_live_reference_hold_positions"], 0)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertGreater(c["bad_wire_frames"], 0)
+
     def test_route_reset_preserves_prior_wire_errors_and_partial_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "diag.zip"
@@ -275,6 +395,64 @@ class V18DirectZipTests(unittest.TestCase):
             expected_cohort = "wire_history_start:50.44.1.0/sp12.0.6/hw13-pcba69-opt0"
             self.assertIn(expected_cohort, report["firmware_marker_cohorts"])
             self.assertEqual(report["firmware_marker_cohorts"][expected_cohort]["v18_occurrences"], 1)
+
+    def test_reference_config_summary_requires_verified_raw_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            inner = bytearray(52)
+            inner[:4] = bytes([0x30, 0, 0x3D, 0])
+            inner[10:13] = bytes([40, 0, 2])
+            inner[45:48] = bytes([11, 1, 0x81])
+            wire = build_frame(inner)
+            bad = wire[:-1] + bytes([wire[-1] ^ 1])
+            different = bytearray(inner)
+            different[12] = 3
+            mismatch = bytearray(inner)
+            mismatch[47] = 0x10
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/config.jsonl", jsonl(
+                    raw(wire[:23]), raw(wire[23:]),
+                    raw(build_frame(different)),
+                    raw(build_frame(mismatch)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": inner.hex()},
+                ))
+                z.writestr("captures/bad.jsonl", jsonl(raw(bad)))
+            report = audit_archive(path)
+            c = report["totals"]
+            self.assertFalse(report["complete"])
+            self.assertEqual(c["wire_crc_verified"], 3)
+            self.assertGreater(c["bad_wire_frames"], 0)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertEqual(c["reference_config_summary_event_occurrences"], 3)
+            self.assertEqual(c["reference_config_summary_matching_shape"], 2)
+            self.assertEqual(c["reference_config_summary_different_shape"], 1)
+            self.assertEqual(c["reference_config_summary_matching_triplet"], 1)
+            self.assertEqual(c["reference_config_summary_different_triplet"], 1)
+            self.assertFalse(report["reference_config_summary"]["physical_summary_verified"])
+
+    def test_reference_record_layout_audit_does_not_reject_size_differences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diag.zip"
+            exact = bytes([0x2B, 16]) + bytes(1570)
+            different = bytes([0x2B, 16]) + bytes(1574)
+            r28 = bytes([0x2F, 28]) + bytes(14)
+            event = bytes([0x31, 16]) + bytes(14)
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("captures/layout.jsonl", jsonl(
+                    raw(build_frame(exact)), raw(build_frame(different)),
+                    raw(build_frame(r28)), raw(build_frame(event)),
+                    {"event": "frame", "uuid": CHANNEL, "inner_hex": exact.hex()},
+                ))
+            result = audit_archive(path)
+            self.assertTrue(result["complete"])
+            c = result["totals"]
+            self.assertEqual(c["wire_crc_verified"], 4)
+            self.assertEqual(c["reference_record_layout_occurrences"], 2)
+            self.assertEqual(c["reference_r16_live_matching_size"], 1)
+            self.assertEqual(c["reference_r16_live_different_size"], 1)
+            self.assertEqual(c["r28_history_candidate_occurrences"], 1)
+            self.assertEqual(c["explicit_frame_rows_ignored"], 1)
+            self.assertFalse(result["reference_record_layout"]["complete_writer_inventory"])
 
     def test_spo2_classification_and_multirevision_wire_counters(self):
         with tempfile.TemporaryDirectory() as tmp:

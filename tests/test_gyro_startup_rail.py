@@ -59,12 +59,26 @@ class TestGyroStartupRail(unittest.TestCase):
         report = verify_v21_raw_bytes(inner, imu)
         self.assertEqual(report["gyro_rail_samples"], 0)
 
-    def test_positive_rail_not_counted(self):
-        # +32767 is the positive rail; the diagnostic only flags -32768.
+    def test_positive_rail_not_counted_as_legacy_startup_negative_rail(self):
+        # Preserve the original negative-only API; independently report both endpoints.
         inner = imu_inner_with_gyro_rails((32767, 0, 0))
         imu = decode_v21(inner)
         report = verify_v21_raw_bytes(inner, imu)
         self.assertEqual(report["gyro_rail_samples"], 0)
+        self.assertEqual(report["gyro_negative_rail_samples"], 0)
+        self.assertEqual(report["gyro_positive_rail_samples"], 1)
+        self.assertEqual(report["gyro_any_rail_samples"], 1)
+        self.assertEqual(imu.gyro_rail_sample_count, 1)
+
+    def test_both_endpoints_in_one_vector_count_once(self):
+        inner = imu_inner_with_gyro_rails((-32768, 32767, 32767))
+        imu = decode_v21(inner)
+        report = verify_v21_raw_bytes(inner, imu)
+        self.assertEqual(report["gyro_rail_samples"], 1)
+        self.assertEqual(report["gyro_negative_rail_samples"], 1)
+        self.assertEqual(report["gyro_positive_rail_samples"], 1)
+        self.assertEqual(report["gyro_any_rail_samples"], 1)
+        self.assertEqual(imu.gyro_rail_sample_count, 1)
 
 
 if __name__ == "__main__":

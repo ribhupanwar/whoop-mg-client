@@ -339,6 +339,24 @@ class TestFramingAndCommands(unittest.TestCase):
 
 
 class TestDiagnosticsAndMemfault(unittest.TestCase):
+    def test_opaque_inbound_format2_does_not_reach_live_hr_route(self) -> None:
+        state = BridgeState()
+        nested = _build_inbound_gen5_frame(_make_type40_inner(hr=88))
+        opaque = bytearray(_build_inbound_gen5_frame(b"\x40\x01\x00\x00" + nested))
+        opaque[1] = 2
+        opaque[6:8] = crc16_modbus(opaque[:6]).to_bytes(2, "little")
+        genuine = _make_type40_inner(hr=72)
+        self.assertEqual(state.ingest_notification(GEN5.data, bytes(opaque[:12])), [])
+        self.assertEqual(state.ingest_notification(GEN5.data, bytes(opaque[12:]) +
+                         _build_inbound_gen5_frame(genuine)), [genuine])
+        self.assertEqual(state.type40_packets, 1)
+        summary = state.summary_dict()
+        key = "fd4b0005_data"
+        self.assertEqual(summary["reassembly_quarantined_format2_frames_by_char"][key], 1)
+        self.assertEqual(summary["reassembly_quarantined_format2_bytes_by_char"][key], len(opaque))
+        self.assertEqual(summary["reassembly_format2_partial_timeouts_by_char"][key], 0)
+        self.assertEqual(summary["reassembly_bad_frames_by_char"][key], 1)
+
     def test_memfault_0007_does_not_corrupt_puffin_reassembler(self) -> None:
         state = BridgeState()
         state.ingest_notification(GEN5.memfault, b"\x01device-info-fw50.43.1.0")
@@ -488,6 +506,10 @@ class TestBridgeLifecycleAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(report["readings"]), set(R22_READBACK_KEYS))
         self.assertTrue(all(v["status"] == "readback" for v in report["readings"].values()))
         self.assertFalse(report["effective_emission_verified"])
+        self.assertFalse(report["reference_policy"]["runtime_policy_verified"])
+        self.assertFalse(report["reference_policy"]["effective_emission_verified"])
+        self.assertEqual(report["reference_policy"]["reference_policy_firmware"], "50.42.1.0")
+        self.assertFalse(report["reference_policy"]["v8_selector_semantics_verified"])
         self.assertEqual([op for op, _, _ in client.written_opcodes],
                          [CMD_HELLO_GEN5] + [CMD_GET_FEATURE_FLAG] * len(R22_READBACK_KEYS))
 

@@ -1,24 +1,29 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// Bounded LRU memoizer for `MetricTimeline.make(...)` so SwiftUI `body` passes with
-/// unchanged inputs avoid recomputing DatedRecovery across 30–180 calendar days per frame.
-/// Every input that affects the rendered `[MetricDay]` (including day key, calendar timezone,
-/// live/manual activities, calories, sleep need, max HR, and imported overlays) is part of the
-/// equality key, so any data mutation invalidates synchronously with zero stale cache hits.
+/// Bounded LRU memoizer for `MetricTimeline.make(...)`. Keep only one exact
+/// dataset generation, shared across window queries, so previous day/activity
+/// arrays are not pinned in RAM after every change. Full value equality remains
+/// the invalidation key: no approximate hashes, truncation or stale cache hits.
 final class MetricTimelineMemoizer {
     static let shared = MetricTimelineMemoizer()
 
-    struct QueryKey: Equatable {
+    private struct Inputs: Equatable {
         let days: [DayMetrics]
         let live: [LiveActivityRecord]
         let manual: [ManualActivity]
         let caloriesByDay: [String: Double]
+        let imported: [String: WhoopImportedDay]
+    }
+
+    private struct QueryKey: Equatable {
         let endingDayKey: String
-        let timezoneIdentifier: String
+        let calendar: Calendar
         let count: Int
         let sleepNeedHours: Double
         let maxHR: Double?
-        let imported: [String: WhoopImportedDay]
     }
 
     private struct CacheEntry {
@@ -28,12 +33,27 @@ final class MetricTimelineMemoizer {
     }
 
     private let lock = NSLock()
+    private var inputs: Inputs?
     private var entries: [CacheEntry] = []
     private let maxEntries: Int
     private var accessCounter: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var memoryWarningObserver: NSObjectProtocol?
 
     init(maxEntries: Int = 12) {
         self.maxEntries = max(2, maxEntries)
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.clear() }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
     }
 
     func timeline(days: [DayMetrics],
@@ -48,20 +68,18 @@ final class MetricTimelineMemoizer {
                   calendar: Calendar = .current) -> [MetricDay] {
         let end = calendar.startOfDay(for: ending)
         let endingDayKey = JournalStore.dayKey(for: end, calendar: calendar)
-        let key = QueryKey(
-            days: days,
-            live: live,
-            manual: manual,
-            caloriesByDay: caloriesByDay,
-            endingDayKey: endingDayKey,
-            timezoneIdentifier: calendar.timeZone.identifier,
-            count: count,
-            sleepNeedHours: sleepNeedHours,
-            maxHR: maxHR,
-            imported: imported
-        )
+        let incoming = Inputs(days: days, live: live, manual: manual,
+                              caloriesByDay: caloriesByDay, imported: imported)
+        let key = QueryKey(endingDayKey: endingDayKey, calendar: calendar,
+                           count: count, sleepNeedHours: sleepNeedHours, maxHR: maxHR)
 
         lock.lock()
+        if inputs != incoming {
+            generation &+= 1
+            entries.removeAll(keepingCapacity: false)
+            inputs = incoming
+        }
+        let capturedGeneration = generation
         if let index = entries.firstIndex(where: { $0.key == key }) {
             accessCounter &+= 1
             entries[index].lastAccessTick = accessCounter
@@ -87,6 +105,10 @@ final class MetricTimelineMemoizer {
         )
 
         lock.lock()
+        defer { lock.unlock() }
+        // A calculation that finishes after invalidation still returns its own
+        // correct result, but must not resurrect the old dataset in the cache.
+        guard generation == capturedGeneration else { return computed }
         if let existing = entries.firstIndex(where: { $0.key == key }) {
             accessCounter &+= 1
             entries[existing].lastAccessTick = accessCounter
@@ -98,13 +120,14 @@ final class MetricTimelineMemoizer {
                 entries.remove(at: oldest)
             }
         }
-        lock.unlock()
         return computed
     }
 
     func clear() {
         lock.lock()
-        entries.removeAll()
+        generation &+= 1
+        entries.removeAll(keepingCapacity: false)
+        inputs = nil
         lock.unlock()
     }
 }

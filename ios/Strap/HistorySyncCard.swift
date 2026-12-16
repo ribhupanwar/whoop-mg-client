@@ -6,22 +6,17 @@ struct HistorySyncCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var band: BandLink { store.band }
 
-    private var active: Bool {
-        band.status == .draining || band.isDrainActiveForContract
-            || band.isSavingHistory || band.isAnalyzingHistory
-    }
+    private var stage: HistorySyncPresentation { band.historySyncPresentation }
 
     private var unresolvedIncident: HistoryOffloadIncident? {
         guard band.hasIncompleteHistoryForContract else { return nil }
         return band.lastHistoryOffloadIncident
     }
 
-    private var failed: Bool {
-        !active && (band.historySyncError != nil || unresolvedIncident != nil)
-    }
+    private var failed: Bool { stage == .failed }
 
     private var visible: Bool {
-        !store.isPreview && (active || failed)
+        !store.isPreview && (stage.isWorking || failed)
     }
 
     var body: some View {
@@ -54,7 +49,7 @@ struct HistorySyncCard: View {
                 }
 
                 if !failed {
-                    if band.status != .draining && !band.isSavingHistory,
+                    if stage == .analyzing,
                        let progress = band.historyProgress, let fraction = progress.fraction {
                         ProgressView(value: fraction) {
                             Text(progress.title)
@@ -84,20 +79,28 @@ struct HistorySyncCard: View {
     }
 
     private var title: String {
-        if failed { return "History sync needs attention" }
-        if band.status == .draining { return "Syncing band history" }
-        if band.isSavingHistory { return "Saving band history" }
-        return band.historyProgress?.title ?? "Analyzing band history"
+        switch stage {
+        case .failed: return "History sync needs attention"
+        case .preparing: return "Preparing band sync"
+        case .receiving: return "Syncing band history"
+        case .validating: return "Validating band history"
+        case .saving: return "Saving band history"
+        case .analyzing: return band.historyProgress?.title ?? "Analyzing band history"
+        case .idle, .complete: return ""
+        }
     }
 
     private var detail: String {
         if failed {
             return band.historySyncError ?? "History is incomplete. The previous failure was retained locally."
         }
-        if band.status == .draining {
+        if stage == .receiving || stage == .validating {
             return "\(band.historyDurableRecords) records saved so far"
         }
-        if band.isSavingHistory {
+        if stage == .preparing {
+            return "Checking the band clock before requesting history."
+        }
+        if stage == .saving {
             return "STRAP is saving the transferred data to this iPhone."
         }
         if let progress = band.historyProgress, progress.total > 0 {
