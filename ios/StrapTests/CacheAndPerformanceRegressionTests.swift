@@ -297,3 +297,158 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
         XCTAssertFalse(triggered)
     }
 }
+
+
+extension CacheAndPerformanceRegressionTests {
+    func testSlicedFingerprintAndPairedTicketPreserveExistingDigestAndNamespace() throws {
+        let cache = try HistoryAnalysisCache(url: directory.appendingPathComponent("slice.sqlite"))
+        let samples = (0..<700).map { cacheSample(1_800_000_000 + $0) }
+        let slices = [samples[0..<300], samples[400..<700]]
+        let copied = Array(samples[0..<300]) + Array(samples[400..<700])
+        let old = try XCTUnwrap(cache.ticket(key: "daily", samples: copied, context: "unchanged"))
+        let sliced = try XCTUnwrap(cache.ticket(key: "daily", sampleSlices: slices, context: "unchanged"))
+        XCTAssertEqual(sliced, old)
+        let beforePair = cache.telemetrySnapshot().fingerprintedSampleCount
+        let paired = try XCTUnwrap(cache.pairedTicket(from: sliced, key: "incremental"))
+        XCTAssertEqual(cache.telemetrySnapshot().fingerprintedSampleCount, beforePair)
+        let oldPair = try XCTUnwrap(cache.ticket(key: "incremental", samples: copied, context: "unchanged"))
+        XCTAssertEqual(paired, oldPair)
+        XCTAssertNotEqual(paired.key, sliced.key)
+        cache.save("day value", ticket: old)
+        cache.save("feature value", ticket: paired)
+        XCTAssertEqual(cache.load(String.self, ticket: sliced), "day value")
+        XCTAssertEqual(cache.load(String.self, ticket: oldPair), "feature value")
+        XCTAssertNotEqual(cache.ticket(key: "daily", sampleSlices: slices.reversed().map { $0 }, context: "unchanged"), sliced)
+        var checks = 0
+        let cancelled = cache.ticket(key: "daily", sampleSlices: slices, context: "unchanged", shouldContinue: {
+            checks += 1
+            return checks < 3
+        })
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(cache.load(String.self, ticket: sliced), "day value")
+    }
+
+    func testDayCheckpointSlicesMatchOldFilterAcrossOverlapsGapsAndReplaySeconds() {
+        let base = 1_800_000_000
+        let samples = (0..<50).flatMap { i in
+            [cacheSample(base + i), cacheSample(base + i, hr: 61)]
+        }
+        func period(_ start: Int, _ end: Int) -> SleepPeriod {
+            SleepPeriod(startUnix: base + start, endUnix: base + end,
+                        quietFraction: 0.9, meanHR: 60, wakeEvents: 0)
+        }
+        let periods = [period(6, 12), period(10, 24), period(38, 41), period(41, 45)]
+        let first = base + 20, last = base + 30
+        let expected = samples.filter { row in
+            (first <= row.unix && row.unix <= last)
+                || periods.contains { $0.startUnix <= row.unix && row.unix <= $0.endUnix }
+        }
+        let slices = DailyAnalysis.dayCheckpointSlices(in: samples, first: first, last: last, periods: periods)
+        XCTAssertEqual(slices.count, 2)
+        XCTAssertEqual(slices.flatMap { $0 }, expected)
+    }
+
+    func testDayRangeENMOMatchesPriorWholeArchiveAccumulatorExactly() {
+        let base = 1_800_000_000
+        let samples = [
+            cacheSample(base, motion: nil), cacheSample(base, motion: 0.02),
+            cacheSample(base, motion: 0.08), cacheSample(base + 1, motion: -1),
+            cacheSample(base + 2, motion: 0.001), cacheSample(base + 3, motion: 0.1),
+            cacheSample(base + 3, motion: 0.002), cacheSample(base + 5, motion: 0.5),
+            cacheSample(base + 10, motion: nil), cacheSample(base + 11, motion: 0.01)
+        ]
+        var original = IncrementalEnmoAccumulator()
+        for sample in samples {
+            if let acceleration = sample.dynamicAccelG {
+                original.append(unix: sample.unix, enmoG: acceleration)
+            }
+        }
+        for start in (base - 1)...(base + 12) {
+            for end in (base - 1)...(base + 12) {
+                let expected = original.summary(from: start, through: end)
+                let actual = DailyAnalysis.checkpointEnmoSummary(in: samples, from: start, through: end)
+                XCTAssertEqual(actual.count, expected.count)
+                XCTAssertEqual(actual.meanEnmoG?.bitPattern, expected.meanEnmoG?.bitPattern)
+                XCTAssertEqual(actual.immobileFraction?.bitPattern, expected.immobileFraction?.bitPattern)
+            }
+        }
+    }
+
+    func testIncrementalDayAppendReusesUntouchedDayAndHashesEachDependencyOnlyOnce() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_800_000_000
+        let first = (0..<360).map { cacheSample(base + $0) }
+        let second = (0..<360).map { cacheSample(base + 86_400 + $0) }
+        let rows = first + second
+        let url = directory.appendingPathComponent("incremental-days.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        var built = 0
+        let initial = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 180, calendar: calendar,
+            analyzedSleepSessions: [], analysisCache: cache, checkpointObserver: { _, reused in
+                if !reused { built += 1 }
+            })
+        XCTAssertEqual(initial.count, 2)
+        XCTAssertEqual(built, 2)
+        XCTAssertEqual(cache.telemetrySnapshot().fingerprintedSampleCount, UInt64(rows.count))
+
+        // Reopen to prove the reused day was durable, not just an L1 hit.
+        let reopened = try HistoryAnalysisCache(url: url)
+        let appended = rows + [cacheSample(base + 86_400 + 360, hr: 70)]
+        var reusedKeys: [String] = []
+        var rebuiltKeys: [String] = []
+        let incremental = DailyAnalysis.metrics(from: appended, sex: .male, maxHR: 180, calendar: calendar,
+            analyzedSleepSessions: [], analysisCache: reopened, checkpointObserver: { checkpoint, reused in
+                if reused { reusedKeys.append(checkpoint.dateKey) }
+                else { rebuiltKeys.append(checkpoint.dateKey) }
+            })
+        let baseline = DailyAnalysis.metrics(from: appended, sex: .male, maxHR: 180, calendar: calendar,
+            analyzedSleepSessions: [])
+        XCTAssertEqual(incremental, baseline)
+        XCTAssertEqual(reusedKeys, [initial[0].dateKey])
+        XCTAssertEqual(rebuiltKeys, [initial[1].dateKey])
+        XCTAssertEqual(reopened.telemetrySnapshot().fingerprintedSampleCount, UInt64(appended.count))
+    }
+
+    func testExactDetectorCheckpointRejectsChangedRowsAndCalendarAndReusesDurableResult() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_800_000_000
+        var samples = (0..<600).map { cacheSample(base + $0, hr: 75, motion: 0.2) }
+        samples += (600..<4500).map { cacheSample(base + $0, hr: 55, motion: 0.01) }
+        let url = directory.appendingPathComponent("sleep-detector.sqlite")
+        let reference = SleepDetect.detect(samples, calendar: calendar)
+        let cache = try HistoryAnalysisCache(url: url)
+        let fresh = cache.sleepPeriods(samples: samples, calendar: calendar)
+        XCTAssertFalse(fresh.reused)
+        XCTAssertEqual(fresh.periods, reference)
+        let reopened = try HistoryAnalysisCache(url: url)
+        var reusedTrace = false
+        let hit = reopened.sleepPeriods(samples: samples, calendar: calendar, traceSink: { trace in
+            reusedTrace = trace["gate"] as? String == "exactWindowCheckpoint"
+        })
+        XCTAssertTrue(hit.reused)
+        XCTAssertTrue(reusedTrace)
+        XCTAssertEqual(hit.periods, reference)
+        samples[0] = cacheSample(base, hr: 76, motion: 0.2)
+        let cancelled = reopened.sleepPeriods(samples: samples, calendar: calendar, shouldContinue: { false })
+        XCTAssertFalse(cancelled.reused)
+        let changed = reopened.sleepPeriods(samples: samples, calendar: calendar)
+        XCTAssertFalse(changed.reused)
+        XCTAssertEqual(changed.periods, SleepDetect.detect(samples, calendar: calendar))
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        XCTAssertFalse(reopened.sleepPeriods(samples: samples, calendar: calendar).reused)
+    }
+
+    func testDeferredLegacyStressPassDoesNotChangeOtherSummaryFields() {
+        let base = 1_800_000_000
+        let rows = (0..<360).map { cacheSample(base + $0, hr: 75, motion: 0.2) }
+        var expected = CaptureSummary.make(samples: rows, sex: .male, maxHR: 180, deferStressV2: true)
+        expected.awakeStress = nil
+        expected.outsideWorkoutStress = nil
+        expected.stressSeries = nil
+        let deferred = CaptureSummary.make(samples: rows, sex: .male, maxHR: 180,
+            deferStressV2: true, deferStressWindows: true)
+        XCTAssertEqual(deferred, expected)
+    }
+}

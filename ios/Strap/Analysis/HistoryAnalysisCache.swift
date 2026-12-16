@@ -46,6 +46,7 @@ final class HistoryAnalysisCache {
         let l1EntryCount: Int
         let l1PayloadBytes: Int
         let totalHashNanoseconds: UInt64
+        let fingerprintedSampleCount: UInt64
     }
 
     private struct MemoryEntry {
@@ -68,6 +69,7 @@ final class HistoryAnalysisCache {
     private var misses = 0
     private var stores = 0
     private var totalHashNanoseconds: UInt64 = 0
+    private var fingerprintedSampleCount: UInt64 = 0
     private(set) var lastError: String?
 
     init(url: URL, maxMemoryEntries: Int = 96, maxMemoryBytes: Int = 16 * 1024 * 1024) throws {
@@ -92,14 +94,26 @@ final class HistoryAnalysisCache {
     /// Zero-allocation canonical SHA-256 fingerprint across `context` and every field
     /// of every `V18Sample` + `BandRecordHeader`. Preserves bit-exact invalidation across
     /// field edits, optional nil-vs-value changes, timezone changes, and sample order.
-    func ticket<T: Encodable>(key: String, samples: [V18Sample], context: T) -> Ticket? {
+    func ticket<T: Encodable>(key: String, samples: [V18Sample], context: T,
+                              shouldContinue: () -> Bool = { true }) -> Ticket? {
+        ticket(key: key, sampleSlices: [samples[...]], context: context, shouldContinue: shouldContinue)
+    }
+
+    /// Hash ordered, disjoint slices as one logical input sequence. The byte
+    /// stream and recipe remain identical to the historical contiguous-array
+    /// fingerprint, so existing on-disk checkpoint rows are still usable.
+    func ticket<T: Encodable>(key: String, sampleSlices: [ArraySlice<V18Sample>], context: T,
+                              shouldContinue: () -> Bool = { true }) -> Ticket? {
         let startNs = DispatchTime.now().uptimeNanoseconds
+        var visited = 0
         defer {
             let elapsed = DispatchTime.now().uptimeNanoseconds &- startNs
             lock.lock()
             totalHashNanoseconds &+= elapsed
+            fingerprintedSampleCount &+= UInt64(visited)
             lock.unlock()
         }
+        guard shouldContinue() else { return nil }
         do {
             var hasher = SHA256()
             // Version tag isolates canonical digests from older JSON-encoded fingerprints cleanly
@@ -108,10 +122,16 @@ final class HistoryAnalysisCache {
             let contextData = try encoder.encode(context)
             Self.hashInt(contextData.count, into: &hasher)
             hasher.update(data: contextData)
-            Self.hashInt(samples.count, into: &hasher)
-            for sample in samples {
-                Self.feedCanonicalSample(sample, into: &hasher)
+            let count = sampleSlices.reduce(0) { $0 + $1.count }
+            Self.hashInt(count, into: &hasher)
+            for slice in sampleSlices {
+                for sample in slice {
+                    if visited.isMultiple(of: 256), !shouldContinue() { return nil }
+                    Self.feedCanonicalSample(sample, into: &hasher)
+                    visited += 1
+                }
             }
+            guard shouldContinue() else { return nil }
             let digestBytes = hasher.finalize()
             let digest = Self.hexString(digestBytes)
             return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: "canon-v1:\(digest)")
@@ -121,6 +141,41 @@ final class HistoryAnalysisCache {
             lock.unlock()
             return nil
         }
+    }
+
+    /// The logical key namespaces the value but is not part of its digest.
+    /// Use only for a second value with exactly the same rows and context.
+    func pairedTicket(from ticket: Ticket?, key: String) -> Ticket? {
+        guard let ticket else { return nil }
+        return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: ticket.fingerprint)
+    }
+
+    /// Exact-window detector reuse. A changed sample, ordering, calendar or
+    /// app build invalidates the result. Never splice sleep boundaries from
+    /// an earlier prefix: detection uses whole-window evidence.
+    func sleepPeriods(samples: [V18Sample], calendar: Calendar,
+                      traceSink: SleepDetect.TraceSink? = nil,
+                      shouldContinue: () -> Bool = { true }) -> (periods: [SleepPeriod], reused: Bool) {
+        struct Context: Codable {
+            let build: SleepUpgradeReconciliation.BuildStamp
+            let onsetRecipe: Int
+            let calendar: Calendar
+            let operatingSystem: String
+        }
+        guard shouldContinue() else { return ([], false) }
+        let context = Context(build: SleepUpgradeReconciliation.BuildStamp.current(),
+                              onsetRecipe: SleepDetect.onsetRecipe, calendar: calendar,
+                              operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString)
+        let ticket = ticket(key: "sleep-detector-exact-window-v1", samples: samples,
+                            context: context, shouldContinue: shouldContinue)
+        guard shouldContinue() else { return ([], false) }
+        if let periods = load([SleepPeriod].self, ticket: ticket) {
+            traceSink?(["gate": "exactWindowCheckpoint", "verdict": "reused", "periodCount": periods.count])
+            return (periods, true)
+        }
+        let periods = SleepDetect.detect(samples, calendar: calendar, traceSink: traceSink)
+        if shouldContinue() { save(periods, ticket: ticket) }
+        return (periods, false)
     }
 
     func load<T: Decodable>(_ type: T.Type, ticket: Ticket?) -> T? {
@@ -204,7 +259,8 @@ final class HistoryAnalysisCache {
             stores: stores,
             l1EntryCount: memoryCache.count,
             l1PayloadBytes: memoryPayloadBytes,
-            totalHashNanoseconds: totalHashNanoseconds
+            totalHashNanoseconds: totalHashNanoseconds,
+            fingerprintedSampleCount: fingerprintedSampleCount
         )
     }
 
