@@ -260,9 +260,8 @@ enum StrapBackup {
         guard !FileManager.default.fileExists(atPath: pending.path) else { throw failure("A restore is already pending. Restart STRAP to finish it.") }
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         // Copy to a unique sibling, then atomically publish the pending request.
-        // Do not consume the validated preview: callers may retry after a
-        // recoverable activation failure, and moveItem can surface a misleading
-        // ENOENT while removing a source tree on simulator/APFS paths.
+        // Preserve borrowed folders. Consume an owned preview only after the
+        // pending copy has been successfully published.
         let staging = support.appendingPathComponent("restore-staging-" + UUID().uuidString)
         do {
             try fm.copyItem(at: preview.folder, to: staging)
@@ -272,6 +271,9 @@ enum StrapBackup {
             // Never leave that unvalidated copy behind for a later startup.
             try? fm.removeItem(at: staging)
             throw error
+        }
+        if preview.isDisposable {
+            try fm.removeItem(at: preview.folder)
         }
     }
     /// Removes the temporary tree of a preview the person declined. Never touches
