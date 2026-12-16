@@ -44,6 +44,7 @@ final class AppStore: ObservableObject {
     private var monitorCancellable: AnyCancellable?
     private var healthWidgetCancellable: AnyCancellable?
     private var batteryNoticeCancellable: AnyCancellable?
+    private var healthNightlyExportCancellable: AnyCancellable?
     private var workoutCoordinator: WorkoutLiveActivityCoordinator?
     private var recordedRunRelayCancellable: AnyCancellable?
     private let healthWidgetCoalescer = WidgetReloadCoalescer(minimumInterval: 60)
@@ -173,7 +174,17 @@ final class AppStore: ObservableObject {
         batteryNoticeCancellable = band.$batteryPercent.dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] fresh in
-                guard let self, let fresh, self.band.isConnected,
+                guard let self else { return }
+                if !self.isPreview, let observedAt = self.band.batteryObservedAt {
+                    let deviceID = self.band.preferredBandID ?? self.band.serialNumber ?? "default-band"
+                    BatteryIntelligenceStore.shared.record(
+                        percent: fresh,
+                        isCharging: self.band.isCharging,
+                        observedAt: observedAt,
+                        deviceID: deviceID
+                    )
+                }
+                guard let fresh, self.band.isConnected,
                       !self.band.isCharging, LocalWellnessNotice.lowBattery(fresh), !self.isPreview else { return }
                 let observed = Date()
                 Task { @MainActor [weak self] in
@@ -221,6 +232,18 @@ final class AppStore: ObservableObject {
                 await self?.activateHealthKit(exportBacklog: true)
             }
         }
+        healthNightlyExportCancellable = Publishers.CombineLatest(band.$days, band.$summary)
+            .dropFirst()
+            .debounce(for: .seconds(5), scheduler: RunLoop.main)
+            .sink { [weak self] days, summary in
+                guard let self, !self.isPreview, self.settings.healthKitEnabled, self.health.state.isOn,
+                      !self.band.isAnalyzingHistory else { return }
+                let sessions = summary?.sleepSessions ?? []
+                Task { [weak self] in
+                    await self?.health.exportNightlyMetrics(days: days, sessions: sessions)
+                }
+            }
+        HabitReminderStore.rescheduleAll()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.workoutCoordinator = WorkoutLiveActivityCoordinator(
@@ -765,6 +788,10 @@ final class AppStore: ObservableObject {
         for record in liveActivities {
             await health.export(live: record)
         }
+        await health.exportNightlyMetrics(
+            days: band.days,
+            sessions: band.summary?.sleepSessions ?? []
+        )
     }
 
     func manualActivities(on dateKey: String) -> [ManualActivity] {

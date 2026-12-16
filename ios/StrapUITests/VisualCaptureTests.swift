@@ -732,6 +732,25 @@ final class VisualCaptureTests: XCTestCase {
         // Navigation is read-only: do not toggle appearance, widget sharing,
         // research capture or a workout setting merely to take screenshots.
         goBack(in: app)
+        // Do not begin scrolling the outgoing destination during the pop.
+        guard preferencesTitle.waitForNonExistence(timeout: 8) else {
+            XCTFail("App Preferences dismissal must return to More")
+            return
+        }
+        assertHittable(app.buttons["tab.more"], "App Preferences dismissal must restore the More tab")
+        // The restored scroll offset may be below the target. The generic
+        // reveal helper only scrolls upward when the target has no AX frame.
+        // Recover from a known top anchor before performing the same real tap.
+        if !preferencesLink.isHittable {
+            let scroll = app.scrollViews.firstMatch
+            XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+            let profile = app.buttons["more.profile"]
+            for _ in 0..<8 where !profile.isHittable && !preferencesLink.isHittable {
+                scroll.swipeDown()
+            }
+            XCTAssertTrue(profile.isHittable || preferencesLink.isHittable,
+                          "More root or App Preferences must be reachable after dismissal")
+        }
         reveal(preferencesLink, in: app)
         preferencesLink.tap()
         XCTAssertTrue(preferencesTitle.waitForExistence(timeout: 8))

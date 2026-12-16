@@ -822,16 +822,18 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
                     if v20.isConflictFreeClean25Hz { opticalClean += 1 }
                 }
 
-                guard let v18 = provider.v18ByUnix[unix], v18.wearing else { continue }
-                wearConfirmed += 1
-
+                // Missing positive wear cannot erase measured motion from another
+                // stream. Reject known motion anywhere in the optical burst first.
+                let v18 = provider.v18ByUnix[unix]
                 let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
                 let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
-                let v18G = v18.dynamicAccelG
+                let v18G = v18?.dynamicAccelG
                 let measuredMotion = [imuG, v22G, v18G].compactMap { $0 }
                 if measuredMotion.contains(where: { !$0.isFinite || !(0...0.08).contains($0) }) {
                     return false
                 }
+                guard v18?.wearing == true else { continue }
+                wearConfirmed += 1
                 if !measuredMotion.isEmpty {
                     measuredStill += 1
                 }
@@ -860,9 +862,26 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
                 return agrees ? .corroborated : .discordant
             }
             if rrRPM != nil { return .singleSourceV18 }
+            // Without RSA, disagreement between optical streams is still
+            // disagreement, not a coherent single-source candidate.
+            if let v26RPM, let v20RPM, abs(v26RPM - v20RPM) > 1.5 {
+                return .discordant
+            }
             if !opticalValues.isEmpty { return .singleSourceOptical }
             return .unavailable
         }()
+
+        // Count nonoverlapping 40-second intervals, not streams. V20 and
+        // V26 can observe the same optical interval; that is not two
+        // independent pieces of temporal support.
+        var independentOpticalWindows = 0
+        var previousEnd: Int?
+        let opticalEnds = cleanV26.map(\.endUnix) + cleanV20.map(\.endUnix)
+        for end in opticalEnds.map(Int.init).sorted() {
+            if let previousEnd, end - previousEnd < 40 { continue }
+            independentOpticalWindows += 1
+            previousEnd = end
+        }
 
         let confidence: FeatureConfidence = {
             switch agreement {
@@ -871,7 +890,7 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
             case .singleSourceV18:
                 return rrResult.windows >= 5 ? .moderate : .low
             case .singleSourceOptical:
-                return (cleanV26.count + cleanV20.count) >= 3 ? .moderate : .low
+                return independentOpticalWindows >= 3 ? .moderate : .low
             case .discordant:
                 return .low
             case .unavailable:
@@ -890,7 +909,9 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
             case .singleSourceOptical:
                 return rrResult.reason ?? "V18 RR sparse; optical modulation available as candidate only"
             case .discordant:
-                return "Optical and V18 RR estimates differ >1.5 rpm; retaining V18 RR conservatively"
+                return rrRPM != nil
+                    ? "Optical and V18 RR estimates differ >1.5 rpm; retaining V18 RR conservatively"
+                    : "V20 and V26 optical estimates differ >1.5 rpm; no corroborated respiratory estimate"
             case .unavailable:
                 return rrResult.reason ?? "Insufficient motion-free wearing windows"
             }
@@ -908,7 +929,8 @@ struct RespiratoryEvidenceSummary: Equatable, Codable {
             v20ValidBursts: cleanV20.count,
             rejectedNon25HzFrames: rejectedNon25Hz,
             motionArtifactRejectedWindows: rejectedMotion,
-            coverageFraction: max(sessionQuery.v18CoverageFraction, sessionQuery.v20CoverageFraction),
+            coverageFraction: max(sessionQuery.v18CoverageFraction,
+                                  max(sessionQuery.v20CoverageFraction, sessionQuery.v26Valid25HzCoverageFraction)),
             agreement: agreement,
             confidence: confidence,
             safeFallbackReason: fallbackReason

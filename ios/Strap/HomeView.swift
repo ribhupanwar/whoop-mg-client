@@ -28,7 +28,7 @@ struct HomeView: View {
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
     @State private var syncSuccessDismissal: Task<Void, Never>?
-    @State private var hasObservedInitialSync = false
+    @State private var lastPresentedSyncAt: Date?
     @State private var dayOffset = 0
     @State private var historicalScores: HomeDatedScores?
     @State private var showLogger = false
@@ -68,11 +68,11 @@ struct HomeView: View {
         if previewsActiveRefresh { return true }
         guard !demo else { return false }
         return isPullRefreshing || HomeHistoryRefresh.isActive(
-            status: store.band.status,
-            saving: store.band.isSavingHistory,
-            analyzing: store.band.isAnalyzingHistory,
-            failed: store.band.historySyncError != nil
-        )
+            status: store.band.status, stage: store.band.historySyncPresentation)
+    }
+
+    private var presentableSyncCompletion: Date? {
+        store.band.historySyncPresentation == .complete ? store.band.lastHistorySyncAt : nil
     }
 
     private var isRefreshingVisible: Bool {
@@ -103,7 +103,8 @@ struct HomeView: View {
                         .padding(.bottom, 5)
                         .accessibilityIdentifier("home.history.scope")
                 }
-                if let completedAt = syncSuccessAt {
+                if let completedAt = syncSuccessAt,
+                   store.band.historySyncPresentation == .complete {
                     syncSuccessBanner(completedAt: completedAt)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -144,7 +145,7 @@ struct HomeView: View {
         .onAppear {
             UIRefreshControl.appearance().tintColor = .clear
             // An existing persisted completion is not a new sync success.
-            hasObservedInitialSync = true
+            lastPresentedSyncAt = store.band.lastHistorySyncAt
             AppOpenDayTracker.recordOpen()
             appStreak = AppOpenStreak.stored().current
             nextWake = WakeAlarm.nextWakeDate()
@@ -208,9 +209,7 @@ struct HomeView: View {
         .refreshable {
             guard !demo,
                   HomeHistoryRefresh.canRequest(
-                    status: store.band.status,
-                    saving: store.band.isSavingHistory,
-                    analyzing: store.band.isAnalyzingHistory
+                    status: store.band.status, stage: store.band.historySyncPresentation
                   ) else { return }
             isPullRefreshing = true
             defer { isPullRefreshing = false }
@@ -224,15 +223,11 @@ struct HomeView: View {
             let startTime = Date()
             var observedActive = false
             while Date().timeIntervalSince(startTime) < 35 {
-                if store.band.historySyncError != nil {
+                let stage = store.band.historySyncPresentation
+                if stage == .failed {
                     break
                 }
-                let active = HomeHistoryRefresh.isActive(
-                    status: store.band.status,
-                    saving: store.band.isSavingHistory,
-                    analyzing: store.band.isAnalyzingHistory,
-                    failed: false
-                )
+                let active = HomeHistoryRefresh.isActive(status: store.band.status, stage: stage)
                 if active {
                     observedActive = true
                 } else if observedActive || Date().timeIntervalSince(startTime) > 1.2 {
@@ -245,15 +240,24 @@ struct HomeView: View {
                 }
             }
         }
-        .onChange(of: store.band.lastHistorySyncAt) { _, completedAt in
-            guard hasObservedInitialSync, let completedAt,
-                  store.band.historySyncError == nil else { return }
+        .onChange(of: presentableSyncCompletion) { _, completedAt in
+            guard let completedAt, completedAt != lastPresentedSyncAt else { return }
+            lastPresentedSyncAt = completedAt
             syncSuccessDismissal?.cancel()
             withAnimation(.easeInOut(duration: 0.25)) { syncSuccessAt = completedAt }
             syncSuccessDismissal = Task { @MainActor in
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeInOut(duration: 0.25)) { syncSuccessAt = nil }
+            }
+        }
+        .onChange(of: store.band.historySyncPresentation) { _, stage in
+            switch stage {
+            case .preparing, .receiving, .validating, .failed:
+                syncSuccessDismissal?.cancel()
+                syncSuccessAt = nil
+            case .idle, .saving, .analyzing, .complete:
+                break
             }
         }
         .onDisappear {
@@ -1811,13 +1815,13 @@ enum HomeRefreshConstants {
 }
 
 enum HomeHistoryRefresh {
-    static func isActive(status: BandStatus, saving: Bool, analyzing: Bool, failed: Bool) -> Bool {
-        guard !failed else { return false }
-        return status == .authenticating || status == .draining || saving || analyzing
+    static func isActive(status: BandStatus, stage: HistorySyncPresentation) -> Bool {
+        guard stage != .failed else { return false }
+        return status == .authenticating || stage.isWorking
     }
 
-    static func canRequest(status: BandStatus, saving: Bool, analyzing: Bool) -> Bool {
-        guard !saving, !analyzing else { return false }
+    static func canRequest(status: BandStatus, stage: HistorySyncPresentation) -> Bool {
+        guard !stage.isWorking else { return false }
         switch status {
         case .authenticating, .draining, .scanning, .connecting, .reconnecting:
             return false
