@@ -110,6 +110,16 @@ MULTI_CENTROIDS_14D: dict[ExerciseKind, tuple[tuple[float, ...], ...]] = {
 
 
 @dataclass(frozen=True)
+class RepEvent:
+    onset_s: float
+    peak_s: float
+    return_s: float
+    completion_s: float
+    rom: float
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
 class ExerciseSetSegment:
     start_unix: float
     end_unix: float
@@ -120,6 +130,9 @@ class ExerciseSetSegment:
     partial_reps_rejected: int = 0
     shadow_70d_exercise: ExerciseKind | None = None
     shadow_70d_confidence: float | None = None
+    shadow_canonical_exercise: ExerciseKind | None = None
+    shadow_canonical_confidence: float | None = None
+    rep_events: tuple[RepEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -428,6 +441,228 @@ def classify_shadow_70d(
     return best_kind, round(min(0.99, max(0.0, best_sc)), 3)
 
 
+def embed_canonical_temporal_56d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[float]:
+    """Canonical gravity-aligned (e_g, e_h1, e_h2) + multi-lag ACF + 3-band DFT 56-D motion embedding."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 10:
+        return [0.0] * 56
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    hx: list[float] = []
+    hy: list[float] = []
+    hz_v: list[float] = []
+    h_mags: list[float] = []
+    for i in range(n):
+        p = dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2]
+        vx, vy, vz = dx[i] - p * eg[0], dy[i] - p * eg[1], dz[i] - p * eg[2]
+        hx.append(vx)
+        hy.append(vy)
+        hz_v.append(vz)
+        h_mags.append(vx * vx + vy * vy + vz * vz)
+
+    pk_i = max(range(n), key=lambda k: h_mags[k])
+    hm = math.sqrt(h_mags[pk_i])
+    if hm > 1e-4:
+        eh1 = (hx[pk_i] / hm, hy[pk_i] / hm, hz_v[pk_i] / hm)
+    else:
+        ref = (1.0, 0.0, 0.0) if abs(eg[0]) < 0.8 else (0.0, 1.0, 0.0)
+        d = ref[0] * eg[0] + ref[1] * eg[1] + ref[2] * eg[2]
+        ox, oy, oz = ref[0] - d * eg[0], ref[1] - d * eg[1], ref[2] - d * eg[2]
+        om = max(1e-6, math.sqrt(ox * ox + oy * oy + oz * oz))
+        eh1 = (ox / om, oy / om, oz / om)
+    eh2 = (
+        eg[1] * eh1[2] - eg[2] * eh1[1],
+        eg[2] * eh1[0] - eg[0] * eh1[2],
+        eg[0] * eh1[1] - eg[1] * eh1[0],
+    )
+
+    a_par = [dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2] for i in range(n)]
+    a_h1 = [dx[i] * eh1[0] + dy[i] * eh1[1] + dz[i] * eh1[2] for i in range(n)]
+    a_h2 = [dx[i] * eh2[0] + dy[i] * eh2[1] + dz[i] * eh2[2] for i in range(n)]
+
+    gx_p = list(gx_dps[:n]) if gx_dps and len(gx_dps) >= n else [0.0] * n
+    gy_p = list(gy_dps[:n]) if gy_dps and len(gy_dps) >= n else [0.0] * n
+    gz_p = list(gz_dps[:n]) if gz_dps and len(gz_dps) >= n else [0.0] * n
+    g_par = [gx_p[i] * eg[0] + gy_p[i] * eg[1] + gz_p[i] * eg[2] for i in range(n)]
+    g_h1 = [gx_p[i] * eh1[0] + gy_p[i] * eh1[1] + gz_p[i] * eh1[2] for i in range(n)]
+    g_h2 = [gx_p[i] * eh2[0] + gy_p[i] * eh2[1] + gz_p[i] * eh2[2] for i in range(n)]
+
+    feats: list[float] = [gm, abs(eg[0]), abs(eg[1]), abs(eg[2])]
+    can_axes = (a_par, a_h1, a_h2, g_par, g_h1, g_h2)
+    tot_ae = max(1e-9, sum(statistics.fmean(v * v for v in arr) for arr in can_axes[:3]))
+    tot_ge = max(1e-6, sum(statistics.fmean(v * v for v in arr) for arr in can_axes[3:]))
+    for idx, arr in enumerate(can_axes):
+        e = statistics.fmean(v * v for v in arr)
+        feats.append(e / (tot_ae if idx < 3 else tot_ge))
+        feats.append(math.sqrt(e))
+        srt = sorted(arr)
+        feats.append(srt[min(n - 1, int(0.9 * n))] - srt[int(0.1 * n)])
+        for sec in (0.3, 0.8, 1.5, 2.5):
+            lag = int(round(sec * sample_rate_hz))
+            if n > lag > 0 and e > 1e-9:
+                feats.append(statistics.fmean(arr[i] * arr[i - lag] for i in range(lag, n)) / e)
+            else:
+                feats.append(0.0)
+
+    amag = [math.sqrt(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2) for i in range(n)]
+    gmag = [math.sqrt(gx_p[i] ** 2 + gy_p[i] ** 2 + gz_p[i] ** 2) for i in range(n)]
+    for sig in (amag, a_par, gmag):
+        m = statistics.fmean(sig)
+        c = [v - m for v in sig]
+        bands: list[float] = []
+        for f_lo, f_hi in ((0.15, 0.45), (0.45, 1.20), (1.20, 3.00)):
+            p_band = 0.0
+            for f in (f_lo, 0.5 * (f_lo + f_hi), f_hi):
+                w = 2.0 * math.pi * f / sample_rate_hz
+                re_v = sum(c[i] * math.cos(w * i) for i in range(0, n, 2))
+                im_v = sum(c[i] * math.sin(w * i) for i in range(0, n, 2))
+                p_band += re_v * re_v + im_v * im_v
+            bands.append(p_band)
+        btot = max(1e-9, sum(bands))
+        feats.extend(b / btot for b in bands)
+    amag_sd = math.sqrt(statistics.fmean((v - statistics.fmean(amag)) ** 2 for v in amag))
+    feats.append(amag_sd / max(1e-6, statistics.fmean(amag)))
+    return feats
+
+
+def fit_canonical_multi_centroid(
+    samples_by_label: dict[str, Sequence[Sequence[float]]],
+    *,
+    k_per_class: int = 4,
+) -> tuple[list[float], list[float], dict[str, list[list[float]]]]:
+    """Train z-score normalization and L2-normalized multi-centroids strictly from training features."""
+    all_vecs = [list(v) for vecs in samples_by_label.values() for v in vecs]
+    if not all_vecs:
+        return [0.0] * 56, [1.0] * 56, {}
+    d = len(all_vecs[0])
+    mu = [statistics.fmean(v[i] for v in all_vecs) for i in range(d)]
+    sd = [max(1e-6, math.sqrt(statistics.fmean((v[i] - mu[i]) ** 2 for v in all_vecs))) for i in range(d)]
+    centroids: dict[str, list[list[float]]] = {}
+    for cls, vecs in sorted(samples_by_label.items()):
+        if not vecs:
+            continue
+        zn = [_l2_normalize([(v[i] - mu[i]) / sd[i] for i in range(d)]) for v in vecs]
+        step = max(1, len(zn) // max(1, k_per_class))
+        subs = [
+            _l2_normalize([statistics.fmean(grp[r][j] for r in range(len(grp))) for j in range(d)])
+            for grp in (zn[i : i + step] for i in range(0, len(zn), step))
+            if grp
+        ]
+        if subs:
+            centroids[cls] = subs
+    return mu, sd, centroids
+
+
+def score_canonical_multi_centroid(
+    feats: Sequence[float],
+    mu: Sequence[float],
+    sd: Sequence[float],
+    centroids: dict[str, Sequence[Sequence[float]]],
+    *,
+    reject_sim: float = 0.55,
+    reject_margin: float = 0.02,
+) -> tuple[str | None, float, float]:
+    """Score raw feature vector against calibrated L2 multi-centroids with unknown rejection."""
+    d = len(mu)
+    if not centroids or len(feats) < d:
+        return None, 0.0, 0.0
+    e = _l2_normalize([(feats[i] - mu[i]) / max(1e-6, sd[i]) for i in range(d)])
+    scored = sorted(
+        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    best_cls, best_sim = scored[0]
+    margin = best_sim - (scored[1][1] if len(scored) > 1 else 0.0)
+    accepted = best_sim >= reject_sim and margin >= reject_margin
+    return (best_cls if accepted else None), best_sim, margin
+
+
+_CANONICAL_SPECS_12: tuple[tuple[ExerciseKind, tuple[float, float, float, float, float, float, float]], ...] = (
+    (ExerciseKind.SHOULDER_PRESS,   (0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)),
+    (ExerciseKind.CHEST_PRESS,      (0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)),
+    (ExerciseKind.BENCH_PRESS,      (0.15, 0.20, 0.92, 0.05, 0.05, 0.55, 22.0)),
+    (ExerciseKind.SQUAT,            (0.20, 0.92, 0.20, 0.04, 0.30, 0.10, 8.0)),
+    (ExerciseKind.BICEP_CURL,       (0.18, 0.55, 0.72, 0.05, 0.25, 0.25, 130.0)),
+    (ExerciseKind.TRICEP_EXTENSION, (0.14, 0.80, 0.48, 0.08, 0.55, 0.20, 95.0)),
+    (ExerciseKind.DEADLIFT,         (0.22, 0.88, 0.38, 0.05, 0.42, 0.26, 8.0)),
+    (ExerciseKind.LUNGE,            (0.16, 0.95, 0.18, 0.24, 0.48, 0.06, 10.0)),
+    (ExerciseKind.DUMBBELL_ROW,     (0.36, 0.68, 0.62, 0.45, 0.24, 0.18, 34.0)),
+    (ExerciseKind.LATERAL_RAISE,    (0.76, 0.54, 0.28, 0.55, 0.22, 0.08, 66.0)),
+    (ExerciseKind.PUSH_UP,          (0.58, 0.18, 0.78, 0.08, 0.08, 0.48, 4.0)),
+    (ExerciseKind.PULL_UP,          (0.36, 0.90, 0.22, 0.12, 0.48, 0.08, 30.0)),
+)
+_CANONICAL_56D_BUNDLE: tuple[list[float], list[float], dict[str, list[list[float]]]] | None = None
+
+
+def _get_canonical_56d_bundle() -> tuple[list[float], list[float], dict[str, list[list[float]]]]:
+    """Build deterministic multi-centroid canonical 56-D prototypes from STRAP kinematic specifications."""
+    global _CANONICAL_56D_BUNDLE
+    if _CANONICAL_56D_BUNDLE is not None:
+        return _CANONICAL_56D_BUNDLE
+    samples_by_label: dict[str, list[list[float]]] = {}
+    hz = 50.0
+    n = 400
+    for kind, (gx, gy, gz, axa, aya, aza, gdps) in _CANONICAL_SPECS_12:
+        vecs: list[list[float]] = []
+        for rep_hz, tilt in ((0.32, -0.06), (0.40, 0.0), (0.50, 0.06), (0.60, 0.02)):
+            w = 2.0 * math.pi * rep_hz
+            ct, st = math.cos(tilt), math.sin(tilt)
+            ax_l, ay_l, az_l, gx_l, gy_l, gz_l = [], [], [], [], [], []
+            for i in range(n):
+                s = math.sin(w * (i / hz))
+                c = math.cos(w * (i / hz))
+                rx, ry, rz = gx + axa * s, gy + aya * s, gz + aza * s
+                ax_l.append(rx * ct - rz * st)
+                ay_l.append(ry)
+                az_l.append(rx * st + rz * ct)
+                gx_l.append(gdps * c)
+                gy_l.append(0.3 * gdps * s)
+                gz_l.append(0.2 * gdps * c)
+            vecs.append(embed_canonical_temporal_56d(ax_l, ay_l, az_l, gx_l, gy_l, gz_l, sample_rate_hz=hz))
+        samples_by_label[kind.value] = vecs
+    _CANONICAL_56D_BUNDLE = fit_canonical_multi_centroid(samples_by_label, k_per_class=4)
+    return _CANONICAL_56D_BUNDLE
+
+
+def classify_canonical_shadow_56d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> tuple[ExerciseKind, float]:
+    """Shadow 56-D canonical gravity-aligned + temporal spectral classifier (independent STRAP model)."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 20:
+        return ExerciseKind.UNKNOWN, 0.0
+    feats = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    mu, sd, centroids = _get_canonical_56d_bundle()
+    pred_val, sim, _ = score_canonical_multi_centroid(
+        feats, mu, sd, centroids, reject_sim=0.52, reject_margin=0.015
+    )
+    if pred_val is None:
+        return ExerciseKind.UNKNOWN, round(max(0.0, sim), 3)
+    return ExerciseKind(pred_val), round(min(0.99, max(0.0, sim)), 3)
+
+
 def build_temporal_rep_window_11ch(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -469,7 +704,7 @@ _ROTATIONAL_EXERCISES = {
 }
 
 
-def _count_reps_detailed(
+def _detect_rep_events_internal(
     ax: Sequence[float],
     ay: Sequence[float],
     az: Sequence[float],
@@ -481,11 +716,11 @@ def _count_reps_detailed(
     min_prominence: float = 0.09,
     min_period_s: float = 0.75,
     exercise_hint: ExerciseKind | None = None,
-) -> tuple[list[float], int]:
-    """Return qualified rep timestamps and count of partial reps rejected via class-conditioned 4-phase ROM gating."""
+) -> tuple[list[float], int, list[RepEvent]]:
+    """Return qualified rep timestamps, rejected partial-rep count, and 4-phase RepEvent sequence."""
     n = min(len(ax), len(ay), len(az))
     if n < max(10, int(sample_rate_hz)):
-        return [], 0
+        return [], 0, []
 
     # Causal 2.5s EMA gravity separation preserves slow 2-5s human reps across long sets
     alpha = min(0.05, 1.0 / max(10.0, 2.5 * sample_rate_hz))
@@ -557,7 +792,7 @@ def _count_reps_detailed(
     win = max(3, int(round(0.28 * sample_rate_hz)))
     smooth = [statistics.fmean(raw_sig[max(0, i - win + 1) : i + 1]) for i in range(n)]
 
-    # Estimate fundamental rep period at 10 Hz with strict (>1.05x) octave guard to prevent double counting
+    # Estimate fundamental rep period up to 5.5s (10 Hz lags 10..55) with strict (>1.05x) octave guard
     step10 = max(1, int(round(sample_rate_hz / 10.0)))
     s10 = [smooth[i] for i in range(0, n, step10)]
     min_gap_s = 0.85 if use_rotational else max(min_period_s, 1.00 if exercise_hint is not None else min_period_s)
@@ -568,7 +803,7 @@ def _count_reps_detailed(
         if e10 > 1e-9:
             acf = {
                 lag: sum(c10[i] * c10[i - lag] for i in range(lag, len(c10))) / e10
-                for lag in range(10, min(46, len(c10) // 2))
+                for lag in range(10, min(56, len(c10) // 2))
             }
             if acf:
                 best_lag = max(acf, key=lambda k: acf[k])
@@ -578,17 +813,32 @@ def _count_reps_detailed(
                         best_lag = cand_d
                         break
                 if acf[best_lag] >= 0.25:
-                    min_gap_s = max(min_gap_s, 0.70 * (best_lag / 10.0))
+                    est_period_s = best_lag / 10.0
+                    min_gap_s = max(min_gap_s, 0.72 * est_period_s)
+                    # Adapt velocity leak tau=0.85s when dominant cycle is slow (>2.8s)
+                    if est_period_s > 2.8:
+                        rho_slow = math.exp(-1.0 / (0.85 * sample_rate_hz))
+                        vel_slow: list[float] = []
+                        v_acc = 0.0
+                        for a in raw_lin:
+                            v_acc = rho_slow * v_acc + a * scale_v
+                            vel_slow.append(v_acc)
+                        smooth = [statistics.fmean(vel_slow[max(0, i - win + 1) : i + 1]) for i in range(n)]
+                        min_gap_s = max(min_gap_s, 0.72 * est_period_s)
 
     srt = sorted(smooth)
     dyn_range = srt[min(n - 1, int(0.90 * n))] - srt[int(0.10 * n)]
-    eff_prom = max(min_prominence, 0.28 * dyn_range) if dyn_range >= 0.05 else min_prominence
+    if dyn_range < 0.05:
+        return [], 0, []
+    eff_prom = max(min_prominence, 0.28 * dyn_range)
     min_gap_samples = max(2, int(round(min_gap_s * sample_rate_hz)))
 
-    raw_cands: list[tuple[float, float]] = []
+    raw_cands: list[RepEvent] = []
     looking_for_peak = True
     cur_min = smooth[0]
     cur_max = smooth[0]
+    min_idx = 0
+    max_idx = 0
     last_rep_i = -min_gap_samples
 
     for i in range(1, len(smooth)):
@@ -596,36 +846,140 @@ def _count_reps_detailed(
         if looking_for_peak:
             if v > cur_max:
                 cur_max = v
+                max_idx = i
             if v < cur_min:
                 cur_min = v
+                min_idx = i
             rom = cur_max - cur_min
             if rom >= eff_prom and cur_max - v >= eff_prom * 0.40:
                 if i - last_rep_i >= min_gap_samples:
-                    raw_cands.append((round(i / sample_rate_hz, 3), rom))
+                    onset_i = min(min_idx, max_idx)
+                    peak_i = max_idx if max_idx > onset_i else min(i - 1, onset_i + 1)
+                    raw_cands.append(
+                        RepEvent(
+                            onset_s=round(onset_i / sample_rate_hz, 3),
+                            peak_s=round(peak_i / sample_rate_hz, 3),
+                            return_s=round(i / sample_rate_hz, 3),
+                            completion_s=round(i / sample_rate_hz, 3),
+                            rom=round(rom, 4),
+                            confidence=round(min(0.99, rom / max(1e-6, dyn_range)), 3),
+                        )
+                    )
                     last_rep_i = i
                     looking_for_peak = False
                     cur_min = v
+                    min_idx = i
         else:
             if v < cur_min:
                 cur_min = v
+                min_idx = i
             if v > cur_max:
                 cur_max = v
+                max_idx = i
             if v - cur_min >= eff_prom * 0.40:
+                if raw_cands:
+                    prev = raw_cands[-1]
+                    comp_s = max(prev.return_s, round(min_idx / sample_rate_hz, 3))
+                    raw_cands[-1] = RepEvent(
+                        onset_s=prev.onset_s,
+                        peak_s=prev.peak_s,
+                        return_s=prev.return_s,
+                        completion_s=comp_s,
+                        rom=prev.rom,
+                        confidence=prev.confidence,
+                    )
                 looking_for_peak = True
                 cur_max = v
-    if looking_for_peak and (cur_max - cur_min) >= eff_prom and (len(smooth) - 1 - last_rep_i) >= min_gap_samples:
-        raw_cands.append((round((len(smooth) - 1) / sample_rate_hz, 3), cur_max - cur_min))
+                max_idx = i
+    if (
+        looking_for_peak
+        and (cur_max - cur_min) >= eff_prom
+        and (cur_max - smooth[-1]) >= eff_prom * 0.15
+        and (len(smooth) - 1 - last_rep_i) >= min_gap_samples
+    ):
+        onset_i = min(min_idx, max_idx)
+        peak_i = max_idx if max_idx > onset_i else max(onset_i, len(smooth) - 1)
+        end_s = round((len(smooth) - 1) / sample_rate_hz, 3)
+        rom = cur_max - cur_min
+        raw_cands.append(
+            RepEvent(
+                onset_s=round(onset_i / sample_rate_hz, 3),
+                peak_s=round(peak_i / sample_rate_hz, 3),
+                return_s=end_s,
+                completion_s=end_s,
+                rom=round(rom, 4),
+                confidence=round(min(0.99, rom / max(1e-6, dyn_range)), 3),
+            )
+        )
 
-    if len(raw_cands) <= 2:
-        return [t for t, _ in raw_cands], 0
+    # Suppress overlapping events within 0.85 * min_gap_s keeping the larger-ROM candidate
+    nms_cands: list[RepEvent] = []
+    min_sep_s = 0.85 * min_gap_s
+    for ev in raw_cands:
+        if nms_cands and (ev.return_s - nms_cands[-1].return_s) < min_sep_s:
+            if ev.rom > nms_cands[-1].rom:
+                nms_cands[-1] = ev
+        else:
+            nms_cands.append(ev)
 
-    roms_sorted = sorted(r for _, r in raw_cands)
+    if len(nms_cands) <= 2:
+        return [ev.return_s for ev in nms_cands], 0, nms_cands
+
+    roms_sorted = sorted(ev.rom for ev in nms_cands)
     upper_half = roms_sorted[len(roms_sorted) // 2 :]
     ref_rom = statistics.median(upper_half) if upper_half else roms_sorted[-1]
     rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
-    kept = [t for t, r in raw_cands if r >= rom_floor]
-    rejected = len(raw_cands) - len(kept)
-    return kept, rejected
+    kept_events = [ev for ev in nms_cands if ev.rom >= rom_floor]
+    rejected = len(nms_cands) - len(kept_events)
+    return [ev.return_s for ev in kept_events], rejected, kept_events
+
+
+def _count_reps_detailed(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 100.0,
+    min_prominence: float = 0.09,
+    min_period_s: float = 0.75,
+    exercise_hint: ExerciseKind | None = None,
+) -> tuple[list[float], int]:
+    """Return qualified rep timestamps and count of partial reps rejected."""
+    reps, rejected, _ = _detect_rep_events_internal(
+        ax, ay, az, gx_dps, gy_dps, gz_dps,
+        sample_rate_hz=sample_rate_hz,
+        min_prominence=min_prominence,
+        min_period_s=min_period_s,
+        exercise_hint=exercise_hint,
+    )
+    return reps, rejected
+
+
+def detect_rep_events(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 100.0,
+    min_prominence: float = 0.09,
+    min_period_s: float = 0.75,
+    exercise_hint: ExerciseKind | None = None,
+) -> list[RepEvent]:
+    """Return 4-phase (onset, peak, return, completion) repetition events with ROM and NMS filtering."""
+    _, _, events = _detect_rep_events_internal(
+        ax, ay, az, gx_dps, gy_dps, gz_dps,
+        sample_rate_hz=sample_rate_hz,
+        min_prominence=min_prominence,
+        min_period_s=min_period_s,
+        exercise_hint=exercise_hint,
+    )
+    return events
 
 
 def count_reps_causal(
@@ -740,7 +1094,7 @@ def analyze_gym_session(
         )
         w0_pad = max(0, i0 - int(round(1.5 * sample_rate_hz)))
         w1_pad = min(len(ax), i1 + int(round(1.5 * sample_rate_hz)))
-        cc_reps, cc_rej = _count_reps_detailed(
+        cc_reps, cc_rej, cc_events = _detect_rep_events_internal(
             ax[w0_pad:w1_pad],
             ay[w0_pad:w1_pad],
             az[w0_pad:w1_pad],
@@ -750,9 +1104,30 @@ def analyze_gym_session(
             sample_rate_hz=sample_rate_hz,
             exercise_hint=ex,
         )
+        can_ex, can_conf = classify_canonical_shadow_56d(
+            ax[i0:i1],
+            ay[i0:i1],
+            az[i0:i1],
+            gx_dps[i0:i1] if gx_dps else None,
+            gy_dps[i0:i1] if gy_dps else None,
+            gz_dps[i0:i1] if gz_dps else None,
+            sample_rate_hz=sample_rate_hz,
+        )
         t_lo = (i0 - w0_pad) / sample_rate_hz - 0.5
         t_hi = (i1 - w0_pad) / sample_rate_hz + 0.5
         cc_in = [t for t in cc_reps if t_lo <= t <= t_hi]
+        cc_evs_in = [
+            RepEvent(
+                onset_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.onset_s), 3),
+                peak_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.peak_s), 3),
+                return_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.return_s), 3),
+                completion_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.completion_s), 3),
+                rom=ev.rom,
+                confidence=ev.confidence,
+            )
+            for ev in cc_events
+            if t_lo <= ev.return_s <= t_hi
+        ]
         use_cc = len(cc_in) >= min_reps_per_set and abs(len(cc_in) - len(cl)) <= max(2, len(cl) // 2)
         rep_cnt = len(cc_in) if use_cc else len(cl)
         rej_cnt = max(partial_rejected if cl_idx == 0 else 0, cc_rej if use_cc else 0)
@@ -767,6 +1142,9 @@ def analyze_gym_session(
                 partial_reps_rejected=rej_cnt,
                 shadow_70d_exercise=sh_ex,
                 shadow_70d_confidence=sh_conf,
+                shadow_canonical_exercise=can_ex,
+                shadow_canonical_confidence=can_conf,
+                rep_events=tuple(cc_evs_in if use_cc else ()),
             )
         )
 

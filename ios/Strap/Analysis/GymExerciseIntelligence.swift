@@ -21,6 +21,15 @@ enum GymExerciseIntelligence {
         case unknown
     }
 
+    struct RepEvent: Codable, Equatable {
+        let onsetS: Double
+        let peakS: Double
+        let returnS: Double
+        let completionS: Double
+        let rom: Double
+        var confidence: Double = 1.0
+    }
+
     struct ExerciseSetSegment: Codable, Equatable {
         let startUnix: Double
         let endUnix: Double
@@ -31,6 +40,59 @@ enum GymExerciseIntelligence {
         var partialRepsRejected: Int = 0
         var shadow70DExercise: ExerciseKind? = nil
         var shadow70DConfidence: Double? = nil
+        var shadowCanonicalExercise: ExerciseKind? = nil
+        var shadowCanonicalConfidence: Double? = nil
+        var repEvents: [RepEvent] = []
+
+        enum CodingKeys: String, CodingKey {
+            case startUnix, endUnix, exercise, repCount, confidence, source
+            case partialRepsRejected, shadow70DExercise, shadow70DConfidence
+            case shadowCanonicalExercise, shadowCanonicalConfidence, repEvents
+        }
+
+        init(
+            startUnix: Double,
+            endUnix: Double,
+            exercise: ExerciseKind,
+            repCount: Int,
+            confidence: Double,
+            source: String,
+            partialRepsRejected: Int = 0,
+            shadow70DExercise: ExerciseKind? = nil,
+            shadow70DConfidence: Double? = nil,
+            shadowCanonicalExercise: ExerciseKind? = nil,
+            shadowCanonicalConfidence: Double? = nil,
+            repEvents: [RepEvent] = []
+        ) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+            self.exercise = exercise
+            self.repCount = repCount
+            self.confidence = confidence
+            self.source = source
+            self.partialRepsRejected = partialRepsRejected
+            self.shadow70DExercise = shadow70DExercise
+            self.shadow70DConfidence = shadow70DConfidence
+            self.shadowCanonicalExercise = shadowCanonicalExercise
+            self.shadowCanonicalConfidence = shadowCanonicalConfidence
+            self.repEvents = repEvents
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            startUnix = try c.decode(Double.self, forKey: .startUnix)
+            endUnix = try c.decode(Double.self, forKey: .endUnix)
+            exercise = try c.decode(ExerciseKind.self, forKey: .exercise)
+            repCount = try c.decode(Int.self, forKey: .repCount)
+            confidence = try c.decode(Double.self, forKey: .confidence)
+            source = try c.decode(String.self, forKey: .source)
+            partialRepsRejected = try c.decodeIfPresent(Int.self, forKey: .partialRepsRejected) ?? 0
+            shadow70DExercise = try c.decodeIfPresent(ExerciseKind.self, forKey: .shadow70DExercise)
+            shadow70DConfidence = try c.decodeIfPresent(Double.self, forKey: .shadow70DConfidence)
+            shadowCanonicalExercise = try c.decodeIfPresent(ExerciseKind.self, forKey: .shadowCanonicalExercise)
+            shadowCanonicalConfidence = try c.decodeIfPresent(Double.self, forKey: .shadowCanonicalConfidence)
+            repEvents = try c.decodeIfPresent([RepEvent].self, forKey: .repEvents) ?? []
+        }
     }
 
     struct RestSegment: Codable, Equatable {
@@ -362,6 +424,231 @@ enum GymExerciseIntelligence {
         return (best.0, min(0.99, max(0.0, best.1)))
     }
 
+    static func embedCanonicalTemporal56D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 10 else { return [Double](repeating: 0.0, count: 56) }
+        let mx = Stats.mean(Array(ax.prefix(n))), my = Stats.mean(Array(ay.prefix(n))), mz = Stats.mean(Array(az.prefix(n)))
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+
+        var dx = [Double](); dx.reserveCapacity(n)
+        var dy = [Double](); dy.reserveCapacity(n)
+        var dz = [Double](); dz.reserveCapacity(n)
+        var hx = [Double](); hx.reserveCapacity(n)
+        var hy = [Double](); hy.reserveCapacity(n)
+        var hzv = [Double](); hzv.reserveCapacity(n)
+        var pkI = 0
+        var pkMagSq = -1.0
+        for i in 0..<n {
+            let ux = ax[i] - mx, uy = ay[i] - my, uz = az[i] - mz
+            dx.append(ux); dy.append(uy); dz.append(uz)
+            let p = ux * eg.0 + uy * eg.1 + uz * eg.2
+            let vx = ux - p * eg.0, vy = uy - p * eg.1, vz = uz - p * eg.2
+            hx.append(vx); hy.append(vy); hzv.append(vz)
+            let msq = vx * vx + vy * vy + vz * vz
+            if msq > pkMagSq { pkMagSq = msq; pkI = i }
+        }
+        let hm = pkMagSq.squareRoot()
+        let eh1: (Double, Double, Double)
+        if hm > 1e-4 {
+            eh1 = (hx[pkI] / hm, hy[pkI] / hm, hzv[pkI] / hm)
+        } else {
+            let ref: (Double, Double, Double) = abs(eg.0) < 0.8 ? (1.0, 0.0, 0.0) : (0.0, 1.0, 0.0)
+            let d = ref.0 * eg.0 + ref.1 * eg.1 + ref.2 * eg.2
+            let ox = ref.0 - d * eg.0, oy = ref.1 - d * eg.1, oz = ref.2 - d * eg.2
+            let om = max(1e-6, (ox * ox + oy * oy + oz * oz).squareRoot())
+            eh1 = (ox / om, oy / om, oz / om)
+        }
+        let eh2 = (
+            eg.1 * eh1.2 - eg.2 * eh1.1,
+            eg.2 * eh1.0 - eg.0 * eh1.2,
+            eg.0 * eh1.1 - eg.1 * eh1.0
+        )
+
+        let aPar = (0..<n).map { dx[$0] * eg.0 + dy[$0] * eg.1 + dz[$0] * eg.2 }
+        let aH1 = (0..<n).map { dx[$0] * eh1.0 + dy[$0] * eh1.1 + dz[$0] * eh1.2 }
+        let aH2 = (0..<n).map { dx[$0] * eh2.0 + dy[$0] * eh2.1 + dz[$0] * eh2.2 }
+
+        let gxp = (gxDPS != nil && gxDPS!.count >= n) ? Array(gxDPS!.prefix(n)) : [Double](repeating: 0.0, count: n)
+        let gyp = (gyDPS != nil && gyDPS!.count >= n) ? Array(gyDPS!.prefix(n)) : [Double](repeating: 0.0, count: n)
+        let gzp = (gzDPS != nil && gzDPS!.count >= n) ? Array(gzDPS!.prefix(n)) : [Double](repeating: 0.0, count: n)
+        let gPar = (0..<n).map { gxp[$0] * eg.0 + gyp[$0] * eg.1 + gzp[$0] * eg.2 }
+        let gH1 = (0..<n).map { gxp[$0] * eh1.0 + gyp[$0] * eh1.1 + gzp[$0] * eh1.2 }
+        let gH2 = (0..<n).map { gxp[$0] * eh2.0 + gyp[$0] * eh2.1 + gzp[$0] * eh2.2 }
+
+        var feats: [Double] = [gm, abs(eg.0), abs(eg.1), abs(eg.2)]
+        let canAxes = [aPar, aH1, aH2, gPar, gH1, gH2]
+        let energies = canAxes.map { Stats.mean($0.map { $0 * $0 }) }
+        let totAE = max(1e-9, energies[0] + energies[1] + energies[2])
+        let totGE = max(1e-6, energies[3] + energies[4] + energies[5])
+        let secs = [0.3, 0.8, 1.5, 2.5]
+        for idx in canAxes.indices {
+            let arr = canAxes[idx]
+            let e = energies[idx]
+            feats.append(e / (idx < 3 ? totAE : totGE))
+            feats.append(e.squareRoot())
+            let srt = arr.sorted()
+            feats.append(srt[min(n - 1, Int(0.9 * Double(n)))] - srt[Int(0.1 * Double(n))])
+            for sec in secs {
+                let lag = Int((sec * sampleRateHz).rounded())
+                if n > lag && lag > 0 && e > 1e-9 {
+                    let ac = (lag..<n).reduce(0.0) { $0 + arr[$1] * arr[$1 - lag] } / Double(n - lag)
+                    feats.append(ac / e)
+                } else {
+                    feats.append(0.0)
+                }
+            }
+        }
+
+        let amag = (0..<n).map { (dx[$0] * dx[$0] + dy[$0] * dy[$0] + dz[$0] * dz[$0]).squareRoot() }
+        let gmag = (0..<n).map { (gxp[$0] * gxp[$0] + gyp[$0] * gyp[$0] + gzp[$0] * gzp[$0]).squareRoot() }
+        let bandRanges: [(Double, Double)] = [(0.15, 0.45), (0.45, 1.20), (1.20, 3.00)]
+        for sig in [amag, aPar, gmag] {
+            let m = Stats.mean(sig)
+            let c = sig.map { $0 - m }
+            var bands: [Double] = []
+            for (fLo, fHi) in bandRanges {
+                var pBand = 0.0
+                for f in [fLo, 0.5 * (fLo + fHi), fHi] {
+                    let w = 2.0 * Double.pi * f / sampleRateHz
+                    var reV = 0.0, imV = 0.0
+                    var i = 0
+                    while i < n {
+                        let angle = w * Double(i)
+                        reV += c[i] * cos(angle)
+                        imV += c[i] * sin(angle)
+                        i += 2
+                    }
+                    pBand += reV * reV + imV * imV
+                }
+                bands.append(pBand)
+            }
+            let btot = max(1e-9, bands.reduce(0.0, +))
+            feats.append(contentsOf: bands.map { $0 / btot })
+        }
+        let amMean = Stats.mean(amag)
+        let amSd = Stats.mean(amag.map { ($0 - amMean) * ($0 - amMean) }).squareRoot()
+        feats.append(amSd / max(1e-6, amMean))
+        return feats
+    }
+
+    static func fitCanonicalMultiCentroid(
+        samplesByLabel: [String: [[Double]]],
+        kPerClass: Int = 4
+    ) -> (mu: [Double], sd: [Double], centroids: [String: [[Double]]]) {
+        let allVecs = samplesByLabel.values.flatMap { $0 }
+        guard let d = allVecs.first?.count, d > 0 else {
+            return ([Double](repeating: 0.0, count: 56), [Double](repeating: 1.0, count: 56), [:])
+        }
+        let mu = (0..<d).map { i in Stats.mean(allVecs.map { $0[i] }) }
+        let sd = (0..<d).map { i in max(1e-6, Stats.mean(allVecs.map { ($0[i] - mu[i]) * ($0[i] - mu[i]) }).squareRoot()) }
+        var centroids: [String: [[Double]]] = [:]
+        for cls in samplesByLabel.keys.sorted() {
+            guard let vecs = samplesByLabel[cls], !vecs.isEmpty else { continue }
+            let zn = vecs.map { v in l2Normalize((0..<d).map { (v[$0] - mu[$0]) / sd[$0] }) }
+            let step = max(1, zn.count / max(1, kPerClass))
+            var subs: [[Double]] = []
+            var idx = 0
+            while idx < zn.count {
+                let grp = Array(zn[idx..<min(zn.count, idx + step)])
+                if !grp.isEmpty {
+                    let meanVec = (0..<d).map { j in Stats.mean(grp.map { $0[j] }) }
+                    subs.append(l2Normalize(meanVec))
+                }
+                idx += step
+            }
+            if !subs.isEmpty { centroids[cls] = subs }
+        }
+        return (mu, sd, centroids)
+    }
+
+    static func scoreCanonicalMultiCentroid(
+        feats: [Double],
+        mu: [Double],
+        sd: [Double],
+        centroids: [String: [[Double]]],
+        rejectSim: Double = 0.55,
+        rejectMargin: Double = 0.02
+    ) -> (label: String?, similarity: Double, margin: Double) {
+        let d = mu.count
+        guard !centroids.isEmpty, feats.count >= d else { return (nil, 0.0, 0.0) }
+        let e = l2Normalize((0..<d).map { (feats[$0] - mu[$0]) / max(1e-6, sd[$0]) })
+        let scored = centroids.map { cls, cts -> (String, Double) in
+            let sim = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            return (cls, sim)
+        }.sorted { $0.1 > $1.1 }
+        let best = scored[0]
+        let margin = best.1 - (scored.count > 1 ? scored[1].1 : 0.0)
+        let accepted = best.1 >= rejectSim && margin >= rejectMargin
+        return (accepted ? best.0 : nil, best.1, margin)
+    }
+
+    private static let canonical56DBundle: (mu: [Double], sd: [Double], centroids: [String: [[Double]]]) = {
+        let specs: [(ExerciseKind, (Double, Double, Double, Double, Double, Double, Double))] = [
+            (.shoulderPress,   (0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)),
+            (.chestPress,      (0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)),
+            (.benchPress,      (0.15, 0.20, 0.92, 0.05, 0.05, 0.55, 22.0)),
+            (.squat,           (0.20, 0.92, 0.20, 0.04, 0.30, 0.10, 8.0)),
+            (.bicepCurl,       (0.18, 0.55, 0.72, 0.05, 0.25, 0.25, 130.0)),
+            (.tricepExtension, (0.14, 0.80, 0.48, 0.08, 0.55, 0.20, 95.0)),
+            (.deadlift,        (0.22, 0.88, 0.38, 0.05, 0.42, 0.26, 8.0)),
+            (.lunge,           (0.16, 0.95, 0.18, 0.24, 0.48, 0.06, 10.0)),
+            (.dumbbellRow,     (0.36, 0.68, 0.62, 0.45, 0.24, 0.18, 34.0)),
+            (.lateralRaise,    (0.76, 0.54, 0.28, 0.55, 0.22, 0.08, 66.0)),
+            (.pushUp,          (0.58, 0.18, 0.78, 0.08, 0.08, 0.48, 4.0)),
+            (.pullUp,          (0.36, 0.90, 0.22, 0.12, 0.48, 0.08, 30.0)),
+        ]
+        var samplesByLabel: [String: [[Double]]] = [:]
+        let hz = 50.0, n = 400
+        let variations: [(Double, Double)] = [(0.32, -0.06), (0.40, 0.0), (0.50, 0.06), (0.60, 0.02)]
+        for (kind, p) in specs {
+            var vecs: [[Double]] = []
+            for (repHz, tilt) in variations {
+                let w = 2.0 * Double.pi * repHz
+                let ct = cos(tilt), st = sin(tilt)
+                var axL = [Double](), ayL = [Double](), azL = [Double]()
+                var gxL = [Double](), gyL = [Double](), gzL = [Double]()
+                axL.reserveCapacity(n); ayL.reserveCapacity(n); azL.reserveCapacity(n)
+                gxL.reserveCapacity(n); gyL.reserveCapacity(n); gzL.reserveCapacity(n)
+                for i in 0..<n {
+                    let t = Double(i) / hz
+                    let s = sin(w * t), c = cos(w * t)
+                    let rx = p.0 + p.3 * s, ry = p.1 + p.4 * s, rz = p.2 + p.5 * s
+                    axL.append(rx * ct - rz * st)
+                    ayL.append(ry)
+                    azL.append(rx * st + rz * ct)
+                    gxL.append(p.6 * c); gyL.append(0.3 * p.6 * s); gzL.append(0.2 * p.6 * c)
+                }
+                vecs.append(embedCanonicalTemporal56D(ax: axL, ay: ayL, az: azL, gxDPS: gxL, gyDPS: gyL, gzDPS: gzL, sampleRateHz: hz))
+            }
+            samplesByLabel[kind.rawValue] = vecs
+        }
+        return fitCanonicalMultiCentroid(samplesByLabel: samplesByLabel, kPerClass: 4)
+    }()
+
+    static func classifyCanonicalShadow56D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> (exercise: ExerciseKind, confidence: Double) {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 20 else { return (.unknown, 0) }
+        let feats = embedCanonicalTemporal56D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let bundle = canonical56DBundle
+        let scored = scoreCanonicalMultiCentroid(
+            feats: feats, mu: bundle.mu, sd: bundle.sd, centroids: bundle.centroids,
+            rejectSim: 0.52, rejectMargin: 0.015
+        )
+        guard let label = scored.label, let kind = ExerciseKind(rawValue: label) else {
+            return (.unknown, max(0.0, scored.similarity))
+        }
+        return (kind, min(0.99, max(0.0, scored.similarity)))
+    }
+
     static func buildTemporalRepWindow11Ch(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
@@ -394,16 +681,16 @@ enum GymExerciseIntelligence {
         .lateralRaise, .bicepCurl, .tricepExtension, .dumbbellRow
     ]
 
-    private static func countRepsDetailed(
+    private static func detectRepEventsInternal(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
         sampleRateHz: Double = 100.0,
         minProminence: Double = 0.09,
         minPeriodS: Double = 0.75,
         exerciseHint: ExerciseKind? = nil
-    ) -> (reps: [Double], partialRejected: Int) {
+    ) -> (reps: [Double], partialRejected: Int, events: [RepEvent]) {
         let n = min(ax.count, min(ay.count, az.count))
-        guard n >= max(10, Int(sampleRateHz)) else { return ([], 0) }
+        guard n >= max(10, Int(sampleRateHz)) else { return ([], 0, []) }
         let alpha = min(0.05, 1.0 / max(10.0, 2.5 * sampleRateHz))
         let w0 = min(n, max(5, Int(sampleRateHz)))
         var bx = Stats.mean(Array(ax.prefix(w0))), by = Stats.mean(Array(ay.prefix(w0))), bz = Stats.mean(Array(az.prefix(w0)))
@@ -490,7 +777,7 @@ enum GymExerciseIntelligence {
             let e10 = c10.reduce(0.0) { $0 + $1 * $1 }
             if e10 > 1e-9 {
                 var acf: [Int: Double] = [:]
-                for lag in 10..<min(46, c10.count / 2) {
+                for lag in 10..<min(56, c10.count / 2) {
                     acf[lag] = (lag..<c10.count).reduce(0.0) { $0 + c10[$1] * c10[$1 - lag] } / e10
                 }
                 if var bestLag = acf.max(by: { $0.value < $1.value })?.key {
@@ -503,45 +790,131 @@ enum GymExerciseIntelligence {
                         }
                     }
                     if (acf[bestLag] ?? 0.0) >= 0.25 {
-                        minGapS = max(minGapS, 0.70 * (Double(bestLag) / 10.0))
+                        let estPeriodS = Double(bestLag) / 10.0
+                        minGapS = max(minGapS, 0.72 * estPeriodS)
+                        if estPeriodS > 2.8 {
+                            let rhoSlow = exp(-1.0 / (0.85 * sampleRateHz))
+                            var velSlow = [Double](); velSlow.reserveCapacity(n)
+                            var vAcc = 0.0
+                            let scaleV = (1.0 / sampleRateHz) * 6.0
+                            for a in rawLin { vAcc = rhoSlow * vAcc + a * scaleV; velSlow.append(vAcc) }
+                            for i in 0..<n { smooth[i] = Stats.mean(Array(velSlow[max(0, i - win + 1)...i])) }
+                            minGapS = max(minGapS, 0.72 * estPeriodS)
+                        }
                     }
                 }
             }
         }
         let srt = smooth.sorted()
         let dynRange = srt[min(n - 1, Int(0.90 * Double(n)))] - srt[Int(0.10 * Double(n))]
-        let effProm = dynRange >= 0.05 ? max(minProminence, 0.28 * dynRange) : minProminence
+        guard dynRange >= 0.05 else { return ([], 0, []) }
+        let effProm = max(minProminence, 0.28 * dynRange)
         let minGap = max(2, Int((minGapS * sampleRateHz).rounded()))
-        var cands: [(t: Double, rom: Double)] = []
+        var cands: [RepEvent] = []
         var lookingForPeak = true
         var curMin = smooth[0], curMax = smooth[0]
+        var minIdx = 0, maxIdx = 0
         var lastRep = -minGap
         for i in 1..<n {
             let v = smooth[i]
             if lookingForPeak {
-                if v > curMax { curMax = v }
-                if v < curMin { curMin = v }
+                if v > curMax { curMax = v; maxIdx = i }
+                if v < curMin { curMin = v; minIdx = i }
                 let rom = curMax - curMin
                 if rom >= effProm && curMax - v >= effProm * 0.40 && (i - lastRep) >= minGap {
-                    cands.append((Double(i) / sampleRateHz, rom))
-                    lastRep = i; lookingForPeak = false; curMin = v
+                    let onsetI = min(minIdx, maxIdx)
+                    let peakI = maxIdx > onsetI ? maxIdx : min(i - 1, onsetI + 1)
+                    let returnS = Double(i) / sampleRateHz
+                    cands.append(RepEvent(
+                        onsetS: Double(onsetI) / sampleRateHz,
+                        peakS: Double(peakI) / sampleRateHz,
+                        returnS: returnS,
+                        completionS: returnS,
+                        rom: rom,
+                        confidence: min(0.99, rom / max(1e-6, dynRange))
+                    ))
+                    lastRep = i; lookingForPeak = false; curMin = v; minIdx = i
                 }
             } else {
-                if v < curMin { curMin = v }
-                if v > curMax { curMax = v }
-                if v - curMin >= effProm * 0.40 { lookingForPeak = true; curMax = v }
+                if v < curMin { curMin = v; minIdx = i }
+                if v > curMax { curMax = v; maxIdx = i }
+                if v - curMin >= effProm * 0.40 {
+                    if !cands.isEmpty {
+                        let prev = cands[cands.count - 1]
+                        cands[cands.count - 1] = RepEvent(
+                            onsetS: prev.onsetS,
+                            peakS: prev.peakS,
+                            returnS: prev.returnS,
+                            completionS: max(prev.returnS, Double(minIdx) / sampleRateHz),
+                            rom: prev.rom,
+                            confidence: prev.confidence
+                        )
+                    }
+                    lookingForPeak = true; curMax = v; maxIdx = i
+                }
             }
         }
-        if lookingForPeak, (curMax - curMin) >= effProm, (n - 1 - lastRep) >= minGap {
-            cands.append((Double(n - 1) / sampleRateHz, curMax - curMin))
+        if lookingForPeak, (curMax - curMin) >= effProm, (curMax - smooth[n - 1]) >= effProm * 0.15, (n - 1 - lastRep) >= minGap {
+            let onsetI = min(minIdx, maxIdx)
+            let peakI = maxIdx > onsetI ? maxIdx : max(onsetI, n - 1)
+            let endS = Double(n - 1) / sampleRateHz
+            let rom = curMax - curMin
+            cands.append(RepEvent(
+                onsetS: Double(onsetI) / sampleRateHz,
+                peakS: Double(peakI) / sampleRateHz,
+                returnS: endS,
+                completionS: endS,
+                rom: rom,
+                confidence: min(0.99, rom / max(1e-6, dynRange))
+            ))
         }
-        guard cands.count > 2 else { return (cands.map(\.t), 0) }
-        let sortedRoms = cands.map(\.rom).sorted()
+        var nmsCands: [RepEvent] = []
+        let minSepS = 0.85 * minGapS
+        for ev in cands {
+            if let last = nmsCands.last, (ev.returnS - last.returnS) < minSepS {
+                if ev.rom > last.rom { nmsCands[nmsCands.count - 1] = ev }
+            } else {
+                nmsCands.append(ev)
+            }
+        }
+        guard nmsCands.count > 2 else { return (nmsCands.map(\.returnS), 0, nmsCands) }
+        let sortedRoms = nmsCands.map(\.rom).sorted()
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : Stats.median(upper)
         let floor = max(effProm * 0.85, 0.42 * refRom)
-        let kept = cands.filter { $0.rom >= floor }.map(\.t)
-        return (kept, cands.count - kept.count)
+        let keptEvents = nmsCands.filter { $0.rom >= floor }
+        return (keptEvents.map(\.returnS), nmsCands.count - keptEvents.count, keptEvents)
+    }
+
+    private static func countRepsDetailed(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 100.0,
+        minProminence: Double = 0.09,
+        minPeriodS: Double = 0.75,
+        exerciseHint: ExerciseKind? = nil
+    ) -> (reps: [Double], partialRejected: Int) {
+        let out = detectRepEventsInternal(
+            ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS,
+            sampleRateHz: sampleRateHz, minProminence: minProminence, minPeriodS: minPeriodS,
+            exerciseHint: exerciseHint
+        )
+        return (out.reps, out.partialRejected)
+    }
+
+    static func detectRepEvents(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 100.0,
+        minProminence: Double = 0.09,
+        minPeriodS: Double = 0.75,
+        exerciseHint: ExerciseKind? = nil
+    ) -> [RepEvent] {
+        detectRepEventsInternal(
+            ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS,
+            sampleRateHz: sampleRateHz, minProminence: minProminence, minPeriodS: minPeriodS,
+            exerciseHint: exerciseHint
+        ).events
     }
 
     static func countRepsCausal(
@@ -631,16 +1004,28 @@ enum GymExerciseIntelligence {
             let (shEx, shConf) = classifyShadow70D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let w0Pad = max(0, i0 - Int((1.5 * sampleRateHz).rounded()))
             let w1Pad = min(ax.count, i1 + Int((1.5 * sampleRateHz).rounded()))
-            let cc = countRepsDetailed(
+            let cc = detectRepEventsInternal(
                 ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
                 gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
                 gyDPS: gyDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
                 gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
                 sampleRateHz: sampleRateHz, exerciseHint: ex
             )
+            let (canEx, canConf) = classifyCanonicalShadow56D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let tLo = Double(i0 - w0Pad) / sampleRateHz - 0.5
             let tHi = Double(i1 - w0Pad) / sampleRateHz + 0.5
             let ccIn = cc.reps.filter { $0 >= tLo && $0 <= tHi }
+            let w0OffsetS = startUnix + Double(w0Pad) / sampleRateHz
+            let ccEvsIn = cc.events.filter { $0.returnS >= tLo && $0.returnS <= tHi }.map { ev in
+                RepEvent(
+                    onsetS: w0OffsetS + ev.onsetS,
+                    peakS: w0OffsetS + ev.peakS,
+                    returnS: w0OffsetS + ev.returnS,
+                    completionS: w0OffsetS + ev.completionS,
+                    rom: ev.rom,
+                    confidence: ev.confidence
+                )
+            }
             let useCC = ccIn.count >= minRepsPerSet && abs(ccIn.count - cl.count) <= max(2, cl.count / 2)
             let repCnt = useCC ? ccIn.count : cl.count
             let rejCnt = max(idxCl == 0 ? detailed.partialRejected : 0, useCC ? cc.partialRejected : 0)
@@ -650,7 +1035,10 @@ enum GymExerciseIntelligence {
                 exercise: ex, repCount: repCnt, confidence: conf, source: source,
                 partialRepsRejected: rejCnt,
                 shadow70DExercise: shEx,
-                shadow70DConfidence: shConf
+                shadow70DConfidence: shConf,
+                shadowCanonicalExercise: canEx,
+                shadowCanonicalConfidence: canConf,
+                repEvents: useCC ? ccEvsIn : []
             ))
         }
         var rests: [RestSegment] = []

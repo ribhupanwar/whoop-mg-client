@@ -14,14 +14,20 @@ from whoop.continuous_activity_intelligence import (
 )
 from whoop.gym_exercise_intelligence import (
     ExerciseKind,
+    RepEvent,
     analyze_gym_session,
     build_temporal_rep_window_11ch,
+    classify_canonical_shadow_56d,
     classify_exercise_window,
     classify_shadow_70d,
     count_reps_causal,
+    detect_rep_events,
+    embed_canonical_temporal_56d,
     embed_motion_window,
     embed_motion_window_64d,
     embed_motion_window_70d,
+    fit_canonical_multi_centroid,
+    score_canonical_multi_centroid,
 )
 from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
 
@@ -330,6 +336,58 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertGreater(sh_conf, 0.70)
         summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
         self.assertEqual(summ.sets[0].shadow_70d_exercise, ExerciseKind.SHOULDER_PRESS)
+
+    def test_canonical_56d_rotation_invariance_rep_events_and_long_session(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        e56 = embed_canonical_temporal_56d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e56), 56)
+
+        # 90-deg rigid wrist-mount permutation: (x, y, z) -> (z, x, -y) leaves canonical (e_g, e_h1, e_h2) invariants stable
+        ax, ay, az, gx, gy, gz = sp
+        e56_rot = embed_canonical_temporal_56d(az, ax, [-v for v in ay], gz, gx, [-v for v in gy], sample_rate_hz=50.0)
+        # Compare canonical 56-D projection excluding the 3 absolute sensor-frame gravity direction coords feats[1:4]
+        dyn_orig = e56[:1] + e56[4:]
+        dyn_rot = e56_rot[:1] + e56_rot[4:]
+        dot_v = sum(a * b for a, b in zip(dyn_orig, dyn_rot))
+        cos_rot = dot_v / (math.sqrt(sum(a * a for a in dyn_orig)) * math.sqrt(sum(b * b for b in dyn_rot)))
+        self.assertGreater(cos_rot, 0.995)
+
+        can_ex, can_conf = classify_canonical_shadow_56d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(can_ex, ExerciseKind.SHOULDER_PRESS)
+        self.assertGreater(can_conf, 0.70)
+
+        # Slow ~4.0s rep cycle (0.25 Hz) exercises ACF lags up to 5.5s & adaptive tau=0.80s
+        slow_sp = _synth_gym_wave(24, 50.0, 0.25, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 20.0)
+        evs = detect_rep_events(*slow_sp, sample_rate_hz=50.0, exercise_hint=ExerciseKind.SHOULDER_PRESS)
+        self.assertLessEqual(abs(len(evs) - 6), 1)
+        for ev in evs:
+            self.assertIsInstance(ev, RepEvent)
+            self.assertLessEqual(ev.onset_s, ev.peak_s)
+            self.assertLess(ev.peak_s, ev.return_s)
+            self.assertLessEqual(ev.return_s, ev.completion_s)
+            self.assertGreater(ev.rom, 0.05)
+
+        summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
+        self.assertEqual(summ.sets[0].shadow_canonical_exercise, ExerciseKind.SHOULDER_PRESS)
+        self.assertTrue(len(summ.sets[0].rep_events) >= 4)
+
+        # Fit & score helper with clean separation + unknown rejection
+        mu, sd, cents = fit_canonical_multi_centroid({"shoulder_press": [e56, e56_rot], "squat": [[0.0] * 56]})
+        lbl, sim, _ = score_canonical_multi_centroid(e56, mu, sd, cents, reject_sim=0.5, reject_margin=0.05)
+        self.assertEqual(lbl, "shoulder_press")
+        self.assertGreater(sim, 0.8)
+
+        # Long >8.3h (30,000s) streaming continuity stress check without silent tail truncation
+        long_stream = [_v18(100000 + t, hr=62, dyn=0.01, steps=0, gait=0) for t in range(29000)]
+        steps = 0
+        for t in range(29000, 29700):
+            steps += 2
+            long_stream.append(_v18(100000 + t, hr=132, dyn=0.22, steps=steps, gait=1))
+        for t in range(29700, 30000):
+            long_stream.append(_v18(100000 + t, hr=64, dyn=0.01, steps=steps, gait=0))
+        long_res = detect_continuous_workouts(long_stream, resting_hr=62.0)
+        self.assertEqual(len(long_res), 1)
+        self.assertGreaterEqual(long_res[0].end_unix, 129650)
 
 
 if __name__ == "__main__":

@@ -9166,8 +9166,15 @@ final class BandLink: NSObject, ObservableObject {
                 if !allPersistedGymSets.isEmpty {
                     self.persistedShadowGymSets = allPersistedGymSets
                 }
+                self.clearRetainedDeepBuffersIfIdle()
             }
         }
+    }
+
+    /// Bounds in-memory raw deep frames once background evidence evaluation finishes and persists to SQLite.
+    private func clearRetainedDeepBuffersIfIdle(maxTailFrames: Int = 512) {
+        guard !deepReportPending, !deepReportRunning, retainedDeepFrames.count > maxTailFrames else { return }
+        retainedDeepFrames = Array(retainedDeepFrames.suffix(maxTailFrames))
     }
 
     func loadOlderContinuousWorkoutsPage(limit: Int = 64) {

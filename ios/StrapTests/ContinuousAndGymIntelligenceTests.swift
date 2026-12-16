@@ -242,5 +242,36 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(shPred.exercise, .shoulderPress)
         let spSess = GymExerciseIntelligence.analyzeSession(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
         XCTAssertEqual(spSess.sets.first?.shadow70DExercise, .shoulderPress)
+        XCTAssertEqual(spSess.sets.first?.shadowCanonicalExercise, .shoulderPress)
+        XCTAssertFalse(spSess.sets.first?.repEvents.isEmpty ?? true)
+
+        // Verify 56-D canonical temporal rotation invariance, slow 4s rep events, and legacy DB decode compatibility
+        let e56 = GymExerciseIntelligence.embedCanonicalTemporal56D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e56.count, 56)
+        let e56Rot = GymExerciseIntelligence.embedCanonicalTemporal56D(
+            ax: sp.az, ay: sp.ax, az: sp.ay.map { -$0 },
+            gxDPS: sp.gz, gyDPS: sp.gx, gzDPS: sp.gy.map { -$0 },
+            sampleRateHz: 50.0
+        )
+        let dOrig = [e56[0]] + Array(e56.dropFirst(4))
+        let dRot = [e56Rot[0]] + Array(e56Rot.dropFirst(4))
+        let cosRot = zip(dOrig, dRot).reduce(0.0) { $0 + $1.0 * $1.1 } / (
+            dOrig.reduce(0.0) { $0 + $1 * $1 }.squareRoot() * dRot.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        )
+        XCTAssertGreaterThan(cosRot, 0.995)
+
+        let slowSp = synthGymWave(seconds: 24, hz: 50, repHz: 0.25, gxDC: 0.15, gyDC: 0.90, gzDC: 0.25, axAmp: 0.05, ayAmp: 0.55, azAmp: 0.05, gyroAmpDPS: 20)
+        let repEvs = GymExerciseIntelligence.detectRepEvents(ax: slowSp.ax, ay: slowSp.ay, az: slowSp.az, gxDPS: slowSp.gx, gyDPS: slowSp.gy, gzDPS: slowSp.gz, sampleRateHz: 50.0, exerciseHint: .shoulderPress)
+        XCTAssertLessThanOrEqual(abs(repEvs.count - 6), 1)
+        for ev in repEvs {
+            XCTAssertLessThanOrEqual(ev.onsetS, ev.peakS)
+            XCTAssertLessThan(ev.peakS, ev.returnS)
+            XCTAssertLessThanOrEqual(ev.returnS, ev.completionS)
+        }
+
+        let legacyJSON = #"{"startUnix":1,"endUnix":20,"exercise":"shoulder_press","repCount":6,"confidence":0.9,"source":"r21_primary_100hz"}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.repEvents, [])
+        XCTAssertNil(decodedLegacy.shadowCanonicalExercise)
     }
 }
