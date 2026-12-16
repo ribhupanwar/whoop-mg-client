@@ -225,6 +225,47 @@ extension StrapBackupTests {
         XCTAssertEqual(try database.metadata("restore:interrupted"), "committed")
     }
 
+    func testInterruptedCaptureCopyRestartsWithoutPartialOrOverwritingRetainedFile() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = root.appendingPathComponent("source")
+        let sourceDocuments = root.appendingPathComponent("source-documents")
+        let targetSupport = root.appendingPathComponent("target")
+        let targetDocuments = root.appendingPathComponent("target-documents")
+        let relative = "captures/fixture.raw"
+        let retainedRelative = "captures/retained.raw"
+        let restoredBytes = Data(repeating: 0xA5, count: 2 * 1024 * 1024 + 7)
+        let retainedBytes = Data("original retained capture".utf8)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try restoredBytes.write(to: sourceDocuments.appendingPathComponent(relative))
+        try Data("different archived capture".utf8).write(to: sourceDocuments.appendingPathComponent(retainedRelative))
+        try retainedBytes.write(to: targetDocuments.appendingPathComponent(retainedRelative))
+        let backup = try PersistenceDiagnostics.write(support: source, documents: sourceDocuments,
+            preferences: [:], destinationDirectory: root, fullBackup: true)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        try StrapBackup.stage(preview, support: targetSupport)
+        let record = try XCTUnwrap(preview.manifest.files.first { $0.path == relative })
+        let journal = StrapBackup.Journal(token: UUID().uuidString, absentKeys: [], createdFiles: [record])
+        try JSONEncoder().encode(journal).write(to: targetSupport.appendingPathComponent("restore-pending/restore-journal.json"))
+        let target = targetDocuments.appendingPathComponent(relative)
+        let partial = StrapBackup.temporaryRestoreFile(for: target, relativePath: relative, token: journal.token)
+        try Data([0xA5]).write(to: partial)
+        let suite = "InterruptedCaptureRestore-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+        XCTAssertEqual(try Data(contentsOf: target), restoredBytes)
+        XCTAssertEqual(try Data(contentsOf: targetDocuments.appendingPathComponent(retainedRelative)), retainedBytes)
+        XCTAssertFalse(fm.fileExists(atPath: partial.path))
+        XCTAssertFalse(fm.fileExists(atPath: targetSupport.appendingPathComponent("restore-pending").path))
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: targetDocuments.appendingPathComponent("captures").path)),
+            Set(["fixture.raw", "retained.raw"]))
+    }
+
     func testExistingRawSecondWinsDuringBackupRestore() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

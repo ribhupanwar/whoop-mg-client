@@ -113,6 +113,13 @@ enum StrapBackup {
         }
     }
     static func validate(_ folder: URL, allowJournal: Bool = false) throws -> Preview {
+        let preview = try validateFiles(folder, allowJournal: allowJournal)
+        // Do not retain the decoded preference payload after verification.
+        try autoreleasepool { _ = try readPreferences(folder) }
+        return preview
+    }
+
+    private static func validateFiles(_ folder: URL, allowJournal: Bool) throws -> Preview {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let manifest = try decoder.decode(PersistenceDiagnostics.Manifest.self,
@@ -139,11 +146,18 @@ enum StrapBackup {
             }
         }
         guard paths.contains("persisted-records.plist") else { throw failure("Backup has no persisted-record snapshot.") }
-        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: folder.appendingPathComponent("persisted-records.plist")), format: nil)
-        guard let preferences = plist as? [String: Any], preferences.keys.allSatisfy(PersistenceDiagnostics.permittedKey) else {
-            throw failure("Backup contains unsupported settings.")
-        }
         return Preview(folder: folder, manifest: manifest)
+    }
+
+    private static func readPreferences(_ folder: URL) throws -> [String: Any] {
+        try autoreleasepool {
+            let data = try Data(contentsOf: folder.appendingPathComponent("persisted-records.plist"), options: .mappedIfSafe)
+            let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+            guard let preferences = plist as? [String: Any], preferences.keys.allSatisfy(PersistenceDiagnostics.permittedKey) else {
+                throw failure("Backup contains unsupported settings.")
+            }
+            return preferences
+        }
     }
     static func stage(_ preview: Preview, support: URL) throws {
         _ = try validate(preview.folder)
@@ -173,17 +187,37 @@ enum StrapBackup {
         try database.forEachLiveRRBatch(from: Int.min, through: Int.max, batchSize: 1000, accept)
     }
 
+    /// Use a deterministic sibling so interrupted copies can be removed by
+    /// the existing transaction journal. The hash avoids long filenames or
+    /// path separators while keeping the temporary file on the target volume.
+    static func temporaryRestoreFile(for target: URL, relativePath: String, token: String) -> URL {
+        let name = PersistenceDiagnostics.digest(Data((token + "|" + relativePath).utf8))
+        return target.deletingLastPathComponent().appendingPathComponent(".strap-restore-" + name + ".partial")
+    }
+
+    private static func copyRestoreFile(from source: URL, to target: URL, relativePath: String, token: String) throws {
+        let fm = FileManager.default
+        let temporary = temporaryRestoreFile(for: target, relativePath: relativePath, token: token)
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard !fm.fileExists(atPath: target.path), !fm.fileExists(atPath: temporary.path) else {
+            throw failure("Restore destination already exists; original files preserved.")
+        }
+        defer { try? fm.removeItem(at: temporary) }
+        // Use the filesystem copy instead of materializing the capture in Data.
+        // Publish only after the complete copy, without overwriting a target.
+        try fm.copyItem(at: source, to: temporary)
+        try fm.moveItem(at: temporary, to: target)
+    }
+
     /// Crash recovery uses the SQLite commit marker to distinguish rollback
     /// from completion. On failure the app does not construct its live stores.
     static func activatePending(support: URL, documents: URL, defaults: UserDefaults = .standard) throws {
         let fm = FileManager.default
         let pending = support.appendingPathComponent("restore-pending", isDirectory: true)
         guard fm.fileExists(atPath: pending.path) else { return }
-        let preview = try validate(pending, allowJournal: true)
-        let plistData = try Data(contentsOf: pending.appendingPathComponent("persisted-records.plist"))
-        guard let preferences = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] else {
-            throw failure("Corrupt persisted-records.plist in restore payload")
-        }
+        // Verify hashes and paths, then decode the allowlisted plist once.
+        let preview = try validateFiles(pending, allowJournal: true)
+        let preferences = try readPreferences(pending)
         let journalURL = pending.appendingPathComponent("restore-journal.json")
         let database = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
         func destination(_ path: String) -> URL {
@@ -194,6 +228,8 @@ enum StrapBackup {
             guard defaults.synchronize() else { throw failure("Cannot persist restore rollback; restart to retry.") }
             for file in journal.createdFiles {
                 let target = destination(file.path)
+                let temporary = temporaryRestoreFile(for: target, relativePath: file.path, token: journal.token)
+                if fm.fileExists(atPath: temporary.path) { try fm.removeItem(at: temporary) }
                 if fm.fileExists(atPath: target.path) {
                     // Startup owns these files; refuse to erase unexpected edits.
                     let actual = try PersistenceDiagnostics.fileRecord(target, relativePath: file.path)
@@ -254,9 +290,8 @@ enum StrapBackup {
                legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil) {
                 for file in files {
                     let target = destination(file.path)
-                    try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try Data(contentsOf: pending.appendingPathComponent(file.path), options: .mappedIfSafe)
-                        .write(to: target, options: .atomic)
+                    try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,
+                                        relativePath: file.path, token: journal.token)
                 }
                 for key in absent { defaults.set(preferences[key], forKey: key) }
                 guard defaults.synchronize() else { throw failure("Cannot persist restored preferences; SQLite restore rolled back.") }
