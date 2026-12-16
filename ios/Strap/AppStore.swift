@@ -359,7 +359,7 @@ final class AppStore: ObservableObject {
         switch session.sport {
         case .walking: userKind = "walk"
         case .running: userKind = "run"
-        case .cycling, .indoorCycling, .outdoorCycling, .elliptical, .rowing, .strengthTraining, .stationaryRest, .unknown:
+        case .cycling, .indoorCycling, .outdoorCycling, .elliptical, .rowing, .strengthTraining, .mixedHIIT, .stationaryRest, .unknown:
             userKind = "workout"
         }
         return ActivitySession(
@@ -403,8 +403,10 @@ final class AppStore: ObservableObject {
         let activityStore = activities
         let baselineSessions = band.summary?.activities ?? []
         activityQueue.async { [weak self] in
+            let deletedStarts = Set(activityStore.deletedDetectedStartTimes())
             let nonOverlapping = candidates.filter { cand in
-                !baselineSessions.contains { ActivityStore.overlaps($0, cand) }
+                let wasDeleted = activityStore.isDetectedDeleted(cand) || deletedStarts.contains { abs($0 - cand.startUnix) <= 60 }
+                return !wasDeleted && !baselineSessions.contains { ActivityStore.overlaps($0, cand) }
             }
             if !nonOverlapping.isEmpty {
                 activityStore.mergeDetected(nonOverlapping)

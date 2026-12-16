@@ -273,5 +273,46 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: legacyJSON)
         XCTAssertEqual(decodedLegacy.repEvents, [])
         XCTAssertNil(decodedLegacy.shadowCanonicalExercise)
+        XCTAssertNil(decodedLegacy.shadowFamily)
+
+        // Verify coordinate-free 62-D left/right mirror invariance, 65-D hierarchical classifier, & HIIT shadow mapping
+        let e62 = GymExerciseIntelligence.embedCanonicalHierarchical62D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        let e65 = GymExerciseIntelligence.embedHybrid65D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e62.count, 62)
+        XCTAssertEqual(e65.count, 65)
+        let e62Mir = GymExerciseIntelligence.embedCanonicalHierarchical62D(
+            ax: sp.ax.map { -$0 }, ay: sp.ay, az: sp.az,
+            gxDPS: sp.gx, gyDPS: sp.gy.map { -$0 }, gzDPS: sp.gz.map { -$0 },
+            sampleRateHz: 50.0
+        )
+        let cosMir = zip(e62, e62Mir).reduce(0.0) { $0 + $1.0 * $1.1 } / (
+            e62.reduce(0.0) { $0 + $1 * $1 }.squareRoot() * e62Mir.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        )
+        XCTAssertGreaterThan(cosMir, 0.995)
+
+        let hPred = GymExerciseIntelligence.classifyHierarchicalShadow65D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(hPred.family, .press)
+        XCTAssertEqual(hPred.exercise, .shoulderPress)
+        XCTAssertEqual(spSess.sets.first?.shadowFamily, .press)
+        XCTAssertEqual(spSess.sets.first?.shadowHierarchicalExercise, .shoulderPress)
+
+        // Delayed R21 backfill upgrades prior same-duration V18-only detection in SQLite
+        let delayedV18 = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 200_000, endUnix: 200_600, sport: .strengthTraining, confidence: 0.90,
+            provenance: .unavailable, meanHRBPM: 122, meanDynAccelG: 0.20,
+            pausedSeconds: 0, orientationChanges: 4, spectralConsistencyCPM: nil
+        )
+        let delayedR21 = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 200_000, endUnix: 200_600, sport: .mixedHIIT, confidence: 0.84,
+            provenance: .r21Primary, meanHRBPM: 148, meanDynAccelG: 0.25,
+            pausedSeconds: 0, orientationChanges: 8, spectralConsistencyCPM: nil
+        )
+        try db.persistContinuousWorkouts(source: "band-delayed", sessions: [delayedV18])
+        try db.persistContinuousWorkouts(source: "band-delayed", sessions: [delayedR21])
+        let upgraded = try db.queryContinuousWorkouts(source: "band-delayed")
+        XCTAssertEqual(upgraded.count, 1)
+        XCTAssertEqual(upgraded[0].sport, .mixedHIIT)
+        XCTAssertEqual(upgraded[0].provenance, .r21Primary)
+        XCTAssertEqual(AppStore.userFacingActivitySession(from: upgraded[0])?.kind, "workout")
     }
 }

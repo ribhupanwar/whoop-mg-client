@@ -13,6 +13,7 @@ enum ContinuousActivityIntelligence {
         case elliptical
         case rowing
         case strengthTraining = "strength_training"
+        case mixedHIIT = "mixed_hiit"
         case stationaryRest = "stationary_rest"
         case unknown
 
@@ -201,6 +202,11 @@ enum ContinuousActivityIntelligence {
         if p90Dyn >= 0.070 && hrLift >= 10.0 && stepSPM < 68.0 && walkFrac < 0.45 { scores[.strengthTraining, default: 0] += 0.22 }
         if meanAccel >= 0.062 && hrLift >= 22.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
 
+        if hrLift >= 35.0 && meanHR >= 140.0 && meanAccel >= 0.18 && burstRatio >= 0.08 && orientChanges >= 2 && runFrac < 0.20 {
+            scores[.mixedHIIT, default: 0] += 0.68
+            if meanGyro >= 35.0 { scores[.mixedHIIT, default: 0] += 0.20 }
+        }
+
         let ranked = scores.sorted { $0.value > $1.value }
         let top = ranked[0]
         let second = ranked[1]
@@ -324,15 +330,21 @@ enum ContinuousActivityIntelligence {
             let minFrac = dominant == .strengthTraining ? 0.40 : 0.60
             let lowDriveBrief = (meanHRVal - baseUsed) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
             let lowHRNonLocomotor = !hasIMU && meanHRVal < 96.5 && stepDeltaVal < 120
-            let lowStrainLowPower = !hasIMU && dominant == .strengthTraining && meanHRVal < 103.0 && Stats.mean(active.map(\.eval.meanAccel)) < 0.135
+            let meanDynAcc = Stats.mean(active.map(\.eval.meanAccel))
+            let meanConf = Stats.mean(active.map(\.eval.confidence))
+            let lowStrainLowPower = !hasIMU && dominant == .strengthTraining && meanHRVal < 103.0 && meanDynAcc < 0.135
+            let lowDynNonStep = !hasIMU && meanDynAcc < 0.115 && stepDeltaVal < 20 && meanHRVal < 118.0
+            let lowHRLowConfBrief = !hasIMU && dominant == .strengthTraining && meanConf < 0.62 && stepDeltaVal < 20 && meanHRVal < 105.0
             let briefHousehold = !hasIMU && netActiveS < 270 && (meanHRVal - baseUsed) < 36.0
             let excessPauseNonIMU = !hasIMU && Double(bridgedPauseSeconds) > 0.30 * Double(max(1, refDur))
             let confirmU = max(refStart, causalConfirmU ?? first.eval.endUnix)
-            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !lowStrainLowPower && !briefHousehold && !excessPauseNonIMU else { return }
+            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !lowStrainLowPower && !lowDynNonStep && !lowHRLowConfBrief && !briefHousehold && !excessPauseNonIMU else { return }
+            let spm = Double(stepDeltaVal) / max(1.0, Double(refDur) / 60.0)
+            let finalSport: SportKind = (dominant == .strengthTraining && (meanHRVal - baseUsed) >= 35.0 && meanHRVal >= 140.0 && spm >= 30.0 && meanDynAcc >= 0.16) ? .mixedHIIT : dominant
             sessions.append(ContinuousSession(
                 startUnix: refStart,
                 endUnix: refEnd,
-                sport: dominant,
+                sport: finalSport,
                 confidence: Stats.mean(active.map(\.eval.confidence)),
                 provenance: prov,
                 meanHRBPM: meanHRVal,

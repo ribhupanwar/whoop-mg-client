@@ -13,19 +13,24 @@ from whoop.continuous_activity_intelligence import (
     detect_continuous_workouts,
 )
 from whoop.gym_exercise_intelligence import (
+    ExerciseFamily,
     ExerciseKind,
     RepEvent,
     analyze_gym_session,
     build_temporal_rep_window_11ch,
     classify_canonical_shadow_56d,
     classify_exercise_window,
+    classify_hierarchical_shadow_65d,
     classify_shadow_70d,
     count_reps_causal,
     detect_rep_events,
+    embed_canonical_hierarchical_62d,
     embed_canonical_temporal_56d,
+    embed_hybrid_65d,
     embed_motion_window,
     embed_motion_window_64d,
     embed_motion_window_70d,
+    exercise_family,
     fit_canonical_multi_centroid,
     score_canonical_multi_centroid,
 )
@@ -388,6 +393,57 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         long_res = detect_continuous_workouts(long_stream, resting_hr=62.0)
         self.assertEqual(len(long_res), 1)
         self.assertGreaterEqual(long_res[0].end_unix, 129650)
+
+    def test_phase_105_130_hierarchical_62d_65d_mixed_hiit_and_alternating_curls(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        e62 = embed_canonical_hierarchical_62d(*sp, sample_rate_hz=50.0)
+        e65 = embed_hybrid_65d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e62), 62)
+        self.assertEqual(len(e65), 65)
+
+        # Left/Right wrist mirror (-ax, ay, az, gx, -gy, -gz) is strictly coordinate-free in 62-D
+        ax, ay, az, gx, gy, gz = sp
+        e62_mir = embed_canonical_hierarchical_62d([-v for v in ax], ay, az, gx, [-v for v in gy], [-v for v in gz], sample_rate_hz=50.0)
+        cos_mir = sum(a * b for a, b in zip(e62, e62_mir)) / (
+            math.sqrt(sum(a * a for a in e62)) * math.sqrt(sum(b * b for b in e62_mir))
+        )
+        self.assertGreater(cos_mir, 0.995)
+
+        fam, ex_h, hconf = classify_hierarchical_shadow_65d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(fam, ExerciseFamily.PRESS)
+        self.assertEqual(ex_h, ExerciseKind.SHOULDER_PRESS)
+        self.assertEqual(exercise_family(ExerciseKind.SHOULDER_PRESS), ExerciseFamily.PRESS)
+        self.assertGreater(hconf, 0.70)
+
+        summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
+        self.assertEqual(summ.sets[0].shadow_family, ExerciseFamily.PRESS)
+        self.assertEqual(summ.sets[0].shadow_hierarchical_exercise, ExerciseKind.SHOULDER_PRESS)
+        for ev in summ.sets[0].rep_events:
+            self.assertGreaterEqual(ev.concentric_s, 0.0)
+            self.assertGreaterEqual(ev.eccentric_s, 0.0)
+
+        # Mixed conditioning / HIIT continuous session detection + sedentary low-dyn non-step rejection
+        hiit_stream = []
+        r21_hiit = []
+        steps = 0
+        for t in range(180):
+            hiit_stream.append(_v18(50000 + t, hr=62, dyn=0.01, steps=0, gait=0))
+        for t in range(180, 420):
+            steps += (1 if t % 2 == 0 else 2)
+            dyn = 0.34 if (t % 6 < 3) else 0.14
+            ox = 0.45 if (t % 4 < 2) else -0.45
+            hiit_stream.append(_v18(50000 + t, hr=156, dyn=dyn, steps=steps, gait=0, gx=ox, gz=0.89))
+            r21_hiit.append(R21SecondSummary(unix=50000 + t, accel_rms_g=0.25, gyro_rms_dps=75.0))
+        hiit_res = detect_continuous_workouts(hiit_stream, r21_hiit, resting_hr=62.0)
+        self.assertEqual(len(hiit_res), 1)
+        self.assertEqual(hiit_res[0].sport, SportKind.MIXED_HIIT)
+
+        # Non-IMU sedentary artifact (dyn < 0.115g, steps < 20, HR < 118) must be rejected
+        sed_stream = [_v18(60000 + t, hr=62, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(60180 + t, hr=108, dyn=0.089, steps=0, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(420)
+        ]
+        self.assertEqual(detect_continuous_workouts(sed_stream, resting_hr=62.0), [])
 
 
 if __name__ == "__main__":

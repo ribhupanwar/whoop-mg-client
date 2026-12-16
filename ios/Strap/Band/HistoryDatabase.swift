@@ -2106,7 +2106,10 @@ final class HistoryDatabase {
                     let inter = max(0, min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1)
                     let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
                     if abs(prev.startUnix - cand.startUnix) <= 60 || (union > 0 && Double(inter) / Double(union) >= 0.5) {
-                        if cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence) {
+                        let rankCand = cand.provenance == .r21Primary ? 3 : (cand.provenance == .r22Tag6Fallback ? 2 : 1)
+                        let rankPrev = prev.provenance == .r21Primary ? 3 : (prev.provenance == .r22Tag6Fallback ? 2 : 1)
+                        // Allow delayed R21/R22 backfill evidence to refine prior V18-only detections
+                        if rankCand > rankPrev || (rankCand == rankPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence))) {
                             merged[idx] = cand
                         }
                         replaced = true

@@ -31,6 +31,34 @@ class ExerciseKind(str, Enum):
     UNKNOWN = "unknown"
 
 
+class ExerciseFamily(str, Enum):
+    PRESS = "press"
+    LOWER_HINGE = "lower_hinge"
+    ROTATIONAL_ISOLATION = "rotational_isolation"
+    UNKNOWN = "unknown"
+
+
+_FAMILY_MAP: dict[ExerciseKind, ExerciseFamily] = {
+    ExerciseKind.BENCH_PRESS: ExerciseFamily.PRESS,
+    ExerciseKind.CHEST_PRESS: ExerciseFamily.PRESS,
+    ExerciseKind.SHOULDER_PRESS: ExerciseFamily.PRESS,
+    ExerciseKind.PUSH_UP: ExerciseFamily.PRESS,
+    ExerciseKind.SQUAT: ExerciseFamily.LOWER_HINGE,
+    ExerciseKind.DEADLIFT: ExerciseFamily.LOWER_HINGE,
+    ExerciseKind.LUNGE: ExerciseFamily.LOWER_HINGE,
+    ExerciseKind.PULL_UP: ExerciseFamily.LOWER_HINGE,
+    ExerciseKind.BICEP_CURL: ExerciseFamily.ROTATIONAL_ISOLATION,
+    ExerciseKind.TRICEP_EXTENSION: ExerciseFamily.ROTATIONAL_ISOLATION,
+    ExerciseKind.DUMBBELL_ROW: ExerciseFamily.ROTATIONAL_ISOLATION,
+    ExerciseKind.LATERAL_RAISE: ExerciseFamily.ROTATIONAL_ISOLATION,
+    ExerciseKind.UNKNOWN: ExerciseFamily.UNKNOWN,
+}
+
+
+def exercise_family(kind: ExerciseKind) -> ExerciseFamily:
+    return _FAMILY_MAP.get(kind, ExerciseFamily.UNKNOWN)
+
+
 # Clean-room STRAP 14-D Multi-Centroid Embedding Classifier (independent of any external model weights):
 # 3 L2-normalized sub-centroids per exercise covering varied wrist tilt & tempo around nominal posture:
 # [|gx|, |gy|, |gz|, vx/vtot, vy/vtot, vz/vtot, gyro_ratio, grot_x, grot_y, grot_z, vert_score, lat_ratio, crest, coherence]
@@ -118,6 +146,14 @@ class RepEvent:
     rom: float
     confidence: float = 1.0
 
+    @property
+    def concentric_s(self) -> float:
+        return round(max(0.0, self.peak_s - self.onset_s), 3)
+
+    @property
+    def eccentric_s(self) -> float:
+        return round(max(0.0, self.completion_s - self.peak_s), 3)
+
 
 @dataclass(frozen=True)
 class ExerciseSetSegment:
@@ -132,6 +168,10 @@ class ExerciseSetSegment:
     shadow_70d_confidence: float | None = None
     shadow_canonical_exercise: ExerciseKind | None = None
     shadow_canonical_confidence: float | None = None
+    shadow_family: ExerciseFamily | None = None
+    shadow_hierarchical_exercise: ExerciseKind | None = None
+    shadow_hierarchical_confidence: float | None = None
+    unilateral_alternating: bool = False
     rep_events: tuple[RepEvent, ...] = ()
 
 
@@ -663,6 +703,231 @@ def classify_canonical_shadow_56d(
     return ExerciseKind(pred_val), round(min(0.99, max(0.0, sim)), 3)
 
 
+def _canonical_invariants_9d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None,
+    gy_dps: Sequence[float] | None,
+    gz_dps: Sequence[float] | None,
+    sample_rate_hz: float,
+) -> list[float]:
+    """Extract 9 strictly coordinate-free wrist/mount invariants (angular trajectory, impulse, jerk, ratio)."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 10:
+        return [0.0] * 9
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    hx = [dx[i] - (dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2]) * eg[0] for i in range(n)]
+    hy = [dy[i] - (dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2]) * eg[1] for i in range(n)]
+    hz_v = [dz[i] - (dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2]) * eg[2] for i in range(n)]
+    pk_i = max(range(n), key=lambda k: hx[k] * hx[k] + hy[k] * hy[k] + hz_v[k] * hz_v[k])
+    hm = math.sqrt(hx[pk_i] ** 2 + hy[pk_i] ** 2 + hz_v[pk_i] ** 2)
+    if hm > 1e-4:
+        eh1 = (hx[pk_i] / hm, hy[pk_i] / hm, hz_v[pk_i] / hm)
+    else:
+        ref = (1.0, 0.0, 0.0) if abs(eg[0]) < 0.8 else (0.0, 1.0, 0.0)
+        d = ref[0] * eg[0] + ref[1] * eg[1] + ref[2] * eg[2]
+        ox, oy, oz = ref[0] - d * eg[0], ref[1] - d * eg[1], ref[2] - d * eg[2]
+        om = max(1e-6, math.sqrt(ox * ox + oy * oy + oz * oz))
+        eh1 = (ox / om, oy / om, oz / om)
+    eh2 = (
+        eg[1] * eh1[2] - eg[2] * eh1[1],
+        eg[2] * eh1[0] - eg[0] * eh1[2],
+        eg[0] * eh1[1] - eg[1] * eh1[0],
+    )
+    a_par = [dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2] for i in range(n)]
+    par_rms = max(1e-6, math.sqrt(statistics.fmean(v * v for v in a_par)))
+    skew_par = max(-3.0, min(3.0, statistics.fmean((v / par_rms) ** 3 for v in a_par)))
+
+    alpha = min(0.05, 1.0 / max(10.0, 2.5 * sample_rate_hz))
+    bx, by, bz = ax[0], ay[0], az[0]
+    cos_gs: list[float] = []
+    for i in range(n):
+        bx = (1.0 - alpha) * bx + alpha * ax[i]
+        by = (1.0 - alpha) * by + alpha * ay[i]
+        bz = (1.0 - alpha) * bz + alpha * az[i]
+        bm = max(1e-6, math.sqrt(bx * bx + by * by + bz * bz))
+        cos_gs.append((bx * eg[0] + by * eg[1] + bz * eg[2]) / bm)
+    cos_gs.sort()
+    tilt_sweep = min(2.0, cos_gs[min(n - 1, int(0.9 * n))] - cos_gs[int(0.1 * n)])
+
+    step_d = max(1, int(round(0.1 * sample_rate_hz)))
+    if n > step_d:
+        j_par = math.sqrt(statistics.fmean((a_par[i] - a_par[i - step_d]) ** 2 for i in range(step_d, n)))
+        j_tot = max(
+            1e-6,
+            math.sqrt(
+                statistics.fmean(
+                    (dx[i] - dx[i - step_d]) ** 2 + (dy[i] - dy[i - step_d]) ** 2 + (dz[i] - dz[i - step_d]) ** 2
+                    for i in range(step_d, n)
+                )
+            ),
+        )
+    else:
+        j_par, j_tot = 0.0, 1e-6
+
+    amag = [math.sqrt(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2) for i in range(n)]
+    e_first = statistics.fmean(amag[i] ** 2 for i in range(n // 2))
+    e_second = max(1e-9, statistics.fmean(amag[i] ** 2 for i in range(n // 2, n)))
+    half_ratio = min(3.0, e_first / e_second)
+
+    gxp = list(gx_dps[:n]) if gx_dps and len(gx_dps) >= n else [0.0] * n
+    gyp = list(gy_dps[:n]) if gy_dps and len(gy_dps) >= n else [0.0] * n
+    gzp = list(gz_dps[:n]) if gz_dps and len(gz_dps) >= n else [0.0] * n
+    g_par = [gxp[i] * eg[0] + gyp[i] * eg[1] + gzp[i] * eg[2] for i in range(n)]
+    g_h1 = [gxp[i] * eh1[0] + gyp[i] * eh1[1] + gzp[i] * eh1[2] for i in range(n)]
+    g_h2 = [gxp[i] * eh2[0] + gyp[i] * eh2[1] + gzp[i] * eh2[2] for i in range(n)]
+    g_tot = max(1e-6, statistics.fmean(gxp[i] ** 2 + gyp[i] ** 2 + gzp[i] ** 2 for i in range(n)))
+    g_arc_frac = statistics.fmean(g_h1[i] ** 2 + g_h2[i] ** 2 for i in range(n)) / g_tot
+    g_par_frac = statistics.fmean(v * v for v in g_par) / g_tot
+    tot_ae = max(1e-9, statistics.fmean(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2 for i in range(n)))
+    lin_to_rot = min(4.0, math.sqrt(tot_ae) * 140.0 / max(1.0, math.sqrt(g_tot)))
+
+    a_par_srt = sorted(a_par)
+    pos_p = max(0.0, a_par_srt[min(n - 1, int(0.95 * n))])
+    neg_p = abs(min(0.0, a_par_srt[int(0.05 * n)]))
+    impulse_asym = (pos_p - neg_p) / max(1e-6, pos_p + neg_p)
+
+    lag05 = int(round(0.5 * sample_rate_hz))
+    amac = (
+        statistics.fmean(amag[i] * amag[i - lag05] for i in range(lag05, n))
+        / max(1e-9, statistics.fmean(v * v for v in amag))
+        if n > lag05 > 0
+        else 0.0
+    )
+    return [skew_par, tilt_sweep, j_par / j_tot, half_ratio, g_arc_frac, g_par_frac, lin_to_rot, impulse_asym, amac]
+
+
+def embed_canonical_hierarchical_62d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[float]:
+    """Strictly coordinate-free 62-D wrist/mount-invariant embedding (left/right & top/bottom normalized)."""
+    f56 = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    inv9 = _canonical_invariants_9d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+    return [f56[0]] + f56[4:] + inv9
+
+
+def embed_hybrid_65d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[float]:
+    """Hybrid 65-D embedding combining canonical 56-D gravity frame + 9 angular/impulse invariants."""
+    f56 = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    inv9 = _canonical_invariants_9d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+    return f56 + inv9
+
+
+def score_hierarchical_model(
+    feats: Sequence[float],
+    mu: Sequence[float],
+    sd: Sequence[float],
+    centroids: dict[str, Sequence[Sequence[float]]],
+    family_by_label: dict[str, str],
+    *,
+    reject_sim: float = 0.45,
+    reject_margin: float = 0.02,
+) -> tuple[str | None, str | None, float, float]:
+    """Bottom-up hierarchical scoring: returns (family, exact_label_or_None, family_sim, exact_sim)."""
+    d = len(mu)
+    if not centroids or len(feats) < d:
+        return None, None, 0.0, 0.0
+    e = _l2_normalize([(feats[i] - mu[i]) / max(1e-6, sd[i]) for i in range(d)])
+    ex_scores = sorted(
+        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    fam_scores: dict[str, float] = {}
+    for cls, sc in ex_scores:
+        fam = family_by_label.get(cls, "unknown")
+        if fam not in fam_scores or sc > fam_scores[fam]:
+            fam_scores[fam] = sc
+    ranked_fams = sorted(fam_scores.items(), key=lambda kv: kv[1], reverse=True)
+    top_fam, fam_sim = ranked_fams[0]
+    in_fam = [(cls, sc) for cls, sc in ex_scores if family_by_label.get(cls) == top_fam]
+    best_cls, best_sim = in_fam[0]
+    margin = best_sim - (in_fam[1][1] if len(in_fam) > 1 else 0.0)
+    fam_accepted = fam_sim >= reject_sim
+    exact_accepted = fam_accepted and margin >= reject_margin
+    return (top_fam if fam_accepted else None), (best_cls if exact_accepted else None), fam_sim, best_sim
+
+
+_HYBRID_65D_BUNDLE: tuple[list[float], list[float], dict[str, list[list[float]]]] | None = None
+
+
+def _get_hybrid_65d_bundle() -> tuple[list[float], list[float], dict[str, list[list[float]]]]:
+    global _HYBRID_65D_BUNDLE
+    if _HYBRID_65D_BUNDLE is not None:
+        return _HYBRID_65D_BUNDLE
+    samples_by_label: dict[str, list[list[float]]] = {}
+    hz = 50.0
+    n = 400
+    for kind, (gx, gy, gz, axa, aya, aza, gdps) in _CANONICAL_SPECS_12:
+        vecs: list[list[float]] = []
+        for rep_hz, tilt in ((0.32, -0.06), (0.40, 0.0), (0.50, 0.06), (0.60, 0.02)):
+            w = 2.0 * math.pi * rep_hz
+            ct, st = math.cos(tilt), math.sin(tilt)
+            ax_l, ay_l, az_l, gx_l, gy_l, gz_l = [], [], [], [], [], []
+            for i in range(n):
+                s = math.sin(w * (i / hz))
+                c = math.cos(w * (i / hz))
+                rx, ry, rz = gx + axa * s, gy + aya * s, gz + aza * s
+                ax_l.append(rx * ct - rz * st)
+                ay_l.append(ry)
+                az_l.append(rx * st + rz * ct)
+                gx_l.append(gdps * c)
+                gy_l.append(0.3 * gdps * s)
+                gz_l.append(0.2 * gdps * c)
+            vecs.append(embed_hybrid_65d(ax_l, ay_l, az_l, gx_l, gy_l, gz_l, sample_rate_hz=hz))
+        samples_by_label[kind.value] = vecs
+    _HYBRID_65D_BUNDLE = fit_canonical_multi_centroid(samples_by_label, k_per_class=4)
+    return _HYBRID_65D_BUNDLE
+
+
+def classify_hierarchical_shadow_65d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> tuple[ExerciseFamily, ExerciseKind, float]:
+    """Shadow hierarchical Family -> Exact Exercise classifier over 65-D canonical + invariant features."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 20:
+        return ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0
+    feats = embed_hybrid_65d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    mu, sd, centroids = _get_hybrid_65d_bundle()
+    fam_map = {k.value: exercise_family(k).value for k in ExerciseKind if k != ExerciseKind.UNKNOWN}
+    fam_s, ex_s, fam_sim, ex_sim = score_hierarchical_model(
+        feats, mu, sd, centroids, fam_map, reject_sim=0.50, reject_margin=0.015
+    )
+    fam = ExerciseFamily(fam_s) if fam_s else ExerciseFamily.UNKNOWN
+    ex = ExerciseKind(ex_s) if ex_s else ExerciseKind.UNKNOWN
+    conf = ex_sim if ex != ExerciseKind.UNKNOWN else fam_sim
+    return fam, ex, round(min(0.99, max(0.0, conf)), 3)
+
+
 def build_temporal_rep_window_11ch(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -807,11 +1072,13 @@ def _detect_rep_events_internal(
             }
             if acf:
                 best_lag = max(acf, key=lambda k: acf[k])
-                dbl = best_lag * 2
-                for cand_d in (dbl - 1, dbl, dbl + 1):
-                    if cand_d in acf and acf[cand_d] > 1.05 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
-                        best_lag = cand_d
-                        break
+                # Only promote half-period bounce harmonics (<1.8s) to 2*lag; avoid falsely halving 2-3.5s reps
+                if best_lag < 18:
+                    dbl = best_lag * 2
+                    for cand_d in (dbl - 1, dbl, dbl + 1):
+                        if cand_d in acf and acf[cand_d] >= 0.82 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
+                            best_lag = cand_d
+                            break
                 if acf[best_lag] >= 0.25:
                     est_period_s = best_lag / 10.0
                     min_gap_s = max(min_gap_s, 0.72 * est_period_s)
@@ -1113,6 +1380,15 @@ def analyze_gym_session(
             gz_dps[i0:i1] if gz_dps else None,
             sample_rate_hz=sample_rate_hz,
         )
+        hier_fam, hier_ex, hier_conf = classify_hierarchical_shadow_65d(
+            ax[i0:i1],
+            ay[i0:i1],
+            az[i0:i1],
+            gx_dps[i0:i1] if gx_dps else None,
+            gy_dps[i0:i1] if gy_dps else None,
+            gz_dps[i0:i1] if gz_dps else None,
+            sample_rate_hz=sample_rate_hz,
+        )
         t_lo = (i0 - w0_pad) / sample_rate_hz - 0.5
         t_hi = (i1 - w0_pad) / sample_rate_hz + 0.5
         cc_in = [t for t in cc_reps if t_lo <= t <= t_hi]
@@ -1131,6 +1407,12 @@ def analyze_gym_session(
         use_cc = len(cc_in) >= min_reps_per_set and abs(len(cc_in) - len(cl)) <= max(2, len(cl) // 2)
         rep_cnt = len(cc_in) if use_cc else len(cl)
         rej_cnt = max(partial_rejected if cl_idx == 0 else 0, cc_rej if use_cc else 0)
+        is_alt = False
+        if use_cc and len(cc_evs_in) >= 3 and (ex in _ROTATIONAL_EXERCISES or hier_fam == ExerciseFamily.ROTATIONAL_ISOLATION):
+            gaps_s = [cc_evs_in[k].onset_s - cc_evs_in[k - 1].completion_s for k in range(1, len(cc_evs_in))]
+            act_s = [max(0.1, ev.completion_s - ev.onset_s) for ev in cc_evs_in]
+            duty = statistics.fmean(act_s) / max(0.1, statistics.fmean(act_s) + max(0.0, statistics.fmean(gaps_s)))
+            is_alt = duty < 0.55 and statistics.fmean(gaps_s) >= 0.85
         sets.append(
             ExerciseSetSegment(
                 start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
@@ -1144,6 +1426,10 @@ def analyze_gym_session(
                 shadow_70d_confidence=sh_conf,
                 shadow_canonical_exercise=can_ex,
                 shadow_canonical_confidence=can_conf,
+                shadow_family=hier_fam,
+                shadow_hierarchical_exercise=hier_ex,
+                shadow_hierarchical_confidence=hier_conf,
+                unilateral_alternating=is_alt,
                 rep_events=tuple(cc_evs_in if use_cc else ()),
             )
         )

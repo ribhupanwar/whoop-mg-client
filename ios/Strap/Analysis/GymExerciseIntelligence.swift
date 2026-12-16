@@ -5,6 +5,13 @@ import Foundation
 /// Supports all 12 Phase 38 exercises plus unknown rejection, partial-rep rejection,
 /// and superset transition splitting.
 enum GymExerciseIntelligence {
+    enum ExerciseFamily: String, Codable, Equatable, CaseIterable {
+        case press
+        case lowerHinge = "lower_hinge"
+        case rotationalIsolation = "rotational_isolation"
+        case unknown
+    }
+
     enum ExerciseKind: String, Codable, Equatable, CaseIterable {
         case benchPress = "bench_press"
         case chestPress = "chest_press"
@@ -19,6 +26,15 @@ enum GymExerciseIntelligence {
         case pushUp = "push_up"
         case pullUp = "pull_up"
         case unknown
+
+        var family: ExerciseFamily {
+            switch self {
+            case .benchPress, .chestPress, .shoulderPress, .pushUp: return .press
+            case .squat, .deadlift, .lunge, .pullUp: return .lowerHinge
+            case .bicepCurl, .tricepExtension, .dumbbellRow, .lateralRaise: return .rotationalIsolation
+            case .unknown: return .unknown
+            }
+        }
     }
 
     struct RepEvent: Codable, Equatable {
@@ -28,6 +44,9 @@ enum GymExerciseIntelligence {
         let completionS: Double
         let rom: Double
         var confidence: Double = 1.0
+
+        var concentricS: Double { max(0.0, peakS - onsetS) }
+        var eccentricS: Double { max(0.0, completionS - peakS) }
     }
 
     struct ExerciseSetSegment: Codable, Equatable {
@@ -42,12 +61,18 @@ enum GymExerciseIntelligence {
         var shadow70DConfidence: Double? = nil
         var shadowCanonicalExercise: ExerciseKind? = nil
         var shadowCanonicalConfidence: Double? = nil
+        var shadowFamily: ExerciseFamily? = nil
+        var shadowHierarchicalExercise: ExerciseKind? = nil
+        var shadowHierarchicalConfidence: Double? = nil
+        var unilateralAlternating: Bool = false
         var repEvents: [RepEvent] = []
 
         enum CodingKeys: String, CodingKey {
             case startUnix, endUnix, exercise, repCount, confidence, source
             case partialRepsRejected, shadow70DExercise, shadow70DConfidence
-            case shadowCanonicalExercise, shadowCanonicalConfidence, repEvents
+            case shadowCanonicalExercise, shadowCanonicalConfidence
+            case shadowFamily, shadowHierarchicalExercise, shadowHierarchicalConfidence
+            case unilateralAlternating, repEvents
         }
 
         init(
@@ -62,6 +87,10 @@ enum GymExerciseIntelligence {
             shadow70DConfidence: Double? = nil,
             shadowCanonicalExercise: ExerciseKind? = nil,
             shadowCanonicalConfidence: Double? = nil,
+            shadowFamily: ExerciseFamily? = nil,
+            shadowHierarchicalExercise: ExerciseKind? = nil,
+            shadowHierarchicalConfidence: Double? = nil,
+            unilateralAlternating: Bool = false,
             repEvents: [RepEvent] = []
         ) {
             self.startUnix = startUnix
@@ -75,6 +104,10 @@ enum GymExerciseIntelligence {
             self.shadow70DConfidence = shadow70DConfidence
             self.shadowCanonicalExercise = shadowCanonicalExercise
             self.shadowCanonicalConfidence = shadowCanonicalConfidence
+            self.shadowFamily = shadowFamily
+            self.shadowHierarchicalExercise = shadowHierarchicalExercise
+            self.shadowHierarchicalConfidence = shadowHierarchicalConfidence
+            self.unilateralAlternating = unilateralAlternating
             self.repEvents = repEvents
         }
 
@@ -91,6 +124,10 @@ enum GymExerciseIntelligence {
             shadow70DConfidence = try c.decodeIfPresent(Double.self, forKey: .shadow70DConfidence)
             shadowCanonicalExercise = try c.decodeIfPresent(ExerciseKind.self, forKey: .shadowCanonicalExercise)
             shadowCanonicalConfidence = try c.decodeIfPresent(Double.self, forKey: .shadowCanonicalConfidence)
+            shadowFamily = try c.decodeIfPresent(ExerciseFamily.self, forKey: .shadowFamily)
+            shadowHierarchicalExercise = try c.decodeIfPresent(ExerciseKind.self, forKey: .shadowHierarchicalExercise)
+            shadowHierarchicalConfidence = try c.decodeIfPresent(Double.self, forKey: .shadowHierarchicalConfidence)
+            unilateralAlternating = try c.decodeIfPresent(Bool.self, forKey: .unilateralAlternating) ?? false
             repEvents = try c.decodeIfPresent([RepEvent].self, forKey: .repEvents) ?? []
         }
     }
@@ -649,6 +686,204 @@ enum GymExerciseIntelligence {
         return (kind, min(0.99, max(0.0, scored.similarity)))
     }
 
+    private static func canonicalInvariants9D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 10 else { return [Double](repeating: 0.0, count: 9) }
+        let mx = Stats.mean(Array(ax.prefix(n))), my = Stats.mean(Array(ay.prefix(n))), mz = Stats.mean(Array(az.prefix(n)))
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+        var dx = [Double](), dy = [Double](), dz = [Double]()
+        var hx = [Double](), hy = [Double](), hzv = [Double]()
+        dx.reserveCapacity(n); dy.reserveCapacity(n); dz.reserveCapacity(n)
+        hx.reserveCapacity(n); hy.reserveCapacity(n); hzv.reserveCapacity(n)
+        var pkI = 0, pkM = -1.0
+        for i in 0..<n {
+            let ux = ax[i] - mx, uy = ay[i] - my, uz = az[i] - mz
+            dx.append(ux); dy.append(uy); dz.append(uz)
+            let p = ux * eg.0 + uy * eg.1 + uz * eg.2
+            let vx = ux - p * eg.0, vy = uy - p * eg.1, vz = uz - p * eg.2
+            hx.append(vx); hy.append(vy); hzv.append(vz)
+            let msq = vx * vx + vy * vy + vz * vz
+            if msq > pkM { pkM = msq; pkI = i }
+        }
+        let hm = pkM.squareRoot()
+        let eh1: (Double, Double, Double)
+        if hm > 1e-4 {
+            eh1 = (hx[pkI] / hm, hy[pkI] / hm, hzv[pkI] / hm)
+        } else {
+            let ref: (Double, Double, Double) = abs(eg.0) < 0.8 ? (1.0, 0.0, 0.0) : (0.0, 1.0, 0.0)
+            let d = ref.0 * eg.0 + ref.1 * eg.1 + ref.2 * eg.2
+            let ox = ref.0 - d * eg.0, oy = ref.1 - d * eg.1, oz = ref.2 - d * eg.2
+            let om = max(1e-6, (ox * ox + oy * oy + oz * oz).squareRoot())
+            eh1 = (ox / om, oy / om, oz / om)
+        }
+        let eh2 = (eg.1 * eh1.2 - eg.2 * eh1.1, eg.2 * eh1.0 - eg.0 * eh1.2, eg.0 * eh1.1 - eg.1 * eh1.0)
+        let aPar = (0..<n).map { dx[$0] * eg.0 + dy[$0] * eg.1 + dz[$0] * eg.2 }
+        let parRMS = max(1e-6, Stats.mean(aPar.map { $0 * $0 }).squareRoot())
+        let skewPar = max(-3.0, min(3.0, Stats.mean(aPar.map { pow($0 / parRMS, 3) })))
+
+        let alpha = min(0.05, 1.0 / max(10.0, 2.5 * sampleRateHz))
+        var bx = ax[0], by = ay[0], bz = az[0]
+        var cosGs = [Double](); cosGs.reserveCapacity(n)
+        for i in 0..<n {
+            bx = (1.0 - alpha) * bx + alpha * ax[i]; by = (1.0 - alpha) * by + alpha * ay[i]; bz = (1.0 - alpha) * bz + alpha * az[i]
+            let bm = max(1e-6, (bx * bx + by * by + bz * bz).squareRoot())
+            cosGs.append((bx * eg.0 + by * eg.1 + bz * eg.2) / bm)
+        }
+        cosGs.sort()
+        let tiltSweep = min(2.0, cosGs[min(n - 1, Int(0.9 * Double(n)))] - cosGs[Int(0.1 * Double(n))])
+
+        let stepD = max(1, Int((0.1 * sampleRateHz).rounded()))
+        var jPar = 0.0, jTot = 1e-6
+        if n > stepD {
+            jPar = Stats.mean((stepD..<n).map { let d = aPar[$0] - aPar[$0 - stepD]; return d * d }).squareRoot()
+            jTot = max(1e-6, Stats.mean((stepD..<n).map {
+                let d0 = dx[$0] - dx[$0 - stepD], d1 = dy[$0] - dy[$0 - stepD], d2 = dz[$0] - dz[$0 - stepD]
+                return d0 * d0 + d1 * d1 + d2 * d2
+            }).squareRoot())
+        }
+        let amag = (0..<n).map { (dx[$0] * dx[$0] + dy[$0] * dy[$0] + dz[$0] * dz[$0]).squareRoot() }
+        let halfRatio = min(3.0, Stats.mean((0..<n/2).map { amag[$0] * amag[$0] }) / max(1e-9, Stats.mean((n/2..<n).map { amag[$0] * amag[$0] })))
+
+        let gxp = (gxDPS != nil && gxDPS!.count >= n) ? Array(gxDPS!.prefix(n)) : [Double](repeating: 0.0, count: n)
+        let gyp = (gyDPS != nil && gyDPS!.count >= n) ? Array(gyDPS!.prefix(n)) : [Double](repeating: 0.0, count: n)
+        let gzp = (gzDPS != nil && gzDPS!.count >= n) ? Array(gzDPS!.prefix(n)) : [Double](repeating: 0.0, count: n)
+        let gTot = max(1e-6, Stats.mean((0..<n).map { gxp[$0]*gxp[$0] + gyp[$0]*gyp[$0] + gzp[$0]*gzp[$0] }))
+        let gArcFrac = Stats.mean((0..<n).map {
+            let h1 = gxp[$0]*eh1.0 + gyp[$0]*eh1.1 + gzp[$0]*eh1.2
+            let h2 = gxp[$0]*eh2.0 + gyp[$0]*eh2.1 + gzp[$0]*eh2.2
+            return h1 * h1 + h2 * h2
+        }) / gTot
+        let gParFrac = Stats.mean((0..<n).map {
+            let gp = gxp[$0]*eg.0 + gyp[$0]*eg.1 + gzp[$0]*eg.2
+            return gp * gp
+        }) / gTot
+        let totAE = max(1e-9, Stats.mean((0..<n).map { dx[$0]*dx[$0] + dy[$0]*dy[$0] + dz[$0]*dz[$0] }))
+        let linToRot = min(4.0, totAE.squareRoot() * 140.0 / max(1.0, gTot.squareRoot()))
+
+        let aSrt = aPar.sorted()
+        let posP = max(0.0, aSrt[min(n - 1, Int(0.95 * Double(n)))])
+        let negP = abs(min(0.0, aSrt[Int(0.05 * Double(n))]))
+        let impulseAsym = (posP - negP) / max(1e-6, posP + negP)
+        let lag05 = Int((0.5 * sampleRateHz).rounded())
+        let amac = (n > lag05 && lag05 > 0)
+            ? (lag05..<n).reduce(0.0) { $0 + amag[$1] * amag[$1 - lag05] } / Double(n - lag05) / max(1e-9, Stats.mean(amag.map { $0 * $0 }))
+            : 0.0
+        return [skewPar, tiltSweep, jPar / jTot, halfRatio, gArcFrac, gParFrac, linToRot, impulseAsym, amac]
+    }
+
+    static func embedCanonicalHierarchical62D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let f56 = embedCanonicalTemporal56D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let inv9 = canonicalInvariants9D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        return [f56[0]] + Array(f56.dropFirst(4)) + inv9
+    }
+
+    static func embedHybrid65D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let f56 = embedCanonicalTemporal56D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let inv9 = canonicalInvariants9D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        return f56 + inv9
+    }
+
+    static func scoreHierarchicalModel(
+        feats: [Double],
+        mu: [Double],
+        sd: [Double],
+        centroids: [String: [[Double]]],
+        familyByLabel: [String: String],
+        rejectSim: Double = 0.45,
+        rejectMargin: Double = 0.02
+    ) -> (family: String?, label: String?, familySim: Double, exactSim: Double) {
+        let d = mu.count
+        guard !centroids.isEmpty, feats.count >= d else { return (nil, nil, 0.0, 0.0) }
+        let e = l2Normalize((0..<d).map { (feats[$0] - mu[$0]) / max(1e-6, sd[$0]) })
+        let exScores = centroids.map { cls, cts -> (String, Double) in
+            let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            return (cls, s)
+        }.sorted { $0.1 > $1.1 }
+        var famScores: [String: Double] = [:]
+        for (cls, sc) in exScores {
+            let fam = familyByLabel[cls] ?? "unknown"
+            if famScores[fam] == nil || sc > famScores[fam]! { famScores[fam] = sc }
+        }
+        let rankedFams = famScores.sorted { $0.value > $1.value }
+        let topFam = rankedFams[0]
+        let inFam = exScores.filter { familyByLabel[$0.0] == topFam.key }
+        let bestEx = inFam[0]
+        let margin = bestEx.1 - (inFam.count > 1 ? inFam[1].1 : 0.0)
+        let famAccepted = topFam.value >= rejectSim
+        let exAccepted = famAccepted && margin >= rejectMargin
+        return (famAccepted ? topFam.key : nil, exAccepted ? bestEx.0 : nil, topFam.value, bestEx.1)
+    }
+
+    private static let hybrid65DBundle: (mu: [Double], sd: [Double], centroids: [String: [[Double]]]) = {
+        let specs: [(ExerciseKind, (Double, Double, Double, Double, Double, Double, Double))] = [
+            (.shoulderPress,   (0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)),
+            (.chestPress,      (0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)),
+            (.benchPress,      (0.15, 0.20, 0.92, 0.05, 0.05, 0.55, 22.0)),
+            (.squat,           (0.20, 0.92, 0.20, 0.04, 0.30, 0.10, 8.0)),
+            (.bicepCurl,       (0.18, 0.55, 0.72, 0.05, 0.25, 0.25, 130.0)),
+            (.tricepExtension, (0.14, 0.80, 0.48, 0.08, 0.55, 0.20, 95.0)),
+            (.deadlift,        (0.22, 0.88, 0.38, 0.05, 0.42, 0.26, 8.0)),
+            (.lunge,           (0.16, 0.95, 0.18, 0.24, 0.48, 0.06, 10.0)),
+            (.dumbbellRow,     (0.36, 0.68, 0.62, 0.45, 0.24, 0.18, 34.0)),
+            (.lateralRaise,    (0.76, 0.54, 0.28, 0.55, 0.22, 0.08, 66.0)),
+            (.pushUp,          (0.58, 0.18, 0.78, 0.08, 0.08, 0.48, 4.0)),
+            (.pullUp,          (0.36, 0.90, 0.22, 0.12, 0.48, 0.08, 30.0)),
+        ]
+        var samplesByLabel: [String: [[Double]]] = [:]
+        let hz = 50.0, n = 400
+        let variations: [(Double, Double)] = [(0.32, -0.06), (0.40, 0.0), (0.50, 0.06), (0.60, 0.02)]
+        for (kind, p) in specs {
+            var vecs: [[Double]] = []
+            for (repHz, tilt) in variations {
+                let w = 2.0 * Double.pi * repHz
+                let ct = cos(tilt), st = sin(tilt)
+                var axL = [Double](), ayL = [Double](), azL = [Double]()
+                var gxL = [Double](), gyL = [Double](), gzL = [Double]()
+                for i in 0..<n {
+                    let t = Double(i) / hz, s = sin(w * t), c = cos(w * t)
+                    let rx = p.0 + p.3 * s, ry = p.1 + p.4 * s, rz = p.2 + p.5 * s
+                    axL.append(rx * ct - rz * st); ayL.append(ry); azL.append(rx * st + rz * ct)
+                    gxL.append(p.6 * c); gyL.append(0.3 * p.6 * s); gzL.append(0.2 * p.6 * c)
+                }
+                vecs.append(embedHybrid65D(ax: axL, ay: ayL, az: azL, gxDPS: gxL, gyDPS: gyL, gzDPS: gzL, sampleRateHz: hz))
+            }
+            samplesByLabel[kind.rawValue] = vecs
+        }
+        return fitCanonicalMultiCentroid(samplesByLabel: samplesByLabel, kPerClass: 4)
+    }()
+
+    static func classifyHierarchicalShadow65D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> (family: ExerciseFamily, exercise: ExerciseKind, confidence: Double) {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 20 else { return (.unknown, .unknown, 0) }
+        let feats = embedHybrid65D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let bundle = hybrid65DBundle
+        let famMap = Dictionary(uniqueKeysWithValues: ExerciseKind.allCases.filter { $0 != .unknown }.map { ($0.rawValue, $0.family.rawValue) })
+        let sc = scoreHierarchicalModel(
+            feats: feats, mu: bundle.mu, sd: bundle.sd, centroids: bundle.centroids,
+            familyByLabel: famMap, rejectSim: 0.50, rejectMargin: 0.015
+        )
+        let fam = sc.family.flatMap(ExerciseFamily.init(rawValue:)) ?? .unknown
+        let ex = sc.label.flatMap(ExerciseKind.init(rawValue:)) ?? .unknown
+        return (fam, ex, min(0.99, max(0.0, ex == .unknown ? sc.familySim : sc.exactSim)))
+    }
+
     static func buildTemporalRepWindow11Ch(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
@@ -782,11 +1017,13 @@ enum GymExerciseIntelligence {
                 }
                 if var bestLag = acf.max(by: { $0.value < $1.value })?.key {
                     let bestVal = acf[bestLag] ?? 0.0
-                    let dbl = bestLag * 2
-                    for candD in [dbl - 1, dbl, dbl + 1] {
-                        if let v = acf[candD], v > 1.05 * max(0.0, bestVal), v >= 0.25 {
-                            bestLag = candD
-                            break
+                    if bestLag < 18 {
+                        let dbl = bestLag * 2
+                        for candD in [dbl - 1, dbl, dbl + 1] {
+                            if let v = acf[candD], v >= 0.82 * max(0.0, bestVal), v >= 0.25 {
+                                bestLag = candD
+                                break
+                            }
                         }
                     }
                     if (acf[bestLag] ?? 0.0) >= 0.25 {
@@ -1012,6 +1249,7 @@ enum GymExerciseIntelligence {
                 sampleRateHz: sampleRateHz, exerciseHint: ex
             )
             let (canEx, canConf) = classifyCanonicalShadow56D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let tLo = Double(i0 - w0Pad) / sampleRateHz - 0.5
             let tHi = Double(i1 - w0Pad) / sampleRateHz + 0.5
             let ccIn = cc.reps.filter { $0 >= tLo && $0 <= tHi }
@@ -1029,6 +1267,15 @@ enum GymExerciseIntelligence {
             let useCC = ccIn.count >= minRepsPerSet && abs(ccIn.count - cl.count) <= max(2, cl.count / 2)
             let repCnt = useCC ? ccIn.count : cl.count
             let rejCnt = max(idxCl == 0 ? detailed.partialRejected : 0, useCC ? cc.partialRejected : 0)
+            var isAlt = false
+            if useCC, ccEvsIn.count >= 3, (rotationalExercises.contains(ex) || hierFam == .rotationalIsolation) {
+                let gaps = (1..<ccEvsIn.count).map { ccEvsIn[$0].onsetS - ccEvsIn[$0 - 1].completionS }
+                let acts = ccEvsIn.map { max(0.1, $0.completionS - $0.onsetS) }
+                let meanAct = Stats.mean(acts)
+                let meanGap = max(0.0, Stats.mean(gaps))
+                let duty = meanAct / max(0.1, meanAct + meanGap)
+                isAlt = duty < 0.55 && meanGap >= 0.85
+            }
             sets.append(ExerciseSetSegment(
                 startUnix: startUnix + max(0, cl[0] - 1.0),
                 endUnix: startUnix + cl.last!,
@@ -1038,6 +1285,10 @@ enum GymExerciseIntelligence {
                 shadow70DConfidence: shConf,
                 shadowCanonicalExercise: canEx,
                 shadowCanonicalConfidence: canConf,
+                shadowFamily: hierFam,
+                shadowHierarchicalExercise: hierEx,
+                shadowHierarchicalConfidence: hierConf,
+                unilateralAlternating: isAlt,
                 repEvents: useCC ? ccEvsIn : []
             ))
         }

@@ -30,6 +30,7 @@ class SportKind(str, Enum):
     ELLIPTICAL = "elliptical"
     ROWING = "rowing"
     STRENGTH_TRAINING = "strength_training"
+    MIXED_HIIT = "mixed_hiit"
     STATIONARY_REST = "stationary_rest"
     UNKNOWN = "unknown"
 
@@ -222,6 +223,12 @@ def _score_window(
     if mean_accel >= 0.062 and hr_lift >= 22.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
         scores[SportKind.STRENGTH_TRAINING] += 0.24
 
+    # High-intensity mixed conditioning / HIIT (only activates at >=140 bpm + >=35 bpm HR lift to preserve strength margin)
+    if hr_lift >= 35.0 and mean_hr >= 140.0 and mean_accel >= 0.18 and burst_ratio >= 0.08 and orient_changes >= 2 and run_frac < 0.20:
+        scores[SportKind.MIXED_HIIT] += 0.68
+        if mean_gyro >= 35.0:
+            scores[SportKind.MIXED_HIIT] += 0.20
+
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     top_kind, top_score = ranked[0]
     second_score = ranked[1][1]
@@ -372,15 +379,22 @@ def detect_continuous_workouts(
                 low_drive_brief = (mean_hr_val - base_used) < 28.0 and step_delta_val < 80 and net_active_s < 300
                 low_hr_non_locomotor = (not has_imu) and mean_hr_val < 96.5 and step_delta_val < 120
                 low_strain_low_power = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_hr_val < 103.0 and statistics.fmean(row[6] for row in active) < 0.135
+                mean_dyn_acc = statistics.fmean(row[6] for row in active)
+                mean_conf = statistics.fmean(confs)
+                low_dyn_non_step = (not has_imu) and mean_dyn_acc < 0.115 and step_delta_val < 20 and mean_hr_val < 118.0
+                low_hr_low_conf_brief = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_conf < 0.62 and step_delta_val < 20 and mean_hr_val < 105.0
                 brief_household = (not has_imu) and net_active_s < 270 and (mean_hr_val - base_used) < 36.0
                 excess_pause_non_imu = (not has_imu) and bridged_pause_seconds > 0.30 * max(1, ref_dur)
                 confirm_u = max(refined_start, causal_confirm_u if causal_confirm_u is not None else active[0][1])
-                if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not low_strain_low_power and not brief_household and not excess_pause_non_imu:
+                if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not low_strain_low_power and not low_dyn_non_step and not low_hr_low_conf_brief and not brief_household and not excess_pause_non_imu:
+                    final_sport = dom
+                    if dom == SportKind.STRENGTH_TRAINING and (mean_hr_val - base_used) >= 35.0 and mean_hr_val >= 140.0 and spm >= 30.0 and mean_dyn_acc >= 0.16:
+                        final_sport = SportKind.MIXED_HIIT
                     sessions.append(
                         ContinuousWorkoutSession(
                             start_unix=refined_start,
                             end_unix=refined_end,
-                            sport=dom,
+                            sport=final_sport,
                             confidence=round(statistics.fmean(confs), 3),
                             provenance=prov,
                             mean_hr_bpm=mean_hr_val,
