@@ -70,35 +70,19 @@ jobs:
           python -m tools.research_activity_quality_overlap --self-test
           python -m tools.research_activity_quality_edges --self-test
           python -m unittest tests.test_activity_recofit_count_evidence tests.test_activity_recofit_boundary_rescue -v
-          python -m unittest tests.test_activity_count_crossfit tests.test_activity_local_boundaries tests.test_activity_recgym -v
-      - name: Acquire official RecGym archive
-        id: recgym_archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/seeded-report"
-          file="$RUNNER_TEMP/recgym/recgym.zip"
-          # Official UCI download href, DOI 10.24432/C5PW4K (CC BY 4.0).
-          url='https://archive.ics.uci.edu/static/public/1128/recgym%3A%2Bgym%2Bworkouts%2Brecognition%2Bdataset%2Bwith%2Bimu%2Band%2Bcapacitive%2Bsensor-7.zip'
-          curl --fail --location --retry 2 --max-time 600 --max-filesize 160000000 "$url" -o "$file"
-          test "$(stat -c%s "$file")" -gt 50000000
-          sha256sum "$file"
-      - name: Replay participant-separated RecGym wrist trajectories
-        if: ${{ !cancelled() && steps.recgym_archive.outcome == 'success' }}
+          python -m unittest tests.test_activity_count_crossfit tests.test_activity_local_boundaries tests.test_activity_recgym tests.test_activity_recgym_acquire -v
+      - name: Acquire validated RecGym data and replay
         shell: bash
         run: |
           set -euo pipefail
           export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
-          report="$RUNNER_TEMP/seeded-report/recgym.json"
-          python -m tools.research_activity_recgym "$RUNNER_TEMP/recgym/recgym.zip" > "$report.tmp"
-          python -m json.tool "$report.tmp" > /dev/null
-          mv "$report.tmp" "$report"
-          cat "$report"
+          mkdir -p "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/seeded-report"
+          python -m tools.research_activity_recgym_acquire "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/seeded-report"
       - name: Preserve aggregate report only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: activity-recgym-${{ github.sha }}
+          name: activity-recgym-verified-source-${{ github.sha }}
           path: ${{ runner.temp }}/seeded-report/*.json
           if-no-files-found: ignore
           retention-days: 14
