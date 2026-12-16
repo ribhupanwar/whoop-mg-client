@@ -31,6 +31,11 @@ final class BandMetricsStorageTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: vault.appendingPathComponent(BandMetricsStorage.legacySnapshotKey + "-" + PersistenceDiagnostics.digest(legacy) + ".json")), legacy)
         let raw = try XCTUnwrap(BandMetricsStorage.rawPreferences(support: root))
         XCTAssertEqual(try JSONDecoder().decode([DayMetrics].self, from: XCTUnwrap(raw[BandMetricsStorage.daysKey])), [day])
+        let vaultBefore = Set(try fm.contentsOfDirectory(atPath: vault.path))
+        try BandMetricsStorage.save(snapshot, support: root, defaults: defaults)
+        XCTAssertEqual(try BandMetricsStorage.rawPreferences(support: root), raw)
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: vault.path)), vaultBefore,
+                       "Identical metrics must not create duplicate vault snapshots")
         let backup = try PersistenceDiagnostics.write(support: root, documents: root,
             preferences: [BandMetricsStorage.daysKey: Data("[]".utf8)], destinationDirectory: root, fullBackup: true, defaults: defaults)
         let preview = try StrapBackup.inspect(backup)
@@ -44,6 +49,34 @@ final class BandMetricsStorageTests: XCTestCase {
         let changed = try XCTUnwrap(BandMetricsStorage.load(support: root))
         XCTAssertTrue(changed.days.isEmpty)
         XCTAssertNil(changed.estimatedSleepPerformance)
+    }
+
+    func testInterruptedFirstStoreCreationFallsBackToLegacyEvidence() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "BandMetricsStorageEmpty-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? fm.removeItem(at: root)
+        }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let empty = root.appendingPathComponent(BandMetricsStorage.filename)
+        XCTAssertTrue(fm.createFile(atPath: empty.path, contents: nil))
+        let bytes = try JSONEncoder().encode([DayMetrics]())
+        defaults.set(bytes, forKey: BandMetricsStorage.daysKey)
+        XCTAssertNil(try BandMetricsStorage.rawPreferences(support: root))
+        XCTAssertNil(try BandMetricsStorage.load(support: root))
+        XCTAssertNil(try BandMetricsStorage.savedSummary(support: root))
+        let backup = try PersistenceDiagnostics.write(support: root, documents: root,
+            preferences: [BandMetricsStorage.daysKey: bytes], destinationDirectory: root,
+            fullBackup: true, defaults: defaults)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        let plist = try Data(contentsOf: preview.folder.appendingPathComponent("persisted-records.plist"))
+        let prefs = try XCTUnwrap(PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any])
+        XCTAssertEqual(prefs[BandMetricsStorage.daysKey] as? Data, bytes)
+        XCTAssertEqual(defaults.data(forKey: BandMetricsStorage.daysKey), bytes)
     }
 
     func testFailedMetricsWriteRetainsLegacyPreferences() throws {

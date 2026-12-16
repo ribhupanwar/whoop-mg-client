@@ -266,6 +266,56 @@ extension StrapBackupTests {
             Set(["fixture.raw", "retained.raw"]))
     }
 
+    func testStreamedLegacyRestoreMatchesWholeArraySelectionAcrossBatchBoundaries() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("streamed.sqlite"))
+        let reference = try HistoryDatabase(url: root.appendingPathComponent("reference.sqlite"))
+        let retained = sample(90, hr: 70)
+        let sqliteRow = sample(95, hr: 65)
+        let rows = [sample(100, hr: 0), sample(90, hr: 99), sample(95, hr: 99)]
+            + (101..<2105).map { sample($0) } + [sample(100, hr: 61)]
+        let legacy = root.appendingPathComponent("legacy.json")
+        let bytes = try JSONEncoder().encode(rows)
+        try bytes.write(to: legacy)
+        try database.commit([retained])
+        try reference.commit([retained, sqliteRow])
+        try reference.restoreMissing(rows, token: "full-array-reference") {}
+        try database.restoreMissing(token: "streamed-legacy", stream: { accept in
+            try accept([sqliteRow, retained])
+        }, legacyJSON: legacy) {}
+        XCTAssertEqual(try database.samples(from: 0, through: 3000),
+                       try reference.samples(from: 0, through: 3000))
+        XCTAssertEqual(try database.metadata("restore:streamed-legacy"), "committed")
+        XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+    }
+
+    func testMalformedLegacyTailNeverCommitsPrefixWithOrWithoutSQLiteFallback() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let retained = sample(90)
+        let sqliteRow = sample(95)
+        try database.commit([retained])
+        var malformed = try JSONEncoder().encode((100..<2205).map { sample($0) })
+        malformed.removeLast()
+        malformed.append(Data(",{".utf8))
+        let legacy = root.appendingPathComponent("malformed.json")
+        try malformed.write(to: legacy)
+        XCTAssertThrowsError(try database.restoreMissing(token: "legacy-only", stream: { _ in },
+            legacyJSON: legacy) {})
+        XCTAssertEqual(try database.samples(from: 0, through: 3000), [retained])
+        XCTAssertNil(try database.metadata("restore:legacy-only"))
+        try database.restoreMissing(token: "sqlite-fallback", stream: { accept in
+            try accept([sqliteRow])
+        }, legacyJSON: legacy, allowMalformedLegacy: true) {}
+        XCTAssertEqual(try database.samples(from: 0, through: 3000), [retained, sqliteRow])
+        XCTAssertEqual(try database.metadata("restore:sqlite-fallback"), "committed")
+        XCTAssertEqual(try Data(contentsOf: legacy), malformed)
+    }
+
     func testExistingRawSecondWinsDuringBackupRestore() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

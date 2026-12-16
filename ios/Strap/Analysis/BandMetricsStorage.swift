@@ -41,10 +41,20 @@ enum BandMetricsStorage {
         return statement
     }
 
+    private static func hasSnapshotTable(_ db: OpaquePointer) throws -> Bool {
+        let statement = try prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot'", db)
+        defer { sqlite3_finalize(statement) }
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw failure(db)
+        }
+    }
+
     private static func value(_ key: String, database: OpaquePointer) throws -> Data? {
         let statement = try prepare("SELECT payload FROM snapshot WHERE key = ?", database)
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_text(statement, 1, key, -1, transient)
+        guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK else { throw failure(database) }
         let result = sqlite3_step(statement)
         if result == SQLITE_DONE { return nil }
         guard result == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { throw failure(database) }
@@ -58,7 +68,9 @@ enum BandMetricsStorage {
         defer { sqlite3_close(db) }
         try execute("BEGIN", db)
         defer { try? execute("ROLLBACK", db) }
-        guard let days = try value(daysKey, database: db) else { return nil }
+        // An interrupted first save can leave an empty SQLite file with no
+        // table. Its legacy defaults are still authoritative; never invent rows.
+        guard try hasSnapshotTable(db), let days = try value(daysKey, database: db) else { return nil }
         var values = [daysKey: days]
         for key in keys where key != daysKey {
             if let data = try value(key, database: db) { values[key] = data }
@@ -82,6 +94,7 @@ enum BandMetricsStorage {
         guard FileManager.default.fileExists(atPath: support.appendingPathComponent(filename).path) else { return nil }
         let db = try open(support: support, readOnly: true)
         defer { sqlite3_close(db) }
+        guard try hasSnapshotTable(db) else { return nil }
         return try value(summaryKey, database: db)
     }
 
@@ -95,6 +108,9 @@ enum BandMetricsStorage {
         do {
             try execute("CREATE TABLE IF NOT EXISTS snapshot (key TEXT PRIMARY KEY, payload BLOB NOT NULL)", db)
             let encoder = JSONEncoder()
+            // Stable JSON avoids rewriting identical snapshots and creating
+            // redundant recovery-vault copies solely from key ordering.
+            encoder.outputFormatting = [.sortedKeys]
             func saveValue<T: Encodable>(_ value: T?, key: String) throws {
                 try autoreleasepool {
                     let data = try value.map { try encoder.encode($0) }
@@ -104,14 +120,14 @@ enum BandMetricsStorage {
                     if let data {
                         let statement = try prepare("INSERT INTO snapshot(key,payload) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", db)
                         defer { sqlite3_finalize(statement) }
-                        sqlite3_bind_text(statement, 1, key, -1, transient)
+                        guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK else { throw failure(db) }
                         guard data.count <= Int(Int32.max) else { throw PersistenceDiagnostics.Failure(message: "Metrics snapshot exceeds SQLite payload limit") }
                         let bound = data.withUnsafeBytes { sqlite3_bind_blob(statement, 2, $0.baseAddress, Int32($0.count), transient) }
                         guard bound == SQLITE_OK, sqlite3_step(statement) == SQLITE_DONE else { throw failure(db) }
                     } else {
                         let statement = try prepare("DELETE FROM snapshot WHERE key = ?", db)
                         defer { sqlite3_finalize(statement) }
-                        sqlite3_bind_text(statement, 1, key, -1, transient)
+                        guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK else { throw failure(db) }
                         guard sqlite3_step(statement) == SQLITE_DONE else { throw failure(db) }
                     }
                 }

@@ -270,24 +270,15 @@ enum StrapBackup {
         try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
         do {
             try database.restoreMissing(token: journal.token, stream: { accept in
-                let hasDatabase = fm.fileExists(atPath: source.path)
-                if hasDatabase { try streamSamples(source, accept: accept) }
-                if fm.fileExists(atPath: legacy.path) {
-                    let bytes = try Data(contentsOf: legacy)
-                    if let rows = try? JSONDecoder().decode([V18Sample].self, from: bytes) {
-                        try accept(rows)
-                    } else if !hasDatabase {
-                        throw failure("No decodable history source; original backup retained.")
-                    }
-                }
-                // The legacy source remains in restore-history, never at the
-                // live migration path: later startup must not reimport older
-                // backup packets over existing valid seconds.
-
+                if fm.fileExists(atPath: source.path) { try streamSamples(source, accept: accept) }
+                // Legacy is streamed separately inside a SQLite savepoint.
+                // The source stays in restore-history, not the live migration path.
             }, liveRRStream: { accept in
                 if fm.fileExists(atPath: source.path) { try streamLiveRR(source, accept: accept) }
             }, revisionArchive: fm.fileExists(atPath: source.path) ? source : nil,
-               legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil) {
+               legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil,
+               legacyJSON: fm.fileExists(atPath: legacy.path) ? legacy : nil,
+               allowMalformedLegacy: fm.fileExists(atPath: source.path)) {
                 for file in files {
                     let target = destination(file.path)
                     try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,

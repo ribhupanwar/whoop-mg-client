@@ -939,7 +939,12 @@ final class HistoryDatabase {
                         liveRRStream: (_ accept: ([LiveRRRecord]) throws -> Void) throws -> Void = { _ in },
                         revisionArchive: URL? = nil,
                         legacyLiveRRImported: Bool = false,
+                        legacyJSON: URL? = nil,
+                        allowMalformedLegacy: Bool = false,
                         accompanyingWrites: () throws -> Void) throws {
+        // Keep eligibility keys on SQLite's temporary storage rather than
+        // retaining every restored second in a Swift collection.
+        if legacyJSON != nil { try execute("PRAGMA temp_store=FILE") }
         try transaction {
             let lookup = try prepare("SELECT 1 FROM history_sample WHERE unix = ?")
             defer { sqlite3_finalize(lookup) }
@@ -954,6 +959,12 @@ final class HistoryDatabase {
                 }
                 _ = try insert(missing)
             }
+            // The last lookup may still be positioned on SQLITE_ROW. Reset
+            // it before temporary-schema DDL in the legacy savepoint.
+            sqlite3_reset(lookup)
+            if let legacyJSON {
+                try restoreLegacyJSON(at: legacyJSON, allowMalformed: allowMalformedLegacy)
+            }
             try liveRRStream { _ = try insertLiveRR($0) }
             if let revisionArchive {
                 try restoreRevisionEvidence(from: HistoryDatabase(url: revisionArchive, readOnly: true))
@@ -963,6 +974,56 @@ final class HistoryDatabase {
             }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
+        }
+    }
+
+    /// A legacy backup can contain duplicate seconds across JSON batches.
+    /// Remember only seconds absent at the START of this legacy stream, so
+    /// HistoricalRecordSelection still chooses among its duplicates without
+    /// ever replacing a retained second or an earlier SQLite-backup row.
+    private func restoreLegacyJSON(at url: URL, allowMalformed: Bool) throws {
+        try execute("SAVEPOINT restore_legacy_json")
+        do {
+            try execute("CREATE TEMP TABLE restore_legacy_eligible (unix INTEGER PRIMARY KEY)")
+            try insertEligibleLegacyRows(at: url)
+            try execute("DROP TABLE restore_legacy_eligible")
+            try execute("RELEASE SAVEPOINT restore_legacy_json")
+        } catch let error as LegacyJSONArrayReader.Failure {
+            // A malformed tail must not leave a prefix of legacy-only rows.
+            try execute("ROLLBACK TO SAVEPOINT restore_legacy_json")
+            try execute("RELEASE SAVEPOINT restore_legacy_json")
+            // Preserve the old fallback policy only for malformed JSON when
+            // a coherent SQLite backup was already read. Oversize is explicit.
+            if case .malformed = error, allowMalformed { return }
+            throw error
+        }
+    }
+
+    private func insertEligibleLegacyRows(at url: URL) throws {
+        let mark = try prepare("""
+            INSERT OR IGNORE INTO restore_legacy_eligible(unix)
+            SELECT ? WHERE NOT EXISTS(SELECT 1 FROM history_sample WHERE unix = ?)
+            """)
+        defer { sqlite3_finalize(mark) }
+        let eligible = try prepare("SELECT 1 FROM restore_legacy_eligible WHERE unix = ?")
+        defer { sqlite3_finalize(eligible) }
+        try LegacyJSONArrayReader.forEachBatch(V18Sample.self, at: url) { rows in
+            var selected: [V18Sample] = []
+            selected.reserveCapacity(rows.count)
+            for row in rows {
+                sqlite3_reset(mark)
+                guard sqlite3_bind_int64(mark, 1, Int64(row.unix)) == SQLITE_OK,
+                      sqlite3_bind_int64(mark, 2, Int64(row.unix)) == SQLITE_OK,
+                      sqlite3_step(mark) == SQLITE_DONE else { throw failure() }
+                sqlite3_reset(eligible)
+                guard sqlite3_bind_int64(eligible, 1, Int64(row.unix)) == SQLITE_OK else { throw failure() }
+                switch sqlite3_step(eligible) {
+                case SQLITE_ROW: selected.append(row)
+                case SQLITE_DONE: break
+                default: throw failure()
+                }
+            }
+            _ = try insert(selected)
         }
     }
 
