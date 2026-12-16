@@ -329,7 +329,7 @@ final class HistoricalArchiveWriter {
         let filename = url.lastPathComponent
         guard HistoryDatabase.isValidCaptureFilename(filename),
               HistoryDatabase.isValidCaptureSource(source),
-              fileSize >= 0, modifiedUnix.isFinite else { return }
+              fileSize > 0, modifiedUnix.isFinite, modifiedUnix > 0 else { return }
         queue.async {
             self.pendingCaptureCheckpoints.removeAll { $0.filename == filename && $0.source == source }
             self.pendingCaptureCheckpoints.append(
@@ -389,19 +389,12 @@ final class HistoricalArchiveWriter {
                 let existing = try opened.captureInventoryEntry(filename: item.filename)
                 let expectedPriorBytes = existing?.prefixBytes ?? 0
                 let expectedPriorSha = existing?.prefixSha256
-                let snapshot: (fileSize: Int64, prefixBytes: Int64, prefixSha256: String?)
-                if item.fileSize > 0 {
-                    snapshot = try HistoryDatabase.verifiedPrefixSnapshot(
-                        of: item.url,
-                        expectedPriorBytes: expectedPriorBytes,
-                        expectedPriorSha256: expectedPriorSha,
-                        targetPrefixBytes: item.fileSize
-                    )
-                } else if expectedPriorBytes > 0 {
-                    throw HistoryDatabase.Failure(message: "Capture file shrunk after checkpoint: \(item.filename).")
-                } else {
-                    snapshot = (fileSize: 0, prefixBytes: 0, prefixSha256: nil)
-                }
+                let snapshot = try HistoryDatabase.verifiedPrefixSnapshot(
+                    of: item.url,
+                    expectedPriorBytes: expectedPriorBytes,
+                    expectedPriorSha256: expectedPriorSha,
+                    targetPrefixBytes: item.fileSize
+                )
                 try opened.checkpointCaptureFileMetadata(
                     filename: item.filename,
                     source: item.source,

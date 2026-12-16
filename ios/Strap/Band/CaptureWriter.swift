@@ -5,9 +5,21 @@ import Foundation
 final class CaptureWriter {
     enum Format { case jsonl, compact }
 
+    // Narrow fault-injection seam; production uses the real FileHandle and filesystem.
+    struct DiskOperations {
+        var write: (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }
+        var synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
+        var attributes: (URL) throws -> [FileAttributeKey: Any] = {
+            try FileManager.default.attributesOfItem(atPath: $0.path)
+        }
+    }
+
+    typealias FileCheckpoint = (url: URL, size: Int64, modified: Double)
+
     let url: URL
     private let format: Format
     private let handle: FileHandle
+    private let diskOperations: DiskOperations
     private let started = ProcessInfo.processInfo.systemUptime
     private let queue = DispatchQueue(label: "com.ribhupanwar.strap.capture", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
@@ -31,6 +43,7 @@ final class CaptureWriter {
     private enum Work {
         case record(cost: Int, encode: () throws -> Void)
         case flush((Bool) -> Void)
+        case checkpoint((FileCheckpoint?) -> Void)
         case close(((URL, Int64, Double) -> Void)?)
     }
 
@@ -48,7 +61,8 @@ final class CaptureWriter {
     }
 
     init?(directory: URL? = nil, prefix: String = "capture", queueBudgetBytes: Int = 16 * 1024 * 1024,
-          format: Format = .jsonl) {
+          format: Format = .jsonl, diskOperations: DiskOperations = DiskOperations()) {
+        self.diskOperations = diskOperations
         self.queueBudgetBytes = max(1, queueBudgetBytes)
         self.format = format
         let manager = FileManager.default
@@ -142,6 +156,15 @@ final class CaptureWriter {
         stateLock.unlock()
     }
 
+    /// Report only the positive-length prefix observed on the writer queue after fsync.
+    /// Unlike a later main-queue stat, it cannot include subsequent buffered writes.
+    func flushCheckpointToDisk(completion: @escaping (FileCheckpoint?) -> Void) {
+        stateLock.lock()
+        pending.append(.checkpoint(completion))
+        scheduleWorker(urgent: true)
+        stateLock.unlock()
+    }
+
     func close(completion: ((URL, Int64, Double) -> Void)? = nil) {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -211,7 +234,7 @@ final class CaptureWriter {
                     if diskHealthy && acceptsWrites {
                         do {
                             try writeBuffer()
-                            try handle.synchronize()
+                            try diskOperations.synchronize(handle)
                             saved = acceptsWrites
                         } catch {
                             diskHealthy = false
@@ -220,23 +243,47 @@ final class CaptureWriter {
                     }
                     let result = saved
                     DispatchQueue.main.async { completion(result) }
-                case .close(let completion):
-                    if diskHealthy {
+                case .checkpoint(let completion):
+                    var checkpoint: FileCheckpoint? = nil
+                    if diskHealthy && acceptsWrites {
                         do {
                             try writeBuffer()
-                            try handle.synchronize()
+                            try diskOperations.synchronize(handle)
+                            if acceptsWrites {
+                                checkpoint = durableFileCheckpoint()
+                            }
                         } catch {
                             diskHealthy = false
                             markWriteFailed()
                         }
                     }
-                    try? handle.close()
-                    if let completion {
-                        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                        let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                        let fileURL = url
-                        DispatchQueue.main.async { completion(fileURL, size, modified) }
+                    let result = checkpoint
+                    DispatchQueue.main.async { completion(result) }
+                case .close(let completion):
+                    if diskHealthy {
+                        do {
+                            try writeBuffer()
+                            try diskOperations.synchronize(handle)
+                        } catch {
+                            diskHealthy = false
+                            markWriteFailed()
+                        }
+                    }
+                    do { try handle.close() }
+                    catch {
+                        diskHealthy = false
+                        markWriteFailed()
+                    }
+                    // isClosed is already true; check failure/overload independently.
+                    stateLock.lock()
+                    let eligible = diskHealthy && !writeFailed && !queueOverloaded
+                    stateLock.unlock()
+                    if let completion, eligible, let checkpoint = durableFileCheckpoint() {
+                        DispatchQueue.main.async {
+                            completion(checkpoint.url, checkpoint.size, checkpoint.modified)
+                        }
+                    } else if completion != nil {
+                        NSLog("STRAP capture close: durable checkpoint unavailable")
                     }
                 }
             }
@@ -268,9 +315,17 @@ final class CaptureWriter {
         buffer.append(0x0A)
     }
 
+    private func durableFileCheckpoint() -> FileCheckpoint? {
+        guard let attributes = try? diskOperations.attributes(url),
+              let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0,
+              let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970,
+              modified.isFinite, modified > 0 else { return nil }
+        return (url, size, modified)
+    }
+
     private func writeBuffer() throws {
         guard !buffer.isEmpty else { return }
-        try handle.write(contentsOf: buffer)
+        try diskOperations.write(handle, buffer)
         buffer.removeAll(keepingCapacity: true)
     }
 
@@ -389,19 +444,18 @@ final class PassiveLiveWireCapture {
         if !flushPending, now - lastFlush >= 15 {
             flushPending = true
             lastFlush = now
-            writer.flushToDisk { [weak self, weak writer] saved in
+            writer.flushCheckpointToDisk { [weak self, weak writer] metadata in
                 guard let self, let writer, self.writer === writer else { return }
                 self.flushPending = false
-                if !saved {
+                guard let metadata else {
                     self.blocked = .storageUnavailable
+                    // Do not replace an earlier checkpoint after a failed fence/stat.
+                    self.onCheckpoint = nil
                     self.close()
                     onFlushFailure()
-                } else if let checkpoint = self.onCheckpoint {
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: writer.url.path)
-                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                    let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    checkpoint(writer.url, size, modified)
+                    return
                 }
+                self.onCheckpoint?(metadata.url, metadata.size, metadata.modified)
             }
         }
         // Admission is not a claim of fsync durability.
