@@ -76,6 +76,18 @@ No firmware binary or private capture is included.
 
 ## Native integration follow-up
 
-The bounded latest-record diagnostic comparison now runs in NativeDeepTelemetry.
-It compares raw shape without claiming record provenance; production metrics and
-the generic decoder remain unchanged. See FIRMWARE_NATIVE_INTEGRATION_20261213.md.
+The exact-shape comparison is now consumed by NativeDeepTelemetry for the
+latest decoded R22 record, with a separate raw summary in the existing
+native diagnostics section. This compares any exact tag-3/tag-6 subversion-0
+record against the pinned reference writer without pretending that the
+record came from that firmware. The original generic windows and physical
+scales are unchanged. Unsupported subversions clear the comparison on a
+newer observation; older observations cannot overwrite the latest record.
+Two new native ingestion regressions exercise these boundaries. The newer
+integration still requires native CI and an actual captured R22 specimen.
+
+The main-branch native integration report is retained in
+[FIRMWARE_NATIVE_INTEGRATION_20261213.md](FIRMWARE_NATIVE_INTEGRATION_20261213.md).
+The reconciled native API exposes both names for the same latest comparison;
+there is no duplicate evidence state. Tags 1/2/4/5 are covered by the
+separate reference wire-fields comparison; production metrics are unchanged.

@@ -277,6 +277,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var rawIMUCaptureStatus: String?
     @Published private(set) var lastRawCapturePath: String?
     private var rawCaptureWriter: CaptureWriter?
+    private var rawCaptureSource: String?
     private let passiveLiveWireCapture = PassiveLiveWireCapture()
     private var rawCaptureDeadline: DispatchWorkItem?
     private var rawPipelineSessionCounter = 1
@@ -428,9 +429,15 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var durableRevisionFrameCounts: [Int: Int] = [:]
 
     private var activeRevisionDeviceID: String? {
-        let candidate = preferredBandID ?? peripheral?.identifier.uuidString
-        guard let candidate, !candidate.isEmpty else { return nil }
-        return candidate
+        if let peerID = peripheral?.identifier.uuidString, !peerID.isEmpty {
+            if pendingPairID != nil && !hrBondConfirmed { return nil }
+            if let preferred = preferredBandID, !preferred.isEmpty, preferred != peerID {
+                return hrBondConfirmed ? peerID : nil
+            }
+            return peerID
+        }
+        guard let preferred = preferredBandID, !preferred.isEmpty else { return nil }
+        return preferred
     }
 
     private func queuePendingRevisionFrame(_ frame: [UInt8], source: String) {
@@ -1261,6 +1268,7 @@ final class BandLink: NSObject, ObservableObject {
     private var commandSeq: UInt8 = 1
 
     private var captureWriter: CaptureWriter?
+    private var activeCaptureSource: String?
     private var historyDecoder: HistoryNotificationDecoder?
     private var pendingHistoryFlushes = 0
     private var historyPersistenceStalled = false
@@ -5054,7 +5062,7 @@ final class BandLink: NSObject, ObservableObject {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "rest" : label
         stopBoundedRawIMUCapture(reason: "restarted")
 
-        guard let writer = CaptureWriter(prefix: "raw-imu"), writer.acceptsWrites else {
+        guard let writer = CaptureWriter(directory: customCaptureDirectory, prefix: "raw-imu"), writer.acceptsWrites else {
             rawIMUCaptureStatus = "Cannot open raw capture storage. Research capture was not started."
             return false
         }
@@ -5072,6 +5080,12 @@ final class BandLink: NSObject, ObservableObject {
         }
         passiveLiveWireCapture.close()
         rawCaptureWriter = writer
+        rawCaptureSource = activeRevisionDeviceID
+        if let source = rawCaptureSource {
+            let filename = writer.url.lastPathComponent
+            CaptureSourceRegistry.register(filename: filename, source: source)
+            archiveWriter.registerCaptureSource(filename: filename, source: source)
+        }
         lastRawCapturePath = writer.url.path
         UserDefaults.standard.set(writer.url.path, forKey: Keys.rawCapturePath)
         rawIMUCaptureLabel = cleanLabel
@@ -5117,8 +5131,19 @@ final class BandLink: NSObject, ObservableObject {
                 "label": rawIMUCaptureLabel,
                 "missing_stage": pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue,
             ])
-            writer.close()
+            let sourceForCheckpoint = rawCaptureSource
+            writer.close { [weak self] url, size, modified in
+                guard let self, let sourceForCheckpoint else { return }
+                self.archiveWriter.checkpointCaptureFileMetadata(
+                    url: url,
+                    source: sourceForCheckpoint,
+                    fileSize: size,
+                    modifiedUnix: modified,
+                    status: "raw_imu_retained"
+                )
+            }
             rawCaptureWriter = nil
+            rawCaptureSource = nil
         }
         rawIMUCaptureActive = false
         if let token = rawIMUCaptureLeaseToken {
@@ -5434,8 +5459,19 @@ final class BandLink: NSObject, ObservableObject {
         alarmWasDisabled = false
         lastAlarmAttempt = nil
         commandSeq = 1
-        captureWriter?.close()
+        let finishedCaptureSource = activeCaptureSource
+        captureWriter?.close { [weak self] url, size, modified in
+            guard let self, let finishedCaptureSource else { return }
+            self.archiveWriter.checkpointCaptureFileMetadata(
+                url: url,
+                source: finishedCaptureSource,
+                fileSize: size,
+                modifiedUnix: modified,
+                status: "pending"
+            )
+        }
         captureWriter = nil
+        activeCaptureSource = nil
         historyDecoder = nil
     }
 
@@ -6729,13 +6765,26 @@ final class BandLink: NSObject, ObservableObject {
         pendingNativeDeepTelemetry = NativeDeepTelemetry()
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
         passiveLiveWireCapture.close()
-        captureWriter?.close()
+        if let previousWriter = captureWriter {
+            let previousSource = activeCaptureSource
+            previousWriter.close { [weak self] url, size, modified in
+                guard let self, let previousSource else { return }
+                self.archiveWriter.checkpointCaptureFileMetadata(
+                    url: url,
+                    source: previousSource,
+                    fileSize: size,
+                    modifiedUnix: modified,
+                    status: "pending"
+                )
+            }
+        }
         captureWriter = CaptureWriter(directory: customCaptureDirectory, format: .compact)
+        activeCaptureSource = activeRevisionDeviceID
         historyDecoder = HistoryNotificationDecoder()
         lastCapturePath = captureWriter?.url.path
         if let path = lastCapturePath {
             UserDefaults.standard.set(path, forKey: Keys.capturePath)
-            if let source = activeRevisionDeviceID {
+            if let source = activeCaptureSource {
                 let filename = URL(fileURLWithPath: path).lastPathComponent
                 CaptureSourceRegistry.register(
                     filename: filename,
@@ -6992,8 +7041,19 @@ final class BandLink: NSObject, ObservableObject {
         if let captureWriter, let historyDecoder {
             BLEDiagnosticLog.shared.log("history pipeline peakCaptureBytes=\(captureWriter.pressure.peakBytes) peakDecodeBytes=\(historyDecoder.peakPendingBytes)")
         }
-        captureWriter?.close()
+        let finishedCaptureSource = activeCaptureSource
+        captureWriter?.close { [weak self] url, size, modified in
+            guard let self, let finishedCaptureSource else { return }
+            self.archiveWriter.checkpointCaptureFileMetadata(
+                url: url,
+                source: finishedCaptureSource,
+                fileSize: size,
+                modifiedUnix: modified,
+                status: "pending"
+            )
+        }
         captureWriter = nil
+        activeCaptureSource = nil
         historyDecoder = nil
         defer { resumePendingForegroundHistory() }
 
@@ -7848,6 +7908,15 @@ final class BandLink: NSObject, ObservableObject {
                 guard let self else { return }
                 CaptureSourceRegistry.register(filename: url.lastPathComponent, source: source)
                 self.archiveWriter.registerCaptureSource(filename: url.lastPathComponent, source: source)
+            },
+            onCheckpoint: { [weak self] url, size, modified in
+                self?.archiveWriter.checkpointCaptureFileMetadata(
+                    url: url,
+                    source: source,
+                    fileSize: size,
+                    modifiedUnix: modified,
+                    status: "passive_live_retained"
+                )
             },
             onFlushFailure: { [weak self] in
                 guard let self, self.connectionGeneration == generation else { return }

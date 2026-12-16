@@ -372,6 +372,8 @@ struct NativeDeepTelemetry: Equatable {
         var legacyTag3AmbiguousWindowCount: Int? = nil
         // Bounded latest-record comparison, never a provenance or metric assertion.
         var writerComparison: Gen5V22FirmwareStaticEvidence? = nil
+        // Preserve the reference-evidence API without maintaining a second copy.
+        var firmwareReferenceEvidence: Gen5V22FirmwareStaticEvidence? { writerComparison }
     }
 
     /// Bounded telemetry consumed by every validated V22 history route.
@@ -560,6 +562,7 @@ struct NativeDeepTelemetry: Equatable {
     var v20Frames: Int { opticalQuality.frames }
     private(set) var imuFrames = 0
     private(set) var v22Frames = 0
+    private(set) var pipReferenceOverlap = PIPReferenceOverlap()
     private(set) var unknownV22Frames = 0
     private(set) var v22WriterCoverage = V22WriterCoverage()
     private(set) var v22ReferenceOpticalCoverage = V22ReferenceOpticalCoverage()
@@ -576,6 +579,9 @@ struct NativeDeepTelemetry: Equatable {
     /// Called only for validated historical frame routes. Returns true for
     /// recognized deep records (including unresolved v22 tags).
     mutating func ingest(_ inner: [UInt8]) -> Bool {
+        // Reference-only comparison across two exact historical wire shapes.
+        // No routing, deduplication, persistence or scoring decision uses it.
+        pipReferenceOverlap.record(inner)
         if let record = MGRawECGPacket.decodeVerifiedInner(inner) {
             rawECGFrames += 1
             rawECGSampleCount = record.samples.count
