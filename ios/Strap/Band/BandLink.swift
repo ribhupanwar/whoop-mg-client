@@ -8846,6 +8846,7 @@ final class BandLink: NSObject, ObservableObject {
         let capturedGeneration = revisionHydrationGeneration
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
+        let workoutDatabaseURL = archiveWriter.databaseURL
         let horizonSeconds = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
         let sleepEndUnix = (summary?.sleepSessions ?? []).map { $0.endUnix }.max() ?? 0
         let activityEndUnix = (summary?.activities ?? []).map { $0.endUnix }.max() ?? 0
@@ -8879,7 +8880,7 @@ final class BandLink: NSObject, ObservableObject {
                 let telemetry = deep
                 let imuEvidence = imu
                 let ecg = latestEcg
-                let hydratedContinuousWorkouts = (try? HistoryDatabase(url: self.archiveWriter.databaseURL).queryContinuousWorkouts(source: capturedDeviceID, limit: 128)) ?? []
+                let hydratedContinuousWorkouts = (try? HistoryDatabase(url: workoutDatabaseURL).queryContinuousWorkouts(source: capturedDeviceID, limit: 128)) ?? []
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     guard self.revisionHydrationGeneration == capturedGeneration,
@@ -9037,6 +9038,7 @@ final class BandLink: NSObject, ObservableObject {
         let rhythmCandidate = nativeDeepTelemetry.rhythm.candidate ?? liveIMURhythm.candidate
         let framesCopy = deepFrames
         let imuSummariesCopy = retainedIMUSummariesDeviceID == expectedDeviceID ? retainedIMUSummaries : []
+        let workoutDatabaseURL = archiveWriter.databaseURL
 
         analysisQueue.async(qos: .utility) { [weak self] in
             var delivered = false
@@ -9117,7 +9119,7 @@ final class BandLink: NSObject, ObservableObject {
             )
             var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
             var allPersistedGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = continuousReport?.gymSummary?.sets ?? []
-            if let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
+            if let db = try? HistoryDatabase(url: workoutDatabaseURL) {
                 if let continuousReport, !continuousReport.continuousSessions.isEmpty {
                     try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
                 }
@@ -9175,7 +9177,7 @@ final class BandLink: NSObject, ObservableObject {
         let dbURL = archiveWriter.databaseURL
         analysisQueue.async(qos: .utility) { [weak self] in
             guard let db = try? HistoryDatabase(url: dbURL),
-                  let page = try? db.queryContinuousWorkouts(source: deviceID, beforeStartUnix: oldestStart, limit: clampedLimit) else {
+                  let page = try? db.queryContinuousWorkouts(source: deviceID, limit: clampedLimit, beforeStartUnix: oldestStart) else {
                 return
             }
             DispatchQueue.main.async { [weak self] in
