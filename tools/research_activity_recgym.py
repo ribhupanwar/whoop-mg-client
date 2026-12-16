@@ -190,7 +190,7 @@ def predict(sessions,mode,model):
     for s in sessions:
         p=model.predict_proba(s["features"][mode])
         order=np.argsort(-p,axis=1);j=np.arange(len(p))
-        out.append({**s,"rank":order[:,0],"confidence":p[j,order[:,0]],
+        out.append({**s,"posterior":p,"rank":order[:,0],"confidence":p[j,order[:,0]],
                     "margin":p[j,order[:,0]]-p[j,order[:,1]]})
     return out
 
@@ -259,18 +259,20 @@ def segment_metrics(rows,policy):
             if i in usedp or j in usedt:continue
             usedp.add(i);usedt.add(j);n["matchedSpans"]+=1
             n["correctSpans"]+=p[i][2]==t[j][2]
-        n["falseOnNull"]+=sum(np.mean(r["truth"][a:b]==0)>=.5 for a,b,_ in p)
+        n["falseOnNull"]+=sum(int(np.mean(r["truth"][a:b]==0)>=.5) for a,b,_ in p)
     n["wrongOrUnmatched"]=n["predictedSpans"]-n["correctSpans"]
     return {**dict(n),"jointNameF1":2*n["correctSpans"]/max(1,n["truthSpans"]+n["predictedSpans"])}
 
 
 def evaluate_streams(streams,source):
+    from tools import research_activity_recgym_robust as robust
     train=[prepare(s) for s in streams if s["split"]=="train"]
     cal=[prepare(s) for s in streams if s["split"]=="cal"]
-    reports={};models={};gates={}
+    reports={};models={};gates={};robust_gates={};cal_rows={}
     for mode in ("motion","hybrid"):
         model,audit=fit(train,mode);models[mode]=model
         rows=predict(cal,mode,model);gates[mode]=calibrate(rows)
+        cal_rows[mode]=rows;robust_gates[mode]=robust.calibrate(rows)
         reports[mode]={"training":audit,"gate":gates[mode],
                       "calibrationRaw":window_metrics(rows,None),
                       "calibrationGuarded":window_metrics(rows,gates[mode]),
@@ -278,18 +280,23 @@ def evaluate_streams(streams,source):
     # Select solely by calibration, then open the held-out participants.
     selected=max(reports,key=lambda k:(reports[k]["calibrationGuarded"]["correctWorkout"],
                  reports[k]["calibrationGuarded"]["workoutPrecision"],k))
+    robust_selected=max(reports,key=lambda k:(robust.report(cal_rows[k],robust_gates[k])["pooled"]["correctWorkout"],
+                        robust_gates[k]["qualified"],k))
     test=[prepare(s) for s in streams if s["split"]=="test"]
     for mode,model in models.items():
         rows=predict(test,mode,model)
         reports[mode].update(testRaw=window_metrics(rows,None),
                             testGuarded=window_metrics(rows,gates[mode]),
-                            testSpans=segment_metrics(rows,gates[mode]))
+                            testSpans=segment_metrics(rows,gates[mode]),
+                            participantRobust=robust.evaluate_model(cal_rows[mode],rows,robust_gates[mode]))
     return {"scope":"RecGym normalized 20Hz wrist-only; source-independent, trained within RecGym",
             "sourceCitation":"Bian & Lukowicz (2025), UCI, 10.24432/C5PW4K, CC BY 4.0",
             "productionEligible":False,"timing":"sample order proxy; offline 4s window; no rep truth",
             "source":source,"trainPeople":6,"calibrationPeople":2,"testPeople":2,
             "labels":LABELS,"confusionColumns":[*LABELS,"@rejected"],
-            "selectedFromCalibration":selected,"results":reports}
+            "selectedFromCalibration":selected,"participantRobustSelectedFromCalibration":robust_selected,
+            "participantRobustTiming":"trailing 1/3/5 posterior windows, offline centered 4s features",
+            "results":reports}
 
 
 def evaluate(path):
