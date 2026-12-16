@@ -980,6 +980,7 @@ final class BandLink: NSObject, ObservableObject {
     private var transferBytes = 0
     private var historyBytesAfterAcceptance = 0
     private var historyRejectedDataCallbacks = 0
+    private var historyOffloadDataEvidence = HistoryOffloadDataEvidence()
     @Published private(set) var historyTransferBytesPerSecond: Double = 0
     @Published private(set) var historyDurableRecords = 0
     private var lastCheckpointAt = Date.distantPast
@@ -6099,9 +6100,10 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Persist one bounded diagnostic receipt before abort/reconnect resets the
     /// transfer state. No command or firmware write is issued here.
-    private func recordHistoryOffloadIncident(_ stage: HistoryOffloadIncident.Stage) {
+    @discardableResult
+    private func recordHistoryOffloadIncident(_ stage: HistoryOffloadIncident.Stage) -> HistoryOffloadIncident? {
         guard let peer = peripheral?.identifier.uuidString, peer == preferredBandID,
-              pendingPairID == nil else { return }
+              pendingPairID == nil else { return nil }
         let incident = HistoryOffloadIncident(
             peerID: peer, observedAt: Date(), firmware: firmwareRevision, stage: stage,
             requestWritten: historyRequestWrittenAt != nil,
@@ -6109,7 +6111,8 @@ final class BandLink: NSObject, ObservableObject {
             reportedPages: historyRangePages, dataBytesDuringPass: transferBytes,
             dataBytesAfterAcceptance: historyBytesAfterAcceptance,
             rejectedDataCallbacks: historyRejectedDataCallbacks,
-            historicalFrames: historicalRecordFrames
+            historicalFrames: historicalRecordFrames,
+            dataRouteEvidence: historyOffloadDataEvidence
         )
         storedHistoryOffloadIncident = incident
         if customCaptureDirectory == nil, customArchiveURL == nil,
@@ -6117,6 +6120,7 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(encoded, forKey: Keys.historyOffloadIncident)
         }
         BLEDiagnosticLog.shared.log("history offload incident stage=\(stage.rawValue) \(incident.evidence)")
+        return incident
     }
 
     private func clearHistoryOffloadIncident() {
@@ -6698,6 +6702,7 @@ final class BandLink: NSObject, ObservableObject {
         transferBytes = 0
         historyBytesAfterAcceptance = 0
         historyRejectedDataCallbacks = 0
+        historyOffloadDataEvidence = HistoryOffloadDataEvidence()
         transferStartedAt = Date()
         transferResourcesAtStart = HistoryProcessResources.read()
         performanceMetrics.peakSampledProcessBytes = transferResourcesAtStart?.footprintBytes ?? 0
@@ -6919,11 +6924,24 @@ final class BandLink: NSObject, ObservableObject {
                 historicalFrames: historyRecoveredMarker ? max(1, historicalRecordFrames) : historicalRecordFrames, reportedPages: historyRangePages,
                 recoveringSilentOffload: historySilentOffloadFailures > 0
             ) {
-                recordHistoryOffloadIncident(incident)
+                let receipt = recordHistoryOffloadIncident(incident)
                 let reason = incident == .backlogWithoutRecords
                     ? "completion arrived without records despite reported backlog"
                     : "recovery completed without records or a confirmed history range"
-                recoverHistoryTransfer(reason: reason, reconnectAfterAbort: true)
+                // Bytes from realtime/console/control traffic alone cannot
+                // establish history coverage. They do establish a responsive
+                // decoded route, allowing exactly one bounded retry after a
+                // confirmed non-trimming abort, before the existing fresh-link fallback.
+                let retrySameLink = receipt.map {
+                    HistorySyncPolicy.shouldRetryResponsiveEmptyCompletion(
+                        incident: $0, repairAttempts: historyRepairAttempts,
+                        silentFailures: historySilentOffloadFailures)
+                } ?? false
+                if retrySameLink {
+                    historySilentOffloadFailures = min(1_000, historySilentOffloadFailures + 1)
+                    BLEDiagnosticLog.shared.log("history empty completion with responsive data route; trying one confirmed-abort same-link recovery")
+                }
+                recoverHistoryTransfer(reason: reason, reconnectAfterAbort: !retrySameLink)
                 return
             }
         }
@@ -8021,6 +8039,11 @@ final class BandLink: NSObject, ObservableObject {
             droppedBytesDelta: result.dropped,
             badFramesDelta: result.bad
         )
+        if channel == BandUUID.data, drainStartedAt != nil {
+            historyOffloadDataEvidence.recordReassembly(
+                dropped: result.dropped, bad: result.bad,
+                unsupported: result.unsupportedHeaders)
+        }
         if channel == BandUUID.data, drainStartedAt != nil, (result.dropped > 0 || result.truncatedFrames > 0) {
             // The raw archive retains corrupt or truncated bytes. No affected burst can trim.
             burstCorruptBytes = true
@@ -8101,6 +8124,7 @@ final class BandLink: NSObject, ObservableObject {
         )
         guard let type = inner.first else { return }
         if uuid == BandUUID.data {
+            if drainStartedAt != nil { historyOffloadDataEvidence.observe(type: type) }
             pendingNativeRoutes.recordDataType(type)
             // Surface both dedicated IMU packet types (51=0x33, 52=0x34)
             // alongside 0x2B in live diagnostics; raw capture stays unchanged.
