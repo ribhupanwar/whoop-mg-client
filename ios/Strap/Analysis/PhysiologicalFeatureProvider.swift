@@ -1182,64 +1182,74 @@ enum PhysiologicalFeatureProvider {
             )
             let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
 
-            // Bounded incremental chunked R21 gym analysis (decodes <= 300 frames per chunk across up to 7200 recent frames / 2h)
-            // so workouts >15 min retain full set/rep coverage without holding large decoded buffers in RAM; kept shadow-only.
+            // Bounded incremental chunked R21 gym analysis: indexes up to 28,800 frames (8h) in-place (zero Array copy)
+            // and decodes at most 300 frames (~1.5 MB peak) inside an autoreleasepool per chunk (stride 240 -> 60s overlap),
+            // so total memory is O(raw_input_refs) + O(300) decode buffer + O(sets), never truncating >2h workouts.
             var gymSummary: GymExerciseIntelligence.Summary? = nil
             if !deepFrames.isEmpty {
-                let cappedFrames = Array(deepFrames.suffix(7200))
+                let frameStart = max(0, deepFrames.count - 28_800)
+                let frameEnd = deepFrames.count
                 let chunkSize = 300
                 let strideSize = 240
                 var mergedSets: [GymExerciseIntelligence.ExerciseSetSegment] = []
-                var offset = 0
-                while offset < cappedFrames.count {
-                    let end = min(cappedFrames.count, offset + chunkSize)
-                    var imuRecords: [Gen5IMUBuffer] = []
-                    imuRecords.reserveCapacity(end - offset)
-                    for frame in cappedFrames[offset..<end] {
-                        if let decoded = Gen5IMUBuffer.decode(frame),
-                           decoded.accelRailSampleCount == 0,
-                           decoded.gyroRailSampleCount == 0,
-                           decoded.accelerationG.count == 3,
-                           decoded.angularVelocityDPS.count == 3 {
-                            imuRecords.append(decoded)
+                var offset = frameStart
+                while offset < frameEnd {
+                    let end = min(frameEnd, offset + chunkSize)
+                    autoreleasepool {
+                        var imuRecords: [Gen5IMUBuffer] = []
+                        imuRecords.reserveCapacity(end - offset)
+                        for frame in deepFrames[offset..<end] {
+                            if let decoded = Gen5IMUBuffer.decode(frame),
+                               decoded.accelRailSampleCount == 0,
+                               decoded.gyroRailSampleCount == 0,
+                               decoded.accelerationG.count == 3,
+                               decoded.angularVelocityDPS.count == 3 {
+                                imuRecords.append(decoded)
+                            }
                         }
-                    }
-                    imuRecords.sort { $0.unix < $1.unix }
-                    if let firstIMU = imuRecords.first {
-                        var ax: [Double] = [], ay: [Double] = [], az: [Double] = []
-                        var gx: [Double] = [], gy: [Double] = [], gz: [Double] = []
-                        for rec in imuRecords {
-                            let m = min(rec.accelerationG[0].count, min(rec.angularVelocityDPS[0].count, 100))
-                            guard m > 0 else { continue }
-                            ax.append(contentsOf: rec.accelerationG[0].prefix(m))
-                            ay.append(contentsOf: rec.accelerationG[1].prefix(m))
-                            az.append(contentsOf: rec.accelerationG[2].prefix(m))
-                            gx.append(contentsOf: rec.angularVelocityDPS[0].prefix(m))
-                            gy.append(contentsOf: rec.angularVelocityDPS[1].prefix(m))
-                            gz.append(contentsOf: rec.angularVelocityDPS[2].prefix(m))
-                        }
-                        if ax.count >= 200 {
-                            let chunkSummary = GymExerciseIntelligence.analyzeSession(
-                                ax: ax, ay: ay, az: az,
-                                gxDPS: gx, gyDPS: gy, gzDPS: gz,
-                                sampleRateHz: 100.0,
-                                startUnix: Double(firstIMU.unix),
-                                source: "r21_primary_100hz"
-                            )
-                            for cand in chunkSummary.sets {
-                                if let existingIdx = mergedSets.firstIndex(where: {
-                                    abs($0.startUnix - cand.startUnix) <= 2.5 || ($0.endUnix >= cand.startUnix - 1.0 && cand.endUnix >= $0.startUnix - 1.0)
-                                }) {
-                                    if cand.repCount > mergedSets[existingIdx].repCount {
-                                        mergedSets[existingIdx] = cand
+                        imuRecords.sort { $0.unix < $1.unix }
+                        if let firstIMU = imuRecords.first {
+                            let cap = imuRecords.count * 100
+                            var ax: [Double] = []; ax.reserveCapacity(cap)
+                            var ay: [Double] = []; ay.reserveCapacity(cap)
+                            var az: [Double] = []; az.reserveCapacity(cap)
+                            var gx: [Double] = []; gx.reserveCapacity(cap)
+                            var gy: [Double] = []; gy.reserveCapacity(cap)
+                            var gz: [Double] = []; gz.reserveCapacity(cap)
+                            for rec in imuRecords {
+                                let m = min(rec.accelerationG[0].count, min(rec.angularVelocityDPS[0].count, 100))
+                                guard m > 0 else { continue }
+                                ax.append(contentsOf: rec.accelerationG[0].prefix(m))
+                                ay.append(contentsOf: rec.accelerationG[1].prefix(m))
+                                az.append(contentsOf: rec.accelerationG[2].prefix(m))
+                                gx.append(contentsOf: rec.angularVelocityDPS[0].prefix(m))
+                                gy.append(contentsOf: rec.angularVelocityDPS[1].prefix(m))
+                                gz.append(contentsOf: rec.angularVelocityDPS[2].prefix(m))
+                            }
+                            imuRecords.removeAll(keepingCapacity: false)
+                            if ax.count >= 200 {
+                                let chunkSummary = GymExerciseIntelligence.analyzeSession(
+                                    ax: ax, ay: ay, az: az,
+                                    gxDPS: gx, gyDPS: gy, gzDPS: gz,
+                                    sampleRateHz: 100.0,
+                                    startUnix: Double(firstIMU.unix),
+                                    source: "r21_primary_100hz"
+                                )
+                                for cand in chunkSummary.sets {
+                                    if let existingIdx = mergedSets.firstIndex(where: {
+                                        abs($0.startUnix - cand.startUnix) <= 2.5 || ($0.endUnix >= cand.startUnix - 1.0 && cand.endUnix >= $0.startUnix - 1.0)
+                                    }) {
+                                        if cand.repCount > mergedSets[existingIdx].repCount {
+                                            mergedSets[existingIdx] = cand
+                                        }
+                                    } else {
+                                        mergedSets.append(cand)
                                     }
-                                } else {
-                                    mergedSets.append(cand)
                                 }
                             }
                         }
                     }
-                    if end >= cappedFrames.count { break }
+                    if end >= frameEnd { break }
                     offset += strideSize
                 }
                 if !mergedSets.isEmpty {

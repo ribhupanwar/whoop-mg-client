@@ -218,5 +218,21 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let cAz = (0..<nChaotic).map { 0.25 + ($0 % 59 == 0 ? 0.65 : -0.02) }
         let cGx = (0..<nChaotic).map { $0 % 29 == 0 ? 80.0 : 5.0 }
         XCTAssertEqual(GymExerciseIntelligence.classifyWindow(ax: cAx, ay: cAy, az: cAz, gxDPS: cGx, gyDPS: cGx, gzDPS: cGx).exercise, .unknown)
+
+        // Verify 64-D L2 unit embedding, 11-ch causal temporal builder & shadow gym set SQLite persistence
+        let e64 = GymExerciseIntelligence.embedMotionWindow64D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e64.count, 64)
+        XCTAssertEqual(e64.reduce(0.0) { $0 + $1 * $1 }.squareRoot(), 1.0, accuracy: 1e-6)
+        let w11 = GymExerciseIntelligence.buildTemporalRepWindow11Ch(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(w11.count, 750)
+        XCTAssertEqual(w11.first?.count, 11)
+
+        let sA = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 1000, endUnix: 1020, exercise: .shoulderPress, repCount: 8, confidence: 0.92, source: "r21_primary_100hz")
+        let sB = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 1001, endUnix: 1022, exercise: .shoulderPress, repCount: 9, confidence: 0.94, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "band-test", sets: [sA])
+        try db.persistShadowGymSets(source: "band-test", sets: [sB])
+        let gymLoaded = try db.queryShadowGymSets(source: "band-test")
+        XCTAssertEqual(gymLoaded.count, 1)
+        XCTAssertEqual(gymLoaded[0].repCount, 9)
     }
 }

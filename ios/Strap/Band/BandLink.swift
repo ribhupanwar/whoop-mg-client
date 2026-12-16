@@ -366,6 +366,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
     @Published private(set) var continuousActivityReport: PhysiologicalFeatureProvider.Snapshot.ContinuousActivityAndGymReport?
     @Published private(set) var persistedContinuousWorkouts: [ContinuousActivityIntelligence.ContinuousSession] = []
+    @Published private(set) var persistedShadowGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = []
     @Published private(set) var hasMoreContinuousWorkouts: Bool = false
     struct AssessmentIdentity: Equatable {
         let deviceID: String?
@@ -9115,12 +9116,16 @@ final class BandLink: NSObject, ObservableObject {
                 deepFrames: framesCopy
             )
             var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
-            if let continuousReport, !continuousReport.continuousSessions.isEmpty,
-               let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
-                try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
-                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? continuousReport.continuousSessions
-            } else if let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
-                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? []
+            var allPersistedGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = continuousReport?.gymSummary?.sets ?? []
+            if let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
+                if let continuousReport, !continuousReport.continuousSessions.isEmpty {
+                    try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
+                }
+                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.continuousSessions ?? [])
+                if let sets = continuousReport?.gymSummary?.sets, !sets.isEmpty {
+                    try? db.persistShadowGymSets(source: expectedDeviceID, sets: sets)
+                }
+                allPersistedGymSets = (try? db.queryShadowGymSets(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.gymSummary?.sets ?? [])
             }
             _ = calendar
 
@@ -9155,6 +9160,9 @@ final class BandLink: NSObject, ObservableObject {
                 if !allPersistedContinuous.isEmpty {
                     self.persistedContinuousWorkouts = allPersistedContinuous
                     self.hasMoreContinuousWorkouts = allPersistedContinuous.count >= 128
+                }
+                if !allPersistedGymSets.isEmpty {
+                    self.persistedShadowGymSets = allPersistedGymSets
                 }
             }
         }

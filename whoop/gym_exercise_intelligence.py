@@ -281,6 +281,87 @@ def classify_exercise_window(
     return best_kind, round(min(0.99, best_sim), 3)
 
 
+def embed_motion_window_64d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> tuple[float, ...]:
+    """Build STRAP's 64-D L2 unit-norm temporal+kinematic embedding (selected by RecoFit real validation)."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 10:
+        return (0.0,) * 64
+    emb14, _, _, _ = embed_motion_window(ax, ay, az, gx_dps, gy_dps, gz_dps)
+    gx_seq = gx_dps[:n] if gx_dps and len(gx_dps) >= n else [0.0] * n
+    gy_seq = gy_dps[:n] if gy_dps and len(gy_dps) >= n else [0.0] * n
+    gz_seq = gz_dps[:n] if gz_dps and len(gz_dps) >= n else [0.0] * n
+    bin_sz = max(1, int(round(sample_rate_hz / 10.0)))
+    cols = [
+        [statistics.fmean(arr[i : min(n, i + bin_sz)]) for i in range(0, max(1, n - bin_sz + 1), bin_sz)]
+        for arr in (ax[:n], ay[:n], az[:n], gx_seq, gy_seq, gz_seq)
+    ]
+    feats = list(emb14)
+    for col in cols:
+        m = statistics.fmean(col)
+        c = [v - m for v in col]
+        e = sum(v * v for v in c)
+        feats.append(math.sqrt(e / len(c)))
+        for lag in (5, 10):
+            feats.append(sum(c[i] * c[i - lag] for i in range(lag, len(c))) / e if e > 1e-12 and len(c) > lag else 0.0)
+    # Append 32 -> 64 temporal descriptors (mean, lags 20/30, 10%/90% quantiles, magnitude norms)
+    extra: list[float] = []
+    for col in cols:
+        m = statistics.fmean(col)
+        c = [v - m for v in col]
+        e = sum(v * v for v in c)
+        extra.append(m)
+        for lag in (20, 30):
+            extra.append(sum(c[i] * c[i - lag] for i in range(lag, len(c))) / e if e > 1e-12 and len(c) > lag else 0.0)
+        srt = sorted(col)
+        extra.extend([srt[int(0.1 * len(srt))], srt[min(len(srt) - 1, int(0.9 * len(srt)))]])
+    amag = [math.sqrt(ax[i] ** 2 + ay[i] ** 2 + az[i] ** 2) for i in range(n)]
+    am = statistics.fmean(amag)
+    extra.extend([am, math.sqrt(statistics.fmean((v - am) ** 2 for v in amag))])
+    return _l2_normalize((feats + extra)[:64])
+
+
+def build_temporal_rep_window_11ch(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[tuple[float, ...]]:
+    """Build causal 11-channel motion tensor [usrAcc(3g), rotRate(3 rad/s), gravity(3g), |usrAcc|, |rotRate|]."""
+    n = min(len(ax), len(ay), len(az))
+    if n == 0:
+        return []
+    alpha = min(0.05, 1.0 / max(10.0, 2.5 * sample_rate_hz))
+    w0 = min(n, max(5, int(sample_rate_hz)))
+    bx, by, bz = statistics.fmean(ax[:w0]), statistics.fmean(ay[:w0]), statistics.fmean(az[:w0])
+    d2r = math.pi / 180.0
+    out: list[tuple[float, ...]] = []
+    for i in range(n):
+        bx = (1.0 - alpha) * bx + alpha * ax[i]
+        by = (1.0 - alpha) * by + alpha * ay[i]
+        bz = (1.0 - alpha) * bz + alpha * az[i]
+        ux, uy, uz = ax[i] - bx, ay[i] - by, az[i] - bz
+        rx = (gx_dps[i] * d2r) if gx_dps and i < len(gx_dps) else 0.0
+        ry = (gy_dps[i] * d2r) if gy_dps and i < len(gy_dps) else 0.0
+        rz = (gz_dps[i] * d2r) if gz_dps and i < len(gz_dps) else 0.0
+        umag = math.sqrt(ux * ux + uy * uy + uz * uz)
+        rmag = math.sqrt(rx * rx + ry * ry + rz * rz)
+        out.append((ux, uy, uz, rx, ry, rz, bx, by, bz, umag, rmag))
+    return out
+
+
 def _count_reps_detailed(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -298,38 +379,88 @@ def _count_reps_detailed(
     if n < max(10, int(sample_rate_hz)):
         return [], 0
 
-    # Project onto local 2s dominant dynamic axis so exercise transitions across axes (e.g. Z->X) keep full rep peaks
+    # Causal 2.5s EMA gravity separation preserves slow 2-5s human reps across long sets
+    alpha = min(0.05, 1.0 / max(10.0, 2.5 * sample_rate_hz))
+    w0 = min(n, max(5, int(sample_rate_hz)))
+    bx, by, bz = statistics.fmean(ax[:w0]), statistics.fmean(ay[:w0]), statistics.fmean(az[:w0])
+    dx: list[float] = []
+    dy: list[float] = []
+    dz: list[float] = []
+    for i in range(n):
+        bx = (1.0 - alpha) * bx + alpha * ax[i]
+        by = (1.0 - alpha) * by + alpha * ay[i]
+        bz = (1.0 - alpha) * bz + alpha * az[i]
+        dx.append(ax[i] - bx)
+        dy.append(ay[i] - by)
+        dz.append(az[i] - bz)
+
+    # Project onto local 2s dominant dynamic axis so exercise transitions (e.g. Z->X supersets) retain peaks
     chunk = max(int(round(2.0 * sample_rate_hz)), 10)
-    raw_sig_list: list[float] = []
+    raw_lin: list[float] = []
     for base in range(0, n, chunk):
         end = min(n, base + chunk)
-        seg_x, seg_y, seg_z = ax[base:end], ay[base:end], az[base:end]
-        smx, smy, smz = statistics.fmean(seg_x), statistics.fmean(seg_y), statistics.fmean(seg_z)
         sv = [
-            statistics.fmean((v - smx) ** 2 for v in seg_x),
-            statistics.fmean((v - smy) ** 2 for v in seg_y),
-            statistics.fmean((v - smz) ** 2 for v in seg_z),
+            statistics.fmean(v * v for v in dx[base:end]),
+            statistics.fmean(v * v for v in dy[base:end]),
+            statistics.fmean(v * v for v in dz[base:end]),
         ]
         k = sv.index(max(sv))
-        raw_sig_list.extend([v - [smx, smy, smz][k] for v in (seg_x, seg_y, seg_z)[k]])
-    raw_sig: Sequence[float] = raw_sig_list
+        raw_lin.extend((dx, dy, dz)[k][base:end])
 
+    stds = [math.sqrt(statistics.fmean(v * v for v in arr)) for arr in (dx, dy, dz)]
+    use_rotational = False
     if gx_dps and gy_dps and gz_dps:
         m = min(n, len(gx_dps), len(gy_dps), len(gz_dps))
         if m > 0:
-            grms_all = math.sqrt(statistics.fmean(v * v for v in gx_dps[:m]))
-            vtot_all = statistics.fmean(raw_sig_list[i] ** 2 for i in range(n))
-            if grms_all > 45.0 and vtot_all < 0.08:
-                raw_sig = [v / 250.0 for v in gx_dps[:m]]
+            gstds = [math.sqrt(statistics.fmean(v * v for v in arr[:m])) for arr in (gx_dps, gy_dps, gz_dps)]
+            if max(gstds) > 45.0 and (max(gstds) / 140.0) > max(stds) * 1.15:
+                use_rotational = True
 
-    win = max(3, int(round(0.25 * sample_rate_hz)))
-    smooth = [
-        statistics.fmean(raw_sig[max(0, i - win + 1) : i + 1])
-        for i in range(len(raw_sig))
-    ]
-    min_gap_samples = max(2, int(round(min_period_s * sample_rate_hz)))
+    if use_rotational:
+        raw_sig: Sequence[float] = raw_lin
+    else:
+        # Leaky velocity integration suppresses concentric/eccentric double-bounce peaks in linear presses
+        rho = math.exp(-1.0 / (0.65 * sample_rate_hz))
+        vel: list[float] = []
+        v_acc = 0.0
+        scale_v = (1.0 / sample_rate_hz) * 6.0
+        for a in raw_lin:
+            v_acc = rho * v_acc + a * scale_v
+            vel.append(v_acc)
+        raw_sig = vel
 
-    raw_cands: list[tuple[float, float]] = []  # (time_s, rom_excursion)
+    win = max(3, int(round(0.28 * sample_rate_hz)))
+    smooth = [statistics.fmean(raw_sig[max(0, i - win + 1) : i + 1]) for i in range(n)]
+
+    # Estimate fundamental rep period at 10 Hz with strict (>1.05x) octave guard to prevent double counting
+    step10 = max(1, int(round(sample_rate_hz / 10.0)))
+    s10 = [smooth[i] for i in range(0, n, step10)]
+    min_gap_s = min_period_s
+    if len(s10) >= 60 and not use_rotational:
+        m10 = statistics.fmean(s10)
+        c10 = [v - m10 for v in s10]
+        e10 = sum(v * v for v in c10)
+        if e10 > 1e-9:
+            acf = {
+                lag: sum(c10[i] * c10[i - lag] for i in range(lag, len(c10))) / e10
+                for lag in range(10, min(46, len(c10) // 2))
+            }
+            if acf:
+                best_lag = max(acf, key=lambda k: acf[k])
+                dbl = best_lag * 2
+                for cand_d in (dbl - 1, dbl, dbl + 1):
+                    if cand_d in acf and acf[cand_d] > 1.05 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
+                        best_lag = cand_d
+                        break
+                if acf[best_lag] >= 0.25:
+                    min_gap_s = max(min_period_s, 0.68 * (best_lag / 10.0))
+
+    srt = sorted(smooth)
+    dyn_range = srt[min(n - 1, int(0.90 * n))] - srt[int(0.10 * n)]
+    eff_prom = max(min_prominence, 0.28 * dyn_range) if dyn_range >= 0.05 else min_prominence
+    min_gap_samples = max(2, int(round(min_gap_s * sample_rate_hz)))
+
+    raw_cands: list[tuple[float, float]] = []
     looking_for_peak = True
     cur_min = smooth[0]
     cur_max = smooth[0]
@@ -343,7 +474,7 @@ def _count_reps_detailed(
             if v < cur_min:
                 cur_min = v
             rom = cur_max - cur_min
-            if rom >= min_prominence and cur_max - v >= min_prominence * 0.45:
+            if rom >= eff_prom and cur_max - v >= eff_prom * 0.40:
                 if i - last_rep_i >= min_gap_samples:
                     raw_cands.append((round(i / sample_rate_hz, 3), rom))
                     last_rep_i = i
@@ -354,10 +485,10 @@ def _count_reps_detailed(
                 cur_min = v
             if v > cur_max:
                 cur_max = v
-            if v - cur_min >= min_prominence * 0.45:
+            if v - cur_min >= eff_prom * 0.40:
                 looking_for_peak = True
                 cur_max = v
-    if looking_for_peak and (cur_max - cur_min) >= min_prominence and (len(smooth) - 1 - last_rep_i) >= min_gap_samples:
+    if looking_for_peak and (cur_max - cur_min) >= eff_prom and (len(smooth) - 1 - last_rep_i) >= min_gap_samples:
         raw_cands.append((round((len(smooth) - 1) / sample_rate_hz, 3), cur_max - cur_min))
 
     if len(raw_cands) <= 2:
@@ -366,7 +497,7 @@ def _count_reps_detailed(
     roms_sorted = sorted(r for _, r in raw_cands)
     upper_half = roms_sorted[len(roms_sorted) // 2 :]
     ref_rom = statistics.median(upper_half) if upper_half else roms_sorted[-1]
-    rom_floor = max(min_prominence, 0.48 * ref_rom)
+    rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
     kept = [t for t, r in raw_cands if r >= rom_floor]
     rejected = len(raw_cands) - len(kept)
     return kept, rejected

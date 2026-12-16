@@ -65,7 +65,7 @@ struct FirmwareImageLabView: View {
                             if let cont = store.band.continuousActivityReport {
                                 informationRow("Auto workouts", value: "\(cont.continuousSessions.count) live · \(store.band.persistedContinuousWorkouts.count) saved (\(cont.continuousSessions.first?.sport.rawValue ?? "none"))")
                                 if let gym = cont.gymSummary, !gym.sets.isEmpty {
-                                    informationRow("Shadow gym sets", value: "\(gym.sets.count) sets · \(gym.totalReps) reps (\(gym.sets.first?.exercise.rawValue ?? "unknown"))")
+                                    informationRow("Shadow gym sets", value: "\(gym.sets.count) live · \(store.band.persistedShadowGymSets.count) saved · \(gym.totalReps) reps (\(gym.sets.first?.exercise.rawValue ?? "unknown"))")
                                 }
                             }
                             if store.band.hasMoreContinuousWorkouts {

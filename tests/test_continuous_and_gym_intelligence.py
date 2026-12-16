@@ -15,8 +15,11 @@ from whoop.continuous_activity_intelligence import (
 from whoop.gym_exercise_intelligence import (
     ExerciseKind,
     analyze_gym_session,
+    build_temporal_rep_window_11ch,
     classify_exercise_window,
+    count_reps_causal,
     embed_motion_window,
+    embed_motion_window_64d,
 )
 from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
 
@@ -288,6 +291,30 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         lift_res = detect_continuous_workouts(lift, resting_hr=62.0)
         self.assertEqual(len(lift_res), 1)
         self.assertEqual(lift_res[0].sport, SportKind.STRENGTH_TRAINING)
+
+    def test_64d_embedding_11ch_rep_window_and_double_bounce_rejection(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        e64 = embed_motion_window_64d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e64), 64)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in e64)), 1.0, places=6)
+
+        t11 = build_temporal_rep_window_11ch(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(t11), 750)
+        self.assertEqual(len(t11[0]), 11)
+
+        # Isometric hold yields 0 repetitions
+        iso = _synth_gym_wave(12, 50.0, 0.4, 0.15, 0.90, 0.25, 0.004, 0.004, 0.004, 1.0)
+        self.assertEqual(count_reps_causal(*iso, sample_rate_hz=50.0), [])
+
+        # Linear press double-harmonic bounce per rep (sin(wt) + 0.55*sin(2wt)) must NOT count 2x reps!
+        hz = 50.0
+        n = 750
+        w = 2.0 * math.pi * 0.4
+        ay_dbl = [0.90 + 0.40 * math.sin(w * (i / hz)) + 0.24 * math.sin(2.0 * w * (i / hz)) for i in range(n)]
+        ax_dbl = [0.15] * n
+        az_dbl = [0.25] * n
+        reps = count_reps_causal(ax_dbl, ay_dbl, az_dbl, [5.0] * n, [2.0] * n, [2.0] * n, sample_rate_hz=hz)
+        self.assertLessEqual(abs(len(reps) - 6), 1)
 
 
 if __name__ == "__main__":

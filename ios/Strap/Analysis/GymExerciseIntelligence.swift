@@ -227,6 +227,92 @@ enum GymExerciseIntelligence {
         return (best.0, min(0.99, best.1))
     }
 
+    static func embedMotionWindow64D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 10 else { return [Double](repeating: 0, count: 64) }
+        let (emb14, _, _, _) = embedMotionWindow(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS)
+        let gxSeq = (gxDPS?.count ?? 0) >= n ? Array(gxDPS!.prefix(n)) : [Double](repeating: 0, count: n)
+        let gySeq = (gyDPS?.count ?? 0) >= n ? Array(gyDPS!.prefix(n)) : [Double](repeating: 0, count: n)
+        let gzSeq = (gzDPS?.count ?? 0) >= n ? Array(gzDPS!.prefix(n)) : [Double](repeating: 0, count: n)
+        let binSz = max(1, Int((sampleRateHz / 10.0).rounded()))
+        func downsample(_ arr: [Double]) -> [Double] {
+            var out: [Double] = []
+            var i = 0
+            while i <= max(0, n - binSz) {
+                out.append(Stats.mean(Array(arr[i..<min(n, i + binSz)])))
+                i += binSz
+            }
+            return out.isEmpty ? [0.0] : out
+        }
+        let cols = [downsample(Array(ax.prefix(n))), downsample(Array(ay.prefix(n))), downsample(Array(az.prefix(n))),
+                    downsample(gxSeq), downsample(gySeq), downsample(gzSeq)]
+        var feats = emb14
+        for col in cols {
+            let m = Stats.mean(col)
+            let c = col.map { $0 - m }
+            let e = c.reduce(0.0) { $0 + $1 * $1 }
+            feats.append((e / Double(col.count)).squareRoot())
+            for lag in [5, 10] {
+                if e > 1e-12 && c.count > lag {
+                    let s = (lag..<c.count).reduce(0.0) { $0 + c[$1] * c[$1 - lag] }
+                    feats.append(s / e)
+                } else { feats.append(0.0) }
+            }
+        }
+        for col in cols {
+            let m = Stats.mean(col)
+            let c = col.map { $0 - m }
+            let e = c.reduce(0.0) { $0 + $1 * $1 }
+            feats.append(m)
+            for lag in [20, 30] {
+                if e > 1e-12 && c.count > lag {
+                    let s = (lag..<c.count).reduce(0.0) { $0 + c[$1] * c[$1 - lag] }
+                    feats.append(s / e)
+                } else { feats.append(0.0) }
+            }
+            let srt = col.sorted()
+            feats.append(srt[min(srt.count - 1, Int(0.1 * Double(srt.count)))])
+            feats.append(srt[min(srt.count - 1, Int(0.9 * Double(srt.count)))])
+        }
+        let amag = (0..<n).map { (ax[$0] * ax[$0] + ay[$0] * ay[$0] + az[$0] * az[$0]).squareRoot() }
+        let am = Stats.mean(amag)
+        feats.append(am)
+        feats.append(Stats.mean(amag.map { ($0 - am) * ($0 - am) }).squareRoot())
+        return l2Normalize(Array(feats.prefix(64)))
+    }
+
+    static func buildTemporalRepWindow11Ch(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [[Double]] {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n > 0 else { return [] }
+        let alpha = min(0.05, 1.0 / max(10.0, 2.5 * sampleRateHz))
+        let w0 = min(n, max(5, Int(sampleRateHz)))
+        var bx = Stats.mean(Array(ax.prefix(w0))), by = Stats.mean(Array(ay.prefix(w0))), bz = Stats.mean(Array(az.prefix(w0)))
+        let d2r = Double.pi / 180.0
+        var out: [[Double]] = []
+        out.reserveCapacity(n)
+        for i in 0..<n {
+            bx = (1.0 - alpha) * bx + alpha * ax[i]
+            by = (1.0 - alpha) * by + alpha * ay[i]
+            bz = (1.0 - alpha) * bz + alpha * az[i]
+            let ux = ax[i] - bx, uy = ay[i] - by, uz = az[i] - bz
+            let rx = (gxDPS != nil && i < gxDPS!.count) ? gxDPS![i] * d2r : 0.0
+            let ry = (gyDPS != nil && i < gyDPS!.count) ? gyDPS![i] * d2r : 0.0
+            let rz = (gzDPS != nil && i < gzDPS!.count) ? gzDPS![i] * d2r : 0.0
+            let umag = (ux * ux + uy * uy + uz * uz).squareRoot()
+            let rmag = (rx * rx + ry * ry + rz * rz).squareRoot()
+            out.append([ux, uy, uz, rx, ry, rz, bx, by, bz, umag, rmag])
+        }
+        return out
+    }
+
     private static func countRepsDetailed(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
@@ -236,80 +322,125 @@ enum GymExerciseIntelligence {
     ) -> (reps: [Double], partialRejected: Int) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= max(10, Int(sampleRateHz)) else { return ([], 0) }
+        let alpha = min(0.05, 1.0 / max(10.0, 2.5 * sampleRateHz))
+        let w0 = min(n, max(5, Int(sampleRateHz)))
+        var bx = Stats.mean(Array(ax.prefix(w0))), by = Stats.mean(Array(ay.prefix(w0))), bz = Stats.mean(Array(az.prefix(w0)))
+        var dx = [Double](); dx.reserveCapacity(n)
+        var dy = [Double](); dy.reserveCapacity(n)
+        var dz = [Double](); dz.reserveCapacity(n)
+        for i in 0..<n {
+            bx = (1.0 - alpha) * bx + alpha * ax[i]
+            by = (1.0 - alpha) * by + alpha * ay[i]
+            bz = (1.0 - alpha) * bz + alpha * az[i]
+            dx.append(ax[i] - bx); dy.append(ay[i] - by); dz.append(az[i] - bz)
+        }
         let chunk = max(10, Int((2.0 * sampleRateHz).rounded()))
-        var raw: [Double] = []
-        raw.reserveCapacity(n)
+        var rawLin: [Double] = []
+        rawLin.reserveCapacity(n)
         var base = 0
         while base < n {
             let end = min(n, base + chunk)
-            let smx = Stats.mean(Array(ax[base..<end]))
-            let smy = Stats.mean(Array(ay[base..<end]))
-            let smz = Stats.mean(Array(az[base..<end]))
-            let svx = Stats.mean((base..<end).map { (ax[$0] - smx) * (ax[$0] - smx) })
-            let svy = Stats.mean((base..<end).map { (ay[$0] - smy) * (ay[$0] - smy) })
-            let svz = Stats.mean((base..<end).map { (az[$0] - smz) * (az[$0] - smz) })
-            if svx >= svy && svx >= svz {
-                for i in base..<end { raw.append(ax[i] - smx) }
-            } else if svy >= svz {
-                for i in base..<end { raw.append(ay[i] - smy) }
-            } else {
-                for i in base..<end { raw.append(az[i] - smz) }
-            }
+            let svx = Stats.mean((base..<end).map { dx[$0] * dx[$0] })
+            let svy = Stats.mean((base..<end).map { dy[$0] * dy[$0] })
+            let svz = Stats.mean((base..<end).map { dz[$0] * dz[$0] })
+            if svx >= svy && svx >= svz { rawLin.append(contentsOf: dx[base..<end]) }
+            else if svy >= svz { rawLin.append(contentsOf: dy[base..<end]) }
+            else { rawLin.append(contentsOf: dz[base..<end]) }
             base = end
         }
+        let stds = [
+            Stats.mean(dx.map { $0 * $0 }).squareRoot(),
+            Stats.mean(dy.map { $0 * $0 }).squareRoot(),
+            Stats.mean(dz.map { $0 * $0 }).squareRoot(),
+        ]
+        var useRotational = false
         if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
             let m = min(n, min(gx.count, min(gy.count, gz.count)))
             if m > 0 {
-                let gxRMS = Stats.mean((0..<m).map { gx[$0] * gx[$0] }).squareRoot()
-                let vtot = Stats.mean(raw.map { $0 * $0 })
-                if gxRMS > 45.0 && vtot < 0.08 {
-                    raw = gx.prefix(m).map { $0 / 250.0 }
+                let gMax = [
+                    Stats.mean((0..<m).map { gx[$0] * gx[$0] }).squareRoot(),
+                    Stats.mean((0..<m).map { gy[$0] * gy[$0] }).squareRoot(),
+                    Stats.mean((0..<m).map { gz[$0] * gz[$0] }).squareRoot(),
+                ].max() ?? 0.0
+                if gMax > 45.0 && (gMax / 140.0) > (stds.max() ?? 0.0) * 1.15 { useRotational = true }
+            }
+        }
+        let raw: [Double]
+        if useRotational {
+            raw = rawLin
+        } else {
+            let rho = exp(-1.0 / (0.65 * sampleRateHz))
+            var vel = [Double](); vel.reserveCapacity(n)
+            var vAcc = 0.0
+            let scaleV = (1.0 / sampleRateHz) * 6.0
+            for a in rawLin { vAcc = rho * vAcc + a * scaleV; vel.append(vAcc) }
+            raw = vel
+        }
+        let win = max(3, Int((0.28 * sampleRateHz).rounded()))
+        var smooth = [Double](repeating: 0, count: n)
+        for i in 0..<n { smooth[i] = Stats.mean(Array(raw[max(0, i - win + 1)...i])) }
+
+        let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
+        var s10: [Double] = []
+        var si = 0
+        while si < n { s10.append(smooth[si]); si += step10 }
+        var minGapS = minPeriodS
+        if s10.count >= 60 && !useRotational {
+            let m10 = Stats.mean(s10)
+            let c10 = s10.map { $0 - m10 }
+            let e10 = c10.reduce(0.0) { $0 + $1 * $1 }
+            if e10 > 1e-9 {
+                var acf: [Int: Double] = [:]
+                for lag in 10..<min(46, c10.count / 2) {
+                    acf[lag] = (lag..<c10.count).reduce(0.0) { $0 + c10[$1] * c10[$1 - lag] } / e10
+                }
+                if var bestLag = acf.max(by: { $0.value < $1.value })?.key {
+                    let bestVal = acf[bestLag] ?? 0.0
+                    let dbl = bestLag * 2
+                    for candD in [dbl - 1, dbl, dbl + 1] {
+                        if let v = acf[candD], v > 1.05 * max(0.0, bestVal), v >= 0.25 {
+                            bestLag = candD
+                            break
+                        }
+                    }
+                    if (acf[bestLag] ?? 0.0) >= 0.25 {
+                        minGapS = max(minPeriodS, 0.68 * (Double(bestLag) / 10.0))
+                    }
                 }
             }
         }
-        let win = max(3, Int((0.25 * sampleRateHz).rounded()))
-        var smooth = [Double](repeating: 0, count: raw.count)
-        for i in 0..<raw.count {
-            let lo = max(0, i - win + 1)
-            smooth[i] = Stats.mean(Array(raw[lo...i]))
-        }
-        let minGap = max(2, Int((minPeriodS * sampleRateHz).rounded()))
+        let srt = smooth.sorted()
+        let dynRange = srt[min(n - 1, Int(0.90 * Double(n)))] - srt[Int(0.10 * Double(n))]
+        let effProm = dynRange >= 0.05 ? max(minProminence, 0.28 * dynRange) : minProminence
+        let minGap = max(2, Int((minGapS * sampleRateHz).rounded()))
         var cands: [(t: Double, rom: Double)] = []
         var lookingForPeak = true
-        var curMin = smooth[0]
-        var curMax = smooth[0]
+        var curMin = smooth[0], curMax = smooth[0]
         var lastRep = -minGap
-        for i in 1..<smooth.count {
+        for i in 1..<n {
             let v = smooth[i]
             if lookingForPeak {
                 if v > curMax { curMax = v }
                 if v < curMin { curMin = v }
                 let rom = curMax - curMin
-                if rom >= minProminence && curMax - v >= minProminence * 0.45 {
-                    if i - lastRep >= minGap {
-                        cands.append((Double(i) / sampleRateHz, rom))
-                        lastRep = i
-                        lookingForPeak = false
-                        curMin = v
-                    }
+                if rom >= effProm && curMax - v >= effProm * 0.40 && (i - lastRep) >= minGap {
+                    cands.append((Double(i) / sampleRateHz, rom))
+                    lastRep = i; lookingForPeak = false; curMin = v
                 }
             } else {
                 if v < curMin { curMin = v }
                 if v > curMax { curMax = v }
-                if v - curMin >= minProminence * 0.45 {
-                    lookingForPeak = true
-                    curMax = v
-                }
+                if v - curMin >= effProm * 0.40 { lookingForPeak = true; curMax = v }
             }
         }
-        if lookingForPeak, (curMax - curMin) >= minProminence, (smooth.count - 1 - lastRep) >= minGap {
-            cands.append((Double(smooth.count - 1) / sampleRateHz, curMax - curMin))
+        if lookingForPeak, (curMax - curMin) >= effProm, (n - 1 - lastRep) >= minGap {
+            cands.append((Double(n - 1) / sampleRateHz, curMax - curMin))
         }
         guard cands.count > 2 else { return (cands.map(\.t), 0) }
         let sortedRoms = cands.map(\.rom).sorted()
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : Stats.median(upper)
-        let floor = max(minProminence, 0.48 * refRom)
+        let floor = max(effProm * 0.85, 0.42 * refRom)
         let kept = cands.filter { $0.rom >= floor }.map(\.t)
         return (kept, cands.count - kept.count)
     }

@@ -128,8 +128,9 @@ final class HistoryDatabase {
                 // Bounded per-second R22 Tag-6 fallback, Tag-5/R26 dedup, and Tag-9/8 status
                 // derived incrementally alongside revision_evidence without duplicating raw frames.
                 try execute("CREATE TABLE IF NOT EXISTS firmware_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
-                // Bounded automatic continuous-activity persistence keyed per source and start unix.
+                // Bounded automatic continuous-activity & shadow gym-set persistence keyed per source and start unix.
                 try execute("CREATE TABLE IF NOT EXISTS continuous_activity_session (source TEXT NOT NULL, start_unix INTEGER NOT NULL, sport TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
+                try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -2174,6 +2175,80 @@ final class HistoryDatabase {
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
             out.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(st, column: 0)))
+        }
+        out.reverse()
+        return out
+    }
+
+    /// Persists shadow-only gym exercise sets with overlapping-window deduplication (`O(new)` memory).
+    func persistShadowGymSets(
+        source: String,
+        sets: [GymExerciseIntelligence.ExerciseSetSegment]
+    ) throws {
+        guard !source.isEmpty, !sets.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
+        let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
+        let maxWin = Int64((sets.map(\.endUnix).max() ?? 0.0) + 60.0)
+        try transaction {
+            let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC")
+            defer { sqlite3_finalize(exSt) }
+            guard sqlite3_bind_text(exSt, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(exSt, 2, minWin) == SQLITE_OK,
+                  sqlite3_bind_int64(exSt, 3, maxWin) == SQLITE_OK else { throw failure() }
+            var merged: [GymExerciseIntelligence.ExerciseSetSegment] = []
+            while true {
+                let st = sqlite3_step(exSt)
+                if st == SQLITE_DONE { break }
+                guard st == SQLITE_ROW else { throw failure() }
+                merged.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 0)))
+            }
+            for cand in sets {
+                if let idx = merged.firstIndex(where: { abs($0.startUnix - cand.startUnix) <= 3.0 }) {
+                    if cand.repCount > merged[idx].repCount || (cand.repCount == merged[idx].repCount && cand.confidence >= merged[idx].confidence) {
+                        merged[idx] = cand
+                    }
+                } else {
+                    merged.append(cand)
+                }
+            }
+            let del = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?")
+            defer { sqlite3_finalize(del) }
+            guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(del, 2, minWin) == SQLITE_OK,
+                  sqlite3_bind_int64(del, 3, maxWin) == SQLITE_OK,
+                  sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+            let ins = try prepare("INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)")
+            defer { sqlite3_finalize(ins) }
+            for row in merged.sorted(by: { $0.startUnix < $1.startUnix }) {
+                let encoded = try encoder.encode(row)
+                sqlite3_reset(ins); sqlite3_clear_bindings(ins)
+                guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(ins, 2, Int64(row.startUnix.rounded())) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 3, row.exercise.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
+                let bs = encoded.withUnsafeBytes { sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient) }
+                guard bs == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+            }
+        }
+    }
+
+    func queryShadowGymSets(
+        source: String,
+        limit: Int? = 128,
+        beforeStartUnix: Int? = nil
+    ) throws -> [GymExerciseIntelligence.ExerciseSetSegment] {
+        guard !source.isEmpty else { return [] }
+        let pageLimit = max(1, min(limit ?? 128, 256))
+        let upper: Int64 = beforeStartUnix.map { Int64($0) - 1 } ?? Int64.max
+        let st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC LIMIT ?")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, upper) == SQLITE_OK,
+              sqlite3_bind_int(st, 3, Int32(pageLimit)) == SQLITE_OK else { throw failure() }
+        var out: [GymExerciseIntelligence.ExerciseSetSegment] = []
+        while true {
+            let s = sqlite3_step(st)
+            if s == SQLITE_DONE { break }
+            guard s == SQLITE_ROW else { throw failure() }
+            out.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(st, column: 0)))
         }
         out.reverse()
         return out
