@@ -108,12 +108,17 @@ enum StrapBackup {
                 throw failure("Backup checksum mismatch: " + record.path)
             }
         }
+        let resolvedFolder = folder.resolvingSymlinksInPath().path
+        let folderPrefix = resolvedFolder.hasSuffix("/") ? resolvedFolder : resolvedFolder + "/"
         if let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
             for case let url as URL in entries {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isSymbolicLink != true else { throw failure("Backup contains a symbolic link.") }
                 if values.isRegularFile == true {
-                    let path = String(url.path.dropFirst(folder.path.count + 1))
+                    let resolvedURL = url.resolvingSymlinksInPath().path
+                    let path = resolvedURL.hasPrefix(folderPrefix)
+                        ? String(resolvedURL.dropFirst(folderPrefix.count))
+                        : String(url.path.dropFirst(folder.path.count + 1))
                     guard path == "manifest.json" || paths.contains(path) || (allowJournal && path == "restore-journal.json") else {
                         throw failure("Backup file is missing from the checksum manifest.")
                     }
@@ -274,6 +279,8 @@ enum StrapBackup {
             }, liveRRStream: { accept in
                 if fm.fileExists(atPath: source.path) { try streamLiveRR(source, accept: accept) }
             }, revisionArchive: fm.fileExists(atPath: source.path) ? source : nil,
+               documentsCapturesDirectory: documents.appendingPathComponent("captures", isDirectory: true),
+               backupCapturesDirectory: pending.appendingPathComponent("captures", isDirectory: true),
                legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil) {
                 for file in files {
                     let target = destination(file.path)

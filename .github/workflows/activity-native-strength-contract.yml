@@ -1,0 +1,27 @@
+name: activity-native-strength-contract
+on:
+  push:
+    branches: [fix/activity-confirmed-sleep-boundary-20261214]
+    paths:
+      - '.github/workflows/activity-native-strength-contract.yml'
+      - 'tools/research_activity_native_strength_v306.cjs'
+      - 'tests/activity_native_strength_v306.test.cjs'
+      - 'tools/research_activity_native_trajectory_v312.cjs'
+      - 'tests/activity_native_trajectory_v312.test.cjs'
+      - 'tools/research_activity_native_capture_v318.cjs'
+      - 'tests/activity_native_capture_v318.test.cjs'
+      - 'tools/research_activity_native_domain_v300.cjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-strength-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Private-input contract and synthetic held-out replay
+        run: node --test tests/activity_native_domain_v300.test.cjs tests/activity_native_strength_v306.test.cjs tests/activity_native_trajectory_v312.test.cjs tests/activity_native_capture_v318.test.cjs

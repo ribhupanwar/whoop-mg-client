@@ -289,8 +289,14 @@ final class ActivityStoreTests: XCTestCase {
 }
 
 final class StepDrivenDetectTests: XCTestCase {
-    private func sample(_ unix: Int, hr: Int, steps: Int, gait: Int? = 0, accel: Double? = 0.05) -> V18Sample {
-        V18Sample(
+    private func sample(_ unix: Int, hr: Int, steps: Int, gait: Int? = 0,
+                        accel: Double? = 0.05, source: UInt8? = nil) -> V18Sample {
+        let auxiliary = source.flatMap { flag -> V18AuxiliaryDiagnostics? in
+            var inner = [UInt8](repeating: 0, count: 112)
+            inner[0] = 47; inner[1] = 18; inner[56] = flag
+            return V18AuxiliaryDiagnostics(inner: inner)
+        }
+        return V18Sample(
             header: BandRecordHeader(
                 version: 18, flags: 0x80, recordIndex: UInt32(unix),
                 unix: UInt32(unix), subsecQ15: 0
@@ -316,7 +322,8 @@ final class StepDrivenDetectTests: XCTestCase {
             spo2CandidateKind: .absent,
             signalQualityLogVariance: nil,
             psnrB: nil,
-            psnrA: nil
+            psnrA: nil,
+            auxiliaryDiagnostics: auxiliary
         )
     }
 
@@ -344,6 +351,69 @@ final class StepDrivenDetectTests: XCTestCase {
         XCTAssertEqual(sessions.map(\.kind), ["run", "run"])
         XCTAssertEqual(sessions[0].endUnix, 659)
         XCTAssertEqual(sessions[1].startUnix, 4_260)
+    }
+
+    func testUnknownCounterSourceIsNotLegacyCadence() {
+        let unknown = (0..<720).map {
+            sample($0, hr: 75, steps: $0 * 3, gait: nil, accel: nil, source: 0x11)
+        }
+        XCTAssertNil(ActivityDetect.stepRate(unknown, at: 719))
+        XCTAssertTrue(ActivityDetect.detect(unknown).isEmpty)
+        XCTAssertEqual(StepCounter.total(unknown), 2157)
+        let mixed = [sample(0, hr: 75, steps: 0, source: 0x11),
+                     sample(1, hr: 75, steps: 3),
+                     sample(2, hr: 75, steps: 6)]
+        XCTAssertNil(ActivityDetect.stepRate(mixed, at: 1))
+        XCTAssertEqual(ActivityDetect.stepRate(mixed, at: 2), 180)
+    }
+
+    func testCounterSourceChangesCannotManufactureRunningCadence() {
+        let mixed = (0..<720).map {
+            sample($0, hr: 75, steps: $0 * 3, gait: nil, accel: nil,
+                   source: $0.isMultiple(of: 2) ? 0 : 0x10)
+        }
+        XCTAssertNil(ActivityDetect.stepRate(mixed, at: 719))
+        XCTAssertTrue(ActivityDetect.detect(mixed).isEmpty)
+        // The protected daily counter API remains unchanged.
+        XCTAssertEqual(StepCounter.total(mixed), 2157)
+    }
+
+    func testCounterSourceBoundaryDoesNotSuppressMeasuredSameSourceRun() {
+        let legacy = (0..<720).map { sample($0, hr: 145, steps: $0 * 3, gait: nil) }
+        let stable = (0..<720).map { sample($0, hr: 145, steps: $0 * 3, gait: nil, source: 0x10) }
+        XCTAssertEqual(ActivityDetect.detect(stable), ActivityDetect.detect(legacy))
+        XCTAssertEqual(ActivityDetect.stepRate(stable, at: 719), 180)
+        let switched = [sample(0, hr: 75, steps: 0, source: 0),
+                        sample(1, hr: 75, steps: 3, source: 0x10),
+                        sample(2, hr: 75, steps: 6, source: 0x10)]
+        XCTAssertNil(ActivityDetect.stepRate(switched, at: 1))
+        XCTAssertEqual(ActivityDetect.stepRate(switched, at: 2), 180)
+        let missing = [sample(0, hr: 75, steps: 0, source: 0x10),
+                       sample(1, hr: 75, steps: 3)]
+        XCTAssertNil(ActivityDetect.stepRate(missing, at: 1))
+    }
+
+    func testConfirmedSleepIsAHardActivityBoundaryEvenForShortGap() {
+        let first = (0..<360).map { sample($0, hr: 145, steps: $0 * 3, gait: nil) }
+        let second = (0..<360).map {
+            sample(420 + $0, hr: 145, steps: 1080 + $0 * 3, gait: nil)
+        }
+        let sleep = SleepPeriod(startUnix: 360, endUnix: 419,
+                                quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        let separate = ActivityDetect.detect(first) + ActivityDetect.detect(second)
+        XCTAssertEqual(separate.count, 2)
+        XCTAssertEqual(ActivityDetect.detect(first + second, sleepPeriods: [sleep]), separate)
+        XCTAssertTrue(separate.allSatisfy { $0.endUnix < sleep.startUnix || $0.startUnix > sleep.endUnix })
+    }
+
+    func testShortBoutsCannotBorrowConfirmationAcrossConfirmedSleep() {
+        let first = (0..<210).map { sample($0, hr: 145, steps: $0 * 3, gait: nil) }
+        let second = (0..<210).map {
+            sample(240 + $0, hr: 145, steps: 630 + $0 * 3, gait: nil)
+        }
+        let sleep = SleepPeriod(startUnix: 210, endUnix: 239,
+                                quietFraction: 1, meanHR: 55, wakeEvents: 0)
+        XCTAssertTrue(ActivityDetect.detect(first + second, sleepPeriods: [sleep]).isEmpty)
     }
 
     func testMissingHourDoesNotJoinTwoShortWalksIntoOneWorkout() {

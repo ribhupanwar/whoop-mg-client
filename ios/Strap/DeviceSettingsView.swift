@@ -410,8 +410,28 @@ struct DeviceSettingsView: View {
                 infoRow(label: "Charging status", value: chargingText)
                 infoRow(label: "Battery pack", value: packText)
                 infoRow(label: "Wrist contact", value: wristText)
+                infoRow(label: "Battery forecast", value: batteryForecastValue(
+                    percent: reading.percent,
+                    isCharging: band.chargingPresentation,
+                    observedAt: reading.observedAt,
+                    deviceID: band.preferredBandID ?? band.serialNumber ?? "default-band"
+                ))
             }
         }
+    }
+
+    private func batteryForecastValue(percent: Int?, isCharging: Bool?, observedAt: Date?, deviceID: String) -> String {
+        if isCharging == true { return "Charging" }
+        let res = BatteryIntelligenceStore.shared.currentForecast(
+            percent: percent,
+            isCharging: isCharging,
+            observedAt: observedAt,
+            deviceID: deviceID
+        )
+        if let forecast = res.forecast {
+            return res.isStale ? "\(forecast.text) (stale reading)" : forecast.text
+        }
+        return res.isStale ? "Stale reading — waiting for fresh drain segment" : "Collecting drain history"
     }
 
     private var chargingText: String {

@@ -324,6 +324,14 @@ struct RawPipelineDiagnostics: Equatable, Codable {
 
     // Optional for backward compatibility with existing exported diagnostics.
     private(set) var byteEvidence: RawByteEvidence? = nil
+    // Separate bounded target ledger. Nil in older exported diagnostics
+    // means the observation schema was not available, not zero receipts.
+    private(set) var targetedWireCoverage: TargetedSensorWireCoverage? = nil
+    // Dedicated IMU count-layout hypotheses and phone receipt provenance.
+    // Missing in older exports; neither hypothesis proves sensor timing.
+    private(set) var dedicatedIMUWireEvidence: DedicatedIMUWireEvidence? = nil
+    // Exact R21 reference-writer comparison; nil in earlier exports.
+    private(set) var v21ReferenceWriterEvidence: V21ReferenceWriterEvidence? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -535,6 +543,16 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         parsedPayloadLengthCounts[inner.count, default: 0] += 1
         if byteEvidence == nil { byteEvidence = RawByteEvidence() }
         byteEvidence?.record(characteristic: charKey, inner: inner)
+        if targetedWireCoverage == nil { targetedWireCoverage = TargetedSensorWireCoverage() }
+        targetedWireCoverage?.record(characteristic: charKey, inner: inner, writerAccepted: wroteJSONL)
+        if inner.count > 1, inner[1] == 21, type == 0x2B || type == 0x2F {
+            if v21ReferenceWriterEvidence == nil { v21ReferenceWriterEvidence = V21ReferenceWriterEvidence() }
+            v21ReferenceWriterEvidence?.record(inner, writerAccepted: wroteJSONL)
+        }
+        if charKey == "fd4b0005_data", type == 51 || type == 52 {
+            if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
+            dedicatedIMUWireEvidence?.record(inner)
+        }
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {
@@ -557,8 +575,15 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     /// from timestamps decoded from qualified band records.
     mutating func recordDedicatedIMUCandidate(packetType: UInt8, receivedAtUnix: Int) {
         guard packetType == 51 || packetType == 52 else { return }
+        if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
+        dedicatedIMUWireEvidence?.noteAccepted(packetType: packetType, receivedAtUnix: receivedAtUnix)
         recordDecoded(packetType == 51 ? "type51_raw" : "type52_raw")
         lastDedicatedIMUReceiptUnix = max(lastDedicatedIMUReceiptUnix ?? receivedAtUnix, receivedAtUnix)
+    }
+
+    /// Compatibility entry point for the same candidate receipt, counted once.
+    mutating func recordDedicatedIMUAccepted(packetType: UInt8, receivedAtUnix: Int) {
+        recordDedicatedIMUCandidate(packetType: packetType, receivedAtUnix: receivedAtUnix)
     }
 
     mutating func recordRejected(_ reason: String) {

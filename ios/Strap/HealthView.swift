@@ -510,6 +510,20 @@ struct HealthView: View {
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
             let pipeline = store.band.rawPipelineDiagnostics
+            if let coverage = pipeline.targetedWireCoverage {
+                if coverage.total.observed == 0 {
+                    Text("Targeted sensor wire layouts: none observed among \(coverage.parsedFrames) parsed frames")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                } else {
+                    Text("Targeted sensor wire layouts (writer reported admission / observed): \(coverage.targetSummary)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                    Text("Tracked layouts: \(coverage.layouts.count) · overflow observations: \(coverage.omittedLayouts.observed) · writer admission does not prove disk durability")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
             if let optical = pipeline.liveOpticalEvidence {
                 let quality = optical.quality
                 Text("Live R20 (raw counts) · frames: \(quality.frames) · clean driven 25 Hz: \(optical.cleanDriven25HzFrames) · dark blocks: \(quality.darkActiveBlocks) · valid samples: \(quality.validSamples)/\(quality.declaredSamples)")
@@ -531,6 +545,27 @@ struct HealthView: View {
                 }
                 if let readiness = optical.acquisitionReadiness {
                     Text("Live R20 structural pair support: \(readiness.framesWithSameDetectorPair)/\(readiness.observedFrames) frames · longest stable raw pair \(readiness.longestPairSeconds)s · wavelengths and DC mapping unverified")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            }
+            if let dedicated = pipeline.dedicatedIMUWireEvidence {
+                Text("Type 51 count-span hypotheses: \(dedicated.type51.summary)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("Type 52 count-span hypotheses: \(dedicated.type52.summary)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                Text("Exact spans only · band timestamps and physical scale unverified")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                if let received = dedicated.type51.lastAcceptedPhoneUnix {
+                    Text("Type 51 last candidate receipt (phone): \(Date(timeIntervalSince1970: Double(received)).formatted())")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let received = dedicated.type52.lastAcceptedPhoneUnix {
+                    Text("Type 52 last candidate receipt (phone): \(Date(timeIntervalSince1970: Double(received)).formatted())")
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -645,8 +680,13 @@ struct HealthView: View {
                         Hint("Raw oxygen code 98 is ambiguous in the reference firmware; it does not independently establish a calibrated oxygen value.")
                     }
                 }
+                if let stepReference = sensor.stepWireReference {
+                    Text(stepReference.diagnosticSummary + " · " + qualityFresh)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
-                    Text("Native cadence: \(cadence) spm · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
+                    Text("Native cadence raw: \(cadence) · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -696,6 +736,11 @@ struct HealthView: View {
                 if let metadata = motion.rawMetadata {
                     let fixedFields = metadata.writerFixedFieldsMatch.map { $0 ? "writer shape match" : "writer shape differs" } ?? "writer shape unknown"
                     Text("IMU raw metadata: " + metadata.summary + " · " + fixedFields)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let reference = motion.firmwareMotionReference {
+                    Text(reference.diagnosticSummary)
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -776,29 +821,38 @@ struct HealthView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            if deep.pipReferenceOverlap.tag5Observations > 0 {
+                let comparison = deep.pipReferenceOverlap.coverage
+                Text("PIP reference overlap (68 raw bytes, retained origins): \(comparison.exactPairs) exact · \(comparison.differentPairs) different · \(comparison.conflictingOrigins) conflicting")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                if comparison.differentPairs > 0 {
+                    Text("Same 52 waveform bytes, different metadata: \(comparison.sameWaveformDifferentMetadataPairs) · waveform differs: \(comparison.differentWaveformPairs) · assessment byte differs: \(comparison.assessmentCodeDifferentPairs)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+                Text("R26 only: \(comparison.r26Only) · R22 tag 5 only: \(comparison.tag5Only) · evicted: \(deep.pipReferenceOverlap.evictedOrigins) · diagnostic, not independent measurements")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
             if let tagged = deep.tagged {
                 Text("V22 latest tag: \(tagged.tag) (\(tagged.known ? "known tag" : "unknown tag")) · unknown frames: \(deep.unknownV22Frames)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if let activityReference = deep.taggedActivityReference {
+                    Text(activityReference.diagnosticSummary)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let count = tagged.windowCount {
                     Text("R22 typed optical windows: \(count) · ambiguous: \(tagged.ambiguousWindowCount ?? 0)")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }
-                if let comparison = tagged.writerComparison {
-                    switch comparison {
-                    case .tag3(let windows):
-                        let counts = windows.map { String($0.deltasRaw.count) }.joined(separator: "/")
-                        let words = windows.map { String(format: "0x%04X", $0.unassignedWordRaw) }.joined(separator: "/")
-                        Text("R22 50.41 layout comparison: \(counts) written deltas · extra words \(words) · provenance unverified")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appMuted)
-                    case .tag6(let raw):
-                        let counters = raw.axisCounterBytesRaw.map(String.init).joined(separator: "/")
-                        Text("R22 raw tag 6 metadata · \(raw.prefixWordRaw)/\(raw.prefixByteRaw) · counters \(counters) · suffix \(raw.suffixByteRaw)/\(raw.suffixWordRaw)")
-                            .font(StrapTypography.body(12))
-                            .foregroundStyle(Color.appMuted)
-                    }
+                if let reference = tagged.writerComparison {
+                    Text(reference.diagnosticSummary + " · provenance unverified")
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
                 }
                 if let unix = tagged.embeddedUnix {
                     Text("R22 embedded PIP time: \(Date(timeIntervalSince1970: Double(unix)).formatted())")

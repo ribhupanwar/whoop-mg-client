@@ -196,4 +196,177 @@ extension StrapBackupTests {
         try database.restoreMissing([sample(100, hr: 63), sample(200)], token: "backup") {}
         XCTAssertEqual(try database.samples(from: 0, through: 300), [current, sample(200)])
     }
+
+    func testCaptureOwnershipSurvivesBackupRestoreWithoutLeakingSourceMapInPlist() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sourceSupport = root.appendingPathComponent("source-support")
+        let sourceDocuments = root.appendingPathComponent("source-docs")
+        let targetSupport = root.appendingPathComponent("target-support")
+        let targetDocuments = root.appendingPathComponent("target-docs")
+        try fm.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let sourceDB = try HistoryDatabase(url: sourceSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        let bandA = "BAND-BACKUP-A"
+        let bandB = "BAND-BACKUP-B"
+        try sourceDB.commit([sample(100)])
+        try sourceDB.registerCaptureSource(filename: "cap-a.jsonl", source: bandA, confidence: "explicit_runtime")
+        try sourceDB.registerCaptureSource(filename: "cap-b.jsonl", source: bandB, confidence: "verified_payload_anchor")
+        try sourceDB.registerCaptureSource(filename: "cap-conflict.jsonl", source: bandA, confidence: "explicit_runtime")
+
+        try Data("{}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-a.jsonl"))
+        try Data("{\"anchor\":true}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-b.jsonl"))
+        try Data("{\"conflict\":true}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-conflict.jsonl"))
+        let prefs: [String: Any] = [
+            "strap.days.v1": Data("[]".utf8),
+            "strap.capture.sourceMap.v1": ["cap-a.jsonl": bandA],
+            "strap.capture.sourceOrder.v1": ["cap-a.jsonl"],
+        ]
+
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey("strap.capture.sourceMap.v1"))
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey("strap.capture.sourceOrder.v1"))
+
+        let backup = try PersistenceDiagnostics.write(
+            support: sourceSupport,
+            documents: sourceDocuments,
+            preferences: prefs,
+            destinationDirectory: root,
+            fullBackup: true
+        )
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        XCTAssertTrue(preview.manifest.files.contains { $0.path == "captures/cap-a.jsonl" })
+        XCTAssertFalse(preview.manifest.persistedRecords.contains { $0.key == "strap.capture.sourceMap.v1" })
+
+        // Pre-seed target with an existing conflicting source for cap-conflict.jsonl.
+        let preTargetDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try preTargetDB.registerCaptureSource(filename: "cap-conflict.jsonl", source: bandB, confidence: "explicit_runtime")
+
+        let suite = "BackupOwnership-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        try StrapBackup.stage(preview, support: targetSupport)
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+
+        XCTAssertNil(defaults.object(forKey: "strap.capture.sourceMap.v1"))
+        let restoredDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-a.jsonl"), bandA)
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-b.jsonl"), bandB)
+        XCTAssertEqual(try restoredDB.captureInventoryEntry(filename: "cap-b.jsonl")?.sourceConfidence, "verified_payload_anchor")
+        // Existing conflicting target source must never be overwritten by backup restore.
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-conflict.jsonl"), bandB)
+        XCTAssertNotNil(try restoredDB.captureInventoryEntry(filename: "cap-conflict.jsonl")?.lastError)
+    }
+
+    func testSameFilenameDifferentContentRestoreRefusesAttributionAndPreservesPrefix() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sourceSupport = root.appendingPathComponent("source-support")
+        let sourceDocuments = root.appendingPathComponent("source-docs")
+        let targetSupport = root.appendingPathComponent("target-support")
+        let targetDocuments = root.appendingPathComponent("target-docs")
+        try fm.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let bandA = "BAND-BACKUP-CHECK"
+        let sourceDB = try HistoryDatabase(url: sourceSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try sourceDB.commit([sample(100)])
+
+        let sharedURL = sourceDocuments.appendingPathComponent("captures/shared.jsonl")
+        let sharedBytes = Data("{\"backup\":\"content-A\"}\n".utf8)
+        try sharedBytes.write(to: sharedURL)
+        let sharedSnap = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: sharedURL, expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: Int64(sharedBytes.count)
+        )
+        try sourceDB.checkpointCaptureFileMetadata(
+            filename: "shared.jsonl",
+            source: bandA,
+            fileSize: sharedSnap.fileSize,
+            modifiedUnix: 1_797_000_000,
+            prefixBytes: sharedSnap.prefixBytes,
+            prefixSha256: sharedSnap.prefixSha256,
+            status: "closed",
+            priorPrefixVerified: true
+        )
+
+        let freshURL = sourceDocuments.appendingPathComponent("captures/fresh-restored.jsonl")
+        let freshBytes = Data("{\"backup\":\"fresh-content\"}\n".utf8)
+        try freshBytes.write(to: freshURL)
+        let freshSnap = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: freshURL, expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: Int64(freshBytes.count)
+        )
+        try sourceDB.checkpointCaptureFileMetadata(
+            filename: "fresh-restored.jsonl",
+            source: bandA,
+            fileSize: freshSnap.fileSize,
+            modifiedUnix: 1_797_000_100,
+            prefixBytes: freshSnap.prefixBytes,
+            prefixSha256: freshSnap.prefixSha256,
+            status: "closed",
+            priorPrefixVerified: true
+        )
+
+        let backup = try PersistenceDiagnostics.write(
+            support: sourceSupport,
+            documents: sourceDocuments,
+            preferences: [:],
+            destinationDirectory: root,
+            fullBackup: true
+        )
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+
+        // Pre-seed target captures with a different file carrying the same filename `shared.jsonl`.
+        let targetSharedBytes = Data("{\"local\":\"different-existing-file\"}\n".utf8)
+        let targetSharedURL = targetDocuments.appendingPathComponent("captures/shared.jsonl")
+        try targetSharedBytes.write(to: targetSharedURL)
+
+        let preTargetDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try preTargetDB.upsertCaptureInventoryCheckpoint(HistoryDatabase.CaptureInventoryEntry(
+            filename: "shared.jsonl",
+            source: nil,
+            sourceConfidence: "unattributed",
+            fileSize: Int64(targetSharedBytes.count),
+            modifiedUnix: 1_797_000_500,
+            byteOffset: 0,
+            v18Complete: true,
+            revisionComplete: false,
+            status: "isolated_unattributed",
+            attemptedRecords: 0,
+            validRecords: 0,
+            newlyInsertedRecords: 0,
+            exactDuplicates: 0,
+            crossTransportDuplicates: 0,
+            conflictingPayloads: 0,
+            rejectedRecords: 0,
+            failedTransactions: 0,
+            unattributedRecords: 1,
+            durablyPersistedRecords: 0,
+            lastError: nil,
+            updatedUnix: 1_797_000_500
+        ))
+
+        let suite = "BackupCollision-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        try StrapBackup.stage(preview, support: targetSupport)
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+
+        let restoredDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        XCTAssertEqual(try Data(contentsOf: targetSharedURL), targetSharedBytes)
+        XCTAssertNil(try restoredDB.attributedSource(forCapture: "shared.jsonl"))
+        let sharedEntry = try XCTUnwrap(restoredDB.captureInventoryEntry(filename: "shared.jsonl"))
+        XCTAssertNotNil(sharedEntry.lastError)
+
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "fresh-restored.jsonl"), bandA)
+        let freshEntry = try XCTUnwrap(restoredDB.captureInventoryEntry(filename: "fresh-restored.jsonl"))
+        XCTAssertEqual(freshEntry.prefixBytes, freshSnap.prefixBytes)
+        XCTAssertEqual(freshEntry.prefixSha256, freshSnap.prefixSha256)
+    }
 }

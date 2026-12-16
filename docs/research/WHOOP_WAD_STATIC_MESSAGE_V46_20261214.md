@@ -1,0 +1,20 @@
+# V46 — halfword-aligned 0x19a static message lead and scanner correction
+
+Pinned reference firmware 50.41.1.0, expanded SHA256 74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80. Fresh bridge memory-map report still marks runtime mapping unverified; use base-zero file offsets for code and the existing candidate flash data translation address - 0x49000 only where corroborated by literal and byte evidence. No installed 50.44.1.0 equivalence.
+
+Read the complete prior 101061-byte publisher scan through seven checked contiguous windows. Its 0x4a proximity finding remains valid; its allocation list is capped. Fresh Ghidra xref requests at 0x47644, 0x4c3e8, 0x47380 and 0x58dd8 returned busy. Not negative evidence. Direct bounded Thumb reads establish the following new static message argument chain.
+
+- Handler entry 0x47644 reads the incoming u16 header at 0x47648. Header 1 branches to 0x47666; header 0x19a branches to 0x476d8. The first branch tests object+0x218 == 1 at 0x476a0..0x476a6.
+- If equal, 0x476a8 loads r0 from literal pool 0x476d0: bytes 00 6b 06 10 -> 0x10066b00. 0x476aa loads r1 from 0x476d4: bytes 06 95 11 00 -> 0x119506. Under the candidate data mapping, file offset 0xd0506 contains 9a 01 00 00 (u16 signal 0x19a, following two zero bytes). This is a static object candidate at a halfword-aligned, not word-aligned, address. The bytes were independently re-read. Do not interpret disassembly of data as executed code.
+- 0x476ac loads the first word of the r0 object; 0x476ae sets r2=0xffff; 0x476b2 loads method pointer at table+0xc; 0x476b4 executes BLX r3. This is qualified static message argument delivery to an indirect method; the actual method target, queueing/dispatch timing and eventual reception are not established. Do not label it a direct call to 0x9830c or an observed runtime publisher.
+- Separate 0x19a handler branch 0x476d8..0x476fa reloads context pointer slot 0x1009213c, calls helper 0x1ea0, writes context+0x1a40 and conditionally calls 0x58dd8. This independently corroborates earlier acquisition processing path. It does not establish that the indirect 0x19a argument always causes that branch.
+- Negative control: 0x4770e/0x47710 load 0x10066b00 and 0x119510 via literals 0x479c4/0x479c8. Candidate mapped file offset 0xd0510 has bytes 80 00 00 00, i.e. signal 0x80, not 0x19a. 0x4771a uses same method-table slot pattern after float self-comparison branch. Do not interpret it as a workout timer.
+- 0x4c3ec..0x4c410 allocates internal header 0x136, sets message+4 to 0x10060188 (literal 0x4c48c), +8 to zero, then loads the object via literal 0x4c490 = 0x10003dac and its method table+0xc. 0x4c410 branches to 0x4bf6a, directly verified BLX r3. Different object/lookup path from 0x19a; common method-slot number alone does not prove a shared destination or signal conversion.
+
+## Scanner defect fixed
+The prior scan inspected static headers only at offsets divisible by four. It would omit the observed 0xd0506 candidate. Existing firmware_event_publisher_scan_v37.cjs now inspects candidate zero-pool/refcount headers on halfword boundaries, preserves word-aligned context-slot literal detection, reports alignment, and accepts explicit --signal 0xNNNN while keeping the previous default 0x4a. It remains a bounded encoding/literal census, not a control-flow proof. The new fixture creates a word-aligned literal referencing a halfword-only-aligned 0x19a header. 11 synthetic fixture groups passed in isolated JavaScript on exact proposed source; full-image updated scan and Node CLI still pending.
+
+Owner-local optional next command:
+    node tools/research/firmware_event_publisher_scan_v37.cjs EXPANDED_REFERENCE_IMAGE --signal 0x19a
+
+No new device connection, vendor API use, firmware change or production physiological algorithm change. Prior V45 workout coverage tool has no actual local result in shared diagnostics; private CSV/database access remains restricted. General sport classifier, exact start/end thresholds and 0x19a method destination still unresolved. Keep #640 draft.
