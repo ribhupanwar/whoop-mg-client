@@ -67,7 +67,11 @@ jobs:
         run: |
           python -m tools.research_activity_hierarchical_names --self-test
           python -m tools.research_activity_quality_balance --self-test
+          python -m tools.research_activity_quality_overlap --self-test
+          python -m tools.research_activity_quality_edges --self-test
+          python -m unittest tests.test_activity_recofit_count_evidence tests.test_activity_recofit_boundary_rescue -v
       - name: Acquire exact original archive
+        id: original_archive
         shell: bash
         run: |
           set -euo pipefail
@@ -78,27 +82,55 @@ jobs:
           curl --fail --location --retry 1 --max-time 900 --max-filesize 1571881721 "$url" -o "$file"
           test "$(stat -c%s "$file")" = 1571881721
           echo "d14a8fa3a6ddb6740ff09f7aa4a3039d3ee5524513a8d4b65ac66e00d14ab509  $file" | sha256sum -c -
-      - name: Replay paired baseline and calibrated set decoder
+      - name: Replay quality-overlap supervision
+        if: ${{ !cancelled() && steps.original_archive.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
           export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
-          python -m tools.research_activity_recofit_temporal_benchmark_v348 "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$RUNNER_TEMP/seeded-report/v348.json"
-          cat "$RUNNER_TEMP/seeded-report/v348.json"
-          python -m tools.research_activity_failure_funnel "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$RUNNER_TEMP/seeded-report/failure-funnel.json"
-          cat "$RUNNER_TEMP/seeded-report/failure-funnel.json"
-      - name: Compare guarded quality and naming candidates
+          report="$RUNNER_TEMP/seeded-report/quality-overlap.json"
+          python -m tools.research_activity_quality_overlap "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$report.tmp"
+          python -m json.tool "$report.tmp" > /dev/null
+          mv "$report.tmp" "$report"
+          cat "$report"
+      - name: Replay edge-aware quality
+        if: ${{ !cancelled() && steps.original_archive.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
           export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
-          python -m tools.research_activity_quality_balance "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$RUNNER_TEMP/seeded-report/quality-balance.json"
-          cat "$RUNNER_TEMP/seeded-report/quality-balance.json"
+          report="$RUNNER_TEMP/seeded-report/quality-edges.json"
+          python -m tools.research_activity_quality_edges "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$report.tmp"
+          python -m json.tool "$report.tmp" > /dev/null
+          mv "$report.tmp" "$report"
+          cat "$report"
+      - name: Replay measured boundary and rescue candidates
+        if: ${{ !cancelled() && steps.original_archive.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+          report="$RUNNER_TEMP/seeded-report/boundary-rescue.json"
+          python -m tools.research_activity_recofit_boundary_rescue "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$report.tmp"
+          python -m json.tool "$report.tmp" > /dev/null
+          mv "$report.tmp" "$report"
+          cat "$report"
+      - name: Replay oracle and inferred count evidence
+        if: ${{ !cancelled() && steps.original_archive.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+          report="$RUNNER_TEMP/seeded-report/count-evidence.json"
+          python -m tools.research_activity_recofit_count_evidence "$RUNNER_TEMP/original/continuous.mat" "$RUNNER_TEMP/original/recordings.csv" > "$report.tmp"
+          python -m json.tool "$report.tmp" > /dev/null
+          mv "$report.tmp" "$report"
+          cat "$report"
       - name: Preserve aggregate report only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: temporal-v348-${{ github.sha }}
+          name: activity-replay-batch-${{ github.sha }}
           path: ${{ runner.temp }}/seeded-report/*.json
           if-no-files-found: ignore
           retention-days: 14
