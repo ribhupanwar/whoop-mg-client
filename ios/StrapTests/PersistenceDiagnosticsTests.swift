@@ -60,11 +60,14 @@ final class PersistenceDiagnosticsTests: XCTestCase {
         let output = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
             destinationDirectory: root) { stage in
                 if stage == .collectingFiles {
-                    XCTAssertThrowsError(try PersistenceDiagnostics.write(support: root, documents: root,
-                        preferencesProvider: {
-                            nestedPreferencesLoaded = true
-                            return [:]
-                        }, destinationDirectory: root)) { error in
+                    do {
+                        _ = try PersistenceDiagnostics.write(support: root, documents: root,
+                            preferencesProvider: {
+                                nestedPreferencesLoaded = true
+                                return [:]
+                            }, destinationDirectory: root)
+                        XCTFail("Nested export unexpectedly succeeded")
+                    } catch {
                         nestedRejected = error.localizedDescription.contains("Another diagnostics")
                     }
                 }
