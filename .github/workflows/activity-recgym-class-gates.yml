@@ -1,0 +1,58 @@
+name: activity-recgym-class-gates
+
+on:
+  push:
+    branches: [research/activity-recgym-class-gates-20261216]
+    paths:
+      - 'tools/research_activity_recgym*.py'
+      - 'tests/test_activity_recgym*.py'
+      - '.github/workflows/activity-recgym-class-gates.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: activity-recgym-class-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1
+      - name: Verify scientific dependencies and all RecGym contracts
+        run: |
+          python -c "import numpy, scipy, sklearn"
+          python -m unittest tests.test_activity_recgym tests.test_activity_recgym_acquire tests.test_activity_recgym_robust tests.test_activity_recgym_segments tests.test_activity_recgym_class_gates -v
+
+  replay:
+    needs: contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1
+      - name: Replay validated RecGym source without changing the cohort
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+          mkdir -p "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/recgym-report"
+          python -m tools.research_activity_recgym_acquire "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/recgym-report"
+      - name: Preserve aggregate report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recgym-class-gates-${{ github.sha }}
+          path: ${{ runner.temp }}/recgym-report/*.json
+          if-no-files-found: ignore
+          retention-days: 14
