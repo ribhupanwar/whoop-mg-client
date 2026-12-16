@@ -983,3 +983,68 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(resp.v26ValidBursts, 1)
     }
 }
+
+
+extension ByteUtilizationRegressionTests {
+    func testCancellableRawHydrationPreservesExactWindowAndTransportAtLimit() throws {
+        let dir = try makeDir("CancellableRaw")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        let base = 1_770_600_000
+        let expected = (0..<320).map {
+            makeV21Frame(packetType: 0x2F, unix: UInt32(base + $0), seq: UInt32($0 + 1))
+        }
+        var input = expected
+        // Include transport duplicates at the first and last accepted key of
+        // both the ascending window and descending tail.
+        for index in [0, 9, 310, 319] {
+            input.append(makeV21Frame(packetType: 0x2B, unix: UInt32(base + index), seq: UInt32(index + 1)))
+        }
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-CANCEL", frames: input)
+        let countBefore = try db.revisionEvidenceCounts(source: "BAND-CANCEL")
+        var checks = 0
+        XCTAssertThrowsError(try db.revisionFramesInWindow(source: "BAND-CANCEL", revisions: [21],
+            startUnix: Int64(base), endUnixExclusive: Int64(base + 320), shouldContinue: {
+                checks += 1
+                return checks < 3
+            })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertGreaterThanOrEqual(checks, 3)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-CANCEL"), countBefore)
+        XCTAssertEqual(try db.revisionFramesInWindow(source: "BAND-CANCEL", revisions: [21],
+            startUnix: Int64(base), endUnixExclusive: Int64(base + 320)), expected)
+        XCTAssertEqual(try db.revisionFramesInWindow(source: "BAND-CANCEL", revisions: [21],
+            startUnix: Int64(base), endUnixExclusive: Int64(base + 320),
+            maxFramesPerRevision: 10), Array(expected.prefix(10)))
+        XCTAssertEqual(try db.latestRevisionFrames(source: "BAND-CANCEL", revisions: [21],
+            limitPerRevision: 10), Array(expected.suffix(10)))
+        XCTAssertThrowsError(try db.latestRevisionFrames(source: "BAND-CANCEL", revisions: [21],
+            shouldContinue: { false })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertThrowsError(try db.imuSecondSummaries(source: "BAND-CANCEL",
+            shouldContinue: { false })) { XCTAssertTrue($0 is CancellationError) }
+
+        let baseline = try db.imuSecondSummaries(source: "BAND-CANCEL")
+        XCTAssertEqual(baseline.count, expected.count)
+        var imuChecks = 0
+        XCTAssertThrowsError(try db.imuSecondSummaries(source: "BAND-CANCEL", shouldContinue: {
+            imuChecks += 1
+            return imuChecks < 4
+        })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try db.imuSecondSummaries(source: "BAND-CANCEL"), baseline)
+    }
+
+    func testArchiveWriterCancelledHydrationReturnsNoPartialSnapshot() throws {
+        let dir = try makeDir("CancelledSnapshot")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = HistoricalArchiveWriter(url: dir.appendingPathComponent("history.json"))
+        let callback = expectation(description: "cancelled hydration")
+        writer.revisionEvidenceWithOpticalBursts(source: "BAND-CANCEL",
+            shouldContinue: { false }) { result in
+            switch result {
+            case .success: XCTFail("Cancelled hydration returned a snapshot")
+            case .failure(let error): XCTAssertTrue(error is CancellationError)
+            }
+            callback.fulfill()
+        }
+        wait(for: [callback], timeout: 5)
+    }
+}

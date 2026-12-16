@@ -17,6 +17,7 @@ struct StrapApp: App {
     @UIApplicationDelegateAdaptor(StrapAppDelegate.self) private var appDelegate
     private let restoreIssue: String?
     init() {
+        LaunchMemoryTrace.shared.record(.appInitBegan)
         do {
             let fm = FileManager.default
             guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
@@ -25,9 +26,14 @@ struct StrapApp: App {
             }
             try StrapBackup.activatePending(support: support, documents: documents)
             restoreIssue = nil
-        } catch { restoreIssue = error.localizedDescription }
+            LaunchMemoryTrace.shared.record(.restoreCheckSucceeded)
+        } catch {
+            restoreIssue = error.localizedDescription
+            LaunchMemoryTrace.shared.record(.restoreCheckFailed)
+        }
         _ = PrivateTypography.activeNames
         StrapTypography.configureUIKitAppearance()
+        LaunchMemoryTrace.shared.record(.appInitFinished)
     }
 
     var body: some Scene {

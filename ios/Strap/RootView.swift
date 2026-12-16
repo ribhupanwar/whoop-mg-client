@@ -64,7 +64,13 @@ enum Route: Hashable {
 }
 
 private final class AppStoreOwner: ObservableObject {
-    let store = AppStore()
+    let store: AppStore
+
+    init() {
+        LaunchMemoryTrace.shared.record(.storeInitBegan)
+        store = AppStore()
+        LaunchMemoryTrace.shared.record(.storeInitFinished)
+    }
 }
 
 struct RootView: View {
@@ -257,21 +263,26 @@ struct RootView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
+                LaunchMemoryTrace.shared.record(.foregroundBegan)
                 store.band.historyForegroundDidBecomeActive()
                 // Count app launches even when returning to Health, Train, Plan or More.
                 AppOpenDayTracker.recordOpen()
                 if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
                     Task.detached(priority: .utility) {
-                        await DailyLocalBackup.shared.runIfDueDeferred()
+                        LaunchMemoryTrace.shared.record(.dailyBackupCheckBegan)
+                        let checkedDue = await DailyLocalBackup.shared.runIfDueDeferred()
+                        LaunchMemoryTrace.shared.record(checkedDue ? .dailyBackupDueCheckReturned : .dailyBackupNotDueCheckReturned)
                     }
                 }
                 store.refreshHealthWidget()
+                LaunchMemoryTrace.shared.record(.foregroundFinished)
             } else {
                 store.band.historySceneDidBecomeInactive()
                 if phase == .background { store.band.persistLiveRRArchive(force: true) }
             }
         }
         .onAppear {
+            LaunchMemoryTrace.shared.record(.rootAppeared)
             if fixtureWelcome || (!bandWelcomeComplete && !store.isPreview && store.band.preferredBandID == nil) {
                 showBandWelcome = true
             }
