@@ -60,9 +60,9 @@ enum DataQuality {
             ))
             items.append(Item(
                 name: "Optical quality & saturation",
-                available: fw.optical.nonSaturatedSeconds,
-                total: fw.optical.nonSaturatedSeconds + fw.optical.saturatedSeconds,
-                reason: "inner[32] median: \(fw.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "n/a"); pSNR-A valid: \(fw.optical.validPSNRASeconds); saturated: \(fw.optical.saturatedSeconds)."
+                available: fw.telemetry.optical.nonSaturatedSeconds,
+                total: fw.telemetry.optical.nonSaturatedSeconds + fw.telemetry.optical.saturatedSeconds,
+                reason: "inner[32] median: \(fw.telemetry.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "n/a"); pSNR-A valid: \(fw.telemetry.optical.validPSNRASeconds); saturated: \(fw.telemetry.optical.saturatedSeconds)."
             ))
             let contamCount = snapshot?.v18ByUnix.values.filter {
                 guard let g = $0.dynamicAccelG, g.isFinite, g > 0.10 else { return false }
@@ -78,16 +78,16 @@ enum DataQuality {
             }
             items.append(Item(
                 name: "Step & orientation telemetry",
-                available: fw.steps.hardwareEDMPSeconds + fw.steps.softwareMLPOverrideSeconds,
+                available: fw.telemetry.steps.hardwareEDMPSeconds + fw.telemetry.steps.softwareMLPOverrideSeconds,
                 total: fw.telemetry.uniqueSeconds,
-                reason: "HW-EDMP: \(fw.steps.hardwareEDMPSeconds)s, SW-MLP override: \(fw.steps.softwareMLPOverrideSeconds)s, 5s orientation shifts: \(fw.orientation.orientationChange5sCount)."
+                reason: "HW-EDMP: \(fw.telemetry.steps.hardwareEDMPSeconds)s, SW-MLP override: \(fw.telemetry.steps.softwareMLPOverrideSeconds)s, 5s orientation shifts: \(fw.telemetry.orientation.orientationChange5sCount)."
             ))
-            if fw.optical.nonzeroSpectralPeakSeconds > 0 {
+            if fw.telemetry.optical.nonzeroSpectralPeakSeconds > 0 {
                 items.append(Item(
                     name: "PPG harmonic reference (inner[97])",
-                    available: fw.optical.nonzeroSpectralPeakSeconds,
+                    available: fw.telemetry.optical.nonzeroSpectralPeakSeconds,
                     total: fw.telemetry.uniqueSeconds,
-                    reason: "Median \(fw.optical.medianSpectralPeakCPM.map { String(format: "%.1f cpm", $0) } ?? "n/a") (motion-cancellation reference, not rep count)."
+                    reason: "Median \(fw.telemetry.optical.medianSpectralPeakCPM.map { String(format: "%.1f cpm", $0) } ?? "n/a") (motion-cancellation reference, not rep count)."
                 ))
             }
         }
