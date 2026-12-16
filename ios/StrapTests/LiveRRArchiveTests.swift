@@ -183,3 +183,68 @@ extension LiveRRArchiveTests {
         XCTAssertEqual(try database.liveRR(from: 1000, through: 3047), records)
     }
 }
+
+
+extension LiveRRArchiveTests {
+    func testOversizedPreferencesRetainOnlyDiagnosticTailButMigrateAllRecords() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let samples = (0..<5000).map {
+            LiveSample(unix: 1000 + $0, heartRate: 60,
+                       rrIntervalsMS: Array(repeating: 900, count: 80))
+        }
+        let data = try JSONEncoder().encode(samples)
+        XCTAssertGreaterThan(data.count, LegacyLiveRRInput.eagerDecodeByteLimit)
+        let input = LegacyLiveRRInput(preferences: data)
+        guard case .encoded = input else { return XCTFail("Expected streaming input") }
+        let tail = try input.diagnosticTail()
+        XCTAssertEqual(tail, Array(samples.suffix(3600)))
+        let db = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        XCTAssertEqual(try db.migrateLegacyLiveRR(input), samples.count)
+        XCTAssertEqual(try db.liveRR(from: 1000, through: 5999), try samples.map { try LiveRRRecord.legacy($0) })
+        XCTAssertEqual(try db.migrateLegacyLiveRR(input), samples.count)
+    }
+
+    func testMalformedStreamingLegacyPreferencesRollBackAllRowsAndReceipt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let samples = (0..<600).map {
+            LiveSample(unix: 1000 + $0, heartRate: 60, rrIntervalsMS: [900])
+        }
+        var data = try JSONEncoder().encode(samples)
+        data.removeLast()
+        data.append(contentsOf: ",invalid]".utf8)
+        let input = LegacyLiveRRInput.encoded(data)
+        let db = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        XCTAssertThrowsError(try input.diagnosticTail())
+        XCTAssertThrowsError(try db.migrateLegacyLiveRR(input))
+        XCTAssertEqual(try db.liveRRCount(), 0)
+        XCTAssertNil(try db.metadata("legacy_live_rr_preferences_imported"))
+        XCTAssertEqual(try db.migrateLegacyLiveRR(samples), samples.count)
+    }
+}
+
+
+extension LiveRRArchiveTests {
+    func testRRBarrierWaitsForPreviouslySubmittedRows() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = HistoricalArchiveWriter(url: root.appendingPathComponent("history.json"))
+        let records = (0..<20).map { record(1000 + $0) }
+        let write = expectation(description: "RR write callback")
+        let barrier = expectation(description: "RR background barrier")
+        writer.persistLiveRR(records) { result in
+            do { XCTAssertEqual(try result.get(), records.count) }
+            catch { XCTFail("RR write failed: \(error)") }
+            write.fulfill()
+        }
+        writer.waitForLiveRRWrites {
+            do {
+                let reader = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"), readOnly: true)
+                XCTAssertEqual(try reader.liveRR(from: 1000, through: 1019), records)
+            } catch { XCTFail("RR barrier read failed: \(error)") }
+            barrier.fulfill()
+        }
+        wait(for: [write, barrier], timeout: 20, enforceOrder: true)
+    }
+}

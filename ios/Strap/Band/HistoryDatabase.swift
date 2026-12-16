@@ -1154,18 +1154,26 @@ final class HistoryDatabase {
         return progress
     }
     func migrateLegacyLiveRR(_ samples: [LiveSample]) throws -> Int {
+        try migrateLegacyLiveRR(.samples(samples))
+    }
+
+    func migrateLegacyLiveRR(_ input: LegacyLiveRRInput) throws -> Int {
         try transaction {
             if try metadata("legacy_live_rr_preferences_imported") == nil {
-                // Preserve deterministic legacy identities and one rollback
-                // boundary without constructing a second full history array.
-                let batchSize = 256
-                for start in stride(from: 0, to: samples.count, by: batchSize) {
-                    let end = min(start + batchSize, samples.count)
-                    try autoreleasepool {
-                        let rows = try samples[start..<end].map { try LiveRRRecord.legacy($0) }
-                        _ = try self.insertLiveRR(rows)
-                    }
+                // The complete input must validate before committing its
+                // receipt. Each batch is bounded even for oversized preferences.
+                var rows: [LiveRRRecord] = []
+                rows.reserveCapacity(256)
+                func flushBatch() throws {
+                    guard !rows.isEmpty else { return }
+                    try autoreleasepool { _ = try self.insertLiveRR(rows) }
+                    rows.removeAll(keepingCapacity: true)
                 }
+                try input.forEach { sample in
+                    rows.append(try LiveRRRecord.legacy(sample))
+                    if rows.count == 256 { try flushBatch() }
+                }
+                try flushBatch()
                 try setMetadata("legacy_live_rr_preferences_imported", value: "1")
             }
             return try liveRRCount()

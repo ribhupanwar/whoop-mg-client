@@ -214,6 +214,62 @@ struct LiveSample: Codable, Equatable, Identifiable {
     var id: Int { unix }
 }
 
+/// A decoded small preference or an immutable oversized preference snapshot.
+/// The latter streams its rows, preserving deterministic migration identities.
+enum LegacyLiveRRInput {
+    static let diagnosticLimit = 3600
+    static let eagerDecodeByteLimit = 1024 * 1024
+
+    case samples([LiveSample])
+    case encoded(Data)
+
+    init(preferences: Data?) {
+        guard let preferences else { self = .samples([]); return }
+        if preferences.count <= Self.eagerDecodeByteLimit,
+           let rows = try? JSONDecoder().decode([LiveSample].self, from: preferences) {
+            self = .samples(rows)
+        } else {
+            self = .encoded(preferences)
+        }
+    }
+
+    func forEach(_ consume: (LiveSample) throws -> Void) throws {
+        switch self {
+        case .samples(let rows):
+            try rows.forEach(consume)
+        case .encoded(let data):
+            let decoder = JSONDecoder()
+            try LegacyJSONObjectArray.read(data) { row in
+                try autoreleasepool {
+                    try consume(decoder.decode(LiveSample.self, from: row))
+                }
+            }
+        }
+    }
+
+    func diagnosticTail() throws -> [LiveSample] {
+        if case .samples(let rows) = self {
+            return Array(rows.suffix(Self.diagnosticLimit))
+        }
+        // Fixed-size ring: preserve input order, including retransmissions.
+        var tail: [LiveSample] = []
+        tail.reserveCapacity(Self.diagnosticLimit)
+        var next = 0
+        try forEach { row in
+            if tail.count < Self.diagnosticLimit {
+                tail.append(row)
+            } else {
+                tail[next] = row
+                next = (next + 1) % Self.diagnosticLimit
+            }
+        }
+        guard next != 0 else { return tail }
+        var ordered = Array(tail[next...])
+        ordered.append(contentsOf: tail[..<next])
+        return ordered
+    }
+}
+
 struct LiveSessionSummary: Codable, Equatable {
     let startedUnix: Int
     let endedUnix: Int
@@ -1974,11 +2030,11 @@ final class BandLink: NSObject, ObservableObject {
                 UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
             }
         }
-        if let data = UserDefaults.standard.data(forKey: Keys.liveRRArchive),
-           let saved = try? JSONDecoder().decode([LiveSample].self, from: data) {
-            archivedLiveRRSamples = saved
-        }
-        archiveWriter.importLegacyLiveRR(archivedLiveRRSamples) { [weak self] result in
+        let legacyLiveRR = LegacyLiveRRInput(preferences: UserDefaults.standard.data(forKey: Keys.liveRRArchive))
+        // Only the diagnostic tail is retained by BandLink. The writer still
+        // receives the entire original input, including pre-tail history.
+        archivedLiveRRSamples = (try? legacyLiveRR.diagnosticTail()) ?? []
+        archiveWriter.importLegacyLiveRR(legacyLiveRR) { [weak self] result in
             switch result {
             case .success(let count):
                 self?.persistedLiveRRCount = count
@@ -4587,8 +4643,8 @@ final class BandLink: NSObject, ObservableObject {
         }
         // The diagnostic tail is not the durable archive. Keep the same
         // 3600 samples, avoiding a full suffix assignment on every packet.
-        if archivedLiveRRSamples.count > 3600 {
-            let excess = archivedLiveRRSamples.count - 3600
+        if archivedLiveRRSamples.count > LegacyLiveRRInput.diagnosticLimit {
+            let excess = archivedLiveRRSamples.count - LegacyLiveRRInput.diagnosticLimit
             archivedLiveRRSamples.removeFirst(excess)
         }
         persistLiveRRArchive()
@@ -4626,19 +4682,28 @@ final class BandLink: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
     }
 
-    func persistLiveRRArchive(force: Bool = false) {
-        guard !archivedLiveRRSamples.isEmpty || !pendingLiveRRRecords.isEmpty || liveRRRetryPending else { return }
+    func persistLiveRRArchive(force: Bool = false, completion: (() -> Void)? = nil) {
+        // A background/backup caller may need a barrier for earlier queued
+        // writes even if the in-memory notification buffer is now empty.
+        guard !archivedLiveRRSamples.isEmpty || !pendingLiveRRRecords.isEmpty || liveRRRetryPending else {
+            if let completion { archiveWriter.waitForLiveRRWrites(completion: completion) }
+            return
+        }
         let needsSQLiteWrite = !pendingLiveRRRecords.isEmpty
         let needsDefaultsWrite = liveRRMigrationComplete && hasDirtyLiveRRUserDefaults
-        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete || liveRRRetryPending else { return }
+        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete || liveRRRetryPending else {
+            if let completion { archiveWriter.waitForLiveRRWrites(completion: completion) }
+            return
+        }
         let interval = refreshPowerBudgetPolicy().rrArchiveFlushIntervalSeconds
-        guard force || Date().timeIntervalSince(lastLiveRRSaveAt) >= interval else { return }
+        guard completion != nil || force || Date().timeIntervalSince(lastLiveRRSaveAt) >= interval else { return }
         lastLiveRRSaveAt = Date()
         liveRRArchiveWriteCountForTesting += 1
         liveRRFlushWork?.cancel(); liveRRFlushWork = nil
         let records = pendingLiveRRRecords
         pendingLiveRRRecords = []
         archiveWriter.persistLiveRR(records) { [weak self] result in
+            defer { completion?() }
             switch result {
             case .success(let count):
                 self?.persistedLiveRRCount = count
@@ -5210,7 +5275,10 @@ final class BandLink: NSObject, ObservableObject {
                 group.leave()
             }
         }
-        persistLiveRRArchive(force: true)
+        group.enter()
+        persistLiveRRArchive(force: true) { group.leave() }
+        group.enter()
+        preferencesWriter.flush { group.leave() }
 
         #if canImport(UIKit)
         group.notify(queue: .main) {

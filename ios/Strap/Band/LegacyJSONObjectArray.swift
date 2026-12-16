@@ -15,6 +15,30 @@ enum LegacyJSONObjectArray {
         // JSONEncoder writes UTF-8. Also accept the optional UTF-8 BOM.
         let prefix = try handle.read(upToCount: 3) ?? Data()
         if prefix != Data([0xEF, 0xBB, 0xBF]) { try handle.seek(toOffset: 0) }
+        try readChunks(maximumRecordBytes: maximumRecordBytes, next: {
+            try handle.read(upToCount: chunkBytes)
+        }, consume: consume)
+    }
+
+    /// UserDefaults has already materialized the raw Data. Scan it in slices;
+    /// never create a second full Data or a full decoded object array.
+    static func read(_ data: Data, chunkBytes: Int = 64 * 1024,
+                     maximumRecordBytes: Int = 8 * 1024 * 1024,
+                     consume: (Data) throws -> Void) throws {
+        precondition(chunkBytes > 0 && maximumRecordBytes > 0)
+        var offset = data.startIndex
+        if data.prefix(3).elementsEqual([0xEF, 0xBB, 0xBF]) { offset += 3 }
+        try readChunks(maximumRecordBytes: maximumRecordBytes, next: {
+            guard offset < data.endIndex else { return nil }
+            let end = offset + min(chunkBytes, data.endIndex - offset)
+            defer { offset = end }
+            return data[offset..<end]
+        }, consume: consume)
+    }
+
+    private static func readChunks(maximumRecordBytes: Int,
+                                   next: () throws -> Data?,
+                                   consume: (Data) throws -> Void) throws {
         var state = State.arrayStart
         var object = Data()
         var depth = 0
@@ -30,7 +54,7 @@ enum LegacyJSONObjectArray {
             escaped = false
             state = .object
         }
-        while let chunk = try handle.read(upToCount: chunkBytes), !chunk.isEmpty {
+        while let chunk = try next(), !chunk.isEmpty {
             for byte in chunk {
                 let whitespace = byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
                 switch state {

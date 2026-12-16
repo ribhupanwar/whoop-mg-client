@@ -231,7 +231,7 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
         let day = JournalStore.dayKey(for: end, calendar: calendar)
         func query(_ strain: Double, count: Int) -> [MetricDay] {
             memo.timeline(days: [DayMetrics(dateKey: day, state: "awake",
-                restingHR: 58, lnRMSSD: nil, hrvWindowSeconds: 0, sleepHours: nil,
+                restingHR: 58, lnRMSSD: nil, hrvWindowSeconds: 0, sleepHours: 0,
                 sleepStartUnix: nil, sleepEndUnix: nil, strain: strain, steps: 100)],
                 live: [], manual: [], caloriesByDay: [:], ending: end,
                 count: count, sleepNeedHours: 8, calendar: calendar)

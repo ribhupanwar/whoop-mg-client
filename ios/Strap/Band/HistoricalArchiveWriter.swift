@@ -43,7 +43,7 @@ final class HistoricalArchiveWriter {
     // Always reconcile retained segments on the first RR operation after launch.
     private var liveRRRetryNeedsReplay = true
     private var liveRRCount: Int?
-    private var pendingLegacyLiveRR: [LiveSample]?
+    private var pendingLegacyLiveRR: LegacyLiveRRInput?
     // These are diagnostic high-water marks, not admission limits. A failed
     // transaction must retain its records; never cap a retry by dropping rows.
     private var historyBacklog = ArchiveBacklogMilestone(minimum: 8192)
@@ -483,9 +483,18 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+    /// Wait for submitted RR work without opening the database just for a no-op.
+    func waitForLiveRRWrites(completion: @escaping () -> Void) {
+        queue.async { DispatchQueue.main.async(execute: completion) }
+    }
+
     func importLegacyLiveRR(_ samples: [LiveSample], completion: @escaping (Result<Int, Error>) -> Void) {
+        importLegacyLiveRR(.samples(samples), completion: completion)
+    }
+
+    func importLegacyLiveRR(_ input: LegacyLiveRRInput, completion: @escaping (Result<Int, Error>) -> Void) {
         queue.async {
-            self.pendingLegacyLiveRR = samples
+            self.pendingLegacyLiveRR = input
             let result = Result { try self.commitLiveRR([]) }
             DispatchQueue.main.async { completion(result) }
         }
