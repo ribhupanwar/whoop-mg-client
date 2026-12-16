@@ -564,6 +564,54 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         }
     }
 
+    func testSequenceValidationRetryExhaustionKeepsLinkOnlyAfterConfirmedAbort() {
+        for attempt in [0, 1, 2, 9] {
+            let validated = BandLink.historyRecoveryDisposition(
+                attempts: attempt, requiresAbort: true, hasRequest: true,
+                reconnectAfterAbort: false, retainLinkAfterConfirmedAbort: true)
+            XCTAssertEqual(validated.exhausted, attempt >= 2)
+            XCTAssertTrue(validated.shouldAbort)
+            XCTAssertFalse(validated.reconnect)
+        }
+        let silent = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: true, hasRequest: true,
+            reconnectAfterAbort: true, retainLinkAfterConfirmedAbort: true)
+        XCTAssertTrue(silent.reconnect, "Explicit fresh-link recovery must win")
+        let noRequest = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: true, hasRequest: false,
+            reconnectAfterAbort: false, retainLinkAfterConfirmedAbort: true)
+        XCTAssertFalse(noRequest.shouldAbort)
+        XCTAssertTrue(noRequest.reconnect, "No correlated abort can prove safe same-link retirement")
+        let noAbort = BandLink.historyRecoveryDisposition(
+            attempts: 2, requiresAbort: false, hasRequest: true,
+            reconnectAfterAbort: false, retainLinkAfterConfirmedAbort: true)
+        XCTAssertTrue(noAbort.reconnect)
+    }
+
+    func testSequenceRecoveryMarkerMustMatchPreviouslyValidatedTokenAndHaveNoPayload() {
+        let token: [UInt8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        var accounting = HistoryBurstFrameAccounting()
+        let markerOnly = accounting.seal()
+        func qualifies(_ prior: [UInt8]?, _ current: [UInt8],
+                       _ evidence: HistoryBurstFrameAccounting.Evidence,
+                       expected: UInt32 = 56, undecodable: Bool = false, corrupt: Bool = false) -> Bool {
+            BandLink.isSequenceRecoveryMarkerRetry(priorToken: prior, token: current,
+                declaredExpectedFrames: expected, transport: evidence,
+                hadUndecodable: undecodable, hadCorruptBytes: corrupt)
+        }
+        XCTAssertTrue(qualifies(token, token, markerOnly))
+        XCTAssertFalse(qualifies(nil, token, markerOnly))
+        XCTAssertFalse(qualifies(token, [9], markerOnly))
+        XCTAssertFalse(qualifies(token, token, markerOnly, expected: 0))
+        XCTAssertFalse(qualifies(token, token, markerOnly, undecodable: true))
+        XCTAssertFalse(qualifies(token, token, markerOnly, corrupt: true))
+        accounting.begin()
+        XCTAssertFalse(qualifies(token, token, accounting.seal()), "New scoped empty burst is not an END-only retry")
+        accounting.begin()
+        XCTAssertTrue(accounting.observe([BandPacket.consoleLog, 1], onDataCharacteristic: true))
+        XCTAssertFalse(qualifies(token, token, accounting.seal()))
+    }
+
     func testHistoryRecoveryDoesNotAbortWhenNoRequestWasDispatched() {
         for attempts in [0, 1, 2] {
             let plan = BandLink.historyRecoveryDisposition(
@@ -621,5 +669,50 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         )
         XCTAssertEqual(exhausted, .persistOnlyIncomplete(deficit: 7, allowRetryRecovery: false))
         XCTAssertTrue(tracker.hasUnrecoverableMissing)
+    }
+
+    func testRestoredCCCDCycleDoesNotAdvanceInitialRegistrationUntilOn() {
+        var rearm = RestoredCCCDRearmTracker()
+        var planner = BandInitialNotificationRegistration()
+        rearm.markRestoredSessionNeedsRearm()
+        let available: Set<CBUUID> = [BandUUID.commandFrom, BandUUID.data]
+        let start = Date(timeIntervalSince1970: 100)
+        _ = planner.next(available: available, active: [], now: start)
+        XCTAssertEqual(planner.next(available: available, active: [], now: start.addingTimeInterval(1)), .subscribe(BandUUID.commandFrom))
+        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.commandFrom, isNotifying: true), .cycleOffThenOn)
+        XCTAssertTrue(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: false))
+        XCTAssertFalse(rearm.shouldReenableAfterNotifyState(uuid: BandUUID.commandFrom, isNotifying: false))
+        XCTAssertEqual(planner.pending, BandUUID.commandFrom)
+        XCTAssertEqual(planner.next(available: available, active: [], now: start.addingTimeInterval(2)), .idle)
+        XCTAssertTrue(planner.complete(BandUUID.commandFrom, notifying: true))
+        XCTAssertEqual(planner.next(available: available, active: [BandUUID.commandFrom], now: start.addingTimeInterval(3)), .subscribe(BandUUID.data))
+        rearm.reset()
+        XCTAssertEqual(rearm.actionOnDiscovery(uuid: BandUUID.data, isNotifying: true), .alreadyActive)
+    }
+
+    func testBackgroundHistoryBudgetPolicyBoundaries() {
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 0))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 0))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 15))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 14.9))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .nan))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.canStartHistoryDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .infinity))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: true, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 0))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: true, backgroundTimeRemaining: 0))
+        XCTAssertFalse(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5.1))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: 5))
+        XCTAssertTrue(BackgroundHistoryBudgetPolicy.shouldAbortActiveDrain(isForeground: false, hasActiveBGProcessingTask: false, backgroundTimeRemaining: .nan))
+    }
+
+    func testBootAndFlashInitEventsDecodeWithoutChangingIncompleteHistoryOnIdleLink() throws {
+        let band = BandLink(restoreIdentifier: nil)
+        let incompleteBefore = band.hasIncompleteHistoryForContract
+        let events: [(UInt8, BandHardwareEvent)] = [(0x0F, .boot), (0x1C, .flashInitComplete)]
+        for (opcode, event) in events {
+            let packet = try XCTUnwrap(BandHardwareEventPacket.decode([0x30, 0x01, opcode, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            XCTAssertEqual(packet.event, event)
+            band.handleHardwareEventPacket(packet, innerType: BandPacket.hardwareEvent)
+        }
+        XCTAssertEqual(band.hasIncompleteHistoryForContract, incompleteBefore)
     }
 }

@@ -117,6 +117,7 @@ struct CaptureSummary: Codable, Equatable {
     /// Versioned research report; optional so older snapshots still decode.
     var stressEngineV3: StressEngineV3.Report? = nil
     var stressCalibration: Baseline? = nil
+    var incrementalHydrationSummary: DailyAnalysis.IncrementalArchiveSummary? = nil
     let skinTempMean: Double?
     let skinTempMin: Double?
     let skinTempMax: Double?
@@ -173,6 +174,7 @@ struct CaptureSummary: Codable, Equatable {
         previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current,
         priorDays: [DayMetrics] = [], liveRRRecords: [LiveRRRecord] = [],
         deferStressV2: Bool = false,
+        deferStressWindows: Bool = false,
         shouldContinue: () -> Bool = { true }
     ) -> CaptureSummary {
         guard !samples.isEmpty, shouldContinue() else { return .empty }
@@ -209,7 +211,9 @@ struct CaptureSummary: Codable, Equatable {
         let restingWindow = Hrv.restingHRV(ordered)
 
         guard shouldContinue() else { return .empty }
-        let periods = SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
+        let periods = analysisCache?.sleepPeriods(samples: ordered, calendar: sleepCalendar,
+            traceSink: sleepTraceSink, shouldContinue: shouldContinue).periods
+            ?? SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
         guard shouldContinue() else { return .empty }
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
                                             cache: analysisCache, progress: sleepProgress,
@@ -236,7 +240,7 @@ struct CaptureSummary: Codable, Equatable {
         )
         let sleepWindows = canonicalPeriods.map { (start: $0.startUnix, end: $0.endUnix) }
         let workoutWindows = sleepWindows + activities.map { (start: $0.startUnix, end: $0.endUnix) }
-        let stressSeries = StressWindows.series(
+        let stressSeries = deferStressWindows ? [] : StressWindows.series(
             samples: ordered, baseline: awakeBaseline, excluded: sleepWindows
         )
         // Stress Engine V2: hybrid HRV + HR estimator alongside the protected
@@ -281,10 +285,10 @@ struct CaptureSummary: Codable, Equatable {
             sleepStaging: staging,
             sleepSessions: sessions,
             activities: activities,
-            awakeStress: StressWindows.share(
+            awakeStress: deferStressWindows ? nil : StressWindows.share(
                 samples: ordered, baseline: awakeBaseline, excluded: sleepWindows
             ),
-            outsideWorkoutStress: StressWindows.share(
+            outsideWorkoutStress: deferStressWindows ? nil : StressWindows.share(
                 samples: ordered, baseline: awakeBaseline, excluded: workoutWindows
             ),
             stressSeries: stressSeries.isEmpty ? nil : stressSeries,
@@ -362,6 +366,50 @@ enum DailyAnalysis {
         return ordered[first..<last]
     }
 
+    /// Chronological union of the exact day and all related night intervals.
+    /// Inclusive endpoints and replayed seconds match the old filter exactly.
+    /// ArraySlice shares the original backing buffer; no raw row is copied.
+    static func dayCheckpointSlices(in ordered: [V18Sample], first: Int, last: Int,
+                                    periods: [SleepPeriod]) -> [ArraySlice<V18Sample>] {
+        var intervals: [(start: Int, end: Int)] = [(first, last)]
+        intervals.append(contentsOf: periods.map { ($0.startUnix, $0.endUnix) })
+        intervals = intervals.filter { $0.start <= $0.end }.sorted {
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.end < $1.end
+        }
+        var merged: [(start: Int, end: Int)] = []
+        for interval in intervals {
+            if let previous = merged.last, interval.start <= previous.end {
+                merged[merged.count - 1].end = max(previous.end, interval.end)
+            } else {
+                merged.append(interval)
+            }
+        }
+        return merged.map { rows(in: ordered, from: $0.start, through: $0.end) }
+    }
+
+    /// Same validity, first-valid-per-second policy, accumulation order and
+    /// inclusive range as IncrementalEnmoAccumulator. Only the requested
+    /// interval is visited; no archive-wide timestamps/value/prefix arrays.
+    static func checkpointEnmoSummary(in ordered: [V18Sample], from start: Int,
+                                      through end: Int) -> (count: Int, meanEnmoG: Double?, immobileFraction: Double?) {
+        let threshold = IncrementalEnmoAccumulator().immobileThresholdG
+        var latest: Int?
+        var count = 0
+        var sum = 0.0
+        var still = 0
+        for row in rows(in: ordered, from: start, through: end) {
+            guard let accel = row.dynamicAccelG, accel.isFinite, accel >= 0 else { continue }
+            if let latest, row.unix <= latest { continue }
+            latest = row.unix
+            count += 1
+            sum += accel
+            if accel <= threshold { still += 1 }
+        }
+        guard count > 0 else { return (0, nil, nil) }
+        return (count, sum / Double(count), Double(still) / Double(count))
+    }
+
     /// Recovery may be read while a refreshed session is published and its
     /// daily metrics are still pending. A same-day row can describe old bounds.
     static func recoveryDay(for session: SleepSession, in days: [DayMetrics],
@@ -415,7 +463,8 @@ enum DailyAnalysis {
         analysisCache: HistoryAnalysisCache? = nil,
         shouldContinue: () -> Bool = { true },
         diagnostic: ((String, String, Int) -> Void)? = nil,
-        progress: ((Int, Int, Bool) -> Void)? = nil
+        progress: ((Int, Int, Bool) -> Void)? = nil,
+        checkpointObserver: ((HistoryAnalysisCache.DailyIncrementalCheckpoint, Bool) -> Void)? = nil
     ) -> [DayMetrics] {
         let ordered = CaptureSummary.chronological(samples)
         guard !ordered.isEmpty, shouldContinue() else { return [] }
@@ -467,7 +516,8 @@ enum DailyAnalysis {
                 stageStart = now
             }
             mark("begin")
-            let daySamples = byDay[key, default: []].flatMap { ordered[$0] }
+            // Cache hits do not need a materialized day's samples.
+            let dayRanges = byDay[key, default: []]
             let dayPeriods = periods.filter {
                 let end = Date(timeIntervalSince1970: TimeInterval($0.endUnix))
                 return JournalStore.dayKey(for: end, calendar: calendar) == key
@@ -477,11 +527,16 @@ enum DailyAnalysis {
                 // 3: PR #543 last-valid-beat continuity; 4: restrict empty-RR bridging
                 // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
                 // 5: persist the exact-night estimator result in the daily checkpoint.
-                var respirationRecipe: Int = 5
+                // 6: PR #594 corroborated long-night RSA consensus; retry cached refusals.
+                var respirationRecipe: Int = 6
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
-                var strainRecipe: Int = 2
+                // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
+                // Preserve the established reliable-night / quiet-awake Strain anchor gate.
+                var strainRecipe: Int = 3
                 var temperaturePersistenceRecipe: Int = 1
+                // Invalidate broken/zero-hour/truncated sleep checkpoints for safe historical repair.
+                var sleepRepairRecipe: Int = 1
                 let key: String
                 let sex: Sex
                 let maxHR: Double?
@@ -493,32 +548,59 @@ enum DailyAnalysis {
             }
             // A night ending today can begin yesterday. Include its earlier
             // packets and every canonical bound that excludes today's awake load.
-            let first = daySamples.first?.unix ?? dayPeriods.first?.startUnix ?? 0
-            let last = daySamples.last?.unix ?? dayPeriods.last?.endUnix ?? first
+            let first = dayRanges.first.map { ordered[$0.lowerBound].unix }
+                ?? dayPeriods.first?.startUnix ?? 0
+            let last = dayRanges.last.map { ordered[$0.upperBound - 1].unix }
+                ?? dayPeriods.last?.endUnix ?? first
             let related = sleepSessions.filter { session in
                 (session.startUnix <= last && first < session.endUnix)
                     || dayPeriods.contains { $0.startUnix == session.startUnix && $0.endUnix == session.endUnix - 1 }
             }
             let ticket = analysisCache.flatMap { cache in
-                let lower = min(first, dayPeriods.map(\.startUnix).min() ?? first)
-                let upper = max(last, dayPeriods.map(\.endUnix).max() ?? last)
-                let inputs = rows(in: ordered, from: lower, through: upper).filter { row in
-                    (first <= row.unix && row.unix <= last)
-                        || dayPeriods.contains { $0.startUnix <= row.unix && row.unix <= $0.endUnix }
-                }
+                let slices = dayCheckpointSlices(in: ordered, first: first, last: last, periods: dayPeriods)
                 let context = DayContext(key: key, sex: sex, maxHR: maxHR,
                                          calendar: String(describing: calendar.identifier),
                                          zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 2,
                                          excludedSleepIDs: related.map(\.lifecycleID).filter { excluded.contains($0) }.sorted())
-                return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), samples: inputs, context: context)
+                return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), sampleSlices: slices,
+                                    context: context, shouldContinue: shouldContinue)
             }
+            guard shouldContinue() else { break }
+            // Both values have the same dependency context and raw rows.
+            // Reuse the fingerprint, not the value or its storage namespace.
+            let incrementalTicket = analysisCache?.pairedTicket(from: ticket, key: HistoryAnalysisCache.incrementalDailyKey(key))
             if let saved = analysisCache?.load(DayMetrics.self, ticket: ticket) {
+                if let incrementalTicket,
+                   let reusedCheckpoint = analysisCache?.load(HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket) {
+                    checkpointObserver?(reusedCheckpoint, true)
+                } else if incrementalTicket != nil || checkpointObserver != nil {
+                    let daySamples = dayRanges.flatMap { ordered[$0] }
+                    let enmo = daySamples.isEmpty ? (0, nil, nil) : checkpointEnmoSummary(in: ordered, from: first, through: last)
+                    let daySleep = scoredSessions.filter {
+                        JournalStore.dayKey(
+                            for: Date(timeIntervalSince1970: TimeInterval($0.endUnix - 1)),
+                            calendar: calendar
+                        ) == key
+                    }
+                    let sleepRows = primaryNight(daySleep).map {
+                        Array(rows(in: ordered, from: $0.startUnix, through: $0.endUnix - 1))
+                    } ?? []
+                    let checkpoint = Self.buildIncrementalCheckpoint(
+                        key: key, daySamples: daySamples, sleepRows: sleepRows,
+                        relatedSessions: related, enmoSummary: enmo
+                    )
+                    if let incrementalTicket {
+                        analysisCache?.save(checkpoint, ticket: incrementalTicket)
+                    }
+                    checkpointObserver?(checkpoint, false)
+                }
                 mark("cache hit")
                 result.append(saved)
                 progress?(result.count, byDay.count, true)
                 continue
             }
             mark("cache miss; starting nightly biometrics")
+            let daySamples = dayRanges.flatMap { ordered[$0] }
             let daySleep = scoredSessions.filter {
                 JournalStore.dayKey(
                     for: Date(timeIntervalSince1970: TimeInterval($0.endUnix - 1)),
@@ -565,8 +647,8 @@ enum DailyAnalysis {
             mark("awake HRV; starting awake RHR")
             let awakeResting = Hrv.restingHeartRate(awakeDaySamples, windowS: 300)
             mark("awake RHR")
-            // Prefer verified overnight RHR when a complete reliable sleep exists;
-            // fall back to quiet-awake resting HR when no reliable sleep is present.
+            // Incomplete sleep RHR may calibrate zones, but Strain requires
+            // reliable overnight RHR or an independently observed quiet-awake reference.
             let strainResting = (sleepReliable ? resting : nil) ?? awakeResting
             var strain: Double?
             var zoneSeconds: [Int]?
@@ -615,7 +697,20 @@ enum DailyAnalysis {
                 )
             )
             mark("daily metrics; saving checkpoint")
-            if let day = result.last { analysisCache?.save(day, ticket: ticket) }
+            if let day = result.last {
+                analysisCache?.save(day, ticket: ticket)
+                if incrementalTicket != nil || checkpointObserver != nil {
+                    let enmo = daySamples.isEmpty ? (0, nil, nil) : checkpointEnmoSummary(in: ordered, from: first, through: last)
+                    let checkpoint = Self.buildIncrementalCheckpoint(
+                        key: key, daySamples: daySamples, sleepRows: primaryRows,
+                        relatedSessions: related, enmoSummary: enmo
+                    )
+                    if let incrementalTicket {
+                        analysisCache?.save(checkpoint, ticket: incrementalTicket)
+                    }
+                    checkpointObserver?(checkpoint, false)
+                }
+            }
             mark("checkpoint complete")
             progress?(result.count, byDay.count, false)
         }
@@ -636,7 +731,8 @@ enum DailyAnalysis {
     static func mergeDay(previous: DayMetrics, fresh: DayMetrics, replacesSleep: Bool,
                          oxygenCoverageIsComplete: Bool = false,
                          temperatureCoverageIsComplete: Bool = false,
-                         respiratoryCoverageIsComplete: Bool = false) -> DayMetrics {
+                         respiratoryCoverageIsComplete: Bool = false,
+                         canonicalStrainIsAuthoritative: Bool = false) -> DayMetrics {
         let sameSession: Bool = {
             guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else { return false }
             return start == fresh.sleepStartUnix && end == fresh.sleepEndUnix
@@ -691,15 +787,22 @@ enum DailyAnalysis {
             // Corrected sleep bounds own all three temperature fields.
             useFreshTemperature = replacesSleep
         }
-        let oxygenCandidate: Double?
-        if sameSession {
-            oxygenCandidate = oxygenCoverageIsComplete ? fresh.qualifiedOxygenCandidate
-                : previous.qualifiedOxygenCandidate ?? fresh.qualifiedOxygenCandidate
-        } else {
-            oxygenCandidate = replacesSleep ? fresh.qualifiedOxygenCandidate : previous.qualifiedOxygenCandidate
-        }
+        let oxygenCandidate: (pct: Double, recipe: String)? = {
+            func qualifiedTuple(_ row: DayMetrics) -> (pct: Double, recipe: String)? {
+                guard let pct = row.qualifiedOxygenCandidate,
+                      let recipe = row.oxygenCandidateRecipe else { return nil }
+                return (pct, recipe)
+            }
+            if sameSession {
+                return oxygenCoverageIsComplete ? qualifiedTuple(fresh)
+                    : (qualifiedTuple(previous) ?? qualifiedTuple(fresh))
+            }
+            return replacesSleep ? qualifiedTuple(fresh) : qualifiedTuple(previous)
+        }()
         // Protect full-day Strain and HR zones against rolling 72h window edge tails
         // (e.g. a 50-minute bedtime tail must never overwrite a 16-hour day's strain to 0.0).
+        let previousHasCoverageWindow = previous.zoneCoverageStartUnix != nil
+            && (previous.zoneCoverageEndUnix ?? Int.min) > (previous.zoneCoverageStartUnix ?? Int.max)
         let freshPreservesDaytimeCoverage: Bool = {
             guard let previousStart = previous.zoneCoverageStartUnix,
                   let previousEnd = previous.zoneCoverageEndUnix, previousEnd > previousStart else {
@@ -718,8 +821,22 @@ enum DailyAnalysis {
             }
             return true
         }()
+        let validPreviousStrain = previous.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
         let validFreshStrain = fresh.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
-        let mergedStrain = (freshPreservesDaytimeCoverage ? validFreshStrain : nil) ?? previous.strain ?? validFreshStrain
+        let mergedStrain: Double?
+        if canonicalStrainIsAuthoritative || (previousHasCoverageWindow && freshPreservesDaytimeCoverage) {
+            // Authoritative canonical or full-day superset recomputation may update daily strain (up or down).
+            mergedStrain = validFreshStrain ?? validPreviousStrain
+        } else {
+            // Legacy row without coverage bounds or partial sync / edge tail:
+            // enforce cumulative strain monotonicity so a truncated sync never erases strain.
+            switch (validPreviousStrain, validFreshStrain) {
+            case let (old?, new?): mergedStrain = max(old, new)
+            case let (old?, nil): mergedStrain = old
+            case let (nil, new?): mergedStrain = new
+            case (nil, nil): mergedStrain = nil
+            }
+        }
         let useFreshZones = fresh.zoneSeconds != nil && (freshPreservesDaytimeCoverage || previous.zoneSeconds == nil)
         var merged = DayMetrics(
                 dateKey: fresh.dateKey,
@@ -749,31 +866,169 @@ enum DailyAnalysis {
                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
-                oxygenCandidatePct: oxygenCandidate,
-                oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
-                zoneCoverageStartUnix: useFreshZones ? fresh.zoneCoverageStartUnix : previous.zoneCoverageStartUnix,
-                zoneCoverageEndUnix: useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix
+                oxygenCandidatePct: oxygenCandidate?.pct,
+                oxygenCandidateRecipe: oxygenCandidate?.recipe,
+                zoneCoverageStartUnix: canonicalStrainIsAuthoritative
+                    ? (fresh.zoneCoverageStartUnix ?? previous.zoneCoverageStartUnix)
+                    : (useFreshZones ? fresh.zoneCoverageStartUnix : previous.zoneCoverageStartUnix),
+                zoneCoverageEndUnix: canonicalStrainIsAuthoritative
+                    ? (fresh.zoneCoverageEndUnix ?? previous.zoneCoverageEndUnix)
+                    : (useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix)
             )
         merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
         return merged
     }
 
-    /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
-    static func awakeBaseline(from days: [DayMetrics], before dateKey: String? = nil) -> Baseline? {
-        // Never let the day being scored or duplicated dates build its norm.
+    struct IncrementalArchiveSummary: Codable, Equatable {
+        let dayCount: Int
+        let checkpointReusedCount: Int
+        let checkpointBuiltCount: Int
+        let sampleCount: Int
+        let totalSleepBeats: Int
+        let pooledSleepPairs: Int
+        let pooledRMSSDMS: Double?
+        let pooledHRMoments: RunningMoments
+        let enmoSampleCount: Int
+        let meanEnmoG: Double?
+        let immobileFraction: Double?
+    }
+
+    static func summarizeIncrementalCheckpoints(
+        _ checkpoints: [HistoryAnalysisCache.DailyIncrementalCheckpoint],
+        reusedCount: Int = 0,
+        builtCount: Int = 0
+    ) -> IncrementalArchiveSummary {
+        var hrMoments = RunningMoments()
+        var totalSamples = 0
+        var totalBeats = 0
+        var totalPairs = 0
+        var sumSqDiffs = 0.0
+        var enmoCount = 0
+        var enmoWeightedSum = 0.0
+        var immobileWeightedSum = 0.0
+        var immobileCount = 0
+
+        for cp in checkpoints {
+            totalSamples += cp.sampleCount
+            hrMoments.merge(cp.hrMoments)
+            totalBeats += cp.nightlyHRV.beats
+            totalPairs += cp.nightlyHRV.pairs
+            if cp.nightlyHRV.pairs > 0, let rmssd = cp.nightlyHRV.rmssdMS, rmssd.isFinite {
+                sumSqDiffs += rmssd * rmssd * Double(cp.nightlyHRV.pairs)
+            }
+            if cp.enmoSampleCount > 0 {
+                if let meanEnmo = cp.enmoMeanG, meanEnmo.isFinite {
+                    enmoWeightedSum += meanEnmo * Double(cp.enmoSampleCount)
+                    enmoCount += cp.enmoSampleCount
+                }
+                if let immobile = cp.immobileFraction, immobile.isFinite {
+                    immobileWeightedSum += immobile * Double(cp.enmoSampleCount)
+                    immobileCount += cp.enmoSampleCount
+                }
+            }
+        }
+        let pooledRMSSD: Double? = totalPairs > 0 ? sqrt(sumSqDiffs / Double(totalPairs)) : nil
+        return IncrementalArchiveSummary(
+            dayCount: checkpoints.count,
+            checkpointReusedCount: reusedCount,
+            checkpointBuiltCount: builtCount,
+            sampleCount: totalSamples,
+            totalSleepBeats: totalBeats,
+            pooledSleepPairs: totalPairs,
+            pooledRMSSDMS: pooledRMSSD,
+            pooledHRMoments: hrMoments,
+            enmoSampleCount: enmoCount,
+            meanEnmoG: enmoCount > 0 ? (enmoWeightedSum / Double(enmoCount)) : nil,
+            immobileFraction: immobileCount > 0 ? (immobileWeightedSum / Double(immobileCount)) : nil
+        )
+    }
+
+    private static func buildIncrementalCheckpoint(
+        key: String,
+        daySamples: [V18Sample],
+        sleepRows: [V18Sample],
+        relatedSessions: [SleepSession],
+        enmoSummary: (count: Int, meanEnmoG: Double?, immobileFraction: Double?)
+    ) -> HistoryAnalysisCache.DailyIncrementalCheckpoint {
+        var hrvAcc = IncrementalHrvAccumulator()
+        var beatTimeMS = 0.0
+        var lastSecond = Int.min
+        for sample in sleepRows where sample.wearing && (35...220).contains(sample.heartRate) {
+            let sampleBaseMS = Double(sample.unix) * 1000.0
+            if sample.unix > lastSecond {
+                beatTimeMS = max(beatTimeMS, sampleBaseMS)
+                lastSecond = sample.unix
+            }
+            for rr in sample.rrIntervalsMS where (300...2000).contains(rr) {
+                beatTimeMS += Double(rr)
+                hrvAcc.append(nnMS: Double(rr), beatTimeMS: beatTimeMS)
+            }
+        }
+        var hrMoments = RunningMoments()
+        for sample in daySamples where sample.wearing && (35...220).contains(sample.heartRate) {
+            hrMoments.add(Double(sample.heartRate))
+        }
+        let dependencies = relatedSessions.map {
+            "\($0.lifecycleID):\($0.startUnix)-\($0.endUnix)"
+        }.sorted()
+        return HistoryAnalysisCache.DailyIncrementalCheckpoint(
+            dateKey: key,
+            sampleCount: daySamples.count,
+            firstUnix: daySamples.first?.unix,
+            lastUnix: daySamples.last?.unix,
+            sleepDependencies: dependencies,
+            nightlyHRV: hrvAcc.summary(),
+            enmoSampleCount: enmoSummary.count,
+            enmoMeanG: enmoSummary.meanEnmoG,
+            immobileFraction: enmoSummary.immobileFraction,
+            hrMoments: hrMoments
+        )
+    }
+
+    /// Sliding-window O(1)-update rolling awake baselines built via `RunningMoments`
+    /// (`add`/`remove`) across `windowDays`, matching `Baseline.fromDaily` within `1e-10`.
+    static func rollingAwakeBaselines(
+        from days: [DayMetrics],
+        before dateKey: String? = nil,
+        windowDays: Int = rollingBaselineDays
+    ) -> [(dateKey: String, baseline: Baseline)] {
         let groups = Dictionary(grouping: days.filter { day in
             dateKey.map { day.dateKey < $0 } ?? true
         }, by: \.dateKey)
-        let distinct = groups.keys.sorted().compactMap { key -> DayMetrics? in
-            guard let rows = groups[key], rows.count == 1 else { return nil }
-            return rows.first
-        }
-        let pairs = distinct.compactMap { day -> (Double, Double)? in
-            guard let ln = day.awakeLnRMSSD, ln.isFinite,
+        let eligible: [(dateKey: String, ln: Double, rhr: Double)] = groups.keys.sorted().compactMap { key in
+            guard let rows = groups[key], rows.count == 1, let day = rows.first,
+                  let ln = day.awakeLnRMSSD, ln.isFinite,
                   let rhr = day.awakeRestingHR, rhr.isFinite, rhr > 0 else { return nil }
-            return (ln, rhr)
-        }.suffix(rollingBaselineDays)
-        return Baseline.fromDaily(lnRMSSD: pairs.map { $0.0 }, rhr: pairs.map { $0.1 })
+            return (key, ln, rhr)
+        }
+        guard eligible.count >= 2 else { return [] }
+        let limit = max(2, windowDays)
+        var hrvMoments = RunningMoments()
+        var rhrMoments = RunningMoments()
+        var out: [(String, Baseline)] = []
+        for idx in eligible.indices {
+            hrvMoments.add(eligible[idx].ln)
+            rhrMoments.add(eligible[idx].rhr)
+            if idx >= limit {
+                let evicted = eligible[idx - limit]
+                hrvMoments.remove(evicted.ln)
+                rhrMoments.remove(evicted.rhr)
+            }
+            if hrvMoments.count >= 2,
+               let hMean = hrvMoments.mean, let hSD = hrvMoments.sampleSD,
+               let rMean = rhrMoments.mean, let rSD = rhrMoments.sampleSD {
+                out.append((
+                    eligible[idx].dateKey,
+                    Baseline(lnRMSSDMean: hMean, lnRMSSDSD: hSD, rhrMean: rMean, rhrSD: rSD, days: hrvMoments.count)
+                ))
+            }
+        }
+        return out
+    }
+
+    /// Sleep measurements cannot stand in for an awake-quiet stress baseline.
+    static func awakeBaseline(from days: [DayMetrics], before dateKey: String? = nil) -> Baseline? {
+        rollingAwakeBaselines(from: days, before: dateKey, windowDays: rollingBaselineDays).last?.baseline
     }
 
     /// Shared by Home and Health. Stage coverage is independent of a validated
@@ -788,7 +1043,8 @@ enum DailyAnalysis {
         return nil
     }
 
-    /// Rolling partial archives cannot replace a saved full night with its tail.
+    /// Rolling partial archives cannot replace a saved full night with its tail
+    /// or overwrite a reliable night with an incomplete/zero-hour record.
     /// Explicit user edits may change the bounds even when old raw data has expired.
     static func replacesSleep(
         previous: DayMetrics, fresh: DayMetrics, coverageStart: Int?, coverageEnd: Int?,
@@ -799,19 +1055,487 @@ enum DailyAnalysis {
         guard fresh.sleepDurationReliable != nil else { return false }
         if isEdited && fresh.sleepStartUnix != nil { return true }
         if previousIsEdited && !isEdited { return false }
-        if upgradeReconcile,
-           let freshStart = fresh.sleepStartUnix,
-           let freshEnd = fresh.sleepEndUnix,
-           let first = coverageStart,
-           let last = coverageEnd,
-           first <= freshStart && freshEnd <= last {
+
+        let previousReliableFull = previous.sleepDurationReliable == true && previous.sleepHours > 0
+        let freshReliable = fresh.sleepDurationReliable == true && fresh.sleepHours > 0
+
+        let freshCovered: Bool = {
+            guard let freshStart = fresh.sleepStartUnix,
+                  let freshEnd = fresh.sleepEndUnix,
+                  let first = coverageStart,
+                  let last = coverageEnd else { return false }
+            return first <= freshStart && freshEnd <= last
+        }()
+
+        let previousCovered: Bool = {
+            guard let start = previous.sleepStartUnix,
+                  let end = previous.sleepEndUnix,
+                  let first = coverageStart,
+                  let last = coverageEnd else { return false }
+            return first <= start && end <= last
+        }()
+
+        // Preserve the established fully covered awake-day reconciliation contract.
+        // A bounded but unreliable sleep candidate is not evidence of an empty night.
+        if previousReliableFull && !freshReliable {
+            return previousCovered && fresh.state == "awake" && fresh.sleepHours == 0
+                && fresh.sleepDurationReliable == false
+                && fresh.sleepStartUnix == nil && fresh.sleepEndUnix == nil
+        }
+
+        // Safe historical repair: a complete, archive-covered night may repair a
+        // previously broken/zero-hour row (e.g. 2026-12-04) or a short non-edited
+        // truncated fragment (< 2.5h, e.g. 2026-11-28 / 2026-12-03) when the
+        // fresh night is at least 3h and at least 2x longer.
+        if freshReliable && freshCovered {
+            // Legacy and unreliable rows may still hold a full night. A shorter
+            // fresh night may not replace one whose window it cannot see.
+            let previousBroken = !previousReliableFull
+                && (previousCovered || fresh.sleepHours >= previous.sleepHours)
+            let previousTruncatedFragment = previous.sleepHours < 2.5
+                && fresh.sleepHours >= max(3.0, previous.sleepHours * 2.0)
+            if previousBroken || previousTruncatedFragment {
+                return true
+            }
+        }
+
+        // Guard against replacing a reliable >= 3h overnight sleep with a short
+        // < 2.5h evening/morning fragment unless the archive provably covered
+        // the entire previous sleep window (preventing rolling-window truncation).
+        if previous.sleepHours >= 3.0 && fresh.sleepHours < 2.5 {
+            return previousCovered
+        }
+
+        if upgradeReconcile && freshCovered {
             return true
         }
-        guard let start = previous.sleepStartUnix, let end = previous.sleepEndUnix else {
+        guard previous.sleepStartUnix != nil, previous.sleepEndUnix != nil else {
             return fresh.sleepStartUnix != nil
         }
-        guard let first = coverageStart, let last = coverageEnd else { return false }
-        return first <= start && end <= last
+        return previousCovered
+    }
+
+    /// Returns true when `previous` and `fresh` represent disjoint or non-superset
+    /// daytime windows where `max(previous, fresh)` is only a non-destructive floor
+    /// and true cumulative strain requires recomputation over canonical deduplicated
+    /// raw history (`canonicalDayStrain`).
+    static func requiresCanonicalStrainRecomputation(previous: DayMetrics, fresh: DayMetrics) -> Bool {
+        guard let prevStart = previous.zoneCoverageStartUnix,
+              let prevEnd = previous.zoneCoverageEndUnix, prevEnd > prevStart else {
+            return previous.strain != nil && fresh.strain != nil
+        }
+        guard let freshStart = fresh.zoneCoverageStartUnix,
+              let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart else {
+            return true
+        }
+        return !(freshStart <= prevStart && freshEnd >= prevEnd)
+    }
+
+    /// Accumulate daily strain across arbitrarily fragmented/disjoint partial syncs
+    /// by deduplicating raw history by second and excluding canonical sleep windows.
+    /// Duplicate packets never double-count; disjoint morning + afternoon windows
+    /// combine additively on the raw intensity integral before lookup scaling.
+    static func canonicalDayStrain(
+        from rawSamples: [V18Sample],
+        excludingSleep periods: [SleepPeriod],
+        restingHR: Double,
+        maxHR: Double
+    ) -> Double? {
+        guard restingHR.isFinite, maxHR.isFinite, restingHR > 0, maxHR > restingHR else { return nil }
+        let ordered = CaptureSummary.chronological(rawSamples)
+        var dedupByUnix: [Int: V18Sample] = [:]
+        dedupByUnix.reserveCapacity(ordered.count)
+        for sample in ordered where dedupByUnix[sample.unix] == nil {
+            dedupByUnix[sample.unix] = sample
+        }
+        let awake = dedupByUnix.values
+            .sorted { $0.unix < $1.unix }
+            .filter { sample in
+                !periods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+            }
+        guard !awake.isEmpty else { return nil }
+        return WhoopDerivedStrain.score(awake, restingHR: restingHR, maxHR: maxHR)
+    }
+
+    struct CanonicalStrainReconciliationResult {
+        let days: [DayMetrics]
+        let authoritativeKeys: Set<String>
+    }
+
+    struct HistoricalSleepRepairResult {
+        let days: [DayMetrics]
+        let sessions: [SleepSession]
+    }
+
+    private struct CanonicalStrainCheckpointContext: Codable {
+        var recipe: Int = 1
+        let dateKey: String
+        let restingHR: Double
+        let maxHR: Double
+        let sleepSpans: [NightSpan]
+        let previousCoverageStart: Int?
+        let previousCoverageEnd: Int?
+        let previousZoneSecondsSum: Int?
+        let freshCoverageStart: Int?
+        let freshCoverageEnd: Int?
+    }
+
+    private struct CanonicalStrainCheckpointPayload: Codable {
+        let strain: Double
+        let zoneCoverageStartUnix: Int
+        let zoneCoverageEndUnix: Int
+        let isAuthoritative: Bool
+    }
+
+    private struct HistoricalSleepRepairCheckpointContext: Codable {
+        var sleepRepairRecipe: Int = 1
+        let dateKey: String
+        let previous: DayMetrics
+        let sex: Sex
+        let maxHR: Double?
+        let calendar: String
+        let zone: String
+    }
+
+    private struct HistoricalSleepRepairCheckpointPayload: Codable {
+        let day: DayMetrics?
+        let session: SleepSession?
+    }
+
+    /// Proves dense archive wearing/HR coverage across `[startUnix, endUnix]` before
+    /// replacing historical sleep so endpoint-only or gapped archives never overwrite
+    /// prior nights.
+    static func hasArchiveSleepCoverage(
+        in samples: [V18Sample],
+        from startUnix: Int,
+        through endUnix: Int,
+        minimumCoverageRatio: Double = 0.85,
+        maxInteriorGapSeconds: Int = 1800
+    ) -> Bool {
+        guard endUnix >= startUnix else { return false }
+        let span = endUnix - startUnix + 1
+        guard span >= SleepDetect.minSleepS else { return false }
+        var sortedUnix = Array(Set(samples.lazy
+            .filter { $0.unix >= startUnix && $0.unix <= endUnix && $0.wearing && (35...220).contains($0.heartRate) }
+            .map(\.unix)))
+        sortedUnix.sort()
+        guard let first = sortedUnix.first, let last = sortedUnix.last else { return false }
+        guard first - startUnix <= 600, endUnix - last <= 600 else { return false }
+        guard Double(sortedUnix.count) / Double(span) >= minimumCoverageRatio else { return false }
+        var previous = first
+        for unix in sortedUnix.dropFirst() {
+            if unix - previous - 1 > maxInteriorGapSeconds { return false }
+            previous = unix
+        }
+        return true
+    }
+
+    private static func hasArchiveDaytimeStrainCoverage(
+        rawOrdered: [V18Sample],
+        previous: DayMetrics,
+        fresh: DayMetrics,
+        canonicalStrain: Double
+    ) -> Bool {
+        guard let rawFirst = rawOrdered.first?.unix,
+              let rawLast = rawOrdered.last?.unix else { return false }
+        let uniqueWorn = Set(rawOrdered.lazy.filter {
+            $0.wearing && (35...220).contains($0.heartRate)
+        }.map(\.unix)).count
+        guard uniqueWorn >= 300 else { return false }
+
+        let isDownwardCorrection = previous.strain.map {
+            $0.isFinite && (0...21).contains($0) && canonicalStrain < $0
+        } ?? false
+
+        if let prevStart = previous.zoneCoverageStartUnix,
+           let prevEnd = previous.zoneCoverageEndUnix, prevEnd > prevStart {
+            guard rawFirst <= prevStart, rawLast + 1 >= prevEnd else { return false }
+            if let freshStart = fresh.zoneCoverageStartUnix,
+               let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart {
+                guard rawFirst <= freshStart, rawLast + 1 >= freshEnd else { return false }
+            }
+            if let oldZones = previous.zoneSeconds {
+                let oldSum = oldZones.reduce(0, +)
+                if oldSum > 0, uniqueWorn < oldSum { return false }
+            }
+            return true
+        }
+
+        if let freshStart = fresh.zoneCoverageStartUnix,
+           let freshEnd = fresh.zoneCoverageEndUnix, freshEnd > freshStart {
+            guard rawFirst <= freshStart && rawLast + 1 >= freshEnd else { return false }
+        }
+        // When previous has no coverage bounds, require substantial full-day archive
+        // evidence (>= 12h of worn HR) before authorizing a downward reduction so
+        // partial history can never reduce valid existing Strain.
+        if isDownwardCorrection {
+            return uniqueWorn >= 12 * 3600
+        }
+        return true
+    }
+
+    /// Reconciles freshly computed daily rows against persisted `previousDays`.
+    /// When `requiresCanonicalStrainRecomputation` or repaired sleep changes apply,
+    /// loads canonical deduplicated raw samples for that calendar day, verifies
+    /// full daytime archive coverage, reuses durable `HistoryAnalysisCache` checkpoints
+    /// when unchanged, and returns both updated rows and authoritative day keys so
+    /// legitimate downward corrections survive `mergeDay`.
+    static func reconcileCanonicalStrain(
+        _ freshDays: [DayMetrics],
+        against previousDays: [DayMetrics],
+        sleepSessions: [SleepSession],
+        maxHR: Double?,
+        repairedSleepKeys: Set<String> = [],
+        calendar: Calendar = .current,
+        analysisCache: HistoryAnalysisCache? = nil,
+        loadSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> CanonicalStrainReconciliationResult {
+        guard let maxHR, maxHR.isFinite else {
+            return CanonicalStrainReconciliationResult(days: freshDays, authoritativeKeys: [])
+        }
+        let previousByKey = Dictionary(previousDays.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
+        let sleepPeriods = sleepSessions.map {
+            SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
+                        quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
+        }
+        let formatter = dayKeyFormatter(calendar: calendar)
+        var authoritativeKeys: Set<String> = []
+
+        let reconciled = freshDays.map { fresh -> DayMetrics in
+            guard let previous = previousByKey[fresh.dateKey] else { return fresh }
+            let needsRecompute = repairedSleepKeys.contains(fresh.dateKey)
+                || requiresCanonicalStrainRecomputation(previous: previous, fresh: fresh)
+            guard needsRecompute,
+                  let dayDate = formatter.date(from: fresh.dateKey),
+                  let interval = calendar.dateInterval(of: .day, for: dayDate) else {
+                return fresh
+            }
+            // Canonical archive recomputation must honor the same quality gate
+            // as DailyAnalysis.metrics, including on legacy/partial nights.
+            let rhr = (fresh.sleepDurationReliable == true ? fresh.restingHR : nil)
+                ?? fresh.awakeRestingHR
+                ?? (previous.sleepDurationReliable == true ? previous.restingHR : nil)
+                ?? previous.awakeRestingHR
+            guard let rhr, rhr.isFinite, rhr > 0, maxHR > rhr else { return fresh }
+            let dayStart = Int(interval.start.timeIntervalSince1970.rounded(.down))
+            let dayEnd = Int(interval.end.timeIntervalSince1970.rounded(.up)) - 1
+            guard dayEnd >= dayStart else { return fresh }
+            let rawOrdered = CaptureSummary.chronological(loadSamples(dayStart, dayEnd))
+            guard let rawFirst = rawOrdered.first?.unix, let rawLast = rawOrdered.last?.unix else {
+                return fresh
+            }
+            let overlappingSpans = sleepPeriods
+                .filter { $0.startUnix <= dayEnd && $0.endUnix >= dayStart }
+                .map { NightSpan(startUnix: $0.startUnix, endUnix: $0.endUnix + 1) }
+            let context = CanonicalStrainCheckpointContext(
+                dateKey: fresh.dateKey,
+                restingHR: rhr,
+                maxHR: maxHR,
+                sleepSpans: overlappingSpans,
+                previousCoverageStart: previous.zoneCoverageStartUnix,
+                previousCoverageEnd: previous.zoneCoverageEndUnix,
+                previousZoneSecondsSum: previous.zoneSeconds?.reduce(0, +),
+                freshCoverageStart: fresh.zoneCoverageStartUnix,
+                freshCoverageEnd: fresh.zoneCoverageEndUnix
+            )
+            let ticket = analysisCache?.ticket(key: "canonical-strain-v2:\(fresh.dateKey)", samples: rawOrdered, context: context)
+            if let cached = analysisCache?.load(CanonicalStrainCheckpointPayload.self, ticket: ticket) {
+                if cached.isAuthoritative {
+                    authoritativeKeys.insert(fresh.dateKey)
+                }
+                return fresh.withStrain(
+                    cached.strain,
+                    zoneCoverageStartUnix: cached.zoneCoverageStartUnix,
+                    zoneCoverageEndUnix: cached.zoneCoverageEndUnix
+                )
+            }
+            guard let canonical = canonicalDayStrain(
+                    from: rawOrdered,
+                    excludingSleep: sleepPeriods,
+                    restingHR: rhr,
+                    maxHR: maxHR
+                  ) else {
+                return fresh
+            }
+            let isAuthoritative = hasArchiveDaytimeStrainCoverage(
+                rawOrdered: rawOrdered, previous: previous, fresh: fresh, canonicalStrain: canonical
+            )
+            let resolvedStrain: Double
+            if isAuthoritative {
+                authoritativeKeys.insert(fresh.dateKey)
+                resolvedStrain = canonical
+            } else if let prevStrain = previous.strain, prevStrain.isFinite, (0...21).contains(prevStrain) {
+                resolvedStrain = max(prevStrain, canonical)
+            } else {
+                resolvedStrain = canonical
+            }
+            let payload = CanonicalStrainCheckpointPayload(
+                strain: resolvedStrain,
+                zoneCoverageStartUnix: rawFirst,
+                zoneCoverageEndUnix: rawLast + 1,
+                isAuthoritative: isAuthoritative
+            )
+            analysisCache?.save(payload, ticket: ticket)
+            return fresh.withStrain(
+                resolvedStrain,
+                zoneCoverageStartUnix: rawFirst,
+                zoneCoverageEndUnix: rawLast + 1
+            )
+        }
+        return CanonicalStrainReconciliationResult(days: reconciled, authoritativeKeys: authoritativeKeys)
+    }
+
+    static func reconcilingCanonicalStrain(
+        _ freshDays: [DayMetrics],
+        against previousDays: [DayMetrics],
+        sleepSessions: [SleepSession],
+        maxHR: Double?,
+        calendar: Calendar = .current,
+        loadSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> [DayMetrics] {
+        reconcileCanonicalStrain(
+            freshDays,
+            against: previousDays,
+            sleepSessions: sleepSessions,
+            maxHR: maxHR,
+            calendar: calendar,
+            loadSamples: loadSamples
+        ).days
+    }
+
+    /// Repairs broken (`sleepDurationReliable != true || sleepHours <= 0`) or
+    /// truncated non-edited (`sleepHours < 2.5`) historical `DayMetrics` rows that
+    /// fall outside the active 72-hour analysis window, proving dense archive coverage,
+    /// caching per-night decisions in `HistoryAnalysisCache`, and returning both
+    /// repaired `DayMetrics` and canonical `SleepSession`s.
+    /// Strictly preserves manually edited nights (`SleepCorrectionStore`).
+    static func reconcileHistoricalBrokenSleep(
+        _ previousDays: [DayMetrics],
+        excludingDateKeys activeKeys: Set<String>,
+        sleepCorrections: [String: [Int]],
+        sex: Sex,
+        maxHR: Double?,
+        calendar: Calendar = .current,
+        analysisCache: HistoryAnalysisCache? = nil,
+        loadSleepContextSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> HistoricalSleepRepairResult {
+        let formatter = dayKeyFormatter(calendar: calendar)
+        var repairedDays: [DayMetrics] = []
+        var repairedSessions: [SleepSession] = []
+        for previous in previousDays where !activeKeys.contains(previous.dateKey) {
+            // Chart-only imported rows are not band recordings; broken/zero-sleep rows
+            // (including legacy "awake" zero-hour rows) remain eligible for archive repair.
+            guard previous.state != "whoop-imported" else { continue }
+            let isBroken = previous.sleepDurationReliable != true || previous.sleepHours <= 0
+            let isTruncated = previous.state == "sleep" && previous.sleepHours < 2.5
+            guard isBroken || isTruncated else { continue }
+            if let start = previous.sleepStartUnix,
+               SleepCorrectionStore.times(for: SleepPeriod(startUnix: start, endUnix: previous.sleepEndUnix ?? start, quietFraction: 0, meanHR: 0, wakeEvents: 0), overrides: sleepCorrections) != nil {
+                continue
+            }
+            guard let dayDate = formatter.date(from: previous.dateKey),
+                  let interval = calendar.dateInterval(of: .day, for: dayDate) else { continue }
+            let queryStart = Int(interval.start.timeIntervalSince1970.rounded(.down)) - 12 * 3600
+            let queryEnd = Int(interval.end.timeIntervalSince1970.rounded(.up)) + 6 * 3600
+            let contextSamples = CaptureSummary.chronological(loadSleepContextSamples(queryStart, queryEnd))
+            guard !contextSamples.isEmpty else { continue }
+            // A detector may split around missing raw data and return a dense fragment.
+            // When the stored night has a substantive window, require archive evidence
+            // across that window too before allowing automatic historical replacement.
+            if let savedStart = previous.sleepStartUnix, let savedEnd = previous.sleepEndUnix,
+               savedEnd - savedStart + 1 >= SleepDetect.minSleepS,
+               !hasArchiveSleepCoverage(in: contextSamples, from: savedStart, through: savedEnd) {
+                continue
+            }
+
+            let repairContext = HistoricalSleepRepairCheckpointContext(
+                dateKey: previous.dateKey,
+                previous: previous,
+                sex: sex,
+                maxHR: maxHR,
+                calendar: String(describing: calendar.identifier),
+                zone: calendar.timeZone.identifier
+            )
+            let repairTicket = analysisCache?.ticket(
+                key: "historical-sleep-repair-v3:\(previous.dateKey)",
+                samples: contextSamples,
+                context: repairContext
+            )
+            if let cached = analysisCache?.load(HistoricalSleepRepairCheckpointPayload.self, ticket: repairTicket) {
+                if let cachedDay = cached.day, let cachedSession = cached.session {
+                    repairedDays.append(cachedDay)
+                    repairedSessions.append(cachedSession)
+                }
+                continue
+            }
+
+            let detected = SleepDetect.detect(contextSamples, calendar: calendar)
+            let sessions = SleepSession.makeAll(samples: contextSamples, periods: detected, overrides: sleepCorrections, calendar: calendar)
+            let days = metrics(from: contextSamples, sex: sex, maxHR: maxHR, calendar: calendar,
+                               sleepCorrections: sleepCorrections, analyzedSleepSessions: sessions,
+                               analysisCache: analysisCache)
+            let candidateDay = days.first(where: { $0.dateKey == previous.dateKey })
+            let candidateSession = candidateDay.flatMap { fresh in
+                sessions.first(where: {
+                    $0.isComplete && !$0.isEdited && $0.classification == .overnight
+                        && $0.startUnix == fresh.sleepStartUnix && $0.endUnix - 1 == fresh.sleepEndUnix
+                })
+            }
+            var repairedDay: DayMetrics? = nil
+            var repairedSession: SleepSession? = nil
+            if let fresh = candidateDay,
+               let canonicalSession = candidateSession,
+               let freshStart = fresh.sleepStartUnix,
+               let freshEnd = fresh.sleepEndUnix,
+               fresh.sleepDurationReliable == true,
+               fresh.sleepHours >= max(3.0, previous.sleepHours < 2.5 ? 2.0 * previous.sleepHours : previous.sleepHours),
+               hasArchiveSleepCoverage(in: contextSamples, from: freshStart, through: freshEnd) {
+                let firstUnix = contextSamples.first?.unix
+                let lastUnix = contextSamples.last?.unix
+                if replacesSleep(previous: previous, fresh: fresh, coverageStart: firstUnix, coverageEnd: lastUnix) {
+                    repairedDay = mergeDay(previous: previous, fresh: fresh, replacesSleep: true)
+                    repairedSession = canonicalSession
+                }
+            }
+            analysisCache?.save(
+                HistoricalSleepRepairCheckpointPayload(day: repairedDay, session: repairedSession),
+                ticket: repairTicket
+            )
+            if let repairedDay, let repairedSession {
+                repairedDays.append(repairedDay)
+                repairedSessions.append(repairedSession)
+            }
+        }
+        return HistoricalSleepRepairResult(days: repairedDays, sessions: repairedSessions)
+    }
+
+    static func reconcilingHistoricalBrokenSleep(
+        _ previousDays: [DayMetrics],
+        excludingDateKeys activeKeys: Set<String>,
+        sleepCorrections: [String: [Int]],
+        sex: Sex,
+        maxHR: Double?,
+        calendar: Calendar = .current,
+        loadSleepContextSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
+    ) -> [DayMetrics] {
+        reconcileHistoricalBrokenSleep(
+            previousDays,
+            excludingDateKeys: activeKeys,
+            sleepCorrections: sleepCorrections,
+            sex: sex,
+            maxHR: maxHR,
+            calendar: calendar,
+            loadSleepContextSamples: loadSleepContextSamples
+        ).days
+    }
+
+    private static func dayKeyFormatter(calendar: Calendar) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
     }
 
     /// Baseline from paired daily values. Days without both resting HR and

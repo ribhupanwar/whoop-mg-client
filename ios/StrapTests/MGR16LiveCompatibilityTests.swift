@@ -39,6 +39,28 @@ final class MGR16LiveCompatibilityTests: XCTestCase {
         }
     }
 
+    func testRawFlagsAndStateBitsAreIndependentOfSignedSample() throws {
+        var inner = r16(type: 43, count: 4)
+        inner[14] = 0xAF
+        for (i, flags) in [UInt8(0), 0x40, 0x80, 0xC0].enumerated() {
+            let start = 26 + 3 * i
+            // Preserve nonzero reserved bits in a constructed future-layout probe.
+            inner.replaceSubrange(start..<(start + 3), with: [flags | 0x17, 0xFF, 0xFF])
+        }
+        let decoded = try XCTUnwrap(MGRawECGPacket.decodeVerifiedInner(inner))
+        XCTAssertEqual(decoded.samples.map(\.code), [-1, -1, -1, -1])
+        XCTAssertEqual(decoded.samples.map(\.sampleFlag6Raw), [false, true, false, true])
+        XCTAssertEqual(decoded.samples.map(\.leadStateFlag7Raw), [false, false, true, true])
+        XCTAssertEqual(decoded.samples.map(\.reservedBitsRaw), [0x14, 0x14, 0x14, 0x14])
+        XCTAssertEqual(decoded.wireSignalShape, .flatline)
+        XCTAssertTrue(decoded.status.enteredStateOneBitRaw)
+        XCTAssertTrue(decoded.status.stateOneBitRaw)
+        XCTAssertTrue(decoded.status.oneToTwoTransitionBitRaw)
+        XCTAssertTrue(decoded.status.presenceBitRaw)
+        XCTAssertEqual(decoded.status.stateReservedBitsRaw, 0xA0)
+        XCTAssertNil(decoded.status.variabilityRaw)
+    }
+
     func testIdlePreStartR16HasZeroSamplesAndMustNotBeCountedAsActive() throws {
         let idle = r16(type: 43, count: 0, statusByte: 0x83)
         let packet = try XCTUnwrap(MGRawECGPacket.decodeVerifiedInner(idle))

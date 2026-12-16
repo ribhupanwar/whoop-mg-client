@@ -205,6 +205,8 @@ struct RawByteEvidence: Equatable, Codable {
         var framesSampled = 0
         // Optional so older exported layouts decode without these counters.
         var v18Relationships: V18RelationshipEvidence? = nil
+        // Optional for old exports. Reference writer, not connected firmware identity.
+        var v18FirmwareReference: V18FirmwareReferenceEvidence? = nil
 
         init(offsets: [Int]) {
             self.offsets = offsets
@@ -225,6 +227,8 @@ struct RawByteEvidence: Equatable, Codable {
             if inner.count == 112, inner[0] == 0x2F, inner[1] == 18 {
                 if v18Relationships == nil { v18Relationships = V18RelationshipEvidence() }
                 v18Relationships?.observe(inner)
+                if v18FirmwareReference == nil { v18FirmwareReference = V18FirmwareReferenceEvidence() }
+                v18FirmwareReference?.observe(inner)
             }
         }
     }
@@ -320,6 +324,14 @@ struct RawPipelineDiagnostics: Equatable, Codable {
 
     // Optional for backward compatibility with existing exported diagnostics.
     private(set) var byteEvidence: RawByteEvidence? = nil
+    // Separate bounded target ledger. Nil in older exported diagnostics
+    // means the observation schema was not available, not zero receipts.
+    private(set) var targetedWireCoverage: TargetedSensorWireCoverage? = nil
+    // Dedicated IMU count-layout hypotheses and phone receipt provenance.
+    // Missing in older exports; neither hypothesis proves sensor timing.
+    private(set) var dedicatedIMUWireEvidence: DedicatedIMUWireEvidence? = nil
+    // Exact R21 reference-writer comparison; nil in earlier exports.
+    private(set) var v21ReferenceWriterEvidence: V21ReferenceWriterEvidence? = nil
 
     private(set) var jsonlWrittenChunks = 0
     private(set) var jsonlWrittenFrames = 0
@@ -360,10 +372,85 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     private(set) var decodedByRoute: [String: Int] = [:]
     private(set) var rejectedByRoute: [String: Int] = [:]
 
+    // Connection-local observations only; optional preserves legacy exports.
+    // Do not merge live optical samples into historical respiratory bursts.
+    struct LiveOpticalEvidence: Equatable, Codable {
+        struct SlotCoverage: Equatable, Codable {
+            // Only frames observed with this diagnostic schema; legacy totals
+            // must not be interpreted as zero driven or dark slots.
+            var observedFrames = 0
+            var frames25Hz = 0
+            var cleanDrivenSlots = 0
+            var cleanDarkSlots = 0
+            var framesWithTwoDrivenBlocks = 0
+        }
+
+        struct PulseVerification: Equatable, Codable {
+            let attemptedWindows: Int
+            let acceptedWindows: Int
+            let lastAccepted: V20MultiChannelPulseEvidence.Candidate?
+
+            init(_ engine: V20MultiChannelPulseEvidence) {
+                attemptedWindows = engine.attemptedWindows
+                acceptedWindows = engine.acceptedWindows
+                lastAccepted = engine.lastAccepted
+            }
+        }
+
+        var quality = Gen5V20DrainQuality()
+        var cleanDriven25HzFrames = 0
+        var slotCoverage: SlotCoverage? = nil
+        var acquisitionReadiness: V20AcquisitionReadiness? = nil
+        var pulseVerification: PulseVerification? = nil
+    }
+    private(set) var liveOpticalEvidence: LiveOpticalEvidence? = nil
+    // A notification can produce several frames with loss in unknown order.
+    // Keep their observations, but never join pairs across that error batch.
+    private var liveOpticalReassemblyUncertain: Bool? = nil
+
+    private mutating func interruptLiveOpticalAcquisition() {
+        guard var evidence = liveOpticalEvidence, var readiness = evidence.acquisitionReadiness else { return }
+        readiness.interruptStream()
+        evidence.acquisitionReadiness = readiness
+        liveOpticalEvidence = evidence
+    }
+
+    mutating func recordLiveOptical(_ record: Gen5V20Record,
+                                    pulse: V20MultiChannelPulseEvidence? = nil) {
+        var evidence = liveOpticalEvidence ?? LiveOpticalEvidence()
+        evidence.quality.record(record)
+        let qualified = record.clean25HzCoverage
+        if qualified.drivenSlots > 0 { evidence.cleanDriven25HzFrames += 1 }
+        var coverage = evidence.slotCoverage ?? LiveOpticalEvidence.SlotCoverage()
+        coverage.observedFrames += 1
+        if record.sampleRateHz == 25 { coverage.frames25Hz += 1 }
+        coverage.cleanDrivenSlots += qualified.drivenSlots
+        coverage.cleanDarkSlots += qualified.darkSlots
+        if qualified.drivenBlocks >= 2 { coverage.framesWithTwoDrivenBlocks += 1 }
+        evidence.slotCoverage = coverage
+        var readiness = evidence.acquisitionReadiness ?? V20AcquisitionReadiness()
+        if liveOpticalReassemblyUncertain == true { readiness.interruptStream() }
+        readiness.record(record)
+        if liveOpticalReassemblyUncertain == true { readiness.interruptStream() }
+        evidence.acquisitionReadiness = readiness
+        if let pulse { evidence.pulseVerification = LiveOpticalEvidence.PulseVerification(pulse) }
+        liveOpticalEvidence = evidence
+        recordDecoded("type43_v20")
+    }
+
+    mutating func recordLiveOpticalInterruption(_ pulse: V20MultiChannelPulseEvidence) {
+        guard var evidence = liveOpticalEvidence else { return }
+        evidence.pulseVerification = LiveOpticalEvidence.PulseVerification(pulse)
+        liveOpticalEvidence = evidence
+    }
+
     private(set) var rawIMUStartRequested = false
     private(set) var rawIMUStartAcknowledged = false
     private(set) var rawIMUStartFailed = false
     private(set) var lastObservedRawIMUUnix: Int?
+    // Phone receipt time is not a band sample timestamp. Optional preserves
+    // compatibility with earlier diagnostic exports.
+    private(set) var lastDedicatedIMUReceiptUnix: Int? = nil
 
     init(
         sessionTag: String = "session-1",
@@ -430,6 +517,11 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         if badFramesDelta > 0 {
             reassemblyBadFramesByCharacteristic[charKey, default: 0] += badFramesDelta
         }
+        if charKey == "fd4b0005_data" {
+            let uncertain = droppedBytesDelta > 0 || badFramesDelta > 0
+            liveOpticalReassemblyUncertain = uncertain
+            if uncertain { interruptLiveOpticalAcquisition() }
+        }
     }
 
     mutating func recordParsedInner(characteristicUUID: String, inner: [UInt8], wroteJSONL: Bool) {
@@ -451,6 +543,16 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         parsedPayloadLengthCounts[inner.count, default: 0] += 1
         if byteEvidence == nil { byteEvidence = RawByteEvidence() }
         byteEvidence?.record(characteristic: charKey, inner: inner)
+        if targetedWireCoverage == nil { targetedWireCoverage = TargetedSensorWireCoverage() }
+        targetedWireCoverage?.record(characteristic: charKey, inner: inner, writerAccepted: wroteJSONL)
+        if inner.count > 1, inner[1] == 21, type == 0x2B || type == 0x2F {
+            if v21ReferenceWriterEvidence == nil { v21ReferenceWriterEvidence = V21ReferenceWriterEvidence() }
+            v21ReferenceWriterEvidence?.record(inner, writerAccepted: wroteJSONL)
+        }
+        if charKey == "fd4b0005_data", type == 51 || type == 52 {
+            if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
+            dedicatedIMUWireEvidence?.record(inner)
+        }
         if wroteJSONL {
             jsonlWrittenFrames += 1
         } else {
@@ -469,8 +571,24 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         }
     }
 
+    /// Dedicated IMU layout is only a candidate. Record arrival separately
+    /// from timestamps decoded from qualified band records.
+    mutating func recordDedicatedIMUCandidate(packetType: UInt8, receivedAtUnix: Int) {
+        guard packetType == 51 || packetType == 52 else { return }
+        if dedicatedIMUWireEvidence == nil { dedicatedIMUWireEvidence = DedicatedIMUWireEvidence() }
+        dedicatedIMUWireEvidence?.noteAccepted(packetType: packetType, receivedAtUnix: receivedAtUnix)
+        recordDecoded(packetType == 51 ? "type51_raw" : "type52_raw")
+        lastDedicatedIMUReceiptUnix = max(lastDedicatedIMUReceiptUnix ?? receivedAtUnix, receivedAtUnix)
+    }
+
+    /// Compatibility entry point for the same candidate receipt, counted once.
+    mutating func recordDedicatedIMUAccepted(packetType: UInt8, receivedAtUnix: Int) {
+        recordDedicatedIMUCandidate(packetType: packetType, receivedAtUnix: receivedAtUnix)
+    }
+
     mutating func recordRejected(_ reason: String) {
         rejectedByRoute[reason, default: 0] += 1
+        if reason == "type43_v20_invalid" { interruptLiveOpticalAcquisition() }
     }
 
     mutating func recordIMUStartRequested() {

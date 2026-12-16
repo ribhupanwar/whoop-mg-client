@@ -1,5 +1,35 @@
 import SwiftUI
 import UIKit
+
+/// Presentation only. The same resolved model supplies both title and artwork.
+/// A generic BLE name never overrides a serial-matched authenticated HELLO.
+enum DeviceBandAppearance: Equatable {
+    case mg, five, unknown
+
+    static func resolve(hello: Gen5HelloInfo?, serial: String?,
+                        hardware: String?, model: String?) -> Self {
+        if let hello, let serial, !serial.isEmpty, hello.serial == serial {
+            if hello.isMaverick { return .mg }
+            if hello.isWhoop5 { return .five }
+        }
+        let hardware = hardware?.uppercased() ?? ""
+        let model = model?.uppercased() ?? ""
+        if hardware == "WS50_R00" { return .mg }
+        if hardware == "WG50_R45" { return .five }
+        if model == "WHOOP MG" || model == "MG" { return .mg }
+        if model == "WHOOP 5.0" || model == "5.0" { return .five }
+        return .unknown
+    }
+
+    var title: String? {
+        switch self {
+        case .mg: return "WHOOP MG"
+        case .five: return "WHOOP 5.0"
+        case .unknown: return nil
+        }
+    }
+}
+
 struct DeviceSettingsView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -19,47 +49,34 @@ struct DeviceSettingsView: View {
     @State private var showDeviceInfo = false
 
     var body: some View {
-        Screen {
-            VStack(alignment: .leading, spacing: 18) {
-                deviceOverviewHeader
-                segmentedTabBar
-                    .padding(.top, 4)
+        // A screen-owned header avoids iOS 26/27 toolbar glass grouping and
+        // keeps the two controls symmetric on modal and pushed routes.
+        VStack(spacing: 0) {
+            deviceNavigationHeader
+            Screen(canvas: LinearGradient(colors: [.clear, .clear],
+                                          startPoint: .top, endPoint: .bottom)) {
+                VStack(alignment: .leading, spacing: 18) {
+                    deviceOverviewHeader
+                    segmentedTabBar
+                        .padding(.top, 4)
 
-                if selectedTab == .status {
-                    statusTabView
-                } else {
-                    advancedTabView
+                    if selectedTab == .status {
+                        statusTabView
+                    } else {
+                        advancedTabView
+                    }
                 }
             }
         }
-        .navigationTitle("DEVICE SETTINGS")
-        .navigationBarTitleDisplayMode(.inline)
+        .background(LinearGradient.appCanvas.ignoresSafeArea())
         .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(Color.appFG)
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Close device settings")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showDeviceInfo = true } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 23))
-                        .foregroundStyle(Color.appFG)
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Device information")
-            }
-        }
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showDeviceInfo) {
             NavigationStack {
                 Screen { advancedHardwareSection }
                     .navigationTitle("DEVICE INFORMATION")
                     .navigationBarTitleDisplayMode(.inline)
+                    .toolbar(.visible, for: .navigationBar)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("Done") { showDeviceInfo = false }
@@ -108,6 +125,42 @@ struct DeviceSettingsView: View {
         } message: {
             Text("This clears downloaded health history on this phone. Data stored on your WHOOP band will re-sync upon connection.")
         }
+    }
+
+    private var deviceNavigationHeader: some View {
+        HStack(spacing: 8) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close device settings")
+            .accessibilityIdentifier("deviceSettings.close")
+
+            Text("DEVICE SETTINGS")
+                .font(StrapTypography.body(15, weight: .bold))
+                .tracking(1.2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(maxWidth: .infinity)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("deviceSettings.title")
+
+            Button { showDeviceInfo = true } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 27, weight: .regular))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Device information")
+            .accessibilityIdentifier("deviceSettings.info")
+        }
+        .foregroundStyle(Color.appFG)
+        .padding(.horizontal, AppLayout.screenInset)
+        .padding(.vertical, 4)
     }
 
     private var deviceOverviewHeader: some View {
@@ -197,7 +250,7 @@ struct DeviceSettingsView: View {
                 (charging ? .appGood : ((reading.percent ?? 100) < 20 ? .appHigh :
                     ((reading.percent ?? 100) < 50 ? .appWarn : .appGood)))
             HStack(alignment: .center, spacing: 10) {
-                DeviceBandArtwork()
+                DeviceBandArtwork(appearance: deviceAppearance)
                     .aspectRatio(0.9, contentMode: .fit)
                     .frame(maxWidth: .infinity)
                     .accessibilityHidden(true)
@@ -214,7 +267,7 @@ struct DeviceSettingsView: View {
                         .foregroundStyle(Color.appFG)
                         .accessibilityLabel(reading.accessibilityText)
                         .accessibilityIdentifier("deviceSettings.heroBattery")
-                        Text(charging ? "CHARGING" : (reading.isCurrent ? "BATTERY" : (reading.percent == nil ? "UNAVAILABLE" : "LAST REPORTED")))
+                        Text(charging ? "CHARGING" : (reading.isCurrent ? (deviceAppearance.title ?? "BATTERY") : (reading.percent == nil ? "UNAVAILABLE" : "LAST REPORTED")))
                             .font(StrapTypography.body(10, weight: .bold))
                             .tracking(0.6)
                             .foregroundStyle(Color.appMuted)
@@ -298,19 +351,18 @@ struct DeviceSettingsView: View {
         return band.preferredBandName ?? "Your band"
     }
 
-    // Restrict model labels to explicit DIS identifiers observed in Gen5 captures.
-    // Otherwise retain the actual device name, including unknown models.
+    private var deviceAppearance: DeviceBandAppearance {
+        guard band.isConnected else { return .unknown }
+        return DeviceBandAppearance.resolve(
+            hello: band.hrBondConfirmed ? band.gen5HelloInfo : nil,
+            serial: band.serialNumber,
+            hardware: band.hardwareRevision,
+            model: band.modelNumber
+        )
+    }
+
     private var deviceDisplayName: String {
-        guard band.isConnected else { return deviceName }
-        let hardware = band.hardwareRevision?.uppercased() ?? ""
-        let model = band.modelNumber?.uppercased() ?? ""
-        if hardware == "WS50_R00" || model == "WHOOP MG" || model == "MG" {
-            return "WHOOP MG"
-        }
-        if hardware == "WG50_R45" || model == "WHOOP 5.0" || model == "5.0" {
-            return "WHOOP 5.0"
-        }
-        return deviceName
+        deviceAppearance.title ?? deviceName
     }
 
     private var connectionFailed: Bool {
@@ -338,6 +390,11 @@ struct DeviceSettingsView: View {
                                 .font(.footnote)
                                 .foregroundStyle(Color.appMuted)
                         }
+                        if let source = reading.sourceLabel {
+                            Text(source)
+                                .font(.footnote)
+                                .foregroundStyle(Color.appMuted)
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -353,8 +410,28 @@ struct DeviceSettingsView: View {
                 infoRow(label: "Charging status", value: chargingText)
                 infoRow(label: "Battery pack", value: packText)
                 infoRow(label: "Wrist contact", value: wristText)
+                infoRow(label: "Battery forecast", value: batteryForecastValue(
+                    percent: reading.percent,
+                    isCharging: band.chargingPresentation,
+                    observedAt: reading.observedAt,
+                    deviceID: band.preferredBandID ?? band.serialNumber ?? "default-band"
+                ))
             }
         }
+    }
+
+    private func batteryForecastValue(percent: Int?, isCharging: Bool?, observedAt: Date?, deviceID: String) -> String {
+        if isCharging == true { return "Charging" }
+        let res = BatteryIntelligenceStore.shared.currentForecast(
+            percent: percent,
+            isCharging: isCharging,
+            observedAt: observedAt,
+            deviceID: deviceID
+        )
+        if let forecast = res.forecast {
+            return res.isStale ? "\(forecast.text) (stale reading)" : forecast.text
+        }
+        return res.isStale ? "Stale reading — waiting for fresh drain segment" : "Collecting drain history"
     }
 
     private var chargingText: String {
@@ -476,7 +553,9 @@ struct DeviceSettingsView: View {
                 .buttonStyle(.plain)
             }
             NavigationLink {
-                RegulatoryLabelsView().environmentObject(store)
+                RegulatoryLabelsView()
+                    .environmentObject(store)
+                    .toolbar(.visible, for: .navigationBar)
             } label: {
                 deviceAction("REGULATORY LABELS", icon: "tag",
                              subtitle: "View regulatory labels and compliance information for your WHOOP device.")
@@ -491,6 +570,7 @@ struct DeviceSettingsView: View {
             .buttonStyle(.plain)
             NavigationLink {
                 firmwareCheckView
+                    .toolbar(.visible, for: .navigationBar)
             } label: {
                 deviceAction("FIRMWARE CHECK", icon: "cpu",
                              subtitle: "View current firmware and official update availability.")
@@ -548,25 +628,127 @@ struct DeviceSettingsView: View {
 
     private var firmwareCheckView: some View {
         Screen {
-            Panel {
-                VStack(alignment: .leading, spacing: 12) {
-                    infoRow(label: "DEVICE", value: deviceDisplayName)
-                    infoRow(label: "CURRENT FIRMWARE", value: band.firmwareRevision ?? "Unavailable")
-                    infoRow(label: "HARDWARE REVISION", value: band.hardwareRevision ?? "Unavailable")
-                    Divider().overlay(Color.appLine)
-                    FirmwarePublicReleaseCheck(observedVersion: band.firmwareRevision)
-                    Divider().overlay(Color.appLine)
-                    infoRow(label: "PACKAGE DOWNLOAD", value: "Authorized source required")
-                    infoRow(label: "BAND INSTALLATION", value: "Disabled — hardware validation required")
-                    Text("STRAP does not install firmware or send bootloader commands.")
-                        .font(StrapTypography.body(12))
-                        .foregroundStyle(Color.appWarn)
-                        .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 16) {
+                Panel {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("FIRMWARE UPDATE", systemImage: "cpu")
+                            .font(StrapTypography.metric(18, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                            .accessibilityAddTraits(.isHeader)
+                        infoRow(label: "DEVICE", value: deviceDisplayName)
+                        infoRow(label: "CURRENT FIRMWARE", value: band.firmwareRevision ?? "Unavailable")
+                        infoRow(label: "HARDWARE REVISION", value: band.hardwareRevision ?? "Unavailable")
+                        Divider().overlay(Color.appLine)
+                        FirmwarePublicReleaseCheck(observedVersion: band.firmwareRevision)
+                    }
+                }
+
+                BandBatteryReading(band: band) { reading in
+                    MoreSettingsCard("UPDATE READINESS") {
+                        infoRow(label: "CONNECTION", value: connection.isReady ? "Ready" : "Not ready")
+                        infoRow(label: "BATTERY", value: reading.percent.map {
+                            reading.isCurrent ? "\($0)%" : "\($0)% · last reported"
+                        } ?? "Unavailable")
+                        infoRow(label: "LAST COMPLETED SYNC", value: band.lastHistorySyncAt.map {
+                            $0.formatted(date: .abbreviated, time: .shortened)
+                        } ?? "No completed sync")
+                        if connection.isReady, reading.isCurrent, let percent = reading.percent {
+                            infoRow(label: "OFFICIAL BATTERY GUIDANCE", value: percent < 20
+                                ? "Charge before updating"
+                                : percent < 50 ? "Initial minimum met · charge for retry" : "Initial and retry minimums met")
+                        } else {
+                            infoRow(label: "OFFICIAL BATTERY GUIDANCE", value: "Fresh connected reading required")
+                        }
+                        Text("WHOOP specifies at least 20% charge for the first attempt and 50% before a failed-update retry. Keep the band close and sync first. This is informational, not permission to install.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                MoreSettingsCard("OFFICIAL APP UPDATE") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Until STRAP has an authorized firmware provider and validated installer, use the official app if you choose to update.")
+                            .font(StrapTypography.body(13))
+                            .foregroundStyle(Color.appFG)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Update the WHOOP app first if needed. In its Device Settings, open Advanced, then Firmware Check and follow any device-specific offer.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Keep the phone within 10 feet (3 m). A restart may briefly interrupt Bluetooth. Firmware changes can affect third-party syncing; a public release listing is not a reason to update a working band.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("firmwareUpdate.officialHandoff")
+                    }
+                }
+
+                MoreSettingsCard("UPDATE PROCESS") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        firmwareStage("1", title: "PACKAGE DOWNLOAD", detail: "Authorized source required")
+                        firmwareStage("2", title: "PACKAGE VERIFICATION", detail: "Trusted signature and hardware compatibility required")
+                        firmwareStage("3", title: "BAND INSTALLATION", detail: "Disabled — hardware validation required")
+                        firmwareStage("4", title: "RESTART AND RESYNC", detail: "Not started — no firmware sent")
+                        Divider().overlay(Color.appLine)
+                        Text("No update is running. STRAP does not install firmware or send bootloader commands.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appWarn)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("firmwareUpdate.installationUnavailable")
+                        NavigationLink {
+                            FirmwareUpdateWorkflowPreview()
+                        } label: {
+                            MoreSettingsDetailRow(title: "PREVIEW UPDATE FLOW", icon: "play.rectangle",
+                                subtitle: "Explore progress, interruption and restart screens without touching the band.",
+                                accessory: .navigation)
+                        }
+                        .buttonStyle(MoreSettingsPressStyle())
+                        .accessibilityIdentifier("firmwareUpdate.preview")
+                        NavigationLink {
+                            FirmwareImageLabView()
+                        } label: {
+                            MoreSettingsDetailRow(title: "LOCAL FIRMWARE LAB", icon: "doc.text.magnifyingglass",
+                                subtitle: "Inspect a local image without installing it.", accessory: .navigation)
+                        }
+                        .buttonStyle(MoreSettingsPressStyle())
+                        .accessibilityIdentifier("firmwareUpdate.localLab")
+                        if let instructions = URL(string: "https://support.whoop.com/s/article/WHOOP-3-0-and-4-0-How-to-Update-Your-Product-s-Firmware") {
+                            Link(destination: instructions) {
+                                Label("OFFICIAL UPDATE INSTRUCTIONS", systemImage: "arrow.up.right.square")
+                                    .font(StrapTypography.body(12, weight: .bold))
+                                    .foregroundStyle(Color.appAccent)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            }
+                        }
+                    }
                 }
             }
         }
         .navigationTitle("FIRMWARE CHECK")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func firmwareStage(_ number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(number)
+                .font(StrapTypography.metric(12, weight: .bold))
+                .foregroundStyle(Color.appMuted)
+                .frame(width: 30, height: 30)
+                .background(Color.appRaised, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(StrapTypography.body(12, weight: .bold))
+                    .foregroundStyle(Color.appFG)
+                Text(detail)
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var advancedHardwareSection: some View {
@@ -620,6 +802,7 @@ struct DeviceSettingsView: View {
         MoreSettingsCard("RESEARCH & MAINTENANCE") {
             NavigationLink {
                 FirmwareImageLabView()
+                    .toolbar(.visible, for: .navigationBar)
             } label: {
                 MoreSettingsDetailRow(title: "FIRMWARE LAB", icon: "cpu",
                     subtitle: "Inspect a local image and run a simulation. Hardware installation disabled.",
@@ -631,6 +814,7 @@ struct DeviceSettingsView: View {
             Divider().overlay(Color.appLine)
             NavigationLink {
                 ResearchBridgeDiagnosticsView(band: store.band)
+                    .toolbar(.visible, for: .navigationBar)
             } label: {
                 MoreSettingsDetailRow(title: "RESEARCH BRIDGE", icon: "desktopcomputer",
                     subtitle: "Inspect live contact and power, export diagnostics, and test a secure PC collector.",
@@ -786,6 +970,8 @@ struct DeviceSettingsView: View {
 /// Independently drawn, unbranded wearable artwork. No extracted app images.
 /// The illustration never represents a measured sensor or connection state.
 private struct DeviceBandArtwork: View {
+    let appearance: DeviceBandAppearance
+
     var body: some View {
         Canvas { context, size in
             let scale = min(size.width / 240, size.height / 270)
@@ -797,6 +983,117 @@ private struct DeviceBandArtwork: View {
             }
             func ink(_ gray: Double) -> Color {
                 Color(red: gray, green: gray, blue: gray)
+            }
+            if appearance == .mg {
+                // Independent side-profile illustration of the MG-style clasp:
+                // a thicker rounded side rail, inset fabric and layered metal
+                // end cap, rather than the standard flat rectangular frame.
+                let loop = Path { p in
+                    p.move(to: pt(86, 10))
+                    p.addCurve(to: pt(181, 19), control1: pt(122, 2), control2: pt(160, 7))
+                    p.addCurve(to: pt(228, 132), control1: pt(216, 42), control2: pt(237, 88))
+                    p.addCurve(to: pt(192, 234), control1: pt(226, 188), control2: pt(219, 216))
+                    p.addCurve(to: pt(79, 260), control1: pt(163, 265), control2: pt(124, 270))
+                    p.addCurve(to: pt(11, 191), control1: pt(36, 255), control2: pt(15, 222))
+                    p.addCurve(to: pt(4, 71), control1: pt(-3, 146), control2: pt(-5, 98))
+                    p.addCurve(to: pt(86, 10), control1: pt(18, 35), control2: pt(47, 14))
+                    p.closeSubpath()
+                    p.move(to: pt(79, 65))
+                    p.addCurve(to: pt(48, 135), control1: pt(58, 83), control2: pt(46, 107))
+                    p.addCurve(to: pt(102, 216), control1: pt(49, 183), control2: pt(69, 211))
+                    p.addCurve(to: pt(174, 182), control1: pt(130, 226), control2: pt(160, 206))
+                    p.addCurve(to: pt(145, 71), control1: pt(187, 148), control2: pt(167, 99))
+                    p.addQuadCurve(to: pt(79, 65), control: pt(114, 46))
+                    p.closeSubpath()
+                }
+                context.fill(loop, with: .linearGradient(
+                    Gradient(stops: [.init(color: ink(0.035), location: 0),
+                                     .init(color: ink(0.12), location: 0.48),
+                                     .init(color: ink(0.035), location: 1)]),
+                    startPoint: pt(14, 30), endPoint: pt(210, 253)),
+                    style: FillStyle(eoFill: true))
+                var textile = context
+                textile.clip(to: loop, style: FillStyle(eoFill: true))
+                var weaveA = Path()
+                var weaveB = Path()
+                for x in stride(from: -200, through: 280, by: 4) {
+                    weaveA.move(to: pt(CGFloat(x), 0))
+                    weaveA.addLine(to: pt(CGFloat(x + 110), 270))
+                }
+                for y in stride(from: -100, through: 390, by: 4) {
+                    weaveB.move(to: pt(0, CGFloat(y)))
+                    weaveB.addLine(to: pt(240, CGFloat(y - 85)))
+                }
+                textile.stroke(weaveA, with: .color(ink(0.27).opacity(0.32)), lineWidth: 1.0 * scale)
+                textile.stroke(weaveB, with: .color(.black.opacity(0.58)), lineWidth: 1.5 * scale)
+
+                let shell = Path { p in
+                    p.move(to: pt(86, 18))
+                    p.addQuadCurve(to: pt(100, 13), control: pt(89, 10))
+                    p.addLine(to: pt(172, 22))
+                    p.addQuadCurve(to: pt(185, 34), control: pt(179, 24))
+                    p.addLine(to: pt(228, 142))
+                    p.addQuadCurve(to: pt(228, 159), control: pt(233, 151))
+                    p.addLine(to: pt(144, 168))
+                    p.addQuadCurve(to: pt(133, 155), control: pt(137, 167))
+                    p.addLine(to: pt(82, 34))
+                    p.addQuadCurve(to: pt(86, 18), control: pt(77, 23))
+                    p.closeSubpath()
+                }
+                context.fill(shell, with: .linearGradient(
+                    Gradient(colors: [ink(0.84), ink(0.29), ink(0.07), ink(0.56)]),
+                    startPoint: pt(90, 18), endPoint: pt(225, 170)))
+                let insert = Path { p in
+                    p.move(to: pt(99, 16))
+                    p.addQuadCurve(to: pt(174, 27), control: pt(138, 12))
+                    p.addLine(to: pt(218, 136))
+                    p.addLine(to: pt(137, 134))
+                    p.closeSubpath()
+                }
+                context.fill(insert, with: .linearGradient(
+                    Gradient(colors: [ink(0.09), ink(0.035), ink(0.11)]),
+                    startPoint: pt(97, 12), endPoint: pt(220, 138)))
+                var insertTexture = context
+                insertTexture.clip(to: insert)
+                insertTexture.stroke(weaveA, with: .color(ink(0.28).opacity(0.38)), lineWidth: 1.1 * scale)
+                insertTexture.stroke(weaveB, with: .color(.black.opacity(0.58)), lineWidth: 1.5 * scale)
+                let endCap = Path { p in
+                    p.move(to: pt(134, 132))
+                    p.addLine(to: pt(219, 135))
+                    p.addQuadCurve(to: pt(226, 151), control: pt(227, 143))
+                    p.addLine(to: pt(143, 154))
+                    p.closeSubpath()
+                }
+                context.fill(endCap, with: .linearGradient(
+                    Gradient(stops: [.init(color: ink(0.96), location: 0),
+                                     .init(color: ink(0.63), location: 0.55),
+                                     .init(color: ink(0.15), location: 1)]),
+                    startPoint: pt(170, 131), endPoint: pt(175, 156)))
+                let sideRail = Path { p in
+                    p.move(to: pt(89, 17))
+                    p.addQuadCurve(to: pt(102, 24), control: pt(98, 11))
+                    p.addLine(to: pt(149, 143))
+                    p.addQuadCurve(to: pt(140, 160), control: pt(157, 158))
+                    p.addQuadCurve(to: pt(127, 147), control: pt(131, 158))
+                    p.addLine(to: pt(82, 34))
+                    p.addQuadCurve(to: pt(89, 17), control: pt(76, 22))
+                    p.closeSubpath()
+                }
+                context.fill(sideRail, with: .linearGradient(
+                    Gradient(colors: [ink(0.94), ink(0.66), ink(0.26), ink(0.78)]),
+                    startPoint: pt(83, 25), endPoint: pt(151, 150)))
+                let sideDetail = Path { p in
+                    p.move(to: pt(124, 116))
+                    p.addQuadCurve(to: pt(137, 121), control: pt(129, 110))
+                    p.addLine(to: pt(148, 149))
+                    p.addQuadCurve(to: pt(140, 158), control: pt(151, 157))
+                    p.addQuadCurve(to: pt(130, 145), control: pt(135, 155))
+                    p.closeSubpath()
+                }
+                context.fill(sideDetail, with: .linearGradient(
+                    Gradient(colors: [ink(0.38), ink(0.75), ink(0.46)]),
+                    startPoint: pt(125, 118), endPoint: pt(149, 155)))
+                return
             }
             let loop = Path { p in
                 p.move(to: pt(87, 12))
@@ -966,5 +1263,130 @@ private struct ResearchBridgeDiagnosticsView: View {
                 result = "Probe failed. Check TLS trust, collector support and token."
             }
         }
+    }
+}
+
+
+/// Navigation-only UI walkthrough; no BandLink, network, package or BLE access.
+/// Each step is explicitly hypothetical and advances only on a user tap.
+private struct FirmwareUpdateWorkflowPreview: View {
+    private enum Phase: Int, CaseIterable {
+        case prepare, download, verify, transfer, restart, complete, interrupted, unknown
+        var title: String {
+            switch self {
+            case .prepare: return "PREPARE UPDATE"
+            case .download: return "DOWNLOADING FIRMWARE"
+            case .verify: return "VERIFYING PACKAGE"
+            case .transfer: return "UPDATING DEVICE"
+            case .restart: return "RESTARTING AND RECONNECTING"
+            case .complete: return "UPDATE COMPLETE"
+            case .interrupted: return "UPDATE INTERRUPTED"
+            case .unknown: return "INSTALLATION OUTCOME UNKNOWN"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .prepare: return "checklist"
+            case .download: return "arrow.down.circle"
+            case .verify: return "checkmark.shield"
+            case .transfer: return "cpu"
+            case .restart: return "arrow.triangle.2.circlepath"
+            case .complete: return "checkmark.circle"
+            case .interrupted, .unknown: return "exclamationmark.triangle"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .prepare: return "A real update requires a fresh device identity, adequate battery, durable history and an authorized compatible package."
+            case .download: return "A real update downloads only the authenticated package for the exact device model and hardware."
+            case .verify: return "A real update verifies trusted signatures, package integrity, compatibility and target version before writing."
+            case .transfer: return "A real update reports only acknowledged transfer progress. Keep the phone and band close."
+            case .restart: return "A real update must reconnect to the same device and confirm the installed version and new durable history."
+            case .complete: return "Example of the success screen only. No firmware was installed and no device checks were performed."
+            case .interrupted: return "A real interruption requires assessing the last confirmed state before any recovery. Do not blindly retry."
+            case .unknown: return "If installation acceptance is uncertain, reconnect and establish the actual installed state. Never repeat a commit automatically."
+            }
+        }
+        var isTerminal: Bool { self == .complete || self == .interrupted || self == .unknown }
+    }
+
+    @State private var phase: Phase = .prepare
+
+    var body: some View {
+        Screen {
+            VStack(spacing: 16) {
+                MoreSettingsCard("PREVIEW ONLY") {
+                    Text("Interactive layout walkthrough. No download, device command, reboot or firmware installation occurs.")
+                        .font(StrapTypography.body(13, weight: .semibold))
+                        .foregroundStyle(Color.appWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("firmwarePreview.disclaimer")
+                }
+                Panel {
+                    VStack(spacing: 18) {
+                        Image(systemName: phase.icon)
+                            .font(.system(size: 48, weight: .light))
+                            .foregroundStyle(Color.appAccent)
+                            .accessibilityHidden(true)
+                        Text("SIMULATED SCREEN")
+                            .font(StrapTypography.body(11, weight: .bold))
+                            .foregroundStyle(Color.appMuted)
+                        Text(phase.title)
+                            .font(StrapTypography.metric(22, weight: .bold))
+                            .foregroundStyle(Color.appFG)
+                            .multilineTextAlignment(.center)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("firmwarePreview.phase")
+                        if !phase.isTerminal {
+                            ProgressView(value: Double(phase.rawValue + 1), total: 6)
+                                .tint(Color.appAccent)
+                                .accessibilityLabel("Preview steps, not transfer progress")
+                            Text("Preview step \(phase.rawValue + 1) of 6")
+                                .font(StrapTypography.body(12))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                        Text(phase.detail)
+                            .font(StrapTypography.body(13))
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                }
+                if !phase.isTerminal {
+                    previewButton("NEXT PREVIEW STEP", identifier: "firmwarePreview.next") {
+                        if let next = Phase(rawValue: phase.rawValue + 1) { phase = next }
+                    }
+                    if phase == .download || phase == .transfer {
+                        previewButton("PREVIEW INTERRUPTION", identifier: "firmwarePreview.interruption") {
+                            phase = .interrupted
+                        }
+                    }
+                    if phase == .transfer || phase == .restart {
+                        previewButton("PREVIEW UNKNOWN OUTCOME", identifier: "firmwarePreview.unknown") {
+                            phase = .unknown
+                        }
+                    }
+                }
+                previewButton("RESTART PREVIEW", identifier: "firmwarePreview.reset") {
+                    phase = .prepare
+                }
+            }
+        }
+        .navigationTitle("UPDATE PREVIEW")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func previewButton(_ title: String, identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(StrapTypography.body(12, weight: .bold))
+                .foregroundStyle(Color.appFG)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(Color.appRaised, in: RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 }

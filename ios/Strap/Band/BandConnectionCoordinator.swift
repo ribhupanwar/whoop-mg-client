@@ -293,6 +293,7 @@ struct BandInitialNotificationRegistration {
     static let order = [BandUUID.commandFrom, BandUUID.memfault, BandUUID.data, BandUUID.events]
     private var earliestStart: Date?
     private var readyAfter: Date?
+    private var authenticationRetries: [CBUUID: Int] = [:]
     private(set) var pending: CBUUID?
     private(set) var optionalMemfaultFailed = false
     private(set) var ready = false
@@ -319,6 +320,16 @@ struct BandInitialNotificationRegistration {
         }
         ready = true
         return .ready
+    }
+
+    /// Only the outstanding required CCCD may retry. Keep it pending so
+    /// discovery callbacks cannot advance the serialized registration.
+    mutating func retryAuthentication(_ uuid: CBUUID, transient: Bool) -> TimeInterval? {
+        guard transient, pending == uuid,
+              uuid == BandUUID.commandFrom || uuid == BandUUID.data || uuid == BandUUID.events,
+              authenticationRetries[uuid, default: 0] < 2 else { return nil }
+        authenticationRetries[uuid, default: 0] += 1
+        return 1.5
     }
 
     @discardableResult
@@ -439,5 +450,51 @@ struct BandRestoredStateCoordinator: Equatable {
         return restored.identifier == identifier
             && restored.generation == generation
             && restored.stateRaw == CBPeripheralState.connecting.rawValue
+    }
+}
+
+/// Forces one explicit `setNotifyValue(false)` -> `setNotifyValue(true)` CCCD cycle
+/// for restored peripherals whose CoreBluetooth characteristics report `isNotifying == true`
+/// without delivering active notifications (proven in Dec 11 `ble-diagnostics.log` after
+/// `willRestoreState`, and independently corroborated by NOOP #613).
+struct RestoredCCCDRearmTracker: Equatable {
+    enum DiscoveryAction: Equatable {
+        case alreadyActive
+        case enableNotify
+        case cycleOffThenOn
+    }
+
+    private(set) var needsRearm = false
+    private(set) var pendingOffUUIDs: Set<CBUUID> = []
+
+    mutating func markRestoredSessionNeedsRearm() {
+        needsRearm = true
+        pendingOffUUIDs.removeAll()
+    }
+
+    mutating func reset() {
+        needsRearm = false
+        pendingOffUUIDs.removeAll()
+    }
+
+    mutating func clearPending(_ uuid: CBUUID) {
+        pendingOffUUIDs.remove(uuid)
+    }
+
+    mutating func actionOnDiscovery(uuid: CBUUID, isNotifying: Bool) -> DiscoveryAction {
+        guard isNotifying else { return .enableNotify }
+        if needsRearm {
+            pendingOffUUIDs.insert(uuid)
+            return .cycleOffThenOn
+        }
+        return .alreadyActive
+    }
+
+    mutating func shouldReenableAfterNotifyState(uuid: CBUUID, isNotifying: Bool) -> Bool {
+        if !isNotifying {
+            return pendingOffUUIDs.remove(uuid) != nil
+        }
+        pendingOffUUIDs.remove(uuid)
+        return false
     }
 }

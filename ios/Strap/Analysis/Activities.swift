@@ -88,7 +88,52 @@ enum ActivityDetect {
         let ordered = bySecond.values.sorted { $0.unix < $1.unix }
         guard !ordered.isEmpty else { return [] }
 
-        let rates = (0..<ordered.count).map { StepCounter.rate(ordered, at: $0) }
+        // A confirmed sleep interval is a hard activity boundary, not a
+        // traffic-light/rest-set pause. Removing sleep samples alone leaves
+        // adjacent awake records that gap closing can stitch across sleep.
+        // Analyze each awake segment independently, including cadence,
+        // baseline latching and sustained-evidence confirmation.
+        var segmentStarts = [0]
+        if !sleepPeriods.isEmpty {
+            for index in ordered.indices.dropFirst() {
+                let previous = ordered[index - 1].unix
+                let current = ordered[index].unix
+                if sleepPeriods.contains(where: {
+                    $0.startUnix <= $0.endUnix &&
+                    $0.startUnix <= current && $0.endUnix >= previous
+                }) {
+                    segmentStarts.append(index)
+                }
+            }
+        }
+        func analyze(_ rows: [V18Sample]) -> [ActivitySession] {
+            detectAwakeSegment(rows, minimumDurationS: minimumDurationS,
+                               restingHR: restingHR, maxHR: maxHR, onDecision: onDecision)
+        }
+        guard segmentStarts.count > 1 else { return analyze(ordered) }
+        var sessions: [ActivitySession] = []
+        segmentStarts.append(ordered.count)
+        for (start, end) in zip(segmentStarts, segmentStarts.dropFirst()) {
+            sessions.append(contentsOf: analyze(Array(ordered[start..<end])))
+        }
+        return suppressDuplicates(sessions)
+    }
+
+    private static func detectAwakeSegment(
+        _ ordered: [V18Sample],
+        minimumDurationS: Int,
+        restingHR: Double?,
+        maxHR: Double?,
+        onDecision: ((ActivityDecision) -> Void)?
+    ) -> [ActivitySession] {
+        // The reference firmware selects one of two independently produced
+        // step counters (R18 inner[56] == 0 or 0x10). A cross-source delta
+        // cannot establish locomotion. Old archives without this metadata
+        // still form their own continuous legacy run.
+        let sourceStarts = stepCounterSourceStarts(ordered)
+        let rates = ordered.indices.map {
+            stepRate(ordered, at: $0, sourceStart: sourceStarts[$0])
+        }
         let baselines = baselineHRs(ordered)
 
         var flags: [Bool] = []
@@ -122,7 +167,8 @@ enum ActivityDetect {
                 // Require the validated trailing cadence AND immediate motion:
                 // the first prevents shopping/office false positives, the
                 // second prevents the 60-second rate extending cooldown.
-                recentSteps = elapsed > 0 && elapsed <= 5 &&
+                recentSteps = sourceStarts[index] < index &&
+                    elapsed > 0 && elapsed <= 5 &&
                     delta > 0 && delta <= StepCounter.maxStepsPerSecond * elapsed &&
                     (rates[index] ?? 0) >= walkSPM
             } else {
@@ -353,7 +399,39 @@ enum ActivityDetect {
     /// shared accumulator handles wrap and restarts; leaps above the sprint
     /// ceiling are dropped rather than smeared into a fake minute of walking.
     static func stepRate(_ samples: [V18Sample], at index: Int) -> Double? {
-        StepCounter.rate(samples, at: index, windowSeconds: stepWindowS)
+        guard samples.indices.contains(index) else { return nil }
+        let lower = max(0, index - stepWindowS - 1)
+        let source = samples[index].auxiliaryDiagnostics?.stepOverrideRaw
+        var start = index
+        while start > lower,
+              samples[start - 1].auxiliaryDiagnostics?.stepOverrideRaw == source {
+            start -= 1
+        }
+        return stepRate(samples, at: index, sourceStart: start)
+    }
+
+    private static func stepCounterSourceStarts(_ samples: [V18Sample]) -> [Int] {
+        var start = 0
+        var previous: Int?
+        return samples.enumerated().map { index, sample in
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            if index > 0, source != previous { start = index }
+            previous = source
+            return start
+        }
+    }
+
+    private static func stepRate(_ samples: [V18Sample], at index: Int, sourceStart: Int) -> Double? {
+        // Absent metadata is a legacy archive, not an observed unknown code.
+        // The reference serializer emits only 0 / 0x10. Preserve unsupported
+        // raw codes, but do not interpret their counter as measured cadence.
+        if let source = samples[index].auxiliaryDiagnostics?.stepOverrideRaw,
+           source != 0 && source != 0x10 { return nil }
+        if sourceStart <= max(0, index - stepWindowS - 1) {
+            return StepCounter.rate(samples, at: index, windowSeconds: stepWindowS)
+        }
+        let segment = Array(samples[sourceStart...index])
+        return StepCounter.rate(segment, at: segment.count - 1, windowSeconds: stepWindowS)
     }
 
     /// Median HR of the 5-15 min old window, one value per sample.
@@ -418,6 +496,10 @@ enum ActivityMotionIntelligence {
         let imuPairedSeconds: Int
         let profile: MotionProfile
         let confidence: FeatureConfidence
+        // Optional for decoding older assessments; not activity scoring inputs.
+        var v21QualifiedAccelerationSeconds: Int? = nil
+        var v21MagnitudeVariationG: Double? = nil
+        var v21AdjacentChangeRMSG: Double? = nil
     }
 
     struct Report: Equatable {
@@ -465,7 +547,9 @@ enum ActivityMotionIntelligence {
                 return .sedentaryOrPostural
             }()
             let confidence: FeatureConfidence = {
-                if query.imuSecondCount >= 60 && query.meanHRBPM.value != nil { return .high }
+                // Retain the existing 60-second threshold, but require
+                // actual simultaneous valid HR and IMU support.
+                if query.pairedSecondCount >= 60 { return .high }
                 if query.imuSecondCount > 0 || query.v22MovementG.value != nil { return .moderate }
                 return query.meanHRBPM.value != nil ? .low : .unavailable
             }()
@@ -481,7 +565,10 @@ enum ActivityMotionIntelligence {
                 motionArtifactFraction: query.motionArtifactFraction,
                 imuPairedSeconds: query.pairedSecondCount,
                 profile: profile,
-                confidence: confidence
+                confidence: confidence,
+                v21QualifiedAccelerationSeconds: query.independentAccelerationSeconds,
+                v21MagnitudeVariationG: query.meanMagnitudeVariationG,
+                v21AdjacentChangeRMSG: query.meanAdjacentChangeRMSG
             ))
         }
 
@@ -490,9 +577,9 @@ enum ActivityMotionIntelligence {
         var imuSleepQuiescent = 0
         for sleep in sleepSessions where sleep.endUnix > sleep.startUnix {
             for unix in sleep.startUnix..<sleep.endUnix {
-                if let imu = provider.imuByUnix[unix] {
+                if let acceleration = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG {
                     imuSleepTotal += 1
-                    if imu.centeredAccelerationRMSG <= 0.025 {
+                    if acceleration <= 0.025 {
                         imuSleepQuiescent += 1
                     }
                 }

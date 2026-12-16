@@ -1,5 +1,60 @@
 import Foundation
 
+/// One foreground request per activation. Only an actual drain consumes it:
+/// connecting, waiting for clock preflight or saving another pass leaves it queued.
+struct ForegroundHistoryIntent {
+    private(set) var isActive = false
+    private var sceneIsActive = false
+    private(set) var pendingAt: Date?
+
+    @discardableResult
+    mutating func activate(at now: Date) -> Bool {
+        guard !sceneIsActive else { return false }
+        sceneIsActive = true
+        isActive = true
+        if pendingAt == nil { pendingAt = now }
+        return true
+    }
+
+    mutating func sceneBecameInactive() {
+        sceneIsActive = false
+    }
+
+    mutating func deactivate() {
+        sceneBecameInactive()
+        isActive = false
+        pendingAt = nil
+    }
+
+    mutating func beginDrain() -> Date? {
+        defer { pendingAt = nil }
+        return pendingAt
+    }
+}
+
+enum HistorySyncPresentation: Equatable {
+    case idle, preparing, receiving, validating, saving, analyzing, complete, failed
+
+    init(preparing: Bool, receiving: Bool, validating: Bool, saving: Bool,
+         analyzing: Bool, failed: Bool, incomplete: Bool, hasDurableCompletion: Bool) {
+        if validating { self = .validating }
+        else if receiving { self = .receiving }
+        else if preparing { self = .preparing }
+        else if saving { self = .saving }
+        else if analyzing { self = .analyzing }
+        else if failed { self = .failed }
+        else if hasDurableCompletion && !incomplete { self = .complete }
+        else { self = .idle }
+    }
+
+    var isWorking: Bool {
+        switch self {
+        case .preparing, .receiving, .validating, .saving, .analyzing: return true
+        case .idle, .complete, .failed: return false
+        }
+    }
+}
+
 /// Counters describe measured work. Network progress has no invented percentage.
 struct HistoryProgress: Equatable {
     enum Stage: String {
@@ -114,6 +169,83 @@ enum HistorySyncPolicy {
         return min(periodicSeconds, foregroundSeconds * Double(1 << exponent))
     }
 
+    static func emptyCompletionIncident(historicalFrames: Int, reportedPages: Int?,
+                                        recoveringSilentOffload: Bool) -> HistoryOffloadIncident.Stage? {
+        guard historicalFrames == 0 else { return nil }
+        if let reportedPages, reportedPages > 0 { return .backlogWithoutRecords }
+        if recoveringSilentOffload, reportedPages == nil { return .emptyRecoveryWithoutRange }
+        return nil
+    }
+
+    /// One same-link reattempt is allowed only after an explicit empty completion
+    /// on an accepted, demonstrably responsive data route. The caller must first
+    /// confirm the existing non-trimming abort exchange. Never use byte count alone
+    /// or this policy as evidence of a completed history transfer.
+    static func shouldRetryResponsiveEmptyCompletion(
+        incident: HistoryOffloadIncident, repairAttempts: Int, silentFailures: Int
+    ) -> Bool {
+        guard incident.stage == .backlogWithoutRecords, repairAttempts == 0, silentFailures == 0,
+              incident.requestWritten, incident.requestAccepted,
+              let pages = incident.reportedPages, pages > 0,
+              incident.historicalFrames == 0, incident.dataBytesAfterAcceptance > 0,
+              incident.rejectedDataCallbacks == 0,
+              let evidence = incident.dataRouteEvidence, evidence.historicalFrames == 0,
+              evidence.droppedBytes == 0, evidence.badFrames == 0,
+              evidence.unsupportedHeaders == 0 else { return false }
+        return evidence.nonMetadataFrames > 0
+    }
+
+    /// Maximum gap between the band's newest record and the durable archive
+    /// frontier allowed to confirm an empty drain (OpenStrap/edge `kDrainedEmptyGapSec`).
+    static let emptyDrainFrontierGapSeconds: Int = 300
+
+    /// Maximum age of the newest durably stored record allowed to treat an
+    /// empty `HISTORY_COMPLETE` pass as "up to date". Multi-day / 36h-old
+    /// archives must not be marked current simply because a drain came back empty.
+    static let recentEmptyFrontierMaxAgeSeconds: TimeInterval = 6 * 3600
+
+    /// Correlated empty-drain confirmation: only confirm the durable archive as
+    /// current when authenticated connected hardware finishes with matching
+    /// generation/connection/clock, positively correlated zero-backlog range
+    /// evidence arrived, zero unsaved records or gaps exist, and the durable
+    /// frontier is valid, non-future, and sufficiently recent.
+    static func canConfirmEmptyDrainAsUpToDate(
+        now: Date,
+        completed: Bool,
+        persistClean: Bool,
+        integrityClean: Bool,
+        generationMatches: Bool,
+        connectionMatches: Bool,
+        clockRevisionMatches: Bool,
+        authenticated: Bool,
+        rangePreflightConfirmed: Bool,
+        reportedPages: Int?,
+        strapReportedNewestUnix: Int?,
+        durableFrontierUnix: Int?,
+        maxFrontierAgeSeconds: TimeInterval = recentEmptyFrontierMaxAgeSeconds
+    ) -> Bool {
+        guard completed, persistClean, integrityClean,
+              generationMatches, connectionMatches, clockRevisionMatches,
+              authenticated, rangePreflightConfirmed else {
+            return false
+        }
+        guard reportedPages == 0 else { return false }
+        guard let frontier = durableFrontierUnix, frontier > 0 else { return false }
+        let nowSec = now.timeIntervalSince1970
+        guard ClockDrift.isAcceptable(strapClock: Double(frontier), reference: nowSec) else {
+            return false
+        }
+        guard let strapNewest = strapReportedNewestUnix, strapNewest > 0,
+              ClockDrift.isAcceptable(strapClock: Double(strapNewest), reference: nowSec) else {
+            return false
+        }
+        if strapNewest > frontier + emptyDrainFrontierGapSeconds {
+            return false
+        }
+        let age = nowSec - Double(frontier)
+        return age >= -ClockDrift.futureToleranceS && age <= maxFrontierAgeSeconds
+    }
+
     // Bounded catch-up budget: only advancing, durably sealed passes qualify.
     static let maximumContinuationAttempts = 12
     static func shouldSync(now: Date, lastAttempt: Date?, manual: Bool = false,
@@ -216,6 +348,10 @@ struct HistoryRangePreflight {
         return true
     }
 
+    /// A callback wakeup requires both observations, never merely a pending
+    /// response or the timer's deliberately bounded unknown-range fallback.
+    var isConfirmed: Bool { writtenAt != nil && receivedResponse }
+
     func maySendHistory(now: Date) -> Bool {
         guard let writtenAt else { return false }
         // Only fall back when no matching reply arrived. A matching PENDING
@@ -246,13 +382,45 @@ struct HistoryCommandExchange {
 }
 
 
-/// A local, peer-scoped record of a failed history startup. A successful
+/// Bounded per-pass data-channel census. Only CRC-validated inner frames reach
+/// observe; each UInt8 type has at most one counter. No payload or health values
+/// are stored. A metadata frame or a realtime frame is not a history record.
+struct HistoryOffloadDataEvidence: Codable, Equatable {
+    private(set) var typeCounts: [UInt8: Int] = [:]
+    private(set) var droppedBytes = 0
+    private(set) var badFrames = 0
+    private(set) var unsupportedHeaders = 0
+
+    mutating func observe(type: UInt8) {
+        typeCounts[type, default: 0] += 1
+    }
+
+    mutating func recordReassembly(dropped: Int, bad: Int, unsupported: Int) {
+        droppedBytes += dropped
+        badFrames += bad
+        unsupportedHeaders += unsupported
+    }
+
+    var historicalFrames: Int { typeCounts[BandPacket.historicalData, default: 0] }
+    var nonMetadataFrames: Int {
+        typeCounts.filter { $0.key != BandPacket.metadata }.values.reduce(0, +)
+    }
+
+    var summary: String {
+        let types = typeCounts.keys.sorted().map {
+            String(format: "0x%02X:%d", Int($0), typeCounts[$0, default: 0])
+        }.joined(separator: ",")
+        return "Data types: \(types.isEmpty ? "none" : types) · Dropped bytes: \(droppedBytes) · Bad frames: \(badFrames) · Unsupported headers: \(unsupportedHeaders)"
+    }
+}
+
+/// A local, peer-scoped record of a failed history transfer. A successful
 /// command reply is not evidence of a functioning historical data stream.
 /// Counters describe this pass only; they never assert a firmware defect.
 struct HistoryOffloadIncident: Codable, Equatable {
     enum Stage: String, Codable {
         case notificationReadiness, rangeWrite, commandWrite, firmwareResponse
-        case firstFrame, backlogWithoutRecords
+        case firstFrame, backlogWithoutRecords, emptyRecoveryWithoutRange, persistence
     }
 
     let peerID: String
@@ -266,6 +434,8 @@ struct HistoryOffloadIncident: Codable, Equatable {
     let dataBytesAfterAcceptance: Int
     let rejectedDataCallbacks: Int
     let historicalFrames: Int
+    // Nil for receipts persisted by older IPA versions.
+    var dataRouteEvidence: HistoryOffloadDataEvidence? = nil
 
     func belongs(to peerID: String?) -> Bool {
         peerID == self.peerID
@@ -283,6 +453,10 @@ struct HistoryOffloadIncident: Codable, Equatable {
             return "No final firmware response to the history request was observed."
         case .backlogWithoutRecords:
             return "The band reported stored pages but completed without history records."
+        case .emptyRecoveryWithoutRange:
+            return "The recovery pass completed without records or a confirmed history range."
+        case .persistence:
+            return "History reached the app, but a durable archive write failed."
         case .firstFrame:
             if dataBytesDuringPass > 0 {
                 return "Data-channel bytes arrived, but no history records were decoded."
@@ -296,6 +470,7 @@ struct HistoryOffloadIncident: Codable, Equatable {
 
     var evidence: String {
         let pages = reportedPages.map(String.init) ?? "unknown"
-        return "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
+        let base = "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
+        return dataRouteEvidence.map { base + " · " + $0.summary } ?? base
     }
 }

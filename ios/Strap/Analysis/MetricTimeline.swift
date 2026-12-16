@@ -144,10 +144,15 @@ enum MetricTimeline {
     static func make(days: [DayMetrics], live: [LiveActivityRecord], manual: [ManualActivity],
                      caloriesByDay: [String: Double], ending: Date, count: Int = 37,
                      sleepNeedHours: Double, maxHR: Double? = nil,
-                     imported: [String: WhoopImportedDay] = [:], calendar: Calendar = .current) -> [MetricDay] {
+                     imported: [String: WhoopImportedDay] = [:],
+                     runningVO2Observations: [RunningVO2Observation] = [],
+                     calendar: Calendar = .current) -> [MetricDay] {
         let byKey = Dictionary(days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let liveByDay = Dictionary(grouping: live, by: \.dateKey)
         let manualByDay = Dictionary(grouping: manual, by: \.dateKey)
+        let runningVO2ByDay = Dictionary(grouping: runningVO2Observations) { obs in
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(obs.unix)), calendar: calendar)
+        }
         let end = calendar.startOfDay(for: ending)
         guard count > 0 else { return [] }
         return (0..<count).compactMap { offset in
@@ -183,9 +188,15 @@ enum MetricTimeline {
             let hasDay = day != nil || !sessions.isEmpty || !logs.isEmpty
             let strength: Double? = hasDay && !strengthLogs.isEmpty && strengthLogs.allSatisfy({ $0.minutes > 0 })
                 ? strengthLogs.reduce(0.0) { $0 + Double($1.minutes) } : nil
-            let vo2: Double? = day?.state == "sleep" ? maxHR.flatMap { maximum in
-                day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
-            } : nil
+            let runningVO2Values = (runningVO2ByDay[key] ?? []).map(\.value).filter(\.isFinite)
+            let vo2: Double?
+            if !runningVO2Values.isEmpty {
+                vo2 = Stats.mean(runningVO2Values)
+            } else {
+                vo2 = day?.state == "sleep" ? maxHR.flatMap { maximum in
+                    day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
+                } : nil
+            }
             return MetricDay(date: date, key: key, recorded: day, recovery: recovery,
                              zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key])
         }

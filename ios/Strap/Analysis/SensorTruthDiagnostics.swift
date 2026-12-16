@@ -131,9 +131,9 @@ enum SensorTruthDiagnostics {
             }
 
             if let prevIdx = previousRecordIndex {
-                if idx > prevIdx + 1 {
+                if UInt64(idx) > UInt64(prevIdx) + 1 {
                     missingRecordIndexGaps += 1
-                    missingRecordIndexCount += Int(idx - prevIdx - 1)
+                    missingRecordIndexCount += Int(UInt64(idx) - UInt64(prevIdx) - 1)
                 }
             }
 
@@ -143,7 +143,7 @@ enum SensorTruthDiagnostics {
                     // Check if this is an RTC rollover anomaly:
                     // If recordIndex is strictly sequential but unix jumped by 2 seconds with subsecQ15 rolling over,
                     // it is an internal clock step.
-                    if let prevIdx = previousRecordIndex, idx == prevIdx + 1,
+                    if let prevIdx = previousRecordIndex, UInt64(idx) == UInt64(prevIdx) + 1,
                        let prevSub = previousSubsecQ15, prevSub > 25000 && sub < 5000 {
                         rtcDiscontinuities += 1
                     }
