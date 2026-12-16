@@ -495,13 +495,15 @@ enum DailyAnalysis {
                 // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
                 // 5: persist the exact-night estimator result in the daily checkpoint.
                 // 6: PR #594 corroborated long-night RSA consensus; retry cached refusals.
-                var respirationRecipe: Int = 6
+                // 7: 120s wall-clock linear-detrend Hann-Goertzel RSA with quiet-sleep quantile.
+                var respirationRecipe: Int = 7
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
                 // Preserve the established reliable-night / quiet-awake Strain anchor gate.
                 var strainRecipe: Int = 3
-                var temperaturePersistenceRecipe: Int = 1
+                // 2: representative overnight temperature coverage + post-warmup stillness trim.
+                var temperaturePersistenceRecipe: Int = 2
                 // Invalidate broken/zero-hour/truncated sleep checkpoints for safe historical repair.
                 var sleepRepairRecipe: Int = 1
                 let key: String
