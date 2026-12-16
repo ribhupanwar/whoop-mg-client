@@ -153,6 +153,27 @@ final class LiveRRArchiveTests: XCTestCase {
 }
 
 extension LiveRRArchiveTests {
+    func testEncodedLegacyMigrationPreservesEntireHistoryAndOnlyRetainsRecentSuffix() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let source = (0..<4205).map { LiveSample(unix: 1000 + $0, heartRate: 60, rrIntervalsMS: [900]) }
+        let bytes = try JSONEncoder().encode(source)
+        var truncated = bytes
+        truncated.removeLast()
+        truncated.append(Data(",{".utf8))
+        XCTAssertThrowsError(try db.migrateLegacyLiveRR(data: truncated))
+        XCTAssertEqual(try db.liveRRCount(), 0)
+        XCTAssertNil(try db.metadata("legacy_live_rr_preferences_imported"))
+        let migrated = try db.migrateLegacyLiveRR(data: bytes)
+        XCTAssertEqual(migrated.count, source.count)
+        XCTAssertEqual(migrated.recent, Array(source.suffix(3600)))
+        XCTAssertEqual(try db.liveRR(from: 0, through: 10000).map(\.sample), source)
+        let again = try db.migrateLegacyLiveRR(data: bytes)
+        XCTAssertEqual(again.count, source.count)
+        XCTAssertEqual(again.recent, migrated.recent)
+    }
+
     func testMigrationRunsOnlyOnceAndDoesNotDuplicateLaterNotificationPreferences() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

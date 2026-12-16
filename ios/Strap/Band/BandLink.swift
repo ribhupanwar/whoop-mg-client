@@ -997,7 +997,10 @@ final class BandLink: NSObject, ObservableObject {
         // Recipe versions invalidate calculation caches, not the recorded night.
         summary?.latestSleepSession
     }
-    @Published private(set) var days: [DayMetrics] = []
+    private(set) var daysPresentationRevision: UInt64 = 0
+    @Published private(set) var days: [DayMetrics] = [] {
+        didSet { daysPresentationRevision &+= 1 }
+    }
     /// Persistent captured-step lower bound, never a claimed complete-day total.
     @Published private(set) var capturedTodayFromLedger: Int?
     @Published private(set) var capturedTodayStepAt: Date?
@@ -1895,8 +1898,11 @@ final class BandLink: NSObject, ObservableObject {
         self.customArchiveURL = archiveURL
         super.init()
         let savedSnapshot: SavedBandMetrics?
-        if let data = UserDefaults.standard.data(forKey: Keys.metricsSnapshot),
-           let saved = try? JSONDecoder().decode(SavedBandMetrics.self, from: data) {
+        let diskSnapshot = try? BandMetricsStorage.load(support: historicalArchiveURL.deletingLastPathComponent())
+        let legacySnapshot = diskSnapshot == nil
+            ? UserDefaults.standard.data(forKey: Keys.metricsSnapshot).flatMap { try? JSONDecoder().decode(SavedBandMetrics.self, from: $0) }
+            : nil
+        if let saved = diskSnapshot ?? legacySnapshot {
             savedSnapshot = saved
             days = saved.days
             summary = saved.summary
@@ -1916,6 +1922,9 @@ final class BandLink: NSObject, ObservableObject {
                let saved = try? JSONDecoder().decode(SleepAnalysis.self, from: data) {
                 lastSleepAnalysis = saved
             }
+            if let data = UserDefaults.standard.data(forKey: BandMetricsStorage.estimateKey) {
+                estimatedSleepPerformance = try? JSONDecoder().decode(Double.self, from: data)
+            }
         }
         // A force quit can leave the asynchronous snapshot behind the separately
         // saved manual wake receipt. Reconcile before AppStore subscribes to
@@ -1928,6 +1937,10 @@ final class BandLink: NSObject, ObservableObject {
         }
         if migratedDays != days {
             days = migratedDays
+            persistMetricsSnapshot()
+        } else if diskSnapshot == nil && (savedSnapshot != nil || !days.isEmpty || summary != nil || lastSleepAnalysis != nil || estimatedSleepPerformance != nil) {
+            // Commit the recovered snapshot first; retain original preference
+            // bytes until the disk transaction and vault preservation succeed.
             persistMetricsSnapshot()
         }
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
@@ -1968,17 +1981,28 @@ final class BandLink: NSObject, ObservableObject {
                 UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
             }
         }
-        if let data = UserDefaults.standard.data(forKey: Keys.liveRRArchive),
-           let saved = try? JSONDecoder().decode([LiveSample].self, from: data) {
-            archivedLiveRRSamples = saved
-        }
-        archiveWriter.importLegacyLiveRR(archivedLiveRRSamples) { [weak self] result in
+        archiveWriter.importLegacyLiveRR(defaults: .standard, key: Keys.liveRRArchive) { [weak self] result in
+            guard let self else { return }
             switch result {
-            case .success(let count):
-                self?.persistedLiveRRCount = count
-                self?.liveRRMigrationComplete = true
+            case .success(let migrated):
+                self.persistedLiveRRCount = migrated.count
+                // BLE can deliver new samples while the old cache is decoded.
+                // Keep arrival ordering and the existing adjacent-second winner.
+                var recent = migrated.recent
+                for sample in self.archivedLiveRRSamples {
+                    if recent.last?.unix == sample.unix {
+                        if Hrv.preferRetransmittedRR(sample.rrIntervalsMS, over: recent[recent.count - 1].rrIntervalsMS) {
+                            recent[recent.count - 1] = sample
+                        }
+                    } else { recent.append(sample) }
+                }
+                self.archivedLiveRRSamples = Array(recent.suffix(3600))
+                self.liveRRMigrationComplete = true
+                // Replace a potentially huge old preference only after every
+                // original notification has committed to SQLite.
+                self.preferencesWriter.write(migrated.recent, forKey: Keys.liveRRArchive)
             case .failure(let error):
-                self?.historySyncError = "Live R-R archive migration failed; original preferences preserved: " + error.localizedDescription
+                self.historySyncError = "Live R-R archive migration failed; original preferences preserved: " + error.localizedDescription
             }
         }
         lastCapturePath = UserDefaults.standard.string(forKey: Keys.capturePath)
@@ -4615,12 +4639,15 @@ final class BandLink: NSObject, ObservableObject {
         liveRRFlushWork?.cancel(); liveRRFlushWork = nil
         let records = pendingLiveRRRecords
         pendingLiveRRRecords = []
+        let recentCache = needsDefaultsWrite ? archivedLiveRRSamples : nil
+        if recentCache != nil { hasDirtyLiveRRUserDefaults = false }
         archiveWriter.persistLiveRR(records) { [weak self] result in
             switch result {
             case .success(let count):
                 self?.persistedLiveRRCount = count
-                self?.liveRRMigrationComplete = true
+                if let recentCache { self?.preferencesWriter.write(recentCache, forKey: Keys.liveRRArchive) }
             case .failure(let error):
+                if recentCache != nil { self?.hasDirtyLiveRRUserDefaults = true }
                 self?.historySyncError = "Live R-R save failed; pending records retained for retry: " + error.localizedDescription
                 // Writer owns its failed records; retry even without another notification.
                 if let self, self.liveRRFlushWork == nil {
@@ -4630,10 +4657,7 @@ final class BandLink: NSObject, ObservableObject {
                 }
             }
         }
-        if liveRRMigrationComplete && hasDirtyLiveRRUserDefaults {
-            hasDirtyLiveRRUserDefaults = false
-            preferencesWriter.write(archivedLiveRRSamples, forKey: Keys.liveRRArchive)
-        }
+
     }
 
     // Always collect a bounded, timestamped live HR graph, including outside
@@ -7695,21 +7719,13 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func persistMetricsSnapshot(completion: ((Bool) -> Void)? = nil) {
-        // This single value is the authoritative app snapshot. Keep the legacy
-        // keys for backup compatibility and the existing sleep recovery vault.
-        // Enqueue `metricsSnapshot` last on the serial writer queue so its
-        // completion acknowledges durability across all snapshot keys.
+        // One atomic transaction for the canonical snapshot. Its completion
+        // acknowledges durability, not merely enqueueing legacy preferences.
         let snapshot = SavedBandMetrics(days: days, summary: summary,
                                         sleepAnalysis: lastSleepAnalysis,
                                         estimatedSleepPerformance: estimatedSleepPerformance)
-        preferencesWriter.write(snapshot.days, forKey: Keys.days)
-        if let summary = snapshot.summary { preferencesWriter.write(summary, forKey: Keys.summary) }
-        if let report = snapshot.sleepAnalysis {
-            preferencesWriter.write(report, forKey: Keys.sleepAnalysis)
-        } else {
-            preferencesWriter.remove(forKey: Keys.sleepAnalysis)
-        }
-        preferencesWriter.write(snapshot, forKey: Keys.metricsSnapshot) { [weak self] saved in
+        preferencesWriter.writeBandMetrics(snapshot, support: historicalArchiveURL.deletingLastPathComponent(),
+                                           removeLegacy: customArchiveURL == nil) { [weak self] saved in
             if !saved {
                 self?.historySyncError = "Daily metrics snapshot could not be saved."
             }

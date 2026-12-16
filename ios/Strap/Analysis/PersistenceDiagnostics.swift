@@ -239,7 +239,7 @@ enum PersistenceDiagnostics {
     // Explicit data keys only: never export arbitrary strap.* tokens/credentials.
     private static var permittedKeys: Set<String> {
         let exact: Set<String> = [
-            "strap.days.v1", "strap.capture.summary.v1", "strap.sleep.analysis.v1",
+            "strap.days.v1", "strap.capture.summary.v1", "strap.sleep.analysis.v1", BandMetricsStorage.estimateKey,
             "strap.live.rr.samples.v1", "strap.history.retained.count.v1", "strap.history.lastComplete.v1",
             SleepCorrectionStore.defaultsKey, "strap.settings.v1", "strap.activities.v1", "strap.journal.entries.v1",
             "strap.live.sessions.v1", "strap.detected.activities.v1",
@@ -320,7 +320,13 @@ enum PersistenceDiagnostics {
         // Materialize preferences only within this phase. Carry just compact
         // inventory and identity evidence into SQLite backup and ZIP packaging.
         let preferenceEvidence = try autoreleasepool { () -> (identifier: String?, records: [RecordInventory]) in
-            let preferences = try preferencesProvider()
+            var preferences = try preferencesProvider()
+            // Preserve the existing plist interchange format for older restores
+            // and verification tools. SQLite already holds the exact JSON bytes.
+            if let stored = try BandMetricsStorage.rawPreferences(support: support) {
+                for key in BandMetricsStorage.legacyKeys { preferences.removeValue(forKey: key) }
+                for (key, bytes) in stored { preferences[key] = bytes }
+            }
             try checkCancellation()
             let safe = preferences.filter { permittedKey($0.key) }
             try autoreleasepool {

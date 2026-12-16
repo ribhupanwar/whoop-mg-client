@@ -26,6 +26,24 @@ enum LegacyJSONArrayReader {
                                            _ accept: ([T]) throws -> Void) throws {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
+        try read(type, nextChunk: { try file.read(upToCount: 64 * 1024) }, accept)
+    }
+
+    /// Defaults already returns one encoded Data value. Decode bounded chunks
+    /// directly from it, never materializing the full array of objects.
+    static func forEachBatch<T: Decodable>(_ type: T.Type, data: Data,
+                                           _ accept: ([T]) throws -> Void) throws {
+        var offset = data.startIndex
+        try read(type, nextChunk: {
+            guard offset < data.endIndex else { return nil }
+            let end = offset + min(64 * 1024, data.endIndex - offset)
+            defer { offset = end }
+            return data.subdata(in: offset..<end)
+        }, accept)
+    }
+
+    private static func read<T: Decodable>(_ type: T.Type, nextChunk: () throws -> Data?,
+                                           _ accept: ([T]) throws -> Void) throws {
         let decoder = JSONDecoder()
         var phase = Phase.opening
         var record = Data()
@@ -57,7 +75,7 @@ enum LegacyJSONArrayReader {
             batchBytes = 0
         }
 
-        while let chunk = try autoreleasepool(invoking: { try file.read(upToCount: 64 * 1024) }), !chunk.isEmpty {
+        while let chunk = try autoreleasepool(invoking: { try nextChunk() }), !chunk.isEmpty {
             // JSONEncoder writes UTF-8 without a BOM, but tolerate one in
             // older manually copied UTF-8 archives.
             let input = firstChunk && chunk.starts(with: utf8BOM)

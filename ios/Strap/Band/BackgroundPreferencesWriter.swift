@@ -32,6 +32,18 @@ final class BackgroundPreferencesWriter {
         }
     }
 
+    func writeBandMetrics(_ snapshot: SavedBandMetrics, support: URL, removeLegacy: Bool,
+                          completion: @escaping (Bool) -> Void) {
+        queue.async {
+            let saved: Bool
+            do {
+                try BandMetricsStorage.save(snapshot, support: support, defaults: self.defaults, removeLegacy: removeLegacy)
+                saved = true
+            } catch { saved = false }
+            DispatchQueue.main.async { completion(saved) }
+        }
+    }
+
     func flush(completion: @escaping () -> Void) {
         queue.async { DispatchQueue.main.async(execute: completion) }
     }

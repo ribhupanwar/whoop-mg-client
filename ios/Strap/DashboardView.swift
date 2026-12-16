@@ -4,24 +4,40 @@ import SwiftUI
 /// (shared component), plus the customize sheet and baseline progress.
 struct DashboardView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var showCustomize = false
     @State private var trendWindow = 7
     var focusedMetric: String? = nil
 
-    private var demo: Bool { store.isPreview }
-
     var body: some View {
+        let now = Date()
+        let calendar = Calendar.current
+        let window = DashboardHistoryWindow(archive: store.historyDays,
+            todaySupplement: store.dailyVitals(on: JournalStore.dayKey(for: now))?.day,
+            window: trendWindow, now: now, calendar: calendar)
         Screen {
-            VStack(alignment: .leading, spacing: 0) {
-                if focusedMetric == nil { analyticsOverview }
-                if focusedMetric == nil { insightPanel }
-                trendsPanel
-                if focusedMetric == nil { baselinePanel }
-            }
+            DashboardContent(trendWindow: $trendWindow, focusedMetric: focusedMetric,
+                             historyWindow: window, now: now, calendar: calendar)
         }
         .navigationTitle(focusedMetric == "recovery" ? "Recovery" : focusedMetric == "strain" ? "Strain" : "Dashboard")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
 
+private struct DashboardContent: View {
+    @EnvironmentObject private var store: AppStore
+    @Binding var trendWindow: Int
+    let focusedMetric: String?
+    let historyWindow: DashboardHistoryWindow
+    let now: Date
+    let calendar: Calendar
+    private var demo: Bool { store.isPreview }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if focusedMetric == nil { analyticsOverview }
+            if focusedMetric == nil { insightPanel }
+            trendsPanel
+            if focusedMetric == nil { baselinePanel }
+        }
     }
 
     private var analyticsOverview: some View {
@@ -65,28 +81,10 @@ struct DashboardView: View {
         .padding(.top, 10)
     }
 
-    private var previousSevenDays: [DayMetrics] {
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: Date())
-        guard let from = calendar.date(byAdding: .day, value: -13, to: start),
-              let through = calendar.date(byAdding: .day, value: -7, to: start) else { return [] }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let first = formatter.string(from: from)
-        let last = formatter.string(from: through)
-        return presentationDays.filter { $0.dateKey >= first && $0.dateKey <= last }
-    }
+    private var previousSevenDays: [DayMetrics] { historyWindow.precedingWeek }
 
     private func hrv(_ day: DayMetrics) -> Double? { store.dailyVitals(on: day.dateKey)?.hrv }
     private func rhr(_ day: DayMetrics) -> Double? { store.dailyVitals(on: day.dateKey)?.rhr }
-
-    private var presentationDays: [DayMetrics] {
-        let archive = store.historyDays
-        let today = JournalStore.dayKey(for: Date())
-        guard !archive.contains(where: { $0.dateKey == today }),
-              let day = store.dailyVitals(on: today)?.day else { return archive }
-        return archive + [day]
-    }
 
     private func mean(_ values: [Double]) -> Double? {
         guard !values.isEmpty else { return nil }
@@ -113,16 +111,7 @@ struct DashboardView: View {
         return String(format: "%.1f h", missing)
     }
 
-    private var lastSevenDays: [DayMetrics] {
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: Date())
-        guard let from = calendar.date(byAdding: .day, value: -6, to: start) else { return [] }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        let first = formatter.string(from: from)
-        let last = formatter.string(from: start)
-        return presentationDays.filter { $0.dateKey >= first && $0.dateKey <= last }
-    }
+    private var lastSevenDays: [DayMetrics] { historyWindow.currentWeek }
 
     private var averageSleepText: String {
         let values = lastSevenDays.compactMap { $0.reliableSleepHours }
@@ -186,21 +175,7 @@ struct DashboardView: View {
 
     /// Charts use recorded day metrics only; missing days remain missing rather
     /// than silently substituting preview numbers or a zero measurement.
-    private var recentDays: [DayMetrics] {
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
-        guard let start = calendar.date(byAdding: .day, value: -(trendWindow - 1), to: today) else {
-            return []
-        }
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.dateFormat = "yyyy-MM-dd"
-        let startKey = formatter.string(from: start)
-        let endKey = formatter.string(from: today)
-        return presentationDays
-            .filter { $0.dateKey >= startKey && $0.dateKey <= endKey }
-            .sorted { $0.dateKey < $1.dateKey }
-    }
+    private var recentDays: [DayMetrics] { historyWindow.recent }
 
     private var trendsPanel: some View {
         Panel {
@@ -261,27 +236,23 @@ struct DashboardView: View {
     /// future/current day. This avoids leaking today's HRV into its baseline.
     /// A missing seven-day personal baseline is a gap, not a zero bar.
     private var recoveryHistory: [(date: Date, score: Double?)] {
-        let calendar = Calendar.current
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.dateFormat = "yyyy-MM-dd"
-        let daysByKey = Dictionary(uniqueKeysWithValues: store.historyDays.map { ($0.dateKey, $0) })
+        let daysByKey = historyWindow.archiveByKey
         let latestNight = store.latestNightDisplay
-        let end = calendar.startOfDay(for: Date())
+        let end = calendar.startOfDay(for: now)
         return (0..<trendWindow).compactMap { offset -> (date: Date, score: Double?)? in
             guard let date = calendar.date(byAdding: .day, value: offset - trendWindow + 1, to: end) else { return nil }
             let key = formatter.string(from: date)
-            if key == JournalStore.dayKey(for: Date()) {
+            if key == JournalStore.dayKey(for: now) {
                 return (date: date, score: store.currentNightValue(.recovery, on: date))
             }
             if let latestNight, latestNight.dateKey == key {
                 return (date: date, score: latestNight.value(.recovery))
             }
             guard daysByKey[key] != nil else { return (date: date, score: nil) }
-            let result = DatedRecovery.evaluate(day: store.band.days.last { $0.dateKey == key },
-                priorDays: store.band.days, date: date, sleepNeedHours: store.settings.sleepNeedHours,
-                calendar: calendar).result
-            return (date: date, score: result.score ?? store.whoopImportedDays[key]?.recovery)
+            return (date: date, score: store.historicalDashboardRecovery(on: date, key: key, calendar: calendar))
         }
     }
 
@@ -504,15 +475,14 @@ struct DashboardView: View {
     }
 
     private var strainHistory: [(date: Date, strain: Double?)] {
-        let calendar = Calendar.current
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.dateFormat = "yyyy-MM-dd"
-        let values = Dictionary(uniqueKeysWithValues: store.historyDays.map { ($0.dateKey, $0.strain) })
-        let end = calendar.startOfDay(for: Date())
+        let values = historyWindow.archiveByKey
+        let end = calendar.startOfDay(for: now)
         return (0..<trendWindow).compactMap { offset -> (date: Date, strain: Double?)? in
             guard let date = calendar.date(byAdding: .day, value: offset - trendWindow + 1, to: end) else { return nil }
-            return (date: date, strain: values[formatter.string(from: date)] ?? nil)
+            return (date: date, strain: values[formatter.string(from: date)]?.strain)
         }
     }
 

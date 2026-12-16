@@ -41,6 +41,7 @@ final class HistoricalArchiveWriter {
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
     private var liveRRCount: Int?
     private var pendingLegacyLiveRR: [LiveSample]?
+    private var pendingEncodedLegacyLiveRR: Data?
     private let hydrationLock = NSLock()
     private var hydrations = 0
     private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
@@ -477,6 +478,36 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+    /// Load the old preference on the archive queue, not the UI/BLE queue.
+    /// Keep it intact until the atomic migration succeeds; malformed input
+    /// never blocks subsequent native notification writes.
+    func importLegacyLiveRR(defaults: UserDefaults, key: String,
+                            completion: @escaping (Result<(count: Int, recent: [LiveSample]), Error>) -> Void) {
+        queue.async {
+            let result: Result<(count: Int, recent: [LiveSample]), Error> = Result {
+                let data = autoreleasepool { defaults.data(forKey: key) }
+                self.pendingEncodedLegacyLiveRR = data
+                defer { self.pendingEncodedLegacyLiveRR = nil }
+                let opened = try self.open()
+                if let data {
+                    let migrated = try opened.migrateLegacyLiveRR(data: data)
+                    self.liveRRCount = migrated.count
+                    // A pre-existing migration marker is not proof that an
+                    // unexpectedly large legacy preference was fully archived.
+                    // Preserve its exact bytes even when the marker already exists.
+                    if migrated.sourceCount > 3600 {
+                        try SleepRecoveryVault.preserve(data, key: "strap.live.rr.samples.v1",
+                            directory: self.databaseURL.deletingLastPathComponent().appendingPathComponent("sleep-recovery", isDirectory: true))
+                    }
+                    return (migrated.count, migrated.recent)
+                }
+                let count = try opened.migrateLegacyLiveRR([])
+                self.liveRRCount = count
+                return (count, [])
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
     func flush(completion: @escaping (Result<Int, Error>) -> Void) {
         queue.async {
             let result = Result {
@@ -580,6 +611,7 @@ final class HistoricalArchiveWriter {
             let legacy = legacyURL
             let pendingLiveSnapshot = Array(pendingLiveRR.values)
             let legacyLiveSnapshot = pendingLegacyLiveRR
+            let encodedLegacyLiveSnapshot = pendingEncodedLegacyLiveRR
             var captureAudit = HistoricalCaptureRecovery.ReplayAudit(
                 completed: captures == nil,
                 recoveredSamples: 0,
@@ -604,6 +636,9 @@ final class HistoricalArchiveWriter {
                     try staged.migrateLegacyJSON(at: legacy)
                     if let legacyLiveSnapshot {
                         restoredLiveRR += try staged.migrateLegacyLiveRR(legacyLiveSnapshot)
+                    }
+                    if let encodedLegacyLiveSnapshot {
+                        restoredLiveRR += try staged.migrateLegacyLiveRR(data: encodedLegacyLiveSnapshot).count
                     }
                     if !pendingLiveSnapshot.isEmpty {
                         restoredLiveRR += try staged.commitLiveRR(pendingLiveSnapshot)

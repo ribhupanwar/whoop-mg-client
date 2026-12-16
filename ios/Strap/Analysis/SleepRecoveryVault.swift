@@ -7,9 +7,10 @@ enum SleepRecoveryVault {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("sleep-recovery", isDirectory: true)
     }
-    static let keys: Set<String> = ["strap.capture.summary.v1", "strap.sleep.analysis.v1", "strap.days.v1"]
+    static let keys: Set<String> = BandMetricsStorage.legacyKeys
+    private static let retainedEvidenceKeys = keys.union(["strap.live.rr.samples.v1"])
     static func preserve(_ data: Data, key: String, directory: URL = directory) throws {
-        guard keys.contains(key) else { return }
+        guard retainedEvidenceKeys.contains(key) else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(key + "-" + PersistenceDiagnostics.digest(data) + ".json")
         if !FileManager.default.fileExists(atPath: url.path) {
@@ -32,7 +33,9 @@ enum SleepRecoveryVault {
             }
         }
         autoreleasepool {
-            if let data = defaults.data(forKey: "strap.capture.summary.v1") {
+            if let stored = try? BandMetricsStorage.savedSummary(support: directory.deletingLastPathComponent()) {
+                appendCandidates(stored, provenance: "Saved capture summary")
+            } else if let data = defaults.data(forKey: "strap.capture.summary.v1") {
                 appendCandidates(data, provenance: "Saved capture summary")
             }
         }

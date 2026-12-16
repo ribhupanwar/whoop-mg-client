@@ -1169,6 +1169,26 @@ final class HistoryDatabase {
             return try liveRRCount()
         }
     }
+    /// Preserve exact legacy notification IDs and original suffix ordering
+    /// while decoding at most one bounded JSON batch at a time. The marker
+    /// and all insertions share one rollback boundary.
+    func migrateLegacyLiveRR(data: Data) throws -> (count: Int, recent: [LiveSample], sourceCount: Int) {
+        try transaction {
+            let needsMigration = try metadata("legacy_live_rr_preferences_imported") == nil
+            var recent: [LiveSample] = []
+            var sourceCount = 0
+            try LegacyJSONArrayReader.forEachBatch(LiveSample.self, data: data) { batch in
+                sourceCount += batch.count
+                if needsMigration {
+                    _ = try insertLiveRR(batch.map { try LiveRRRecord.legacy($0) })
+                }
+                recent.append(contentsOf: batch)
+                if recent.count > 3600 { recent.removeFirst(recent.count - 3600) }
+            }
+            if needsMigration { try setMetadata("legacy_live_rr_preferences_imported", value: "1") }
+            return (try liveRRCount(), recent, sourceCount)
+        }
+    }
     @discardableResult
     func commitLiveRR(_ rows: [LiveRRRecord]) throws -> Int {
         guard !rows.isEmpty else { return 0 }
