@@ -317,14 +317,22 @@ enum PersistenceDiagnostics {
         }
         journal.update("preferences", force: true)
         try checkCancellation()
-        let preferences = try preferencesProvider()
-        try checkCancellation()
-        let safe = preferences.filter { permittedKey($0.key) }
-        try autoreleasepool {
-            let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
-            try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
+        // Materialize preferences only within this phase. Carry just compact
+        // inventory and identity evidence into SQLite backup and ZIP packaging.
+        let preferenceEvidence = try autoreleasepool { () -> (identifier: String?, records: [RecordInventory]) in
+            let preferences = try preferencesProvider()
+            try checkCancellation()
+            let safe = preferences.filter { permittedKey($0.key) }
+            try autoreleasepool {
+                let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
+                try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
+            }
+            try checkCancellation()
+            let identifier = DeviceIdentityEvidence.preferredBandID(preferences: preferences, defaults: defaults)
+            let records = inventory(safe)
+            try checkCancellation()
+            return (identifier, records)
         }
-        try checkCancellation()
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
@@ -408,9 +416,9 @@ enum PersistenceDiagnostics {
         // Optional identity evidence for the upgrade verifier. Contains only a
         // salted SHA-256 of the paired-band identifier, never the raw value.
         let deviceIdentity = DeviceIdentityEvidence.make(
-            identifier: DeviceIdentityEvidence.preferredBandID(preferences: preferences, defaults: defaults),
+            identifier: preferenceEvidence.identifier,
             checkpoint: checkpoint)
-        let inventoryRecords = inventory(safe)
+        let inventoryRecords = preferenceEvidence.records
         try checkCancellation()
         let manifest = Manifest(formatVersion: 1, purpose: fullBackup ? "strap-backup" : "diagnostics", createdAt: Date(),
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
