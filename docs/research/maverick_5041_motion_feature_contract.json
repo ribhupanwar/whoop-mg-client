@@ -1,5 +1,5 @@
 {
-  "schema_version": "maverick-50.41-motion-contract-v2",
+  "schema_version": "maverick-50.41-motion-contract-v3",
   "generated_date": "2026-12-15",
   "reference_firmware": {
     "version": "50.41.1.0",
@@ -78,7 +78,7 @@
         "label": "R22",
         "wrapper_va": "0x00098fa0",
         "serializer_va": "0x000987e0",
-        "purpose": "Diagnostic research telemetry (176B inner, tags 1..6 and 9): IBI, tag4 steps, tag5 PIP copy, tag6 decimated 25 Hz accel + wrapping counters",
+        "purpose": "Diagnostic research telemetry (176B inner, tags 1..6, 8, and 9): IBI, tag4 steps, tag5 PIP copy, tag6 decimated 25 Hz accel + wrapping counters, tag8 PCONF-gated error counters",
         "motion_payload": true
       },
       {
@@ -90,7 +90,13 @@
         "motion_payload": false
       }
     ],
-    "absent_revisions": [9, 12, 19, 24, 25, 28]
+    "absent_revisions": [9, 12, 19, 24, 25, 28],
+    "r19_24_25_28_producer_scan": {
+      "scan_range_va": "0x00094000..0x0009a000",
+      "scheduler_va": "0x00094ba0",
+      "verified_producers_found": 0,
+      "conclusion": "No R19, R24, R25, or R28 packet builders exist in 50.41.1.0; only R16, R17, R18, R20, R21, R22, and R26 are scheduled."
+    }
   },
   "firmware_models_and_fsms": [
     {
@@ -273,16 +279,23 @@
       "fft_points": 2048,
       "bin_spacing_hz": 0.01220703125,
       "bin_spacing_cpm": 0.732421875,
-      "bin_clamp": [12, 782],
-      "max_cpm": 573.0,
+      "bin_clamp": [21, 573],
+      "wire_max_bin": 255,
+      "harmonic_matcher_max_cpm": 419.677734375,
+      "wire_max_cpm": 186.767578125,
+      "observation_window_samples": 250,
+      "observation_window_seconds": 10.0,
       "firmware_va": "0x000ae404",
-      "ratio_gate_va": "0x000b4074",
+      "harmonic_selector_va": "0x000b4074",
+      "saturator_va": "0x000a8b24",
+      "saturator_file_offset": "0x05fb24",
       "ratio_gate_threshold": 1.666,
       "low_freq_threshold_hz": 0.6,
-      "formula": "round(clamp(peak_hz * 60.0, 0.0, 573.0) * 255.0 / 573.0)",
+      "formula": "clamp_u8(round(peak_hz * 2048.0 / 25.0)) where 0=absent/gated and 255=saturated >= 186.77 cpm (3.1128 Hz); 573.0f in 0x000b4074 is the internal 20-harmonic FFT bin ceiling, not the uint8 denominator.",
       "strap_decoder": "V18Sample.auxiliary_byte(97)",
       "strap_utilization": "decoded_raw_auxiliary_unused_downstream",
-      "sport_utility": "Captures repetitive cadence periodicity for Rowing (~20-35 spm), Elliptical/Walking/Running (~90-180 spm), Cycling (~70-100 rpm)"
+      "physical_role": "Optical PPG motion-harmonic cancellation fundamental frequency (21s median-filtered, +-25%/0.5 rate-limited); NOT a repetition counter.",
+      "sport_utility": "Periodic cadence cue up to ~187 cpm when nonzero (Rowing/Running/Cycling/Walking cadence), secondary to full-spectrum 100 Hz R21 Goertzel features."
     },
     {
       "id": "r18_optical_stats_98_101",
@@ -361,8 +374,43 @@
       "strap_decoder": "whoop.records.V22ResearchRecord.tag6_wire_fields",
       "strap_utilization": "decoded_research_only",
       "sport_utility": "Provides 25 Hz decimated accel and per-axis suprathreshold activity counters when full R21 is disabled"
+    },
+    {
+      "id": "r22_tag8_error_counters",
+      "packet": "R22",
+      "tag": 8,
+      "firmware_va": "0x000b1bec",
+      "file_offset": "0x068bec",
+      "pconf_flag": "enable_r22_v8_packets",
+      "formula": "Saturated uint8 counters of 0x3b/0x3c internal optical/motion error events copied into R22 tag 8 body",
+      "strap_utilization": "undecoded_diagnostic_tag",
+      "sport_utility": "Diagnostic quality counter only; no kinematic sport utility"
     }
   ],
+  "phase3_validation_summary": {
+    "indirect_dispatch_ghidra_total": 471,
+    "indirect_dispatch_linear_capstone_candidates": 681,
+    "indirect_dispatch_breakdown": {
+      "zephyr_log_cbprintf_vtable": 302,
+      "rtos_libc_cmsis_dsp": 46,
+      "zephyr_device_api_vtables": 34,
+      "cli_ble_flash_dispatchers": 8,
+      "sensor_region_sort_comparators": 5,
+      "other_driver_ble_shell_workqueue": 76,
+      "sport_classifier_indirect_sites": 0
+    },
+    "physical_r18_r21_cross_validation": {
+      "source_archive": "STRAP-diagnostics-95D19041-FE64-4838-A013-E7A20E3F29CF.zip",
+      "device_firmware": "50.44.1.0",
+      "paired_seconds_count": 20790,
+      "verified_lag_seconds": 0,
+      "dynamic_accel_mean_abs_err_g": 0.0,
+      "dynamic_accel_max_abs_err_f32_g": 0.0000010,
+      "gravity_xyz_max_abs_err_f32_g": 0.0,
+      "partial_r21_windows_matched": 55,
+      "sw_step_override_rate_all_r18": 0.02702
+    }
+  },
   "pr640_handoff_mapping": {
     "R21_HYBRID_DOMAIN": {
       "dimension": 32,

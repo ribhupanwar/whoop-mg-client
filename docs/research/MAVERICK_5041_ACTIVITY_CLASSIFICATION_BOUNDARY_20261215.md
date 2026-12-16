@@ -9,6 +9,7 @@
   - **Compressed `.zbin` SHA-256**: `1eddf82b2f97d28cad36baf494eae250130e2bd0fe54a538fca68593f8ff0c04`
 - **Ghidra Project & Mapping**: `Maverick_50_41_Base49000_20261213-182243-639179` (`ARM:LE:32:Cortex`, static flash rebase `0x49000`; `rebased_addr = file_offset + 0x49000`), opened strictly `-readOnly -noanalysis`.
 - **Reproducible Verification Tool**: [maverick_5041_activity_audit.py](file:///C:/Users/ribhu/whoop-mg-client/.worktrees/maverick-5041-activity/tools/research/maverick_5041_activity_audit.py) and [test_maverick_5041_activity_audit.py](file:///C:/Users/ribhu/whoop-mg-client/.worktrees/maverick-5041-activity/tests/test_maverick_5041_activity_audit.py).
+- **Phase 3 Validation, Physical Cross-Validation & STRAP Matrix**: See [MAVERICK_5041_PHASE3_VALIDATION_AND_INTEGRATION_20261215.md](MAVERICK_5041_PHASE3_VALIDATION_AND_INTEGRATION_20261215.md) and [strap_firmware_utilization_matrix.json](strap_firmware_utilization_matrix.json).
 
 ---
 

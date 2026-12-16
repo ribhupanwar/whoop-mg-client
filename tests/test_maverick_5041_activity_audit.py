@@ -60,6 +60,9 @@ def _build_synthetic_firmware() -> bytearray:
     struct.pack_into("<2f", img, 0x162010, -6.336701, -0.132917)
     struct.pack_into("<2f", img, 0x10B1A8, -1.1332254, 0.4344278)
     struct.pack_into("<H", img, 0x001000, 0x4798)  # BLX r3
+    # Plant Phase 3 spectral saturator call (0x000a31a8 -> BL 0x000a8b24) & cmp r0, #0xff at 0x05fb24
+    write_bl(0x000A31A8, 0x000A8B24)
+    img[0x05FB24 : 0x05FB26] = b"\xff\x28"
     return img
 
 
@@ -101,6 +104,10 @@ class Maverick5041ActivityAuditTests(unittest.TestCase):
 
         blx = audit.scan_indirect_blx_sites(synthetic, scan_end=0x002000)
         assert any(s["file_offset"] == 0x001000 and s["register"] == "r3" for s in blx["sample_sites"])
+
+        p3 = audit.verify_phase3_spectral_clamp_and_scheduler(synthetic)
+        assert p3["r18_spectral_clamp_bl_matched"] is True
+        assert p3["clamp_u8_signature_matched"] is True
 
 
     def test_negative_fixtures_reject_tampered_bl_blx_and_pconf(self) -> None:
@@ -148,6 +155,8 @@ class Maverick5041ActivityAuditTests(unittest.TestCase):
         assert report["packet_census"]["exact_7_revision_match"] is True
         assert all(v["matched_at_expected_offset"] for v in report["string_anchors"].values())
         assert all(v["matches"] for v in report["dsp_constants"].values())
+        assert report["phase3_spectral_and_clamp_checks"]["r18_spectral_clamp_bl_matched"] is True
+        assert report["phase3_spectral_and_clamp_checks"]["clamp_u8_signature_matched"] is True
         assert report["pconf_table"]["expected_flags_matched"] is True
         assert report["embedded_models"]["all_verified_models_matched"] is True
         assert report["indirect_blx_scan"]["site_count"] > 0

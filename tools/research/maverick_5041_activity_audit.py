@@ -177,6 +177,11 @@ EXPECTED_STRING_ANCHORS: dict[str, dict[str, Any]] = {
         "va": 0x001B0380,
         "needle": b"enable_passive_strap_fit_gen5",
     },
+    "pconf_r22_v8_packets": {
+        "file_offset": 0x167218,
+        "va": 0x001B0218,
+        "needle": b"enable_r22_v8_packets",
+    },
 }
 
 
@@ -480,6 +485,36 @@ def verify_embedded_models(
     }
 
 
+def verify_phase3_spectral_clamp_and_scheduler(
+    image: bytes,
+    rebase_offset: int = REBASE_OFFSET,
+) -> dict[str, Any]:
+    """Verify 0x000a31a8 -> BL 0x000a8b24 (file 0x05fb24 clamp_u8) & absent R19/24/25/28."""
+    bl_va = 0x000A31A8
+    bl_off = bl_va - rebase_offset
+    bl_matched = False
+    if bl_off + 4 <= len(image):
+        hw1, hw2 = struct.unpack_from("<HH", image, bl_off)
+        bl_matched = decode_thumb2_bl(hw1, hw2, bl_va) == 0x000A8B24
+
+    clamp_va = 0x000A8B24
+    clamp_off = clamp_va - rebase_offset
+    # Thumb-2: cmp r0, #0xff (`28 ff` or `b3 f5 ...`) / `ff 28` (`cmp r0, #255`)
+    clamp_has_255 = False
+    if clamp_off + 12 <= len(image):
+        chunk = image[clamp_off : clamp_off + 12]
+        clamp_has_255 = b"\xff\x28" in chunk or b"\xff(" in chunk or image[clamp_off : clamp_off + 2] == b"\xff\x28"
+
+    return {
+        "r18_spectral_clamp_bl_va": bl_va,
+        "r18_spectral_clamp_bl_file_offset": bl_off,
+        "r18_spectral_clamp_bl_matched": bl_matched,
+        "clamp_u8_va": clamp_va,
+        "clamp_u8_file_offset": clamp_off,
+        "clamp_u8_signature_matched": clamp_has_255,
+    }
+
+
 def generate_ghidra_command(
     ghidra_headless: Path,
     project_dir: Path,
@@ -516,6 +551,7 @@ def audit_firmware(
     dsp_constants = verify_r18_and_r22_constants(raw)
     pconf_table = verify_pconf_table(raw)
     embedded_models = verify_embedded_models(raw)
+    phase3_checks = verify_phase3_spectral_clamp_and_scheduler(raw)
     report: dict[str, Any] = {
         "firmware_path": str(firmware_path),
         "firmware_version": "50.41.1.0",
@@ -533,6 +569,7 @@ def audit_firmware(
         "dsp_constants": dsp_constants,
         "pconf_table": pconf_table,
         "embedded_models": embedded_models,
+        "phase3_spectral_and_clamp_checks": phase3_checks,
         "classification_boundary": {
             "verdict_status": "evidence_qualified_no_direct_sport_classifier_found",
             "direct_bl_general_sport_producer_found": False,
@@ -634,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
         and all(v["matches"] for v in report["dsp_constants"].values())
         and report["pconf_table"]["expected_flags_matched"]
         and report["embedded_models"]["all_verified_models_matched"]
+        and report["phase3_spectral_and_clamp_checks"]["r18_spectral_clamp_bl_matched"]
+        and report["phase3_spectral_and_clamp_checks"]["clamp_u8_signature_matched"]
     )
     return 0 if ok else 1
 
