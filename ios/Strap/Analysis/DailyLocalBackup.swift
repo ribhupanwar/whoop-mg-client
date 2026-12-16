@@ -74,9 +74,16 @@ actor DailyLocalBackup {
         let directory = support.appendingPathComponent("daily-backups", isDirectory: true)
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            Self.removeInterruptedStaging(in: directory)
             let archives = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])
                 .filter { $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-") }
             let repository = Self.repository(in: directory)
+            // Fail closed: with encryption enabled but the key unavailable
+            // (reinstall, new phone) a backup must not fall back to plaintext.
+            if BackupEncryptionManager(store: StrapBackup.defaultKeyStore).isEnabled(repositoryRoot: repository.root),
+               repository.keys == nil {
+                throw BackupKeyRequired()
+            }
             let newest = (archives.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }
                           + [repository.newestDate()].compactMap { $0 }).max()
             let recorded = UserDefaults.standard.object(forKey: Self.lastSuccessKey) as? Date
@@ -103,6 +110,9 @@ actor DailyLocalBackup {
                         if created < cutoff { try? fm.removeItem(at: old) }
                     }
                 } catch { retentionError = error }
+            } else {
+                // Keep-forever still sweeps orphans from interrupted backups.
+                do { try repository.cleanup() } catch { retentionError = error }
             }
             UserDefaults.standard.set(now, forKey: Self.lastSuccessKey)
             if let retentionError {
@@ -116,8 +126,21 @@ actor DailyLocalBackup {
         }
     }
 
-    static func repository(in directory: URL) -> ChunkedBackupRepository {
-        ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
+    /// Attaches the repository key when encryption is enabled and the Keychain
+    /// (or a just-supplied recovery key) provides it.
+    static func repository(in directory: URL, keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore) -> ChunkedBackupRepository {
+        var repository = ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
+        repository.keys = try? BackupEncryptionManager(store: keyStore).keys(repositoryRoot: repository.root)
+        return repository
+    }
+
+    /// Removes `.pending-*` staging trees left by a backup that was interrupted.
+    /// Runs only while no backup is active in this process.
+    static func removeInterruptedStaging(in directory: URL) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(".pending-") {
+            try? fm.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     /// Staging holds one temporary full copy of the source data.

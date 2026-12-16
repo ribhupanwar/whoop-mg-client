@@ -16,6 +16,12 @@ import zlib
 /// dataset size. Publication is chunk files first, manifest last, each through
 /// a `.partial` file and rename, so an interruption never exposes a snapshot
 /// with missing data.
+///
+/// Without `keys` the store writes the original unencrypted format (version 1
+/// manifests, SHA-256 chunk names) and every existing backup stays readable.
+/// With `keys` new data is authenticated-encrypted (see `BackupCrypto`):
+/// version 2 sealed manifests and HMAC chunk names. Both generations coexist
+/// in one repository; chunks are content-addressed per generation.
 struct ChunkedBackupRepository {
     /// A multiple of every SQLite page size up to 64 KiB, so unchanged
     /// database pages deduplicate across snapshots.
@@ -52,6 +58,10 @@ struct ChunkedBackupRepository {
     let root: URL
     var reserveBytes = ChunkedBackupRepository.defaultReserveBytes
     var availableBytes: (URL) -> Int64? = ChunkedBackupRepository.freeBytes
+    /// Present when new snapshots must be encrypted and encrypted ones opened.
+    var keys: BackupKeys?
+    /// When true, unauthenticated version 1 manifests are refused.
+    var requireAuthenticatedManifests = false
 
     private var chunksURL: URL { root.appendingPathComponent("chunks", isDirectory: true) }
     private var snapshotsURL: URL { root.appendingPathComponent("snapshots", isDirectory: true) }
@@ -72,7 +82,11 @@ struct ChunkedBackupRepository {
     @discardableResult
     func commit(folder: URL, files: [SourceFile], now: Date = Date(),
                 cancelled: () -> Bool = { false }) throws -> (snapshot: Snapshot, statistics: Statistics) {
-        try locked {
+        // Fail closed: once encryption is enabled, never silently write plaintext.
+        if keys == nil, FileManager.default.fileExists(atPath: BackupEncryptionManager.envelopeURL(root).path) {
+            throw BackupKeyRequired()
+        }
+        return try locked {
             removePartials()
             var statistics = Statistics()
             var budget = try writeBudget()
@@ -97,11 +111,12 @@ struct ChunkedBackupRepository {
                         guard !data.isEmpty else { return }
                         whole.update(data: data)
                         bytes += Int64(data.count)
-                        let name = Self.hex(SHA256.hash(data: data))
+                        let name = keys.map { BackupCrypto.chunkName(data, keys: $0) } ?? Self.hex(SHA256.hash(data: data))
                         chunks.append(name)
                         // An existing chunk is trusted only after its content
                         // verifies; a damaged one is rewritten from the source.
-                        if seen.contains(name) || (try? load(name)) != nil {
+                        // Reuse never re-encrypts, so no nonce is ever repeated.
+                        if seen.contains(name) || (try? load(name, requireEncrypted: keys != nil)) != nil {
                             statistics.reusedChunks += 1
                         } else {
                             let written = try store(data, name: name, budget: budget)
@@ -124,8 +139,9 @@ struct ChunkedBackupRepository {
             }
             Self.syncDirectory(chunksURL)
             let id = String(format: "%013.0f", now.timeIntervalSince1970 * 1000) + "-" + UUID().uuidString
-            let snapshot = Snapshot(version: 1, id: id, createdAt: now, files: entries)
-            let encoded = try JSONEncoder().encode(snapshot)
+            let snapshot = Snapshot(version: keys == nil ? 1 : 2, id: id, createdAt: now, files: entries)
+            var encoded = try JSONEncoder().encode(snapshot)
+            if let keys { encoded = try JSONEncoder().encode(BackupCrypto.sealManifest(encoded, id: id, keys: keys)) }
             guard Int64(encoded.count) <= budget else { throw Self.noSpace }
             try publish(encoded, to: snapshotURL(id))
             return (snapshot, statistics)
@@ -160,7 +176,7 @@ struct ChunkedBackupRepository {
         try Self.validateID(id)
         try locked {
             let snapshot = try decode(snapshotURL(id))
-            for file in snapshot.files { try assemble(file) { _ in } }
+            for file in snapshot.files { try assemble(file, requireEncrypted: snapshot.version == 2) { _ in } }
         }
     }
 
@@ -196,7 +212,7 @@ struct ChunkedBackupRepository {
                     }
                     let output = try FileHandle(forWritingTo: target)
                     defer { try? output.close() }
-                    try assemble(file) { try output.write(contentsOf: $0) }
+                    try assemble(file, requireEncrypted: snapshot.version == 2) { try output.write(contentsOf: $0) }
                     try output.synchronize()
                 }
                 try fm.moveItem(at: staging, to: destination)
@@ -207,14 +223,19 @@ struct ChunkedBackupRepository {
         }
     }
 
-    // MARK: - Retention
+    // MARK: - Retention and cleanup
 
     /// Removes snapshots older than `cutoff`, always keeping the newest, then
-    /// deletes chunks no retained snapshot references. Any unreadable manifest
-    /// aborts before anything is deleted.
+    /// deletes chunks no retained snapshot references.
+    ///
+    /// Safety: every manifest is decoded (and, if sealed, authenticated) *before*
+    /// anything is deleted. A manifest that cannot be read, including an
+    /// encrypted one when the key is unavailable, aborts the whole operation, so
+    /// a chunk is never removed on the strength of an incomplete live set.
     func prune(olderThan cutoff: Date) throws {
         try locked {
             let fm = FileManager.default
+            removePartials()
             // One manifest is decoded at a time to keep memory bounded.
             let all = try manifestURLs().sorted { $0.lastPathComponent > $1.lastPathComponent }
             guard !all.isEmpty else { return }
@@ -227,12 +248,53 @@ struct ChunkedBackupRepository {
                     else { for file in snapshot.files { live.formUnion(file.chunks) } }
                 }
             }
+            // Manifests go first: a crash afterwards leaves only orphan chunks,
+            // which the next sweep removes. The reverse order could leave a
+            // retained manifest pointing at deleted data.
             for url in expired { try fm.removeItem(at: url) }
-            guard let entries = fm.enumerator(at: chunksURL, includingPropertiesForKeys: nil) else { return }
-            for case let url as URL in entries where url.lastPathComponent.count == 64 {
-                if !live.contains(url.lastPathComponent) { try fm.removeItem(at: url) }
-            }
+            try removeOrphans(live: live)
         }
+    }
+
+    /// Removes interrupted-write artifacts (`.partial`) and chunks that no
+    /// published snapshot references, e.g. from a backup that stopped before its
+    /// manifest was published. Aborts untouched if any manifest cannot be read.
+    func cleanup() throws {
+        try locked {
+            removePartials()
+            var live = Set<String>()
+            for url in try manifestURLs() {
+                try autoreleasepool { for file in try decode(url).files { live.formUnion(file.chunks) } }
+            }
+            try removeOrphans(live: live)
+        }
+    }
+
+    /// True when any published manifest is a sealed (version 2) manifest.
+    func hasEncryptedSnapshots() -> Bool {
+        ((try? manifestURLs()) ?? []).contains { (try? Self.header(of: $0)) == 2 }
+    }
+
+    private func removeOrphans(live: Set<String>) throws {
+        let fm = FileManager.default
+        guard let entries = fm.enumerator(at: chunksURL, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+        var directories: [URL] = []
+        for case let url as URL in entries {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            if values?.isRegularFile != true { directories.append(url); continue }
+            let name = url.lastPathComponent
+            // Only well-formed chunk files in their own fan-out folder are ours.
+            guard Self.isChunkName(name), url.deletingLastPathComponent().lastPathComponent == String(name.prefix(2)),
+                  !live.contains(name) else { continue }
+            try fm.removeItem(at: url)
+        }
+        for directory in directories where directory != chunksURL {
+            if ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? ["-"]).isEmpty { try? fm.removeItem(at: directory) }
+        }
+    }
+
+    private static func isChunkName(_ name: String) -> Bool {
+        name.utf8.count == 64 && name.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
     }
 
     // MARK: - Internals
@@ -289,12 +351,38 @@ struct ChunkedBackupRepository {
             .filter { $0.pathExtension == "json" }
     }
 
+    private struct Header: Decodable { let version: Int }
+
+    private static func header(of url: URL) throws -> Int {
+        try JSONDecoder().decode(Header.self, from: Data(contentsOf: url)).version
+    }
+
     private func decode(_ url: URL) throws -> Snapshot {
-        let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
-        guard snapshot.version == 1, snapshot.id + ".json" == url.lastPathComponent,
+        let raw = try Data(contentsOf: url)
+        let snapshot: Snapshot
+        let version = try JSONDecoder().decode(Header.self, from: raw).version
+        switch version {
+        case 1:
+            guard !requireAuthenticatedManifests else {
+                throw Failure(message: "Unauthenticated backup manifest refused.")
+            }
+            snapshot = try JSONDecoder().decode(Snapshot.self, from: raw)
+        case 2:
+            let envelope = try JSONDecoder().decode(BackupCrypto.SealedManifest.self, from: raw)
+            guard envelope.version == 2, envelope.id + ".json" == url.lastPathComponent else {
+                throw Failure(message: "Unsupported backup snapshot.")
+            }
+            guard let keys else { throw BackupKeyRequired() }
+            snapshot = try JSONDecoder().decode(Snapshot.self, from: BackupCrypto.openManifest(envelope, keys: keys))
+            guard snapshot.id == envelope.id else { throw Failure(message: "Backup manifest does not match its identity.") }
+        default:
+            throw Failure(message: "Unsupported backup snapshot.")
+        }
+        guard snapshot.version == version, snapshot.id + ".json" == url.lastPathComponent,
               Self.isSafe(snapshot.id), !snapshot.id.contains("/"),
               Set(snapshot.files.map(\.path)).count == snapshot.files.count,
-              snapshot.files.allSatisfy({ Self.isSafe($0.path) && $0.bytes >= 0 }) else {
+              snapshot.files.allSatisfy({ Self.isSafe($0.path) && $0.bytes >= 0
+                  && $0.chunks.allSatisfy(Self.isChunkName) }) else {
             throw Failure(message: "Unsupported backup snapshot.")
         }
         return snapshot
@@ -322,8 +410,8 @@ struct ChunkedBackupRepository {
         Self.syncDirectory(url.deletingLastPathComponent())
     }
 
-    /// Format: one codec byte (0 raw, 1 zlib) followed by the payload.
-    private func store(_ data: Data, name: String, budget: Int64) throws -> Int64 {
+    /// Legacy record body: one codec byte (0 raw, 1 zlib) followed by the payload.
+    private static func pack(_ data: Data) -> Data {
         var length = compressBound(uLong(data.count))
         var packed = [UInt8](repeating: 0, count: Int(length) + 1)
         let status = data.withUnsafeBytes { source in
@@ -332,51 +420,76 @@ struct ChunkedBackupRepository {
                           source.bindMemory(to: UInt8.self).baseAddress!, uLong(data.count), 1)
             }
         }
-        let record: Data
         if status == Z_OK, Int(length) < data.count {
             packed[0] = 1
-            record = Data(packed[0...Int(length)])
-        } else {
-            record = Data([0]) + data
+            return Data(packed[0...Int(length)])
         }
+        return Data([0]) + data
+    }
+
+    private static func unpack(_ body: Data) throws -> Data {
+        let damaged = Failure(message: "Backup data is missing or damaged.")
+        guard body.count > 1, body.count <= chunkSize + 1 else { throw damaged }
+        let payload = Data(body.dropFirst())
+        switch body[body.startIndex] {
+        case 0:
+            return payload
+        case 1:
+            var length = uLongf(chunkSize)
+            var output = [UInt8](repeating: 0, count: chunkSize)
+            let status = payload.withUnsafeBytes { source in
+                uncompress(&output, &length, source.bindMemory(to: UInt8.self).baseAddress!, uLong(payload.count))
+            }
+            guard status == Z_OK else { throw damaged }
+            return Data(output[0..<Int(length)])
+        default:
+            throw damaged
+        }
+    }
+
+    /// Compresses, then (when keys are set) encrypts with a fresh random nonce.
+    private func store(_ data: Data, name: String, budget: Int64) throws -> Int64 {
+        var record = Self.pack(data)
+        if let keys { record = try BackupCrypto.sealChunk(record, name: name, keys: keys) }
         guard Int64(record.count) <= budget else { throw Self.noSpace }
         try publish(record, to: chunkURL(name))
         return Int64(record.count)
     }
 
-    private func load(_ name: String) throws -> Data {
+    /// Reads and verifies one chunk. Plain chunks must hash to their name;
+    /// encrypted ones must authenticate and match their keyed name.
+    private func load(_ name: String, requireEncrypted: Bool = false) throws -> Data {
         let damaged = Failure(message: "Backup data is missing or damaged.")
-        guard name.count == 64, name.allSatisfy(\.isHexDigit) else { throw damaged }
+        guard Self.isChunkName(name) else { throw damaged }
         let input = try FileHandle(forReadingFrom: chunkURL(name))
         defer { try? input.close() }
-        let record = try input.read(upToCount: Self.chunkSize + 2) ?? Data()
-        guard record.count > 1, record.count <= Self.chunkSize + 1 else { throw damaged }
-        let payload = Data(record.dropFirst())
-        let data: Data
+        let record = try input.read(upToCount: BackupCrypto.maxEncryptedRecord + 1) ?? Data()
+        guard record.count > 1, record.count <= BackupCrypto.maxEncryptedRecord else { throw damaged }
         switch record[record.startIndex] {
-        case 0:
-            data = payload
-        case 1:
-            var length = uLongf(Self.chunkSize)
-            var output = [UInt8](repeating: 0, count: Self.chunkSize)
-            let status = payload.withUnsafeBytes { source in
-                uncompress(&output, &length, source.bindMemory(to: UInt8.self).baseAddress!, uLong(payload.count))
-            }
-            guard status == Z_OK else { throw damaged }
-            data = Data(output[0..<Int(length)])
+        case BackupCrypto.encryptedCodec:
+            guard let keys else { throw BackupKeyRequired() }
+            let data: Data
+            do { data = try Self.unpack(BackupCrypto.openChunk(record, name: name, keys: keys)) }
+            catch { throw damaged }
+            guard BackupCrypto.chunkName(data, keys: keys) == name else { throw damaged }
+            return data
+        case 0, 1:
+            // A sealed snapshot never accepts an unencrypted substitute.
+            guard !requireEncrypted else { throw damaged }
+            let data = try Self.unpack(record)
+            guard Self.hex(SHA256.hash(data: data)) == name else { throw damaged }
+            return data
         default:
             throw damaged
         }
-        guard Self.hex(SHA256.hash(data: data)) == name else { throw damaged }
-        return data
     }
 
-    private func assemble(_ file: FileEntry, write: (Data) throws -> Void) throws {
+    private func assemble(_ file: FileEntry, requireEncrypted: Bool, write: (Data) throws -> Void) throws {
         var hash = SHA256()
         var bytes: Int64 = 0
         for name in file.chunks {
             try autoreleasepool {
-                let data = try load(name)
+                let data = try load(name, requireEncrypted: requireEncrypted)
                 hash.update(data: data)
                 bytes += Int64(data.count)
                 try write(data)

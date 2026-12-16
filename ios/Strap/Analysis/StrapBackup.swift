@@ -8,6 +8,9 @@ enum StrapBackup {
     struct Preview {
         let folder: URL
         let manifest: PersistenceDiagnostics.Manifest
+        /// True when `folder` is a temporary tree this module created for the
+        /// preview. Staging may then move it into place instead of copying it.
+        var isDisposable = false
         var description: String {
             "\(manifest.database?.rows ?? 0) SQLite records plus retained legacy/capture evidence · \(manifest.files.filter { !$0.path.hasPrefix("source-inventory/") }.count) files. Existing raw seconds and storage keys are retained. Conflicting collections are kept in the recovery archive, not silently replaced. Apply on next app launch."
         }
@@ -59,18 +62,32 @@ enum StrapBackup {
     /// file digest is verified while the tree is rebuilt in a temporary folder,
     /// then the rebuilt tree goes through the same manifest, path, checksum and
     /// preference validation as a ZIP before it can be staged.
-    static func inspectSnapshot(_ manifestURL: URL) throws -> Preview {
+    ///
+    /// Encrypted snapshots use the Keychain key when present; otherwise pass the
+    /// recovery key (`recoveryKey`), which also re-saves the key to the Keychain.
+    static func inspectSnapshot(_ manifestURL: URL, recoveryKey: String? = nil,
+                                keyStore: BackupKeyStoring = defaultKeyStore) throws -> Preview {
         let directory = manifestURL.deletingLastPathComponent()
         guard manifestURL.pathExtension == "json", directory.lastPathComponent == "snapshots" else {
             throw failure("Unsupported backup snapshot.")
         }
-        let repository = ChunkedBackupRepository(root: directory.deletingLastPathComponent())
+        var repository = ChunkedBackupRepository(root: directory.deletingLastPathComponent())
+        let manager = BackupEncryptionManager(store: keyStore)
+        if manager.isEnabled(repositoryRoot: repository.root) {
+            if let recoveryKey {
+                repository.keys = try manager.recover(repositoryRoot: repository.root, recoveryKey: recoveryKey)
+            } else {
+                repository.keys = try manager.keys(repositoryRoot: repository.root)
+            }
+        }
         let id = manifestURL.deletingPathExtension().lastPathComponent
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
         do {
             try repository.materialize(id, to: folder)
-            return try validate(folder)
+            var preview = try validate(folder)
+            preview.isDisposable = true
+            return preview
         } catch {
             try? fm.removeItem(at: folder)
             try? fm.removeItem(at: folder.appendingPathExtension("partial"))
@@ -80,6 +97,14 @@ enum StrapBackup {
 
     /// Newest automatic snapshot that fully verifies. A damaged newer snapshot is
     /// skipped (and reported only if none verifies), never partially restored.
+    static var defaultKeyStore: BackupKeyStoring {
+        #if canImport(Security)
+        return KeychainBackupKeyStore()
+        #else
+        return UnavailableKeyStore()
+        #endif
+    }
+
     static func inspectLatestAutomatic(support: URL) throws -> Preview {
         let repository = DailyLocalBackup.repository(in: support.appendingPathComponent("daily-backups", isDirectory: true))
         var firstError: Error?
@@ -141,7 +166,9 @@ enum StrapBackup {
                 guard actual == UInt64(entry.uncompressedSize) else { throw failure("Incomplete backup file.") }
             }
             guard extracted == size else { throw failure("Incomplete backup extraction.") }
-            return try validate(folder)
+            var preview = try validate(folder)
+            preview.isDisposable = true
+            return preview
         } catch {
             try? fm.removeItem(at: folder)
             throw error
@@ -228,6 +255,13 @@ enum StrapBackup {
         // Copy to a unique sibling, then atomically publish the pending request.
         let staging = support.appendingPathComponent("restore-staging-" + UUID().uuidString)
         do {
+            if preview.isDisposable, (try? sameVolume(preview.folder, support)) == true {
+                // The verified preview tree is ours alone: rename it into place
+                // instead of writing a second full copy. Rename is atomic, and
+                // a failure leaves the preview intact for a retry.
+                try fm.moveItem(at: preview.folder, to: pending)
+                return
+            }
             try fm.copyItem(at: preview.folder, to: staging)
             try fm.moveItem(at: staging, to: pending)
         } catch {
@@ -237,6 +271,13 @@ enum StrapBackup {
             throw error
         }
     }
+    private static func sameVolume(_ a: URL, _ b: URL) throws -> Bool {
+        let keys: Set<URLResourceKey> = [.volumeIdentifierKey]
+        guard let x = try a.resourceValues(forKeys: keys).volumeIdentifier as? NSObject,
+              let y = try b.resourceValues(forKeys: keys).volumeIdentifier as? NSObject else { return false }
+        return x.isEqual(y)
+    }
+
     static func streamSamples(_ url: URL, accept: ([V18Sample]) throws -> Void) throws {
         let database = try HistoryDatabase(url: url, readOnly: true)
         try database.forEachSampleBatch(from: Int.min, through: Int.max, batchSize: 1000, accept)
@@ -372,4 +413,11 @@ enum StrapBackup {
         }
         try finish(journal.token)
     }
+}
+
+/// Used only where the Security framework is unavailable (never on iOS).
+struct UnavailableKeyStore: BackupKeyStoring {
+    func masterKey() throws -> Data? { nil }
+    func save(_ key: Data) throws { throw ChunkedBackupRepository.Failure(message: "No key store available.") }
+    func delete() throws {}
 }

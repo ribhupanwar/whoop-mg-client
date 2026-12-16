@@ -293,4 +293,71 @@ final class RestoreRoundTripTests: XCTestCase {
             source: .defaults(defaults), support: root, to: url, defaults: defaults, checkCancellation: {})
         XCTAssertEqual(normal.identifier, "band-secret")
     }
+
+    // MARK: Batch 4: encrypted restore and staging without a second copy
+
+    func testEncryptedSnapshotRestoresWithRecoveryKeyOnAFreshKeychain() throws {
+        let f = try makeFixture()
+        let support = f.root.appendingPathComponent("app-support")
+        let directory = support.appendingPathComponent("daily-backups")
+        let store = InMemoryBackupKeyStore()
+        let plain = DailyLocalBackup.repository(in: directory, keyStore: store)
+        let recovery = try BackupEncryptionManager(store: store).enable(repository: plain)
+        let repository = DailyLocalBackup.repository(in: directory, keyStore: store)
+        XCTAssertNotNil(repository.keys)
+        try publish(f, repository: repository, now: Date())
+        let manifest = try XCTUnwrap(repository.manifestFilesNewestFirst().first)
+
+        // New phone: no Keychain entry, so the encrypted snapshot asks for the key.
+        let fresh = InMemoryBackupKeyStore()
+        XCTAssertThrowsError(try StrapBackup.inspectSnapshot(manifest, keyStore: fresh)) { XCTAssertTrue($0 is BackupKeyRequired) }
+        XCTAssertThrowsError(try StrapBackup.inspectSnapshot(manifest, recoveryKey: BackupRecoveryKey.generate().displayString, keyStore: fresh))
+        XCTAssertNil(fresh.key)
+        let preview = try StrapBackup.inspectSnapshot(manifest, recoveryKey: recovery, keyStore: fresh)
+        XCTAssertNotNil(fresh.key)
+        let target = f.root.appendingPathComponent("fresh"), targetDocs = f.root.appendingPathComponent("fresh-docs")
+        let defaults = try freshDefaults()
+        try StrapBackup.stage(preview, support: target)
+        try StrapBackup.activatePending(support: target, documents: targetDocs, defaults: defaults)
+        try assertRestored(f, support: target, documents: targetDocs, defaults: defaults)
+        // Later previews work from the re-saved key alone.
+        XCTAssertNoThrow(try StrapBackup.inspectSnapshot(manifest, keyStore: fresh))
+    }
+
+    func testStagingMovesDisposablePreviewButCopiesUserOwnedFolders() throws {
+        let f = try makeFixture()
+        let backup = try PersistenceDiagnostics.write(support: f.source, documents: f.documents, preferences: f.preferences,
+                                                      destinationDirectory: f.root, fullBackup: true)
+        let preview = try StrapBackup.inspect(backup)
+        XCTAssertTrue(preview.isDisposable)
+        // A preview of a folder this module did not create is never consumed.
+        let borrowed = try StrapBackup.validate(preview.folder)
+        XCTAssertFalse(borrowed.isDisposable)
+        let copyTarget = f.root.appendingPathComponent("copy-target")
+        try StrapBackup.stage(borrowed, support: copyTarget)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: preview.folder.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copyTarget.appendingPathComponent("restore-pending/manifest.json").path))
+        // A disposable preview is renamed into place: no second full copy remains.
+        let moveTarget = f.root.appendingPathComponent("move-target")
+        try StrapBackup.stage(preview, support: moveTarget)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preview.folder.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: moveTarget.appendingPathComponent("restore-pending/manifest.json").path))
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: moveTarget.path)
+        XCTAssertEqual(leftovers, ["restore-pending"])
+        // The moved tree still activates with full rollback-capable validation.
+        let defaults = try freshDefaults()
+        try StrapBackup.activatePending(support: moveTarget, documents: f.root.appendingPathComponent("move-docs"), defaults: defaults)
+        try assertRestored(f, support: moveTarget, documents: f.root.appendingPathComponent("move-docs"), defaults: defaults)
+    }
+
+    func testPendingRestoreIsNeverOverwrittenByAMovedPreview() throws {
+        let f = try makeFixture()
+        let backup = try PersistenceDiagnostics.write(support: f.source, documents: f.documents, preferences: f.preferences,
+                                                      destinationDirectory: f.root, fullBackup: true)
+        let target = f.root.appendingPathComponent("busy")
+        try StrapBackup.stage(try StrapBackup.inspect(backup), support: target)
+        let second = try StrapBackup.inspect(backup)
+        XCTAssertThrowsError(try StrapBackup.stage(second, support: target))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.folder.path), "rejected preview is left intact")
+    }
 }
