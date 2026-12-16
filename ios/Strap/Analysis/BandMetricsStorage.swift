@@ -141,7 +141,7 @@ enum BandMetricsStorage {
         guard try hasSnapshotTable(db) else { return try body(nil) }
         var rowids: [String: Int64] = [:]
         var sizes: [String: Int] = [:]
-        let statement = try prepare("SELECT key, rowid, length(CAST(payload AS BLOB)) FROM snapshot", db)
+        let statement = try prepare("SELECT key, rowid, length(payload) FROM snapshot", db)
         defer { sqlite3_finalize(statement) }
         while true {
             let result = sqlite3_step(statement)
