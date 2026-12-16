@@ -396,6 +396,7 @@ final class HistoricalArchiveWriter {
         windowStartUnix: Int64? = nil,
         windowEndUnixExclusive: Int64? = nil,
         burstLimit: Int = 2048,
+        shouldContinue: @escaping () -> Bool = { true },
         completion: @escaping (Result<RevisionEvidenceSnapshotResult, Error>) -> Void
     ) {
         guard !source.isEmpty else {
@@ -406,10 +407,12 @@ final class HistoricalArchiveWriter {
         }
         queue.async {
             let result = Result {
+                let keepReading = { self.allowsOpticalMaintenance && shouldContinue() }
+                guard keepReading() else { throw CancellationError() }
                 let db = try self.open()
-                guard self.allowsOpticalMaintenance else { throw CancellationError() }
+                guard keepReading() else { throw CancellationError() }
                 if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(
-                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                    source: source, shouldContinue: keepReading
                 ) {
                     if ensured.didRebuildFromRaw {
                         self.streamingV26RespBySource[source] = ensured.v26
@@ -428,7 +431,8 @@ final class HistoricalArchiveWriter {
                         revisions: revisions,
                         startUnix: start,
                         endUnixExclusive: end,
-                        maxFramesPerRevision: limitPerRevision
+                        maxFramesPerRevision: limitPerRevision,
+                        shouldContinue: keepReading
                     )
                 } else if limitPerRevision > 512,
                           let newest = try db.latestRevisionEpoch(source: source, revisions: revisions) {
@@ -439,13 +443,17 @@ final class HistoricalArchiveWriter {
                         revisions: revisions,
                         startUnix: start,
                         endUnixExclusive: newest + 1,
-                        maxFramesPerRevision: limitPerRevision
+                        maxFramesPerRevision: limitPerRevision,
+                        shouldContinue: keepReading
                     )
                 } else {
-                    frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                    frames = try db.latestRevisionFrames(source: source, revisions: revisions,
+                        limitPerRevision: limitPerRevision, shouldContinue: keepReading)
                 }
+                guard keepReading() else { throw CancellationError() }
                 let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
-                let imuSummaries = try db.imuSecondSummaries(source: source)
+                let imuSummaries = try db.imuSecondSummaries(source: source, shouldContinue: keepReading)
+                guard keepReading() else { throw CancellationError() }
                 let imuBackfillPending = try db.imuSummaryBackfillPending(source: source)
                 return RevisionEvidenceSnapshotResult(
                     counts: counts,

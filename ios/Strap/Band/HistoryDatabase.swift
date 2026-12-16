@@ -1567,8 +1567,10 @@ final class HistoryDatabase {
     func imuSecondSummaries(
         source: String,
         maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
-        limit: Int = 259_200
+        limit: Int = 259_200,
+        shouldContinue: () -> Bool = { true }
     ) throws -> [PhysiologicalFeatureProvider.V21SecondSummary] {
+        guard shouldContinue() else { throw CancellationError() }
         guard !source.isEmpty,
               let latestRaw = try revisionEvidenceLatest(source: source, revision: 21),
               latestRaw.isFinite, latestRaw >= 0, latestRaw < Double(UInt32.max) + 1 else { return [] }
@@ -1580,6 +1582,7 @@ final class HistoryDatabase {
         if sqlite3_db_readonly(db, "main") == 0 {
             try advanceIMUSummaryBackfill(source: source, cutoff: max(0, latest - retainedAge), latest: latest)
         }
+        guard shouldContinue() else { throw CancellationError() }
         let st = try prepare("""
             SELECT s.payload, EXISTS(
                 SELECT 1 FROM revision_evidence_conflict c
@@ -1596,14 +1599,18 @@ final class HistoryDatabase {
               sqlite3_bind_int(st, 4, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
         var rows: [PhysiologicalFeatureProvider.V21SecondSummary] = []
         while true {
+            if rows.count.isMultiple(of: 256), !shouldContinue() { throw CancellationError() }
             let status = sqlite3_step(st)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw failure() }
-            var decoded = try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
-                from: blob(st, column: 0))
+            var decoded = try autoreleasepool {
+                try decoder.decode(PhysiologicalFeatureProvider.V21SecondSummary.self,
+                                   from: blob(st, column: 0))
+            }
             decoded.hasConflictingFrames = decoded.hasConflictingFrames || sqlite3_column_int(st, 1) != 0
             rows.append(decoded)
         }
+        guard shouldContinue() else { throw CancellationError() }
         rows.reverse()
         return rows
     }
@@ -1784,7 +1791,9 @@ final class HistoryDatabase {
     /// so consumer pipelines never double-count identical seconds.
     func latestRevisionFrames(source: String,
                               revisions: [UInt8],
-                              limitPerRevision: Int = 64) throws -> [[UInt8]] {
+                              limitPerRevision: Int = 64,
+                              shouldContinue: () -> Bool = { true }) throws -> [[UInt8]] {
+        guard shouldContinue() else { throw CancellationError() }
         guard !source.isEmpty else { return [] }
         let limit = max(1, min(limitPerRevision, 512))
         let fetchLimit = limit * 2
@@ -1804,39 +1813,44 @@ final class HistoryDatabase {
             guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
                   sqlite3_bind_int(st, 2, Int32(rev)) == SQLITE_OK,
                   sqlite3_bind_int(st, 3, Int32(fetchLimit)) == SQLITE_OK else { throw failure() }
-            var dedupedByKey: [RowKey: (epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = [:]
-            var keyOrder: [RowKey] = []
+            // ORDER BY epoch/subsec/sequence makes each identity contiguous.
+            // Deduplicate at the tail instead of retaining a dictionary and an
+            // ordered key array for every revision. Preserve first-row tie
+            // behavior and the original preference for historical transport.
+            var lastKey: RowKey?
+            var accepted = 0
+            var scanned = 0
             while true {
+                if scanned.isMultiple(of: 256), !shouldContinue() { throw CancellationError() }
                 let status = sqlite3_step(st)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
+                scanned += 1
                 let epoch = sqlite3_column_int64(st, 0)
                 let subsec = Int(sqlite3_column_int(st, 1))
                 let seq = sqlite3_column_int64(st, 2)
-                let data = try blob(st, column: 3)
-                let bytes = [UInt8](data)
                 let key = RowKey(revision: rev, epoch: epoch, subsec: subsec, seq: seq)
-                if let existing = dedupedByKey[key] {
-                    if existing.bytes.first != 0x2F && bytes.first == 0x2F {
-                        dedupedByKey[key] = (epoch, subsec, seq, bytes)
+                if lastKey != key {
+                    if accepted >= limit { break }
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    rows.append((epoch, subsec, seq, bytes))
+                    accepted += 1
+                    lastKey = key
+                } else if rows.last?.bytes.first != 0x2F {
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    if bytes.first == 0x2F {
+                        rows[rows.count - 1] = (epoch, subsec, seq, bytes)
                     }
-                } else {
-                    if keyOrder.count >= limit { break }
-                    keyOrder.append(key)
-                    dedupedByKey[key] = (epoch, subsec, seq, bytes)
-                }
-            }
-            for key in keyOrder {
-                if let item = dedupedByKey[key] {
-                    rows.append(item)
                 }
             }
         }
+        guard shouldContinue() else { throw CancellationError() }
         rows.sort {
             if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
             if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
             return $0.seq < $1.seq
         }
+        guard shouldContinue() else { throw CancellationError() }
         return rows.map(\.bytes)
     }
 
@@ -1869,7 +1883,9 @@ final class HistoryDatabase {
                                 revisions: [UInt8],
                                 startUnix: Int64,
                                 endUnixExclusive: Int64,
-                                maxFramesPerRevision: Int = 36_000) throws -> [[UInt8]] {
+                                maxFramesPerRevision: Int = 36_000,
+                                shouldContinue: () -> Bool = { true }) throws -> [[UInt8]] {
+        guard shouldContinue() else { throw CancellationError() }
         guard !source.isEmpty, !revisions.isEmpty, endUnixExclusive > startUnix else { return [] }
         let limit = max(1, min(maxFramesPerRevision, 86_400))
         let fetchLimit = limit * 2
@@ -1897,39 +1913,44 @@ final class HistoryDatabase {
                   sqlite3_bind_int64(st, 3, startUnix) == SQLITE_OK,
                   sqlite3_bind_int64(st, 4, endUnixExclusive) == SQLITE_OK,
                   sqlite3_bind_int(st, 5, Int32(fetchLimit)) == SQLITE_OK else { throw failure() }
-            var dedupedByKey: [RowKey: (epoch: Int64, subsec: Int, seq: Int64, bytes: [UInt8])] = [:]
-            var keyOrder: [RowKey] = []
+            // ORDER BY epoch/subsec/sequence makes each identity contiguous.
+            // Deduplicate at the tail instead of retaining a dictionary and an
+            // ordered key array for every revision. Preserve first-row tie
+            // behavior and the original preference for historical transport.
+            var lastKey: RowKey?
+            var accepted = 0
+            var scanned = 0
             while true {
+                if scanned.isMultiple(of: 256), !shouldContinue() { throw CancellationError() }
                 let status = sqlite3_step(st)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
+                scanned += 1
                 let epoch = sqlite3_column_int64(st, 0)
                 let subsec = Int(sqlite3_column_int(st, 1))
                 let seq = sqlite3_column_int64(st, 2)
-                let data = try blob(st, column: 3)
-                let bytes = [UInt8](data)
                 let key = RowKey(revision: rev, epoch: epoch, subsec: subsec, seq: seq)
-                if let existing = dedupedByKey[key] {
-                    if existing.bytes.first != 0x2F && bytes.first == 0x2F {
-                        dedupedByKey[key] = (epoch, subsec, seq, bytes)
+                if lastKey != key {
+                    if accepted >= limit { break }
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    rows.append((epoch, subsec, seq, bytes))
+                    accepted += 1
+                    lastKey = key
+                } else if rows.last?.bytes.first != 0x2F {
+                    let bytes = try autoreleasepool { [UInt8](try blob(st, column: 3)) }
+                    if bytes.first == 0x2F {
+                        rows[rows.count - 1] = (epoch, subsec, seq, bytes)
                     }
-                } else {
-                    if keyOrder.count >= limit { break }
-                    keyOrder.append(key)
-                    dedupedByKey[key] = (epoch, subsec, seq, bytes)
-                }
-            }
-            for key in keyOrder {
-                if let item = dedupedByKey[key] {
-                    rows.append(item)
                 }
             }
         }
+        guard shouldContinue() else { throw CancellationError() }
         rows.sort {
             if $0.epoch != $1.epoch { return $0.epoch < $1.epoch }
             if $0.subsec != $1.subsec { return $0.subsec < $1.subsec }
             return $0.seq < $1.seq
         }
+        guard shouldContinue() else { throw CancellationError() }
         return rows.map(\.bytes)
     }
 

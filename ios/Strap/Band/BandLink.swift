@@ -280,6 +280,27 @@ struct LiveSessionSummary: Codable, Equatable {
     let hrv: HrvResult
 }
 
+/// Central admission policy for optional, memory-heavy history work. Current
+/// day scoring and durable acquisition are never subject to research admission.
+enum HistoryResearchAdmission {
+    static func allowsOptional(foregroundOrForegroundOnly: Bool, drainActive: Bool,
+                               pressureActive: Bool, canonicalActive: Bool,
+                               morningActive: Bool, recoveryActive: Bool,
+                               savingActive: Bool) -> Bool {
+        foregroundOrForegroundOnly && !drainActive && !pressureActive &&
+            !canonicalActive && !morningActive && !recoveryActive && !savingActive
+    }
+
+    static func mayStartOptionalLane(allowed: Bool, hydrationRunning: Bool,
+                                     reportRunning: Bool, backfillRunning: Bool) -> Bool {
+        allowed && !hydrationRunning && !reportRunning && !backfillRunning
+    }
+
+    static func deferCanonical(morningActive: Bool, pressureActive: Bool) -> Bool {
+        morningActive || pressureActive
+    }
+}
+
 /// The band link: scan, bond, drain stored history, and stream live HR.
 ///
 /// Sequence observed on real hardware: subscribe first, write CLIENT_HELLO
@@ -349,23 +370,39 @@ final class BandLink: NSObject, ObservableObject {
     private var deepReportPending = false
 
     private var allowsHistoryResearch: Bool {
-        (historyForegroundActive || !backgroundSyncEnabled) && drainStartedAt == nil && memoryPressureRelief == nil
+        HistoryResearchAdmission.allowsOptional(
+            foregroundOrForegroundOnly: historyForegroundActive || !backgroundSyncEnabled,
+            drainActive: drainStartedAt != nil, pressureActive: memoryPressureRelief != nil,
+            canonicalActive: isAnalyzingHistory, morningActive: morningPassRunning,
+            recoveryActive: historyRecoveryRunning, savingActive: isSavingHistory)
+    }
+
+    private var optionalHistoryLaneAvailable: Bool {
+        HistoryResearchAdmission.mayStartOptionalLane(allowed: allowsHistoryResearch,
+            hydrationRunning: revisionHydrationInFlight, reportRunning: deepReportRunning,
+            backfillRunning: historicalBackfillRunning)
     }
 
     private func updateHistoryResearchAvailability() {
         archiveWriter.setOpticalMaintenancePaused(!allowsHistoryResearch)
         guard allowsHistoryResearch else {
+            cancelHistoricalBackfill()
             cancelDeepReport()
             revisionHydrationCancellation?.cancel()
             return
         }
+        guard optionalHistoryLaneAvailable else { return }
+        // Hydration owns the inputs to deep reports. Do not load a second
+        // snapshot while a report still holds the previous raw arrays.
         if revisionHydrationPending {
             hydrateRevisionEvidenceSnapshot(force: true)
         }
+        guard optionalHistoryLaneAvailable else { return }
         if deepReportPending, let deviceID = activeRevisionDeviceID {
             let frames = retainedDeepFramesDeviceID == deviceID ? retainedDeepFrames : []
             refreshRetainedDeepEvidenceReports(expectedDeviceID: deviceID, deepFrames: frames)
         }
+        guard optionalHistoryLaneAvailable else { return }
         scheduleHistoricalBackfillIfIdle()
     }
 
@@ -392,6 +429,24 @@ final class BandLink: NSObject, ObservableObject {
             analysisCancellation?.cancel()
             retainedHistoricalSamples.removeAll(keepingCapacity: false)
         }
+        // These are reconstructible, source-scoped SQLite snapshots, not
+        // acquisition buffers. Preserve the last published scoring results.
+        if isAnalyzingHistory {
+            metricsRefreshPending = true
+            analysisCancellation?.cancel()
+        }
+        if activeRevisionDeviceID != nil {
+            revisionHydrationPending = true
+            revisionHydratedDeviceID = nil
+        }
+        let releasedDeepFrames = retainedDeepFrames.count
+        let releasedIMUSummaries = retainedIMUSummaries.count
+        retainedDeepFrames.removeAll(keepingCapacity: false)
+        retainedDeepFramesDeviceID = nil
+        retainedIMUSummaries.removeAll(keepingCapacity: false)
+        retainedIMUSummariesDeviceID = nil
+        featureProviderSnapshot = nil
+        BLEDiagnosticLog.shared.log("memoryPressure releasedDeepFrames=\(releasedDeepFrames) releasedIMUSummaries=\(releasedIMUSummaries)")
         // Only optional pass diagnostics are evicted. Keep uncommitted samples and raw captures.
         drainDiagnosticsTruncated = drainDiagnosticsTruncated || !drainDiagnosticSamples.isEmpty
         drainDiagnosticSamples.removeAll(keepingCapacity: false)
@@ -961,6 +1016,7 @@ final class BandLink: NSObject, ObservableObject {
     private var immediateSleepRequest = 0
     private var manualWakeRevision = 0
     private var morningPassRunning = false
+    private var canonicalDeferredForMorning = false
     private var morningPassPending = false
     private var pendingMorningReason: String?
     private var lastMorningPassAt = Date.distantPast
@@ -1694,9 +1750,16 @@ final class BandLink: NSObject, ObservableObject {
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
+        updateHistoryResearchAvailability()
         func releaseWriterSlot(_ owner: BandLink) {
             owner.pendingArchiveWrites -= 1
             owner.isSavingHistory = owner.pendingArchiveWrites > 0
+            if !owner.isSavingHistory {
+                // Let the merge callback schedule canonical/morning work first.
+                DispatchQueue.main.async { [weak owner] in
+                    owner?.updateHistoryResearchAvailability()
+                }
+            }
         }
         func retry(_ owner: BandLink, delayed: Bool) {
             let enqueue = { [weak owner] in
@@ -2308,6 +2371,7 @@ final class BandLink: NSObject, ObservableObject {
               drainStartedAt == nil, !isAnalyzingHistory else { return }
         historyRecoveryPending = false
         historyRecoveryRunning = true
+        updateHistoryResearchAvailability()
         let cancellation = HistoryAnalysisCancellation()
         recoveryCancellation = cancellation
         let directory = capturesDirectoryURL
@@ -2320,6 +2384,7 @@ final class BandLink: NSObject, ObservableObject {
             guard let self else { return }
             self.historyRecoveryRunning = false
             self.recoveryCancellation = nil
+            defer { self.updateHistoryResearchAvailability() }
             var recoveredV18 = false
             var recoveredRevisions = false
             var scheduledFollowUp = false
@@ -2495,8 +2560,6 @@ final class BandLink: NSObject, ObservableObject {
     private func runForegroundHistoryMaintenance() {
         foregroundMaintenanceWork = nil
         guard historyForegroundActive, drainStartedAt == nil else { return }
-        updateHistoryResearchAvailability()
-        hydrateRevisionEvidenceIfNeeded()
         let cached = latestSleepSession
         let today = JournalStore.dayKey(for: Date())
         let cachedToday = cached.map {
@@ -2510,7 +2573,10 @@ final class BandLink: NSObject, ObservableObject {
         scheduleMorningMetrics(reason: "foreground", force: needsMorningPublish)
         if historyRecoveryPending { recoverSavedCaptures() }
         else if historyNeedsHydration || metricsRefreshPending { recalculateRetainedMetrics() }
-        else { scheduleHistoricalBackfillIfIdle(delay: 1.5) }
+        // Admit research only after the required startup lanes have claimed
+        // their work; avoid immediately allocating and canceling a raw snapshot.
+        hydrateRevisionEvidenceIfNeeded()
+        updateHistoryResearchAvailability()
     }
 
     #if DEBUG
@@ -2565,6 +2631,12 @@ final class BandLink: NSObject, ObservableObject {
     func recalculateRetainedMetrics() {
         guard historyForegroundActive else {
             metricsRefreshPending = true
+            return
+        }
+        if HistoryResearchAdmission.deferCanonical(morningActive: morningPassRunning,
+                                                    pressureActive: memoryPressureRelief != nil) {
+            metricsRefreshPending = true
+            if morningPassRunning { canonicalDeferredForMorning = true }
             return
         }
         if historyRecoveryRunning {
@@ -2631,6 +2703,7 @@ final class BandLink: NSObject, ObservableObject {
         let upgradeReconcile = upgradeReconciliationPending
         metricsRefreshPending = false
         isAnalyzingHistory = true
+        updateHistoryResearchAvailability()
         let began = Date()
         historyProgress = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
                                           startedAt: began, lastStepAt: began)
@@ -2664,6 +2737,7 @@ final class BandLink: NSObject, ObservableObject {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.metricsRequest == request else { return }
                         self.isAnalyzingHistory = false
+                        defer { self.updateHistoryResearchAvailability() }
                         self.historyProgress = nil
                         self.metricsRefreshPending = false
                         self.recalculateRetainedMetrics()
@@ -3039,6 +3113,7 @@ final class BandLink: NSObject, ObservableObject {
             submittedResult = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request else { return }
+                defer { self.updateHistoryResearchAvailability() }
                 guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.manualWakeRevision == wakeRevision,
                       self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil else {
@@ -3625,6 +3700,14 @@ final class BandLink: NSObject, ObservableObject {
         cancelHistoricalBackfill()
         lastMorningPassAt = now
         morningPassRunning = true
+        // Preserve the independent immediate-wake lane. A full pass yields at
+        // its existing cancellation checkpoints and is re-requested afterward.
+        if isAnalyzingHistory {
+            canonicalDeferredForMorning = true
+            metricsRefreshPending = true
+            analysisCancellation?.cancel()
+        }
+        updateHistoryResearchAvailability()
         morningPassPending = false
         pendingMorningReason = nil
         pendingMorningIsExternal = false
@@ -3660,6 +3743,13 @@ final class BandLink: NSObject, ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.morningPassRunning = false
+                    defer {
+                        if !self.morningPassRunning, self.canonicalDeferredForMorning {
+                            self.canonicalDeferredForMorning = false
+                            self.recalculateRetainedMetrics()
+                        }
+                        self.updateHistoryResearchAvailability()
+                    }
                     let staleCanonicalDay = self.upgradeReconciliationPending &&
                         SleepUpgradeReconciliation.hasStaleCanonicalSleepDay(summary: self.summary, days: self.days)
                     switch SleepUpgradeReconciliation.postMorningUpgradeAction(
@@ -7629,6 +7719,7 @@ final class BandLink: NSObject, ObservableObject {
         isAnalyzingHistory = false
         historyProgress = nil
         persistMetricsSnapshot()
+        updateHistoryResearchAvailability()
         // Recalculation is separate: recovery does not invent HRV or Recovery.
     }
 
@@ -8826,7 +8917,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func hydrateRevisionEvidenceSnapshot(force: Bool) {
         guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
-        if !allowsHistoryResearch || historicalBackfillRunning || revisionHydrationInFlight {
+        if !optionalHistoryLaneAvailable {
             revisionHydrationPending = revisionHydrationPending || force || revisionHydratedDeviceID != deviceID
             return
         }
@@ -8850,7 +8941,8 @@ final class BandLink: NSObject, ObservableObject {
             limitPerRevision: 36_000,
             windowStartUnix: windowStart,
             windowEndUnixExclusive: windowEnd,
-            burstLimit: 2048
+            burstLimit: 2048,
+            shouldContinue: { !cancellation.isCancelled }
         ) { [weak self] result in
             guard let self else { return }
             self.analysisQueue.async(qos: .utility) { [weak self] in
@@ -8878,19 +8970,13 @@ final class BandLink: NSObject, ObservableObject {
                     self.revisionHydrationCancellation = nil
                     if cancellation.isCancelled || !self.allowsHistoryResearch {
                         self.revisionHydrationPending = true
-                        if self.allowsHistoryResearch {
-                            self.hydrateRevisionEvidenceSnapshot(force: true)
-                        }
+                        self.updateHistoryResearchAvailability()
                         return
                     }
                     // A retry arriving during the failed read must not be lost. A
                     // successful snapshot already satisfies a coalesced request.
                     // defer also handles successful snapshots with no recent frames.
-                    defer {
-                        if self.revisionHydrationPending, self.allowsHistoryResearch {
-                            self.hydrateRevisionEvidenceSnapshot(force: true)
-                        }
-                    }
+                    defer { self.updateHistoryResearchAvailability() }
                     switch result {
                     case .success(let snapshot):
                         let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
@@ -8991,8 +9077,8 @@ final class BandLink: NSObject, ObservableObject {
         activitiesOverride: [ActivitySession]? = nil,
         testing: Bool = false
     ) {
-        guard (testing || (allowsHistoryResearch && !isSavingHistory && !isAnalyzingHistory &&
-              !historicalBackfillRunning && !historyRecoveryRunning)), !deepReportRunning else {
+        guard (testing || (optionalHistoryLaneAvailable && !isSavingHistory)),
+              !deepReportRunning else {
             deepReportPending = true
             return
         }

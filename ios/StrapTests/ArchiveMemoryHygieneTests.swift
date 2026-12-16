@@ -34,3 +34,45 @@ final class ArchiveMemoryHygieneTests: XCTestCase {
         XCTAssertEqual(buffer.suffix(from: 24), [24])
     }
 }
+
+
+extension ArchiveMemoryHygieneTests {
+    func testOptionalWorkYieldsToEveryRequiredLaneAndMemoryPressure() {
+        func allowed(foreground: Bool = true, drain: Bool = false, pressure: Bool = false,
+                     canonical: Bool = false, morning: Bool = false, recovery: Bool = false,
+                     saving: Bool = false) -> Bool {
+            HistoryResearchAdmission.allowsOptional(foregroundOrForegroundOnly: foreground,
+                drainActive: drain, pressureActive: pressure, canonicalActive: canonical,
+                morningActive: morning, recoveryActive: recovery, savingActive: saving)
+        }
+        XCTAssertTrue(allowed())
+        XCTAssertFalse(allowed(foreground: false))
+        XCTAssertFalse(allowed(drain: true))
+        XCTAssertFalse(allowed(pressure: true))
+        XCTAssertFalse(allowed(canonical: true))
+        XCTAssertFalse(allowed(morning: true))
+        XCTAssertFalse(allowed(recovery: true))
+        XCTAssertFalse(allowed(saving: true))
+    }
+
+    func testOptionalSnapshotAndReportLanesDoNotStartOverlappingWork() {
+        for allowed in [false, true] {
+            for hydration in [false, true] {
+                for report in [false, true] {
+                    for backfill in [false, true] {
+                        XCTAssertEqual(HistoryResearchAdmission.mayStartOptionalLane(
+                            allowed: allowed, hydrationRunning: hydration, reportRunning: report,
+                            backfillRunning: backfill), allowed && !hydration && !report && !backfill)
+                    }
+                }
+            }
+        }
+    }
+
+    func testCanonicalPassYieldsToMorningAndPressureButResumesWhenClear() {
+        XCTAssertTrue(HistoryResearchAdmission.deferCanonical(morningActive: true, pressureActive: false))
+        XCTAssertTrue(HistoryResearchAdmission.deferCanonical(morningActive: false, pressureActive: true))
+        XCTAssertTrue(HistoryResearchAdmission.deferCanonical(morningActive: true, pressureActive: true))
+        XCTAssertFalse(HistoryResearchAdmission.deferCanonical(morningActive: false, pressureActive: false))
+    }
+}
