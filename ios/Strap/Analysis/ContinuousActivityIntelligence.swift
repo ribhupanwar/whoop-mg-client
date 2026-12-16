@@ -26,6 +26,8 @@ enum ContinuousActivityIntelligence {
         let pausedSeconds: Int
         let orientationChanges: Int
         let spectralConsistencyCPM: Double?
+        var confirmedUnix: Int? = nil
+        var detectionLatencyS: Int = 0
 
         var id: Int { startUnix }
         var durationS: Int { max(0, endUnix - startUnix + 1) }
@@ -184,9 +186,11 @@ enum ContinuousActivityIntelligence {
             scores[.rowing, default: 0] += 0.38
         }
 
-        if stepSPM < 28.0 && (orientChanges >= 2 || burstRatio >= 0.08) { scores[.strengthTraining, default: 0] += 0.54 }
-        if meanGyro >= 18.0 && stepSPM < 28.0 && walkFrac < 0.20 && (orientChanges >= 1 || burstRatio >= 0.08) { scores[.strengthTraining, default: 0] += 0.28 }
-        if (0.06...0.45).contains(meanAccel) && hrLift >= 12.0 && stepSPM < 28.0 { scores[.strengthTraining, default: 0] += 0.22 }
+        let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06 || meanGyro < 40.0
+        if stepSPM < 42.0 && (orientChanges >= 2 || burstRatio >= 0.08 || (meanAccel >= 0.16 && hrLift >= 15.0 && nonSmooth)) { scores[.strengthTraining, default: 0] += 0.54 }
+        if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (orientChanges >= 1 || burstRatio >= 0.08) { scores[.strengthTraining, default: 0] += 0.28 }
+        if p90Dyn >= 0.06 && hrLift >= 14.0 && stepSPM < 42.0 { scores[.strengthTraining, default: 0] += 0.22 }
+        if meanAccel >= 0.065 && hrLift >= 26.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
 
         let ranked = scores.sorted { $0.value > $1.value }
         let top = ranked[0]
@@ -235,6 +239,30 @@ enum ContinuousActivityIntelligence {
         var onsetBuf: [WindowEval] = []
         var bridgedPauseSeconds = 0
 
+        func refineBoundaries(rawStart: Int, rawEnd: Int) -> (Int, Int) {
+            var posMap: [Int: Int] = [:]
+            for (idx, s) in ordered.enumerated() { posMap[s.unix] = idx }
+            var iStart = posMap[rawStart] ?? 0
+            var iEnd = posMap[rawEnd] ?? max(0, ordered.count - 1)
+            func isActiveSec(_ i: Int) -> Bool {
+                let s = ordered[i]
+                let dyn = (s.dynamicAccelG.flatMap { $0.isFinite ? $0 : nil }) ?? 0.0
+                let hrOK = (35...220).contains(s.heartRate) && (Double(s.heartRate) - restingHR) >= 24.0
+                let gaitOK = s.activityClass == 1 || s.activityClass == 2
+                return dyn >= 0.055 || gaitOK || (hrOK && dyn >= 0.030)
+            }
+            while iStart < iEnd && !isActiveSec(iStart) { iStart += 1 }
+            while iEnd > iStart && !isActiveSec(iEnd) { iEnd -= 1 }
+            var gap = 0
+            var cursor = iStart - 1
+            while cursor >= 0 && (ordered[iStart].unix - ordered[cursor].unix) <= 180 {
+                if isActiveSec(cursor) { iStart = cursor; gap = 0 }
+                else { gap += 1; if gap > 10 { break } }
+                cursor -= 1
+            }
+            return (ordered[iStart].unix, ordered[iEnd].unix)
+        }
+
         func flush() {
             defer { active.removeAll(); paused.removeAll(); pendingShift.removeAll(); bridgedPauseSeconds = 0 }
             guard let first = active.first, let last = active.last,
@@ -244,9 +272,18 @@ enum ContinuousActivityIntelligence {
             let provs = Set(active.map(\.provenance))
             let prov: FirmwareMotionTelemetry.MotionSourceProvenance = provs.contains(.r21Primary) ? .r21Primary : (provs.contains(.r22Tag6Fallback) ? .r22Tag6Fallback : .unavailable)
             let cpms = active.compactMap(\.spectralCPM)
+            let confirmU = active[min(active.count - 1, 3)].endUnix
+            let (refStart, refEnd) = refineBoundaries(rawStart: first.startUnix, rawEnd: last.endUnix)
+            let refDur = refEnd - refStart + 1
+            let meanHRVal = Stats.mean(active.map(\.meanHR))
+            let netActiveS = max(0, refDur - bridgedPauseSeconds)
+            let refSteps = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }.compactMap(\.stepMotionCounter)
+            let stepDeltaVal = (refSteps.first != nil && refSteps.last != nil && refSteps.last! >= refSteps.first!) ? (refSteps.last! - refSteps.first!) : 0
+            let lowDriveBrief = (meanHRVal - restingHR) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
+            guard refDur >= minimumDurationS && !lowDriveBrief else { return }
             sessions.append(ContinuousSession(
-                startUnix: first.startUnix,
-                endUnix: last.endUnix,
+                startUnix: refStart,
+                endUnix: refEnd,
                 sport: dominant,
                 confidence: Stats.mean(active.map(\.confidence)),
                 provenance: prov,
@@ -254,7 +291,9 @@ enum ContinuousActivityIntelligence {
                 meanDynAccelG: Stats.mean(active.map(\.meanAccel)),
                 pausedSeconds: bridgedPauseSeconds,
                 orientationChanges: active.reduce(0) { $0 + $1.orientationChanges },
-                spectralConsistencyCPM: cpms.isEmpty ? nil : Stats.median(cpms)
+                spectralConsistencyCPM: cpms.isEmpty ? nil : Stats.median(cpms),
+                confirmedUnix: confirmU,
+                detectionLatencyS: max(0, confirmU - refStart)
             ))
         }
 

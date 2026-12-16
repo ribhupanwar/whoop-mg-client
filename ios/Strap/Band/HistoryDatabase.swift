@@ -128,6 +128,8 @@ final class HistoryDatabase {
                 // Bounded per-second R22 Tag-6 fallback, Tag-5/R26 dedup, and Tag-9/8 status
                 // derived incrementally alongside revision_evidence without duplicating raw frames.
                 try execute("CREATE TABLE IF NOT EXISTS firmware_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
+                // Bounded automatic continuous-activity persistence keyed per source and start unix.
+                try execute("CREATE TABLE IF NOT EXISTS continuous_activity_session (source TEXT NOT NULL, start_unix INTEGER NOT NULL, sport TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -2067,6 +2069,96 @@ final class HistoryDatabase {
         }
         rows.reverse()
         return rows
+    }
+
+    /// Bounded idempotent persistence of continuous automatic workouts with overlap
+    /// duplicate suppression and 72h / 256-session retention pruning.
+    func persistContinuousWorkouts(
+        source: String,
+        sessions: [ContinuousActivityIntelligence.ContinuousSession]
+    ) throws {
+        guard !source.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
+        let existing = try queryContinuousWorkouts(source: source, maxAgeSeconds: PhysiologicalFeatureProvider.maxRetainedSeconds)
+        try transaction {
+            var merged: [ContinuousActivityIntelligence.ContinuousSession] = existing
+            for cand in sessions {
+                var replaced = false
+                for idx in merged.indices {
+                    let prev = merged[idx]
+                    let inter = max(0, min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1)
+                    let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
+                    if abs(prev.startUnix - cand.startUnix) <= 60 || (union > 0 && Double(inter) / Double(union) >= 0.5) {
+                        if cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence) {
+                            merged[idx] = cand
+                        }
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced { merged.append(cand) }
+            }
+            let maxEnd = merged.map(\.endUnix).max() ?? 0
+            let cutoff = max(0, maxEnd - PhysiologicalFeatureProvider.maxRetainedSeconds)
+            let bounded = Array(
+                merged.filter { $0.endUnix >= cutoff }
+                    .sorted { $0.startUnix < $1.startUnix }
+                    .suffix(256)
+            )
+            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ?")
+            defer { sqlite3_finalize(del) }
+            guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+
+            let ins = try prepare("INSERT OR REPLACE INTO continuous_activity_session (source, start_unix, sport, payload) VALUES (?, ?, ?, ?)")
+            defer { sqlite3_finalize(ins) }
+            for row in bounded {
+                let encoded = try encoder.encode(row)
+                sqlite3_reset(ins); sqlite3_clear_bindings(ins)
+                guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(ins, 2, Int64(row.startUnix)) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 3, row.sport.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
+                let bStat = encoded.withUnsafeBytes {
+                    sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient)
+                }
+                guard bStat == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+            }
+            try setMetadata("continuous_activity_backfill_v1:" + source, value: String(maxEnd))
+        }
+    }
+
+    func queryContinuousWorkouts(
+        source: String,
+        maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
+        limit: Int = 256
+    ) throws -> [ContinuousActivityIntelligence.ContinuousSession] {
+        guard !source.isEmpty else { return [] }
+        let capped = max(1, min(limit, 256))
+        let latestSt = try prepare("SELECT MAX(start_unix) FROM continuous_activity_session WHERE source = ?")
+        defer { sqlite3_finalize(latestSt) }
+        guard sqlite3_bind_text(latestSt, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_step(latestSt) == SQLITE_ROW,
+              sqlite3_column_type(latestSt, 0) != SQLITE_NULL else { return [] }
+        let latest = sqlite3_column_int64(latestSt, 0)
+        let cutoff = max(0, latest - Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds))))
+        let st = try prepare("""
+            SELECT payload FROM continuous_activity_session
+            WHERE source = ? AND start_unix BETWEEN ? AND ?
+            ORDER BY start_unix DESC LIMIT ?
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(capped)) == SQLITE_OK else { throw failure() }
+        var out: [ContinuousActivityIntelligence.ContinuousSession] = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            out.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(st, column: 0)))
+        }
+        out.reverse()
+        return out
     }
 
     private func insertRevisionEvidenceChunked(

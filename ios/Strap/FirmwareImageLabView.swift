@@ -62,6 +62,9 @@ struct FirmwareImageLabView: View {
                             informationRow("PPG harmonic inner[97]", value: summary.telemetry.optical.medianSpectralPeakCPM.map { String(format: "%.1f cpm", $0) } ?? "Absent")
                             informationRow("5s orient shifts (0xb2574)", value: "\(summary.telemetry.orientation.orientationChange5sCount)")
                             informationRow("Shadow vitals", value: "Resp \(summary.shadowVitals.respiratoryEligibleSeconds)s · SpO₂ \(summary.shadowVitals.spo2CandidateReadings)c")
+                            if let cont = store.band.continuousActivityReport {
+                                informationRow("Auto workouts", value: "\(cont.continuousSessions.count) detected (\(cont.continuousSessions.first?.sport.rawValue ?? "none"))")
+                            }
                         }
                     } else {
                         Hint("Sync history to inspect live R18/R21/R22 decoder utilization.")

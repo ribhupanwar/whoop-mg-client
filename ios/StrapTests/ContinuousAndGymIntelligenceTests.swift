@@ -128,4 +128,30 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(summary.sets[0].exercise, .shoulderPress)
         XCTAssertEqual(Double(summary.totalReps), 12.0, accuracy: 2.0)
     }
+
+    func testHistoryDatabasePersistsAndDeduplicatesContinuousWorkouts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        let s1 = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 10_000, endUnix: 10_600, sport: .walking, confidence: 0.86,
+            provenance: .r21Primary, meanHRBPM: 112, meanDynAccelG: 0.14,
+            pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil,
+            confirmedUnix: 10_120, detectionLatencyS: 120
+        )
+        let overlapBetter = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 10_010, endUnix: 10_720, sport: .walking, confidence: 0.91,
+            provenance: .r21Primary, meanHRBPM: 114, meanDynAccelG: 0.15,
+            pausedSeconds: 30, orientationChanges: 2, spectralConsistencyCPM: nil,
+            confirmedUnix: 10_120, detectionLatencyS: 110
+        )
+        try db.persistContinuousWorkouts(source: "band-test", sessions: [s1])
+        try db.persistContinuousWorkouts(source: "band-test", sessions: [overlapBetter])
+        let loaded = try db.queryContinuousWorkouts(source: "band-test")
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertEqual(loaded[0].endUnix, 10_720)
+        XCTAssertEqual(loaded[0].pausedSeconds, 30)
+    }
 }

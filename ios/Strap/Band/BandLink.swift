@@ -364,6 +364,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var respiratoryEvidenceSummary: RespiratoryEvidenceSummary?
     @Published private(set) var oxygenPipelineAssessment: OxygenPipelineAssessment?
     @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
+    @Published private(set) var continuousActivityReport: PhysiologicalFeatureProvider.Snapshot.ContinuousActivityAndGymReport?
     struct AssessmentIdentity: Equatable {
         let deviceID: String?
         let archiveRevision: Int
@@ -607,6 +608,7 @@ final class BandLink: NSObject, ObservableObject {
         respiratoryEvidenceSummary = nil
         oxygenPipelineAssessment = nil
         activityMotionReport = nil
+        continuousActivityReport = nil
         retainedDeepFrames = []
         retainedDeepFramesDeviceID = nil
         retainedIMUSummaries = []
@@ -9101,6 +9103,15 @@ final class BandLink: NSObject, ObservableObject {
                 rhythmCandidate: rhythmCandidate,
                 minArchiveRevision: archiveRevAtStart
             )
+            let continuousReport = provider.evaluateContinuousActivityAndGym(
+                expectedDeviceID: expectedDeviceID,
+                restingHR: matchedDay?.restingHR ?? 62.0,
+                minArchiveRevision: archiveRevAtStart
+            )
+            if let continuousReport, !continuousReport.continuousSessions.isEmpty,
+               let db = try? HistoryDatabase(url: self.archiveWriter.databaseURL) {
+                try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
+            }
             _ = calendar
 
             delivered = true
@@ -9130,6 +9141,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.respiratoryEvidenceSummary = respSummary
                 self.oxygenPipelineAssessment = oxyAssessment
                 self.activityMotionReport = activityReport
+                self.continuousActivityReport = continuousReport
             }
         }
     }

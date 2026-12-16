@@ -58,6 +58,8 @@ class ContinuousWorkoutSession:
     paused_seconds: int
     orientation_changes: int
     spectral_consistency_cpm: float | None
+    confirmed_unix: int | None = None
+    detection_latency_s: int = 0
 
 
 def _provenance_step_rate_spm(samples: Sequence[V18Sample]) -> float:
@@ -194,13 +196,16 @@ def _score_window(
     if hr_lift >= 18.0 and step_spm < 12.0 and burst_ratio < 0.08:
         scores[SportKind.ROWING] += 0.16
 
-    # Strength training: intermittent set/rest bouts (burst_ratio or orient flips) with low step count
-    if step_spm < 28.0 and (orient_changes >= 2 or burst_ratio >= 0.08):
+    # Strength training / vigorous mixed other movement: intermittent bursts, orient shifts, or sustained vigorous accel/HR with non-running steps
+    non_smooth = orient_changes >= 1 or burst_ratio >= 0.06 or mean_gyro < 40.0
+    if step_spm < 42.0 and (orient_changes >= 2 or burst_ratio >= 0.08 or (mean_accel >= 0.16 and hr_lift >= 15.0 and non_smooth)):
         scores[SportKind.STRENGTH_TRAINING] += 0.54
-    if mean_gyro >= 18.0 and step_spm < 28.0 and walk_frac < 0.20 and (orient_changes >= 1 or burst_ratio >= 0.08):
+    if mean_gyro >= 18.0 and step_spm < 35.0 and walk_frac < 0.25 and (orient_changes >= 1 or burst_ratio >= 0.08):
         scores[SportKind.STRENGTH_TRAINING] += 0.28
-    if 0.06 <= p90_dyn <= 0.45 and hr_lift >= 12.0 and step_spm < 28.0:
+    if p90_dyn >= 0.06 and hr_lift >= 14.0 and step_spm < 42.0:
         scores[SportKind.STRENGTH_TRAINING] += 0.22
+    if mean_accel >= 0.065 and hr_lift >= 26.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
+        scores[SportKind.STRENGTH_TRAINING] += 0.24
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     top_kind, top_score = ranked[0]
@@ -257,6 +262,38 @@ def detect_continuous_workouts(
     pending_shift: list[tuple] = []
     bridged_pause_seconds = 0
 
+    def _refine_boundaries(raw_start: int, raw_end: int) -> tuple[int, int]:
+        pos_map = {s.unix: idx for idx, s in enumerate(ordered)}
+        i_start = pos_map.get(raw_start, 0)
+        i_end = pos_map.get(raw_end, len(ordered) - 1)
+
+        def _is_active_sec(idx_s: int) -> bool:
+            s = ordered[idx_s]
+            dyn = s.dynamic_accel_g if (s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g)) else 0.0
+            hr_ok = 35 <= s.heart_rate <= 220 and (s.heart_rate - resting_hr) >= 24.0
+            gait_ok = s.activity_class in (1, 2)
+            return dyn >= 0.055 or gait_ok or (hr_ok and dyn >= 0.030)
+
+        # Tighten leading idle padding inside detected start window first
+        while i_start < i_end and not _is_active_sec(i_start):
+            i_start += 1
+        # Tighten trailing quiescent cooldown padding inside detected end window
+        while i_end > i_start and not _is_active_sec(i_end):
+            i_end -= 1
+        # Retrospective onset walk backwards up to 180s across active warmup (bridging <=10s pauses)
+        gap = 0
+        cursor = i_start - 1
+        while cursor >= 0 and (ordered[i_start].unix - ordered[cursor].unix) <= 180:
+            if _is_active_sec(cursor):
+                i_start = cursor
+                gap = 0
+            else:
+                gap += 1
+                if gap > 10:
+                    break
+            cursor -= 1
+        return ordered[i_start].unix, ordered[i_end].unix
+
     def _flush() -> None:
         nonlocal active, paused, pending_shift, bridged_pause_seconds
         if not active:
@@ -276,25 +313,35 @@ def detect_continuous_workouts(
                     if MotionSourceProvenance.R21_PRIMARY in provs
                     else (MotionSourceProvenance.R22_TAG6_FALLBACK if MotionSourceProvenance.R22_TAG6_FALLBACK in provs else MotionSourceProvenance.V18_ONLY)
                 )
-                sessions.append(
-                    ContinuousWorkoutSession(
-                        start_unix=active[0][0],
-                        end_unix=active[-1][1],
-                        sport=dom,
-                        confidence=round(statistics.fmean(confs), 3),
-                        provenance=prov,
-                        mean_hr_bpm=round(statistics.fmean(row[5] for row in active), 1),
-                        mean_dyn_accel_g=round(statistics.fmean(row[6] for row in active), 4),
-                        step_delta=sum(row[7] for row in active),
-                        paused_seconds=bridged_pause_seconds,
-                        orientation_changes=sum(row[8] for row in active),
-                        spectral_consistency_cpm=(
-                            round(statistics.median(c), 1)
-                            if (c := [row[9] for row in active if row[9] is not None])
-                            else None
-                        ),
+                causal_confirm_u = active[min(len(active) - 1, 3)][1]
+                refined_start, refined_end = _refine_boundaries(active[0][0], active[-1][1])
+                ref_dur = refined_end - refined_start + 1
+                mean_hr_val = round(statistics.fmean(row[5] for row in active), 1)
+                step_delta_val = sum(row[7] for row in active)
+                net_active_s = max(0, ref_dur - bridged_pause_seconds)
+                low_drive_brief = (mean_hr_val - resting_hr) < 28.0 and step_delta_val < 80 and net_active_s < 300
+                if ref_dur >= min_duration_s and not low_drive_brief:
+                    sessions.append(
+                        ContinuousWorkoutSession(
+                            start_unix=refined_start,
+                            end_unix=refined_end,
+                            sport=dom,
+                            confidence=round(statistics.fmean(confs), 3),
+                            provenance=prov,
+                            mean_hr_bpm=mean_hr_val,
+                            mean_dyn_accel_g=round(statistics.fmean(row[6] for row in active), 4),
+                            step_delta=step_delta_val,
+                            paused_seconds=bridged_pause_seconds,
+                            orientation_changes=sum(row[8] for row in active),
+                            spectral_consistency_cpm=(
+                                round(statistics.median(c), 1)
+                                if (c := [row[9] for row in active if row[9] is not None])
+                                else None
+                            ),
+                            confirmed_unix=causal_confirm_u,
+                            detection_latency_s=max(0, causal_confirm_u - refined_start),
+                        )
                     )
-                )
         active = []
         paused = []
         pending_shift = []

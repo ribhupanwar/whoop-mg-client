@@ -182,6 +182,34 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(rep.motion_contaminated_optical_seconds, 65)
         self.assertTrue(any("Motion-contaminated optical PPG" in m for m in rep.issues))
 
+    def test_retrospective_boundary_refinement_and_sleep_flip_rejection(self):
+        # Warmup 45s before 150s sustained run -> retrospective start should recover onset and set causal confirmed_unix
+        stream = []
+        steps = 0
+        for t in range(300):
+            stream.append(_v18(5000 + t, hr=62, dyn=0.01, steps=steps, gait=0))
+        for t in range(300, 345):
+            steps += 2
+            stream.append(_v18(5000 + t, hr=112, dyn=0.11, steps=steps, gait=1))
+        for t in range(345, 510):
+            steps += 3
+            stream.append(_v18(5000 + t, hr=156, dyn=0.34, steps=steps, gait=2))
+        for t in range(510, 650):
+            stream.append(_v18(5000 + t, hr=64, dyn=0.01, steps=steps, gait=0))
+        res = detect_continuous_workouts(stream, resting_hr=62.0)
+        self.assertEqual(len(res), 1)
+        self.assertLessEqual(res[0].start_unix, 5310)
+        self.assertIsNotNone(res[0].confirmed_unix)
+        self.assertGreaterEqual(res[0].confirmed_unix, res[0].start_unix)
+        self.assertEqual(res[0].detection_latency_s, res[0].confirmed_unix - res[0].start_unix)
+
+        # Brief 210s restless sleep rollover (moderate HR lift < 28, steps < 80, net active < 300s) must not trigger
+        t_roll = []
+        for t in range(210):
+            ox = 0.40 if t % 4 < 2 else -0.40
+            t_roll.append(_v18(7000 + t, hr=85, dyn=0.14, steps=10 + (t // 10), gait=0, gx=ox, gz=0.9165))
+        self.assertEqual(detect_continuous_workouts(t_roll, resting_hr=63.0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

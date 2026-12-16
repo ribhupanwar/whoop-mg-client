@@ -1148,6 +1148,44 @@ enum PhysiologicalFeatureProvider {
             )
         }
 
+        struct ContinuousActivityAndGymReport: Codable, Equatable {
+            let deviceID: String
+            let archiveRevision: Int
+            let continuousSessions: [ContinuousActivityIntelligence.ContinuousSession]
+            let telemetrySummary: FirmwareMotionTelemetry.Summary?
+        }
+
+        func evaluateContinuousActivityAndGym(
+            expectedDeviceID: String,
+            restingHR: Double = 62.0,
+            minArchiveRevision: Int = 0
+        ) -> ContinuousActivityAndGymReport? {
+            guard isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
+                  clockReliable else { return nil }
+            let orderedV18 = v18ByUnix.keys.sorted().compactMap { v18ByUnix[$0] }
+            guard !orderedV18.isEmpty else {
+                return ContinuousActivityAndGymReport(
+                    deviceID: deviceID,
+                    archiveRevision: archiveRevision,
+                    continuousSessions: [],
+                    telemetrySummary: nil
+                )
+            }
+            let sessions = ContinuousActivityIntelligence.detect(
+                samples: orderedV18,
+                imuByUnix: imuByUnix,
+                v22ByUnix: v22ByUnix,
+                restingHR: restingHR
+            )
+            let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
+            return ContinuousActivityAndGymReport(
+                deviceID: deviceID,
+                archiveRevision: archiveRevision,
+                continuousSessions: sessions,
+                telemetrySummary: telemetry
+            )
+        }
+
         func firmwareTelemetrySummary(
             startUnix: Int? = nil,
             endUnixInclusive: Int? = nil
