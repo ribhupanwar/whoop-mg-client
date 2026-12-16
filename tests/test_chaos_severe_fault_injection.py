@@ -386,6 +386,84 @@ class TestSevereChaosScenario(TestCase):
             "Cache eviction should allow re-acceptance of evicted timestamps.")
 
 
+
+class TestRecoverableRetransmission(TestCase):
+    """Separate recoverable history retry from impossible raw-fragment recovery.
+
+    This is an offline replay oracle, not a native history transfer or ACK test.
+    Each simulated connection receives its own parser; the ledger persists
+    across connections and keys records by authored index and timestamp.
+    """
+
+    def test_reconnect_and_intact_retry_recover_exact_records(self):
+        authored = {
+            (i, BASE_UNIX + i): make_v18_inner(
+                unix=BASE_UNIX + i, record_index=i, hr=60 + i % 40,
+                rr=[800 + i, 810 + i, 820 + i])
+            for i in range(100)
+        }
+        durable = {}
+
+        def ingest(engine, chunks):
+            for event in engine.replay_chunks(chunks):
+                self.assertEqual(event.record_type, "v18")
+                key = (event.data.header.record_index, event.data.header.unix)
+                self.assertIn(key, authored)
+                self.assertEqual(event.raw_frame, authored[key])
+                self.assertEqual(event.data.heart_rate, 60 + key[0] % 40)
+                self.assertEqual(tuple(event.data.rr_intervals_ms),
+                                 (800 + key[0], 810 + key[0], 820 + key[0]))
+                if key in durable:
+                    self.assertEqual(durable[key], event.raw_frame)
+                else:
+                    durable[key] = event.raw_frame
+
+        # Deliver 80 intact records with ordinary fragmentation, then lose ten
+        # entire records, corrupt nine checksums, and disconnect mid-last-frame.
+        first = BlePacketReplayEngine()
+        for key, inner in authored.items():
+            i = key[0]
+            wire = make_frame(inner)
+            if i < 80:
+                ingest(first, fragment_frame(wire))
+            elif i < 90:
+                continue
+            elif i < 99:
+                corrupt = wire[:-1] + bytes([wire[-1] ^ 0x01])
+                ingest(first, fragment_frame(corrupt))
+            else:
+                ingest(first, fragment_frame(wire)[:-1])
+        self.assertEqual(set(durable), {(i, BASE_UNIX + i) for i in range(80)})
+        self.assertGreater(first.reassembler.pending, 0)
+        self.assertGreater(first.stats.bad_frames, 0)
+        missing = set(authored) - set(durable)
+        self.assertEqual(len(missing), 20)
+
+        # Explicitly supplied retransmission, including overlap with the prior
+        # connection. No parser guesses lost bytes, no generated measurements.
+        retry = BlePacketReplayEngine()
+        for key in sorted(missing | {(79, BASE_UNIX + 79)}):
+            fragments = fragment_frame(make_frame(authored[key]))
+            ingest(retry, fragments)
+            ingest(retry, fragments)
+        self.assertEqual(durable, authored)
+        self.assertEqual(retry.stats.duplicate_frames_suppressed, 21)
+
+    def test_corrupt_candidate_rejected_and_next_intact_frame_recovered(self):
+        first = make_v18_inner(unix=BASE_UNIX, record_index=1, hr=71)
+        second = make_v18_inner(unix=BASE_UNIX + 1, record_index=2, hr=82)
+        wire = make_frame(first)
+        corrupt = wire[:-1] + bytes([wire[-1] ^ 1])
+        engine = BlePacketReplayEngine()
+        events = list(engine.replay_chunks(
+            fragment_frame(corrupt) + fragment_frame(make_frame(second))))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].record_type, "v18")
+        self.assertEqual(events[0].raw_frame, second)
+        self.assertEqual(events[0].data.header.record_index, 2)
+        self.assertGreater(engine.stats.bad_frames, 0)
+
+
 class TestStalePublicationProtection(TestCase):
     """Test stale work overwrite prevention using ACTUAL production APIs."""
 
