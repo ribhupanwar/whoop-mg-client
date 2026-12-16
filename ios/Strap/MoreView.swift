@@ -375,7 +375,7 @@ private struct BackupRestoreSettingsView: View {
             let archive = try await Task.detached(priority: .userInitiated) {
                 let archive = try PersistenceDiagnostics.write(
                     support: support, documents: documents,
-                    preferencesProvider: { try PersistenceDiagnostics.capturePreferences() }, fullBackup: true)
+                    preferenceSource: { .defaults() }, fullBackup: true)
                 let inspected = try StrapBackup.inspect(archive)
                 try? FileManager.default.removeItem(at: inspected.folder)
                 return archive

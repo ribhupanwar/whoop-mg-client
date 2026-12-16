@@ -172,16 +172,18 @@ enum PersistenceDiagnostics {
         return output
     }
 
+    static func deferredInventory(key: String) -> RecordInventory {
+        RecordInventory(key: key, decoding: "JSON inventory deferred (size limit); original bytes preserved",
+            counts: [:], oldestUnix: nil, latestUnix: nil, sleepAlgorithmVersions: [])
+    }
+
     static func inventory(_ values: [String: Any]) -> [RecordInventory] {
         values.keys.sorted().compactMap { key in
             autoreleasepool { () -> RecordInventory? in
                 guard var decoded = values[key] else { return nil }
                 var status = "property list"
                 if let data = decoded as? Data {
-                    guard data.count <= maximumInventoryJSONBytes else {
-                        return RecordInventory(key: key, decoding: "JSON inventory deferred (size limit); original bytes preserved",
-                            counts: [:], oldestUnix: nil, latestUnix: nil, sleepAlgorithmVersions: [])
-                    }
+                    guard data.count <= maximumInventoryJSONBytes else { return deferredInventory(key: key) }
                     if let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
                         decoded = json; status = "JSON decoded"
                     } else { status = "undecodable JSON; original bytes preserved" }
@@ -265,7 +267,30 @@ enum PersistenceDiagnostics {
 
     static func permittedKey(_ key: String) -> Bool { permittedKeys.contains(key) }
 
+    /// Lazy, allowlist-scoped view of the preferences to export. Unlike a
+    /// dictionary it holds no values: each is loaded, written and released one
+    /// at a time. It never calls `dictionaryRepresentation()`, so unrelated
+    /// defaults (including other large blobs) are never copied.
+    struct PreferenceSource {
+        let keys: [String]
+        let load: (String) throws -> Any?
+
+        static func defaults(_ defaults: UserDefaults = .standard, excluding: Set<String> = []) -> PreferenceSource {
+            let keys = PersistenceDiagnostics.permittedKeys
+                .union([DeviceIdentityEvidence.preferredBandIDKey]).subtracting(excluding).sorted()
+            return PreferenceSource(keys: keys) { key in
+                try PersistenceDiagnostics.requireMemoryHeadroom(PersistenceDiagnostics.availableMemoryBytes())
+                return defaults.object(forKey: key)
+            }
+        }
+
+        static func dictionary(_ values: [String: Any]) -> PreferenceSource {
+            PreferenceSource(keys: values.keys.sorted()) { values[$0] }
+        }
+    }
+
     /// Capture only the allowlisted records and the identity hash input.
+    /// Materializes every value at once; exports use `PreferenceSource.defaults`.
     static func capturePreferences(_ defaults: UserDefaults = .standard) throws -> [String: Any] {
         var values: [String: Any] = [:]
         for key in permittedKeys.union([DeviceIdentityEvidence.preferredBandIDKey]) {
@@ -288,10 +313,24 @@ enum PersistenceDiagnostics {
                   defaults: defaults, cancellation: cancellation, report: report)
     }
 
-    /// Acquire the export lease before creating any large preference snapshot.
-    /// Call from a background worker. Existing callers with explicit fixtures
-    /// can continue to use the dictionary overload without a format change.
+    /// Dictionary-returning provider kept for existing callers and fixtures.
     static func write(support: URL, documents: URL, preferencesProvider: () throws -> [String: Any],
+                      destinationDirectory: URL = FileManager.default.temporaryDirectory,
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard,
+                      cancellation: Progress? = nil,
+                      report: (Stage) -> Void = { _ in },
+                      packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
+        try write(support: support, documents: documents,
+                  preferenceSource: { .dictionary(try preferencesProvider()) },
+                  destinationDirectory: destinationDirectory, fullBackup: fullBackup,
+                  defaults: defaults, cancellation: cancellation, report: report, packager: packager)
+    }
+
+    /// Acquire the export lease before creating any large preference snapshot.
+    /// Call from a background worker. Preferences are streamed key by key into
+    /// the plist; no full dictionary or serialized buffer is ever built.
+    static func write(support: URL, documents: URL, preferenceSource: () throws -> PreferenceSource,
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
                       fullBackup: Bool = false,
                       defaults: UserDefaults = .standard,
@@ -323,28 +362,13 @@ enum PersistenceDiagnostics {
         }
         journal.update("preferences", force: true)
         try checkCancellation()
-        // Materialize preferences only within this phase. Carry just compact
-        // inventory and identity evidence into SQLite backup and ZIP packaging.
-        let preferenceEvidence = try autoreleasepool { () -> (identifier: String?, records: [RecordInventory]) in
-            var preferences = try preferencesProvider()
-            // Preserve the existing plist interchange format for older restores
-            // and verification tools. SQLite already holds the exact JSON bytes.
-            if let stored = try BandMetricsStorage.rawPreferences(support: support) {
-                for key in BandMetricsStorage.legacyKeys { preferences.removeValue(forKey: key) }
-                for (key, bytes) in stored { preferences[key] = bytes }
-            }
-            try checkCancellation()
-            let safe = preferences.filter { permittedKey($0.key) }
-            try autoreleasepool {
-                let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
-                try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
-            }
-            try checkCancellation()
-            let identifier = DeviceIdentityEvidence.preferredBandID(preferences: preferences, defaults: defaults)
-            let records = inventory(safe)
-            try checkCancellation()
-            return (identifier, records)
-        }
+        // Stream preferences straight into the plist: one value in memory at a
+        // time, plus compact inventory and identity evidence for later phases.
+        let preferenceEvidence = try writePreferenceSnapshot(
+            source: try preferenceSource(), support: support,
+            to: folder.appendingPathComponent("persisted-records.plist"),
+            defaults: defaults, checkCancellation: checkCancellation)
+        try checkCancellation()
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
@@ -361,13 +385,14 @@ enum PersistenceDiagnostics {
             // Read checkpoint identity from the standalone copy, never the live file.
             checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
-            // Inventory sidecars, but do not copy live WAL/SHM independently: they
-            // can change between reads. The online snapshot is the coherent copy.
+            // Record live database files by stat() only. They are never opened:
+            // closing any extra descriptor on a live SQLite file in this process
+            // can release the app connections' POSIX locks, and WAL/SHM change
+            // between reads. The online snapshot is the coherent copy.
             for suffix in ["", "-wal", "-shm"] {
                 let url = URL(fileURLWithPath: databaseURL.path + suffix)
                 if fm.fileExists(atPath: url.path) {
-                    files.append(try fileRecord(url, relativePath: "source-inventory/" + url.lastPathComponent,
-                                                cancellation: cancellation))
+                    files.append(observedRecord(url, relativePath: "source-inventory/" + url.lastPathComponent))
                 } else { missing.append(url.lastPathComponent) }
             }
         } else { missing.append(databaseURL.lastPathComponent) }
@@ -440,7 +465,7 @@ enum PersistenceDiagnostics {
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
             files: files.sorted { $0.path < $1.path }, persistedRecords: inventoryRecords, missing: missing,
-            note: "Versioned persisted-record snapshot; health data is private. Source sidecar checksums are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
+            note: "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
             deviceIdentity: deviceIdentity)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -482,6 +507,65 @@ enum PersistenceDiagnostics {
         } catch { try? fm.removeItem(at: destination); throw error }
     }
 
+    /// Placeholder digest for live files that are deliberately not read. Restore
+    /// and the upgrade verifier skip `source-inventory/` entries.
+    static let unreadLiveFileDigest = "not-read:live-sqlite-file"
+
+    /// Size-only observation of a live SQLite file; performs no open or read.
+    static func observedRecord(_ url: URL, relativePath: String) -> FileRecord {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return FileRecord(path: relativePath, bytes: size, sha256: unreadLiveFileDigest)
+    }
+
+    /// Streams the allowlisted preferences into `url` as an XML property list.
+    /// SQLite-held metrics payloads replace their legacy defaults keys (same
+    /// rule as before) and are copied with incremental blob reads.
+    static func writePreferenceSnapshot(source: PreferenceSource, support: URL, to url: URL,
+                                        defaults: UserDefaults,
+                                        checkCancellation: () throws -> Void) throws -> (identifier: String?, records: [RecordInventory]) {
+        try BandMetricsStorage.withRawPreferenceSnapshot(support: support) {
+            (stored: BandMetricsStorage.RawPreferenceSnapshot?) throws -> (identifier: String?, records: [RecordInventory]) in
+            let storedKeys = Set(stored?.keys ?? [])
+            var keys = Set(source.keys)
+            if stored != nil { keys.subtract(BandMetricsStorage.legacyKeys) }
+            keys.formUnion(storedKeys)
+            let writer = try StreamingPreferencePlistWriter(url: url)
+            var finished = false
+            defer { if !finished { writer.abandon() } }
+            var records: [RecordInventory] = []
+            for key in keys.sorted() where permittedKey(key) {
+                try checkCancellation()
+                try autoreleasepool {
+                    if let stored, storedKeys.contains(key) {
+                        let size = stored.byteCount(of: key) ?? 0
+                        try writer.beginData(key: key)
+                        try stored.forEachChunk(of: key) { piece in
+                            try checkCancellation()
+                            try writer.append(piece)
+                        }
+                        try writer.endData()
+                        if size > maximumInventoryJSONBytes {
+                            records.append(deferredInventory(key: key))
+                        } else {
+                            let bytes = try stored.data(of: key)
+                            records += inventory([key: bytes])
+                        }
+                    } else if let value = try source.load(key) {
+                        try writer.write(key: key, value: value)
+                        records += inventory([key: value])
+                    }
+                }
+            }
+            try writer.finish()
+            finished = true
+            let preferred = try source.load(DeviceIdentityEvidence.preferredBandIDKey)
+            let identifier = DeviceIdentityEvidence.preferredBandID(
+                preferences: preferred.map { [DeviceIdentityEvidence.preferredBandIDKey: $0] } ?? [:],
+                defaults: defaults)
+            return (identifier, records)
+        }
+    }
+
     static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
                          report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
         var input: OpaquePointer?, output: OpaquePointer?
@@ -489,6 +573,14 @@ enum PersistenceDiagnostics {
             sqlite3_close(input); throw Failure(message: "Cannot read retained SQLite history; original files preserved.")
         }
         defer { sqlite3_close(input) }
+        sqlite3_busy_timeout(input, 5000)
+        // Pin one WAL read snapshot for the whole copy. Writers keep committing
+        // to the WAL meanwhile, yet the backup neither restarts nor mixes pages
+        // from different commits. The deferred ROLLBACK below runs before close.
+        guard sqlite3_exec(input, "BEGIN; SELECT COUNT(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK else {
+            throw Failure(message: "History is busy; retry diagnostics after sync finishes.")
+        }
+        defer { sqlite3_exec(input, "ROLLBACK", nil, nil, nil) }
         guard sqlite3_open_v2(destination.path, &output, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
             sqlite3_close(output); throw Failure(message: "Cannot create diagnostic snapshot.")
         }

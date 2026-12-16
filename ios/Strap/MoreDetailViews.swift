@@ -720,7 +720,7 @@ struct DataManagementView: View {
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 exportURL = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferencesProvider: { try PersistenceDiagnostics.capturePreferences() }, fullBackup: fullBackup)
+                        preferenceSource: { .defaults() }, fullBackup: fullBackup)
                 }.value
             } catch { exportError = error.localizedDescription }
             preparingExport = false
@@ -1430,13 +1430,8 @@ struct DiagnosticsSupportView: View {
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 let url = try await Task.detached(priority: .utility) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferencesProvider: {
-                            var preferences = try PersistenceDiagnostics.capturePreferences()
-                            if anonymize {
-                                preferences.removeValue(forKey: "strap.band.preferredID")
-                                preferences.removeValue(forKey: "strap.band.cachedSerial")
-                            }
-                            return preferences
+                        preferenceSource: {
+                            .defaults(excluding: anonymize ? ["strap.band.preferredID", "strap.band.cachedSerial"] : [])
                         }, fullBackup: false, cancellation: progress) { stage in
                             DispatchQueue.main.async {
                                 if diagnosticProgress === progress { diagnosticStage = stage }

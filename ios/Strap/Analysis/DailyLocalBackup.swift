@@ -35,8 +35,8 @@ actor DailyLocalBackup {
         return now.timeIntervalSince(lastSuccess) >= interval
     }
 
-    /// Checks schedule eligibility first so `defaults.dictionaryRepresentation()`
-    /// is never materialized on the main thread or when no backup is due.
+    /// Checks schedule eligibility first. Preferences are then streamed key by key
+    /// from the allowlist; the whole defaults dictionary is never copied.
     @discardableResult
     func runIfDueDeferred(now: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
         guard !running, defaults.bool(forKey: Self.enabledKey),
@@ -55,15 +55,15 @@ actor DailyLocalBackup {
         let recorded = defaults.object(forKey: Self.lastSuccessKey) as? Date
         let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
         guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return false }
-        runIfDue(preferencesProvider: { try PersistenceDiagnostics.capturePreferences(defaults) }, now: now)
+        runIfDue(preferenceSource: { .defaults(defaults) }, now: now)
         return true
     }
 
     func runIfDue(preferences: [String: Any], now: Date = Date()) {
-        runIfDue(preferencesProvider: { preferences }, now: now)
+        runIfDue(preferenceSource: { .dictionary(preferences) }, now: now)
     }
 
-    private func runIfDue(preferencesProvider: () throws -> [String: Any], now: Date) {
+    private func runIfDue(preferenceSource: () throws -> PersistenceDiagnostics.PreferenceSource, now: Date) {
         guard !running, UserDefaults.standard.bool(forKey: Self.enabledKey),
               let cadence = Self.interval() else { return }
         running = true
@@ -87,7 +87,7 @@ actor DailyLocalBackup {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: staging) }
             _ = try PersistenceDiagnostics.write(
-                support: support, documents: documents, preferencesProvider: preferencesProvider,
+                support: support, documents: documents, preferenceSource: preferenceSource,
                 destinationDirectory: staging, fullBackup: true,
                 packager: { folder, manifest in
                     try Self.publishSnapshot(folder: folder, manifest: manifest, repository: repository, now: now)

@@ -78,6 +78,75 @@ enum BandMetricsStorage {
         return values
     }
 
+    /// Committed metric payloads inside one read transaction, read through
+    /// SQLite incremental blob I/O in bounded pieces. Backup uses this instead of
+    /// `rawPreferences` so no payload (up to several MB each) is materialized
+    /// whole, and all keys still come from the same consistent snapshot.
+    final class RawPreferenceSnapshot {
+        private let db: OpaquePointer
+        private let rowids: [String: Int64]
+        private let sizes: [String: Int]
+        fileprivate init(db: OpaquePointer, rowids: [String: Int64], sizes: [String: Int]) {
+            self.db = db; self.rowids = rowids; self.sizes = sizes
+        }
+        var keys: [String] { rowids.keys.sorted() }
+        func byteCount(of key: String) -> Int? { sizes[key] }
+
+        func forEachChunk(of key: String, chunkSize: Int = 256 * 1024, _ body: (Data) throws -> Void) throws {
+            guard let rowid = rowids[key], let total = sizes[key], total > 0 else { return }
+            var blob: OpaquePointer?
+            guard sqlite3_blob_open(db, "main", "snapshot", "payload", rowid, 0, &blob) == SQLITE_OK, let blob else {
+                throw BandMetricsStorage.failure(db)
+            }
+            defer { sqlite3_blob_close(blob) }
+            var buffer = [UInt8](repeating: 0, count: min(max(chunkSize, 1), total))
+            var offset = 0
+            while offset < total {
+                let count = min(buffer.count, total - offset)
+                guard sqlite3_blob_read(blob, &buffer, Int32(count), Int32(offset)) == SQLITE_OK else {
+                    throw BandMetricsStorage.failure(db)
+                }
+                try body(Data(buffer[0..<count]))
+                offset += count
+            }
+        }
+
+        /// Only for payloads already known to be small (inventory below its limit).
+        func data(of key: String) throws -> Data {
+            var output = Data()
+            output.reserveCapacity(sizes[key] ?? 0)
+            try forEachChunk(of: key) { output.append($0) }
+            return output
+        }
+    }
+
+    /// Same visibility rule as `rawPreferences`: nil when the store, its table or
+    /// the days payload is absent, so the legacy defaults stay authoritative.
+    static func withRawPreferenceSnapshot<R>(support: URL, _ body: (RawPreferenceSnapshot?) throws -> R) throws -> R {
+        guard FileManager.default.fileExists(atPath: support.appendingPathComponent(filename).path) else { return try body(nil) }
+        let db = try open(support: support, readOnly: true)
+        defer { sqlite3_close(db) }
+        try execute("BEGIN", db)
+        defer { try? execute("ROLLBACK", db) }
+        guard try hasSnapshotTable(db) else { return try body(nil) }
+        var rowids: [String: Int64] = [:]
+        var sizes: [String: Int] = [:]
+        let statement = try prepare("SELECT key, rowid, length(CAST(payload AS BLOB)) FROM snapshot", db)
+        defer { sqlite3_finalize(statement) }
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW else { throw failure(db) }
+            guard let text = sqlite3_column_text(statement, 0) else { continue }
+            let key = String(cString: text)
+            guard keys.contains(key) else { continue }
+            rowids[key] = sqlite3_column_int64(statement, 1)
+            sizes[key] = Int(sqlite3_column_int64(statement, 2))
+        }
+        guard rowids[daysKey] != nil else { return try body(nil) }
+        return try body(RawPreferenceSnapshot(db: db, rowids: rowids, sizes: sizes))
+    }
+
     static func load(support: URL) throws -> SavedBandMetrics? {
         guard let values = try rawPreferences(support: support), let days = values[daysKey] else { return nil }
         let decoder = JSONDecoder()
