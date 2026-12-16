@@ -304,6 +304,10 @@ struct CaptureSummary: Codable, Equatable {
 
 /// Per-local-day metrics, the input a personal baseline is built from.
 enum DailyAnalysis {
+    // Shared by the persisted daily context and its cache-invalidation regression.
+    static let respirationRecipe = 7
+    static let temperaturePersistenceRecipe = 2
+
     /// Canonical rolling baseline window discovered from WHOOP `GetRestingHeartRateBaselineRequest` (`0x1099623a0`).
     /// WHOOP evaluates baseline statistics over a rolling buffer of 28 eligible days.
     static let rollingBaselineDays = 28
@@ -496,14 +500,14 @@ enum DailyAnalysis {
                 // 5: persist the exact-night estimator result in the daily checkpoint.
                 // 6: PR #594 corroborated long-night RSA consensus; retry cached refusals.
                 // 7: 120s wall-clock linear-detrend Hann-Goertzel RSA with quiet-sleep quantile.
-                var respirationRecipe: Int = 7
+                var respirationRecipe: Int = DailyAnalysis.respirationRecipe
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
                 // Preserve the established reliable-night / quiet-awake Strain anchor gate.
                 var strainRecipe: Int = 3
                 // 2: representative overnight temperature coverage + post-warmup stillness trim.
-                var temperaturePersistenceRecipe: Int = 2
+                var temperaturePersistenceRecipe: Int = DailyAnalysis.temperaturePersistenceRecipe
                 // Invalidate broken/zero-hour/truncated sleep checkpoints for safe historical repair.
                 var sleepRepairRecipe: Int = 1
                 let key: String
