@@ -31,8 +31,8 @@ final class ArchivedSensorResearchTests: XCTestCase {
         let frames = [frame(20, second: 100), frame(21, second: 100),
                       frame(22, second: 100), frame(26, second: 101),
                       frame(26, second: 102), conflicting]
-        XCTAssertEqual(try db.commitRevisionEvidence(source: "capture:a", frames: frames), 6)
-        XCTAssertEqual(try db.commitRevisionEvidence(source: "capture:b", frames: [frame(26, second: 101)]), 1)
+        XCTAssertEqual(try db.commitResearchRevisionEvidence(source: "capture:a", frames: frames), 6)
+        XCTAssertEqual(try db.commitResearchRevisionEvidence(source: "capture:b", frames: [frame(26, second: 101)]), 1)
         let report = try ArchivedSensorResearch.run(database: db)
         XCTAssertTrue(report.complete)
         XCTAssertEqual(report.scannedRecords, 7)
@@ -71,10 +71,12 @@ final class ArchivedSensorResearchTests: XCTestCase {
         var filtered2 = filtered
         filtered2[3] = 2
         let opaque: [UInt8] = [9,10,11,12,19,24,25]
-        _ = try db.commitRevisionEvidence(source: "capture:a", frames:
+        _ = try db.commitResearchRevisionEvidence(source: "capture:a", frames:
             [raw, filtered, filtered2] + opaque.map { frame($0, second: 100) })
         let report = try ArchivedSensorResearch.run(database: db)
         XCTAssertEqual(report.scannedRecords, 10)
+        XCTAssertNil(try db.revisionEvidenceLatest(source: "capture:a", revision: 16))
+        XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: "capture:a", revision: 16), 100)
         XCTAssertEqual(report.decodedRecords, 3)
         XCTAssertEqual(report.ecgSamples, 5)
         XCTAssertEqual(report.opaqueRecords, 7)
@@ -89,7 +91,7 @@ final class ArchivedSensorResearchTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let db = try HistoryDatabase(url: dir.appendingPathComponent("test.sqlite"))
-        _ = try db.commitRevisionEvidence(source: "capture:a", frames: [
+        _ = try db.commitResearchRevisionEvidence(source: "capture:a", frames: [
             frame(26, second: 100), frame(26, second: 100, index: 2), frame(26, second: 101)])
         let partial = try ArchivedSensorResearch.run(database: db, recordLimit: 1)
         XCTAssertFalse(partial.complete)

@@ -43,11 +43,15 @@ struct SleepStateCaptureView: View {
                         .padding(.bottom, 12)
                 }
 
-                Button("Next sample") {
+                Button {
                     requestedEnd = false
                     scenario = scenario.next
+                } label: {
+                    Text("Next sample")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .frame(minHeight: 44)
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("sleepState.next")
                 .disabled(scenario == .edited)
             }

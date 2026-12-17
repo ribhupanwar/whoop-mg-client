@@ -1,13 +1,3 @@
-# Opt-in specification for builds licensed to embed the private fonts.
+# Compatibility entry point. Both iPhone build configurations embed the same licensed faces.
 include:
   - project.yml
-
-targets:
-  Strap:
-    sources:
-      - path: PrivateFontResources
-        type: folder
-        buildPhase: resources
-    info:
-      properties:
-        StrapPrivateTypographyEnabled: true

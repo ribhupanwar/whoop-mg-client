@@ -2,6 +2,22 @@
 
 Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a substitute for source code, CI or private replay evidence.
 
+## Home and Health Monitor screenshot follow-up — 2026-12-09 IST
+
+- [PR #527](https://github.com/ribhupanwar/whoop-mg-client/pull/527), parent `665c9f2`. The owner's screenshots identified the band outline, Home card and canvas tones, the connected banner, and exaggerated live HR movements. Home cards now take their tone from the page gradient. Health Monitor draws a compact grid over the canvas and keeps the device settings link as an inline action when disconnected. Live HR uses a fixed visual scale and retains sample timing, gaps and freshness.
+- In the archived Home dashboard screenshot, the dark canvas runs from `#283339` near the top through `#171C20` and `#121619` lower down. Gray card samples include `#353D40`, `#303539`, and `#282C2F`. Palette stops were sampled from a 589 × 1280 normalization. A neutral translucent card fill reproduces the change in tone as cards scroll. Local color calculations and native rendered pixels are separate evidence.
+- The normalized iPhone 17 Pro predecessor and reference showed Home headings about one pixel larger and the Tonight’s Sleep digits about three pixels larger. Home titles, comparison labels and clocks now reuse the measured Home width scale with a 90% floor. The main Dashboard metric digits kept their matched size.
+- The parent's [native IPA and tests](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48123087076) and [iPhone 17 Pro capture](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48123087199/job/147678699987) succeeded. The parent's Air capture was cancelled. The follow-up adds regression checks for low-amplitude plotting and a connected battery fixture. Verify the follow-up SHA's Apple jobs separately. Physical-band appearance remains to be verified on device.
+
+## Full screenshot review — 2026-12-09 IST
+
+- Compared the 61 archived reference images and the later Home and Health Monitor screenshots with the available `7aecff0` simulator captures. The Air capture confirms the near-level live trace with a visible fixture dropout, the connected banner removal, and the Home palette. Health Monitor cards remained taller than the reference. The Stress preview's bottom-left axis labels also came too close together.
+- The [Air run](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48207739814/job/147976423921) produced 46 captures. The Saved Activities test missed the modal after tapping the visible history button. The failure accessibility snapshot still showed the prestart screen. The same screen visibly repeated the Strain Target label. The follow-up uses a single sheet presenter and one toggle label, compacts the monitor cards, and separates chart axes when both have labels. Recheck the existing strict reachability test on both profiles.
+- The [17 Pro run](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48207739814/job/147976423648) passed on `7aecff0`, including the Saved Activities route. The Air result is a profile-specific failure observed in that run.
+- The [iPhone and Watch-companion packages](https://github.com/ribhupanwar/whoop-mg-client/actions/runs/48207739859) for `7aecff0` were verified against the exact build revision and all 11 licensed font files. They predate the extra presentation fixes in this review.
+- Matched dashboard gray patches in both `7aecff0` captures averaged 0.52 units of 8-bit RGB difference per channel. At 589 px wide, the reference HRV label measured 224 × 11 px against 208 × 10 px on both simulators. Dashboard titles now use a 13 pt Proxima Nova base and row height and gap scale from the reference width. The native Dashboard test checks both dimensions.
+- The updated morning Home photos show Daily Outlook, Today’s Activities, then Tonight’s Sleep. Home now follows that order, uses separate activity action buttons, and scales its ring diameter and center digits to the smaller rings in the updated photo. The existing Home capture test checks the banner wording and section order.
+
 ## Health landing follow-up — 2026-12-08 IST
 
 - The owner requested the Healthspan orb immediately on Health, and closer organic animation. See [Health landing notes](docs/research/ui_parity_v3/HEALTH_LANDING_ORB_20261208.md). The two obsolete Home ring source assertions are updated to the measured design, with native verification pending. Licensed font redistribution remains unresolved. No health algorithms changed.
@@ -19,10 +35,6 @@ Last initialized: 2026-12-06 (IST). This is a durable engineering handoff, not a
 - The final Watch lane reports 13/13 local comparator/validator tests (seven retained, six added), 15 bounded source/UI checks and syntax/manifest/isolation checks. The broad scope audit still has 176/178 unchanged paths and the two explicit battery/Watch UI exceptions; literal exit 1 is not relabeled success and no guard was weakened. Exact final-head CI, approved baselines, 5.81.0 IPA/font/reference measurements and hardware/Watch acceptance remain open. See [execution ledger](docs/STRAP_VISUAL_REGRESSION_REPORT.md).
 
 Current capture counts, 13/15 local checks, literal scope result and unchanged model/project/packaging/policy hashes: [CAPTURE_EXTENSION_VALIDATION_20261208.json](docs/research/ui_parity_v3/CAPTURE_EXTENSION_VALIDATION_20261208.json).
-
-## Retained research evidence follow-up — 2026-12-08 IST
-
-- New opt-in CRC-verified research import uses retained local captures and the existing revision evidence table, with independent checkpoints and no changes to BLE commands, ACKs or physiological algorithms. The follow-up streams archived V20/V21/V22/V26 records through existing research analyzers and exports private per-capture feature summaries, without adding work to sleep publication. See [research import notes](docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md). Native CI and actual retained-capture replay must still be executed; no acquisition or accuracy claim.
 
 ## Mandatory start/end protocol
 
@@ -127,10 +139,15 @@ The following entry preserves the earlier 43-capture/15-method checkpoint, subse
 - Extended the native fixture to record the date and tab geometry, require the centered date and exercise hiding and restoring the capsule on Sleep navigation. Raw owner screenshots and font binaries stay outside the commit. CI for the prior head passed on both phone profiles. Run the new head's full matrix and compare its new native captures before certifying this pass.
 - The owner authorized reference matching in this pass. Licensed faces use the existing private build and import paths. Physical iPhone validation of that private configuration and exact motion or pixel acceptance remain open. The changed paths are presentation and capture tests.
 
-## 2026-12-08 — retained revision coverage and vital alignment
+## 2026-12-08 — Home score, alarm and Dashboard visual follow-up
 
-- Extended research PR #521 to inventory all retained non-V18 versions, reuse strict R16/R17 ECG decoders, and preserve unresolved layouts as opaque. Added exact reference-night V18 temperature and three oxygen candidate comparisons against the owner's official physiological_cycles export. No new physiological calibration, sleep algorithm, BLE command or ACK behavior. Native and real replay validation pending; no merge while checks are incomplete. See docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md.
+- Based on merged #520 at `f173fe3d33ed7f8014c7accc916d4878dfdcf200` and the owner's new paired screenshots. Score digits and percent share a line and retain DIN Pro in the licensed build. The reviewed Home layout advances the score row, corrects the sleeping and haptic alarm pictograms, aligns monitor cards, and uses shared sizing and fill for Dashboard rows.
+- Added native evidence for the Tonight's Sleep and Dashboard sections. The optional owner-dispatched iOS job verifies all licensed fonts against the native registration paths in a disposable simulator with no artifact upload. Public and private builds retain separate font resources. No sensor or metric calculations were modified.
 
-## 2026-12-08 — automatic supplemental archive / acquisition diagnosis
+- The owner confirmed public IPA embedding rights for both type families. Standard and private iPhone builds now stage the same exact eleven faces from pinned Git history. Native tests require active bundle registrations through CoreText and UIKit, and both IPA variants are checked for the licensed files.
 
-- PR #521: closed captures are automatically indexed off the morning-score/ACK path; bounded foreground backlog and explicit all-retained replay; separate raw live-route archive, source-order dedup and strict decoder summaries. Start and enable response tracking is sequence-matched, with separate data-subscription status. No persistent firmware flags or new commands, no score arithmetic changes. Private historical V20/V21 observations confirm acquisition is possible; latest non-transmission cause still requires paired command and notification capture. Native CI and device verification pending. See docs/research/REVISION_EVIDENCE_CAPTURE_IMPORT_20261208.md.
+## 2026-12-11 · Master engineering V4 handoff
+
+- Baseline main `0f9cf028027843b8eb92d36e351636cc07adaad2`. The consolidated report records exact revisions, baseline and branch evidence, and outstanding acceptance checks. [Engineering report](STRAP_MASTER_ENGINEERING_REPORT.md)
+- Draft delivery covers transactional restore of source-attributed revision evidence and its conflict ledger, local firmware CRC and SHA-256 checks and interruption simulation, redacted archive accountability, and bounded recovery when completion has neither records nor verified range evidence. [#579](https://github.com/ribhupanwar/whoop-mg-client/pull/579) · [#580](https://github.com/ribhupanwar/whoop-mg-client/pull/580) · [#581](https://github.com/ribhupanwar/whoop-mg-client/pull/581) · [#582, stacked on #578](https://github.com/ribhupanwar/whoop-mg-client/pull/582)
+- Linux protocol, guard, visual-tool and focused Swift model results are in the report. Apple build and rendered screenshot verification remain tracked in Actions. Physical WHOOP 5.0/MG, paired physiological reference data and an authorized signed firmware channel are still required for device-level acceptance.

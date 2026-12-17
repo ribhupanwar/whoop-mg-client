@@ -85,6 +85,11 @@ class HardwareEvent(IntEnum):
     BLE_BONDED = 0x1F             # BLE security bonding completed (Gen5 verified; not 23)
     BLE_REALTIME_HR_ON = 0x21
     BLE_REALTIME_HR_OFF = 0x22
+    # 5.83.0 binary-reported framed event IDs, diagnostic only.
+    AFE_RESET = 0x24
+    CH1_SATURATION_DETECTED = 0x28
+    CH2_SATURATION_DETECTED = 0x29
+    ACCELEROMETER_SATURATION_DETECTED = 0x2A
     BLE_HR_PROFILE_ENABLE = 0x18  # 0x180D broadcast enabled
     HAPTICS_FIRED = 0x3C
     EXTENDED_BATTERY_INFORMATION = 0x3F

@@ -1,0 +1,47 @@
+name: activity-real-trajectory-replay
+on:
+  push:
+    branches: [fix/activity-confirmed-sleep-boundary-20261214]
+    paths:
+      - '.github/workflows/activity-real-trajectory-replay.yml'
+      - 'tools/research_activity_real_trajectory_v324.cjs'
+      - 'tests/activity_real_trajectory_v324.test.cjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Pinned external data and paired trajectory replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_real_trajectory_v324.test.cjs
+          mkdir -p "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$RUNNER_TEMP/trajectory-report"
+          base=https://raw.githubusercontent.com/erenalpckroglu/imu-repcognition/e302cc2dd1907fde18c1999d966865b0a56c69dd/data
+          for file in recordings.csv samples.csv; do
+            curl --fail --location --retry 3 --max-time 120 "$base/$file" -o "$RUNNER_TEMP/recofit/$file"
+          done
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/673a2cc426707706c8a2578951b6b61b88777d78/DATA
+          for i in $(seq -w 1 23); do
+            mkdir -p "$RUNNER_TEMP/tug/s$i"
+            for trial in 01 04; do
+              curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_${trial}_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_${trial}_sw.csv"
+            done
+          done
+          node tools/research_activity_real_trajectory_v324.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" > "$RUNNER_TEMP/trajectory-report/v324.json"
+          cat "$RUNNER_TEMP/trajectory-report/v324.json"
+      - name: Preserve aggregate research report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trajectory-v324-${{ github.sha }}
+          path: ${{ runner.temp }}/trajectory-report/*.json
+          if-no-files-found: ignore
+          retention-days: 14

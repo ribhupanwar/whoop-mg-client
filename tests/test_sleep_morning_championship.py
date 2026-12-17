@@ -104,7 +104,11 @@ class SleepMorningChampionshipPythonTests(unittest.TestCase):
         period = SleepPeriod(start_unix=start, end_unix=start + total_s - 1, mean_hr=60.0, quiet_fraction=0.99, wake_events=0)
         st = stage_sleep(samples, period)
         self.assertIsNone(st.reason)
-        self.assertEqual(st.epochs, total_s // 30)
+        # Both partial edge epochs are retained on the absolute 30-second grid.
+        # This start is not grid aligned, so elapsed_minutes / 0.5 undercounts.
+        expected_epochs = (start + total_s + 29) // 30 - start // 30
+        self.assertEqual(st.epochs, expected_epochs)
+        self.assertAlmostEqual(st.total_min * 60, total_s)
         self.assertGreater(st.asleep_min, 200.0)
 
         base_rhr = resting_heart_rate(samples)

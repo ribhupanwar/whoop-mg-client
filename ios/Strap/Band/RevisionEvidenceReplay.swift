@@ -38,20 +38,20 @@ enum RevisionEvidenceReplay {
     }
 
     // Do not pool captures from potentially different bands. The source is
-    // local, stable for a given filename and never a serial/peripheral UUID.
+    // local, stable for a canonical file path and never a serial/peripheral UUID.
     static func sourceKey(for file: URL) -> String {
-        let digest = SHA256.hash(data: Data(file.lastPathComponent.utf8))
+        let digest = SHA256.hash(data: Data(file.standardizedFileURL.resolvingSymlinksInPath().path.utf8))
         return "capture:" + digest.map { String(format: "%02x", $0) }.joined()
     }
 
     static func checkpointKey(for file: URL) -> String {
         // Version bump ensures previously indexed captures gain live routes.
-        "research-revision-v2:" + sourceKey(for: file)
+        "research-revision-isolated-v4:" + sourceKey(for: file)
     }
 
     static func replay(directory: URL, database: HistoryDatabase, now: Date = Date(),
                        onlyFile: URL? = nil, includeOlder: Bool = false,
-                       maximumFiles: Int = Int.max, minimumStableAge: TimeInterval = 0,
+                       maximumFiles: Int = 16, minimumStableAge: TimeInterval = 0,
                        shouldContinue: () -> Bool = { true }) throws -> Report {
         var report = Report()
         let manager = FileManager.default
@@ -87,7 +87,7 @@ enum RevisionEvidenceReplay {
                 report.unchangedFiles += 1
                 continue
             }
-            if report.scannedFiles >= maximumFiles { break }
+            if report.scannedFiles >= max(1, min(64, maximumFiles)) { break }
             report.scannedFiles += 1
             guard try scan(file: file, database: database, report: &report,
                            shouldContinue: shouldContinue) else {
@@ -135,7 +135,7 @@ enum RevisionEvidenceReplay {
             // 128 * 4096 remains within both limits. Keep counts by revision.
             for (revision, records) in Dictionary(grouping: batch, by: { Int($0[1]) }) {
                 result.insertedByRevision[revision, default: 0] +=
-                    try database.commitRevisionEvidence(source: source, frames: records)
+                    try database.commitResearchRevisionEvidence(source: source, frames: records)
             }
             batch.removeAll(keepingCapacity: true)
         }

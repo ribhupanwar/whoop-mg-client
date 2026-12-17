@@ -61,7 +61,8 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertGreaterThan(result.reassemblyBadFrames, 0)
         XCTAssertEqual(result.insertedCount, 3)
         let source = RevisionEvidenceReplay.sourceKey(for: file)
-        XCTAssertEqual(try db.revisionEvidenceLatest(source: source, revision: 26), 100)
+        XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: source, revision: 26), 100)
+        XCTAssertNil(try db.revisionEvidenceLatest(source: source, revision: 26), "Research replay must not enter production evidence")
         XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
         XCTAssertNil(try db.metadata("last_history_chunk"))
         XCTAssertNil(try db.metadata("raw-replay-v1:capture.jsonl"))
@@ -74,6 +75,32 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         let changed = try RevisionEvidenceReplay.replay(directory: directory, database: db)
         XCTAssertEqual(changed.scannedFiles, 1)
         XCTAssertEqual(changed.insertedCount, 0)
+    }
+
+    func testSameBasenameCapturesRemainSeparate() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let a = root.appendingPathComponent("a")
+        let b = root.appendingPathComponent("b")
+        for directory in [a, b] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try HistoryDatabase(url: root.appendingPathComponent("test.sqlite"))
+        let first = a.appendingPathComponent("capture.jsonl")
+        let second = b.appendingPathComponent("capture.jsonl")
+        for (file, index) in [(first, UInt8(1)), (second, UInt8(2))] {
+            var data = Data()
+            try chunks(Gen5Frame.build(record(26, index: index)), into: &data)
+            try data.write(to: file)
+        }
+        XCTAssertNotEqual(RevisionEvidenceReplay.sourceKey(for: first), RevisionEvidenceReplay.sourceKey(for: second))
+        XCTAssertNotEqual(RevisionEvidenceReplay.checkpointKey(for: first), RevisionEvidenceReplay.checkpointKey(for: second))
+        XCTAssertEqual(try RevisionEvidenceReplay.replay(directory: a, database: db).insertedCount, 1)
+        XCTAssertEqual(try RevisionEvidenceReplay.replay(directory: b, database: db).insertedCount, 1)
+        XCTAssertEqual(try RevisionEvidenceReplay.replay(directory: a, database: db).unchangedFiles, 1)
+        XCTAssertEqual(try RevisionEvidenceReplay.replay(directory: b, database: db).unchangedFiles, 1)
+        XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: RevisionEvidenceReplay.sourceKey(for: first), revision: 26), 100)
+        XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: RevisionEvidenceReplay.sourceKey(for: second), revision: 26), 100)
     }
 
     func testSupplementalRoutesCRCArchiveAndIdempotentClosedFileIndex() throws {

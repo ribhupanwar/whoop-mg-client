@@ -91,10 +91,14 @@ struct BandHardwareEventPacket: Equatable {
             // Direct/legacy single-byte event notification fallback
             let opcode = inner[0]
             let payload = inner.count > 1 ? Array(inner.dropFirst(1)) : []
+            let candidate = BandHardwareEvent(rawValue: opcode)
+            // These IDs overlap other packet namespaces. Recognize them only
+            // in the explicit framed 0x30 event envelope, not legacy bytes.
+            let event = candidate?.sensorIntegrityDiagnostic == nil ? candidate : nil
             return BandHardwareEventPacket(
                 rawOpcode: opcode,
                 rawEventID: UInt16(opcode),
-                event: BandHardwareEvent(rawValue: opcode),
+                event: event,
                 timestamp: nil,
                 subsecQ15: nil,
                 payload: payload

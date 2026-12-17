@@ -83,7 +83,7 @@ struct SleepTimePlot<Axis: View, Plot: View>: View {
                         .gesture(SpatialTapGesture().onEnded { value in
                             select(at: value.location.x, width: geometry.size.width)
                         })
-                        .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { value in
+                        .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { value in
                             guard abs(value.translation.width) > abs(value.translation.height) else { return }
                             select(at: value.location.x, width: geometry.size.width)
                         })

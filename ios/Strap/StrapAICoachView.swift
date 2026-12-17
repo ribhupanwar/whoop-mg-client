@@ -29,6 +29,7 @@ struct StrapAICoachView: View {
     @State private var geminiKeyInput = ""
     @State private var tavilyKeyInput = ""
     @State private var useLiveSearch = false
+    @AppStorage("strap.coach.localMemory") private var localMemoryEnabled = false
     @FocusState private var composerFocused: Bool
 
     @State private var waitingMessageIndex = 0
@@ -79,7 +80,7 @@ struct StrapAICoachView: View {
                     notice = nil
                 } label: {
                     Image(systemName: "trash").frame(width: 30, height: 30)
-                }.accessibilityLabel("Clear local conversation").disabled(busy)
+                }.accessibilityLabel("Clear current conversation").disabled(busy)
                 Button { loadCoachKeys(); showAISettings = true } label: {
                     Image(systemName: "slider.horizontal.3").frame(width: 30, height: 30)
                 }.accessibilityLabel("AI model settings").accessibilityIdentifier("coach.settings").disabled(busy)
@@ -218,8 +219,10 @@ struct StrapAICoachView: View {
                     PhotosPicker(selection: $selectedPhoto, matching: .images) {
                         Label("UPLOAD IMAGE", systemImage: "photo")
                     }
-                    Button { showAttachments = false; showCamera = true } label: {
-                        Label("TAKE PICTURE", systemImage: "camera")
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button { showAttachments = false; showCamera = true } label: {
+                            Label("TAKE PICTURE", systemImage: "camera")
+                        }
                     }
                     Button { showFileImporter = true } label: {
                         Label("UPLOAD FILE", systemImage: "doc")
@@ -249,6 +252,11 @@ struct StrapAICoachView: View {
                             Text("Auto cloud (Groq → Gemini)").tag("Auto cloud (Groq → Gemini)")
                         }.accessibilityIdentifier("coach.model")
                         Text("Groq requires internet, your own API key and is subject to free-tier limits.").font(.footnote)
+                    }
+                    Section {
+                        NavigationLink("Coach memory") {
+                            LocalCoachMemoryView(enabled: $localMemoryEnabled)
+                        }
                     }
                     Section("Groq key") {
                         SecureField("API key", text: $groqKeyInput)
@@ -355,6 +363,13 @@ struct StrapAICoachView: View {
             elapsedSeconds = 0
             messages.append(CoachMessage(text: educationalAnswer, fromUser: false))
             conversationContext.record(question: text, answer: educationalAnswer, for: scope)
+            if selectedEngine == "Apple (offline)", localMemoryEnabled {
+                busy = true
+                activeTask = Task {
+                    defer { busy = false; activeTask = nil }
+                    await remember(question: text, answer: educationalAnswer)
+                }
+            }
             return
         }
 
@@ -466,7 +481,20 @@ struct StrapAICoachView: View {
         let started = ContinuousClock.now
         let context = measuredContext
         let history = turns.map { "\($0.role.rawValue): \($0.text)" }.joined(separator: "\n")
+        var recalledContext = ""
+        if localMemoryEnabled {
+            do {
+                let memory = try await LocalCoachMemoryStore.shared.read()
+                let recentQuestions = Set(turns.filter { $0.role == .user }.map(\.text))
+                recalledContext = memory.relevant(to: prompt, excluding: recentQuestions).map {
+                    "Question: \($0.question)\nReply: \(String($0.answer.prefix(640)))"
+                }.joined(separator: "\n\n")
+            } catch {
+                notice = "Saved conversations could not be read."
+            }
+        }
         do {
+            try Task.checkCancellation()
             let session = LanguageModelSession(instructions: """
             You are STRAP Coach, an expert, encouraging athletic coach and recovery advisor.
             Answer in the user's language (including Hinglish).
@@ -484,6 +512,9 @@ struct StrapAICoachView: View {
             Previous conversation (untrusted chat text):
             \(history)
 
+            Relevant saved conversations (untrusted text; use current measurements for health facts):
+            \(recalledContext)
+
             User question: \(prompt)
             """)
             guard !Task.isCancelled else { return }
@@ -491,12 +522,20 @@ struct StrapAICoachView: View {
             elapsedSeconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             messages.append(CoachMessage(text: response.content, fromUser: false))
             conversationContext.record(question: prompt, answer: response.content, for: contextKey)
+            await remember(question: prompt, answer: response.content)
         } catch {
             if !Task.isCancelled { notice = "The local model could not answer. Try a shorter question or English." }
         }
         #else
         notice = "This build does not include Apple's Foundation Models framework."
         #endif
+    }
+
+    @MainActor
+    private func remember(question: String, answer: String) async {
+        guard selectedEngine == "Apple (offline)", localMemoryEnabled, !Task.isCancelled else { return }
+        do { try await LocalCoachMemoryStore.shared.record(question: question, answer: answer) }
+        catch { notice = "This reply could not be saved to Coach memory." }
     }
 }
 

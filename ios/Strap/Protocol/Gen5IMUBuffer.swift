@@ -21,10 +21,51 @@ struct Gen5IMUBuffer: Equatable {
     }
 
     struct RawMetadata: Equatable {
-        // Preserve exact unclassified header bytes. Do not label them as ODR,
-        // sensor range or bias until the parser load widths/offsets are verified.
+        // Offsets verified against WHOOP 5.83.0 RawDataPacketRev21 (__swift5_fieldmd @ 0x10ace6998)
+        // and physical WHOOP 5.0 (50.43.1.0) captures. Existing sample scales remain fixed
+        // until the firmware range-enum table is independently verified.
         let accelPrefix: [UInt8] // inner 13..<20
         let gyroPrefix: [UInt8] // inner 620..<632
+
+        var imuPeripheral: UInt8? { accelPrefix.first }
+        var accelODRHz: UInt16? {
+            guard accelPrefix.count >= 3 else { return nil }
+            return UInt16(accelPrefix[1]) | (UInt16(accelPrefix[2]) << 8)
+        }
+        var accelCountRaw: UInt16? {
+            guard accelPrefix.count >= 5 else { return nil }
+            return UInt16(accelPrefix[3]) | (UInt16(accelPrefix[4]) << 8)
+        }
+        var accelRangeRaw: UInt8? { accelPrefix.count >= 6 ? accelPrefix[5] : nil }
+        var accelFlagsRaw: UInt8? { accelPrefix.count >= 7 ? accelPrefix[6] : nil }
+
+        var gyroODRHz: UInt16? {
+            guard gyroPrefix.count >= 2 else { return nil }
+            return UInt16(gyroPrefix[0]) | (UInt16(gyroPrefix[1]) << 8)
+        }
+        var gyroCountRaw: UInt16? {
+            guard gyroPrefix.count >= 4 else { return nil }
+            return UInt16(gyroPrefix[2]) | (UInt16(gyroPrefix[3]) << 8)
+        }
+        var gyroRangeRaw: UInt8? { gyroPrefix.count >= 5 ? gyroPrefix[4] : nil }
+        var gyroFlagsRaw: UInt8? { gyroPrefix.count >= 6 ? gyroPrefix[5] : nil }
+        /// Legacy name: the examined writer zeroes these six bytes.
+        /// Nonzero values remain raw, never a second bias correction.
+        var gyroBiasRaw: (x: Int16, y: Int16, z: Int16)? {
+            guard gyroPrefix.count >= 12 else { return nil }
+            func i16(_ offset: Int) -> Int16 {
+                Int16(bitPattern: UInt16(gyroPrefix[offset]) | (UInt16(gyroPrefix[offset + 1]) << 8))
+            }
+            return (i16(6), i16(8), i16(10))
+        }
+
+        /// Fixed fields of writer 0x4f694; not physical calibration or provenance.
+        var writerFixedFieldsMatch: Bool? {
+            guard accelPrefix.count == 7, gyroPrefix.count == 12 else { return nil }
+            return imuPeripheral == 4 && accelODRHz == 100 && accelRangeRaw == 3
+                && gyroODRHz == 100 && gyroRangeRaw == 5
+                && gyroPrefix[6..<12].allSatisfy { $0 == 0 }
+        }
 
         var summary: String {
             func hex(_ bytes: [UInt8]) -> String {
@@ -34,30 +75,93 @@ struct Gen5IMUBuffer: Equatable {
         }
     }
 
+    /// Count declared accelerometer vectors containing either signed-Int16 rail.
+    /// Exact under the existing binary-rational decoder scale; no new calibration.
+    /// Nil means absent or malformed data, not measured zero clipping.
+    var accelRailSampleCount: Int? {
+        let axes = accelerationG
+        let lower = Double(Int16.min) / 4096.0
+        let upper = Double(Int16.max) / 4096.0
+        guard axes.count == 3, let count = axes.first?.count,
+              (1...100).contains(count),
+              axes.allSatisfy({ $0.count == count && $0.allSatisfy { (lower...upper).contains($0) } }) else { return nil }
+        return (0..<count).filter { i in
+            axes.contains { axis in axis[i] == lower || axis[i] == upper }
+        }.count
+    }
+
+    /// Nominal timing qualification for the research cadence window only.
+    /// A full array is not proof of 100 Hz acquisition. Require the observed
+    /// metadata layout and raw rate/count fields; unknown metadata stays raw.
+    var hasNominal100HzRhythmEvidence: Bool {
+        guard version == 21, rawSubsecond < 32768,
+              let metadata = rawMetadata, metadata.accelPrefix.count == 7,
+              metadata.accelODRHz == 100, metadata.accelCountRaw == 100,
+              accelerationG.first?.count == 100 else { return false }
+        return accelRailSampleCount == 0
+    }
+
+    /// Independent dense gyroscope qualification. Raw range and bias fields
+    /// are retained; no new scale or bias correction is inferred from them.
+    var hasNominal100HzGyroEvidence: Bool {
+        guard version == 21, rawSubsecond < 32768,
+              let metadata = rawMetadata, metadata.gyroPrefix.count == 12,
+              metadata.gyroODRHz == 100, metadata.gyroCountRaw == 100,
+              angularVelocityDPS.first?.count == 100,
+              gyroRailSampleCount == 0 else { return false }
+        let lower = -2000.0
+        let upper = Double(Int16.max) * (2000.0 / 32768.0)
+        return angularVelocityDPS.allSatisfy { axis in
+            axis.allSatisfy { (lower...upper).contains($0) }
+        }
+    }
+
+    /// Count declared gyro vectors containing either signed-Int16 rail.
+    /// Both values are exact in the decoder's existing binary-rational scale.
+    /// Nil means absent, malformed or nonfinite data, never measured zero.
+    /// A rail may be clipping or a warm-up sentinel; do not infer its cause.
+    var gyroRailSampleCount: Int? {
+        let axes = angularVelocityDPS
+        guard axes.count == 3, let count = axes.first?.count,
+              (1...100).contains(count),
+              axes.allSatisfy({ $0.count == count && $0.allSatisfy { $0.isFinite } }) else { return nil }
+        let negativeRail = -2000.0
+        let positiveRail = Double(Int16.max) * (2000.0 / 32768.0)
+        return (0..<count).filter { i in
+            axes.contains { axis in axis[i] == negativeRail || axis[i] == positiveRail }
+        }.count
+    }
+
+    struct AccelerationFeatures: Codable, Equatable {
+        let magnitudeVariationG: Double
+        let adjacentMagnitudeChangeRMSG: Double?
+    }
+
     struct BlockFeatures: Equatable {
         let magnitudeVariationG: Double
         let adjacentMagnitudeChangeRMSG: Double?
         let meanAngularSpeedDPS: Double
     }
 
-    /// Per-block features only; independent accel/gyro sample counts are kept.
-    /// A one-second block is too short for a reliable gait cadence estimate.
-    var blockFeatures: BlockFeatures? {
-        func magnitudes(_ axes: [[Double]]) -> [Double]? {
-            guard axes.count == 3, let n = axes.first?.count, n > 0,
-                  axes.allSatisfy({ $0.count == n && $0.allSatisfy { $0.isFinite } }) else { return nil }
-            var result: [Double] = []
-            result.reserveCapacity(n)
-            for i in 0..<n {
-                let x = axes[0][i]
-                let y = axes[1][i]
-                let z = axes[2][i]
-                let xy = x * x + y * y
-                result.append(sqrt(xy + z * z))
-            }
-            return result
+    private static func magnitudes(_ axes: [[Double]]) -> [Double]? {
+        guard axes.count == 3, let n = axes.first?.count, n > 0,
+              axes.allSatisfy({ $0.count == n && $0.allSatisfy { $0.isFinite } }) else { return nil }
+        var result: [Double] = []
+        result.reserveCapacity(n)
+        for i in 0..<n {
+            let x = axes[0][i]
+            let y = axes[1][i]
+            let z = axes[2][i]
+            let xy = x * x + y * y
+            result.append(sqrt(xy + z * z))
         }
-        guard let a = magnitudes(accelerationG), let g = magnitudes(angularVelocityDPS) else { return nil }
+        return result
+    }
+
+    // Keep legacy combined-feature arithmetic unchanged. The independent
+    // path below applies its own raw accelerometer quality qualification.
+    private var rawAccelerationFeatures: AccelerationFeatures? {
+        guard let a = Self.magnitudes(accelerationG) else { return nil }
         let mean = a.reduce(0, +) / Double(a.count)
         var squaredDeviation = 0.0
         for value in a {
@@ -70,7 +174,21 @@ struct Gen5IMUBuffer: Equatable {
             return d * d
         }
         let adjacent = changes.isEmpty ? nil : sqrt(changes.reduce(0, +) / Double(changes.count))
-        return BlockFeatures(magnitudeVariationG: variation, adjacentMagnitudeChangeRMSG: adjacent,
+        return AccelerationFeatures(magnitudeVariationG: variation, adjacentMagnitudeChangeRMSG: adjacent)
+    }
+
+    /// Per-block acceleration evidence independent of gyro warmup/rails.
+    /// A missing, clipped or single-sample block cannot establish variation.
+    var accelerationFeatures: AccelerationFeatures? {
+        guard (accelerationG.first?.count ?? 0) > 1, accelRailSampleCount == 0 else { return nil }
+        return rawAccelerationFeatures
+    }
+
+    /// Legacy combined diagnostic; still requires both streams.
+    var blockFeatures: BlockFeatures? {
+        guard let a = rawAccelerationFeatures, let g = Self.magnitudes(angularVelocityDPS) else { return nil }
+        return BlockFeatures(magnitudeVariationG: a.magnitudeVariationG,
+                             adjacentMagnitudeChangeRMSG: a.adjacentMagnitudeChangeRMSG,
                              meanAngularSpeedDPS: g.reduce(0, +) / Double(g.count))
     }
 
@@ -83,6 +201,11 @@ struct Gen5IMUBuffer: Equatable {
         }
         guard bytes.count == 1232 else {
             return (nil, "v21_bad_length_\(bytes.count)")
+        }
+        // Same length/count positions are not proof of revision identity.
+        // Physical historical and live R21 use selector 21.
+        guard bytes[1] == 21 else {
+            return (nil, "v21_wrong_revision_\(bytes[1])")
         }
         func word(_ offset: Int) -> UInt16 { UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8 }
         func dword(_ offset: Int) -> UInt32 { UInt32(word(offset)) | UInt32(word(offset + 2)) << 16 }
@@ -132,9 +255,7 @@ struct IMURhythmWindow: Equatable {
     private(set) var candidate: Candidate?
 
     mutating func ingest(_ record: Gen5IMUBuffer) {
-        guard record.version == 21,
-              record.accelerationG.count == 3,
-              record.accelerationG.allSatisfy({ $0.count == 100 && $0.allSatisfy { $0.isFinite } }) else {
+        guard record.hasNominal100HzRhythmEvidence else {
             blocks.removeAll()
             candidate = nil
             return
@@ -144,7 +265,8 @@ struct IMURhythmWindow: Equatable {
             if record.unix <= last.unix { return }
             if UInt64(record.unix) != UInt64(last.unix) + 1 ||
                 record.rawSubsecond != last.rawSubsecond ||
-                record.recordIndex != last.recordIndex &+ 1 {
+                record.recordIndex != last.recordIndex &+ 1 ||
+                record.rawMetadata?.accelPrefix != last.rawMetadata?.accelPrefix {
                 blocks.removeAll()
                 candidate = nil
             }
@@ -229,8 +351,9 @@ struct DedicatedIMURawRecord: Equatable {
 
 
 /// Compact per-second observations for comparing native motion with the
-/// existing classifiers. A dense buffer is required; no imputed seconds.
-/// The mean-axis angle is a GGIR-inspired proxy, not the GGIR classifier.
+/// existing classifiers. A dense accelerometer buffer is required; gyro
+/// qualification is independent. The angle is a GGIR-inspired proxy, not
+/// the GGIR classifier or evidence that the wearer was still.
 struct NativeIMUClassifierEvidence: Equatable {
     struct Second: Equatable {
         let unix: Int
@@ -239,14 +362,11 @@ struct NativeIMUClassifierEvidence: Equatable {
         let zAngle: Double?
         let maxMagnitudeDelta: Double
         let magnitudeVariation: Double
-        let meanRotation: Double
+        let meanRotation: Double?
 
         init?(_ record: Gen5IMUBuffer) {
-            guard record.accelerationG.count == 3,
-                  record.accelerationG.allSatisfy({ $0.count == 100 }),
-                  record.angularVelocityDPS.count == 3,
-                  record.angularVelocityDPS.allSatisfy({ $0.count == 100 }),
-                  let features = record.blockFeatures else { return nil }
+            guard record.hasNominal100HzRhythmEvidence, record.accelRailSampleCount == 0,
+                  let features = record.accelerationFeatures else { return nil }
             unix = Int(record.unix)
             recordIndex = record.recordIndex
             subsecond = record.rawSubsecond
@@ -262,7 +382,8 @@ struct NativeIMUClassifierEvidence: Equatable {
             }
             maxMagnitudeDelta = maxDelta
             magnitudeVariation = features.magnitudeVariationG
-            meanRotation = features.meanAngularSpeedDPS
+            meanRotation = record.hasNominal100HzGyroEvidence
+                ? record.blockFeatures?.meanAngularSpeedDPS : nil
             let x = Stats.mean(record.accelerationG[0])
             let y = Stats.mean(record.accelerationG[1])
             let z = Stats.mean(record.accelerationG[2])
@@ -280,6 +401,7 @@ struct NativeIMUClassifierEvidence: Equatable {
         let inactiveSleepWindows: Int
         let activityPairedSeconds: Int
         let activityHRAndMotionSeconds: Int
+        var pairedGyroSeconds: Int = 0
     }
 
     // Store compact values, not high-rate arrays. Bounded per drain.
@@ -300,6 +422,27 @@ struct NativeIMUClassifierEvidence: Equatable {
         rows[row.unix] = row
     }
 
+    /// Merge newly decoded IMU second summaries into retained evidence,
+    /// preserving conflict resolution and the 86,400-second memory cap.
+    mutating func merge(_ other: NativeIMUClassifierEvidence) {
+        guard !other.rows.isEmpty || !other.conflicts.isEmpty else { return }
+        for conflict in other.conflicts {
+            rows.removeValue(forKey: conflict)
+            conflicts.insert(conflict)
+        }
+        for (unix, row) in other.rows where !conflicts.contains(unix) {
+            if let existing = rows[unix] {
+                if existing != row {
+                    rows.removeValue(forKey: unix)
+                    conflicts.insert(unix)
+                }
+                continue
+            }
+            guard rows.count + conflicts.count < Self.maximumSeconds else { break }
+            rows[unix] = row
+        }
+    }
+
     /// The consumer uses the same final edited sleep and detected activity
     /// intervals as the published analysis. Missing/replayed data never
     /// becomes evidence for or against a classification.
@@ -308,6 +451,7 @@ struct NativeIMUClassifierEvidence: Equatable {
         guard !rows.isEmpty else { return nil }
         let canonical = HistoricalCaptureRecovery.merged(samples)
         var paired = 0
+        var pairedGyro = 0
         var motionErrors: [Double] = []
         var sleepPairs = 0
         var angleBuckets: [Int: [Double]] = [:]
@@ -318,6 +462,7 @@ struct NativeIMUClassifierEvidence: Equatable {
                   sample.header.recordIndex == imu.recordIndex,
                   sample.header.subsecQ15 == Int(imu.subsecond) else { continue }
             paired += 1
+            if imu.meanRotation != nil { pairedGyro += 1 }
             if let motion = sample.dynamicAccelG, motion.isFinite, motion >= 0 {
                 motionErrors.append(abs(motion - imu.maxMagnitudeDelta))
             }
@@ -346,7 +491,7 @@ struct NativeIMUClassifierEvidence: Equatable {
                       motionMeanAbsoluteDifferenceG: motionErrors.isEmpty ? nil : Stats.mean(motionErrors),
                       sleepPairedSeconds: sleepPairs, sleepAngleWindows: eligible.count,
                       inactiveSleepWindows: inactive, activityPairedSeconds: activityPairs,
-                      activityHRAndMotionSeconds: activityMotion)
+                      activityHRAndMotionSeconds: activityMotion, pairedGyroSeconds: pairedGyro)
     }
 }
 

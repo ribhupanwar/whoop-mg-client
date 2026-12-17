@@ -58,7 +58,8 @@ from .records import (
 
 QUIET_ACCEL_G = 0.08
 MIN_SLEEP_S = 1800
-MAX_SLEEP_WINDOW_S = 12 * 3600  # WHOOP 5.80.2 TWELVE_HOUR limit (SleepWindow.swift)
+MAX_SLEEP_WINDOW_S = 12 * 3600  # Legacy protocol/reference constant, not a detector ceiling
+MAX_VERIFIED_SLEEP_S = 24 * 3600  # Bound verified windows against multi-day RTC jumps
 SLEEP_GAP_TOLERANCE_S = 300
 HR_DROP_BPM = 5.0
 
@@ -584,23 +585,23 @@ def detect_sleep(
         end = i
         run = ordered[start:end]
         duration = run[-1].unix - run[0].unix + 1
-        if duration < min_sleep_s or duration > 24 * 3600:
+        if duration < min_sleep_s or duration > MAX_VERIFIED_SLEEP_S:
             if trace_sink:
                 trace_sink({"gate": "minSleepMin", "verdict": "dropped", 
-                            "duration": duration, "min": min_sleep_s, "max": 24 * 3600})
+                            "duration": duration, "min": min_sleep_s, "max": MAX_VERIFIED_SLEEP_S})
             continue
         
-        # Split long runs at sustained HR elevations BEFORE enforcing MAX_SLEEP_WINDOW_S,
-        # matching Swift SleepDetect.swift so daytime stillness + overnight sleep (>12h)
-        # splits cleanly around the true sleep onset HR drop instead of discarding sleep.
+        # Split long runs at sustained HR elevations before verifying sleep.
+        # The legacy 12-hour reference constant must not discard genuine long nights.
+        # Retain the existing 24-hour RTC safety bound.
         run_segments = _split_run_at_hr_transitions(run, active_median, hr_drop_bpm, min_sleep_s)
         
         for run in run_segments:
             duration = run[-1].unix - run[0].unix + 1
-            if duration < min_sleep_s or duration > MAX_SLEEP_WINDOW_S:
-                if trace_sink and duration > MAX_SLEEP_WINDOW_S:
+            if duration < min_sleep_s or duration > MAX_VERIFIED_SLEEP_S:
+                if trace_sink and duration > MAX_VERIFIED_SLEEP_S:
                     trace_sink({"gate": "maxSleepWindow", "verdict": "dropped",
-                                "duration": duration, "max": MAX_SLEEP_WINDOW_S})
+                                "duration": duration, "max": MAX_VERIFIED_SLEEP_S})
                 continue
             
             run_hrs = [float(s.heart_rate) for s in run if s.wearing]
@@ -980,7 +981,7 @@ def detect_sleep(
             
             # Genuine sleep can exceed 12 hours (Issue #126) - protect only against multi-day RTC jumps
             if not (verified_end - verified_start + 1 >= min_sleep_s and 
-                    verified_end - verified_start + 1 <= 24 * 3600):
+                    verified_end - verified_start + 1 <= MAX_VERIFIED_SLEEP_S):
                 continue
             
             # Metrics must describe the verified interval
@@ -1715,7 +1716,19 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
         center = statistics.median(active_rates)
         agreeing = sum(abs(rate - center) <= 2.0 for rate in active_rates)
         corroborated = bool(rates) and abs(statistics.median(rates) - center) <= 2.0
-        if agreeing * 2 < attempted_windows or (len(active_rates) < 3 and not corroborated):
+        majority_consensus = agreeing * 2 >= attempted_windows and (len(active_rates) >= 3 or corroborated)
+        # Long overnight sleeps include REM/light/movement windows where RSA
+        # amplitude drops below spectral prominence. Accept a strong corroborated
+        # multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
+        # attempted windows, >= 50% of active spectral windows, and time-domain
+        # peak-train corroboration within 2.0 rpm).
+        corroborated_multi_window = (
+            corroborated
+            and agreeing >= 15
+            and agreeing * 5 >= attempted_windows * 2
+            and agreeing * 2 >= len(active_rates)
+        )
+        if not (majority_consensus or corroborated_multi_window):
             return RespRate(None, f"Insufficient RSA consensus: {agreeing}/{attempted_windows} eligible windows agree; "
                             "or thin evidence lacks peak-train corroboration",
                             total_beats, len(active_rates))
