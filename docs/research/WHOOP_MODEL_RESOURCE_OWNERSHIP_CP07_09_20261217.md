@@ -435,7 +435,7 @@ The [original UCI REALDISP dataset](https://doi.org/10.24432/C5GP6D) provides 17
 
 ### CP63 — actual public files acquired and examined
 
-Downloaded ALL TEN label files (72–73 KiB total approximately; exact byte counts represented by the per-file NPY lengths) and one corresponding feature array (`sub0_features.npy`, 85,737,728 bytes). Loaded NumPy without pickle, feature file memory-mapped, checked finite values in bounded chunks. File-level observed SHA-256 pins and reproducible validation script `tools/research/realdisp_dynamicwhar_census_cp61.py` committed at 7fab0388c3885e456fc6105584a194a82cf7b7e0; source fetched back and matched exactly (blob 380a564fb649a9d008c367026cb41c14ccc24ace). These locally computed hashes pin the downloaded bytes for subsequent replay, not independently issued author checksums.
+Downloaded ALL TEN label files (76,600 bytes total (~74.8 KiB)) and one corresponding feature array (`sub0_features.npy`, 85,737,728 bytes). Loaded NumPy without pickle, feature file memory-mapped, checked finite values in bounded chunks. File-level observed SHA-256 pins and reproducible validation script `tools/research/realdisp_dynamicwhar_census_cp61.py` committed at 7fab0388c3885e456fc6105584a194a82cf7b7e0; source fetched back and matched exactly (blob 380a564fb649a9d008c367026cb41c14ccc24ace). These locally computed hashes pin the downloaded bytes for subsequent replay, not independently issued author checksums.
 
 Observed results:
 - 10/10 label arrays valid int64, each numbered index 0–32; all 33 indices represented in every file.
