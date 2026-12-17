@@ -37,3 +37,15 @@ Re-read the full `IPA_583_GENERAL_SPORT_LOCAL_INFERENCE_CENSUS_20261215.md`, V25
 ### Next genuinely unresolved target
 
 Track the returned MLModel object through the load completion continuations into ActivityClassifierCoreML/RepDetectorKernel inference storage, then trace set-event publication and accepted-rep/class confidence decisions. Do not repeat the six-site census, resource name inventory, or existing preprocessing/rep aggregation work. General sport-ID producer remains unverified, and this work does not establish backend implementation. No runtime execution, accuracy gain, vendor parameters, production algorithm, physiological, BLE, or storage change.
+
+
+## Checkpoint 11 — model-load completion callback pairs
+
+Deduplication: searched current main for 0x106abf6d8, 0x106ac1910, 0x106abf558 and 0x106ac180c. The latter two call sites are already in the December 15 local inference census. The fresh work below inspects the following continuation bodies, not the previously enumerated load calls.
+
+- At 0x106abf560, the continuation saves error/status register x20 in parent context +0xa8 (0x106abf594), cleans child storage at +0xa0 and branches based on whether x20 is zero. Nonzero path constructs continuation 0x106ac01c4. Zero target beyond 0x106abf5c8 not yet read. It does not explicitly store x0 in this inspected page; do not assume a direct result object is returned via the same form as the other callback.
+- At 0x106abf6dc the continuation saves returned x0/x20 at parent +0xc0/+0xc8 (0x106abf710), cleans child storage at +0xb8, checks x20 and constructs nonzero continuation 0x106ac028c. The zero target beyond 0x106abf744 remains to be read.
+- Second family callback 0x106ac1810 stores x20 at +0xa0 (0x106ac1834), cleans child storage +0x98, handles nonzero with release operations and continuation 0x106ac1b5c; zero advances to previously examined configuration stage 0x106ac187c. Both use verified _swift_task_switch at 0x106ac1878.
+- Second family callback 0x106ac1910 saves x0/x20 at parent +0xb8/+0xc0 (0x106ac1934), cleans child storage +0xb0, then switches to 0x106ac1980 on zero error/status or 0x106ac1bd4 otherwise (0x106ac197c). This provides a concrete next success continuation for returned model-object field tracing.
+
+Next: inspect 0x106abf744 onwards and 0x106ac1980; map returned model data into verified inference-owner fields before claiming complete model ownership. Do not re-run the previous direct call-site census or already recovered preprocessing. No runtime inference, model weights, performance gains, production code, physiological scoring, storage or BLE changes.
