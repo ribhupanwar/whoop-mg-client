@@ -19,6 +19,7 @@ struct WorkoutActivityAttributes: ActivityAttributes {
         var paused: Bool
         var lastSampleAt: Date
         var stepsAreEstimated: Bool? = nil
+        var cadenceSPM: Double? = nil
 
         enum CompactMetric: Equatable {
             case steps, calories, pace, distance, strain, elapsed

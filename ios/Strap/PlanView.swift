@@ -22,6 +22,12 @@ struct PlanView: View {
             Text(outlookTitle)
                 .font(StrapTypography.body(13, weight: .medium))
                 .foregroundStyle(Color.appFG)
+            if !demo, let dayKey = store.band.recoveryNight?.dateKey {
+                Text("Recorded recovery · \(dayKey)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                    .accessibilityIdentifier("plan.recoveryDate")
+            }
             Text(outlookBody)
                 .font(StrapTypography.body(12))
                 .foregroundStyle(Color.appMuted)
@@ -33,9 +39,9 @@ struct PlanView: View {
     private var outlookTitle: String {
         if demo { return "Green — go hard if you planned it" }
         guard let score = store.band.recovery.score else {
-            return "Today: train on feel, not on a score"
+            return "Latest recovery unavailable"
         }
-        return "\(store.band.recovery.band.capitalized) · recovery \(Int(score.rounded()))"
+        return "Latest recorded recovery · \(store.band.recovery.band.capitalized) · \(Int(score.rounded()))"
     }
 
     private var outlookBody: String {
@@ -43,29 +49,29 @@ struct PlanView: View {
             return "Sample outlook: recovery above normal and sleep on target, so a threshold run or a heavy lift both fit today."
         }
         guard store.band.recovery.score != nil else {
-            return "No recovery score exists yet. Until the baseline fills, keep easy runs conversational and let the gym session follow how you actually feel."
+            return "A recovery estimate is unavailable for the latest recorded night. Sync band history and review baseline coverage before using a score to plan training."
         }
         switch store.band.recovery.band {
         case "green":
-            return "Local recovery estimate from HRV, resting HR and last night's sleep against your own baseline — a planned hard session fits today."
+            return "Local estimate for the recorded night: HRV, resting heart rate and measured sleep were compared with your own baseline."
         case "yellow":
-            return "Local recovery estimate sits mid-range. Keep the hard work short; the easy day is doing its job."
+            return "Local recovery estimate for the recorded night sits mid-range against your own baseline."
         default:
-            return "Local recovery estimate is below your normal. Make today easy — adaptation happens in recovery, not in another hard session."
+            return "Local recovery estimate for the recorded night is below your normal baseline."
         }
     }
 
     private var weekPanel: some View {
         Panel {
-            SectionTitle("This week")
+            SectionTitle(demo ? "This week" : "Week template")
             VStack(spacing: 8) {
-                planRow(name: "Easy run · Z2", status: demo ? "42 min · done" : "planned")
-                planRow(name: "Push day", status: demo ? "55 min · done" : "planned")
-                planRow(name: "Threshold run · Z4", status: "tomorrow")
-                planRow(name: "Pull day", status: "Wednesday")
-                planRow(name: "Long run · Z2", status: "Saturday")
+                planRow(name: "Easy run · Z2", status: demo ? "42 min · done" : "example")
+                planRow(name: "Push day", status: demo ? "55 min · done" : "example")
+                planRow(name: "Threshold run · Z4", status: demo ? "tomorrow" : "example")
+                planRow(name: "Pull day", status: demo ? "Wednesday" : "example")
+                planRow(name: "Long run · Z2", status: demo ? "Saturday" : "example")
             }
-            Hint("A plan skeleton, not a generated programme. Hard sessions stay separated by easy days — that spacing is what makes daily training survivable.")
+            Hint("Example week layout. These sessions are not saved or scheduled; a generated programme is not available.")
         }
     }
 
@@ -105,7 +111,7 @@ struct PlanView: View {
                     Text(demo ? SampleData.planActualSleep : store.band.lastNightHours.map(CoachFormat.duration) ?? "—")
                         .font(StrapTypography.metric(21, weight: .bold))
                         .foregroundStyle(Color.appFG)
-                    Text("LAST NIGHT\nACTUAL")
+                    Text(demo ? "LAST NIGHT\nACTUAL" : "LATEST SLEEP\nACTUAL")
                         .font(StrapTypography.body(9.5))
                         .tracking(0.7)
                         .foregroundStyle(Color.appMuted)
@@ -113,7 +119,23 @@ struct PlanView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            Hint("The need comes from Settings. Last night's actual is the detector's sleep time from your most recent capture; debt and tomorrow's intent live in Sleep coach.")
+            if !demo, let recordedSleepDateText {
+                Text("Sleep ending \(recordedSleepDateText)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                    .accessibilityIdentifier("plan.sleepDate")
+            }
+            Hint("The need comes from Settings. Actual sleep is the detector's duration for the latest recorded session; debt and tomorrow's intent live in Sleep coach.")
         }
+    }
+
+    private var recordedSleepDateText: String? {
+        guard let session = store.band.latestSleepSession else { return nil }
+        let calendar = SleepReliabilityV5.wakeDayCalendar(for: session)
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateStyle = .medium
+        return formatter.string(from: Date(timeIntervalSince1970: Double(session.endUnix - 1)))
     }
 }

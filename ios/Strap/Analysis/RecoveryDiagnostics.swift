@@ -22,7 +22,16 @@ struct DatedRecovery: Encodable {
     static func evaluate(day: DayMetrics?, priorDays: [DayMetrics], date: Date,
                          sleepNeedHours: Double, calendar: Calendar = .current) -> DatedRecovery {
         let dateKey = JournalStore.dayKey(for: date, calendar: calendar)
-        let unique = Dictionary(priorDays.filter { $0.dateKey < dateKey }
+        let prior = priorDays.filter { candidate in
+            guard candidate.dateKey < dateKey else { return false }
+            // A historical date-key alias must not let the assessed night
+            // contribute to its own baseline. Legacy unknown bounds stay eligible.
+            if let start = day?.sleepStartUnix, let end = day?.sleepEndUnix {
+                return candidate.sleepStartUnix != start || candidate.sleepEndUnix != end
+            }
+            return true
+        }
+        let unique = Dictionary(prior
             .map { ($0.dateKey, $0) }, uniquingKeysWith: { _, latest in latest })
         let pairs = Array(unique.values.filter {
             $0.lnRMSSD?.isFinite == true && $0.restingHR.map { $0.isFinite && $0 > 0 } == true

@@ -1,0 +1,247 @@
+{
+  "source": "https://github.com/JeiKeiLim/uLift-dataset",
+  "tree": "fd2ba9eedadae5566a1c657309fe4216dc022ee2",
+  "selection": "First matching annotated segment for each target label in the first pinned whole session of development IDs 11-20 only",
+  "segments": [
+    {
+      "id": 11,
+      "label": 0,
+      "csv": "Subject353/Subject353_2019_0103_203618_segment00_00.csv",
+      "csvSha": "3743633b3ff0d151fd753f62139725dc4ba811bc",
+      "info": "Subject353/Subject353_2019_0103_203618_segment00_00.info",
+      "infoSha": "a54fa57adc33a3fe052cb1e6c00e314b525954f2"
+    },
+    {
+      "id": 11,
+      "label": 7,
+      "csv": "Subject353/Subject353_2019_0103_203618_segment07_07.csv",
+      "csvSha": "b7327fb6417f809528fe43e3c2548179ffe7f8c1",
+      "info": "Subject353/Subject353_2019_0103_203618_segment07_07.info",
+      "infoSha": "bf07360824cf89d03e56723113441b1628b83d31"
+    },
+    {
+      "id": 11,
+      "label": 10,
+      "csv": "Subject353/Subject353_2019_0103_203618_segment10_10.csv",
+      "csvSha": "0b2bae8c7a92398bf27f7bce5c59d111b36052a3",
+      "info": "Subject353/Subject353_2019_0103_203618_segment10_10.info",
+      "infoSha": "50ae4c7d3eeb55469e70dfe6aac2f46f44f4db3a"
+    },
+    {
+      "id": 12,
+      "label": 0,
+      "csv": "Subject354/Subject354_2019_0109_180310_segment00_00.csv",
+      "csvSha": "245771c9cf1730d0cd02312dc6853d4fe7c806ee",
+      "info": "Subject354/Subject354_2019_0109_180310_segment00_00.info",
+      "infoSha": "4762c9e88b3f6854f2ade24a36786e340080980f"
+    },
+    {
+      "id": 12,
+      "label": 7,
+      "csv": "Subject354/Subject354_2019_0109_180310_segment07_07.csv",
+      "csvSha": "df30e8479b4e65461690d0aac6324c6f22eeffc7",
+      "info": "Subject354/Subject354_2019_0109_180310_segment07_07.info",
+      "infoSha": "eff84ae62374831d03d7d8a70bce7f2d088e3779"
+    },
+    {
+      "id": 12,
+      "label": 10,
+      "csv": "Subject354/Subject354_2019_0109_180310_segment10_10.csv",
+      "csvSha": "5436bb572f676da35d91158b9dd56c5e8a42dcaa",
+      "info": "Subject354/Subject354_2019_0109_180310_segment10_10.info",
+      "infoSha": "d0ec80dff0e5607cbcd639ce9971759c570c1de7"
+    },
+    {
+      "id": 13,
+      "label": 0,
+      "csv": "Subject376/Subject376_2019_0108_173654_segment00_00.csv",
+      "csvSha": "4d32b57fa21564f7269f3d9f2f5306b64212dd24",
+      "info": "Subject376/Subject376_2019_0108_173654_segment00_00.info",
+      "infoSha": "d7a31ea32422f58885aaba3f1c431065bfb8adf4"
+    },
+    {
+      "id": 13,
+      "label": 7,
+      "csv": "Subject376/Subject376_2019_0108_173654_segment07_07.csv",
+      "csvSha": "2f7cd255cb4363591e82b2091ad517024f4bc828",
+      "info": "Subject376/Subject376_2019_0108_173654_segment07_07.info",
+      "infoSha": "292ca2a7a5b7cc5664af098b74c663e0f257e8f8"
+    },
+    {
+      "id": 13,
+      "label": 10,
+      "csv": "Subject376/Subject376_2019_0108_173654_segment10_10.csv",
+      "csvSha": "e3c103b3c1469e2fd36e96068d1e5cbb90c62986",
+      "info": "Subject376/Subject376_2019_0108_173654_segment10_10.info",
+      "infoSha": "659ebeee354e38a8f81f5df9a3843727797ff7d2"
+    },
+    {
+      "id": 14,
+      "label": 0,
+      "csv": "Subject424/Subject424_2019_0108_180710_segment00_00.csv",
+      "csvSha": "ca19cdb8bd92d69540586f94f8a8327e928aa442",
+      "info": "Subject424/Subject424_2019_0108_180710_segment00_00.info",
+      "infoSha": "7791763a4f28fbc5590665a09a3f324acf0bb8d2"
+    },
+    {
+      "id": 14,
+      "label": 7,
+      "csv": "Subject424/Subject424_2019_0108_180710_segment07_07.csv",
+      "csvSha": "8ffa53385e36681e607dea84a98eba56510121a5",
+      "info": "Subject424/Subject424_2019_0108_180710_segment07_07.info",
+      "infoSha": "ecbea8e4341ac6a1a91755fe98f0394ab368cbfb"
+    },
+    {
+      "id": 14,
+      "label": 10,
+      "csv": "Subject424/Subject424_2019_0108_180710_segment10_10.csv",
+      "csvSha": "dbab03c47ab1bf66be30a185d407062b923a0736",
+      "info": "Subject424/Subject424_2019_0108_180710_segment10_10.info",
+      "infoSha": "1f4dca035c73aeff206a3f252b9b4733a80be8b7"
+    },
+    {
+      "id": 15,
+      "label": 0,
+      "csv": "Subject455/Subject455_2019_0107_120158_segment00_00.csv",
+      "csvSha": "1ce13828f002a61d99dc97c2d1956b9ba303144a",
+      "info": "Subject455/Subject455_2019_0107_120158_segment00_00.info",
+      "infoSha": "73b546675869a3a6988dc7a46a981112b024335a"
+    },
+    {
+      "id": 15,
+      "label": 7,
+      "csv": "Subject455/Subject455_2019_0107_120158_segment07_07.csv",
+      "csvSha": "78eb246a99a188f3d40fb37d9d414f1cda28bae7",
+      "info": "Subject455/Subject455_2019_0107_120158_segment07_07.info",
+      "infoSha": "c047ac677ffce4c6fade85a08af809b830849fa1"
+    },
+    {
+      "id": 15,
+      "label": 10,
+      "csv": "Subject455/Subject455_2019_0107_120158_segment10_10.csv",
+      "csvSha": "26cf824fe030115c00ef3398e4988c9d657ef2bb",
+      "info": "Subject455/Subject455_2019_0107_120158_segment10_10.info",
+      "infoSha": "fdb99809c88f9c3dc8ffc7a88f93f68d873af8e8"
+    },
+    {
+      "id": 16,
+      "label": 0,
+      "csv": "Subject494/Subject494_2018_1228_111447_segment00_00.csv",
+      "csvSha": "2c126ee3b6b2f80329827c523f929ac4c4be3032",
+      "info": "Subject494/Subject494_2018_1228_111447_segment00_00.info",
+      "infoSha": "ce19fc26aec4b828475a739a7bee9c9a61243239"
+    },
+    {
+      "id": 16,
+      "label": 7,
+      "csv": "Subject494/Subject494_2018_1228_111447_segment07_07.csv",
+      "csvSha": "891893dad20731367be66b1ccd1e6c32c57851e9",
+      "info": "Subject494/Subject494_2018_1228_111447_segment07_07.info",
+      "infoSha": "7eff53211b63e14e93ecaed5773ba9e45ae2a25b"
+    },
+    {
+      "id": 16,
+      "label": 10,
+      "csv": "Subject494/Subject494_2018_1228_111447_segment10_10.csv",
+      "csvSha": "68da1c697c6dc4b498d6cfda13d602049711f26d",
+      "info": "Subject494/Subject494_2018_1228_111447_segment10_10.info",
+      "infoSha": "0cd4f82d1c4804e3a89d2b9329df6336e60cc79c"
+    },
+    {
+      "id": 17,
+      "label": 0,
+      "csv": "Subject504/Subject504_2018_1127_172851_segment00_00.csv",
+      "csvSha": "b6652119e06bfb08ad147dd2b80d1e1837af6902",
+      "info": "Subject504/Subject504_2018_1127_172851_segment00_00.info",
+      "infoSha": "54adb44d41e12c0eb969de5aede2d41828323325"
+    },
+    {
+      "id": 17,
+      "label": 7,
+      "csv": "Subject504/Subject504_2018_1127_172851_segment11_07.csv",
+      "csvSha": "109f7530668d00300e6f218c83d7e2b0d84fb075",
+      "info": "Subject504/Subject504_2018_1127_172851_segment11_07.info",
+      "infoSha": "fa49e3b580a09917bddc59a5709f1e79bd96e3ea"
+    },
+    {
+      "id": 17,
+      "label": 10,
+      "csv": "Subject504/Subject504_2018_1127_172851_segment14_10.csv",
+      "csvSha": "9c6e77032ee92d2fa40ce06359ed3e6e57a78436",
+      "info": "Subject504/Subject504_2018_1127_172851_segment14_10.info",
+      "infoSha": "78809ac322365c4c075245537b6e6a4d56530e22"
+    },
+    {
+      "id": 18,
+      "label": 0,
+      "csv": "Subject516/Subject516_2019_0108_135254_segment00_00.csv",
+      "csvSha": "91faad1093597df0d43568e0c812c4a498cabf40",
+      "info": "Subject516/Subject516_2019_0108_135254_segment00_00.info",
+      "infoSha": "5ad7b9460a9383c8168e9f440ac9eb2b334c12b3"
+    },
+    {
+      "id": 18,
+      "label": 7,
+      "csv": "Subject516/Subject516_2019_0108_135254_segment07_07.csv",
+      "csvSha": "2e2f5b4b16bd20799b42f1c633986e2283b62cee",
+      "info": "Subject516/Subject516_2019_0108_135254_segment07_07.info",
+      "infoSha": "4b7c966211d20fb3f7493a561b7a799a5d5a6963"
+    },
+    {
+      "id": 18,
+      "label": 10,
+      "csv": "Subject516/Subject516_2019_0108_135254_segment10_10.csv",
+      "csvSha": "a5645c6bb5a3d7b331a59547432590f00d917016",
+      "info": "Subject516/Subject516_2019_0108_135254_segment10_10.info",
+      "infoSha": "5bac544c1e1498b484915081da1f364e05a6d65c"
+    },
+    {
+      "id": 19,
+      "label": 0,
+      "csv": "Subject561/Subject561_2019_0115_110607_segment00_00.csv",
+      "csvSha": "5dd96ee6301da90c2f02708636ea32602eedbce2",
+      "info": "Subject561/Subject561_2019_0115_110607_segment00_00.info",
+      "infoSha": "1ad827f9fec05dfd19e5a6dd5396a5d3be034de2"
+    },
+    {
+      "id": 19,
+      "label": 7,
+      "csv": "Subject561/Subject561_2019_0115_110607_segment07_07.csv",
+      "csvSha": "5664dbe6a00d6923e58ba6318f98675da50aea27",
+      "info": "Subject561/Subject561_2019_0115_110607_segment07_07.info",
+      "infoSha": "a38843988e683080dcd823cf63c9b9e6a3d6adcb"
+    },
+    {
+      "id": 19,
+      "label": 10,
+      "csv": "Subject561/Subject561_2019_0115_110607_segment10_10.csv",
+      "csvSha": "7feb60fb8d7a02a5fd48fd83a6428c40c347c1b9",
+      "info": "Subject561/Subject561_2019_0115_110607_segment10_10.info",
+      "infoSha": "8f7b0c4218b099ba6a09d50bcc9d0816f192d3d4"
+    },
+    {
+      "id": 20,
+      "label": 0,
+      "csv": "Subject571/Subject571_2018_1207_152828_segment00_00.csv",
+      "csvSha": "2971a772107a2e01809a8270e3768f02b6d6c651",
+      "info": "Subject571/Subject571_2018_1207_152828_segment00_00.info",
+      "infoSha": "017b7348fdce565a1b054c83540323b439853e63"
+    },
+    {
+      "id": 20,
+      "label": 7,
+      "csv": "Subject571/Subject571_2018_1207_152828_segment07_07.csv",
+      "csvSha": "91809b4e2f0c872b6ffccc470250a4408be96d41",
+      "info": "Subject571/Subject571_2018_1207_152828_segment07_07.info",
+      "infoSha": "fa250e358afcf849c9da44f950fd15a801a2dea8"
+    },
+    {
+      "id": 20,
+      "label": 10,
+      "csv": "Subject571/Subject571_2018_1207_152828_segment10_10.csv",
+      "csvSha": "190e8cc58eaa5e98ff8f5d1e17c40dc929c257b5",
+      "info": "Subject571/Subject571_2018_1207_152828_segment10_10.info",
+      "infoSha": "e0e892ca749ec366d68c863392c67767bcc8bb16"
+    }
+  ]
+}

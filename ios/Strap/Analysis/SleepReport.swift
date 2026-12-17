@@ -10,9 +10,9 @@ enum SleepReport {
 
     // MARK: - Consistency
 
-    static func minutesOfDay(_ unix: Int) -> Int {
+    static func minutesOfDay(_ unix: Int, calendar: Calendar = .current) -> Int {
         // Sleep consistency compares local bed/wake clock times, not UTC.
-        let parts = Calendar.current.dateComponents(
+        let parts = calendar.dateComponents(
             [.hour, .minute],
             from: Date(timeIntervalSince1970: TimeInterval(unix))
         )
@@ -41,11 +41,11 @@ enum SleepReport {
 
     /// Percent of nights whose bedtime AND wake time sit within +/-60 min of
     /// the personal medians, plus how many nights were usable.
-    static func consistency(nights: [NightSpan]) -> (pct: Double?, nights: Int) {
+    static func consistency(nights: [NightSpan], calendar: Calendar = .current) -> (pct: Double?, nights: Int) {
         let usable = nights.filter { $0.endUnix > $0.startUnix }
         guard usable.count >= minConsistencyNights else { return (nil, usable.count) }
-        let beds = usable.map { minutesOfDay($0.startUnix) }
-        let wakes = usable.map { minutesOfDay($0.endUnix) }
+        let beds = usable.map { minutesOfDay($0.startUnix, calendar: calendar) }
+        let wakes = usable.map { minutesOfDay($0.endUnix, calendar: calendar) }
         let bedMedian = circularMedian(beds)
         let wakeMedian = circularMedian(wakes)
         var consistent = 0
@@ -190,7 +190,8 @@ enum SleepReport {
         nights: [NightSpan], sleepBaseline: Baseline?,
         sleepNeedBreakdown: SleepNeedBreakdown? = nil,
         nocturnalStressV2: StressEngineV2.StressSplitV2? = nil,
-        useSPC2: Bool = true, allowNearCompleteEstimate: Bool = false
+        useSPC2: Bool = true, allowNearCompleteEstimate: Bool = false,
+        calendar: Calendar = .current
     ) -> SleepAnalysis? {
         let estimate = allowNearCompleteEstimate ? session.nearCompleteAsleepHours : nil
         // Evaluate efficiency over classified time. Unknown epochs belong to neither stage.
@@ -198,7 +199,8 @@ enum SleepReport {
         guard let asleep = session.asleepHours ?? estimate,
               let efficiency = session.efficiencyPct ?? estimatedEfficiency,
               needHours.isFinite, needHours > 0 else { return nil }
-        let consistencyResult = consistency(nights: nights)
+        let consistencyCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let consistencyResult = consistency(nights: nights, calendar: consistencyCalendar)
         let period = SleepPeriod(
             startUnix: session.startUnix, endUnix: session.endUnix - 1,
             quietFraction: efficiency / 100, meanHR: 0, wakeEvents: session.movementBouts

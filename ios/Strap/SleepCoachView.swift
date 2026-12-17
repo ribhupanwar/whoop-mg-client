@@ -4,7 +4,13 @@ struct SleepCoachView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var alarmOn = WakeAlarm.isEnabled
-    @State private var nextWake = WakeAlarm.nextWakeDate()
+    @State private var nextWake = WakeAlarm.nextEffectiveWakeDate()
+    @State private var oneTimeAlarm: Date = WakeAlarm.oneTimeAlarmDate ?? Calendar.current.date(byAdding: .hour, value: 8, to: Date()) ?? Date()
+    @State private var oneTimeEnabled = WakeAlarm.oneTimeAlarmDate != nil
+    @State private var bedtimeGuardOn = SleepQuickModeStore.bedtimeGuardEnabled
+    @State private var goingToBedAt = SleepQuickModeStore.goingToBedDate()
+    @State private var stayAwakeActive = SleepQuickModeStore.isStayAwakeActive()
+    @State private var sleepModeMessage: String?
     @State private var showSchedule = false
 
     private var recommendation: SleepRecommendation {
@@ -16,6 +22,7 @@ struct SleepCoachView: View {
             VStack(spacing: 16) {
                 planCard
                 alarmCard
+                sleepModeQuickCard
                 DisclosureGroup("How the plan is calculated") {
                     Text("Sleep need is the estimated time asleep. Time in bed divides that need by your estimated sleep efficiency.")
                     Text("Sleep debt and efficiency each require at least three qualifying nights in the last 14 days. With no usable efficiency, the bedtime allows exactly the estimated sleep need.")
@@ -165,12 +172,90 @@ struct SleepCoachView: View {
             if !store.band.buzzMessage.isEmpty {
                 Text(store.band.buzzMessage).font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
             }
+            Divider().background(Color.appLine).padding(.vertical, 6)
+            Toggle("One-time alarm", isOn: $oneTimeEnabled)
+                .font(StrapTypography.body(12))
+                .tint(Color.appAccent)
+                .onChange(of: oneTimeEnabled) { _, on in
+                    WakeAlarm.setOneTimeAlarm(on ? oneTimeAlarm : nil)
+                    store.band.syncWakeAlarm(force: true)
+                    refreshAlarm()
+                }
+            if oneTimeEnabled {
+                DatePicker("One-time wake", selection: $oneTimeAlarm, in: Date()..., displayedComponents: [.date, .hourAndMinute])
+                    .font(StrapTypography.body(12))
+                    .onChange(of: oneTimeAlarm) { _, newDate in
+                        WakeAlarm.setOneTimeAlarm(newDate)
+                        store.band.syncWakeAlarm(force: true)
+                        refreshAlarm()
+                    }
+            }
+        }
+        .foregroundStyle(Color.appFG)
+    }
+
+    private var sleepModeQuickCard: some View {
+        Panel {
+            SectionTitle("Sleep Modes")
+            HStack(spacing: 10) {
+                Button(goingToBedAt == nil ? "Going to Bed" : "I'm Awake") {
+                    if goingToBedAt == nil {
+                        SleepQuickModeStore.markGoingToBed()
+                        goingToBedAt = SleepQuickModeStore.goingToBedDate()
+                        stayAwakeActive = SleepQuickModeStore.isStayAwakeActive()
+                        sleepModeMessage = "Bedtime marked at \(goingToBedAt?.formatted(date: .omitted, time: .shortened) ?? ""). Stay Awake cleared."
+                    } else {
+                        let res = SleepQuickModeStore.markAwake()
+                        goingToBedAt = nil
+                        switch res?.verdict {
+                        case .ok:
+                            if let session = store.band.summary?.latestSleepSession, !session.isEdited {
+                                store.band.confirmManualSleepEnd(sessionID: session.lifecycleID)
+                            } else if !store.isPreview {
+                                store.band.resumeHistoryProcessing()
+                            }
+                            sleepModeMessage = "Wake confirmed for day \(res?.dayKey ?? ""); sleep lifecycle & morning metrics updated."
+                        case .tooShort:
+                            sleepModeMessage = "Under 10 minutes — treated as a mistap without saving."
+                        case .tooLong:
+                            if let session = store.band.summary?.latestSleepSession, !session.isEdited {
+                                store.band.confirmManualSleepEnd(sessionID: session.lifecycleID)
+                            }
+                            sleepModeMessage = "Over 16 hours — adjust exact bedtime/wake times if needed."
+                        case .none:
+                            sleepModeMessage = nil
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                Button(stayAwakeActive ? "Clear Stay Awake" : "Stay Awake 2h") {
+                    if stayAwakeActive {
+                        SleepQuickModeStore.clearStayAwake()
+                    } else {
+                        SleepQuickModeStore.setStayAwake(minutes: 120)
+                    }
+                    stayAwakeActive = SleepQuickModeStore.isStayAwakeActive()
+                }
+                .buttonStyle(.bordered)
+            }
+            Toggle("Bedtime Guard", isOn: $bedtimeGuardOn)
+                .font(StrapTypography.body(12))
+                .tint(Color.appAccent)
+                .onChange(of: bedtimeGuardOn) { _, on in
+                    SleepQuickModeStore.bedtimeGuardMinutes = recommendation.bedtimeMinutes
+                    SleepQuickModeStore.bedtimeGuardEnabled = on
+                }
+            if let sleepModeMessage {
+                Hint(sleepModeMessage)
+            }
         }
         .foregroundStyle(Color.appFG)
     }
 
     private func refreshAlarm() {
         alarmOn = WakeAlarm.isEnabled
-        nextWake = WakeAlarm.nextWakeDate()
+        oneTimeEnabled = WakeAlarm.oneTimeAlarmDate != nil
+        if let one = WakeAlarm.oneTimeAlarmDate { oneTimeAlarm = one }
+        nextWake = WakeAlarm.nextEffectiveWakeDate()
     }
 }

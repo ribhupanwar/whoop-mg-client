@@ -3,6 +3,17 @@ import ZIPFoundation
 @testable import Strap
 
 final class StrapBackupTests: XCTestCase {
+    private func opticalFrame(unix: UInt32, value: UInt8 = 0) -> [UInt8] {
+        var frame = [UInt8](repeating: 0, count: 76)
+        frame[0] = 0x2F
+        frame[1] = 26
+        for offset in 0..<4 {
+            frame[7 + offset] = UInt8(truncatingIfNeeded: unix >> (offset * 8))
+        }
+        frame[20] = value
+        return frame
+    }
+
     private func sample(_ unix: Int, hr: Int = 63) -> V18Sample {
         V18Sample(header: BandRecordHeader(version: 18, flags: 0, recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
             heartRate: hr, rrIntervalsMS: [943, 951], dynamicAccelG: 0.02,
@@ -26,6 +37,13 @@ final class StrapBackupTests: XCTestCase {
         let rows = [sample(100), sample(200)]
         let database = try HistoryDatabase(url: source.appendingPathComponent("strap-history-v18.sqlite"))
         try database.commit(rows)
+        let owner = "recorded-source"
+        let other = "other-recorded-source"
+        let optical = opticalFrame(unix: 110)
+        let conflict = opticalFrame(unix: 110, value: 1)
+        let otherFrame = opticalFrame(unix: 120)
+        try database.commitRevisionEvidence(source: owner, frames: [optical, conflict])
+        try database.commitRevisionEvidence(source: other, frames: [otherFrame])
         try JSONEncoder().encode([sample(50), sample(100, hr: 90)])
             .write(to: source.appendingPathComponent("strap-history-v18.json"))
         let captured = Data("{\"fixture\":true}\n".utf8)
@@ -46,6 +64,12 @@ final class StrapBackupTests: XCTestCase {
         try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
         let restored = try HistoryDatabase(url: destination.appendingPathComponent("strap-history-v18.sqlite"))
         XCTAssertEqual(try restored.samples(from: 0, through: 300), [sample(50)] + rows)
+        XCTAssertEqual(try restored.revisionFramesInWindow(source: owner, revisions: [26],
+            startUnix: 100, endUnixExclusive: 200), [optical])
+        XCTAssertEqual(try restored.latestRevisionFrames(source: other, revisions: [26]), [otherFrame])
+        XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: owner), 1)
+        XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: other), 0)
+        XCTAssertNotNil(try restored.opticalRespiratoryBurstDirtyState(source: owner))
         XCTAssertFalse(fm.fileExists(atPath: destination.appendingPathComponent("strap-history-v18.json").path),
             "Older backup packets must not enter the live migration path")
         XCTAssertEqual(defaults.data(forKey: "strap.days.v1"), preferences["strap.days.v1"] as? Data)
@@ -55,10 +79,54 @@ final class StrapBackupTests: XCTestCase {
         // Use a separate second in the current container as well.
         try restored.commit([sample(300)])
         defaults.set(["100": [110, 190]], forKey: SleepCorrectionStore.defaultsKey)
-        try StrapBackup.stage(preview, support: destination)
+        XCTAssertFalse(fm.fileExists(atPath: preview.folder.path))
+        let repeatPreview = try StrapBackup.inspect(backup)
+        defer { StrapBackup.discard(repeatPreview) }
+        try StrapBackup.stage(repeatPreview, support: destination)
+        XCTAssertFalse(fm.fileExists(atPath: repeatPreview.folder.path))
         try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
         XCTAssertEqual(try restored.samples(from: 0, through: 300).count, 4)
+        XCTAssertEqual(try restored.revisionEvidenceCounts(source: owner)[26], 1)
+        XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: owner), 1)
         XCTAssertEqual(defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]], ["100": [110, 190]])
+    }
+
+    func testScopedExportRetainsOriginalPreferenceBytesAndCompactManifestEvidence() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let suite = "StrapBackupTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "strap.capture.summary.v1"
+        let oversized = Data(repeating: 0x20, count: PersistenceDiagnostics.maximumInventoryJSONBytes + 1)
+        let pairedID = "fixture-band"
+        let backup = try PersistenceDiagnostics.write(support: root, documents: root,
+            preferencesProvider: {
+                [key: oversized, DeviceIdentityEvidence.preferredBandIDKey: pairedID,
+                 "strap.auth.token": "not-for-export"]
+            }, destinationDirectory: root, fullBackup: true, defaults: defaults)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        let plistData = try Data(contentsOf: preview.folder.appendingPathComponent("persisted-records.plist"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+        XCTAssertEqual(plist[key] as? Data, oversized)
+        XCTAssertNil(plist[DeviceIdentityEvidence.preferredBandIDKey])
+        XCTAssertNil(plist["strap.auth.token"])
+        XCTAssertEqual(preview.manifest.persistedRecords.map(\.key), [key])
+        XCTAssertTrue(preview.manifest.persistedRecords.first?.decoding.contains("deferred") == true)
+        XCTAssertEqual(preview.manifest.deviceIdentity?.bandIdHash, DeviceIdentityEvidence.hash(pairedID))
+    }
+
+    func testExtractionBudgetSupportsLargeHistoryButPreservesDiskReserve() throws {
+        let gib: Int64 = 1024 * 1024 * 1024
+        XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: nil))
+        XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: gib / 2))
+        XCTAssertEqual(try StrapBackup.extractionBudget(availableBytes: 5 * gib),
+                       UInt64(5 * gib - gib / 2))
+        XCTAssertEqual(try StrapBackup.extractionBudget(availableBytes: 64 * gib),
+                       UInt64(16 * gib))
     }
 
     func testBackupDirectoryMetadataRejectsTraversalAndUnsupportedRoots() {
@@ -102,9 +170,15 @@ final class StrapBackupTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
         try database.commit([sample(100)])
+        let archiveURL = root.appendingPathComponent("backup.sqlite")
+        let archive = try HistoryDatabase(url: archiveURL)
+        try archive.commitRevisionEvidence(source: "recorded-source", frames: [opticalFrame(unix: 200)])
         enum Injected: Error { case diskFailure }
-        XCTAssertThrowsError(try database.restoreMissing([sample(200)], token: "test") { throw Injected.diskFailure })
+        XCTAssertThrowsError(try database.restoreMissing(token: "test", stream: { try $0([sample(200)]) },
+            revisionArchive: archiveURL) { throw Injected.diskFailure })
         XCTAssertEqual(try database.samples(from: 0, through: 300), [sample(100)])
+        XCTAssertTrue(try database.revisionEvidenceCounts(source: "recorded-source").isEmpty)
+        XCTAssertNil(try database.opticalRespiratoryBurstDirtyState(source: "recorded-source"))
         XCTAssertNil(try database.metadata("restore:test"))
     }
 
@@ -155,6 +229,97 @@ extension StrapBackupTests {
         XCTAssertEqual(try database.metadata("restore:interrupted"), "committed")
     }
 
+    func testInterruptedCaptureCopyRestartsWithoutPartialOrOverwritingRetainedFile() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = root.appendingPathComponent("source")
+        let sourceDocuments = root.appendingPathComponent("source-documents")
+        let targetSupport = root.appendingPathComponent("target")
+        let targetDocuments = root.appendingPathComponent("target-documents")
+        let relative = "captures/fixture.raw"
+        let retainedRelative = "captures/retained.raw"
+        let restoredBytes = Data(repeating: 0xA5, count: 2 * 1024 * 1024 + 7)
+        let retainedBytes = Data("original retained capture".utf8)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try restoredBytes.write(to: sourceDocuments.appendingPathComponent(relative))
+        try Data("different archived capture".utf8).write(to: sourceDocuments.appendingPathComponent(retainedRelative))
+        try retainedBytes.write(to: targetDocuments.appendingPathComponent(retainedRelative))
+        let backup = try PersistenceDiagnostics.write(support: source, documents: sourceDocuments,
+            preferences: [:], destinationDirectory: root, fullBackup: true)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        try StrapBackup.stage(preview, support: targetSupport)
+        let record = try XCTUnwrap(preview.manifest.files.first { $0.path == relative })
+        let journal = StrapBackup.Journal(token: UUID().uuidString, absentKeys: [], createdFiles: [record])
+        try JSONEncoder().encode(journal).write(to: targetSupport.appendingPathComponent("restore-pending/restore-journal.json"))
+        let target = targetDocuments.appendingPathComponent(relative)
+        let partial = StrapBackup.temporaryRestoreFile(for: target, relativePath: relative, token: journal.token)
+        try Data([0xA5]).write(to: partial)
+        let suite = "InterruptedCaptureRestore-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+        XCTAssertEqual(try Data(contentsOf: target), restoredBytes)
+        XCTAssertEqual(try Data(contentsOf: targetDocuments.appendingPathComponent(retainedRelative)), retainedBytes)
+        XCTAssertFalse(fm.fileExists(atPath: partial.path))
+        XCTAssertFalse(fm.fileExists(atPath: targetSupport.appendingPathComponent("restore-pending").path))
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: targetDocuments.appendingPathComponent("captures").path)),
+            Set(["fixture.raw", "retained.raw"]))
+    }
+
+    func testStreamedLegacyRestoreMatchesWholeArraySelectionAcrossBatchBoundaries() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("streamed.sqlite"))
+        let reference = try HistoryDatabase(url: root.appendingPathComponent("reference.sqlite"))
+        let retained = sample(90, hr: 70)
+        let sqliteRow = sample(95, hr: 65)
+        let rows = [sample(100, hr: 0), sample(90, hr: 99), sample(95, hr: 99)]
+            + (101..<2105).map { sample($0) } + [sample(100, hr: 61)]
+        let legacy = root.appendingPathComponent("legacy.json")
+        let bytes = try JSONEncoder().encode(rows)
+        try bytes.write(to: legacy)
+        try database.commit([retained])
+        try reference.commit([retained, sqliteRow])
+        try reference.restoreMissing(rows, token: "full-array-reference") {}
+        try database.restoreMissing(token: "streamed-legacy", stream: { accept in
+            try accept([sqliteRow, retained])
+        }, legacyJSON: legacy) {}
+        XCTAssertEqual(try database.samples(from: 0, through: 3000),
+                       try reference.samples(from: 0, through: 3000))
+        XCTAssertEqual(try database.metadata("restore:streamed-legacy"), "committed")
+        XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+    }
+
+    func testMalformedLegacyTailNeverCommitsPrefixWithOrWithoutSQLiteFallback() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let retained = sample(90)
+        let sqliteRow = sample(95)
+        try database.commit([retained])
+        var malformed = try JSONEncoder().encode((100..<2205).map { sample($0) })
+        malformed.removeLast()
+        malformed.append(Data(",{".utf8))
+        let legacy = root.appendingPathComponent("malformed.json")
+        try malformed.write(to: legacy)
+        XCTAssertThrowsError(try database.restoreMissing(token: "legacy-only", stream: { _ in },
+            legacyJSON: legacy) {})
+        XCTAssertEqual(try database.samples(from: 0, through: 3000), [retained])
+        XCTAssertNil(try database.metadata("restore:legacy-only"))
+        try database.restoreMissing(token: "sqlite-fallback", stream: { accept in
+            try accept([sqliteRow])
+        }, legacyJSON: legacy, allowMalformedLegacy: true) {}
+        XCTAssertEqual(try database.samples(from: 0, through: 3000), [retained, sqliteRow])
+        XCTAssertEqual(try database.metadata("restore:sqlite-fallback"), "committed")
+        XCTAssertEqual(try Data(contentsOf: legacy), malformed)
+    }
+
     func testExistingRawSecondWinsDuringBackupRestore() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -163,5 +328,178 @@ extension StrapBackupTests {
         try database.commit([current])
         try database.restoreMissing([sample(100, hr: 63), sample(200)], token: "backup") {}
         XCTAssertEqual(try database.samples(from: 0, through: 300), [current, sample(200)])
+    }
+
+    func testCaptureOwnershipSurvivesBackupRestoreWithoutLeakingSourceMapInPlist() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sourceSupport = root.appendingPathComponent("source-support")
+        let sourceDocuments = root.appendingPathComponent("source-docs")
+        let targetSupport = root.appendingPathComponent("target-support")
+        let targetDocuments = root.appendingPathComponent("target-docs")
+        try fm.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let sourceDB = try HistoryDatabase(url: sourceSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        let bandA = "BAND-BACKUP-A"
+        let bandB = "BAND-BACKUP-B"
+        try sourceDB.commit([sample(100)])
+        try sourceDB.registerCaptureSource(filename: "cap-a.jsonl", source: bandA, confidence: "explicit_runtime")
+        try sourceDB.registerCaptureSource(filename: "cap-b.jsonl", source: bandB, confidence: "verified_payload_anchor")
+        try sourceDB.registerCaptureSource(filename: "cap-conflict.jsonl", source: bandA, confidence: "explicit_runtime")
+
+        try Data("{}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-a.jsonl"))
+        try Data("{\"anchor\":true}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-b.jsonl"))
+        try Data("{\"conflict\":true}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-conflict.jsonl"))
+        let prefs: [String: Any] = [
+            "strap.days.v1": Data("[]".utf8),
+            "strap.capture.sourceMap.v1": ["cap-a.jsonl": bandA],
+            "strap.capture.sourceOrder.v1": ["cap-a.jsonl"],
+        ]
+
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey("strap.capture.sourceMap.v1"))
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey("strap.capture.sourceOrder.v1"))
+
+        let backup = try PersistenceDiagnostics.write(
+            support: sourceSupport,
+            documents: sourceDocuments,
+            preferences: prefs,
+            destinationDirectory: root,
+            fullBackup: true
+        )
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        XCTAssertTrue(preview.manifest.files.contains { $0.path == "captures/cap-a.jsonl" })
+        XCTAssertFalse(preview.manifest.persistedRecords.contains { $0.key == "strap.capture.sourceMap.v1" })
+
+        // Pre-seed target with an existing conflicting source for cap-conflict.jsonl.
+        let preTargetDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try preTargetDB.registerCaptureSource(filename: "cap-conflict.jsonl", source: bandB, confidence: "explicit_runtime")
+
+        let suite = "BackupOwnership-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        try StrapBackup.stage(preview, support: targetSupport)
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+
+        XCTAssertNil(defaults.object(forKey: "strap.capture.sourceMap.v1"))
+        let restoredDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-a.jsonl"), bandA)
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-b.jsonl"), bandB)
+        XCTAssertEqual(try restoredDB.captureInventoryEntry(filename: "cap-b.jsonl")?.sourceConfidence, "verified_payload_anchor")
+        // Existing conflicting target source must never be overwritten by backup restore.
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "cap-conflict.jsonl"), bandB)
+        XCTAssertNotNil(try restoredDB.captureInventoryEntry(filename: "cap-conflict.jsonl")?.lastError)
+    }
+
+    func testSameFilenameDifferentContentRestoreRefusesAttributionAndPreservesPrefix() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sourceSupport = root.appendingPathComponent("source-support")
+        let sourceDocuments = root.appendingPathComponent("source-docs")
+        let targetSupport = root.appendingPathComponent("target-support")
+        let targetDocuments = root.appendingPathComponent("target-docs")
+        try fm.createDirectory(at: sourceSupport, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let bandA = "BAND-BACKUP-CHECK"
+        let sourceDB = try HistoryDatabase(url: sourceSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try sourceDB.commit([sample(100)])
+
+        let sharedURL = sourceDocuments.appendingPathComponent("captures/shared.jsonl")
+        let sharedBytes = Data("{\"backup\":\"content-A\"}\n".utf8)
+        try sharedBytes.write(to: sharedURL)
+        let sharedSnap = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: sharedURL, expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: Int64(sharedBytes.count)
+        )
+        try sourceDB.checkpointCaptureFileMetadata(
+            filename: "shared.jsonl",
+            source: bandA,
+            fileSize: sharedSnap.fileSize,
+            modifiedUnix: 1_797_000_000,
+            prefixBytes: sharedSnap.prefixBytes,
+            prefixSha256: sharedSnap.prefixSha256,
+            status: "closed",
+            priorPrefixVerified: true
+        )
+
+        let freshURL = sourceDocuments.appendingPathComponent("captures/fresh-restored.jsonl")
+        let freshBytes = Data("{\"backup\":\"fresh-content\"}\n".utf8)
+        try freshBytes.write(to: freshURL)
+        let freshSnap = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: freshURL, expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: Int64(freshBytes.count)
+        )
+        try sourceDB.checkpointCaptureFileMetadata(
+            filename: "fresh-restored.jsonl",
+            source: bandA,
+            fileSize: freshSnap.fileSize,
+            modifiedUnix: 1_797_000_100,
+            prefixBytes: freshSnap.prefixBytes,
+            prefixSha256: freshSnap.prefixSha256,
+            status: "closed",
+            priorPrefixVerified: true
+        )
+
+        let backup = try PersistenceDiagnostics.write(
+            support: sourceSupport,
+            documents: sourceDocuments,
+            preferences: [:],
+            destinationDirectory: root,
+            fullBackup: true
+        )
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+
+        // Pre-seed target captures with a different file carrying the same filename `shared.jsonl`.
+        let targetSharedBytes = Data("{\"local\":\"different-existing-file\"}\n".utf8)
+        let targetSharedURL = targetDocuments.appendingPathComponent("captures/shared.jsonl")
+        try targetSharedBytes.write(to: targetSharedURL)
+
+        let preTargetDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        try preTargetDB.upsertCaptureInventoryCheckpoint(HistoryDatabase.CaptureInventoryEntry(
+            filename: "shared.jsonl",
+            source: nil,
+            sourceConfidence: "unattributed",
+            fileSize: Int64(targetSharedBytes.count),
+            modifiedUnix: 1_797_000_500,
+            byteOffset: 0,
+            v18Complete: true,
+            revisionComplete: false,
+            status: "isolated_unattributed",
+            attemptedRecords: 0,
+            validRecords: 0,
+            newlyInsertedRecords: 0,
+            exactDuplicates: 0,
+            crossTransportDuplicates: 0,
+            conflictingPayloads: 0,
+            rejectedRecords: 0,
+            failedTransactions: 0,
+            unattributedRecords: 1,
+            durablyPersistedRecords: 0,
+            lastError: nil,
+            updatedUnix: 1_797_000_500
+        ))
+
+        let suite = "BackupCollision-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        try StrapBackup.stage(preview, support: targetSupport)
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+
+        let restoredDB = try HistoryDatabase(url: targetSupport.appendingPathComponent("strap-history-v18.sqlite"))
+        XCTAssertEqual(try Data(contentsOf: targetSharedURL), targetSharedBytes)
+        XCTAssertNil(try restoredDB.attributedSource(forCapture: "shared.jsonl"))
+        let sharedEntry = try XCTUnwrap(restoredDB.captureInventoryEntry(filename: "shared.jsonl"))
+        XCTAssertNotNil(sharedEntry.lastError)
+
+        XCTAssertEqual(try restoredDB.attributedSource(forCapture: "fresh-restored.jsonl"), bandA)
+        let freshEntry = try XCTUnwrap(restoredDB.captureInventoryEntry(filename: "fresh-restored.jsonl"))
+        XCTAssertEqual(freshEntry.prefixBytes, freshSnap.prefixBytes)
+        XCTAssertEqual(freshEntry.prefixSha256, freshSnap.prefixSha256)
     }
 }

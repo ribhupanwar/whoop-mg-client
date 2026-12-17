@@ -19,6 +19,10 @@ struct WorkoutMetrics: Codable, Equatable {
     var calories: Int?
     var activityStrain: Double?
     var splits: [WorkoutSplit] = []
+    // Optional for backward compatibility with existing saved workouts.
+    var steps: Int? = nil
+    var cadenceSPM: Double? = nil
+    var stepsAreEstimated: Bool? = nil
 }
 
 struct WorkoutSplit: Codable, Equatable {
@@ -72,14 +76,14 @@ struct WorkoutSession: Codable, Identifiable, Equatable {
 
 final class WorkoutHistory {
     private let fileURL: URL
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
     private let key = "strap.workouts.v1"
 
-    init(defaults: UserDefaults = .standard, directory: URL? = nil) {
+    init(defaults: UserDefaults? = .standard, directory: URL? = nil) {
         self.defaults = defaults
         let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let suffix: String
-        if directory == nil && defaults !== UserDefaults.standard {
+        if directory == nil, let defaults, defaults !== UserDefaults.standard {
             let idKey = "strap.workout.test.storageID"
             let id = defaults.string(forKey: idKey) ?? UUID().uuidString
             defaults.set(id, forKey: idKey)
@@ -99,7 +103,7 @@ final class WorkoutHistory {
             }
             return sessions.sorted { $0.startedAt > $1.startedAt }
         }
-        guard let legacy = defaults.data(forKey: key),
+        guard let defaults, let legacy = defaults.data(forKey: key),
               let sessions = try? JSONDecoder().decode([WorkoutSession].self, from: legacy) else { return [] }
         if persist(sessions) { defaults.removeObject(forKey: key) }
         return sessions.sorted { $0.startedAt > $1.startedAt }
@@ -140,5 +144,30 @@ final class WorkoutHistory {
     func delete(id: UUID) -> Bool {
         guard currentArchiveReadable else { return false }
         return persist(all().filter { $0.id != id })
+    }
+}
+enum WorkoutGPSAvailability: Equatable {
+    case off, servicesDisabled, waitingForPermission, denied, available
+
+    static func resolve(tracking: Bool, servicesEnabled: Bool,
+                        authorization: CLAuthorizationStatus) -> Self {
+        guard tracking else { return .off }
+        guard servicesEnabled else { return .servicesDisabled }
+        switch authorization {
+        case .authorizedWhenInUse, .authorizedAlways: return .available
+        case .notDetermined: return .waitingForPermission
+        case .denied, .restricted: return .denied
+        @unknown default: return .denied
+        }
+    }
+
+    var message: String? {
+        switch self {
+        case .off: return "Route tracking is off"
+        case .servicesDisabled: return "Location Services are off"
+        case .waitingForPermission: return "Allow location access to record your route"
+        case .denied: return "Allow STRAP to use your location in Settings"
+        case .available: return nil
+        }
     }
 }
