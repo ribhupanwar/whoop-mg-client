@@ -98,9 +98,9 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
 
     func testStepProvenanceAndOpticalSaturationSummary() throws {
         let rows = [
-            sample(100, steps: 10, gait: 1, swOverride: 0, spectralBin: 100, psnrA: -128),
-            sample(101, steps: 22, gait: 1, swOverride: 0, spectralBin: 120, status0: 0x1000),
-            sample(102, steps: 30, gait: 0, swOverride: 0x10, spectralBin: 0, psnrA: 14),
+            sample(100, steps: 10, gait: 1, spectralBin: 100, swOverride: 0, psnrA: -128),
+            sample(101, steps: 22, gait: 1, spectralBin: 120, swOverride: 0, status0: 0x1000),
+            sample(102, steps: 30, gait: 0, spectralBin: 0, swOverride: 0x10, psnrA: 14),
         ]
         let summary = FirmwareMotionTelemetry.analyze(rows)
         XCTAssertEqual(summary.steps.totalStepDelta, 20)
@@ -165,8 +165,8 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
 
     func testActivityFeatureQuerySelectsR22FallbackAndDataQualitySurfacesTelemetry() {
         let rows = [
-            sample(100, gx: 0.0, gy: 0.0, steps: 10, gait: 1, swOverride: 0, spectralBin: 100),
-            sample(101, gx: 0.0, gy: 0.0, steps: 20, gait: 1, swOverride: 0x10, spectralBin: 120),
+            sample(100, gx: 0.0, gy: 0.0, steps: 10, gait: 1, spectralBin: 100, swOverride: 0),
+            sample(101, gx: 0.0, gy: 0.0, steps: 20, gait: 1, spectralBin: 120, swOverride: 0x10),
         ]
         var inner = [UInt8](repeating: 0, count: 176)
         inner[0] = 0x2F; inner[1] = 22
@@ -198,7 +198,7 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
             startUnix: 100, endUnix: 101, kind: "walk", steps: 10, meanHR: 62, walkTicks: 2, runTicks: 0
         )
         let query = snapshot.queryActivity(expectedDeviceID: "band-test", session: activity)
-        XCTAssertEqual(query.motionSourceProvenance, .r22Tag6Fallback)
+        XCTAssertEqual(query.motionSourceProvenance, FirmwareMotionTelemetry.MotionSourceProvenance.r22Tag6Fallback)
         XCTAssertNotNil(query.selectedMovementG)
         XCTAssertNotNil(query.softwareMLPStepOverrideFraction)
         XCTAssertNotNil(query.spectralHarmonicMedianCPM)

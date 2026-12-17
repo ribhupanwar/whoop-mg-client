@@ -186,7 +186,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             ContinuousActivityIntelligence.ContinuousSession(
                 startUnix: 100_000 + i * 3_600, endUnix: 100_000 + i * 3_600 + 600,
                 sport: i % 2 == 0 ? .walking : .outdoorCycling, confidence: 0.85,
-                provenance: .v18Only, meanHRBPM: 118, meanDynAccelG: 0.16,
+                provenance: .unavailable, meanHRBPM: 118, meanDynAccelG: 0.16,
                 pausedSeconds: 0, orientationChanges: 4, spectralConsistencyCPM: nil,
                 confirmedUnix: 100_000 + i * 3_600 + 75, detectionLatencyS: 75
             )
