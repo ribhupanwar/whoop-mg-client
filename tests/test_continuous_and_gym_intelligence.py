@@ -934,6 +934,111 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         finally:
             conn_p.close()
 
+    def test_cp36_and_cp37_label_propagation_and_correction_identity(self) -> None:
+        from whoop.continuous_activity_intelligence import (
+            ContinuousWorkoutSession,
+            MotionSourceProvenance,
+            merge_user_facing_activities,
+            project_continuous_user_facing,
+            record_user_correction,
+            resolve_user_corrected_activity,
+        )
+
+        # CP36: Higher-provenance R21 updates durable V18 walk -> run / workout (shadow gate kept) at identical & changed bounds
+        v18_walk = project_continuous_user_facing(
+            ContinuousWorkoutSession(
+                200_000, 200_600, SportKind.WALKING, 0.90, MotionSourceProvenance.V18_ONLY,
+                116.0, 0.14, 1000, 0, 2, None,
+            )
+        )
+        self.assertIsNotNone(v18_walk)
+        assert v18_walk is not None
+        self.assertEqual(v18_walk.kind, "walk")
+
+        for sport, exp_kind in [
+            (SportKind.RUNNING, "run"),
+            (SportKind.CYCLING, "workout"),
+            (SportKind.ELLIPTICAL, "workout"),
+            (SportKind.ROWING, "workout"),
+        ]:
+            r21_ident = project_continuous_user_facing(
+                ContinuousWorkoutSession(
+                    200_000, 200_600, sport, 0.84, MotionSourceProvenance.R21_PRIMARY,
+                    148.0, 0.25, 1600, 0, 4, None,
+                )
+            )
+            assert r21_ident is not None
+            self.assertEqual(r21_ident.kind, exp_kind)
+            merged_ident = merge_user_facing_activities([v18_walk], [r21_ident])
+            self.assertEqual(len(merged_ident), 1)
+            self.assertEqual(merged_ident[0].kind, exp_kind)
+            self.assertEqual(merged_ident[0].provenance_rank, 3)
+
+            # Changed overlapping shorter R21 bounds still replace stale V18, while late V18/R22 replay cannot downgrade R21
+            r21_shifted = project_continuous_user_facing(
+                ContinuousWorkoutSession(
+                    200_020, 200_580, sport, 0.84, MotionSourceProvenance.R21_PRIMARY,
+                    148.0, 0.25, 1500, 0, 4, None,
+                )
+            )
+            assert r21_shifted is not None
+            merged_shifted = merge_user_facing_activities([v18_walk], [r21_shifted])
+            self.assertEqual(merged_shifted[0].kind, exp_kind)
+
+            stale_v18 = project_continuous_user_facing(
+                ContinuousWorkoutSession(
+                    200_000, 200_700, SportKind.WALKING, 0.96, MotionSourceProvenance.V18_ONLY,
+                    120.0, 0.16, 1100, 0, 2, None,
+                )
+            )
+            stale_r22 = project_continuous_user_facing(
+                ContinuousWorkoutSession(
+                    200_000, 200_700, SportKind.CYCLING, 0.96, MotionSourceProvenance.R22_TAG6_FALLBACK,
+                    135.0, 0.20, 0, 0, 2, None,
+                )
+            )
+            assert stale_v18 is not None and stale_r22 is not None
+            after_stale = merge_user_facing_activities(merged_shifted, [stale_v18, stale_r22])
+            self.assertEqual(len(after_stale), 1)
+            self.assertEqual(after_stale[0].kind, exp_kind)
+            self.assertEqual(after_stale[0].provenance_rank, 3)
+
+            # Deletion tombstone blocks resurrection even from higher-provenance R21
+            deleted_res = merge_user_facing_activities([], [r21_ident], deletions=[(200_000, 200_600)])
+            self.assertEqual(deleted_res, [])
+
+        # CP37: Deterministic correction resolution — equidistant legacy tie returns None regardless of iteration order,
+        # adjacent non-overlapping session never steals correction, shifted same-session preserves V2 correction non-destructively.
+        refined = project_continuous_user_facing(
+            ContinuousWorkoutSession(130, 430, SportKind.WALKING, 0.85, MotionSourceProvenance.V18_ONLY, 112.0, 0.14, 300, 0, 1, None)
+        )
+        assert refined is not None
+        self.assertIsNone(resolve_user_corrected_activity(refined, [], {"band-100": "walk", "band-160": "run"}))
+        self.assertIsNone(resolve_user_corrected_activity(refined, [], {"band-160": "run", "band-100": "walk"}))
+
+        s1 = project_continuous_user_facing(
+            ContinuousWorkoutSession(100, 140, SportKind.WALKING, 0.85, MotionSourceProvenance.R21_PRIMARY, 110.0, 0.12, 80, 0, 1, None)
+        )
+        s2_adj = project_continuous_user_facing(
+            ContinuousWorkoutSession(145, 200, SportKind.RUNNING, 0.88, MotionSourceProvenance.R21_PRIMARY, 140.0, 0.28, 120, 0, 2, None)
+        )
+        assert s1 is not None and s2_adj is not None
+        v1_legacy: dict[str, str] = {}
+        v2_recs = record_user_correction([], v1_legacy, s1, "cycling", updated_at_unix=1000.0)
+        self.assertEqual(resolve_user_corrected_activity(s1, v2_recs, v1_legacy, known_sessions=[s1, s2_adj]), "cycling")
+        self.assertIsNone(resolve_user_corrected_activity(s2_adj, v2_recs, v1_legacy, known_sessions=[s1, s2_adj]))
+
+        s_orig = project_continuous_user_facing(
+            ContinuousWorkoutSession(1000, 1600, SportKind.WALKING, 0.85, MotionSourceProvenance.V18_ONLY, 115.0, 0.14, 500, 0, 2, None)
+        )
+        s_shifted = project_continuous_user_facing(
+            ContinuousWorkoutSession(1080, 1640, SportKind.RUNNING, 0.89, MotionSourceProvenance.R21_PRIMARY, 142.0, 0.27, 900, 0, 3, None)
+        )
+        assert s_orig is not None and s_shifted is not None
+        v2_recs = record_user_correction(v2_recs, v1_legacy, s_orig, "cycling", updated_at_unix=2000.0)
+        self.assertEqual(resolve_user_corrected_activity(s_shifted, v2_recs, v1_legacy, known_sessions=[s_shifted]), "cycling")
+        self.assertEqual(v1_legacy["band-1000"], "cycling")
+
 
 if __name__ == "__main__":
     unittest.main()

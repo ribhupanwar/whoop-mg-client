@@ -11,7 +11,7 @@ Uses verified R21 100 Hz primary + R22 Tag-6 25 Hz fallback + R18 telemetry:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import math
 import statistics
@@ -512,3 +512,191 @@ def detect_continuous_workouts(
 
     _flush()
     return sessions
+
+
+@dataclass(frozen=True)
+class UserFacingActivity:
+    start_unix: int
+    end_unix: int
+    kind: str
+    provenance_rank: int = 1
+    confidence: float = 0.0
+    correction_id: str | None = None
+
+    @property
+    def duration_s(self) -> int:
+        return self.end_unix - self.start_unix + 1
+
+    @property
+    def effective_correction_key(self) -> str:
+        return self.correction_id or f"band-{self.start_unix}-{self.end_unix}"
+
+
+@dataclass(frozen=True)
+class DetectedActivityCorrectionRecord:
+    session_key: str
+    start_unix: int
+    end_unix: int
+    kind_raw: str
+    updated_at_unix: float
+
+
+def _continuous_prov_rank(provenance: MotionSourceProvenance) -> int:
+    if provenance == MotionSourceProvenance.R21_PRIMARY:
+        return 3
+    if provenance == MotionSourceProvenance.R22_TAG6_FALLBACK:
+        return 2
+    return 1
+
+
+def project_continuous_user_facing(session: ContinuousWorkoutSession) -> UserFacingActivity | None:
+    """Mirror AppStore.userFacingActivitySession preserving shadow-only gate & provenance rank."""
+    if session.sport in (SportKind.STATIONARY_REST, SportKind.UNKNOWN):
+        return None
+    if session.sport == SportKind.WALKING:
+        ukind = "walk"
+    elif session.sport == SportKind.RUNNING:
+        ukind = "run"
+    else:
+        ukind = "workout"
+    return UserFacingActivity(
+        start_unix=session.start_unix,
+        end_unix=session.end_unix,
+        kind=ukind,
+        provenance_rank=_continuous_prov_rank(session.provenance),
+        confidence=session.confidence,
+    )
+
+
+def _activities_overlap(a: UserFacingActivity, b: UserFacingActivity) -> bool:
+    shared = min(a.end_unix, b.end_unix) - max(a.start_unix, b.start_unix) + 1
+    if shared <= 0:
+        return False
+    shorter = min(a.duration_s, b.duration_s)
+    return shorter > 0 and shared >= shorter * 0.5
+
+
+def merge_user_facing_activities(
+    existing: Sequence[UserFacingActivity],
+    incoming: Sequence[UserFacingActivity],
+    *,
+    deletions: Sequence[tuple[int, int]] = (),
+) -> list[UserFacingActivity]:
+    """Mirror ActivityStore.mergeDetected with provenance > duration > confidence precedence."""
+    def _is_deleted(sess: UserFacingActivity) -> bool:
+        for d0, d1 in deletions:
+            shared = min(sess.end_unix, d1) - max(sess.start_unix, d0) + 1
+            shorter = min(sess.duration_s, d1 - d0 + 1)
+            if shared > 0 and shorter > 0 and shared >= shorter * 0.5:
+                return True
+        return False
+
+    items = [s for s in list(existing) + list(incoming) if not _is_deleted(s)]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(items)):
+            merged_hit = False
+            for j in range(i + 1, len(items)):
+                a, b = items[i], items[j]
+                if not _activities_overlap(a, b):
+                    continue
+                if a.provenance_rank != b.provenance_rank:
+                    winner = a if a.provenance_rank > b.provenance_rank else b
+                elif a.duration_s != b.duration_s:
+                    winner = a if a.duration_s > b.duration_s else b
+                elif abs(a.confidence - b.confidence) > 1e-6:
+                    winner = a if a.confidence > b.confidence else b
+                else:
+                    winner = a if a.start_unix <= b.start_unix else b
+                if winner.correction_id is None:
+                    winner = replace(winner, correction_id=a.correction_id or b.correction_id)
+                items[i] = winner
+                items.pop(j)
+                changed = True
+                merged_hit = True
+                break
+            if merged_hit:
+                break
+    items.sort(key=lambda s: s.start_unix)
+    return items
+
+
+def record_user_correction(
+    v2_records: list[DetectedActivityCorrectionRecord],
+    v1_map: dict[str, str],
+    session: UserFacingActivity,
+    kind_raw: str,
+    *,
+    updated_at_unix: float,
+) -> list[DetectedActivityCorrectionRecord]:
+    """Record deterministic V2 overlap-aware correction while keeping V1 map intact non-destructively."""
+    v1_map[f"band-{session.start_unix}"] = kind_raw
+    entry = DetectedActivityCorrectionRecord(
+        session_key=session.effective_correction_key,
+        start_unix=session.start_unix,
+        end_unix=session.end_unix,
+        kind_raw=kind_raw,
+        updated_at_unix=updated_at_unix,
+    )
+    kept: list[DetectedActivityCorrectionRecord] = []
+    for rec in v2_records:
+        if rec.session_key == entry.session_key:
+            continue
+        shared = min(rec.end_unix, session.end_unix) - max(rec.start_unix, session.start_unix) + 1
+        shorter = min(rec.end_unix - rec.start_unix + 1, session.duration_s)
+        if shared > 0 and shorter > 0 and (shared / shorter) >= 0.5:
+            continue
+        kept.append(rec)
+    kept.append(entry)
+    kept.sort(key=lambda r: r.start_unix)
+    return kept
+
+
+def resolve_user_corrected_activity(
+    session: UserFacingActivity,
+    v2_records: Sequence[DetectedActivityCorrectionRecord],
+    v1_map: dict[str, str],
+    *,
+    known_sessions: Sequence[UserFacingActivity] = (),
+) -> str | None:
+    """Resolve explicit user correction deterministically across V2 overlap and legacy V1 entries."""
+    t_key = session.effective_correction_key
+    for rec in v2_records:
+        if rec.session_key == t_key:
+            return rec.kind_raw
+    overlapping: list[tuple[float, int, float, str, DetectedActivityCorrectionRecord]] = []
+    for rec in v2_records:
+        shared = min(rec.end_unix, session.end_unix) - max(rec.start_unix, session.start_unix) + 1
+        shorter = min(rec.end_unix - rec.start_unix + 1, session.duration_s)
+        if shared <= 0 or shorter <= 0 or (shared / shorter) < 0.5:
+            continue
+        union = max(rec.end_unix, session.end_unix) - min(rec.start_unix, session.start_unix) + 1
+        iou = (shared / union) if union > 0 else 0.0
+        overlapping.append((iou, -abs(rec.start_unix - session.start_unix), rec.updated_at_unix, rec.session_key, rec))
+    if overlapping:
+        overlapping.sort(key=lambda t: (-round(t[0], 9), -t[1], -round(t[2], 9), t[3]))
+        return overlapping[0][4].kind_raw
+
+    exact = v1_map.get(f"band-{session.start_unix}")
+    if exact:
+        return exact
+    known_other_starts = {
+        s.start_unix for s in known_sessions if not _activities_overlap(s, session)
+    }
+    cands: list[tuple[int, int, str]] = []
+    for key, val in v1_map.items():
+        if not key.startswith("band-"):
+            continue
+        try:
+            ts = int(key[5:])
+        except ValueError:
+            continue
+        if abs(ts - session.start_unix) > 60 or ts in known_other_starts or ts > session.end_unix:
+            continue
+        cands.append((abs(ts - session.start_unix), ts, val))
+    if not cands:
+        return None
+    min_d = min(d for d, _, _ in cands)
+    nearest_kinds = {val for d, _, val in cands if d == min_d}
+    return next(iter(nearest_kinds)) if len(nearest_kinds) == 1 else None

@@ -524,4 +524,113 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         try db.persistShadowGymSets(source: "dev1", sets: [benchUp])
         XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").first(where: { $0.startUnix == 500 })?.repCount, 8)
     }
+
+    func testCP36ContinuousLabelPropagationAndProvenanceMerge() {
+        let suite = "strap.cp36.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Identical boundaries: V18 walk (conf 0.90) -> R21 run (conf 0.84) propagates "run"
+        let v18Walk = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 200_000, endUnix: 200_600, sport: .walking, confidence: 0.90,
+            provenance: .unavailable, meanHRBPM: 118, meanDynAccelG: 0.14,
+            pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil
+        )
+        let r21RunIdent = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 200_000, endUnix: 200_600, sport: .running, confidence: 0.84,
+            provenance: .r21Primary, meanHRBPM: 152, meanDynAccelG: 0.30,
+            pausedSeconds: 0, orientationChanges: 4, spectralConsistencyCPM: nil
+        )
+        let actStore = ActivityStore(defaults: defaults)
+        let projWalk = AppStore.userFacingActivitySession(from: v18Walk)!
+        let projRun = AppStore.userFacingActivitySession(from: r21RunIdent)!
+        XCTAssertEqual(projWalk.effectiveProvenanceRank, 1)
+        XCTAssertEqual(projRun.effectiveProvenanceRank, 3)
+
+        actStore.mergeDetected([projWalk])
+        XCTAssertEqual(actStore.detectedActivities().first?.kind, "walk")
+        actStore.mergeDetected([projRun])
+        XCTAssertEqual(actStore.detectedActivities().count, 1)
+        XCTAssertEqual(actStore.detectedActivities().first?.kind, "run")
+
+        // Stale V18 / R22 replay (even longer duration) must not downgrade R21; restart retains R21
+        let staleV18Long = ActivitySession(
+            startUnix: 200_000, endUnix: 200_700, kind: "walk", steps: 1200,
+            meanHR: 118, walkTicks: 700, runTicks: 0, provenanceRank: 1, confidence: 0.95
+        )
+        let staleR22Long = AppStore.userFacingActivitySession(from: ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 200_000, endUnix: 200_700, sport: .cycling, confidence: 0.96,
+            provenance: .r22Tag6Fallback, meanHRBPM: 132, meanDynAccelG: 0.18,
+            pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil
+        ))!
+        actStore.mergeDetected([staleV18Long, staleR22Long])
+        XCTAssertEqual(actStore.detectedActivities().first?.kind, "run")
+        XCTAssertEqual(ActivityStore(defaults: defaults).detectedActivities().first?.kind, "run")
+
+        // Changed boundaries & unvalidated sports map to shadow-safe "workout"
+        for shadowSport in [ContinuousActivityIntelligence.SportKind.cycling, .elliptical, .rowing] {
+            let sSuite = "strap.cp36.shadow.\(shadowSport.rawValue).\(UUID().uuidString)"
+            let sDef = UserDefaults(suiteName: sSuite)!
+            defer { sDef.removePersistentDomain(forName: sSuite) }
+            let sAct = ActivityStore(defaults: sDef)
+            let v18Base = AppStore.userFacingActivitySession(from: v18Walk)!
+            let r21Up = AppStore.userFacingActivitySession(from: ContinuousActivityIntelligence.ContinuousSession(
+                startUnix: 200_020, endUnix: 200_580, sport: shadowSport, confidence: 0.84,
+                provenance: .r21Primary, meanHRBPM: 145, meanDynAccelG: 0.22,
+                pausedSeconds: 0, orientationChanges: 5, spectralConsistencyCPM: nil
+            ))!
+            XCTAssertEqual(r21Up.kind, "workout")
+            sAct.mergeDetected([v18Base])
+            sAct.mergeDetected([r21Up])
+            XCTAssertEqual(sAct.detectedActivities().count, 1)
+            XCTAssertEqual(sAct.detectedActivities().first?.kind, "workout")
+
+            // Deletion tombstone blocks R21 backfill resurrection
+            if let victim = sAct.detectedActivities().first {
+                sAct.deleteDetected(victim)
+                sAct.mergeDetected([r21Up])
+                XCTAssertTrue(sAct.detectedActivities().isEmpty)
+            }
+        }
+    }
+
+    func testCP37UserCorrectionDeterministicIdentityAndNoLeakage() {
+        let suite = "strap.cp37.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Legacy equidistant v1 ambiguity must not depend on dictionary order
+        defaults.set(["band-100": "walk", "band-160": "run"], forKey: AppStore.detectedLabelOverrideKey)
+        let store = AppStore(defaults: defaults)
+        let refinedAmbig = ActivitySession(
+            startUnix: 130, endUnix: 430, kind: "workout", steps: 0, meanHR: 120, walkTicks: 0, runTicks: 0
+        )
+        XCTAssertNil(store.userCorrectedActivityKind(for: refinedAmbig))
+        defaults.set(["band-160": "run", "band-100": "walk"], forKey: AppStore.detectedLabelOverrideKey)
+        XCTAssertNil(store.userCorrectedActivityKind(for: refinedAmbig))
+
+        // Adjacent non-overlapping session cannot steal another session's correction
+        let adjA = ActivitySession(startUnix: 100, endUnix: 140, kind: "walk", steps: 100, meanHR: 112, walkTicks: 40, runTicks: 0)
+        let adjB = ActivitySession(startUnix: 145, endUnix: 200, kind: "run", steps: 150, meanHR: 142, walkTicks: 0, runTicks: 55)
+        store.activities.mergeDetected([adjA, adjB])
+        store.setUserCorrectedActivity(adjA, kind: .cycling)
+        XCTAssertEqual(store.userCorrectedActivityKind(for: adjA), .cycling)
+        XCTAssertNil(store.userCorrectedActivityKind(for: adjB))
+
+        // Boundary shift >60s on same session preserves v2 correction and keeps legacy v1 key intact
+        let orig = ActivitySession(startUnix: 1000, endUnix: 1600, kind: "walk", steps: 500, meanHR: 116, walkTicks: 600, runTicks: 0, provenanceRank: 1)
+        let shiftedR21 = ActivitySession(startUnix: 1080, endUnix: 1640, kind: "run", steps: 900, meanHR: 144, walkTicks: 0, runTicks: 560, provenanceRank: 3)
+        store.activities.mergeDetected([orig])
+        store.setUserCorrectedActivity(orig, kind: .cycling)
+        store.activities.mergeDetected([shiftedR21])
+        let mergedRow = store.activities.detectedActivities().first(where: { $0.startUnix >= 1000 })!
+        XCTAssertEqual(mergedRow.kind, "run")
+        XCTAssertEqual(store.userCorrectedActivityKind(for: mergedRow), .cycling)
+        let v1Dict = defaults.dictionary(forKey: AppStore.detectedLabelOverrideKey) as? [String: String]
+        XCTAssertEqual(v1Dict?["band-1000"], "cycling")
+
+        // Relaunch retains corrections across sync
+        let relaunched = AppStore(defaults: defaults)
+        XCTAssertEqual(relaunched.userCorrectedActivityKind(for: mergedRow), .cycling)
+    }
 }

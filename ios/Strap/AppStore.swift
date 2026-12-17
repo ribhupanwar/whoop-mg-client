@@ -377,6 +377,23 @@ final class AppStore: ObservableObject {
     }
 
     static let detectedLabelOverrideKey = "strap.detected.activity.labels.v1"
+    static let detectedLabelCorrectionsV2Key = "strap.detected.activity.corrections.v2"
+
+    struct DetectedActivityCorrection: Codable, Equatable {
+        let sessionKey: String
+        let startUnix: Int
+        let endUnix: Int
+        let kindRaw: String
+        let updatedAtUnix: Double
+    }
+
+    private static func continuousProvenanceRank(_ provenance: ContinuousActivityIntelligence.MotionSourceProvenance) -> Int {
+        switch provenance {
+        case .r21Primary: return 3
+        case .r22Tag6Fallback: return 2
+        case .unavailable: return 1
+        }
+    }
 
     /// Maps continuous automatic workouts to user-facing `ActivitySession` entries while
     /// keeping unvalidated multi-sport & gym sub-labels in shadow mode (`"workout"`).
@@ -396,47 +413,118 @@ final class AppStore: ObservableObject {
             steps: 0,
             meanHR: session.meanHRBPM,
             walkTicks: session.sport == .walking ? session.durationS : 0,
-            runTicks: session.sport == .running ? session.durationS : 0
+            runTicks: session.sport == .running ? session.durationS : 0,
+            provenanceRank: continuousProvenanceRank(session.provenance),
+            confidence: session.confidence
         )
     }
 
-    func setUserCorrectedActivity(_ session: ActivitySession, kind: ActivityKind) {
+    private func loadCorrectionsV2() -> [DetectedActivityCorrection] {
+        guard let data = defaults.data(forKey: Self.detectedLabelCorrectionsV2Key),
+              let decoded = try? JSONDecoder().decode([DetectedActivityCorrection].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    func setUserCorrectedActivity(_ session: ActivitySession, kind: ActivityKind, updatedAt: Date = Date()) {
+        // Maintain legacy v1 map non-destructively while writing deterministic overlap-aware v2 records.
         var map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
         map["band-\(session.startUnix)"] = kind.rawValue
         defaults.set(map, forKey: Self.detectedLabelOverrideKey)
+
+        let entry = DetectedActivityCorrection(
+            sessionKey: session.effectiveCorrectionKey,
+            startUnix: session.startUnix,
+            endUnix: session.endUnix,
+            kindRaw: kind.rawValue,
+            updatedAtUnix: updatedAt.timeIntervalSince1970
+        )
+        var records = loadCorrectionsV2().filter { existing in
+            if existing.sessionKey == entry.sessionKey { return false }
+            let shared = min(existing.endUnix, session.endUnix) - max(existing.startUnix, session.startUnix) + 1
+            let shorter = min(existing.endUnix - existing.startUnix + 1, session.durationS)
+            return !(shared > 0 && shorter > 0 && Double(shared) / Double(shorter) >= 0.5)
+        }
+        records.append(entry)
+        records.sort { $0.startUnix < $1.startUnix }
+        if let data = try? JSONEncoder().encode(records) {
+            defaults.set(data, forKey: Self.detectedLabelCorrectionsV2Key)
+        }
     }
 
     func userCorrectedActivityKind(for session: ActivitySession) -> ActivityKind? {
+        let recordsV2 = loadCorrectionsV2()
+        let targetKey = session.effectiveCorrectionKey
+        if let exact = recordsV2.first(where: { $0.sessionKey == targetKey }),
+           let kind = ActivityKind(rawValue: exact.kindRaw) {
+            return kind
+        }
+        let overlapping = recordsV2.compactMap { rec -> (rec: DetectedActivityCorrection, kind: ActivityKind, iou: Double, startDist: Int)? in
+            guard let kind = ActivityKind(rawValue: rec.kindRaw) else { return nil }
+            let shared = min(rec.endUnix, session.endUnix) - max(rec.startUnix, session.startUnix) + 1
+            let shorter = min(rec.endUnix - rec.startUnix + 1, session.durationS)
+            guard shared > 0, shorter > 0, Double(shared) / Double(shorter) >= 0.5 else { return nil }
+            let union = max(rec.endUnix, session.endUnix) - min(rec.startUnix, session.startUnix) + 1
+            let iou = union > 0 ? Double(shared) / Double(union) : 0.0
+            return (rec, kind, iou, abs(rec.startUnix - session.startUnix))
+        }.sorted { lhs, rhs in
+            if abs(lhs.iou - rhs.iou) > 1e-9 { return lhs.iou > rhs.iou }
+            if lhs.startDist != rhs.startDist { return lhs.startDist < rhs.startDist }
+            if abs(lhs.rec.updatedAtUnix - rhs.rec.updatedAtUnix) > 1e-9 { return lhs.rec.updatedAtUnix > rhs.rec.updatedAtUnix }
+            return lhs.rec.sessionKey < rhs.rec.sessionKey
+        }
+        if let best = overlapping.first {
+            return best.kind
+        }
+
+        // Deterministic fallback over legacy v1 overrides without arbitrary Dictionary order or cross-session leakage.
         let map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
         if let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
             return exact
         }
-        // Preserve user labels across minor <= 60s retrospective boundary refinements
+        let knownOtherStarts = Set(
+            activities.detectedActivities()
+                .filter { !ActivityStore.overlaps($0, session) }
+                .map(\.startUnix)
+        )
+        var legacyCands: [(ts: Int, dist: Int, kind: ActivityKind)] = []
         for (key, value) in map where key.hasPrefix("band-") {
-            if let ts = Int(key.dropFirst("band-".count)), abs(ts - session.startUnix) <= 60,
-               let kind = ActivityKind(rawValue: value) {
-                return kind
+            guard let ts = Int(key.dropFirst("band-".count)),
+                  abs(ts - session.startUnix) <= 60,
+                  !knownOtherStarts.contains(ts),
+                  ts <= session.endUnix,
+                  let kind = ActivityKind(rawValue: value) else {
+                continue
             }
+            legacyCands.append((ts, abs(ts - session.startUnix), kind))
         }
-        return nil
+        guard let minDist = legacyCands.map(\.dist).min() else { return nil }
+        let nearest = legacyCands.filter { $0.dist == minDist }
+        let distinctKinds = Set(nearest.map { $0.kind.rawValue })
+        return distinctKinds.count == 1 ? nearest.first?.kind : nil
     }
 
     private func syncContinuousDetectedActivities() {
-        let candidates = (band.persistedContinuousWorkouts + (band.continuousActivityReport?.continuousSessions ?? []))
-            .compactMap(Self.userFacingActivitySession(from:))
-        guard !candidates.isEmpty else { return }
+        let combined = Self.deduplicateContinuousCandidates(
+            (band.persistedContinuousWorkouts + (band.continuousActivityReport?.continuousSessions ?? []))
+                .compactMap(Self.userFacingActivitySession(from:))
+        )
+        guard !combined.isEmpty else { return }
         detectedGeneration += 1
         let generation = detectedGeneration
         let activityStore = activities
         let baselineSessions = band.summary?.activities ?? []
         activityQueue.async { [weak self] in
             let deletedStarts = Set(activityStore.deletedDetectedStartTimes())
-            let nonOverlapping = candidates.filter { cand in
+            let eligible = combined.filter { cand in
                 let wasDeleted = activityStore.isDetectedDeleted(cand) || deletedStarts.contains { abs($0 - cand.startUnix) <= 60 }
-                return !wasDeleted && !baselineSessions.contains { ActivityStore.overlaps($0, cand) }
+                guard !wasDeleted else { return false }
+                let overlapsLowerOrAbsentBaseline = baselineSessions.filter { ActivityStore.overlaps($0, cand) }
+                return overlapsLowerOrAbsentBaseline.allSatisfy { cand.effectiveProvenanceRank > $0.effectiveProvenanceRank }
             }
-            if !nonOverlapping.isEmpty {
-                activityStore.mergeDetected(nonOverlapping)
+            if !eligible.isEmpty {
+                activityStore.mergeDetected(eligible)
             }
             let merged = activityStore.detectedActivities()
             DispatchQueue.main.async { [weak self] in
@@ -444,6 +532,23 @@ final class AppStore: ObservableObject {
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
             }
         }
+    }
+
+    static func deduplicateContinuousCandidates(_ sessions: [ActivitySession]) -> [ActivitySession] {
+        var out: [ActivitySession] = []
+        for cand in sessions {
+            if let idx = out.firstIndex(where: { ActivityStore.overlaps($0, cand) || (abs($0.startUnix - cand.startUnix) <= 60 && $0.endUnix == cand.endUnix) }) {
+                let prev = out[idx]
+                let rCand = cand.effectiveProvenanceRank
+                let rPrev = prev.effectiveProvenanceRank
+                if rCand > rPrev || (rCand == rPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && (cand.confidence ?? 0.0) > (prev.confidence ?? 0.0)))) {
+                    out[idx] = cand
+                }
+            } else {
+                out.append(cand)
+            }
+        }
+        return out
     }
 
     /// A drain can report the same session twice; the store merges overlaps,
