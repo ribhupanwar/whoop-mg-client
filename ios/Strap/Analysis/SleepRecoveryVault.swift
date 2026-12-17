@@ -7,9 +7,10 @@ enum SleepRecoveryVault {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("sleep-recovery", isDirectory: true)
     }
-    static let keys: Set<String> = ["strap.capture.summary.v1", "strap.sleep.analysis.v1", "strap.days.v1"]
+    static let keys: Set<String> = BandMetricsStorage.legacyKeys
+    private static let retainedEvidenceKeys = keys.union(["strap.live.rr.samples.v1"])
     static func preserve(_ data: Data, key: String, directory: URL = directory) throws {
-        guard keys.contains(key) else { return }
+        guard retainedEvidenceKeys.contains(key) else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(key + "-" + PersistenceDiagnostics.digest(data) + ".json")
         if !FileManager.default.fileExists(atPath: url.path) {
@@ -22,21 +23,31 @@ enum SleepRecoveryVault {
         var id: String { provenance + ":\(session.sourceStartUnix):\(session.startUnix):\(session.endUnix)" }
     }
     static func candidates(defaults: UserDefaults = .standard, directory: URL = directory) throws -> [Candidate] {
-        var sources: [(String, Data)] = []
-        if let data = defaults.data(forKey: "strap.capture.summary.v1") {
-            sources.append(("Saved capture summary", data))
+        // Decode one checkpoint at a time. Keep only recoverable sleep sessions,
+        // not the original Data or complete decoded capture summaries for the entire vault.
+        var result: [Candidate] = []
+        func appendCandidates(_ data: Data, provenance: String) {
+            guard let summary = try? JSONDecoder().decode(CaptureSummary.self, from: data) else { return }
+            for session in summary.sleepSessions ?? [] where session.endUnix > session.startUnix {
+                result.append(Candidate(session: session, provenance: provenance))
+            }
+        }
+        autoreleasepool {
+            if let stored = try? BandMetricsStorage.savedSummary(support: directory.deletingLastPathComponent()) {
+                appendCandidates(stored, provenance: "Saved capture summary")
+            } else if let data = defaults.data(forKey: "strap.capture.summary.v1") {
+                appendCandidates(data, provenance: "Saved capture summary")
+            }
         }
         if FileManager.default.fileExists(atPath: directory.path) {
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 where url.lastPathComponent.hasPrefix("strap.capture.summary.v1-") {
-                sources.append((url.lastPathComponent, try Data(contentsOf: url)))
+                try autoreleasepool {
+                    let data = try Data(contentsOf: url)
+                    appendCandidates(data, provenance: url.lastPathComponent)
+                }
             }
         }
-        return sources.flatMap { source -> [Candidate] in
-            guard let summary = try? JSONDecoder().decode(CaptureSummary.self, from: source.1) else { return [] }
-            return (summary.sleepSessions ?? []).filter { $0.endUnix > $0.startUnix }.map {
-                Candidate(session: $0, provenance: source.0)
-            }
-        }.sorted { $0.session.endUnix > $1.session.endUnix }
+        return result.sorted { $0.session.endUnix > $1.session.endUnix }
     }
 }

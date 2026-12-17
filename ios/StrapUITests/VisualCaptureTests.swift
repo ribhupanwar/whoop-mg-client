@@ -467,7 +467,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(start.waitForExistence(timeout: 12))
         let history = app.buttons["running.history"]
         XCTAssertTrue(history.waitForExistence(timeout: 5))
-        XCTAssertTrue(history.isHittable)
+        assertHittable(history, "Activity history must be reachable on prestart")
         XCTAssertGreaterThanOrEqual(history.frame.width, 44)
         XCTAssertGreaterThanOrEqual(history.frame.height, 44)
         XCTAssertEqual(app.buttons.matching(identifier: "running.history").count, 1)
