@@ -313,4 +313,93 @@ final class CaptureWriterTests: XCTestCase {
         wait(for: [checkpoint], timeout: 10)
         writer.close()
     }
+
+    func testCheckpointMetadataIsCapturedAtDurableFenceNotAfterLaterWrites() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact))
+        writer.chunk(Data([1]), uuid: "test")
+        let firstSize = Int64(CaptureRecord.fileHeader.count + 20 + "test".utf8.count + 1)
+        let checkpoint = expectation(description: "Durable prefix metadata")
+        writer.flushCheckpointToDisk { metadata in
+            XCTAssertEqual(metadata?.url, writer.url)
+            XCTAssertEqual(metadata?.size, firstSize)
+            XCTAssertGreaterThan(metadata?.modified ?? 0, 0)
+            checkpoint.fulfill()
+        }
+        writer.chunk(Data([2]), uuid: "test")
+        let second = expectation(description: "Subsequent bytes durable separately")
+        writer.flushToDisk { saved in
+            XCTAssertTrue(saved)
+            XCTAssertEqual((try? Data(contentsOf: writer.url).count), Int(firstSize) + 25)
+            second.fulfill()
+        }
+        wait(for: [checkpoint, second], timeout: 10, enforceOrder: true)
+        writer.close()
+    }
+
+    func testFailedWriteSyncOrStatNeverPublishesCheckpointOnClose() throws {
+        for fault in ["write", "synchronize", "attributes", "malformed attributes"] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var operations = CaptureWriter.DiskOperations()
+            switch fault {
+            case "write":
+                operations.write = { _, _ in throw CocoaError(.fileWriteUnknown) }
+            case "synchronize":
+                operations.synchronize = { _ in throw CocoaError(.fileWriteUnknown) }
+            case "attributes":
+                operations.attributes = { _ in throw CocoaError(.fileReadUnknown) }
+            default:
+                operations.attributes = { _ in [.size: NSNumber(value: 8)] }
+            }
+            let writer = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact,
+                                                     diskOperations: operations))
+            writer.chunk(Data([1]), uuid: "test")
+            let rejected = expectation(description: "Failed checkpoint fence: \(fault)")
+            writer.flushCheckpointToDisk { metadata in
+                XCTAssertNil(metadata, fault)
+                rejected.fulfill()
+            }
+            wait(for: [rejected], timeout: 10)
+            // The next flush is a deterministic queue fence after close.
+            // Any erroneous success callback must run before this fence.
+            writer.close { _, _, _ in XCTFail("False durable checkpoint: \(fault)") }
+            let settled = expectation(description: "Close settled: \(fault)")
+            writer.flushToDisk { saved in
+                XCTAssertFalse(saved, fault)
+                settled.fulfill()
+            }
+            wait(for: [settled], timeout: 10)
+
+            // Independently inject the same failure into the final close itself,
+            // without a prior failed flush.
+            let closing = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact,
+                                                       diskOperations: operations))
+            closing.chunk(Data([2]), uuid: "test")
+            closing.close { _, _, _ in XCTFail("False final-close checkpoint: \(fault)") }
+            let closeFence = expectation(description: "Direct close settled: \(fault)")
+            closing.flushToDisk { saved in
+                XCTAssertFalse(saved, fault)
+                closeFence.fulfill()
+            }
+            wait(for: [closeFence], timeout: 10)
+        }
+    }
+
+    func testSuccessfulClosePublishesPositiveDurableMetadata() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact))
+        writer.chunk(Data([1]), uuid: "test")
+        let closed = expectation(description: "Durable close checkpoint")
+        writer.close { url, size, modified in
+            XCTAssertEqual(url, writer.url)
+            XCTAssertEqual(size, Int64(CaptureRecord.fileHeader.count + 25))
+            XCTAssertGreaterThan(modified, 0)
+            closed.fulfill()
+        }
+        wait(for: [closed], timeout: 10)
+    }
+
 }

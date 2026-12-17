@@ -259,13 +259,17 @@ struct Baseline: Codable, Equatable {
     let days: Int
 
     static func fromDaily(lnRMSSD: [Double], rhr: [Double]) -> Baseline? {
-        guard lnRMSSD.count >= 2, rhr.count >= 2,
-              let hrvSD = Stats.sampleStdev(lnRMSSD),
-              let rhrSD = Stats.sampleStdev(rhr) else { return nil }
+        guard lnRMSSD.count >= 2, rhr.count >= 2 else { return nil }
+        var hrvMoments = RunningMoments()
+        var rhrMoments = RunningMoments()
+        for value in lnRMSSD { hrvMoments.add(value) }
+        for value in rhr { rhrMoments.add(value) }
+        guard let hMean = hrvMoments.mean, let hrvSD = hrvMoments.sampleSD,
+              let rMean = rhrMoments.mean, let rhrSD = rhrMoments.sampleSD else { return nil }
         return Baseline(
-            lnRMSSDMean: Stats.mean(lnRMSSD),
+            lnRMSSDMean: hMean,
             lnRMSSDSD: hrvSD,
-            rhrMean: Stats.mean(rhr),
+            rhrMean: rMean,
             rhrSD: rhrSD,
             days: min(lnRMSSD.count, rhr.count)
         )
@@ -405,8 +409,15 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var restingHRWindowSeconds: Int? = nil
     var respiratoryWindows: Int? = nil
     /// Exact-night estimator explanation when respiratory rate is unavailable.
-    /// Optional for legacy snapshots; never changes metric qualification.
+    /// Optional for legacy snapshots.
     var respiratoryReason: String? = nil
+
+    var qualifiedRespiratoryRate: Double? {
+        guard respiratoryReason == nil, (respiratoryWindows ?? 0) > 0,
+              let respiratoryRate, respiratoryRate.isFinite,
+              (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains(respiratoryRate) else { return nil }
+        return respiratoryRate
+    }
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil

@@ -101,6 +101,26 @@ def parse_frame(frame: bytes, profile: BandProfile = GEN5_PROFILE) -> bytes | No
     return inner
 
 
+@dataclass(frozen=True)
+class ReassembledFrame:
+    """CRC-valid inner plus the original Gen5 direction marker.
+
+    The marker is transport evidence, not device authentication. Gen4 has no
+    direction field; unknown markers are retained for forensic compatibility.
+    """
+
+    inner: bytes
+    direction_marker: bytes | None
+
+    @property
+    def wire_direction(self) -> str:
+        if self.direction_marker == INBOUND_MARKER:
+            return "inbound"
+        if self.direction_marker == OUTBOUND_MARKER:
+            return "outbound"
+        return "not_applicable" if self.direction_marker is None else "unknown"
+
+
 class FrameReassembler:
     """Accumulates BLE notification chunks and yields complete frames.
 
@@ -115,10 +135,30 @@ class FrameReassembler:
         self.dropped_bytes = 0
         self.bad_frames = 0
         self.unsupported_format_headers = 0
+        self.quarantined_format2_frames = 0
+        self.quarantined_format2_bytes = 0
+        self.format2_partial_timeouts = 0
+        self._format2_started_at: float | None = None
 
-    def feed(self, chunk: bytes) -> list[bytes]:
+    def feed(self, chunk: bytes, *, now: float | None = None) -> list[bytes]:
+        """Compatibility API; retain existing payload and acceptance semantics."""
+        return [frame.inner for frame in self.feed_with_metadata(chunk, now=now)]
+
+    def feed_with_metadata(self, chunk: bytes, *, now: float | None = None) -> list[ReassembledFrame]:
+        """Preserve CRC-checked direction; apply the same quarantine in both APIs."""
+        # The live caller supplies monotonic time. Offline replay may omit it
+        # to remain deterministic and retain an incomplete tail as pending.
+        # Match the native timeout for a recognized but stalled AA02 envelope.
+        if (now is not None and self._format2_started_at is not None
+                and now - self._format2_started_at >= 12.0):
+            self.dropped_bytes += len(self._buffer)
+            self.bad_frames += 1
+            self.unsupported_format_headers += 1
+            self.format2_partial_timeouts += 1
+            self._buffer.clear()
+            self._format2_started_at = None
         self._buffer.extend(chunk)
-        frames: list[bytes] = []
+        frames: list[ReassembledFrame] = []
         while True:
             if len(self._buffer) < self.profile.header_len:
                 break
@@ -127,10 +167,35 @@ class FrameReassembler:
                 del self._buffer[0]
                 self.dropped_bytes += 1
                 continue
+            # A complete inbound AA02 envelope uses the same bounded length
+            # and both checksums as AA01 (firmware writer at file 0x4a558).
+            # Quarantine it atomically; its opaque body can contain AA01-like
+            # byte sequences that must never reach history or command routes.
+            if (self.profile.name == "gen5" and self._buffer[1] == 0x02
+                    and self._buffer[4:6] == INBOUND_MARKER
+                    and self.profile.header_valid(self._buffer)):
+                declared = self.profile.declared_len(self._buffer)
+                if self.profile.valid_declared_len(declared):
+                    total = self.profile.total_len(declared)
+                    if len(self._buffer) < total:
+                        if self._format2_started_at is None:
+                            self._format2_started_at = now
+                        break
+                    self._format2_started_at = None
+                    body = self._buffer[self.profile.header_len:total - 4]
+                    stored = int.from_bytes(self._buffer[total - 4:total], "little")
+                    if crc32(body) == stored:
+                        del self._buffer[:total]
+                        self.unsupported_format_headers += 1
+                        self.quarantined_format2_frames += 1
+                        self.quarantined_format2_bytes += total
+                        self.dropped_bytes += total
+                        self.bad_frames += 1
+                        continue
+                    # The CRC failed: do not trust the advertised boundary.
             if self.profile.name == "gen5" and self._buffer[1] != 0x01:
-                # Unknown formats do not establish format-1 length semantics.
-                # Reject the header before an arbitrary declared size can hold
-                # later valid frames. Preserve the observation for diagnostics.
+                # Other unknown formats (or an invalid AA02 candidate) do
+                # not establish trustworthy length semantics. Resync as before.
                 if self.profile.header_valid(self._buffer):
                     self.unsupported_format_headers += 1
                 del self._buffer[0]
@@ -158,7 +223,8 @@ class FrameReassembler:
                 self.bad_frames += 1
                 continue
             del self._buffer[:total]
-            frames.append(inner)
+            marker = candidate[4:6] if self.profile.name == "gen5" else None
+            frames.append(ReassembledFrame(inner, marker))
         return frames
 
     @property

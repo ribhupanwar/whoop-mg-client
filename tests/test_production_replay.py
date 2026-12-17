@@ -279,5 +279,237 @@ class ProductionReplayTests(unittest.TestCase):
             self.assertGreater(res_attr["peak_rss_mib"], 0)
 
 
+    def test_v20_quality_reports_declared_samples_without_counting_empty_slots(self):
+        from whoop.records import V20DrainQuality, decode_v20
+
+        inner = bytearray(2128)
+        inner[:2] = b"\x2f\x14"
+        struct.pack_into("<IIH", inner, 3, 1, 1_769_000_000, 0)
+        inner[13] = 4
+        struct.pack_into("<H", inner, 15, 25)
+        # Two detector slots of three declared samples each; other slots empty.
+        start = 17
+        inner[start + 1] = 3
+        struct.pack_into("<H", inner, start + 3, 200)
+        struct.pack_into("<3i", inner, start + 22, -524288, 524288, 1)
+        struct.pack_into("<3i", inner, start + 222, 7, 7, 7)
+        record = decode_v20(bytes(inner))
+        self.assertIsNotNone(record)
+        quality = V20DrainQuality()
+        self.assertIsNone(quality.valid_sample_fraction)
+        quality.record(record)
+        expected = {
+            "frames": 1, "declared_samples": 6, "valid_samples": 5,
+            "invalid_samples": 1, "valid_sample_fraction": 5 / 6,
+            "saturated_samples": 1, "empty_detector_slots": 8,
+            "flatline_slots": 1, "dark_active_blocks": 0,
+        }
+        self.assertEqual(quality.diagnostic_summary(), expected)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            with closing(sqlite3.connect(str(archive))) as conn:
+                conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+                conn.executescript(SCHEMA_SQL)
+                conn.commit()
+            caps = root / "captures"
+            caps.mkdir()
+            _write_jsonl(caps / "v20.jsonl", [bytes(inner)])
+            strict = run_replay(archive, root / "strict.sqlite", [caps])
+            self.assertIsNone(strict["v20_optical_container_quality"])
+            attributed = run_replay(archive, root / "attributed.sqlite", [caps],
+                                    attributed_source="BAND-TEST")
+            self.assertEqual(attributed["v20_optical_container_quality"], expected)
+            self.assertEqual(attributed["per_revision"]["20"]["hydrated_and_decodable"], 1)
+
+
+    def test_r16_verified_length_and_attributed_replay(self):
+        def r16(packet_type, count, leads, sequence):
+            frame = bytearray(1572)
+            frame[:2] = bytes((packet_type, 16))
+            struct.pack_into("<IIH", frame, 3, sequence, 1_769_000_000 + sequence, 0)
+            struct.pack_into("<H", frame, 21, 0xFFFF)
+            struct.pack_into("<H", frame, 24, count)
+            frame[1526] = leads
+            return frame
+
+        for packet_type in (0x2B, 0x2F):
+            frame = r16(packet_type, 500, 11, 1)
+            self.assertEqual(validate_revision_frame(bytes(frame)), (True, None))
+            self.assertEqual(validate_revision_frame(bytes(frame[:-1])),
+                             (False, "r16_invalid_structure"))
+            self.assertEqual(validate_revision_frame(bytes(frame) + b"\x00" * 4),
+                             (False, "r16_invalid_structure"))
+            frame[-1] = 1
+            self.assertEqual(validate_revision_frame(bytes(frame)),
+                             (False, "r16_invalid_structure"))
+            self.assertFalse(validate_revision_frame(bytes(r16(packet_type, 501, 11, 2)))[0])
+            self.assertFalse(validate_revision_frame(bytes(r16(packet_type, 500, 12, 2)))[0])
+            missing_epoch = r16(packet_type, 500, 11, 1)
+            struct.pack_into("<I", missing_epoch, 7, 0)
+            self.assertEqual(validate_revision_frame(bytes(missing_epoch)), (False, "r16_zero_timestamp"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            with closing(sqlite3.connect(str(archive))) as conn:
+                conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+                conn.executescript(SCHEMA_SQL)
+                conn.commit()
+            caps = root / "captures"
+            caps.mkdir()
+            raw = [
+                bytes(r16(0x2B, 500, 11, 1)),
+                bytes(r16(0x2F, 496, 10, 2)),
+                bytes(r16(0x2B, 0, 0, 3)),
+            ]
+            _write_jsonl(caps / "ecg.jsonl", raw)
+            strict = run_replay(archive, root / "strict.sqlite", [caps])
+            self.assertIsNone(strict["r16_archive_decode"])
+            report = run_replay(archive, root / "attr.sqlite", [caps],
+                                attributed_source="BAND-TEST")
+            self.assertEqual(report["per_revision"]["16"]["newly_persisted"], 3)
+            self.assertEqual(report["per_revision"]["16"]["hydrated_and_decodable"], 3)
+            self.assertEqual(report["r16_archive_decode"], {
+                "frames": 3, "frames_with_waveform_samples": 2,
+                "declared_samples": 996, "declared_lead_pairs": 21,
+                "variability_unavailable_frames": 3,
+            })
+            with closing(sqlite3.connect(str(archive))) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM revision_evidence").fetchone()[0], 0)
+
+    def test_v26_full_approximation_does_not_expose_poisoned_suffix(self):
+        from whoop.records import decode_v26
+        from whoop.research_optical_coverage import V26WireCoverage
+
+        # Synthetic 25 Hz frame: first delta lands on the ADC rail, the
+        # second delta is itself an int16 rail. The next 23 approximate
+        # samples are outside the signed-20-bit range.
+        inner = bytearray(76)
+        inner[:3] = b"\x2f\x1a\x80"
+        struct.pack_into("<IIH", inner, 3, 1, 1_769_000_000, 0)
+        struct.pack_into("<Ihh", inner, 15, 524280, 7, 32767)
+        wave = decode_v26(bytes(inner))
+        self.assertIsNotNone(wave)
+        self.assertEqual(wave.samples, [524280, 524287])
+        quality = V26WireCoverage()
+        quality.record(bytes(inner), wave)
+        self.assertEqual(quality.summary(), {
+            "frames": 1, "declared_samples": 25, "retained_prefix_samples": 2,
+            "ambiguous_frames": 1, "ambiguous_suffix_samples": 23,
+            "approximate_out_of_range_codes": 23, "approximate_adc_rail_codes": 1,
+            "rates_hz": {25: 1},
+            # The retained prefix must never qualify an ambiguous/railed frame.
+            "qualification_comparison": {
+                "legacy_structural_gate_frames": 0,
+                "previous_combined_gate_frames": 0,
+                "structural_qualified_frames": 0,
+                "morphology_eligible_frames": 0,
+                "morphology_only_excluded_frames": 0,
+                "raw_morphology_codes": {0: 1},
+                "structural_by_raw_morphology": {},
+                "structural_rejections_nonexclusive": {
+                    "adc_rail": 1, "ambiguous_delta": 1, "out_of_range": 1,
+                },
+            },
+        })
+        self.assertEqual(wave.samples, [524280, 524287])
+        self.assertTrue(wave.saturated)
+
+        # Invalid anchor shape is durably retained by existing structural
+        # policy, but must not be counted as a reconstructed waveform.
+        invalid = bytearray(inner)
+        struct.pack_into("<I", invalid, 3, 2)
+        struct.pack_into("<I", invalid, 15, 0x00100001)
+        self.assertIsNone(decode_v26(bytes(invalid)))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            with closing(sqlite3.connect(str(archive))) as conn:
+                conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+                conn.executescript(SCHEMA_SQL)
+                conn.commit()
+            caps = root / "captures"
+            caps.mkdir()
+            _write_jsonl(caps / "optical.jsonl", [bytes(inner), bytes(invalid)])
+            strict = run_replay(archive, root / "strict.sqlite", [caps])
+            self.assertIsNone(strict["v26_wire_reconstruction"])
+            report = run_replay(archive, root / "attr.sqlite", [caps],
+                                attributed_source="BAND-TEST")
+            self.assertEqual(report["per_revision"]["26"]["newly_persisted"], 2)
+            self.assertEqual(report["per_revision"]["26"]["hydrated_and_decodable"], 1)
+            self.assertEqual(report["v26_wire_reconstruction"],
+                             {**quality.summary(), "decode_rejected_frames": 1})
+
+    def test_v22_reference_layout_coverage_never_promotes_opaque_frames(self):
+        from whoop.records import decode_v22
+        from whoop.research_optical_coverage import V22LayoutCoverage
+
+        def r22(tag, subversion, channel, sequence):
+            inner = bytearray(176)
+            inner[:2] = b"\x2f\x16"
+            struct.pack_into("<IIH", inner, 3, sequence, 1_769_000_000, 0)
+            inner[13:15] = bytes((tag, subversion))
+            inner[133] = channel
+            return inner
+
+        tag3 = r22(3, 0, 0, 1)
+        struct.pack_into("<h", tag3, 19, -32768)
+        struct.pack_into("<h", tag3, 71, 32767)
+        known9 = r22(9, 0, 5, 2)
+        struct.pack_into("<h", known9, 27, 32767)
+        known6 = r22(6, 0, 0, 6)
+        known6[173] = 0xAB  # retain unexpected high byte, do not reject
+        frames = [tag3, known9, r22(8, 0, 0, 3),
+                  r22(3, 1, 0, 4), r22(9, 0, 6, 5), known6]
+        coverage = V22LayoutCoverage()
+        for frame in frames:
+            record = decode_v22(bytes(frame))
+            self.assertIsNotNone(record)
+            coverage.record(record)
+            self.assertEqual(record.raw_body, bytes(frame[13:]))
+        self.assertEqual(coverage.summary(), {
+            "frames": 6, "known_layout_frames": 3, "opaque_frames": 3,
+            "known_tags": {3: 1, 6: 1, 9: 1},
+            "opaque_reasons": {"unsupported_queued_channel": 1,
+                               "unsupported_subversion": 1, "unsupported_tag": 1},
+            "ambiguous_optical_windows": 3,
+            "tag6_raw_layout": {
+                "frames": 1, "raw_axis_samples": 75,
+                "suffix_high_byte_nonzero_frames": 1,
+            },
+            "tag3_firmware_layout_candidate": {
+                "frames": 1, "writer_candidate_samples": 48,
+                "unwritten_nonzero_words": 0, "unwritten_rail_words": 0,
+            },
+            # Only tag 3/subversion 0 matches the pinned reference writer;
+            # both synthetic windows rail at their first written delta.
+            "reference_writer_optical_coverage": {
+                "reference_firmware": "50.41.1.0",
+                "capture_firmware_equivalence_verified": False,
+                "by_tag": {3: {
+                    "observations": 1, "written_positions": 48,
+                    "unambiguous_prefix_positions": 2, "ambiguous_windows": 2,
+                    "status_code_counts": {0: 1},
+                }},
+            },
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "orig.sqlite"
+            with closing(sqlite3.connect(str(archive))) as conn:
+                conn.execute("CREATE TABLE history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+                conn.executescript(SCHEMA_SQL)
+                conn.commit()
+            caps = root / "captures"
+            caps.mkdir()
+            _write_jsonl(caps / "r22.jsonl", [bytes(frame) for frame in frames])
+            report = run_replay(archive, root / "attr.sqlite", [caps],
+                                attributed_source="BAND-TEST")
+            self.assertEqual(report["per_revision"]["22"]["newly_persisted"], 6)
+            self.assertEqual(report["v22_reference_layout_coverage"], coverage.summary())
+
+
 if __name__ == "__main__":
     unittest.main()

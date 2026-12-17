@@ -16,7 +16,11 @@ final class AppStore: ObservableObject {
     }
     // Explicit in-memory comparison reference, never used as a metric input.
     @Published var whoopComparison: WhoopComparisonSnapshot?
-    @Published private(set) var whoopImportedDays: [String: WhoopImportedDay] = [:]
+    private var importedDaysPresentationRevision: UInt64 = 0
+    private let dashboardHistoryMemoizer = DashboardHistoryMemoizer()
+    @Published private(set) var whoopImportedDays: [String: WhoopImportedDay] = [:] {
+        didSet { importedDaysPresentationRevision &+= 1 }
+    }
     @Published private(set) var whoopImportReadError: String?
     @Published private(set) var journalEntries: [String: JournalEntry] = [:]
     @Published private(set) var activityWriteError: String?
@@ -44,6 +48,7 @@ final class AppStore: ObservableObject {
     private var monitorCancellable: AnyCancellable?
     private var healthWidgetCancellable: AnyCancellable?
     private var batteryNoticeCancellable: AnyCancellable?
+    private var healthNightlyExportCancellable: AnyCancellable?
     private var workoutCoordinator: WorkoutLiveActivityCoordinator?
     private var recordedRunRelayCancellable: AnyCancellable?
     private let healthWidgetCoalescer = WidgetReloadCoalescer(minimumInterval: 60)
@@ -173,7 +178,17 @@ final class AppStore: ObservableObject {
         batteryNoticeCancellable = band.$batteryPercent.dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] fresh in
-                guard let self, let fresh, self.band.isConnected,
+                guard let self else { return }
+                if !self.isPreview, let observedAt = self.band.batteryObservedAt {
+                    let deviceID = self.band.preferredBandID ?? self.band.serialNumber ?? "default-band"
+                    BatteryIntelligenceStore.shared.record(
+                        percent: fresh,
+                        isCharging: self.band.isCharging,
+                        observedAt: observedAt,
+                        deviceID: deviceID
+                    )
+                }
+                guard let fresh, self.band.isConnected,
                       !self.band.isCharging, LocalWellnessNotice.lowBattery(fresh), !self.isPreview else { return }
                 let observed = Date()
                 Task { @MainActor [weak self] in
@@ -221,6 +236,18 @@ final class AppStore: ObservableObject {
                 await self?.activateHealthKit(exportBacklog: true)
             }
         }
+        healthNightlyExportCancellable = Publishers.CombineLatest(band.$days, band.$summary)
+            .dropFirst()
+            .debounce(for: .seconds(5), scheduler: RunLoop.main)
+            .sink { [weak self] days, summary in
+                guard let self, !self.isPreview, self.settings.healthKitEnabled, self.health.state.isOn,
+                      !self.band.isAnalyzingHistory else { return }
+                let sessions = summary?.sleepSessions ?? []
+                Task { [weak self] in
+                    await self?.health.exportNightlyMetrics(days: days, sessions: sessions)
+                }
+            }
+        HabitReminderStore.rescheduleAll()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.workoutCoordinator = WorkoutLiveActivityCoordinator(
@@ -570,12 +597,23 @@ final class AppStore: ObservableObject {
     }
 
     /// Display-only union. It never writes WHOOP fields over band history.
+    private var dashboardHistoryRevision: DashboardHistoryMemoizer.Revision {
+        .init(local: band.daysPresentationRevision, imported: importedDaysPresentationRevision)
+    }
+
     var historyDays: [DayMetrics] {
-        var result = Dictionary(band.days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
-        for (key, imported) in whoopImportedDays {
-            result[key] = imported.fillingDisplayGaps(in: result[key])
+        dashboardHistoryMemoizer.days(revision: dashboardHistoryRevision, local: band.days, imported: whoopImportedDays)
+    }
+
+    /// Today's and the latest-night values remain live and are never memoized.
+    func historicalDashboardRecovery(on date: Date, key: String, calendar: Calendar) -> Double? {
+        dashboardHistoryMemoizer.recovery(revision: dashboardHistoryRevision,
+            sleepNeedHours: settings.sleepNeedHours, calendar: calendar, date: date) {
+            let result = DatedRecovery.evaluate(day: band.days.last { $0.dateKey == key },
+                priorDays: band.days, date: date, sleepNeedHours: settings.sleepNeedHours,
+                calendar: calendar).result
+            return result.score ?? whoopImportedDays[key]?.recovery
         }
-        return result.values.sorted { $0.dateKey < $1.dateKey }
     }
 
     var recordedNights: [RecordedNight] {
@@ -765,6 +803,10 @@ final class AppStore: ObservableObject {
         for record in liveActivities {
             await health.export(live: record)
         }
+        await health.exportNightlyMetrics(
+            days: band.days,
+            sessions: band.summary?.sleepSessions ?? []
+        )
     }
 
     func manualActivities(on dateKey: String) -> [ManualActivity] {

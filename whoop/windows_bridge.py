@@ -49,6 +49,7 @@ from .constants import (
 from .data_range import DataRangeResponse, decode_data_range_response
 from .framing import GEN5_PROFILE, FrameReassembler, build_frame, pad_inner, parse_frame
 from .gatt import BATTERY_SERVICE, DEVICE_INFO_SERVICE, GEN5, HEART_RATE_SERVICE
+from .r22_reference_policy import interpret_reference_r22_policy
 from .packets import decode_puffin_event
 from .records import (
     MAX_RR_MS,
@@ -521,7 +522,9 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
         if decoded_triple != expected:
             mismatches += 1
 
-    gyro_rail_samples = 0
+    gyro_any_rail_samples = 0
+    gyro_negative_rail_samples = 0
+    gyro_positive_rail_samples = 0
     for idx, decoded_triple in enumerate(imu.gyro_dps):
         raw_axes = [
             struct.unpack_from(
@@ -529,8 +532,12 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
             )[0]
             for axis in range(3)
         ]
-        if any(val == -32768 for val in raw_axes):
-            gyro_rail_samples += 1
+        if any(val in (-32768, 32767) for val in raw_axes):
+            gyro_any_rail_samples += 1
+        if -32768 in raw_axes:
+            gyro_negative_rail_samples += 1
+        if 32767 in raw_axes:
+            gyro_positive_rail_samples += 1
         expected = tuple(round(val * V21_GYRO_DPS_PER_LSB, 2) for val in raw_axes)
         if decoded_triple != expected:
             mismatches += 1
@@ -554,7 +561,12 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
     )
     return {
         "raw_verify_mismatches": mismatches,
-        "gyro_rail_samples": gyro_rail_samples,
+        # Keep the legacy startup-negative vector counter stable.
+        "gyro_rail_samples": gyro_negative_rail_samples,
+        "gyro_any_rail_samples": gyro_any_rail_samples,
+        "gyro_negative_rail_samples": gyro_negative_rail_samples,
+        "gyro_positive_rail_samples": gyro_positive_rail_samples,
+        "accel_rail_sample_count": imu.accel_rail_sample_count,
         "accel_mag_min_g": min(mags) if mags else None,
         "accel_mag_max_g": max(mags) if mags else None,
         "raw_a0": raw_a0,
@@ -706,6 +718,9 @@ class BridgeState:
     reassembled_frames_by_char: Counter[str] = field(default_factory=Counter)
     reassembly_dropped_bytes_by_char: Counter[str] = field(default_factory=Counter)
     reassembly_bad_frames_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_quarantined_format2_frames_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_quarantined_format2_bytes_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_format2_partial_timeouts_by_char: Counter[str] = field(default_factory=Counter)
     parsed_packet_types: Counter[str] = field(default_factory=Counter)
     parsed_historical_versions: Counter[int] = field(default_factory=Counter)
     parsed_payload_lengths: Counter[int] = field(default_factory=Counter)
@@ -742,7 +757,9 @@ class BridgeState:
     imu_type43_legacy_partial_frames: int = 0
     imu_type43_samples: int = 0
     imu_type43_gyro_samples: int = 0
-    imu_type43_gyro_rail_samples: int = 0
+    imu_type43_gyro_rail_samples: int = 0  # legacy negative-rail count
+    imu_type43_gyro_any_rail_samples: int = 0
+    imu_type43_gyro_positive_rail_samples: int = 0
     imu_type43_raw_verify_mismatches: int = 0
     imu_type43_accel_mag_min_g: float | None = None
     imu_type43_accel_mag_max_g: float | None = None
@@ -847,7 +864,13 @@ class BridgeState:
         reasm = self.reassemblers.setdefault(uuid_lower, FrameReassembler(GEN5_PROFILE))
         before_drop = reasm.dropped_bytes
         before_bad = reasm.bad_frames
-        frames = reasm.feed(data)
+        before_quarantine = reasm.quarantined_format2_frames
+        before_quarantine_bytes = reasm.quarantined_format2_bytes
+        before_timeout = reasm.format2_partial_timeouts
+        frames = reasm.feed(data, now=t)
+        self.reassembly_quarantined_format2_frames_by_char[char_key] += reasm.quarantined_format2_frames - before_quarantine
+        self.reassembly_quarantined_format2_bytes_by_char[char_key] += reasm.quarantined_format2_bytes - before_quarantine_bytes
+        self.reassembly_format2_partial_timeouts_by_char[char_key] += reasm.format2_partial_timeouts - before_timeout
         self.reassembly_dropped_bytes_by_char[char_key] += reasm.dropped_bytes - before_drop
         self.reassembly_bad_frames_by_char[char_key] += reasm.bad_frames - before_bad
         self.reassembled_frames_by_char[char_key] += len(frames)
@@ -1036,6 +1059,8 @@ class BridgeState:
                 raw_check = verify_v21_raw_bytes(inner, imu)
                 self.imu_type43_raw_verify_mismatches += raw_check["raw_verify_mismatches"]
                 self.imu_type43_gyro_rail_samples += raw_check["gyro_rail_samples"]
+                self.imu_type43_gyro_any_rail_samples += raw_check["gyro_any_rail_samples"]
+                self.imu_type43_gyro_positive_rail_samples += raw_check["gyro_positive_rail_samples"]
                 mag_min = raw_check["accel_mag_min_g"]
                 mag_max = raw_check["accel_mag_max_g"]
                 if mag_min is not None:
@@ -1232,6 +1257,9 @@ class BridgeState:
             "reassembled_frames_by_char": dict(self.reassembled_frames_by_char),
             "reassembly_dropped_bytes_by_char": dict(self.reassembly_dropped_bytes_by_char),
             "reassembly_bad_frames_by_char": dict(self.reassembly_bad_frames_by_char),
+            "reassembly_quarantined_format2_frames_by_char": dict(self.reassembly_quarantined_format2_frames_by_char),
+            "reassembly_quarantined_format2_bytes_by_char": dict(self.reassembly_quarantined_format2_bytes_by_char),
+            "reassembly_format2_partial_timeouts_by_char": dict(self.reassembly_format2_partial_timeouts_by_char),
             "parsed_packet_types": dict(self.parsed_packet_types),
             "parsed_historical_versions": dict(self.parsed_historical_versions),
             "memfault_chunks": self.memfault_chunks,
@@ -1260,6 +1288,8 @@ class BridgeState:
             "imu_type43_samples": self.imu_type43_samples,
             "imu_type43_gyro_samples": self.imu_type43_gyro_samples,
             "imu_type43_gyro_rail_samples": self.imu_type43_gyro_rail_samples,
+            "imu_type43_gyro_any_rail_samples": self.imu_type43_gyro_any_rail_samples,
+            "imu_type43_gyro_positive_rail_samples": self.imu_type43_gyro_positive_rail_samples,
             "imu_type43_raw_verify_mismatches": self.imu_type43_raw_verify_mismatches,
             "imu_type43_accel_mag_min_g": self.imu_type43_accel_mag_min_g,
             "imu_type43_accel_mag_max_g": self.imu_type43_accel_mag_max_g,
@@ -1564,6 +1594,7 @@ class WhoopWindowsBridgeSession:
             "reference_firmware": "50.42.1.0",
             "effective_emission_verified": False,
             "readings": readings,
+            "reference_policy": interpret_reference_r22_policy(readings),
         }
         self.state.marker("r22_readback", **report)
         return report
@@ -1697,7 +1728,9 @@ class WhoopWindowsBridgeSession:
                     f"rej43={self.state.imu_type43_rejected_frames} "
                     f"accel_only={self.state.imu_type43_accel_only_frames} "
                     f"(accel={self.state.imu_type43_samples}, gyro={self.state.imu_type43_gyro_samples}, "
-                    f"rail={self.state.imu_type43_gyro_rail_samples}, mismatches={self.state.imu_type43_raw_verify_mismatches}) "
+                    f"negative_rail={self.state.imu_type43_gyro_rail_samples}, "
+                    f"any_rail={self.state.imu_type43_gyro_any_rail_samples}, "
+                    f"mismatches={self.state.imu_type43_raw_verify_mismatches}) "
                     f"type51={self.state.imu_type51_frames} type52={self.state.imu_type52_frames} "
                     f"v21_hist={self.state.imu_v21_hist_frames}"
                 )
