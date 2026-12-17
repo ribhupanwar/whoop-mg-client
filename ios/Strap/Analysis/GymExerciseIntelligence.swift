@@ -1183,12 +1183,29 @@ enum GymExerciseIntelligence {
             Stats.mean(dz.map { $0 * $0 }).squareRoot(),
         ]
         var rawLin: [Double] = []
+        let chunk = max(10, Int((2.0 * sampleRateHz).rounded()))
         if exerciseHint != nil {
-            if stds[0] >= stds[1] && stds[0] >= stds[2] { rawLin = dx }
-            else if stds[1] >= stds[2] { rawLin = dy }
-            else { rawLin = dz }
+            var domK = (stds[0] >= stds[1] && stds[0] >= stds[2]) ? 0 : (stds[1] >= stds[2] ? 1 : 2)
+            var cVars: [[Double]] = [[], [], []]
+            var base = 0
+            while base < n {
+                let end = min(n, base + chunk)
+                if end - base >= max(5, chunk / 2) {
+                    cVars[0].append(Stats.mean((base..<end).map { dx[$0] * dx[$0] }))
+                    cVars[1].append(Stats.mean((base..<end).map { dy[$0] * dy[$0] }))
+                    cVars[2].append(Stats.mean((base..<end).map { dz[$0] * dz[$0] }))
+                }
+                base = end
+            }
+            if cVars[domK].count >= 3 {
+                let medD = max(0.02, Stats.median(cVars[domK]))
+                if (cVars[domK].max() ?? 0.0) > 8.0 * medD {
+                    let medE = cVars.map { Stats.median($0) }
+                    domK = (medE[0] >= medE[1] && medE[0] >= medE[2]) ? 0 : (medE[1] >= medE[2] ? 1 : 2)
+                }
+            }
+            rawLin = domK == 0 ? dx : (domK == 1 ? dy : dz)
         } else {
-            let chunk = max(10, Int((2.0 * sampleRateHz).rounded()))
             rawLin.reserveCapacity(n)
             var base = 0
             while base < n {

@@ -579,6 +579,18 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(len(row_res), 1)
         self.assertEqual(row_res[0].sport, SportKind.ROWING)
 
+        # 4. Off-axis >8x unrack spike must not override clean dominant squat axis when hint=SQUAT
+        ax_off, ay_off, az_off = [], [], []
+        for i in range(n_rep):
+            t = i / hz
+            vx = 2.6 * math.sin(math.pi * (t - 0.3) / 0.9) if 0.3 <= t <= 1.2 else 0.05
+            vy = 1.0 + (0.45 * math.sin(2.0 * math.pi * ((t - 3.0) % 2.8) / 2.4) if (3.0 <= t <= 17.0 and ((t - 3.0) % 2.8) <= 2.4) else 0.0)
+            ax_off.append(vx)
+            ay_off.append(vy)
+            az_off.append(0.10)
+        off_evs = detect_rep_events(ax_off, ay_off, az_off, sample_rate_hz=hz, exercise_hint=ExerciseKind.SQUAT)
+        self.assertGreaterEqual(len(off_evs), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

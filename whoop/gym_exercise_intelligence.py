@@ -1301,13 +1301,24 @@ def _detect_rep_events_internal(
         dz.append(az[i] - bz)
 
     stds = [math.sqrt(statistics.fmean(v * v for v in arr)) for arr in (dx, dy, dz)]
+    chunk = max(int(round(2.0 * sample_rate_hz)), 10)
     # Consistent single dominant axis per already-segmented set avoids mid-rep 2s axis-flip transients;
-    # 2s chunked projection is used when scanning an unsegmented stream (exercise_hint is None) that may contain supersets.
+    # switch to median-chunk energy if an isolated >8x unrack outlier spike inflates a secondary axis.
     if exercise_hint is not None:
         dom_k = stds.index(max(stds))
+        c_vars: list[list[float]] = [[], [], []]
+        for base in range(0, n, chunk):
+            end = min(n, base + chunk)
+            if end - base >= max(5, chunk // 2):
+                for k, arr in enumerate((dx, dy, dz)):
+                    c_vars[k].append(statistics.fmean(v * v for v in arr[base:end]))
+        if len(c_vars[dom_k]) >= 3:
+            med_d = max(0.02, statistics.median(c_vars[dom_k]))
+            if max(c_vars[dom_k]) > 8.0 * med_d:
+                med_e = [statistics.median(cs) for cs in c_vars]
+                dom_k = med_e.index(max(med_e))
         raw_lin = (dx, dy, dz)[dom_k]
     else:
-        chunk = max(int(round(2.0 * sample_rate_hz)), 10)
         raw_lin = []
         for base in range(0, n, chunk):
             end = min(n, base + chunk)

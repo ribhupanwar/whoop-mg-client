@@ -371,5 +371,18 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let ellipDetected = ContinuousActivityIntelligence.detect(samples: ellipNoGyro, restingHR: 64.0)
         XCTAssertEqual(ellipDetected.count, 1)
         XCTAssertEqual(ellipDetected[0].sport, .elliptical)
+
+        // Off-axis >8x unrack spike must not steal dominant squat axis when exerciseHint == .squat
+        let hzS = 50.0
+        var axO: [Double] = [], ayO: [Double] = [], azO: [Double] = []
+        for i in 0..<900 {
+            let t = Double(i) / hzS
+            let vx = (t >= 0.3 && t <= 1.2) ? 2.6 * sin(.pi * (t - 0.3) / 0.9) : 0.05
+            let ph = (t - 3.0).truncatingRemainder(dividingBy: 2.8)
+            let vy = 1.0 + ((t >= 3.0 && t <= 17.0 && ph <= 2.4) ? 0.45 * sin(2.0 * .pi * ph / 2.4) : 0.0)
+            axO.append(vx); ayO.append(vy); azO.append(0.10)
+        }
+        let offSquat = GymExerciseIntelligence.detectRepEvents(ax: axO, ay: ayO, az: azO, sampleRateHz: hzS, exerciseHint: .squat)
+        XCTAssertGreaterThanOrEqual(offSquat.count, 4)
     }
 }
