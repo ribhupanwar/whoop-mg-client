@@ -521,10 +521,8 @@ final class ActivityStore {
                 return nil
             }
             let deletions = loadedDeletedSessionsLocked()
-            var seen = Set<String>()
             var items = (loadedDetectedSessionsLocked(deletions: deletions) + sessions).filter { session in
-                guard !deletions.contains(where: { Self.matches(session, deletion: $0) }) else { return false }
-                return seen.insert("\(session.startUnix):\(session.endUnix)").inserted
+                !deletions.contains(where: { Self.matches(session, deletion: $0) })
             }
             var changed = true
             while changed {
@@ -533,9 +531,10 @@ final class ActivityStore {
                     for j in items.indices where j > i {
                         guard Self.overlaps(items[i], items[j]) else { continue }
                         let a = items[i], b = items[j]
-                        let winner = a.durationS > b.durationS ? a
-                            : b.durationS > a.durationS ? b
-                            : a.startUnix <= b.startUnix ? a : b
+                        var winner = Self.preferredMergedSession(a, b)
+                        if winner.correctionID == nil {
+                            winner.correctionID = a.correctionID ?? b.correctionID
+                        }
                         items[i] = winner
                         items.remove(at: j)
                         changed = true
@@ -548,6 +547,23 @@ final class ActivityStore {
         }()
 
         if let snapshot { persistDetected(snapshot) }
+    }
+
+    private static func preferredMergedSession(_ a: ActivitySession, _ b: ActivitySession) -> ActivitySession {
+        let rankA = a.effectiveProvenanceRank
+        let rankB = b.effectiveProvenanceRank
+        if rankA != rankB {
+            return rankA > rankB ? a : b
+        }
+        if a.durationS != b.durationS {
+            return a.durationS > b.durationS ? a : b
+        }
+        let confA = a.confidence ?? 0.0
+        let confB = b.confidence ?? 0.0
+        if abs(confA - confB) > 1e-6 {
+            return confA > confB ? a : b
+        }
+        return a.startUnix <= b.startUnix ? a : b
     }
 
     static func overlaps(_ a: ActivitySession, _ b: ActivitySession) -> Bool {

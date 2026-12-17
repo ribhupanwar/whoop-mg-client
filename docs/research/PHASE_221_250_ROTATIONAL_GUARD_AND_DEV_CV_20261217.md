@@ -94,3 +94,29 @@ Both `45s` and `90s` tripled daytime false positives (`1 -> 4`), so `_refine_bou
 - **Reproduced Before Fix (`974b5036`)**: Persisting `bench_press @ 100s` and `squat @ 100s` with `limit=1` returned `squat @ 100s`, and `before_start_unix=100` returned `[]` (skipping `bench_press @ 100s`).
 - **Fix**: Added `beforeExercise` / `before_exercise` composite keyset cursor `(start_unix < ? OR (start_unix = ? AND exercise < ?))` while preserving backward-compatible `start_unix <= before_start_unix - 1` semantics when `beforeExercise` is `nil`. Verified `limit=1` pagination yields `[squat@100, bench_press@100, bicep_curl@90]` with zero skipped or duplicated rows.
 - **Post-Edit Verification**: `1,836` Python tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py` passed (`16` protected tests), 9 Swift files `brace_delta=0` (`xcodebuild`/XCTest not executed locally on Windows).
+
+## 8. Merge Reconciliation & CP36-37 + Phase 251-280 Results
+
+### Merge Conflict Resolution (`origin/main` @ `5553ef98`, PR #655)
+- Merged latest `origin/main` cleanly into `feat/activity-intelligence-phase-221-250-cp25-26-20261217` with all CP25-34 fixes, legacy SQLite migration, and composite pagination tests intact.
+
+### CP36 — Continuous Activity Label Propagation
+- **Root Cause**: `AppStore.userFacingActivitySession` dropped provenance rank and confidence; `ActivityStore.mergeDetected` dropped identical `(startUnix, endUnix)` incoming sessions (`seen.insert`) before overlap reconciliation and broke overlap ties by duration/start instead of provenance; `AppStore.syncContinuousDetectedActivities` blocked higher-rank `R21` updates overlapping legacy `V18` baseline sessions.
+- **Fix (`ios/Strap/Analysis/AnalysisTypes.swift`, `ios/Strap/ActivityStore.swift`, `ios/Strap/AppStore.swift`, Python parity in `whoop/continuous_activity_intelligence.py`)**:
+  - Added optional backward-compatible `provenanceRank`, `confidence`, and `correctionID` on `ActivitySession` (`effectiveProvenanceRank` defaults to `1`).
+  - Populated provenance rank (`3 = r21Primary`, `2 = r22Tag6Fallback`, `1 = unavailable`) in `AppStore.userFacingActivitySession` while preserving the shadow-only gate (`walking -> "walk"`, `running -> "run"`, unvalidated multi-sports -> `"workout"`).
+  - Updated `ActivityStore.mergeDetected` and `AppStore.syncContinuousDetectedActivities` to rank `provenanceRank > durationS > confidence`, allowing delayed `R21` updates over `V18`/`R22` while rejecting stale `V18`/`R22` downgrades and preserving deletion tombstones.
+
+### CP37 — Deterministic User Correction Identity
+- **Root Cause**: `AppStore.userCorrectedActivityKind` relied on unordered `Dictionary` iteration over `±60s` `"band-<ts>"` keys and `HomeView` bypassed `AppStore` when writing edits.
+- **Fix (`ios/Strap/AppStore.swift`, `ios/Strap/HomeView.swift`)**:
+  - Kept legacy `"strap.detected.activity.labels.v1"` intact non-destructively while introducing overlap-aware `DetectedActivityCorrection` records (`strap.detected.activity.corrections.v2`) keyed by stable `effectiveCorrectionKey` with deterministic tie-breaking (`IoU > startDist > updatedAt > sessionKey`).
+  - Hardened legacy `v1` fallback to exclude timestamps anchored to non-overlapping sessions, ignore timestamps past `session.endUnix`, pick strictly closest distance, and return `nil` on equidistant conflicting ties.
+
+### Phase 251-280 Dev-Only Discrimination Probe (Strictly Disjoint Dev Folds)
+- **Candidates Evaluated on `uLift DEV-10 (n=30)` & `RecoFit DEV(0,1) (n=36)`**:
+  - Baseline `81D (cap_w=2.2)`: `uLift DEV = 23/30 (76.7%)`, `RecoFit DEV = 34/36 (94.4%)` **(Retained)**.
+  - Candidate `85D (+q_dip, skew, par/perp RMS, p90 spread)`: `uLift DEV = 23/30 (76.7%)`, `RecoFit DEV = 33/36 (91.7%)` **(Rejected — RecoFit dev regression)**.
+  - `81D (prior_wvar=0.15)`: `uLift DEV = 25/30 (83.3%)`, `RecoFit DEV = 33/36 (91.7%)` **(Rejected — RecoFit dev regression)**.
+- **Preserved Historical/Held-Out Baselines (unchanged classifier/lazy paths)**: MM-Fit LOSO `97.7%`, Cross-wrist `91.3%`, RecoFit `F1-4 RepMAE 0.73` / `All-5 0.82`, uLift `RepMAE 0.83`, Continuous `11/11`, Sleep FP `0` (32.4h), Dec 11 FP `1`, Python `tracemalloc peak 4.30MB`.
+- **Post-Edit Verification**: `1,837` Python unit tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py --base origin/main` passed (`16` protected tests), 11 Swift files `brace_delta=0` (native `xcodebuild`/XCTest not run on Windows).
