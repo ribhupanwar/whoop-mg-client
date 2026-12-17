@@ -1,0 +1,450 @@
+"""Tests for continuous automatic workout intelligence, gym sets/reps, and quality checks."""
+
+import math
+import statistics
+import unittest
+
+from whoop.accuracy.quality import SensorQualityMonitor
+from whoop.continuous_activity_intelligence import (
+    MotionSourceProvenance,
+    R21SecondSummary,
+    SportKind,
+    _provenance_step_rate_spm,
+    detect_continuous_workouts,
+)
+from whoop.gym_exercise_intelligence import (
+    ExerciseFamily,
+    ExerciseKind,
+    RepEvent,
+    analyze_gym_session,
+    build_temporal_rep_window_11ch,
+    classify_canonical_shadow_56d,
+    classify_exercise_window,
+    classify_hierarchical_shadow_65d,
+    classify_shadow_70d,
+    count_reps_causal,
+    detect_rep_events,
+    embed_canonical_hierarchical_62d,
+    embed_canonical_temporal_56d,
+    embed_hybrid_65d,
+    embed_motion_window,
+    embed_motion_window_64d,
+    embed_motion_window_70d,
+    exercise_family,
+    fit_canonical_multi_centroid,
+    score_canonical_multi_centroid,
+)
+from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
+
+AUX_OFFSETS = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+
+
+def _v18(
+    unix: int,
+    *,
+    hr: int = 62,
+    dyn: float = 0.01,
+    gx: float = 0.0,
+    gy: float = 0.0,
+    gz: float = 1.0,
+    steps: int = 0,
+    gait: int = 0,
+    sw_override: int = 0,
+    opt_q: int = 210,
+    spectral_bin: int = 0,
+    psnr_a: int = 20,
+    status0: int = 0,
+) -> V18Sample:
+    raw = {24: 0, 26: 0, 27: 0, 30: 0, 31: 0, 32: opt_q, 53: 0, 54: 0, 56: sw_override, 97: spectral_bin, 98: 64, 99: 64}
+    return V18Sample(
+        header=RecordHeader(version=18, flags=0x80, record_index=unix, unix=unix, subsec_q15=0),
+        heart_rate=hr,
+        rr_intervals_ms=[int(round(60000 / max(40, hr)))],
+        dynamic_accel_g=dyn,
+        gravity_g=(gx, gy, gz),
+        step_motion_counter=steps,
+        activity_class=gait,
+        skin_temp_c=34.0,
+        psnr_a=psnr_a,
+        psnr_b=20,
+        status_word=status0,
+        status_word_1=1,
+        status_word_2=2,
+        auxiliary_diagnostic_bytes=tuple(raw[k] for k in AUX_OFFSETS),
+    )
+
+
+def _synth_gym_wave(seconds: float, hz: float, rep_hz: float, gx_dc: float, gy_dc: float, gz_dc: float, ax_amp: float, ay_amp: float, az_amp: float, gyro_amp_dps: float):
+    n = int(round(seconds * hz))
+    ax, ay, az, gx, gy, gz = [], [], [], [], [], []
+    w = 2.0 * math.pi * rep_hz
+    for i in range(n):
+        t = i / hz
+        s = math.sin(w * t)
+        ax.append(gx_dc + ax_amp * s)
+        ay.append(gy_dc + ay_amp * s)
+        az.append(gz_dc + az_amp * s)
+        gx.append(gyro_amp_dps * math.cos(w * t))
+        gy.append(0.3 * gyro_amp_dps * math.sin(w * t))
+        gz.append(0.2 * gyro_amp_dps * math.cos(w * t))
+    return ax, ay, az, gx, gy, gz
+
+
+class TestContinuousAndGymIntelligence(unittest.TestCase):
+    def test_step_provenance_switch_does_not_fabricate_step_rate(self):
+        rows = [
+            _v18(t, steps=500 + t, sw_override=0) for t in range(10)
+        ] + [
+            _v18(10 + t, steps=5 + t, sw_override=0x10) for t in range(10)
+        ]
+        spm = _provenance_step_rate_spm(rows)
+        self.assertAlmostEqual(spm, 60.0, delta=1.0)
+
+    def test_daily_micro_burst_rejected_and_pause_resume_preserved(self):
+        # 60s daily burst surrounded by rest must yield 0 sessions
+        burst = [_v18(t, hr=62, dyn=0.01) for t in range(120)] + [
+            _v18(120 + t, hr=95, dyn=0.14, steps=t * 2, gait=1) for t in range(60)
+        ] + [_v18(180 + t, hr=64, dyn=0.01) for t in range(180)]
+        self.assertEqual(detect_continuous_workouts(burst, resting_hr=62.0), [])
+
+        # Walk (180s) -> 60s pause (stop light) -> Walk (180s) stays one continuous session with paused_seconds == 60
+        stream = []
+        steps = 0
+        for t in range(180):
+            if t % 2 == 0:
+                steps += 3
+            stream.append(_v18(1000 + t, hr=118, dyn=0.14, steps=steps, gait=1))
+        for t in range(60):
+            stream.append(_v18(1180 + t, hr=82, dyn=0.01, steps=steps, gait=0))
+        for t in range(180):
+            if t % 2 == 0:
+                steps += 3
+            stream.append(_v18(1240 + t, hr=122, dyn=0.14, steps=steps, gait=1))
+        for t in range(180):
+            stream.append(_v18(1420 + t, hr=62, dyn=0.01, steps=steps, gait=0))
+
+        sessions = detect_continuous_workouts(
+            stream,
+            [R21SecondSummary(unix=1000 + t, accel_rms_g=(0.14 if t < 180 or 240 <= t < 420 else 0.01), gyro_rms_dps=30.0) for t in range(600)],
+            resting_hr=62.0,
+        )
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].sport, SportKind.WALKING)
+        self.assertGreaterEqual(sessions[0].paused_seconds, 60)
+        self.assertEqual(sessions[0].provenance, MotionSourceProvenance.R21_PRIMARY)
+
+    def test_multi_sport_discrimination_and_r22_fallback(self):
+        # Cycling with R22 Tag-6 fallback (no R21)
+        xs = tuple([0] * 25)
+        ys = tuple([0] * 25)
+        zs = tuple(4096 if i % 2 == 0 else 4424 for i in range(25))  # 0.08g jerk
+        tag6 = V22Tag6WireFields(0, 0, (xs, ys, zs), (2, 1, 2), 0, 0, b"\x00\x00")
+        tag6_map = {2000 + t: tag6 for t in range(210)}
+        cyc = [_v18(2000 + t, hr=135, dyn=0.08, steps=10, gait=0, spectral_bin=120) for t in range(210)]
+        sessions = detect_continuous_workouts(cyc, r22_tag6_by_unix=tag6_map, resting_hr=60.0)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].sport, SportKind.INDOOR_CYCLING)
+        self.assertEqual(sessions[0].provenance, MotionSourceProvenance.R22_TAG6_FALLBACK)
+
+        # Outdoor cycling with road gyro / micro-burst vibration (steady handlebars, higher burstiness)
+        out_cyc = [_v18(2500 + t, hr=138, dyn=(0.11 if t % 5 == 0 else 0.065), gx=0.10, gz=0.99, steps=10, gait=0, spectral_bin=120) for t in range(180)]
+        out_r21 = [R21SecondSummary(unix=2500 + t, accel_rms_g=0.09, gyro_rms_dps=32.0) for t in range(180)]
+        out_s = detect_continuous_workouts(out_cyc, out_r21, resting_hr=60.0)
+        self.assertEqual(len(out_s), 1)
+        self.assertEqual(out_s[0].sport, SportKind.OUTDOOR_CYCLING)
+
+        # Running vs Rowing with R21
+        run_v18 = [_v18(3000 + t, hr=160, dyn=0.35, steps=t * 3, gait=2) for t in range(180)]
+        run_r21 = [R21SecondSummary(unix=3000 + t, accel_rms_g=0.35, gyro_rms_dps=110.0) for t in range(180)]
+        run_s = detect_continuous_workouts(run_v18, run_r21, resting_hr=60.0)
+        self.assertEqual(run_s[0].sport, SportKind.RUNNING)
+
+        row_tag6 = V22Tag6WireFields(0, 0, (xs, ys, zs), (14, 4, 2), 0, 0, b"\x00\x00")
+        row_v18 = [_v18(4000 + t, hr=138, dyn=0.16, steps=5, gait=0, spectral_bin=38) for t in range(180)]
+        row_r21 = [R21SecondSummary(unix=4000 + t, accel_rms_g=0.18, gyro_rms_dps=65.0) for t in range(180)]
+        row_s = detect_continuous_workouts(row_v18, row_r21, {4000 + t: row_tag6 for t in range(180)}, resting_hr=60.0)
+        self.assertEqual(row_s[0].sport, SportKind.ROWING)
+
+    def test_gym_exercise_classification_sets_rest_and_rep_counting(self):
+        # Verify distinct exercises: Shoulder Press, Bench Press, Bicep Curl, Squat, and Unknown rest
+        sp = _synth_gym_wave(20, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        bp = _synth_gym_wave(20, 50.0, 0.4, 0.15, 0.20, 0.92, 0.05, 0.05, 0.55, 22.0)
+        bc = _synth_gym_wave(20, 50.0, 0.4, 0.18, 0.55, 0.72, 0.05, 0.25, 0.25, 130.0)
+        sq = _synth_gym_wave(20, 50.0, 0.4, 0.20, 0.92, 0.20, 0.04, 0.30, 0.10, 8.0)
+
+        self.assertEqual(classify_exercise_window(*sp)[0], ExerciseKind.SHOULDER_PRESS)
+        self.assertEqual(classify_exercise_window(*bp)[0], ExerciseKind.BENCH_PRESS)
+        self.assertEqual(classify_exercise_window(*bc)[0], ExerciseKind.BICEP_CURL)
+        self.assertEqual(classify_exercise_window(*sq)[0], ExerciseKind.SQUAT)
+
+        # Verify remaining 8 of 12 exercises + partial-rep rejection + superset transition split
+        cp = _synth_gym_wave(15, 50.0, 0.4, 0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)
+        te = _synth_gym_wave(15, 50.0, 0.4, 0.14, 0.80, 0.48, 0.08, 0.55, 0.20, 95.0)
+        dl = _synth_gym_wave(15, 50.0, 0.4, 0.22, 0.88, 0.38, 0.05, 0.42, 0.26, 8.0)
+        lg = _synth_gym_wave(15, 50.0, 0.4, 0.16, 0.95, 0.18, 0.24, 0.48, 0.06, 10.0)
+        dr = _synth_gym_wave(15, 50.0, 0.4, 0.36, 0.68, 0.62, 0.45, 0.24, 0.18, 34.0)
+        lr = _synth_gym_wave(15, 50.0, 0.4, 0.76, 0.54, 0.28, 0.55, 0.22, 0.08, 66.0)
+        pu = _synth_gym_wave(15, 50.0, 0.4, 0.58, 0.18, 0.78, 0.08, 0.08, 0.48, 4.0)
+        pl = _synth_gym_wave(15, 50.0, 0.4, 0.36, 0.90, 0.22, 0.12, 0.48, 0.08, 30.0)
+        self.assertEqual(classify_exercise_window(*cp)[0], ExerciseKind.CHEST_PRESS)
+        self.assertEqual(classify_exercise_window(*te)[0], ExerciseKind.TRICEP_EXTENSION)
+        self.assertEqual(classify_exercise_window(*dl)[0], ExerciseKind.DEADLIFT)
+        self.assertEqual(classify_exercise_window(*lg)[0], ExerciseKind.LUNGE)
+        self.assertEqual(classify_exercise_window(*dr)[0], ExerciseKind.DUMBBELL_ROW)
+        self.assertEqual(classify_exercise_window(*lr)[0], ExerciseKind.LATERAL_RAISE)
+        self.assertEqual(classify_exercise_window(*pu)[0], ExerciseKind.PUSH_UP)
+        self.assertEqual(classify_exercise_window(*pl)[0], ExerciseKind.PULL_UP)
+
+        # Partial reps (<45% ROM) following full reps must be rejected
+        full_w = _synth_gym_wave(12.5, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        half_w = _synth_gym_wave(5.0, 50.0, 0.4, 0.15, 0.90, 0.25, 0.02, 0.15, 0.02, 8.0)
+        part_sum = analyze_gym_session(full_w[0] + half_w[0], full_w[1] + half_w[1], full_w[2] + half_w[2],
+                                       full_w[3] + half_w[3], full_w[4] + half_w[4], full_w[5] + half_w[5], sample_rate_hz=50.0)
+        self.assertGreaterEqual(part_sum.sets[0].partial_reps_rejected, 1)
+        self.assertAlmostEqual(part_sum.sets[0].rep_count, 5, delta=1)
+
+        # Superset exercise transition with zero rest splits into 2 sets
+        sup = analyze_gym_session(bp[0] + lr[0], bp[1] + lr[1], bp[2] + lr[2], bp[3] + lr[3], bp[4] + lr[4], bp[5] + lr[5], sample_rate_hz=50.0)
+        self.assertEqual(len(sup.sets), 2)
+        self.assertEqual(sup.sets[0].exercise, ExerciseKind.BENCH_PRESS)
+        self.assertEqual(sup.sets[1].exercise, ExerciseKind.LATERAL_RAISE)
+
+        quiet = _synth_gym_wave(15, 50.0, 0.4, 0.0, 0.0, 1.0, 0.005, 0.005, 0.005, 1.0)
+        self.assertEqual(classify_exercise_window(*quiet)[0], ExerciseKind.UNKNOWN)
+
+        # Two 6-rep Shoulder Press sets separated by 12s rest
+        set_ax, set_ay, set_az, set_gx, set_gy, set_gz = _synth_gym_wave(15.0, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        rest_ax, rest_ay, rest_az, rest_gx, rest_gy, rest_gz = _synth_gym_wave(15.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.004, 0.004, 0.004, 0.5)
+        ax = set_ax + rest_ax + set_ax
+        ay = set_ay + rest_ay + set_ay
+        az = set_az + rest_az + set_az
+        gx = set_gx + rest_gx + set_gx
+        gy = set_gy + rest_gy + set_gy
+        gz = set_gz + rest_gz + set_gz
+
+        summary = analyze_gym_session(ax, ay, az, gx, gy, gz, sample_rate_hz=50.0)
+        self.assertEqual(len(summary.sets), 2)
+        self.assertEqual(len(summary.rests), 1)
+        self.assertGreaterEqual(summary.rests[0].duration_seconds, 10.0)
+        self.assertEqual(summary.sets[0].exercise, ExerciseKind.SHOULDER_PRESS)
+        self.assertAlmostEqual(summary.total_reps, 12, delta=2)
+
+    def test_sensor_quality_flags_motion_contaminated_optical(self):
+        rows = [
+            _v18(100 + i, dyn=0.22, opt_q=80, psnr_a=3, status0=0x1000 if i == 0 else 0)
+            for i in range(65)
+        ]
+        rep = SensorQualityMonitor().assess_samples(rows)
+        self.assertEqual(rep.motion_contaminated_optical_seconds, 65)
+        self.assertTrue(any("Motion-contaminated optical PPG" in m for m in rep.issues))
+
+    def test_retrospective_boundary_refinement_and_sleep_flip_rejection(self):
+        # Warmup 45s before 150s sustained run -> retrospective start should recover onset and set causal confirmed_unix
+        stream = []
+        steps = 0
+        for t in range(300):
+            stream.append(_v18(5000 + t, hr=62, dyn=0.01, steps=steps, gait=0))
+        for t in range(300, 345):
+            steps += 2
+            stream.append(_v18(5000 + t, hr=112, dyn=0.11, steps=steps, gait=1))
+        for t in range(345, 510):
+            steps += 3
+            stream.append(_v18(5000 + t, hr=156, dyn=0.34, steps=steps, gait=2))
+        for t in range(510, 650):
+            stream.append(_v18(5000 + t, hr=64, dyn=0.01, steps=steps, gait=0))
+        res = detect_continuous_workouts(stream, resting_hr=62.0)
+        self.assertEqual(len(res), 1)
+        self.assertLessEqual(res[0].start_unix, 5310)
+        self.assertIsNotNone(res[0].confirmed_unix)
+        self.assertGreaterEqual(res[0].confirmed_unix, res[0].start_unix)
+        self.assertEqual(res[0].detection_latency_s, res[0].confirmed_unix - res[0].start_unix)
+        self.assertLessEqual(res[0].detection_latency_s, 120)
+
+        # Brief 210s restless sleep rollover (moderate HR lift < 28, steps < 80, net active < 300s) must not trigger
+        t_roll = []
+        for t in range(210):
+            ox = 0.40 if t % 4 < 2 else -0.40
+            t_roll.append(_v18(7000 + t, hr=85, dyn=0.14, steps=10 + (t // 10), gait=0, gx=ox, gz=0.9165))
+        self.assertEqual(detect_continuous_workouts(t_roll, resting_hr=63.0), [])
+
+        # Trailing daytime desk baseline (84 bpm for 15 min) + light arm gestures must not trigger a workout
+        desk = [_v18(8000 + t, hr=84, dyn=0.04, steps=0, gait=0) for t in range(300)]
+        desk += [
+            _v18(8300 + t, hr=92, dyn=0.075, steps=0, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(240)
+        ]
+        self.assertEqual(detect_continuous_workouts(desk, resting_hr=62.0), [])
+
+    def test_independent_14d_embedding_and_low_strain_low_power_rejection(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        emb, dyn_rms, _, _ = embed_motion_window(*sp)
+        self.assertEqual(len(emb), 14)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in emb)), 1.0, places=6)
+        self.assertGreater(dyn_rms, 0.1)
+
+        # Chaotic non-periodic spikes scattered equally across axes must be rejected as UNKNOWN
+        n = 750
+        chaotic_ax = [0.15 + (0.65 if i % 47 == 0 else -0.02) for i in range(n)]
+        chaotic_ay = [0.90 + (0.65 if i % 31 == 0 else -0.02) for i in range(n)]
+        chaotic_az = [0.25 + (0.65 if i % 59 == 0 else -0.02) for i in range(n)]
+        chaotic_gx = [80.0 if i % 29 == 0 else 5.0 for i in range(n)]
+        self.assertEqual(classify_exercise_window(chaotic_ax, chaotic_ay, chaotic_az, chaotic_gx, chaotic_gx, chaotic_gx)[0], ExerciseKind.UNKNOWN)
+
+        # Low-strain (<103 bpm) AND low-power (<0.135g) non-IMU daily fidgeting rejects, while vigorous lifting (0.18g) detects
+        fidget = [_v18(9000 + t, hr=64, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(9180 + t, hr=99, dyn=0.115, steps=t // 15, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(360)
+        ]
+        self.assertEqual(detect_continuous_workouts(fidget, resting_hr=62.0), [])
+
+        lift = [_v18(10000 + t, hr=64, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(10180 + t, hr=98, dyn=0.18, steps=t // 12, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(360)
+        ]
+        lift_res = detect_continuous_workouts(lift, resting_hr=62.0)
+        self.assertEqual(len(lift_res), 1)
+        self.assertEqual(lift_res[0].sport, SportKind.STRENGTH_TRAINING)
+
+    def test_64d_embedding_11ch_rep_window_and_double_bounce_rejection(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        e64 = embed_motion_window_64d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e64), 64)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in e64)), 1.0, places=6)
+
+        t11 = build_temporal_rep_window_11ch(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(t11), 750)
+        self.assertEqual(len(t11[0]), 11)
+
+        # Isometric hold yields 0 repetitions
+        iso = _synth_gym_wave(12, 50.0, 0.4, 0.15, 0.90, 0.25, 0.004, 0.004, 0.004, 1.0)
+        self.assertEqual(count_reps_causal(*iso, sample_rate_hz=50.0), [])
+
+        # Linear press double-harmonic bounce per rep (sin(wt) + 0.55*sin(2wt)) must NOT count 2x reps!
+        hz = 50.0
+        n = 750
+        w = 2.0 * math.pi * 0.4
+        ay_dbl = [0.90 + 0.40 * math.sin(w * (i / hz)) + 0.24 * math.sin(2.0 * w * (i / hz)) for i in range(n)]
+        ax_dbl = [0.15] * n
+        az_dbl = [0.25] * n
+        reps = count_reps_causal(ax_dbl, ay_dbl, az_dbl, [5.0] * n, [2.0] * n, [2.0] * n, sample_rate_hz=hz)
+        self.assertLessEqual(abs(len(reps) - 6), 1)
+
+        # Class-conditioned shoulder press retains velocity integration even when rotational gyro > 45 dps
+        reps_cc = count_reps_causal(ax_dbl, ay_dbl, az_dbl, [65.0 * math.cos(w * (i / hz)) for i in range(n)], [10.0] * n, [10.0] * n, sample_rate_hz=hz, exercise_hint=ExerciseKind.SHOULDER_PRESS)
+        self.assertLessEqual(abs(len(reps_cc) - 6), 1)
+
+        e70 = embed_motion_window_70d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e70), 70)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in e70)), 1.0, places=6)
+        sh_ex, sh_conf = classify_shadow_70d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(sh_ex, ExerciseKind.SHOULDER_PRESS)
+        self.assertGreater(sh_conf, 0.70)
+        summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
+        self.assertEqual(summ.sets[0].shadow_70d_exercise, ExerciseKind.SHOULDER_PRESS)
+
+    def test_canonical_56d_rotation_invariance_rep_events_and_long_session(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        e56 = embed_canonical_temporal_56d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e56), 56)
+
+        # 90-deg rigid wrist-mount permutation: (x, y, z) -> (z, x, -y) leaves canonical (e_g, e_h1, e_h2) invariants stable
+        ax, ay, az, gx, gy, gz = sp
+        e56_rot = embed_canonical_temporal_56d(az, ax, [-v for v in ay], gz, gx, [-v for v in gy], sample_rate_hz=50.0)
+        # Compare canonical 56-D projection excluding the 3 absolute sensor-frame gravity direction coords feats[1:4]
+        dyn_orig = e56[:1] + e56[4:]
+        dyn_rot = e56_rot[:1] + e56_rot[4:]
+        dot_v = sum(a * b for a, b in zip(dyn_orig, dyn_rot))
+        cos_rot = dot_v / (math.sqrt(sum(a * a for a in dyn_orig)) * math.sqrt(sum(b * b for b in dyn_rot)))
+        self.assertGreater(cos_rot, 0.995)
+
+        can_ex, can_conf = classify_canonical_shadow_56d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(can_ex, ExerciseKind.SHOULDER_PRESS)
+        self.assertGreater(can_conf, 0.70)
+
+        # Slow ~4.0s rep cycle (0.25 Hz) exercises ACF lags up to 5.5s & adaptive tau=0.80s
+        slow_sp = _synth_gym_wave(24, 50.0, 0.25, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 20.0)
+        evs = detect_rep_events(*slow_sp, sample_rate_hz=50.0, exercise_hint=ExerciseKind.SHOULDER_PRESS)
+        self.assertLessEqual(abs(len(evs) - 6), 1)
+        for ev in evs:
+            self.assertIsInstance(ev, RepEvent)
+            self.assertLessEqual(ev.onset_s, ev.peak_s)
+            self.assertLess(ev.peak_s, ev.return_s)
+            self.assertLessEqual(ev.return_s, ev.completion_s)
+            self.assertGreater(ev.rom, 0.05)
+
+        summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
+        self.assertEqual(summ.sets[0].shadow_canonical_exercise, ExerciseKind.SHOULDER_PRESS)
+        self.assertTrue(len(summ.sets[0].rep_events) >= 4)
+
+        # Fit & score helper with clean separation + unknown rejection
+        mu, sd, cents = fit_canonical_multi_centroid({"shoulder_press": [e56, e56_rot], "squat": [[0.0] * 56]})
+        lbl, sim, _ = score_canonical_multi_centroid(e56, mu, sd, cents, reject_sim=0.5, reject_margin=0.05)
+        self.assertEqual(lbl, "shoulder_press")
+        self.assertGreater(sim, 0.8)
+
+        # Long >8.3h (30,000s) streaming continuity stress check without silent tail truncation
+        long_stream = [_v18(100000 + t, hr=62, dyn=0.01, steps=0, gait=0) for t in range(29000)]
+        steps = 0
+        for t in range(29000, 29700):
+            steps += 2
+            long_stream.append(_v18(100000 + t, hr=132, dyn=0.22, steps=steps, gait=1))
+        for t in range(29700, 30000):
+            long_stream.append(_v18(100000 + t, hr=64, dyn=0.01, steps=steps, gait=0))
+        long_res = detect_continuous_workouts(long_stream, resting_hr=62.0)
+        self.assertEqual(len(long_res), 1)
+        self.assertGreaterEqual(long_res[0].end_unix, 129650)
+
+    def test_phase_105_130_hierarchical_62d_65d_mixed_hiit_and_alternating_curls(self):
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        e62 = embed_canonical_hierarchical_62d(*sp, sample_rate_hz=50.0)
+        e65 = embed_hybrid_65d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(len(e62), 62)
+        self.assertEqual(len(e65), 65)
+
+        # Left/Right wrist mirror (-ax, ay, az, gx, -gy, -gz) is strictly coordinate-free in 62-D
+        ax, ay, az, gx, gy, gz = sp
+        e62_mir = embed_canonical_hierarchical_62d([-v for v in ax], ay, az, gx, [-v for v in gy], [-v for v in gz], sample_rate_hz=50.0)
+        cos_mir = sum(a * b for a, b in zip(e62, e62_mir)) / (
+            math.sqrt(sum(a * a for a in e62)) * math.sqrt(sum(b * b for b in e62_mir))
+        )
+        self.assertGreater(cos_mir, 0.995)
+
+        fam, ex_h, hconf = classify_hierarchical_shadow_65d(*sp, sample_rate_hz=50.0)
+        self.assertEqual(fam, ExerciseFamily.PRESS)
+        self.assertEqual(ex_h, ExerciseKind.SHOULDER_PRESS)
+        self.assertEqual(exercise_family(ExerciseKind.SHOULDER_PRESS), ExerciseFamily.PRESS)
+        self.assertGreater(hconf, 0.70)
+
+        summ = analyze_gym_session(*sp, sample_rate_hz=50.0)
+        self.assertEqual(summ.sets[0].shadow_family, ExerciseFamily.PRESS)
+        self.assertEqual(summ.sets[0].shadow_hierarchical_exercise, ExerciseKind.SHOULDER_PRESS)
+        for ev in summ.sets[0].rep_events:
+            self.assertGreaterEqual(ev.concentric_s, 0.0)
+            self.assertGreaterEqual(ev.eccentric_s, 0.0)
+
+        # Mixed conditioning / HIIT continuous session detection + sedentary low-dyn non-step rejection
+        hiit_stream = []
+        r21_hiit = []
+        steps = 0
+        for t in range(180):
+            hiit_stream.append(_v18(50000 + t, hr=62, dyn=0.01, steps=0, gait=0))
+        for t in range(180, 420):
+            steps += (1 if t % 2 == 0 else 2)
+            dyn = 0.34 if (t % 6 < 3) else 0.14
+            ox = 0.45 if (t % 4 < 2) else -0.45
+            hiit_stream.append(_v18(50000 + t, hr=156, dyn=dyn, steps=steps, gait=0, gx=ox, gz=0.89))
+            r21_hiit.append(R21SecondSummary(unix=50000 + t, accel_rms_g=0.25, gyro_rms_dps=75.0))
+        hiit_res = detect_continuous_workouts(hiit_stream, r21_hiit, resting_hr=62.0)
+        self.assertEqual(len(hiit_res), 1)
+        self.assertEqual(hiit_res[0].sport, SportKind.MIXED_HIIT)
+
+        # Non-IMU sedentary artifact (dyn < 0.115g, steps < 20, HR < 118) must be rejected
+        sed_stream = [_v18(60000 + t, hr=62, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(60180 + t, hr=108, dyn=0.089, steps=0, gait=0, gx=(0.35 if t % 4 < 2 else -0.35), gz=0.93)
+            for t in range(420)
+        ]
+        self.assertEqual(detect_continuous_workouts(sed_stream, resting_hr=62.0), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+Command: SWIFTC=/workspace/scratch/cbff655a086e/toolchains/swift-6.0.3-RELEASE-ubuntu24.04/usr/bin/swiftc bash tools/research/sleep_lifecycle_audit/run.sh
+Source HEAD: 5ef3e32d442843d3a469af88110c03565fad90c8
+Compiler: Swift 6.0.3, x86_64-unknown-linux-gnu
+Exit code: 1
+
+Test Suite 'All tests' started at 2026-12-07 19:52:49.523
+Test Suite 'tmp.vl2HWcbJo3.xctest' started at 2026-12-07 19:52:49.525
+Test Suite 'SleepDetectFragmentEntryReproducer' started at 2026-12-07 19:52:49.526
+Test Case 'SleepDetectFragmentEntryReproducer.testFiftyMinuteMotionDelimitedFirstFragmentReachesNocturnalMerge' started at 2026-12-07 19:52:49.526
+FRAGMENT_ENTRY_RESULT expectedStart=1796491800 actualStart=1796495400 preSplitRejected=true periods=1
+/workspace/scratch/cbff655a086e/strap-verification/tools/research/sleep_lifecycle_audit/SleepDetectFragmentEntryReproducer.swift:83: error: SleepDetectFragmentEntryReproducer.testFiftyMinuteMotionDelimitedFirstFragmentReachesNocturnalMerge : XCTAssertEqual failed: ("1796495400") is not equal to ("1796491800") - Full detect() must allow the qualifying 50-minute first fragment to reach nocturnal merging; audited source rejects it at preSplitMinSleep
+Test Case 'SleepDetectFragmentEntryReproducer.testFiftyMinuteMotionDelimitedFirstFragmentReachesNocturnalMerge' failed (0.289 seconds)
+Test Case 'SleepDetectFragmentEntryReproducer.testIsolatedFiftyMinuteNocturnalFragmentRemainsRejected' started at 2026-12-07 19:52:49.815
+Test Case 'SleepDetectFragmentEntryReproducer.testIsolatedFiftyMinuteNocturnalFragmentRemainsRejected' passed (0.03 seconds)
+Test Suite 'SleepDetectFragmentEntryReproducer' failed at 2026-12-07 19:52:49.845
+	 Executed 2 tests, with 1 failure (0 unexpected) in 0.319 (0.319) seconds
+Test Suite 'tmp.vl2HWcbJo3.xctest' failed at 2026-12-07 19:52:49.845
+	 Executed 2 tests, with 1 failure (0 unexpected) in 0.319 (0.319) seconds
+Test Suite 'All tests' failed at 2026-12-07 19:52:49.845
+	 Executed 2 tests, with 1 failure (0 unexpected) in 0.319 (0.319) seconds
+

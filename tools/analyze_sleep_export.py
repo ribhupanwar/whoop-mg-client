@@ -2,6 +2,8 @@
 """Read-only audit of STRAP sleep CSVs; no WHOOP scoring or stage re-estimation.
 
 Windows are half-open Unix intervals. ISO arguments must include a UTC offset.
+--allow-context accepts unstaged prefix/tail observations without extending the
+declared sleep window or treating gaps between observations as coverage.
 Raw CSVs and generated personal reports should remain outside source control.
 """
 import argparse
@@ -77,7 +79,7 @@ def rmssd(rows):
             'rmssd_ms': math.sqrt(squares / pairs) if clean >= 20 and pairs else None}
 
 
-def load(path):
+def load(path, allow_context=False):
     data = Path(path).read_bytes()
     rows = []
     bounds = set()
@@ -96,8 +98,11 @@ def load(path):
     rows.sort(key=lambda row: row['unix'])
     if len({row['unix'] for row in rows}) != len(rows):
         raise ValueError('Duplicate seconds: packet selection must be resolved before auditing')
-    if start >= end or rows[0]['unix'] < start or rows[-1]['unix'] >= end:
+    outside = [row for row in rows if row['unix'] < start or row['unix'] >= end]
+    if start >= end or (outside and not allow_context):
         raise ValueError('CSV rows fall outside the declared half-open window')
+    if any(row['stage'] for row in outside):
+        raise ValueError('Context rows must have blank estimated_stage')
     return rows, start, end, next(iter(versions)), hashlib.sha256(data).hexdigest()
 
 
@@ -172,12 +177,21 @@ def main():
     parser.add_argument('--timezone', default='Asia/Kolkata')
     parser.add_argument('--reference-start', type=instant)
     parser.add_argument('--reference-end', type=instant)
+    parser.add_argument('--allow-context', action='store_true',
+                        help='Accept unstaged observations outside the saved window; canonical metrics remain clipped')
     args = parser.parse_args()
     if (args.reference_start is None) != (args.reference_end is None):
         parser.error('Supply both reference bounds with explicit timezone offsets')
-    rows, start, end, version, digest = load(args.csv)
+    rows, start, end, version, digest = load(args.csv, allow_context=args.allow_context)
     report = {'source_sha256': digest, 'algorithm_version': version,
               'exported_window': audit(rows, start, end, args.timezone)}
+    if args.allow_context:
+        # load rejects duplicate seconds. These are observation counts, not
+        # the elapsed span between the first and last context record.
+        report['context_observations'] = {
+            'observed_prefix_seconds': sum(row['unix'] < start for row in rows),
+            'observed_tail_seconds': sum(row['unix'] >= end for row in rows),
+        }
     if args.reference_start is not None:
         report['reference_window_available_data_only'] = audit(rows, args.reference_start, args.reference_end, args.timezone)
         lo, hi = max(start, args.reference_start), min(end, args.reference_end)

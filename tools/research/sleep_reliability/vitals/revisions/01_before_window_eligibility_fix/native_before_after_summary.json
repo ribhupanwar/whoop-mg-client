@@ -1,0 +1,74 @@
+{
+  "before": {
+    "tests": 14,
+    "failed_assertions": 21,
+    "failed_test_cases": [
+      "HealthMonitorNightBindingRegressionTests.testRecordedKeyWinsOverAliasAndAliasCannotEnterItsOwnBaseline",
+      "HealthMonitorNightBindingRegressionTests.testRecordedNightRemainsVisibleAfterTravelChangesCalendarDate",
+      "HealthMonitorNightBindingRegressionTests.testTimezoneFallbackDoesNotRelaxMetricQualification",
+      "RespirationAvailabilityRegressionTests.testActiveReadingExplainsExactNightFailure",
+      "RespirationAvailabilityRegressionTests.testFailureExplanationWinsOverExistingSevenNightReference",
+      "RespirationAvailabilityRegressionTests.testImportedDisplayRateDoesNotInheritLocalFailureReason",
+      "RespirationAvailabilityRegressionTests.testLegacyReasonFillRequiresSameKnownBounds",
+      "RespirationAvailabilityRegressionTests.testLongFlatSignalDoesNotClaimItsRecordingWasTooShort",
+      "RespirationAvailabilityRegressionTests.testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne",
+      "RespirationAvailabilityRegressionTests.testReasonMovesWithTheAtomicRespiratoryGroup"
+    ],
+    "passed_test_cases": [
+      "HealthMonitorNightBindingRegressionTests.testLegacyCurrentCalendarKeyIsAcceptedOnlyForExactBounds",
+      "HealthMonitorNightBindingRegressionTests.testMissingOrInvalidRecordedZoneUsesProvidedCalendar",
+      "RespirationAvailabilityRegressionTests.testGenuinelyShortSignalRetainsTheDurationExplanation",
+      "RespirationAvailabilityRegressionTests.testMessageChangesPreserveSupportedSyntheticOutput"
+    ]
+  },
+  "after": {
+    "tests": 14,
+    "failed_assertions": 0,
+    "failed_test_cases": [],
+    "passed_test_cases": [
+      "HealthMonitorNightBindingRegressionTests.testLegacyCurrentCalendarKeyIsAcceptedOnlyForExactBounds",
+      "HealthMonitorNightBindingRegressionTests.testMissingOrInvalidRecordedZoneUsesProvidedCalendar",
+      "HealthMonitorNightBindingRegressionTests.testRecordedKeyWinsOverAliasAndAliasCannotEnterItsOwnBaseline",
+      "HealthMonitorNightBindingRegressionTests.testRecordedNightRemainsVisibleAfterTravelChangesCalendarDate",
+      "HealthMonitorNightBindingRegressionTests.testTimezoneFallbackDoesNotRelaxMetricQualification",
+      "RespirationAvailabilityRegressionTests.testActiveReadingExplainsExactNightFailure",
+      "RespirationAvailabilityRegressionTests.testFailureExplanationWinsOverExistingSevenNightReference",
+      "RespirationAvailabilityRegressionTests.testGenuinelyShortSignalRetainsTheDurationExplanation",
+      "RespirationAvailabilityRegressionTests.testImportedDisplayRateDoesNotInheritLocalFailureReason",
+      "RespirationAvailabilityRegressionTests.testLegacyReasonFillRequiresSameKnownBounds",
+      "RespirationAvailabilityRegressionTests.testLongFlatSignalDoesNotClaimItsRecordingWasTooShort",
+      "RespirationAvailabilityRegressionTests.testMessageChangesPreserveSupportedSyntheticOutput",
+      "RespirationAvailabilityRegressionTests.testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne",
+      "RespirationAvailabilityRegressionTests.testReasonMovesWithTheAtomicRespiratoryGroup"
+    ]
+  },
+  "limitations": [
+    "Linux Swift6.0.3 Foundation-only XCTest with unchanged function slices",
+    "No iOS/Combine/BLE/on-device persistence validation",
+    "Synthetic fixtures; no hardware or PSG accuracy claims"
+  ],
+  "integrated_worktree": {
+    "tests": 14,
+    "failed_assertions": 0,
+    "failed_test_cases": [],
+    "passed_test_cases": [
+      "HealthMonitorNightBindingRegressionTests.testLegacyCurrentCalendarKeyIsAcceptedOnlyForExactBounds",
+      "HealthMonitorNightBindingRegressionTests.testMissingOrInvalidRecordedZoneUsesProvidedCalendar",
+      "HealthMonitorNightBindingRegressionTests.testRecordedKeyWinsOverAliasAndAliasCannotEnterItsOwnBaseline",
+      "HealthMonitorNightBindingRegressionTests.testRecordedNightRemainsVisibleAfterTravelChangesCalendarDate",
+      "HealthMonitorNightBindingRegressionTests.testTimezoneFallbackDoesNotRelaxMetricQualification",
+      "RespirationAvailabilityRegressionTests.testActiveReadingExplainsExactNightFailure",
+      "RespirationAvailabilityRegressionTests.testFailureExplanationWinsOverExistingSevenNightReference",
+      "RespirationAvailabilityRegressionTests.testGenuinelyShortSignalRetainsTheDurationExplanation",
+      "RespirationAvailabilityRegressionTests.testImportedDisplayRateDoesNotInheritLocalFailureReason",
+      "RespirationAvailabilityRegressionTests.testLegacyReasonFillRequiresSameKnownBounds",
+      "RespirationAvailabilityRegressionTests.testLongFlatSignalDoesNotClaimItsRecordingWasTooShort",
+      "RespirationAvailabilityRegressionTests.testMessageChangesPreserveSupportedSyntheticOutput",
+      "RespirationAvailabilityRegressionTests.testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne",
+      "RespirationAvailabilityRegressionTests.testReasonMovesWithTheAtomicRespiratoryGroup"
+    ],
+    "exit_code": 0,
+    "source_manifest": "evidence/integrated_worktree/manifest.json",
+    "log": "evidence/integrated_worktree/build_test.log"
+  }
+}

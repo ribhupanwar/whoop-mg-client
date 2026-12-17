@@ -346,12 +346,13 @@ class VerifiedDiscrepancyRegressionTests(unittest.TestCase):
             if code in (
                 "D4_DROPPED_HEADER_AND_TAIL_FIELDS",
                 "D5_FRAMING_PY_ACCEPTS_REV2_AND_TRAILING_BYTES",
+                "D6_ROUNDING_HALF_TO_EVEN_VS_AWAY_FROM_ZERO",
             ):
                 self.assertTrue(ok, f"Expected discrepancy {code} to be resolved")
             else:
                 self.assertFalse(ok, f"Expected discrepancy {code} to reproduce")
 
-        # CLI --repro-discrepancies exits non-zero while intentional compat guards (D1..D3, D6) remain
+        # CLI --repro-discrepancies exits non-zero while intentional compat guards (D1..D3) remain
         self.assertEqual(parity_cli_main(["--repro-discrepancies"]), 1)
 
     @unittest.expectedFailure
@@ -393,13 +394,21 @@ class VerifiedDiscrepancyRegressionTests(unittest.TestCase):
             decode_strap_gen5_frame(frame) is not None,
         )
 
-    @unittest.expectedFailure
     def test_repro_d6_variability_candidate_rounding_parity_at_half(self):
+        from whoop.research_r17_ecg import parse_r17, variability_candidate
+
         samples = [0] * 16 + [5]  # 2 * sqrt(25 / 16) = 2.5
-        inner = build_r17_inner_bytes(samples=samples, variability=3)
-        strap_sw = decode_strap_mg_ecg_inner(inner)
-        cand = strap_variability_candidate(strap_sw, window=17, scale=2.0)
-        self.assertEqual(round(cand.candidate_value) == 3, cand.matches)
+        for raw, expected in ((3, True), (2, False)):
+            inner = build_r17_inner_bytes(samples=samples, variability=raw)
+            strap_sw = decode_strap_mg_ecg_inner(inner)
+            packet = parse_r17(inner)
+            native = strap_variability_candidate(strap_sw, window=17, scale=2.0)
+            python = variability_candidate(packet, window=17, scale=2.0)
+            self.assertEqual(python.candidate_value, 2.5)
+            self.assertEqual(python.matches, expected)
+            self.assertEqual(native.matches, python.matches)
+        self.assertIsNone(variability_candidate(packet, window=18).candidate_value)
+        self.assertIsNone(variability_candidate(packet, scale=float("inf")).candidate_value)
 
 
 if __name__ == "__main__":

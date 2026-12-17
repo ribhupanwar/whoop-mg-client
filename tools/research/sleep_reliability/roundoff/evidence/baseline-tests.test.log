@@ -1,0 +1,29 @@
+Test Suite 'All tests' started at 2026-12-07 20:08:56.233
+Test Suite 'strap-roundoff-68wc_sdv.xctest' started at 2026-12-07 20:08:56.235
+Test Suite 'SleepNearCompleteBoundaryTests' started at 2026-12-07 20:08:56.235
+Test Case 'SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate' started at 2026-12-07 20:08:56.235
+/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:28: error: SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate : XCTUnwrap failed: expected non-nil value of type "Double" - 
+/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:28: error: SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate : XCTAssertEqual threw error "XCTestErrorWhileUnwrappingOptional()" - 
+/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:29: error: SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate : XCTAssertEqual failed: ("nil") is not equal to ("Optional("~1:39")") - 
+Test Case 'SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate' failed (0.004 seconds)
+Test Case 'SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate' started at 2026-12-07 20:08:56.240
+/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:38: error: SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate : XCTUnwrap failed: expected non-nil value of type "Double" - 
+/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:38: error: SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate : XCTAssertEqual threw error "XCTestErrorWhileUnwrappingOptional()" - 
+/tmp/strap-roundoff-68wc_sdv/BoundaryTests.swift:39: error: SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate : XCTAssertEqual failed: ("nil") is not equal to ("Optional("~3:18")") - 
+Test Case 'SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate' failed (0.0 seconds)
+Test Case 'SleepNearCompleteBoundaryTests.testOneRealSecondAboveEitherLimitRemainsRejected' started at 2026-12-07 20:08:56.240
+Test Case 'SleepNearCompleteBoundaryTests.testOneRealSecondAboveEitherLimitRemainsRejected' passed (0.0 seconds)
+Test Case 'SleepNearCompleteBoundaryTests.testInteriorEstimateAndCoverageFloorAreUnchanged' started at 2026-12-07 20:08:56.240
+Test Case 'SleepNearCompleteBoundaryTests.testInteriorEstimateAndCoverageFloorAreUnchanged' passed (0.001 seconds)
+Test Case 'SleepNearCompleteBoundaryTests.testNegativeAndNonfiniteStageDurationsRemainRejected' started at 2026-12-07 20:08:56.242
+Test Case 'SleepNearCompleteBoundaryTests.testNegativeAndNonfiniteStageDurationsRemainRejected' passed (0.001 seconds)
+Test Case 'SleepNearCompleteBoundaryTests.testOvercountAndEmptyWindowRemainRejected' started at 2026-12-07 20:08:56.242
+Test Case 'SleepNearCompleteBoundaryTests.testOvercountAndEmptyWindowRemainRejected' passed (0.0 seconds)
+Test Case 'SleepNearCompleteBoundaryTests.testCompleteSessionRetainsCanonicalDurationWithoutEstimate' started at 2026-12-07 20:08:56.243
+Test Case 'SleepNearCompleteBoundaryTests.testCompleteSessionRetainsCanonicalDurationWithoutEstimate' passed (0.001 seconds)
+Test Suite 'SleepNearCompleteBoundaryTests' failed at 2026-12-07 20:08:56.243
+	 Executed 7 tests, with 6 failures (2 unexpected) in 0.007 (0.007) seconds
+Test Suite 'strap-roundoff-68wc_sdv.xctest' failed at 2026-12-07 20:08:56.243
+	 Executed 7 tests, with 6 failures (2 unexpected) in 0.007 (0.007) seconds
+Test Suite 'All tests' failed at 2026-12-07 20:08:56.243
+	 Executed 7 tests, with 6 failures (2 unexpected) in 0.007 (0.007) seconds

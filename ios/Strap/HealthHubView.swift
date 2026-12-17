@@ -5,16 +5,19 @@ import SwiftUI
 struct HealthHubView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var showingECGArchive = false
 
     private var demo: Bool { store.isPreview }
 
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
+                healthspanHero
                 healthMonitorCard
                 stressMonitorCard
-                healthspanHero
-                if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel) {
+                if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel)
+                    || store.band.durableRevisionFrameCounts[16, default: 0] > 0
+                    || store.band.durableRevisionFrameCounts[17, default: 0] > 0 {
                     passiveECGCard
                 }
                 Panel {
@@ -30,6 +33,16 @@ struct HealthHubView: View {
             }
         }
         .strapTabTypography("Health")
+        .sheet(isPresented: $showingECGArchive) {
+            NavigationStack {
+                ECGArchiveView { try await store.band.archivedECGSegments() }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showingECGArchive = false }
+                        }
+                    }
+            }
+        }
     }
 
     private var passiveECGCard: some View {
@@ -58,44 +71,83 @@ struct HealthHubView: View {
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            Button("Review saved ECG segments") { showingECGArchive = true }
+                .foregroundStyle(Color.appAccent)
         }
         .padding(.bottom, 14)
     }
 
     private var healthspanHero: some View {
-        NavigationLink(value: Route.healthspan) {
-            Panel {
-                HStack(spacing: StrapDesign.Layout.itemSpacing) {
-                    Image(systemName: StrapIcon.Metric.healthspan)
-                        .foregroundStyle(Color.appAccent)
-                        .accessibilityHidden(true)
-                    Text("Healthspan").font(.headline)
-                    Spacer()
-                    Image(systemName: StrapIcon.Navigation.chevronRight)
-                        .foregroundStyle(Color.appMuted)
-                        .accessibilityHidden(true)
-                }
-                VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
-                    Text("Fitness age").font(.subheadline)
-                    if let years = demo ? 25 : fitnessSnapshot?.years {
-                        Text(years, format: .number.precision(.fractionLength(1)))
-                            .font(StrapTypography.metric(30))
-                            .accessibilityLabel("Fitness age " + years.formatted(.number.precision(.fractionLength(1))) + " years")
-                    } else {
-                        Text("Building your baseline")
-                            .font(.footnote)
+        VStack(alignment: .leading, spacing: 12) {
+            NavigationLink(value: Route.healthspan) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("HEALTHSPAN")
+                            .font(StrapTypography.body(15, weight: .bold))
+                            .tracking(StrapTypography.headingTracking)
+                        Spacer()
+                        Image(systemName: StrapIcon.Navigation.chevronRight)
                             .foregroundStyle(Color.appMuted)
+                            .accessibilityHidden(true)
                     }
-                    Text("Pace of aging requires a validated trend.")
-                        .font(.footnote)
-                        .foregroundStyle(Color.appMuted)
+                    HealthspanOrb(years: demo ? 25 : fitnessSnapshot?.years,
+                                  chronologicalYears: demo ? 30 : fitnessSnapshot?.comparisonAge,
+                                  showsComparison: false)
+                        .frame(height: typeSize.isAccessibilitySize ? 280 : 310)
+                    if !demo && fitnessSnapshot == nil {
+                        Text("Building your baseline")
+                            .font(StrapTypography.body(16, weight: .semibold))
+                        Text("Collect qualifying resting heart rate and activity data to reveal your fitness-age estimate.")
+                            .font(StrapTypography.body(12))
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Your fitness-age estimate")
+                            .font(StrapTypography.body(14, weight: .semibold))
+                        Text("STRAP’s independent estimate · not a clinical biological-age measurement")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .padding(.top, StrapDesign.Layout.itemSpacing)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.appFG)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens Healthspan details")
+            .accessibilityIdentifier("healthspan.open")
+
+            NavigationLink(value: Route.healthspan) {
+                Panel {
+                    HStack {
+                        Text("PACE OF AGING")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .tracking(StrapTypography.headingTracking)
+                        Spacer()
+                        Image(systemName: StrapIcon.Navigation.chevronRight)
+                            .foregroundStyle(Color.appMuted)
+                            .accessibilityHidden(true)
+                    }
+                    Text("—")
+                        .font(StrapTypography.metric(36))
+                    Text("Pending validation")
+                        .font(StrapTypography.body(13, weight: .semibold))
+                        .foregroundStyle(Color.appMuted)
+                    Text("A validated long-term trend is required.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.appFG)
+            .accessibilityIdentifier("healthHub.pace")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.appFG)
-        .accessibilityIdentifier("healthspan.open")
+        .padding(.bottom, AppLayout.cardSpacing)
     }
 
     private var fitnessSnapshot: FitnessAgeSnapshot? { store.fitnessSnapshot }
@@ -188,8 +240,19 @@ struct HealthHubView: View {
 
     // MARK: Stress Monitor card (drill-in)
 
+    private var stressDisplay: StressMonitorPresentation {
+        StressMonitorPresentation(
+            v2: store.band.stressEngineV2,
+            legacy: store.band.stress,
+            legacySeries: store.band.summary?.stressSeries ?? [],
+            now: Date(),
+            provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil
+        )
+    }
+
     private var stressMonitorCard: some View {
-        NavigationLink(value: Route.stress) {
+        let display = stressDisplay
+        return NavigationLink(value: Route.stress) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("STRESS MONITOR")
@@ -204,7 +267,7 @@ struct HealthHubView: View {
                             .font(StrapTypography.body(9.5)).tracking(0.6)
                             .foregroundStyle(Color.appMuted)
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(demo ? String(format: "%.1f", SampleData.stressGauge) : stressText)
+                            Text(demo ? String(format: "%.1f", SampleData.stressGauge) : stressText(display))
                                 .font(StrapTypography.metric(26, weight: .bold))
                                 .foregroundStyle(Color.appFG)
                             Text("/ 3")
@@ -216,14 +279,13 @@ struct HealthHubView: View {
                         LineChart(values: SampleData.stressMiniSeries, color: .appGood,
                                   minY: 0, maxY: 3, height: 60)
                             .frame(width: 150)
-                    } else if let series = store.band.summary?.stressSeries,
-                              !StressDayChart.todayPoints(series).isEmpty {
-                        StressDayChart(points: series)
+                    } else if !StressDayChart.todayPoints(display.series).isEmpty {
+                        StressDayChart(points: display.series)
                             .frame(width: 120)
                     }
                 }
                 if !demo {
-                    Text(stressDetail)
+                    Text(display.status)
                         .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
                 }
             }
@@ -237,14 +299,9 @@ struct HealthHubView: View {
         .padding(.bottom, 11)
     }
 
-    private var stressText: String {
-        guard let index = store.band.stress.index else { return "—" }
+    private func stressText(_ display: StressMonitorPresentation) -> String {
+        guard let index = display.index else { return "—" }
         return String(format: "%.1f", index)
-    }
-
-    private var stressDetail: String {
-        if let reason = store.band.stress.reason { return reason }
-        return "\(store.band.stress.band) — SD of lnRMSSD below your awake norm."
     }
 
     // MARK: Honest limitations

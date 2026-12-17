@@ -173,14 +173,59 @@ enum SleepCoach {
     }
 
     /// A completed night cannot contribute to the target it is evaluated against.
+    /// Optional prior-day physiological strain adds restorative need (up to +0.75h at 21.0 strain)
+    /// and verified daytime naps credit against accumulated sleep debt.
     static func scoredNightNeed(baseNeedHours: Double, priorNights: [RecordedNight],
-                                wakeDate: Date, calendar: Calendar = .current) -> SleepNeedBreakdown {
+                                wakeDate: Date,
+                                priorDayStrain: Double? = nil,
+                                priorDayNapHours: Double = 0,
+                                calendar: Calendar = .current) -> SleepNeedBreakdown {
         let wakeDay = calendar.startOfDay(for: wakeDate)
         let priorDay = calendar.date(byAdding: .day, value: -1, to: wakeDay) ?? wakeDay
         let dateKey = JournalStore.dayKey(for: wakeDate, calendar: calendar)
         let eligible = recentNights(priorNights, ending: priorDay, calendar: calendar)
             .filter { $0.dateKey < dateKey }
-        return sleepNeed(baseNeedHours: baseNeedHours, debtHours: sleepDebt(nights: eligible))
+        let rawDebt = sleepDebt(nights: eligible)
+        let napCredit = priorDayNapHours.isFinite && priorDayNapHours > 0 ? min(3.0, priorDayNapHours) : 0
+        let adjustedDebt = rawDebt.map { max(0.0, $0 - napCredit) }
+        return sleepNeed(baseNeedHours: baseNeedHours, debtHours: adjustedDebt, dayStrain: priorDayStrain)
+    }
+
+    /// One target for canonical and bounded End Sleep paths. Daily sleepHours
+    /// already includes complete naps. A represented day cannot get another
+    /// nap credit; only complete, nonoverlapping, otherwise unrepresented naps can.
+    static func scoredNightNeed(baseNeedHours: Double, days: [DayMetrics],
+                                sessions: [SleepSession], imported: [String: WhoopImportedDay],
+                                corrections: [String: [Int]], session: SleepSession,
+                                calendar: Calendar = .current) -> SleepNeedBreakdown {
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let wakeCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let priorDay = wakeCalendar.date(byAdding: .day, value: -1,
+            to: wakeCalendar.startOfDay(for: wake)) ?? wake
+        let priorKey = JournalStore.dayKey(for: priorDay, calendar: wakeCalendar)
+        let recorded = recordedNights(days: days, sessions: sessions, imported: imported,
+            baselineHours: baseNeedHours, corrections: corrections, calendar: wakeCalendar)
+        let strain = days.first { $0.dateKey == priorKey }?.strain
+        var credited: [Range<Int>] = []
+        var napHours = 0.0
+        if !recorded.contains(where: { $0.dateKey == priorKey }) {
+            let candidates = sessions.filter {
+                $0.classification == .nap && $0.endUnix <= session.startUnix &&
+                $0.endUnix > $0.startUnix &&
+                JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)),
+                                    calendar: wakeCalendar) == priorKey
+            }.sorted { ($0.asleepHours ?? 0) > ($1.asleepHours ?? 0) }
+            for nap in candidates {
+                guard let hours = nap.asleepHours, hours.isFinite, hours > 0 else { continue }
+                let bounds = nap.startUnix..<nap.endUnix
+                guard !credited.contains(where: { $0.overlaps(bounds) }) else { continue }
+                credited.append(bounds)
+                napHours += hours
+            }
+        }
+        return scoredNightNeed(baseNeedHours: baseNeedHours, priorNights: recorded,
+            wakeDate: wake, priorDayStrain: strain, priorDayNapHours: napHours,
+            calendar: wakeCalendar)
     }
 
     static func recommendation(

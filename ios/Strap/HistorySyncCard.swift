@@ -6,17 +6,25 @@ struct HistorySyncCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var band: BandLink { store.band }
 
+    private var stage: HistorySyncPresentation { band.historySyncPresentation }
+
+    private var unresolvedIncident: HistoryOffloadIncident? {
+        guard band.hasIncompleteHistoryForContract else { return nil }
+        return band.lastHistoryOffloadIncident
+    }
+
+    private var failed: Bool { stage == .failed }
+
     private var visible: Bool {
-        !store.isPreview && (band.status == .draining || band.isSavingHistory
-                            || band.isAnalyzingHistory || band.historySyncError != nil)
+        !store.isPreview && (stage.isWorking || failed)
     }
 
     var body: some View {
         if visible {
             BandDevicePanel {
-                Label(title, systemImage: band.historySyncError == nil ? "arrow.trianglehead.clockwise" : "exclamationmark.circle")
+                Label(title, systemImage: failed ? "exclamationmark.circle" : "arrow.trianglehead.clockwise")
                     .font(StrapTypography.body(14, weight: .semibold))
-                    .foregroundStyle(band.historySyncError == nil ? Color.appFG : Color.appWarn)
+                    .foregroundStyle(failed ? Color.appWarn : Color.appFG)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("historySync.title")
 
@@ -25,8 +33,23 @@ struct HistorySyncCard: View {
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if band.historySyncError == nil {
-                    if band.status != .draining && !band.isSavingHistory,
+                if failed, let incident = unresolvedIncident {
+                    Text(incident.diagnosis)
+                        .font(StrapTypography.body(12, weight: .semibold))
+                        .foregroundStyle(Color.appWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(incident.evidence)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Last observed failure. This does not establish a firmware defect. Firmware Lab retains the incident for comparison.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !failed {
+                    if stage == .analyzing,
                        let progress = band.historyProgress, let fraction = progress.fraction {
                         ProgressView(value: fraction) {
                             Text(progress.title)
@@ -41,7 +64,11 @@ struct HistorySyncCard: View {
                         ProgressView().tint(Color.appAccent)
                     }
                 } else if band.connectionPresentation == .ready {
-                    Button("Retry sync") { band.retryHistorySync() }
+                    Button("Retry sync") {
+                        guard band.canRetryHistoryRecovery else { return }
+                        band.retryHistorySync()
+                    }
+                        .disabled(!band.canRetryHistoryRecovery)
                         .buttonStyle(.bordered)
                         .controlSize(.large)
                         .accessibilityIdentifier("historySync.retry")
@@ -52,18 +79,28 @@ struct HistorySyncCard: View {
     }
 
     private var title: String {
-        if band.historySyncError != nil { return "History sync needs attention" }
-        if band.status == .draining { return "Syncing band history" }
-        if band.isSavingHistory { return "Saving band history" }
-        return band.historyProgress?.title ?? "Analyzing band history"
+        switch stage {
+        case .failed: return "History sync needs attention"
+        case .preparing: return "Preparing band sync"
+        case .receiving: return "Syncing band history"
+        case .validating: return "Validating band history"
+        case .saving: return "Saving band history"
+        case .analyzing: return band.historyProgress?.title ?? "Analyzing band history"
+        case .idle, .complete: return ""
+        }
     }
 
     private var detail: String {
-        if let error = band.historySyncError { return error }
-        if band.status == .draining {
+        if failed {
+            return band.historySyncError ?? "History is incomplete. The previous failure was retained locally."
+        }
+        if stage == .receiving || stage == .validating {
             return "\(band.historyDurableRecords) records saved so far"
         }
-        if band.isSavingHistory {
+        if stage == .preparing {
+            return "Checking the band clock before requesting history."
+        }
+        if stage == .saving {
             return "STRAP is saving the transferred data to this iPhone."
         }
         if let progress = band.historyProgress, progress.total > 0 {

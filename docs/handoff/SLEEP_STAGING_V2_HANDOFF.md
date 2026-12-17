@@ -120,3 +120,8 @@ Design only (round 3 section 4). Not implemented. No model trained on STRAP's ow
 3. Owner: confirm whether empty seconds produce packets.
 4. Owner or local checkout: tabulate resp_regularity availability by heart-rate band and stage on retained nights (summary only).
 5. Keep V2 shadow-only. No promotion without independent real-night multi-night validation and owner approval.
+
+
+## 2026-12-17 conflict reconciliation
+
+The current main implementation, including its newer V2–V5 shadow options, retained-history and memory protections, V1 defaults, and five exact matching native V2/export test files, is retained unchanged. SleepStagerReplay now counts only contiguous stage transitions, matching current main. The existing BandLink diagnostics export method is also retained. The old SleepAnalysisView export control is **not reintroduced**: re-exposing this potentially memory-intensive export needs native device stress validation following the RAM/Jetsam work. The original UI proposal remains in the first-parent history of this draft. This reconciliation adds only the previously absent research documents and offline replay utilities; no candidate staging is promoted, no production physiological behavior is changed. The offline shell harness follows the current main Foundation-only capture-recovery extraction. Exact-head CI and actual local Swift replay/retained-device validation remain pending.

@@ -1,0 +1,115 @@
+diff --git a/ios/Strap/Analysis/AnalysisTypes.swift b/ios/Strap/Analysis/AnalysisTypes.swift
+--- a/ios/Strap/Analysis/AnalysisTypes.swift
++++ b/ios/Strap/Analysis/AnalysisTypes.swift
+@@ -404,6 +404,9 @@
+     var awakeRestingHR: Double? = nil
+     var restingHRWindowSeconds: Int? = nil
+     var respiratoryWindows: Int? = nil
++    /// Exact-night estimator explanation when respiratory rate is unavailable.
++    /// Optional for legacy snapshots; never changes metric qualification.
++    var respiratoryReason: String? = nil
+     var skinTemperatureC: Double? = nil
+     var skinTemperatureSeconds: Int? = nil
+     var skinTemperatureSource: String? = nil
+diff --git a/ios/Strap/Band/BandLink.swift b/ios/Strap/Band/BandLink.swift
+--- a/ios/Strap/Band/BandLink.swift
++++ b/ios/Strap/Band/BandLink.swift
+@@ -1556,6 +1556,7 @@
+                 let respiration = Respiration.estimate(segment)
+                 freshDays[index].respiratoryRate = respiration.breathsPerMinute
+                 freshDays[index].respiratoryWindows = respiration.windows
++                freshDays[index].respiratoryReason = respiration.reason
+                 let datedNights = Array(allDays.map { existing in
+                     freshDays.first(where: { $0.dateKey == existing.dateKey }) ?? existing
+                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
+@@ -2306,6 +2307,7 @@
+                     let respiration = Respiration.estimate(nightRows)
+                     nightlyDay?.respiratoryRate = respiration.breathsPerMinute
+                     nightlyDay?.respiratoryWindows = respiration.windows
++                    nightlyDay?.respiratoryReason = respiration.reason
+                 }
+                 // A stale row for this day must not supply another window's
+                 // nightly HRV, consistency, or sleep duration.
+@@ -2576,6 +2578,7 @@
+                     awakeRestingHR: old.awakeRestingHR,
+                     restingHRWindowSeconds: old.restingHRWindowSeconds,
+                     respiratoryWindows: old.respiratoryWindows,
++                    respiratoryReason: old.respiratoryReason,
+                     skinTemperatureC: old.skinTemperatureC,
+                     skinTemperatureSeconds: old.skinTemperatureSeconds,
+                     skinTemperatureSource: old.skinTemperatureSource,
+diff --git a/ios/Strap/Analysis/CaptureAnalysis.swift b/ios/Strap/Analysis/CaptureAnalysis.swift
+--- a/ios/Strap/Analysis/CaptureAnalysis.swift
++++ b/ios/Strap/Analysis/CaptureAnalysis.swift
+@@ -553,7 +553,8 @@
+         }()
+         let legacyFillAllowed = !replacesSleep && sameSession
+         let useFreshRespiratory = replacesSleep || (legacyFillAllowed
+-            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil)
++            && previous.respiratoryRate == nil && previous.respiratoryWindows == nil
++            && previous.respiratoryReason == nil)
+         let useFreshSleepPerformance = replacesSleep || (legacyFillAllowed
+             && previous.sleepPerformancePct == nil)
+         let useFreshTemperature = replacesSleep || (legacyFillAllowed
+@@ -588,6 +589,7 @@
+                 awakeRestingHR: fresh.awakeRestingHR ?? previous.awakeRestingHR,
+                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
+                 respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
++                respiratoryReason: useFreshRespiratory ? fresh.respiratoryReason : previous.respiratoryReason,
+                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
+                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
+                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
+diff --git a/ios/Strap/Analysis/HealthMonitor.swift b/ios/Strap/Analysis/HealthMonitor.swift
+--- a/ios/Strap/Analysis/HealthMonitor.swift
++++ b/ios/Strap/Analysis/HealthMonitor.swift
+@@ -12,6 +12,7 @@
+     var nightlyTemperatureCandidate: Double? = nil
+     // Research-only candidate; deliberately excluded from measured vital counts.
+     var nightlyOxygenCandidate: Double? = nil
++    var unavailableReason: String? = nil
+     var verifiedWithinRange: Bool { status == .withinRange }
+     var statusText: String {
+         switch status {
+@@ -74,6 +75,7 @@
+     }
+     var referenceText: String {
+         if vital == .oxygen { return "Research estimate only — not a validated oxygen reading" }
++        if value == nil, let unavailableReason { return unavailableReason }
+         guard let reference else { return "Personal baseline: \(baselineDays)/7 prior nights" }
+         let format = vital == .temperature ? "%+.1f to %+.1f °C" :
+             (vital == .respiration ? "%.1f–%.1f rpm" : (vital == .rhr ? "%.0f–%.0f bpm" : "%.0f–%.0f ms"))
+@@ -146,7 +148,9 @@
+             let status: HealthReading.Status
+             if let value { status = range.map { $0.contains(value) ? .withinRange : .outsideRange } ?? .calibrating }
+             else { status = .unavailable }
+-            return HealthReading(vital: vital, value: value, status: status, baselineDays: values.count, reference: range)
++            let reason = vital == .respiration && value == nil ? current?.respiratoryReason : nil
++            return HealthReading(vital: vital, value: value, status: status,
++                                 baselineDays: values.count, reference: range, unavailableReason: reason)
+         }
+         return HealthMonitorSnapshot(readings: readings,
+                                      freshness: analyzing ? .recalculating : .current)
+diff --git a/ios/Strap/HealthView.swift b/ios/Strap/HealthView.swift
+--- a/ios/Strap/HealthView.swift
++++ b/ios/Strap/HealthView.swift
+@@ -154,7 +154,7 @@
+             .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+             .lineLimit(2)
+             .frame(maxWidth: .infinity, alignment: .leading)
+-            if demo || reading.reference == nil || reading.status == .candidate {
++            if demo || reading.reference == nil || reading.status == .candidate || reading.unavailableReason != nil {
+                 Text(demo ? "Design preview" : reading.referenceText)
+                     .font(StrapTypography.body(10)).foregroundStyle(Color.appMuted)
+                     .fixedSize(horizontal: false, vertical: true)
+diff --git a/ios/Strap/Analysis/WhoopImportedHistory.swift b/ios/Strap/Analysis/WhoopImportedHistory.swift
+--- a/ios/Strap/Analysis/WhoopImportedHistory.swift
++++ b/ios/Strap/Analysis/WhoopImportedHistory.swift
+@@ -36,6 +36,8 @@
+             sleepPerformancePct: protectedSleep ? local.sleepPerformancePct : local.sleepPerformancePct ?? performance,
+             zoneSeconds: local.zoneSeconds, awakeLnRMSSD: local.awakeLnRMSSD, awakeRestingHR: local.awakeRestingHR,
+             restingHRWindowSeconds: local.restingHRWindowSeconds, respiratoryWindows: local.respiratoryWindows,
++            // A chart-only imported rate must not inherit the local estimator's failure reason.
++            respiratoryReason: local.respiratoryRate == nil && respiratoryRate != nil ? nil : local.respiratoryReason,
+             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
+             skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.oxygenCandidatePct,
+             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)

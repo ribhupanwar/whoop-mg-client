@@ -20,7 +20,7 @@ struct JournalView: View {
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
-                Text(Self.headerFormatter.string(from: Date()))
+                Text(JournalDatePresentation.title(for: entry.dateKey) ?? "Date unavailable")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
                     .padding(.bottom, 10)
@@ -191,11 +191,30 @@ struct JournalView: View {
         loaded = true
     }
 
-    private static let headerFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEEE d MMMM"
-        return formatter
-    }()
+}
+
+/// A draft keeps the civil day it was opened for, including after midnight.
+/// Invalid persisted keys must not acquire today's date through a fallback.
+enum JournalDatePresentation {
+    static func title(for dayKey: String, calendar: Calendar = .current,
+                      locale: Locale = .current) -> String? {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.calendar = calendar
+        parser.timeZone = calendar.timeZone
+        parser.dateFormat = "yyyy-MM-dd"
+        parser.isLenient = false
+        guard let date = parser.date(from: dayKey), parser.string(from: date) == dayKey else {
+            return nil
+        }
+
+        let display = DateFormatter()
+        display.locale = locale
+        display.calendar = calendar
+        display.timeZone = calendar.timeZone
+        display.dateFormat = "EEEE d MMMM"
+        return display.string(from: date)
+    }
 }
 
 enum JournalComparisonMetric: String, CaseIterable {
