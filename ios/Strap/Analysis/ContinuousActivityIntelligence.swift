@@ -50,6 +50,41 @@ enum ContinuousActivityIntelligence {
         let spectralCPM: Double?
     }
 
+    /// Sums positive step increments without bridging provenance switches or transient counter wraps.
+    static func provenanceStepDelta(_ samples: [V18Sample]) -> Int {
+        var totalSteps = 0
+        var prevStep: Int? = nil
+        var prevProv: V18StepSourceProvenance? = nil
+        var prevUnix: Int? = nil
+        for sample in samples {
+            let prov = sample.stepSourceProvenance
+            let cur = sample.stepCounter
+            let su = Int(sample.unix)
+            if let oldProv = prevProv, oldProv != prov {
+                prevStep = cur
+                prevProv = prov
+                prevUnix = su
+                continue
+            }
+            if let cur, cur >= 0 {
+                if let prev = prevStep {
+                    let dt = prevUnix.map { max(1, su - $0) } ?? 1
+                    let maxInc = 6 * dt
+                    if cur >= prev {
+                        let delta = cur - prev
+                        if delta <= maxInc { totalSteps += delta }
+                    } else if cur <= maxInc {
+                        totalSteps += cur
+                    }
+                }
+                prevStep = cur
+                prevUnix = su
+            }
+            prevProv = prov
+        }
+        return totalSteps
+    }
+
     /// Computes step cadence (spm) without bridging inner[56]&0x10 provenance switches.
     static func provenanceIsolatedStepRateSPM(_ samples: [V18Sample]) -> Double {
         var totalSteps = 0
@@ -175,9 +210,14 @@ enum ContinuousActivityIntelligence {
 
         if (28.0...95.0).contains(meanGyro) && (0.09...0.26).contains(meanAccel) && burstRatio < 0.10 {
             scores[.elliptical, default: 0] += 0.44
+        } else if meanGyro == 0.0 && (0.09...0.26).contains(meanAccel) && burstRatio < 0.10 && (85.0...145.0).contains(stepSPM) && walkFrac < 0.40 && runFrac < 0.10 {
+            scores[.elliptical, default: 0] += 0.24
         }
         if (85.0...145.0).contains(stepSPM) && runFrac < 0.10 && walkFrac < 0.40 {
             scores[.elliptical, default: 0] += 0.36
+        }
+        if let cpm = spectralCPM, (95.0...150.0).contains(cpm) && runFrac < 0.10 {
+            scores[.elliptical, default: 0] += 0.18
         }
 
         let zcRows = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
@@ -185,9 +225,14 @@ enum ContinuousActivityIntelligence {
         let zcZ = zcRows.isEmpty ? 0.0 : Stats.mean(zcRows.map { Double($0[2]) })
         if stepSPM < 12.0 && meanGyro >= 42.0 && (0.09...0.32).contains(meanAccel) && burstRatio < 0.08 {
             scores[.rowing, default: 0] += 0.48
+        } else if meanGyro == 0.0 && stepSPM < 12.0 && (0.09...0.32).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 2 && (zcX > zcZ || (spectralCPM.map { (18.0...46.0).contains($0) } ?? false)) {
+            scores[.rowing, default: 0] += 0.36
         }
         if orientChanges <= 2 && burstRatio < 0.08 && (zcX > zcZ || (spectralCPM.map { (18.0...46.0).contains($0) } ?? false)) {
             scores[.rowing, default: 0] += 0.38
+        }
+        if hrLift >= 18.0 && stepSPM < 12.0 && burstRatio < 0.08 {
+            scores[.rowing, default: 0] += 0.16
         }
 
         let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06
@@ -323,8 +368,8 @@ enum ContinuousActivityIntelligence {
             let refDur = refEnd - refStart + 1
             let meanHRVal = Stats.mean(active.map(\.eval.meanHR))
             let netActiveS = max(0, refDur - bridgedPauseSeconds)
-            let refSteps = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }.compactMap(\.stepCounter)
-            let stepDeltaVal = (refSteps.first != nil && refSteps.last != nil && refSteps.last! >= refSteps.first!) ? (refSteps.last! - refSteps.first!) : 0
+            let spanSamples = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }
+            let stepDeltaVal = provenanceStepDelta(spanSamples)
             let hasIMU = provs.contains { $0 != .unavailable }
             let activeFrac = Double(kinds.count) / Double(max(1, active.count))
             let minFrac = dominant == .strengthTraining ? 0.40 : 0.60

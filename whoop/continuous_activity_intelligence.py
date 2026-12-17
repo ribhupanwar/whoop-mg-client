@@ -69,6 +69,36 @@ class ContinuousWorkoutSession:
     detection_latency_s: int = 0
 
 
+def _provenance_step_delta(samples: Sequence[V18Sample]) -> int:
+    """Sum positive step increments without bridging provenance switches or transient counter wraps."""
+    total_steps = 0
+    prev_step: int | None = None
+    prev_prov: str | None = None
+    prev_unix: int | None = None
+    for s in samples:
+        prov = s.step_source_provenance
+        cur = s.step_motion_counter
+        if prev_prov is not None and prov != prev_prov:
+            prev_step = cur
+            prev_prov = prov
+            prev_unix = s.unix
+            continue
+        if cur is not None and cur >= 0:
+            if prev_step is not None:
+                dt = max(1, s.unix - prev_unix) if prev_unix is not None else 1
+                max_step_inc = 6 * dt
+                if cur >= prev_step:
+                    delta = cur - prev_step
+                    if delta <= max_step_inc:
+                        total_steps += delta
+                elif cur <= max_step_inc:
+                    total_steps += cur
+            prev_step = cur
+            prev_unix = s.unix
+        prev_prov = prov
+    return total_steps
+
+
 def _provenance_step_rate_spm(samples: Sequence[V18Sample]) -> float:
     """Compute step rate (spm) without bridging inner[56]&0x10 provenance switches."""
     total_steps = 0
@@ -192,17 +222,21 @@ def _score_window(
     is_outdoor_bike = orient_changes >= 1 or burst_ratio >= 0.025 or mean_gyro >= 28.0
     scores[SportKind.OUTDOOR_CYCLING if is_outdoor_bike else SportKind.INDOOR_CYCLING] = bike_score
 
-    # Elliptical: smooth bilateral swing without high impact jerk, elevated gyro + moderate steps/cadence
+    # Elliptical: smooth bilateral swing without high impact jerk, elevated gyro (or accel+cadence smoothness when gyro absent)
     if 28.0 <= mean_gyro <= 95.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10:
         scores[SportKind.ELLIPTICAL] += 0.44
+    elif mean_gyro == 0.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10 and 85.0 <= step_spm <= 145.0 and walk_frac < 0.40 and run_frac < 0.10:
+        scores[SportKind.ELLIPTICAL] += 0.24
     if 85.0 <= step_spm <= 145.0 and run_frac < 0.10 and walk_frac < 0.40:
         scores[SportKind.ELLIPTICAL] += 0.36
     if spectral_cpm is not None and 95.0 <= spectral_cpm <= 150.0 and run_frac < 0.10:
         scores[SportKind.ELLIPTICAL] += 0.18
 
-    # Rowing: rhythmic low-frequency stroke (~18..40 spm -> continuous cyclic gyro, low burstiness, near-zero steps)
+    # Rowing: rhythmic low-frequency stroke (~18..40 spm -> continuous cyclic gyro, or zc/spectral stroke when gyro absent)
     if step_spm < 12.0 and mean_gyro >= 42.0 and 0.09 <= mean_accel <= 0.32 and burst_ratio < 0.08:
         scores[SportKind.ROWING] += 0.48
+    elif mean_gyro == 0.0 and step_spm < 12.0 and 0.09 <= mean_accel <= 0.32 and burst_ratio < 0.08 and orient_changes <= 2 and (zc_x > zc_z or (spectral_cpm is not None and 18.0 <= spectral_cpm <= 46.0)):
+        scores[SportKind.ROWING] += 0.36
     if orient_changes <= 2 and burst_ratio < 0.08 and (zc_x > zc_z or (spectral_cpm is not None and 18.0 <= spectral_cpm <= 46.0)):
         scores[SportKind.ROWING] += 0.38
     if hr_lift >= 18.0 and step_spm < 12.0 and burst_ratio < 0.08:
@@ -369,8 +403,7 @@ def detect_continuous_workouts(
                 refined_start, refined_end = _refine_boundaries(active[0][0], active[-1][1], base_used)
                 ref_dur = refined_end - refined_start + 1
                 span_samples = ordered[pos_map.get(refined_start, 0) : pos_map.get(refined_end, len(ordered) - 1) + 1]
-                st_vals = [s.step_motion_counter for s in span_samples if s.step_motion_counter is not None]
-                step_delta_val = (st_vals[-1] - st_vals[0]) if len(st_vals) >= 2 and st_vals[-1] >= st_vals[0] else 0
+                step_delta_val = _provenance_step_delta(span_samples)
                 spm = step_delta_val / max(1.0, ref_dur / 60.0)
                 has_imu = any(p != MotionSourceProvenance.V18_ONLY for p in provs)
                 active_frac = len(kinds) / max(1, len(active))

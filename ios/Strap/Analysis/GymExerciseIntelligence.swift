@@ -799,6 +799,131 @@ enum GymExerciseIntelligence {
         return [f56[0]] + Array(f56.dropFirst(4)) + inv9
     }
 
+    private static func kinematicPCACycleInvariants16D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 12 else { return [Double](repeating: 0.0, count: 16) }
+        let mx = Stats.mean(Array(ax.prefix(n))), my = Stats.mean(Array(ay.prefix(n))), mz = Stats.mean(Array(az.prefix(n)))
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+        let dx = (0..<n).map { ax[$0] - mx }, dy = (0..<n).map { ay[$0] - my }, dz = (0..<n).map { az[$0] - mz }
+        let cxx = Stats.mean(dx.map { $0 * $0 }), cyy = Stats.mean(dy.map { $0 * $0 }), czz = Stats.mean(dz.map { $0 * $0 })
+        let cxy = Stats.mean((0..<n).map { dx[$0] * dy[$0] }), cxz = Stats.mean((0..<n).map { dx[$0] * dz[$0] }), cyz = Stats.mean((0..<n).map { dy[$0] * dz[$0] })
+        let trA = max(1e-9, cxx + cyy + czz)
+        var ux = 1.0, uy = 0.5, uz = 0.25
+        for _ in 0..<18 {
+            let nx = cxx * ux + cxy * uy + cxz * uz, ny = cxy * ux + cyy * uy + cyz * uz, nz = cxz * ux + cyz * uy + czz * uz
+            let nm = (nx * nx + ny * ny + nz * nz).squareRoot()
+            if nm <= 1e-12 { break }
+            ux = nx / nm; uy = ny / nm; uz = nz / nm
+        }
+        let lam1A = max(0.0, ux * (cxx * ux + cxy * uy + cxz * uz) + uy * (cxy * ux + cyy * uy + cyz * uz) + uz * (cxz * ux + cyz * uy + czz * uz))
+        let u1GravAlign = abs(ux * eg.0 + uy * eg.1 + uz * eg.2)
+        let flipU1 = (u1GravAlign > 0.25 && (ux * eg.0 + uy * eg.1 + uz * eg.2) < 0.0) ? -1.0 : 1.0
+        let rho = exp(-1.0 / (0.65 * sampleRateHz)), scv = (1.0 / sampleRateHz) * 6.0
+        var vel = [Double](), vPar = [Double](); vel.reserveCapacity(n); vPar.reserveCapacity(n)
+        var va = 0.0, vp = 0.0
+        var aPar = [Double](); aPar.reserveCapacity(n)
+        for i in 0..<n {
+            let u1v = flipU1 * (dx[i] * ux + dy[i] * uy + dz[i] * uz)
+            let apv = dx[i] * eg.0 + dy[i] * eg.1 + dz[i] * eg.2
+            aPar.append(apv)
+            va = rho * va + u1v * scv; vel.append(va)
+            vp = rho * vp + apv * scv; vPar.append(vp)
+        }
+        let vs = vel.sorted()
+        let velAsym = (vs[min(n - 1, Int(0.9 * Double(n)))] - vs[n / 2]) / max(1e-6, vs[min(n - 1, Int(0.9 * Double(n)))] - vs[Int(0.1 * Double(n))])
+        let parVelRMS = Stats.mean(vPar.map { $0 * $0 }).squareRoot()
+        let totVelRMS = max(1e-6, Stats.mean(vel.map { $0 * $0 }).squareRoot())
+
+        let dtJ = max(1, Int((0.08 * sampleRateHz).rounded()))
+        let amag = (0..<n).map { (dx[$0] * dx[$0] + dy[$0] * dy[$0] + dz[$0] * dz[$0]).squareRoot() }
+        var jerkP95 = 0.0, jerkPar = 0.0
+        if n > dtJ {
+            let jerks = (dtJ..<n).map { abs(amag[$0] - amag[$0 - dtJ]) }.sorted()
+            jerkP95 = jerks[min(jerks.count - 1, Int(0.95 * Double(jerks.count)))] / max(1e-6, Stats.mean(amag))
+            jerkPar = Stats.mean((dtJ..<n).map { let d = aPar[$0] - aPar[$0 - dtJ]; return d * d }).squareRoot() / max(1e-6, trA.squareRoot())
+        }
+        let parRMS = max(1e-6, Stats.mean(aPar.map { $0 * $0 }).squareRoot())
+        let negP = abs(aPar.min() ?? 0.0) / parRMS, posP = (aPar.max() ?? 0.0) / parRMS
+        let dipDrive = min(3.0, (negP * posP) / max(1e-6, negP + posP))
+        let rawMag = (0..<n).map { (ax[$0] * ax[$0] + ay[$0] * ay[$0] + az[$0] * az[$0]).squareRoot() }
+        let rmsSrt = rawMag.sorted()
+        let amagIQR = (rmsSrt[min(n - 1, Int(0.90 * Double(n)))] - rmsSrt[Int(0.10 * Double(n))]) / max(1e-6, Stats.mean(rawMag))
+
+        var gPlanarity = 0.0, g1Grav = 0.0, g1U1 = 0.0, gParIQR = 0.0, gP95Med = 0.0
+        if let gxp = gxDPS, let gyp = gyDPS, let gzp = gzDPS, min(gxp.count, min(gyp.count, gzp.count)) >= n {
+            let gxx = Stats.mean((0..<n).map { gxp[$0] * gxp[$0] }), gyy = Stats.mean((0..<n).map { gyp[$0] * gyp[$0] }), gzz = Stats.mean((0..<n).map { gzp[$0] * gzp[$0] })
+            let trG = gxx + gyy + gzz
+            if trG > 1e-4 {
+                let gxy = Stats.mean((0..<n).map { gxp[$0] * gyp[$0] }), gxz = Stats.mean((0..<n).map { gxp[$0] * gzp[$0] }), gyz = Stats.mean((0..<n).map { gyp[$0] * gzp[$0] })
+                var vxg = 1.0, vyg = 0.5, vzg = 0.25
+                for _ in 0..<18 {
+                    let nx = gxx * vxg + gxy * vyg + gxz * vzg, ny = gxy * vxg + gyy * vyg + gyz * vzg, nz = gxz * vxg + gyz * vyg + gzz * vzg
+                    let nm = (nx * nx + ny * ny + nz * nz).squareRoot()
+                    if nm <= 1e-12 { break }
+                    vxg = nx / nm; vyg = ny / nm; vzg = nz / nm
+                }
+                let lam1G = max(0.0, vxg * (gxx * vxg + gxy * vyg + gxz * vzg) + vyg * (gxy * vxg + gyy * vyg + gyz * vzg) + vzg * (gxz * vxg + gyz * vyg + gzz * vzg))
+                gPlanarity = lam1G / trG
+                g1Grav = abs(vxg * eg.0 + vyg * eg.1 + vzg * eg.2)
+                g1U1 = abs(vxg * ux + vyg * uy + vzg * uz)
+                let gpS = (0..<n).map { gxp[$0] * eg.0 + gyp[$0] * eg.1 + gzp[$0] * eg.2 }.sorted()
+                gParIQR = (gpS[min(n - 1, Int(0.9 * Double(n)))] - gpS[Int(0.1 * Double(n))]) / max(1.0, trG.squareRoot())
+                let gmagS = (0..<n).map { (gxp[$0] * gxp[$0] + gyp[$0] * gyp[$0] + gzp[$0] * gzp[$0]).squareRoot() }.sorted()
+                gP95Med = min(6.0, gmagS[min(n - 1, Int(0.95 * Double(n)))] / max(1.0, gmagS[n / 2]))
+            }
+        }
+        let wBox = max(5, Int((1.0 * sampleRateHz).rounded()))
+        var psX = [Double](repeating: 0.0, count: n + 1), psY = [Double](repeating: 0.0, count: n + 1), psZ = [Double](repeating: 0.0, count: n + 1)
+        for i in 0..<n { psX[i + 1] = psX[i] + ax[i]; psY[i + 1] = psY[i] + ay[i]; psZ[i + 1] = psZ[i] + az[i] }
+        let bx = (0..<n).map { (psX[$0 + 1] - psX[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
+        let by = (0..<n).map { (psY[$0 + 1] - psY[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
+        let bz = (0..<n).map { (psZ[$0 + 1] - psZ[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
+        let mbx = Stats.mean(bx), mby = Stats.mean(by), mbz = Stats.mean(bz)
+        let varB = Stats.mean((0..<n).map { (bx[$0] - mbx)*(bx[$0] - mbx) + (by[$0] - mby)*(by[$0] - mby) + (bz[$0] - mbz)*(bz[$0] - mbz) })
+        let tiltStd = min(1.0, varB.squareRoot())
+
+        let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
+        var s10: [Double] = []; var si = 0
+        while si < n { s10.append(vel[si]); si += step10 }
+        var cycleHz = 0.0
+        if s10.count >= 40 {
+            let m10 = Stats.mean(s10), c10 = s10.map { $0 - m10 }, e10 = c10.reduce(0.0) { $0 + $1 * $1 }
+            if e10 > 1e-9 {
+                let maxL = min(55, c10.count / 2 - 1)
+                let ac = (0...maxL).map { l in l == 0 ? 1.0 : (l..<c10.count).reduce(0.0) { $0 + c10[$1] * c10[$1 - l] } / e10 }
+                let pks = (10..<maxL).filter { ac[$0] >= ac[$0 - 1] && ac[$0] >= ac[$0 + 1] && ac[$0] >= 0.20 }
+                if let bl = pks.max(by: { ac[$0] < ac[$1] }) { cycleHz = 10.0 / Double(bl) }
+            }
+        }
+        return [lam1A / trA, u1GravAlign, velAsym, min(2.0, parVelRMS / totVelRMS),
+                jerkP95, jerkPar, dipDrive, amagIQR,
+                gPlanarity, g1Grav, g1U1, gParIQR,
+                gP95Med, tiltStd, cycleHz, min(3.0, parVelRMS)]
+    }
+
+    static func embedCanonicalHierarchical78D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        embedCanonicalHierarchical62D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+            + kinematicPCACycleInvariants16D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+    }
+
+    static func embedHybrid81D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        embedHybrid65D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+            + kinematicPCACycleInvariants16D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+    }
+
     static func embedHybrid65D(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
@@ -845,7 +970,7 @@ enum GymExerciseIntelligence {
         kPerClass: Int = 4,
         floorW: Double = 0.45,
         capW: Double = 2.2,
-        priorWVar: Double = 0.20
+        priorWVar: Double? = nil
     ) -> (mu: [Double], sd: [Double], fw: [Double], wg: [Double], centroids: [String: [[Double]]]) {
         let allVecs = samplesByLabel.values.flatMap { $0 }
         guard let d = allVecs.first?.count, d > 0 else {
@@ -863,6 +988,7 @@ enum GymExerciseIntelligence {
         let zAll = zBy.values.flatMap { $0 }
         let gMean = (0..<d).map { i in Stats.mean(zAll.map { $0[i] }) }
         let nTot = Double(max(1, allVecs.count))
+        let effPrior = priorWVar ?? max(0.20, min(1.0, 24.0 / nTot))
         var fw: [Double] = []; fw.reserveCapacity(d)
         for i in 0..<d {
             if sd[i] <= 1e-5 { fw.append(0.0); continue }
@@ -872,7 +998,7 @@ enum GymExerciseIntelligence {
                 bVar += Double(zs.count) * (cm - gMean[i]) * (cm - gMean[i])
                 for z in zs { wVar += (z[i] - cm) * (z[i] - cm) }
             }
-            fw.append(min(capW, max(floorW, ((bVar / nTot) / ((wVar / nTot) + priorWVar)).squareRoot())))
+            fw.append(min(capW, max(floorW, ((bVar / nTot) / ((wVar / nTot) + effPrior)).squareRoot())))
         }
         let wBy = zBy.mapValues { zs in zs.map { z in (0..<d).map { z[$0] * fw[$0] } } }
         let wAll = wBy.values.flatMap { $0 }
@@ -904,7 +1030,8 @@ enum GymExerciseIntelligence {
         wg: [Double],
         centroids: [String: [[Double]]],
         rejectSim: Double = 0.25,
-        rejectMargin: Double = 0.02
+        rejectMargin: Double = 0.02,
+        maxZRadius: Double? = nil
     ) -> (label: String?, similarity: Double, margin: Double) {
         let d = mu.count
         guard !centroids.isEmpty, feats.count >= d else { return (nil, 0.0, 0.0) }
@@ -915,7 +1042,16 @@ enum GymExerciseIntelligence {
         }.sorted { $0.1 > $1.1 }
         let best = scored[0]
         let margin = best.1 - (scored.count > 1 ? scored[1].1 : 0.0)
-        let accepted = best.1 >= rejectSim && margin >= rejectMargin
+        var zOK = true
+        if let maxZ = maxZRadius {
+            let activeSq = (0..<d).compactMap { i -> Double? in
+                guard fw[i] > 0 else { return nil }
+                let z = (feats[i] - mu[i]) / max(1e-6, sd[i])
+                return z * z
+            }
+            if !activeSq.isEmpty && Stats.mean(activeSq).squareRoot() > maxZ { zOK = false }
+        }
+        let accepted = best.1 >= rejectSim && margin >= rejectMargin && zOK
         return (accepted ? best.0 : nil, best.1, margin)
     }
 
@@ -1101,29 +1237,35 @@ enum GymExerciseIntelligence {
             raw = vel
         }
         let win = max(3, Int((0.28 * sampleRateHz).rounded()))
-        var smooth = [Double](repeating: 0, count: n)
-        for i in 0..<n { smooth[i] = Stats.mean(Array(raw[max(0, i - win + 1)...i])) }
+        var ps = [Double](repeating: 0.0, count: n + 1)
+        for i in 0..<n { ps[i + 1] = ps[i] + raw[i] }
+        var smooth = (0..<n).map { (ps[$0 + 1] - ps[max(0, $0 - win + 1)]) / Double(min(win, $0 + 1)) }
 
         let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
         var s10: [Double] = []
         var si = 0
         while si < n { s10.append(smooth[si]); si += step10 }
         var minGapS = useRotational ? 0.85 : max(minPeriodS, exerciseHint != nil ? 1.00 : minPeriodS)
-        if s10.count >= 60 && !useRotational {
+        if s10.count >= 50 && !useRotational {
             let m10 = Stats.mean(s10)
             let c10 = s10.map { $0 - m10 }
             let e10 = c10.reduce(0.0) { $0 + $1 * $1 }
             if e10 > 1e-9 {
+                let maxLag = min(56, c10.count / 2)
                 var acf: [Int: Double] = [:]
-                for lag in 10..<min(56, c10.count / 2) {
+                for lag in 8...maxLag {
                     acf[lag] = (lag..<c10.count).reduce(0.0) { $0 + c10[$1] * c10[$1 - lag] } / e10
                 }
-                if var bestLag = acf.max(by: { $0.value < $1.value })?.key {
+                let locPks = (10..<maxLag).filter { l in
+                    (acf[l] ?? 0) >= (acf[l - 1] ?? 0) && (acf[l] ?? 0) >= (acf[l + 1] ?? 0)
+                }
+                let candLags = locPks.isEmpty ? Array(10..<maxLag) : locPks
+                if var bestLag = candLags.max(by: { (acf[$0] ?? -1) < (acf[$1] ?? -1) }) {
                     let bestVal = acf[bestLag] ?? 0.0
                     if bestLag < 16 {
                         let dbl = bestLag * 2
                         for candD in [dbl - 1, dbl, dbl + 1] {
-                            if let v = acf[candD], v > 1.12 * max(0.0, bestVal), v >= 0.25 {
+                            if let v = acf[candD], v > 1.05 * max(0.0, bestVal), v >= 0.25 {
                                 bestLag = candD
                                 break
                             }
@@ -1131,22 +1273,26 @@ enum GymExerciseIntelligence {
                     }
                     if (acf[bestLag] ?? 0.0) >= 0.25 {
                         let estPeriodS = Double(bestLag) / 10.0
-                        minGapS = max(minGapS, 0.72 * estPeriodS)
+                        minGapS = max(minGapS, 0.85 * estPeriodS)
                         if estPeriodS > 2.8 {
                             let rhoSlow = exp(-1.0 / (0.85 * sampleRateHz))
                             var velSlow = [Double](); velSlow.reserveCapacity(n)
                             var vAcc = 0.0
                             let scaleV = (1.0 / sampleRateHz) * 6.0
                             for a in rawLin { vAcc = rhoSlow * vAcc + a * scaleV; velSlow.append(vAcc) }
-                            for i in 0..<n { smooth[i] = Stats.mean(Array(velSlow[max(0, i - win + 1)...i])) }
-                            minGapS = max(minGapS, 0.72 * estPeriodS)
+                            var psSl = [Double](repeating: 0.0, count: n + 1)
+                            for i in 0..<n { psSl[i + 1] = psSl[i] + velSlow[i] }
+                            smooth = (0..<n).map { (psSl[$0 + 1] - psSl[max(0, $0 - win + 1)]) / Double(min(win, $0 + 1)) }
                         }
                     }
                 }
             }
         }
         let srt = smooth.sorted()
-        let dynRange = srt[min(n - 1, Int(0.90 * Double(n)))] - srt[Int(0.10 * Double(n))]
+        let dynRange = max(
+            srt[min(n - 1, Int(0.90 * Double(n)))] - srt[Int(0.10 * Double(n))],
+            0.65 * (srt[min(n - 1, Int(0.98 * Double(n)))] - srt[Int(0.02 * Double(n))])
+        )
         guard dynRange >= 0.05 else { return ([], 0, []) }
         let effProm = max(minProminence, 0.28 * dynRange)
         let minGap = max(2, Int((minGapS * sampleRateHz).rounded()))
@@ -1220,7 +1366,8 @@ enum GymExerciseIntelligence {
         guard nmsCands.count > 2 else { return (nmsCands.map(\.returnS), 0, nmsCands) }
         let sortedRoms = nmsCands.map(\.rom).sorted()
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
-        let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : Stats.median(upper)
+        let medAll = Stats.median(sortedRoms)
+        let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : min(Stats.median(upper), 1.45 * medAll)
         let floor = max(effProm * 0.85, 0.42 * refRom)
         let keptEvents = nmsCands.filter { $0.rom >= floor }
         return (keptEvents.map(\.returnS), nmsCands.count - keptEvents.count, keptEvents)

@@ -331,5 +331,45 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.observedSingleWristReps, 6)
         XCTAssertNil(decodedLegacy.inferredAlternatingTotalReps)
         XCTAssertEqual(spSess.sets.first?.observedSingleWristReps, spSess.sets.first?.repCount)
+
+        // Phase 161-190: 78D cross-wrist invariance, 81D + z-radius OOD gate, and missing-gyro Elliptical + provenance switch
+        let e78 = GymExerciseIntelligence.embedCanonicalHierarchical78D(
+            ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0
+        )
+        let e78Mir = GymExerciseIntelligence.embedCanonicalHierarchical78D(
+            ax: sp.ax.map { -$0 }, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy.map { -$0 }, gzDPS: sp.gz.map { -$0 }, sampleRateHz: 50.0
+        )
+        XCTAssertEqual(e78.count, 78)
+        let cos78 = zip(e78, e78Mir).reduce(0.0) { $0 + $1.0 * $1.1 } / (
+            e78.reduce(0.0) { $0 + $1 * $1 }.squareRoot() * e78Mir.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        )
+        XCTAssertGreaterThan(cos78, 0.99)
+
+        let e81SP = GymExerciseIntelligence.embedHybrid81D(ax: sp.ax, ay: sp.ay, az: sp.az, gxDPS: sp.gx, gyDPS: sp.gy, gzDPS: sp.gz, sampleRateHz: 50.0)
+        let e81CH = GymExerciseIntelligence.embedHybrid81D(ax: chWave.ax, ay: chWave.ay, az: chWave.az, gxDPS: chWave.gx, gyDPS: chWave.gy, gzDPS: chWave.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e81SP.count, 81)
+        let fc81 = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(
+            samplesByLabel: ["shoulder_press": [e81SP, e81SP], "chest_press": [e81CH, e81CH]]
+        )
+        let jump = synthGymWave(seconds: 10, hz: 50, repHz: 1.5, gxDC: 0.1, gyDC: 0.9, gzDC: 0.1, axAmp: 1.2, ayAmp: 2.8, azAmp: 1.2, gyroAmpDPS: 220)
+        let e81Jump = GymExerciseIntelligence.embedHybrid81D(ax: jump.ax, ay: jump.ay, az: jump.az, gxDPS: jump.gx, gyDPS: jump.gy, gzDPS: jump.gz, sampleRateHz: 50.0)
+        let oodPred = GymExerciseIntelligence.scoreFisherCenteredMultiCentroid(
+            feats: e81Jump, mu: fc81.mu, sd: fc81.sd, fw: fc81.fw, wg: fc81.wg, centroids: fc81.centroids,
+            rejectSim: -1.0, rejectMargin: -1.0, maxZRadius: 3.0
+        )
+        XCTAssertNil(oodPred.label)
+
+        let ellipNoGyro: [V18Sample] = (0..<180).map { t in
+            sample(90_000 + t, hr: 64, dyn: 0.01, steps: 100, gait: 0)
+        } + (0..<240).map { t in
+            sample(
+                90_180 + t, hr: 136, dyn: 0.17,
+                steps: t < 150 ? (100 + 2 * t) : (t - 150) * 2,
+                gait: 0, swOverride: t < 150 ? 0 : 0x10, spectralBin: 160
+            )
+        }
+        let ellipDetected = ContinuousActivityIntelligence.detect(samples: ellipNoGyro, restingHR: 64.0)
+        XCTAssertEqual(ellipDetected.count, 1)
+        XCTAssertEqual(ellipDetected[0].sport, .elliptical)
     }
 }

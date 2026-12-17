@@ -25,8 +25,10 @@ from whoop.gym_exercise_intelligence import (
     count_reps_causal,
     detect_rep_events,
     embed_canonical_hierarchical_62d,
+    embed_canonical_hierarchical_78d,
     embed_canonical_temporal_56d,
     embed_hybrid_65d,
+    embed_hybrid_81d,
     embed_motion_window,
     embed_motion_window_64d,
     embed_motion_window_70d,
@@ -496,6 +498,86 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertLessEqual(abs(seg.observed_single_wrist_reps - 5), 1)
         self.assertTrue(seg.unilateral_alternating)
         self.assertEqual(seg.inferred_alternating_total_reps, 2 * seg.observed_single_wrist_reps)
+
+    def test_phase_161_78d_81d_ood_repv2_and_continuous_resilience(self):
+        # 1. 78-D coordinate-free mirror/cross-wrist invariance & 81-D + OOD z-radius rejection
+        sp = _synth_gym_wave(15, 50.0, 0.35, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        ch = _synth_gym_wave(15, 50.0, 0.45, 0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)
+        e78 = embed_canonical_hierarchical_78d(sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sample_rate_hz=50.0)
+        e78_mir = embed_canonical_hierarchical_78d(
+            [-x for x in sp[0]], sp[1], sp[2], sp[3], [-y for y in sp[4]], [-z for z in sp[5]], sample_rate_hz=50.0
+        )
+        self.assertEqual(len(e78), 78)
+        cos_mir = sum(a * b for a, b in zip(e78, e78_mir)) / (
+            math.sqrt(sum(a * a for a in e78)) * math.sqrt(sum(b * b for b in e78_mir))
+        )
+        self.assertGreater(cos_mir, 0.99)
+
+        e81_sp = embed_hybrid_81d(sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sample_rate_hz=50.0)
+        e81_ch = embed_hybrid_81d(ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], sample_rate_hz=50.0)
+        self.assertEqual(len(e81_sp), 81)
+        mu, sd, fw, w_g, cents = fit_fisher_centered_multi_centroid(
+            {"shoulder_press": [e81_sp, e81_sp], "chest_press": [e81_ch, e81_ch]}
+        )
+        in_lbl, _, _ = score_fisher_centered_multi_centroid(e81_sp, mu, sd, fw, w_g, cents, reject_sim=0.1, reject_margin=0.01, max_z_radius=3.0)
+        self.assertEqual(in_lbl, "shoulder_press")
+        # Extreme OOD impact jump (10x dynamic amplitude) must be rejected by z-radius gate
+        jump = _synth_gym_wave(10, 50.0, 1.5, 0.1, 0.9, 0.1, 1.2, 2.8, 1.2, 220.0)
+        e81_jump = embed_hybrid_81d(*jump, sample_rate_hz=50.0)
+        ood_lbl, _, _ = score_fisher_centered_multi_centroid(e81_jump, mu, sd, fw, w_g, cents, reject_sim=-1.0, reject_margin=-1.0, max_z_radius=3.0)
+        self.assertIsNone(ood_lbl)
+
+        # 2. RepV2 unrack outlier ROM cap: 1 huge initial unrack spike + 5 normal squat reps must NOT reject the 5 reps
+        hz = 50.0
+        n_rep = 900  # 18s
+        ax_s, ay_s, az_s = [], [], []
+        for i in range(n_rep):
+            t = i / hz
+            base_y = 1.0
+            if 0.4 <= t <= 1.2:
+                base_y += 2.2 * math.sin(math.pi * (t - 0.4) / 0.8)
+            elif 3.0 <= t <= 17.0:
+                ph = (t - 3.0) % 2.8
+                if ph <= 2.4:
+                    base_y += 0.42 * math.sin(2.0 * math.pi * ph / 2.4)
+            ax_s.append(0.10)
+            ay_s.append(base_y)
+            az_s.append(0.12)
+        squat_evs = detect_rep_events(ax_s, ay_s, az_s, sample_rate_hz=hz, exercise_hint=ExerciseKind.SQUAT)
+        self.assertGreaterEqual(len(squat_evs), 4)
+
+        # 3. Continuous missing-gyro Elliptical & mid-workout step provenance switch (no dropped step_delta)
+        ellip_v18 = [_v18(70000 + t, hr=64, dyn=0.01, steps=100, gait=0) for t in range(180)] + [
+            _v18(
+                70180 + t,
+                hr=136,
+                dyn=0.17,
+                steps=(100 + 2 * t if t < 150 else (t - 150) * 2),
+                gait=0,
+                sw_override=(0 if t < 150 else 0x10),
+                spectral_bin=160,
+            )
+            for t in range(240)
+        ]
+        # No R21 gyro provided -> R22/V18 missing-gyro fallback still recognizes Elliptical & sums both step epochs!
+        ellip_res = detect_continuous_workouts(ellip_v18, resting_hr=64.0)
+        self.assertEqual(len(ellip_res), 1)
+        self.assertEqual(ellip_res[0].sport, SportKind.ELLIPTICAL)
+        self.assertGreaterEqual(ellip_res[0].step_delta, 300)
+
+        # Missing-gyro Rowing (Tag-6 zc_x > zc_z + spectral 34 cpm, no R21 gyro)
+        row_v18 = [_v18(80000 + t, hr=62, dyn=0.01, steps=0, gait=0) for t in range(180)] + [
+            _v18(80180 + t, hr=140, dyn=0.18, steps=0, gait=0, spectral_bin=34)
+            for t in range(210)
+        ]
+        zs_row = tuple(4096 + (380 if i % 2 == 0 else -380) for i in range(25))
+        t6_row = {
+            80180 + t: V22Tag6WireFields(0, 0, ((0,) * 25, (0,) * 25, zs_row), (14, 2, 2), 0, 0, b"\x00\x00")
+            for t in range(210)
+        }
+        row_res = detect_continuous_workouts(row_v18, (), t6_row, resting_hr=62.0)
+        self.assertEqual(len(row_res), 1)
+        self.assertEqual(row_res[0].sport, SportKind.ROWING)
 
 
 if __name__ == "__main__":
