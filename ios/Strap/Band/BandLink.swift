@@ -150,7 +150,12 @@ struct HistoryDrainBuffer<Element> {
         guard absoluteOffset >= base, absoluteOffset <= count else { return false }
         let removed = absoluteOffset - base
         guard removed > 0 else { return true }
-        elements = Array(elements.dropFirst(removed))
+        if removed == elements.count {
+            elements.removeAll(keepingCapacity: false)
+        } else {
+            // No fresh suffix array on each partial durable-prefix eviction.
+            elements.removeFirst(removed)
+        }
         base = absoluteOffset
         return true
     }
@@ -209,6 +214,62 @@ struct LiveSample: Codable, Equatable, Identifiable {
     var id: Int { unix }
 }
 
+/// A decoded small preference or an immutable oversized preference snapshot.
+/// The latter streams its rows, preserving deterministic migration identities.
+enum LegacyLiveRRInput {
+    static let diagnosticLimit = 3600
+    static let eagerDecodeByteLimit = 1024 * 1024
+
+    case samples([LiveSample])
+    case encoded(Data)
+
+    init(preferences: Data?) {
+        guard let preferences else { self = .samples([]); return }
+        if preferences.count <= Self.eagerDecodeByteLimit,
+           let rows = try? JSONDecoder().decode([LiveSample].self, from: preferences) {
+            self = .samples(rows)
+        } else {
+            self = .encoded(preferences)
+        }
+    }
+
+    func forEach(_ consume: (LiveSample) throws -> Void) throws {
+        switch self {
+        case .samples(let rows):
+            try rows.forEach(consume)
+        case .encoded(let data):
+            let decoder = JSONDecoder()
+            try LegacyJSONObjectArray.read(data) { row in
+                try autoreleasepool {
+                    try consume(decoder.decode(LiveSample.self, from: row))
+                }
+            }
+        }
+    }
+
+    func diagnosticTail() throws -> [LiveSample] {
+        if case .samples(let rows) = self {
+            return Array(rows.suffix(Self.diagnosticLimit))
+        }
+        // Fixed-size ring: preserve input order, including retransmissions.
+        var tail: [LiveSample] = []
+        tail.reserveCapacity(Self.diagnosticLimit)
+        var next = 0
+        try forEach { row in
+            if tail.count < Self.diagnosticLimit {
+                tail.append(row)
+            } else {
+                tail[next] = row
+                next = (next + 1) % Self.diagnosticLimit
+            }
+        }
+        guard next != 0 else { return tail }
+        var ordered = Array(tail[next...])
+        ordered.append(contentsOf: tail[..<next])
+        return ordered
+    }
+}
+
 struct LiveSessionSummary: Codable, Equatable {
     let startedUnix: Int
     let endedUnix: Int
@@ -217,6 +278,27 @@ struct LiveSessionSummary: Codable, Equatable {
     let maxHeartRate: Int?
     let beats: Int
     let hrv: HrvResult
+}
+
+/// Central admission policy for optional, memory-heavy history work. Current
+/// day scoring and durable acquisition are never subject to research admission.
+enum HistoryResearchAdmission {
+    static func allowsOptional(foregroundOrForegroundOnly: Bool, drainActive: Bool,
+                               pressureActive: Bool, canonicalActive: Bool,
+                               morningActive: Bool, recoveryActive: Bool,
+                               savingActive: Bool) -> Bool {
+        foregroundOrForegroundOnly && !drainActive && !pressureActive &&
+            !canonicalActive && !morningActive && !recoveryActive && !savingActive
+    }
+
+    static func mayStartOptionalLane(allowed: Bool, hydrationRunning: Bool,
+                                     reportRunning: Bool, backfillRunning: Bool) -> Bool {
+        allowed && !hydrationRunning && !reportRunning && !backfillRunning
+    }
+
+    static func deferCanonical(morningActive: Bool, pressureActive: Bool) -> Bool {
+        morningActive || pressureActive
+    }
 }
 
 /// The band link: scan, bond, drain stored history, and stream live HR.
@@ -277,6 +359,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var rawIMUCaptureStatus: String?
     @Published private(set) var lastRawCapturePath: String?
     private var rawCaptureWriter: CaptureWriter?
+    private var rawCaptureSource: String?
     private let passiveLiveWireCapture = PassiveLiveWireCapture()
     private var rawCaptureDeadline: DispatchWorkItem?
     private var rawPipelineSessionCounter = 1
@@ -288,23 +371,39 @@ final class BandLink: NSObject, ObservableObject {
     private var deepReportPending = false
 
     private var allowsHistoryResearch: Bool {
-        (historyForegroundActive || !backgroundSyncEnabled) && drainStartedAt == nil && memoryPressureRelief == nil
+        HistoryResearchAdmission.allowsOptional(
+            foregroundOrForegroundOnly: historyForegroundActive || !backgroundSyncEnabled,
+            drainActive: drainStartedAt != nil, pressureActive: memoryPressureRelief != nil,
+            canonicalActive: isAnalyzingHistory, morningActive: morningPassRunning,
+            recoveryActive: historyRecoveryRunning, savingActive: isSavingHistory)
+    }
+
+    private var optionalHistoryLaneAvailable: Bool {
+        HistoryResearchAdmission.mayStartOptionalLane(allowed: allowsHistoryResearch,
+            hydrationRunning: revisionHydrationInFlight, reportRunning: deepReportRunning,
+            backfillRunning: historicalBackfillRunning)
     }
 
     private func updateHistoryResearchAvailability() {
         archiveWriter.setOpticalMaintenancePaused(!allowsHistoryResearch)
         guard allowsHistoryResearch else {
+            cancelHistoricalBackfill()
             cancelDeepReport()
             revisionHydrationCancellation?.cancel()
             return
         }
+        guard optionalHistoryLaneAvailable else { return }
+        // Hydration owns the inputs to deep reports. Do not load a second
+        // snapshot while a report still holds the previous raw arrays.
         if revisionHydrationPending {
             hydrateRevisionEvidenceSnapshot(force: true)
         }
+        guard optionalHistoryLaneAvailable else { return }
         if deepReportPending, let deviceID = activeRevisionDeviceID {
             let frames = retainedDeepFramesDeviceID == deviceID ? retainedDeepFrames : []
             refreshRetainedDeepEvidenceReports(expectedDeviceID: deviceID, deepFrames: frames)
         }
+        guard optionalHistoryLaneAvailable else { return }
         scheduleHistoricalBackfillIfIdle()
     }
 
@@ -331,6 +430,24 @@ final class BandLink: NSObject, ObservableObject {
             analysisCancellation?.cancel()
             retainedHistoricalSamples.removeAll(keepingCapacity: false)
         }
+        // These are reconstructible, source-scoped SQLite snapshots, not
+        // acquisition buffers. Preserve the last published scoring results.
+        if isAnalyzingHistory {
+            metricsRefreshPending = true
+            analysisCancellation?.cancel()
+        }
+        if activeRevisionDeviceID != nil {
+            revisionHydrationPending = true
+            revisionHydratedDeviceID = nil
+        }
+        let releasedDeepFrames = retainedDeepFrames.count
+        let releasedIMUSummaries = retainedIMUSummaries.count
+        retainedDeepFrames.removeAll(keepingCapacity: false)
+        retainedDeepFramesDeviceID = nil
+        retainedIMUSummaries.removeAll(keepingCapacity: false)
+        retainedIMUSummariesDeviceID = nil
+        featureProviderSnapshot = nil
+        BLEDiagnosticLog.shared.log("memoryPressure releasedDeepFrames=\(releasedDeepFrames) releasedIMUSummaries=\(releasedIMUSummaries)")
         // Only optional pass diagnostics are evicted. Keep uncommitted samples and raw captures.
         drainDiagnosticsTruncated = drainDiagnosticsTruncated || !drainDiagnosticSamples.isEmpty
         drainDiagnosticSamples.removeAll(keepingCapacity: false)
@@ -428,9 +545,15 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var durableRevisionFrameCounts: [Int: Int] = [:]
 
     private var activeRevisionDeviceID: String? {
-        let candidate = preferredBandID ?? peripheral?.identifier.uuidString
-        guard let candidate, !candidate.isEmpty else { return nil }
-        return candidate
+        if let peerID = peripheral?.identifier.uuidString, !peerID.isEmpty {
+            if pendingPairID != nil && !hrBondConfirmed { return nil }
+            if let preferred = preferredBandID, !preferred.isEmpty, preferred != peerID {
+                return hrBondConfirmed ? peerID : nil
+            }
+            return peerID
+        }
+        guard let preferred = preferredBandID, !preferred.isEmpty else { return nil }
+        return preferred
     }
 
     private func queuePendingRevisionFrame(_ frame: [UInt8], source: String) {
@@ -857,6 +980,7 @@ final class BandLink: NSObject, ObservableObject {
     private var lastLiveStressAttemptUnix: Int?
     private var liveRRFlushWork: DispatchWorkItem?
     private var liveRRMigrationComplete = false
+    private var liveRRRetryPending = false
     @Published private(set) var type40RRPackets = 0
     @Published private(set) var type40HRPackets = 0
     @Published private(set) var standardHRPackets = 0
@@ -899,6 +1023,7 @@ final class BandLink: NSObject, ObservableObject {
     private var immediateSleepRequest = 0
     private var manualWakeRevision = 0
     private var morningPassRunning = false
+    private var canonicalDeferredForMorning = false
     private var morningPassPending = false
     private var pendingMorningReason: String?
     private var lastMorningPassAt = Date.distantPast
@@ -973,6 +1098,7 @@ final class BandLink: NSObject, ObservableObject {
     private var transferBytes = 0
     private var historyBytesAfterAcceptance = 0
     private var historyRejectedDataCallbacks = 0
+    private var historyOffloadDataEvidence = HistoryOffloadDataEvidence()
     @Published private(set) var historyTransferBytesPerSecond: Double = 0
     @Published private(set) var historyDurableRecords = 0
     private var lastCheckpointAt = Date.distantPast
@@ -997,7 +1123,10 @@ final class BandLink: NSObject, ObservableObject {
         // Recipe versions invalidate calculation caches, not the recorded night.
         summary?.latestSleepSession
     }
-    @Published private(set) var days: [DayMetrics] = []
+    private(set) var daysPresentationRevision: UInt64 = 0
+    @Published private(set) var days: [DayMetrics] = [] {
+        didSet { daysPresentationRevision &+= 1 }
+    }
     /// Persistent captured-step lower bound, never a claimed complete-day total.
     @Published private(set) var capturedTodayFromLedger: Int?
     @Published private(set) var capturedTodayStepAt: Date?
@@ -1066,6 +1195,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var testingBuzz = false
     private var nextBandAlarm: Date?
     private var syncedAlarmMinutes: Int?
+    private var syncedAlarmEpoch: Int?
     private var alarmWasDisabled = false
     private var alarmWritePending = false
     private var lastBuzzAt: Date?
@@ -1104,7 +1234,18 @@ final class BandLink: NSObject, ObservableObject {
     /// to program the following day; the phone notification repeats daily.
     func syncWakeAlarm(force: Bool = false, automatic: Bool = false) {
         guard firmwareBLELease == nil else { return }
-        guard WakeAlarm.hasPreference else {
+        let now = Date()
+        let plan = WakeAlarm.bandSyncPlan(
+            weeklyEnabled: WakeAlarm.isEnabled,
+            weeklyNextDate: WakeAlarm.nextWakeDate(after: now),
+            oneTimeDate: WakeAlarm.oneTimeAlarmDate(after: now),
+            syncedEpoch: syncedAlarmEpoch,
+            alarmWasDisabled: alarmWasDisabled,
+            bandConfirmedEpoch: WakeAlarm.bandConfirmedEpoch,
+            force: force,
+            now: now
+        )
+        guard WakeAlarm.hasPreference || plan.isArmed || syncedAlarmEpoch != nil else {
             deferredPostConnectAlarm = false
             return
         }
@@ -1115,25 +1256,23 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         guard peripheral?.state == .connected, commandCharacteristic != nil, hrBondConfirmed else {
-            bandAlarmMessage = WakeAlarm.isEnabled ? "Reconnect strap to arm the next wake alarm on your band." : "Alarm off. Reconnect to cancel any previously sent band alarm."
+            bandAlarmMessage = plan.isArmed ? "Reconnect strap to arm the next wake alarm on your band." : "Alarm off. Reconnect to cancel any previously sent band alarm."
             return
         }
         guard !alarmWritePending else { return }
-        if !force, let lastAlarmAttempt, Date().timeIntervalSince(lastAlarmAttempt) < 30 { return }
-        let on = WakeAlarm.isEnabled
-        let minutes = WakeAlarm.wakeMinutes
-        let next = on ? WakeAlarm.nextWakeDate() : nil
-        if !force {
-            if on, syncedAlarmMinutes == minutes, let nextBandAlarm, nextBandAlarm > Date(), WakeAlarm.isBandConfirmed(for: next) { return }
-            if !on && alarmWasDisabled { return }
+        if !force, let lastAlarmAttempt, now.timeIntervalSince(lastAlarmAttempt) < 30 { return }
+        guard plan.shouldSendCommand else { return }
+        if WakeAlarm.isEnabled && !plan.isArmed && WakeAlarm.oneTimeAlarmDate(after: now) == nil && WakeAlarm.schedule.contains(where: \.isEnabled) {
+            bandAlarmMessage = "Could not calculate the next wake time."
+            return
         }
-        guard !on || next != nil else { bandAlarmMessage = "Could not calculate the next wake time."; return }
-        let body = next.flatMap(BandHaptics.alarmBody) ?? BandHaptics.disableBody
-        let opcode = on ? BandHaptics.alarmOpcode : BandHaptics.disableOpcode
+        let body = plan.targetDate.flatMap(BandHaptics.alarmBody) ?? BandHaptics.disableBody
+        let opcode = plan.isArmed ? BandHaptics.alarmOpcode : BandHaptics.disableOpcode
+        let targetEpoch = plan.targetEpoch
         deferredPostConnectAlarm = false
         alarmWritePending = true
-        lastAlarmAttempt = Date()
-        bandAlarmMessage = on ? "Sending the next wake alarm to your band…" : "Cancelling the band alarm…"
+        lastAlarmAttempt = now
+        bandAlarmMessage = plan.isArmed ? "Sending the next wake alarm to your band…" : "Cancelling the band alarm…"
         enqueuePendingCommand(PendingCommand(
             opcode: opcode,
             body: body,
@@ -1143,15 +1282,18 @@ final class BandLink: NSObject, ObservableObject {
             onWrite: { [weak self] in
                 guard let self else { return }
                 self.alarmWritePending = false
-                self.nextBandAlarm = next
-                self.syncedAlarmMinutes = on ? minutes : nil
-                self.alarmWasDisabled = !on
-                WakeAlarm.bandConfirmedEpoch = next.map { Int($0.timeIntervalSince1970) }
-                self.bandAlarmMessage = next.map {
+                self.nextBandAlarm = plan.targetDate
+                self.syncedAlarmMinutes = WakeAlarm.isEnabled ? WakeAlarm.wakeMinutes : nil
+                self.syncedAlarmEpoch = targetEpoch
+                self.alarmWasDisabled = !plan.isArmed
+                WakeAlarm.bandConfirmedEpoch = targetEpoch
+                self.bandAlarmMessage = plan.targetDate.map {
                     "Alarm armed on band for " + $0.formatted(date: .abbreviated, time: .shortened) + "."
                 } ?? "Band alarm cancellation delivered."
-                // A preference may have changed while this write was queued.
-                if WakeAlarm.isEnabled != on || WakeAlarm.wakeMinutes != minutes { self.syncWakeAlarm(force: true) }
+                // A preference (weekly or one-time) may have changed or expired while this write was queued.
+                let updatedNext = WakeAlarm.nextEffectiveWakeDate()
+                let updatedEpoch = updatedNext.map { Int($0.timeIntervalSince1970) }
+                if updatedEpoch != targetEpoch { self.syncWakeAlarm(force: true) }
             },
             onFailure: { [weak self] error in
                 self?.alarmWritePending = false
@@ -1258,6 +1400,7 @@ final class BandLink: NSObject, ObservableObject {
     private var commandSeq: UInt8 = 1
 
     private var captureWriter: CaptureWriter?
+    private var activeCaptureSource: String?
     private var historyDecoder: HistoryNotificationDecoder?
     private var pendingHistoryFlushes = 0
     private var historyPersistenceStalled = false
@@ -1632,9 +1775,16 @@ final class BandLink: NSObject, ObservableObject {
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
+        updateHistoryResearchAvailability()
         func releaseWriterSlot(_ owner: BandLink) {
             owner.pendingArchiveWrites -= 1
             owner.isSavingHistory = owner.pendingArchiveWrites > 0
+            if !owner.isSavingHistory {
+                // Let the merge callback schedule canonical/morning work first.
+                DispatchQueue.main.async { [weak owner] in
+                    owner?.updateHistoryResearchAvailability()
+                }
+            }
         }
         func retry(_ owner: BandLink, delayed: Bool) {
             let enqueue = { [weak owner] in
@@ -1895,8 +2045,11 @@ final class BandLink: NSObject, ObservableObject {
         self.customArchiveURL = archiveURL
         super.init()
         let savedSnapshot: SavedBandMetrics?
-        if let data = UserDefaults.standard.data(forKey: Keys.metricsSnapshot),
-           let saved = try? JSONDecoder().decode(SavedBandMetrics.self, from: data) {
+        let diskSnapshot = try? BandMetricsStorage.load(support: historicalArchiveURL.deletingLastPathComponent())
+        let legacySnapshot = diskSnapshot == nil
+            ? UserDefaults.standard.data(forKey: Keys.metricsSnapshot).flatMap { try? JSONDecoder().decode(SavedBandMetrics.self, from: $0) }
+            : nil
+        if let saved = diskSnapshot ?? legacySnapshot {
             savedSnapshot = saved
             days = saved.days
             summary = saved.summary
@@ -1916,6 +2069,9 @@ final class BandLink: NSObject, ObservableObject {
                let saved = try? JSONDecoder().decode(SleepAnalysis.self, from: data) {
                 lastSleepAnalysis = saved
             }
+            if let data = UserDefaults.standard.data(forKey: BandMetricsStorage.estimateKey) {
+                estimatedSleepPerformance = try? JSONDecoder().decode(Double.self, from: data)
+            }
         }
         // A force quit can leave the asynchronous snapshot behind the separately
         // saved manual wake receipt. Reconcile before AppStore subscribes to
@@ -1928,6 +2084,10 @@ final class BandLink: NSObject, ObservableObject {
         }
         if migratedDays != days {
             days = migratedDays
+            persistMetricsSnapshot()
+        } else if diskSnapshot == nil && (savedSnapshot != nil || !days.isEmpty || summary != nil || lastSleepAnalysis != nil || estimatedSleepPerformance != nil) {
+            // Commit the recovered snapshot first; retain original preference
+            // bytes until the disk transaction and vault preservation succeed.
             persistMetricsSnapshot()
         }
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
@@ -1968,17 +2128,19 @@ final class BandLink: NSObject, ObservableObject {
                 UserDefaults.standard.set(encoded, forKey: Keys.reconciledBuildStamp)
             }
         }
-        if let data = UserDefaults.standard.data(forKey: Keys.liveRRArchive),
-           let saved = try? JSONDecoder().decode([LiveSample].self, from: data) {
-            archivedLiveRRSamples = saved
-        }
-        archiveWriter.importLegacyLiveRR(archivedLiveRRSamples) { [weak self] result in
+        let legacyLiveRR = LegacyLiveRRInput(preferences: UserDefaults.standard.data(forKey: Keys.liveRRArchive))
+        // Only the diagnostic tail is retained by BandLink. The writer still
+        // receives the entire original input, including pre-tail history.
+        archivedLiveRRSamples = (try? legacyLiveRR.diagnosticTail()) ?? []
+        archiveWriter.importLegacyLiveRR(legacyLiveRR) { [weak self] result in
             switch result {
             case .success(let count):
                 self?.persistedLiveRRCount = count
                 self?.liveRRMigrationComplete = true
+                self?.liveRRRetryPending = false
             case .failure(let error):
                 self?.historySyncError = "Live R-R archive migration failed; original preferences preserved: " + error.localizedDescription
+                self?.scheduleLiveRRStorageRetry()
             }
         }
         lastCapturePath = UserDefaults.standard.string(forKey: Keys.capturePath)
@@ -2244,6 +2406,7 @@ final class BandLink: NSObject, ObservableObject {
               drainStartedAt == nil, !isAnalyzingHistory else { return }
         historyRecoveryPending = false
         historyRecoveryRunning = true
+        updateHistoryResearchAvailability()
         let cancellation = HistoryAnalysisCancellation()
         recoveryCancellation = cancellation
         let directory = capturesDirectoryURL
@@ -2256,6 +2419,7 @@ final class BandLink: NSObject, ObservableObject {
             guard let self else { return }
             self.historyRecoveryRunning = false
             self.recoveryCancellation = nil
+            defer { self.updateHistoryResearchAvailability() }
             var recoveredV18 = false
             var recoveredRevisions = false
             var scheduledFollowUp = false
@@ -2431,8 +2595,6 @@ final class BandLink: NSObject, ObservableObject {
     private func runForegroundHistoryMaintenance() {
         foregroundMaintenanceWork = nil
         guard historyForegroundActive, drainStartedAt == nil else { return }
-        updateHistoryResearchAvailability()
-        hydrateRevisionEvidenceIfNeeded()
         let cached = latestSleepSession
         let today = JournalStore.dayKey(for: Date())
         let cachedToday = cached.map {
@@ -2446,7 +2608,10 @@ final class BandLink: NSObject, ObservableObject {
         scheduleMorningMetrics(reason: "foreground", force: needsMorningPublish)
         if historyRecoveryPending { recoverSavedCaptures() }
         else if historyNeedsHydration || metricsRefreshPending { recalculateRetainedMetrics() }
-        else { scheduleHistoricalBackfillIfIdle(delay: 1.5) }
+        // Admit research only after the required startup lanes have claimed
+        // their work; avoid immediately allocating and canceling a raw snapshot.
+        hydrateRevisionEvidenceIfNeeded()
+        updateHistoryResearchAvailability()
     }
 
     #if DEBUG
@@ -2501,6 +2666,12 @@ final class BandLink: NSObject, ObservableObject {
     func recalculateRetainedMetrics() {
         guard historyForegroundActive else {
             metricsRefreshPending = true
+            return
+        }
+        if HistoryResearchAdmission.deferCanonical(morningActive: morningPassRunning,
+                                                    pressureActive: memoryPressureRelief != nil) {
+            metricsRefreshPending = true
+            if morningPassRunning { canonicalDeferredForMorning = true }
             return
         }
         if historyRecoveryRunning {
@@ -2567,6 +2738,7 @@ final class BandLink: NSObject, ObservableObject {
         let upgradeReconcile = upgradeReconciliationPending
         metricsRefreshPending = false
         isAnalyzingHistory = true
+        updateHistoryResearchAvailability()
         let began = Date()
         historyProgress = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
                                           startedAt: began, lastStepAt: began)
@@ -2600,6 +2772,7 @@ final class BandLink: NSObject, ObservableObject {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.metricsRequest == request else { return }
                         self.isAnalyzingHistory = false
+                        defer { self.updateHistoryResearchAvailability() }
                         self.historyProgress = nil
                         self.metricsRefreshPending = false
                         self.recalculateRetainedMetrics()
@@ -2633,7 +2806,7 @@ final class BandLink: NSObject, ObservableObject {
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
                 }, reuseStressCalibration: true,
                 previousSleepSessions: sessionsSnapshot, sleepCalendar: calendar,
-                priorDays: daysSnapshot, deferStressV2: true,
+                priorDays: daysSnapshot, deferStressV2: true, deferStressWindows: true,
                 shouldContinue: { !cancellation.isCancelled }
             )
             guard !cancellation.isCancelled else { return }
@@ -2902,7 +3075,7 @@ final class BandLink: NSObject, ObservableObject {
             fresh.incrementalHydrationSummary = archiveSummary
             if let cacheStats = cache?.telemetrySnapshot() {
                 BLEDiagnosticLog.shared.log(
-                    "incrementalHydration days=\(allDays.count) checkpointsReused=\(reusedCheckpoints) checkpointsBuilt=\(builtCheckpoints) rollingAwake=\(rollingSeries.count) pooledBeats=\(archiveSummary.totalSleepBeats) l1=\(cacheStats.l1Hits) l2=\(cacheStats.l2Hits) miss=\(cacheStats.misses) store=\(cacheStats.stores)"
+                    "incrementalHydration days=\(allDays.count) checkpointsReused=\(reusedCheckpoints) checkpointsBuilt=\(builtCheckpoints) rollingAwake=\(rollingSeries.count) pooledBeats=\(archiveSummary.totalSleepBeats) l1=\(cacheStats.l1Hits) l2=\(cacheStats.l2Hits) miss=\(cacheStats.misses) store=\(cacheStats.stores) fingerprintedRows=\(cacheStats.fingerprintedSampleCount)"
                 )
             }
             func target(for session: SleepSession) -> SleepNeedBreakdown {
@@ -2975,6 +3148,7 @@ final class BandLink: NSObject, ObservableObject {
             submittedResult = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request else { return }
+                defer { self.updateHistoryResearchAvailability() }
                 guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.manualWakeRevision == wakeRevision,
                       self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil else {
@@ -3561,6 +3735,14 @@ final class BandLink: NSObject, ObservableObject {
         cancelHistoricalBackfill()
         lastMorningPassAt = now
         morningPassRunning = true
+        // Preserve the independent immediate-wake lane. A full pass yields at
+        // its existing cancellation checkpoints and is re-requested afterward.
+        if isAnalyzingHistory {
+            canonicalDeferredForMorning = true
+            metricsRefreshPending = true
+            analysisCancellation?.cancel()
+        }
+        updateHistoryResearchAvailability()
         morningPassPending = false
         pendingMorningReason = nil
         pendingMorningIsExternal = false
@@ -3596,6 +3778,13 @@ final class BandLink: NSObject, ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.morningPassRunning = false
+                    defer {
+                        if !self.morningPassRunning, self.canonicalDeferredForMorning {
+                            self.canonicalDeferredForMorning = false
+                            self.recalculateRetainedMetrics()
+                        }
+                        self.updateHistoryResearchAvailability()
+                    }
                     let staleCanonicalDay = self.upgradeReconciliationPending &&
                         SleepUpgradeReconciliation.hasStaleCanonicalSleepDay(summary: self.summary, days: self.days)
                     switch SleepUpgradeReconciliation.postMorningUpgradeAction(
@@ -4577,7 +4766,12 @@ final class BandLink: NSObject, ObservableObject {
             archivedLiveRRSamples.append(entry)
             hasDirtyLiveRRUserDefaults = true
         }
-        archivedLiveRRSamples = Array(archivedLiveRRSamples.suffix(3600))
+        // The diagnostic tail is not the durable archive. Keep the same
+        // 3600 samples, avoiding a full suffix assignment on every packet.
+        if archivedLiveRRSamples.count > LegacyLiveRRInput.diagnosticLimit {
+            let excess = archivedLiveRRSamples.count - LegacyLiveRRInput.diagnosticLimit
+            archivedLiveRRSamples.removeFirst(excess)
+        }
         persistLiveRRArchive()
     }
     private func refreshLiveStressIfNeeded(unix: Int) {
@@ -4603,37 +4797,54 @@ final class BandLink: NSObject, ObservableObject {
         isConnected && wristState == .onWrist && !isCharging && !workoutStepRecordingRequested
     }
 
-    func persistLiveRRArchive(force: Bool = false) {
-        guard !archivedLiveRRSamples.isEmpty else { return }
+    private func scheduleLiveRRStorageRetry() {
+        liveRRRetryPending = true
+        guard liveRRFlushWork == nil else { return }
+        let retry = DispatchWorkItem { [weak self] in
+            self?.persistLiveRRArchive(force: true)
+        }
+        liveRRFlushWork = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
+    }
+
+    func persistLiveRRArchive(force: Bool = false, completion: (() -> Void)? = nil) {
+        // A background/backup caller may need a barrier for earlier queued
+        // writes even if the in-memory notification buffer is now empty.
+        guard !archivedLiveRRSamples.isEmpty || !pendingLiveRRRecords.isEmpty || liveRRRetryPending else {
+            if let completion { archiveWriter.waitForLiveRRWrites(completion: completion) }
+            return
+        }
         let needsSQLiteWrite = !pendingLiveRRRecords.isEmpty
         let needsDefaultsWrite = liveRRMigrationComplete && hasDirtyLiveRRUserDefaults
-        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete else { return }
+        guard needsSQLiteWrite || needsDefaultsWrite || !liveRRMigrationComplete || liveRRRetryPending else {
+            if let completion { archiveWriter.waitForLiveRRWrites(completion: completion) }
+            return
+        }
         let interval = refreshPowerBudgetPolicy().rrArchiveFlushIntervalSeconds
-        guard force || Date().timeIntervalSince(lastLiveRRSaveAt) >= interval else { return }
+        guard completion != nil || force || Date().timeIntervalSince(lastLiveRRSaveAt) >= interval else { return }
         lastLiveRRSaveAt = Date()
         liveRRArchiveWriteCountForTesting += 1
         liveRRFlushWork?.cancel(); liveRRFlushWork = nil
         let records = pendingLiveRRRecords
         pendingLiveRRRecords = []
+        let recentCache = needsDefaultsWrite ? archivedLiveRRSamples : nil
+        if recentCache != nil { hasDirtyLiveRRUserDefaults = false }
         archiveWriter.persistLiveRR(records) { [weak self] result in
+            defer { completion?() }
             switch result {
             case .success(let count):
                 self?.persistedLiveRRCount = count
                 self?.liveRRMigrationComplete = true
+                self?.liveRRRetryPending = false
+                if let recentCache { self?.preferencesWriter.write(recentCache, forKey: Keys.liveRRArchive) }
             case .failure(let error):
+                if recentCache != nil { self?.hasDirtyLiveRRUserDefaults = true }
                 self?.historySyncError = "Live R-R save failed; pending records retained for retry: " + error.localizedDescription
-                // Writer owns its failed records; retry even without another notification.
-                if let self, self.liveRRFlushWork == nil {
-                    let retry = DispatchWorkItem { [weak self] in self?.persistLiveRRArchive(force: true) }
-                    self.liveRRFlushWork = retry
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: retry)
-                }
+                // Retry even after migration, with no new packet or UI tail.
+                self?.scheduleLiveRRStorageRetry()
             }
         }
-        if liveRRMigrationComplete && hasDirtyLiveRRUserDefaults {
-            hasDirtyLiveRRUserDefaults = false
-            preferencesWriter.write(archivedLiveRRSamples, forKey: Keys.liveRRArchive)
-        }
+
     }
 
     // Always collect a bounded, timestamped live HR graph, including outside
@@ -5030,7 +5241,7 @@ final class BandLink: NSObject, ObservableObject {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "rest" : label
         stopBoundedRawIMUCapture(reason: "restarted")
 
-        guard let writer = CaptureWriter(prefix: "raw-imu"), writer.acceptsWrites else {
+        guard let writer = CaptureWriter(directory: customCaptureDirectory, prefix: "raw-imu"), writer.acceptsWrites else {
             rawIMUCaptureStatus = "Cannot open raw capture storage. Research capture was not started."
             return false
         }
@@ -5048,6 +5259,12 @@ final class BandLink: NSObject, ObservableObject {
         }
         passiveLiveWireCapture.close()
         rawCaptureWriter = writer
+        rawCaptureSource = activeRevisionDeviceID
+        if let source = rawCaptureSource {
+            let filename = writer.url.lastPathComponent
+            CaptureSourceRegistry.register(filename: filename, source: source)
+            archiveWriter.registerCaptureSource(filename: filename, source: source)
+        }
         lastRawCapturePath = writer.url.path
         UserDefaults.standard.set(writer.url.path, forKey: Keys.rawCapturePath)
         rawIMUCaptureLabel = cleanLabel
@@ -5093,8 +5310,19 @@ final class BandLink: NSObject, ObservableObject {
                 "label": rawIMUCaptureLabel,
                 "missing_stage": pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue,
             ])
-            writer.close()
+            let sourceForCheckpoint = rawCaptureSource
+            writer.close { [weak self] url, size, modified in
+                guard let self, let sourceForCheckpoint else { return }
+                self.archiveWriter.checkpointCaptureFileMetadata(
+                    url: url,
+                    source: sourceForCheckpoint,
+                    fileSize: size,
+                    modifiedUnix: modified,
+                    status: "raw_imu_retained"
+                )
+            }
             rawCaptureWriter = nil
+            rawCaptureSource = nil
         }
         rawIMUCaptureActive = false
         if let token = rawIMUCaptureLeaseToken {
@@ -5190,7 +5418,10 @@ final class BandLink: NSObject, ObservableObject {
                 group.leave()
             }
         }
-        persistLiveRRArchive(force: true)
+        group.enter()
+        persistLiveRRArchive(force: true) { group.leave() }
+        group.enter()
+        preferencesWriter.flush { group.leave() }
 
         #if canImport(UIKit)
         group.notify(queue: .main) {
@@ -5407,11 +5638,23 @@ final class BandLink: NSObject, ObservableObject {
         testingBuzz = false
         nextBandAlarm = nil
         syncedAlarmMinutes = nil
+        syncedAlarmEpoch = nil
         alarmWasDisabled = false
         lastAlarmAttempt = nil
         commandSeq = 1
-        captureWriter?.close()
+        let finishedCaptureSource = activeCaptureSource
+        captureWriter?.close { [weak self] url, size, modified in
+            guard let self, let finishedCaptureSource else { return }
+            self.archiveWriter.checkpointCaptureFileMetadata(
+                url: url,
+                source: finishedCaptureSource,
+                fileSize: size,
+                modifiedUnix: modified,
+                status: "pending"
+            )
+        }
         captureWriter = nil
+        activeCaptureSource = nil
         historyDecoder = nil
     }
 
@@ -6063,9 +6306,10 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Persist one bounded diagnostic receipt before abort/reconnect resets the
     /// transfer state. No command or firmware write is issued here.
-    private func recordHistoryOffloadIncident(_ stage: HistoryOffloadIncident.Stage) {
+    @discardableResult
+    private func recordHistoryOffloadIncident(_ stage: HistoryOffloadIncident.Stage) -> HistoryOffloadIncident? {
         guard let peer = peripheral?.identifier.uuidString, peer == preferredBandID,
-              pendingPairID == nil else { return }
+              pendingPairID == nil else { return nil }
         let incident = HistoryOffloadIncident(
             peerID: peer, observedAt: Date(), firmware: firmwareRevision, stage: stage,
             requestWritten: historyRequestWrittenAt != nil,
@@ -6073,7 +6317,8 @@ final class BandLink: NSObject, ObservableObject {
             reportedPages: historyRangePages, dataBytesDuringPass: transferBytes,
             dataBytesAfterAcceptance: historyBytesAfterAcceptance,
             rejectedDataCallbacks: historyRejectedDataCallbacks,
-            historicalFrames: historicalRecordFrames
+            historicalFrames: historicalRecordFrames,
+            dataRouteEvidence: historyOffloadDataEvidence
         )
         storedHistoryOffloadIncident = incident
         if customCaptureDirectory == nil, customArchiveURL == nil,
@@ -6081,6 +6326,7 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(encoded, forKey: Keys.historyOffloadIncident)
         }
         BLEDiagnosticLog.shared.log("history offload incident stage=\(stage.rawValue) \(incident.evidence)")
+        return incident
     }
 
     private func clearHistoryOffloadIncident() {
@@ -6662,6 +6908,7 @@ final class BandLink: NSObject, ObservableObject {
         transferBytes = 0
         historyBytesAfterAcceptance = 0
         historyRejectedDataCallbacks = 0
+        historyOffloadDataEvidence = HistoryOffloadDataEvidence()
         transferStartedAt = Date()
         transferResourcesAtStart = HistoryProcessResources.read()
         performanceMetrics.peakSampledProcessBytes = transferResourcesAtStart?.footprintBytes ?? 0
@@ -6705,13 +6952,26 @@ final class BandLink: NSObject, ObservableObject {
         pendingNativeDeepTelemetry = NativeDeepTelemetry()
         pendingIMUClassifierEvidence = NativeIMUClassifierEvidence()
         passiveLiveWireCapture.close()
-        captureWriter?.close()
+        if let previousWriter = captureWriter {
+            let previousSource = activeCaptureSource
+            previousWriter.close { [weak self] url, size, modified in
+                guard let self, let previousSource else { return }
+                self.archiveWriter.checkpointCaptureFileMetadata(
+                    url: url,
+                    source: previousSource,
+                    fileSize: size,
+                    modifiedUnix: modified,
+                    status: "pending"
+                )
+            }
+        }
         captureWriter = CaptureWriter(directory: customCaptureDirectory, format: .compact)
+        activeCaptureSource = activeRevisionDeviceID
         historyDecoder = HistoryNotificationDecoder()
         lastCapturePath = captureWriter?.url.path
         if let path = lastCapturePath {
             UserDefaults.standard.set(path, forKey: Keys.capturePath)
-            if let source = activeRevisionDeviceID {
+            if let source = activeCaptureSource {
                 let filename = URL(fileURLWithPath: path).lastPathComponent
                 CaptureSourceRegistry.register(
                     filename: filename,
@@ -6870,11 +7130,24 @@ final class BandLink: NSObject, ObservableObject {
                 historicalFrames: historyRecoveredMarker ? max(1, historicalRecordFrames) : historicalRecordFrames, reportedPages: historyRangePages,
                 recoveringSilentOffload: historySilentOffloadFailures > 0
             ) {
-                recordHistoryOffloadIncident(incident)
+                let receipt = recordHistoryOffloadIncident(incident)
                 let reason = incident == .backlogWithoutRecords
                     ? "completion arrived without records despite reported backlog"
                     : "recovery completed without records or a confirmed history range"
-                recoverHistoryTransfer(reason: reason, reconnectAfterAbort: true)
+                // Bytes from realtime/console/control traffic alone cannot
+                // establish history coverage. They do establish a responsive
+                // decoded route, allowing exactly one bounded retry after a
+                // confirmed non-trimming abort, before the existing fresh-link fallback.
+                let retrySameLink = receipt.map {
+                    HistorySyncPolicy.shouldRetryResponsiveEmptyCompletion(
+                        incident: $0, repairAttempts: historyRepairAttempts,
+                        silentFailures: historySilentOffloadFailures)
+                } ?? false
+                if retrySameLink {
+                    historySilentOffloadFailures = min(1_000, historySilentOffloadFailures + 1)
+                    BLEDiagnosticLog.shared.log("history empty completion with responsive data route; trying one confirmed-abort same-link recovery")
+                }
+                recoverHistoryTransfer(reason: reason, reconnectAfterAbort: !retrySameLink)
                 return
             }
         }
@@ -6968,8 +7241,19 @@ final class BandLink: NSObject, ObservableObject {
         if let captureWriter, let historyDecoder {
             BLEDiagnosticLog.shared.log("history pipeline peakCaptureBytes=\(captureWriter.pressure.peakBytes) peakDecodeBytes=\(historyDecoder.peakPendingBytes)")
         }
-        captureWriter?.close()
+        let finishedCaptureSource = activeCaptureSource
+        captureWriter?.close { [weak self] url, size, modified in
+            guard let self, let finishedCaptureSource else { return }
+            self.archiveWriter.checkpointCaptureFileMetadata(
+                url: url,
+                source: finishedCaptureSource,
+                fileSize: size,
+                modifiedUnix: modified,
+                status: "pending"
+            )
+        }
         captureWriter = nil
+        activeCaptureSource = nil
         historyDecoder = nil
         defer { resumePendingForegroundHistory() }
 
@@ -7541,6 +7825,7 @@ final class BandLink: NSObject, ObservableObject {
         isAnalyzingHistory = false
         historyProgress = nil
         persistMetricsSnapshot()
+        updateHistoryResearchAvailability()
         // Recalculation is separate: recovery does not invent HRV or Recovery.
     }
 
@@ -7695,21 +7980,13 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func persistMetricsSnapshot(completion: ((Bool) -> Void)? = nil) {
-        // This single value is the authoritative app snapshot. Keep the legacy
-        // keys for backup compatibility and the existing sleep recovery vault.
-        // Enqueue `metricsSnapshot` last on the serial writer queue so its
-        // completion acknowledges durability across all snapshot keys.
+        // One atomic transaction for the canonical snapshot. Its completion
+        // acknowledges durability, not merely enqueueing legacy preferences.
         let snapshot = SavedBandMetrics(days: days, summary: summary,
                                         sleepAnalysis: lastSleepAnalysis,
                                         estimatedSleepPerformance: estimatedSleepPerformance)
-        preferencesWriter.write(snapshot.days, forKey: Keys.days)
-        if let summary = snapshot.summary { preferencesWriter.write(summary, forKey: Keys.summary) }
-        if let report = snapshot.sleepAnalysis {
-            preferencesWriter.write(report, forKey: Keys.sleepAnalysis)
-        } else {
-            preferencesWriter.remove(forKey: Keys.sleepAnalysis)
-        }
-        preferencesWriter.write(snapshot, forKey: Keys.metricsSnapshot) { [weak self] saved in
+        preferencesWriter.writeBandMetrics(snapshot, support: historicalArchiveURL.deletingLastPathComponent(),
+                                           removeLegacy: customArchiveURL == nil) { [weak self] saved in
             if !saved {
                 self?.historySyncError = "Daily metrics snapshot could not be saved."
             }
@@ -7833,6 +8110,15 @@ final class BandLink: NSObject, ObservableObject {
                 CaptureSourceRegistry.register(filename: url.lastPathComponent, source: source)
                 self.archiveWriter.registerCaptureSource(filename: url.lastPathComponent, source: source)
             },
+            onCheckpoint: { [weak self] url, size, modified in
+                self?.archiveWriter.checkpointCaptureFileMetadata(
+                    url: url,
+                    source: source,
+                    fileSize: size,
+                    modifiedUnix: modified,
+                    status: "passive_live_retained"
+                )
+            },
             onFlushFailure: { [weak self] in
                 guard let self, self.connectionGeneration == generation else { return }
                 self.pendingPipelineDiagnostics.recordPassiveWireFlushFailure()
@@ -7952,6 +8238,11 @@ final class BandLink: NSObject, ObservableObject {
             droppedBytesDelta: result.dropped,
             badFramesDelta: result.bad
         )
+        if channel == BandUUID.data, drainStartedAt != nil {
+            historyOffloadDataEvidence.recordReassembly(
+                dropped: result.dropped, bad: result.bad,
+                unsupported: result.unsupportedHeaders)
+        }
         if channel == BandUUID.data, drainStartedAt != nil, (result.dropped > 0 || result.truncatedFrames > 0) {
             // The raw archive retains corrupt or truncated bytes. No affected burst can trim.
             burstCorruptBytes = true
@@ -8032,6 +8323,7 @@ final class BandLink: NSObject, ObservableObject {
         )
         guard let type = inner.first else { return }
         if uuid == BandUUID.data {
+            if drainStartedAt != nil { historyOffloadDataEvidence.observe(type: type) }
             pendingNativeRoutes.recordDataType(type)
             // Surface both dedicated IMU packet types (51=0x33, 52=0x34)
             // alongside 0x2B in live diagnostics; raw capture stays unchanged.
@@ -8738,7 +9030,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func hydrateRevisionEvidenceSnapshot(force: Bool) {
         guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
-        if !allowsHistoryResearch || historicalBackfillRunning || revisionHydrationInFlight {
+        if !optionalHistoryLaneAvailable {
             revisionHydrationPending = revisionHydrationPending || force || revisionHydratedDeviceID != deviceID
             return
         }
@@ -8762,7 +9054,8 @@ final class BandLink: NSObject, ObservableObject {
             limitPerRevision: 36_000,
             windowStartUnix: windowStart,
             windowEndUnixExclusive: windowEnd,
-            burstLimit: 2048
+            burstLimit: 2048,
+            shouldContinue: { !cancellation.isCancelled }
         ) { [weak self] result in
             guard let self else { return }
             self.analysisQueue.async(qos: .utility) { [weak self] in
@@ -8790,19 +9083,13 @@ final class BandLink: NSObject, ObservableObject {
                     self.revisionHydrationCancellation = nil
                     if cancellation.isCancelled || !self.allowsHistoryResearch {
                         self.revisionHydrationPending = true
-                        if self.allowsHistoryResearch {
-                            self.hydrateRevisionEvidenceSnapshot(force: true)
-                        }
+                        self.updateHistoryResearchAvailability()
                         return
                     }
                     // A retry arriving during the failed read must not be lost. A
                     // successful snapshot already satisfies a coalesced request.
                     // defer also handles successful snapshots with no recent frames.
-                    defer {
-                        if self.revisionHydrationPending, self.allowsHistoryResearch {
-                            self.hydrateRevisionEvidenceSnapshot(force: true)
-                        }
-                    }
+                    defer { self.updateHistoryResearchAvailability() }
                     switch result {
                     case .success(let snapshot):
                         let hadPublishedBursts = !self.completedOpticalBursts.isEmpty || !self.completedV20OpticalBursts.isEmpty
@@ -8903,8 +9190,8 @@ final class BandLink: NSObject, ObservableObject {
         activitiesOverride: [ActivitySession]? = nil,
         testing: Bool = false
     ) {
-        guard (testing || (allowsHistoryResearch && !isSavingHistory && !isAnalyzingHistory &&
-              !historicalBackfillRunning && !historyRecoveryRunning)), !deepReportRunning else {
+        guard (testing || (optionalHistoryLaneAvailable && !isSavingHistory)),
+              !deepReportRunning else {
             deepReportPending = true
             return
         }

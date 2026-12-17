@@ -17,6 +17,7 @@ struct StrapApp: App {
     @UIApplicationDelegateAdaptor(StrapAppDelegate.self) private var appDelegate
     private let restoreIssue: String?
     init() {
+        LaunchMemoryTrace.shared.record(.appInitBegan)
         do {
             let fm = FileManager.default
             guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
@@ -25,9 +26,14 @@ struct StrapApp: App {
             }
             try StrapBackup.activatePending(support: support, documents: documents)
             restoreIssue = nil
-        } catch { restoreIssue = error.localizedDescription }
+            LaunchMemoryTrace.shared.record(.restoreCheckSucceeded)
+        } catch {
+            restoreIssue = error.localizedDescription
+            LaunchMemoryTrace.shared.record(.restoreCheckFailed)
+        }
         _ = PrivateTypography.activeNames
         StrapTypography.configureUIKitAppearance()
+        LaunchMemoryTrace.shared.record(.appInitFinished)
     }
 
     var body: some Scene {
@@ -40,9 +46,30 @@ struct StrapApp: App {
                 }.padding()
             } else {
                 RootView()
-                    .task { WatchRunLink.shared.activate() }
+                    .task {
+                        WatchRunLink.shared.activate()
+                        let biometricLock = AppBiometricLock.shared
+                        if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                            await biometricLock.unlockWithDeviceAuth()
+                        }
+                    }
                     .onChange(of: scenePhase) { _, phase in
+                        let biometricLock = AppBiometricLock.shared
                         if phase == .active { WatchRunLink.shared.flush() }
+                        guard biometricLock.isEnabled else { return }
+                        switch phase {
+                        case .active:
+                            biometricLock.handleSceneTransition(to: .active)
+                            if biometricLock.isEnabled && !biometricLock.isUnlocked {
+                                Task { await biometricLock.unlockWithDeviceAuth() }
+                            }
+                        case .inactive:
+                            biometricLock.handleSceneTransition(to: .inactive)
+                        case .background:
+                            biometricLock.handleSceneTransition(to: .background)
+                        @unknown default:
+                            break
+                        }
                     }
             }
         }

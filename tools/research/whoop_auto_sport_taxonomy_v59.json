@@ -1,0 +1,330 @@
+{
+  "format": "STRAP_WAD_PUBLIC_SPORT_TAXONOMY_V59",
+  "scope": "Public documented automatic-classification examples joined to legacy sport IDs and STRAP presentation registry; not deployed model class indices or classifier eligibility enforcement. Names absent from list remain unconfirmed. Current public API prefers sport_name. No production consumer.",
+  "sources": [
+    {
+      "kind": "automatic_examples",
+      "url": "https://www.whoop.com/us/en/thelocker/how-whoop-detects-and-labels-your-workouts-activities/",
+      "publication_date": "2026-05-20"
+    },
+    {
+      "kind": "legacy_id_table",
+      "url": "https://developer.whoop.com/docs/developing/user-data/workout/"
+    },
+    {
+      "kind": "automatic_count",
+      "url": "https://support.whoop.com/s/article/Automatic-and-Manual-Activity-Detection",
+      "publication_date": "2026-05-04"
+    },
+    {
+      "kind": "strap_registry",
+      "commit": "0f00331ff82a3b3b06b213c7683485f2d6950a18",
+      "path": "ios/Shared/ActivityKind.swift",
+      "blob": "883aef09dacd6b0d37a1efddaacc410a5534a25e"
+    }
+  ],
+  "checks": {
+    "catalog_registry_entries": 121,
+    "unique_registry_ids": 121,
+    "documented_auto_examples": 45,
+    "matched_registry_entries": 45,
+    "explicit_name_aliases": 2,
+    "other_registry_entries": 76,
+    "manual_generic_id": -1
+  },
+  "documented_auto_examples": [
+    {
+      "sport_id": 0,
+      "documented_activity": "Running",
+      "legacy_name": "Running",
+      "strap_presentation_kind": "run"
+    },
+    {
+      "sport_id": 1,
+      "documented_activity": "Cycling",
+      "legacy_name": "Cycling",
+      "strap_presentation_kind": "cycling"
+    },
+    {
+      "sport_id": 16,
+      "documented_activity": "Baseball",
+      "legacy_name": "Baseball",
+      "strap_presentation_kind": "baseball"
+    },
+    {
+      "sport_id": 17,
+      "documented_activity": "Basketball",
+      "legacy_name": "Basketball",
+      "strap_presentation_kind": "basketball"
+    },
+    {
+      "sport_id": 18,
+      "documented_activity": "Rowing",
+      "legacy_name": "Rowing",
+      "strap_presentation_kind": "rowing"
+    },
+    {
+      "sport_id": 20,
+      "documented_activity": "Field Hockey",
+      "legacy_name": "Field Hockey",
+      "strap_presentation_kind": "fieldHockey"
+    },
+    {
+      "sport_id": 21,
+      "documented_activity": "Football",
+      "legacy_name": "Football",
+      "strap_presentation_kind": "americanFootball"
+    },
+    {
+      "sport_id": 22,
+      "documented_activity": "Golf",
+      "legacy_name": "Golf",
+      "strap_presentation_kind": "golf"
+    },
+    {
+      "sport_id": 24,
+      "documented_activity": "Ice Hockey",
+      "legacy_name": "Ice Hockey",
+      "strap_presentation_kind": "iceHockey"
+    },
+    {
+      "sport_id": 25,
+      "documented_activity": "Lacrosse",
+      "legacy_name": "Lacrosse",
+      "strap_presentation_kind": "lacrosse"
+    },
+    {
+      "sport_id": 27,
+      "documented_activity": "Rugby",
+      "legacy_name": "Rugby",
+      "strap_presentation_kind": "rugby"
+    },
+    {
+      "sport_id": 29,
+      "documented_activity": "Skiing",
+      "legacy_name": "Skiing",
+      "strap_presentation_kind": "skiing"
+    },
+    {
+      "sport_id": 30,
+      "documented_activity": "Soccer",
+      "legacy_name": "Soccer",
+      "strap_presentation_kind": "soccer"
+    },
+    {
+      "sport_id": 32,
+      "documented_activity": "Squash",
+      "legacy_name": "Squash",
+      "strap_presentation_kind": "squash"
+    },
+    {
+      "sport_id": 33,
+      "documented_activity": "Swimming",
+      "legacy_name": "Swimming",
+      "strap_presentation_kind": "swimming"
+    },
+    {
+      "sport_id": 34,
+      "documented_activity": "Tennis",
+      "legacy_name": "Tennis",
+      "strap_presentation_kind": "tennis"
+    },
+    {
+      "sport_id": 35,
+      "documented_activity": "Track & Field",
+      "legacy_name": "Track & Field",
+      "strap_presentation_kind": "trackAndField"
+    },
+    {
+      "sport_id": 36,
+      "documented_activity": "Volleyball",
+      "legacy_name": "Volleyball",
+      "strap_presentation_kind": "volleyball"
+    },
+    {
+      "sport_id": 38,
+      "documented_activity": "Wrestling",
+      "legacy_name": "Wrestling",
+      "strap_presentation_kind": "wrestling"
+    },
+    {
+      "sport_id": 39,
+      "documented_activity": "Boxing",
+      "legacy_name": "Boxing",
+      "strap_presentation_kind": "boxing"
+    },
+    {
+      "sport_id": 42,
+      "documented_activity": "Dance",
+      "legacy_name": "Dance",
+      "strap_presentation_kind": "dance"
+    },
+    {
+      "sport_id": 44,
+      "documented_activity": "Yoga",
+      "legacy_name": "Yoga",
+      "strap_presentation_kind": "yoga"
+    },
+    {
+      "sport_id": 45,
+      "documented_activity": "Weightlifting",
+      "legacy_name": "Weightlifting",
+      "strap_presentation_kind": "weightlifting"
+    },
+    {
+      "sport_id": 47,
+      "documented_activity": "Cross Country Skiing",
+      "legacy_name": "Cross Country Skiing",
+      "strap_presentation_kind": "crossCountrySkiing"
+    },
+    {
+      "sport_id": 48,
+      "documented_activity": "Functional Fitness",
+      "legacy_name": "Functional Fitness",
+      "strap_presentation_kind": "functionalFitness"
+    },
+    {
+      "sport_id": 51,
+      "documented_activity": "Gymnastics",
+      "legacy_name": "Gymnastics",
+      "strap_presentation_kind": "gymnastics"
+    },
+    {
+      "sport_id": 52,
+      "documented_activity": "Hiking",
+      "legacy_name": "Hiking/Rucking",
+      "strap_presentation_kind": "hiking"
+    },
+    {
+      "sport_id": 55,
+      "documented_activity": "Kayaking",
+      "legacy_name": "Kayaking",
+      "strap_presentation_kind": "kayaking"
+    },
+    {
+      "sport_id": 56,
+      "documented_activity": "Martial Arts",
+      "legacy_name": "Martial Arts",
+      "strap_presentation_kind": "martialArts"
+    },
+    {
+      "sport_id": 57,
+      "documented_activity": "Mountain Biking",
+      "legacy_name": "Mountain Biking",
+      "strap_presentation_kind": "mountainBiking"
+    },
+    {
+      "sport_id": 59,
+      "documented_activity": "Powerlifting",
+      "legacy_name": "Powerlifting",
+      "strap_presentation_kind": "powerlifting"
+    },
+    {
+      "sport_id": 60,
+      "documented_activity": "Rock Climbing",
+      "legacy_name": "Rock Climbing",
+      "strap_presentation_kind": "rockClimbing"
+    },
+    {
+      "sport_id": 63,
+      "documented_activity": "Walking",
+      "legacy_name": "Walking",
+      "strap_presentation_kind": "walk"
+    },
+    {
+      "sport_id": 64,
+      "documented_activity": "Surfing",
+      "legacy_name": "Surfing",
+      "strap_presentation_kind": "surfing"
+    },
+    {
+      "sport_id": 65,
+      "documented_activity": "Elliptical",
+      "legacy_name": "Elliptical",
+      "strap_presentation_kind": "elliptical"
+    },
+    {
+      "sport_id": 66,
+      "documented_activity": "Stairmaster",
+      "legacy_name": "Stairmaster",
+      "strap_presentation_kind": "stairClimber"
+    },
+    {
+      "sport_id": 82,
+      "documented_activity": "Ultimate Frisbee",
+      "legacy_name": "Ultimate",
+      "strap_presentation_kind": "ultimateFrisbee"
+    },
+    {
+      "sport_id": 83,
+      "documented_activity": "Climber",
+      "legacy_name": "Climber",
+      "strap_presentation_kind": "verticalClimber"
+    },
+    {
+      "sport_id": 84,
+      "documented_activity": "Jumping Rope",
+      "legacy_name": "Jumping Rope",
+      "strap_presentation_kind": "jumpRope"
+    },
+    {
+      "sport_id": 89,
+      "documented_activity": "Commuting",
+      "legacy_name": "Commuting",
+      "strap_presentation_kind": "commuting"
+    },
+    {
+      "sport_id": 96,
+      "documented_activity": "HIIT",
+      "legacy_name": "HIIT",
+      "strap_presentation_kind": "hiit"
+    },
+    {
+      "sport_id": 97,
+      "documented_activity": "Spin",
+      "legacy_name": "Spin",
+      "strap_presentation_kind": "spin"
+    },
+    {
+      "sport_id": 98,
+      "documented_activity": "Jiu Jitsu",
+      "legacy_name": "Jiu Jitsu",
+      "strap_presentation_kind": "jiuJitsu"
+    },
+    {
+      "sport_id": 101,
+      "documented_activity": "Pickleball",
+      "legacy_name": "Pickleball",
+      "strap_presentation_kind": "pickleball"
+    },
+    {
+      "sport_id": 106,
+      "documented_activity": "Paddle Tennis",
+      "legacy_name": "Paddle Tennis",
+      "strap_presentation_kind": "paddleTennis"
+    }
+  ],
+  "generic": {
+    "sport_id": -1,
+    "name": "Activity",
+    "scope": "Generic detected-activity label; not a prediction index"
+  },
+  "catalog_examples_not_explicitly_listed": [
+    {
+      "sport_id": 123,
+      "name": "Strength Trainer"
+    },
+    {
+      "sport_id": 126,
+      "name": "Assault Bike"
+    },
+    {
+      "sport_id": 43,
+      "name": "Pilates"
+    },
+    {
+      "sport_id": 261,
+      "name": "Stadium Steps"
+    }
+  ]
+}

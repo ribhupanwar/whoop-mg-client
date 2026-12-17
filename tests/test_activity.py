@@ -1,9 +1,11 @@
 """Tests for automatic run/walk/workout session detection."""
 
 import unittest
+from types import SimpleNamespace
 
 from whoop.activity import (
     COMPARISON_MIN_SESSION_S,
+    _step_rate,
     detect_activities,
     evaluate_candidates,
 )
@@ -108,6 +110,62 @@ class TestDetectActivities(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertAlmostEqual(sessions[0].minutes, 22.0, places=6)
         self.assertEqual(sessions[0].kind, "run")
+
+    def test_unknown_counter_source_is_not_legacy_cadence(self):
+        rows = stream(0, 720, 75, accel=None, spm=180, gait=None)
+        for row in rows:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x11,) + (0,) * 3
+        self.assertIsNone(_step_rate(rows, 719))
+        self.assertEqual(detect_activities(rows), [])
+        self.assertEqual(step_total(rows), 2157)
+        mixed = stream(0, 3, 75, spm=180)
+        mixed[0].auxiliary_diagnostic_bytes = (0,) * 8 + (0x11,) + (0,) * 3
+        self.assertIsNone(_step_rate(mixed, 1))
+        self.assertEqual(_step_rate(mixed, 2), 180)
+
+    def test_counter_source_changes_cannot_manufacture_running_cadence(self):
+        rows = stream(0, 720, 75, accel=None, spm=180, gait=None)
+        for i, row in enumerate(rows):
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x10 if i % 2 else 0,) + (0,) * 3
+        self.assertIsNone(_step_rate(rows, 719))
+        self.assertEqual(detect_activities(rows), [])
+        self.assertEqual(step_total(rows), 2157)
+
+    def test_same_source_run_and_cadence_survive_source_boundary(self):
+        legacy = stream(0, 720, 145, accel=0.05, spm=180, gait=None)
+        stable = stream(0, 720, 145, accel=0.05, spm=180, gait=None)
+        for row in stable:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x10,) + (0,) * 3
+        self.assertEqual(detect_activities(stable), detect_activities(legacy))
+        self.assertEqual(_step_rate(stable, 719), 180)
+        switched = stream(0, 3, 75, spm=180)
+        switched[0].auxiliary_diagnostic_bytes = (0,) * 12
+        for row in switched[1:]:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x10,) + (0,) * 3
+        self.assertIsNone(_step_rate(switched, 1))
+        self.assertEqual(_step_rate(switched, 2), 180)
+        switched[2].auxiliary_diagnostic_bytes = None
+        self.assertIsNone(_step_rate(switched, 2))
+
+    def test_confirmed_sleep_is_a_hard_activity_boundary_even_for_short_gap(self):
+        first = stream(0, 360, 145, accel=0.4, spm=180)
+        second = stream(420, 360, 145, accel=0.4, spm=180, step0=1080)
+        sleep = SimpleNamespace(start_unix=360, end_unix=419)
+        separate = detect_activities(first) + detect_activities(second)
+        self.assertEqual(len(separate), 2)
+        self.assertEqual(
+            detect_activities(first + second, sleep_periods=[sleep]), separate
+        )
+        self.assertTrue(all(
+            s.end_unix < sleep.start_unix or s.start_unix > sleep.end_unix
+            for s in separate
+        ))
+
+    def test_short_bouts_cannot_borrow_confirmation_across_confirmed_sleep(self):
+        first = stream(0, 210, 145, accel=0.4, spm=180)
+        second = stream(240, 210, 145, accel=0.4, spm=180, step0=630)
+        sleep = SimpleNamespace(start_unix=210, end_unix=239)
+        self.assertEqual(detect_activities(first + second, sleep_periods=[sleep]), [])
 
     def test_resting_cadence_byte_does_not_create_a_session(self):
         rows = stream(0, 1800, 70, accel=0.02, cadence=106)

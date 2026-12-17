@@ -64,7 +64,13 @@ enum Route: Hashable {
 }
 
 private final class AppStoreOwner: ObservableObject {
-    let store = AppStore()
+    let store: AppStore
+
+    init() {
+        LaunchMemoryTrace.shared.record(.storeInitBegan)
+        store = AppStore()
+        LaunchMemoryTrace.shared.record(.storeInitFinished)
+    }
 }
 
 struct RootView: View {
@@ -88,6 +94,7 @@ struct RootView: View {
     // The navigation shell owns the store without subscribing to sensor changes.
     // Descendant screens observe it; tab selection never rebuilds every screen per packet.
     @StateObject private var owner = AppStoreOwner()
+    @StateObject private var biometricLock = AppBiometricLock.shared
     private var store: AppStore { owner.store }
     @State private var tab: AppTab = .home
     @State private var navigationViewportWidth = StrapDesign.Navigation.referenceViewportWidth
@@ -132,6 +139,55 @@ struct RootView: View {
     }
 
     var body: some View {
+        // Do not wrap the navigation hierarchy in hit-testing, opacity or
+        // accessibility modifiers while the optional lock is disabled.
+        // RootView continues to own the same AppStore and navigation bindings
+        // when the preference changes; the secured branch is stable across
+        // ordinary lock/unlock transitions.
+        if biometricLock.isEnabled {
+            navigationShell
+                .opacity(biometricLock.shouldShieldContent ? 0 : 1)
+                .allowsHitTesting(!biometricLock.shouldShieldContent)
+                .disabled(biometricLock.shouldShieldContent)
+                .accessibilityHidden(biometricLock.shouldShieldContent)
+                .overlay {
+                    if biometricLock.shouldShieldContent {
+                        VStack(spacing: 16) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 42))
+                                .foregroundStyle(Color.appAccent)
+                            Text("STRAP Locked")
+                                .font(StrapTypography.body(18, weight: .bold))
+                                .foregroundStyle(Color.appFG)
+                            if let err = biometricLock.lastError {
+                                Text(err)
+                                    .font(StrapTypography.body(12))
+                                    .foregroundStyle(Color.appMuted)
+                                    .multilineTextAlignment(.center)
+                            }
+                            if !biometricLock.isUnlocked {
+                                Button("Unlock with Face ID / Passcode") {
+                                    Task { await biometricLock.unlockWithDeviceAuth() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color.appAccent)
+                                .disabled(biometricLock.isAuthenticating)
+                            }
+                        }
+                        .padding(32)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.appBG.ignoresSafeArea())
+                        .background(Color.black.ignoresSafeArea())
+                        .accessibilityAddTraits(.isModal)
+                        .accessibilityIdentifier("securityLock.overlay")
+                    }
+                }
+        } else {
+            navigationShell
+        }
+    }
+
+    private var navigationShell: some View {
         TabView(selection: $tab) {
             NavigationStack(path: $homePath) {
                 HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true },
@@ -207,21 +263,26 @@ struct RootView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
+                LaunchMemoryTrace.shared.record(.foregroundBegan)
                 store.band.historyForegroundDidBecomeActive()
                 // Count app launches even when returning to Health, Train, Plan or More.
                 AppOpenDayTracker.recordOpen()
                 if UserDefaults.standard.bool(forKey: DailyLocalBackup.enabledKey) {
                     Task.detached(priority: .utility) {
-                        await DailyLocalBackup.shared.runIfDueDeferred()
+                        LaunchMemoryTrace.shared.record(.dailyBackupCheckBegan)
+                        let checkedDue = await DailyLocalBackup.shared.runIfDueDeferred()
+                        LaunchMemoryTrace.shared.record(checkedDue ? .dailyBackupDueCheckReturned : .dailyBackupNotDueCheckReturned)
                     }
                 }
                 store.refreshHealthWidget()
+                LaunchMemoryTrace.shared.record(.foregroundFinished)
             } else {
                 store.band.historySceneDidBecomeInactive()
                 if phase == .background { store.band.persistLiveRRArchive(force: true) }
             }
         }
         .onAppear {
+            LaunchMemoryTrace.shared.record(.rootAppeared)
             if fixtureWelcome || (!bandWelcomeComplete && !store.isPreview && store.band.preferredBandID == nil) {
                 showBandWelcome = true
             }

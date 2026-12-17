@@ -177,6 +177,24 @@ enum HistorySyncPolicy {
         return nil
     }
 
+    /// One same-link reattempt is allowed only after an explicit empty completion
+    /// on an accepted, demonstrably responsive data route. The caller must first
+    /// confirm the existing non-trimming abort exchange. Never use byte count alone
+    /// or this policy as evidence of a completed history transfer.
+    static func shouldRetryResponsiveEmptyCompletion(
+        incident: HistoryOffloadIncident, repairAttempts: Int, silentFailures: Int
+    ) -> Bool {
+        guard incident.stage == .backlogWithoutRecords, repairAttempts == 0, silentFailures == 0,
+              incident.requestWritten, incident.requestAccepted,
+              let pages = incident.reportedPages, pages > 0,
+              incident.historicalFrames == 0, incident.dataBytesAfterAcceptance > 0,
+              incident.rejectedDataCallbacks == 0,
+              let evidence = incident.dataRouteEvidence, evidence.historicalFrames == 0,
+              evidence.droppedBytes == 0, evidence.badFrames == 0,
+              evidence.unsupportedHeaders == 0 else { return false }
+        return evidence.nonMetadataFrames > 0
+    }
+
     /// Maximum gap between the band's newest record and the durable archive
     /// frontier allowed to confirm an empty drain (OpenStrap/edge `kDrainedEmptyGapSec`).
     static let emptyDrainFrontierGapSeconds: Int = 300
@@ -364,6 +382,38 @@ struct HistoryCommandExchange {
 }
 
 
+/// Bounded per-pass data-channel census. Only CRC-validated inner frames reach
+/// observe; each UInt8 type has at most one counter. No payload or health values
+/// are stored. A metadata frame or a realtime frame is not a history record.
+struct HistoryOffloadDataEvidence: Codable, Equatable {
+    private(set) var typeCounts: [UInt8: Int] = [:]
+    private(set) var droppedBytes = 0
+    private(set) var badFrames = 0
+    private(set) var unsupportedHeaders = 0
+
+    mutating func observe(type: UInt8) {
+        typeCounts[type, default: 0] += 1
+    }
+
+    mutating func recordReassembly(dropped: Int, bad: Int, unsupported: Int) {
+        droppedBytes += dropped
+        badFrames += bad
+        unsupportedHeaders += unsupported
+    }
+
+    var historicalFrames: Int { typeCounts[BandPacket.historicalData, default: 0] }
+    var nonMetadataFrames: Int {
+        typeCounts.filter { $0.key != BandPacket.metadata }.values.reduce(0, +)
+    }
+
+    var summary: String {
+        let types = typeCounts.keys.sorted().map {
+            String(format: "0x%02X:%d", Int($0), typeCounts[$0, default: 0])
+        }.joined(separator: ",")
+        return "Data types: \(types.isEmpty ? "none" : types) · Dropped bytes: \(droppedBytes) · Bad frames: \(badFrames) · Unsupported headers: \(unsupportedHeaders)"
+    }
+}
+
 /// A local, peer-scoped record of a failed history transfer. A successful
 /// command reply is not evidence of a functioning historical data stream.
 /// Counters describe this pass only; they never assert a firmware defect.
@@ -384,6 +434,8 @@ struct HistoryOffloadIncident: Codable, Equatable {
     let dataBytesAfterAcceptance: Int
     let rejectedDataCallbacks: Int
     let historicalFrames: Int
+    // Nil for receipts persisted by older IPA versions.
+    var dataRouteEvidence: HistoryOffloadDataEvidence? = nil
 
     func belongs(to peerID: String?) -> Bool {
         peerID == self.peerID
@@ -418,6 +470,7 @@ struct HistoryOffloadIncident: Codable, Equatable {
 
     var evidence: String {
         let pages = reportedPages.map(String.init) ?? "unknown"
-        return "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
+        let base = "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
+        return dataRouteEvidence.map { base + " · " + $0.summary } ?? base
     }
 }

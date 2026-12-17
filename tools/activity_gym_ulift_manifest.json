@@ -1,0 +1,796 @@
+{
+  "source": "https://github.com/JeiKeiLim/uLift-dataset",
+  "tree": "fd2ba9eedadae5566a1c657309fe4216dc022ee2",
+  "files": [
+    {
+      "path": "Subject105/Subject105_2019_0111_131319_whole.csv",
+      "sha": "cfbd0f00743a98f6e5890eb12595f41a754400b3",
+      "size": 4409334
+    },
+    {
+      "path": "Subject105/Subject105_2019_0111_133707_whole.csv",
+      "sha": "27169e1efff5d0014cf80e82e07df62ffb7eaf18",
+      "size": 2800281
+    },
+    {
+      "path": "Subject132/Subject132_2018_1221_160004_whole.csv",
+      "sha": "395dfb7ac22ddb137becbdf4a9184e56b2aa382f",
+      "size": 3195613
+    },
+    {
+      "path": "Subject132/Subject132_2018_1221_161737_whole.csv",
+      "sha": "767a7a41f6b2ad40e08258c1d5077648863636b3",
+      "size": 2012479
+    },
+    {
+      "path": "Subject139/Subject139_2019_0114_141445_whole.csv",
+      "sha": "2ec63ab4bb787c6bab28440b27ad9e53401defe0",
+      "size": 4814809
+    },
+    {
+      "path": "Subject139/Subject139_2019_0114_144023_whole.csv",
+      "sha": "e25c4181f10d94b486a3a10652c05e363ae1a03b",
+      "size": 2567067
+    },
+    {
+      "path": "Subject139/Subject139_2019_0121_105610_whole.csv",
+      "sha": "ec22e9af138880baa50456a45b8259de4456e0b1",
+      "size": 2633572
+    },
+    {
+      "path": "Subject139/Subject139_2019_0121_111009_whole.csv",
+      "sha": "da2c462b1078eeafdf19a367d51cf9cde4f556a4",
+      "size": 2237482
+    },
+    {
+      "path": "Subject139/Subject139_2019_0128_110603_whole.csv",
+      "sha": "dd88b55b29a7af6ef48392bc672c5242f2ec57af",
+      "size": 2646347
+    },
+    {
+      "path": "Subject139/Subject139_2019_0128_112001_whole.csv",
+      "sha": "cb841d994820a8ddeed29be26691489c178f2bc6",
+      "size": 2360249
+    },
+    {
+      "path": "Subject147/Subject147_2018_1206_141935_whole.csv",
+      "sha": "98552af3f964b408c294f7d17735a07fad7bc476",
+      "size": 4249195
+    },
+    {
+      "path": "Subject147/Subject147_2018_1206_144316_whole.csv",
+      "sha": "1e1bd73923046b71d760a159ed6a774d579eea3a",
+      "size": 2768437
+    },
+    {
+      "path": "Subject147/Subject147_2019_0123_101038_whole.csv",
+      "sha": "ee7264da05ff033c6be7b9cb89bbd1507685a1b7",
+      "size": 3962427
+    },
+    {
+      "path": "Subject147/Subject147_2019_0123_103220_whole.csv",
+      "sha": "e38667f733020c35e44b60c8c630218476732d50",
+      "size": 3878772
+    },
+    {
+      "path": "Subject226/Subject226_2018_1205_110956_whole.csv",
+      "sha": "0240731f854ae488eeb39abc79a7c09cc4191966",
+      "size": 4960459
+    },
+    {
+      "path": "Subject226/Subject226_2018_1205_114252_whole.csv",
+      "sha": "857fcf5685d7e8ab038d5e645b872815b768d7d0",
+      "size": 4459656
+    },
+    {
+      "path": "Subject226/Subject226_2019_0116_111425_whole.csv",
+      "sha": "1aa1964b8fdca8dd43e7e08fca908cf4a1ab211d",
+      "size": 2626390
+    },
+    {
+      "path": "Subject226/Subject226_2019_0116_112900_whole.csv",
+      "sha": "9dc17c397c86d03c98aa4ec63236c1951275d6df",
+      "size": 3256336
+    },
+    {
+      "path": "Subject232/Subject232_2019_0102_200212_whole.csv",
+      "sha": "f2d884d03fb53970dd9e5efe573b52e6bfcc7cbc",
+      "size": 3091941
+    },
+    {
+      "path": "Subject232/Subject232_2019_0102_201915_whole.csv",
+      "sha": "0030a4984683dca2a54a3c6ebb08ea3543f4d91a",
+      "size": 2368085
+    },
+    {
+      "path": "Subject267/Subject267_2018_1121_175909_whole.csv",
+      "sha": "0ecf5e83f3b13990d9954e122be35ddb5a866d12",
+      "size": 4227007
+    },
+    {
+      "path": "Subject267/Subject267_2019_0115_190355_whole.csv",
+      "sha": "2ba04f17f64e6060584561f1cf4fdb2ee40df42e",
+      "size": 2716665
+    },
+    {
+      "path": "Subject267/Subject267_2019_0115_191909_whole.csv",
+      "sha": "6f258b6283f66b183cae77fa3ad8d14535aa6226",
+      "size": 2040097
+    },
+    {
+      "path": "Subject267/Subject267_2019_0117_185740_whole.csv",
+      "sha": "57da21c85f5abc6b8351301e74b1923abf840f22",
+      "size": 2232781
+    },
+    {
+      "path": "Subject267/Subject267_2019_0117_191037_whole.csv",
+      "sha": "46afa094996184c3f0cb52d8ec5fab06002473b3",
+      "size": 2117097
+    },
+    {
+      "path": "Subject274/Subject274_2018_1228_153424_whole.csv",
+      "sha": "151bebff48e43d5ea0e8a5b38903a2e8f51b8767",
+      "size": 2759265
+    },
+    {
+      "path": "Subject274/Subject274_2018_1228_154927_whole.csv",
+      "sha": "7df78d5d799e6ef08a91223d37e7da3c9b764a66",
+      "size": 2181520
+    },
+    {
+      "path": "Subject303/Subject303_2018_1228_102151_whole.csv",
+      "sha": "fcb40a2aab921eb91356cd3592571d89bc393651",
+      "size": 3319928
+    },
+    {
+      "path": "Subject303/Subject303_2018_1228_104013_whole.csv",
+      "sha": "3d79e98db72f69e417118967639a4e12685c8380",
+      "size": 2821451
+    },
+    {
+      "path": "Subject352/Subject352_2019_0108_150045_whole.csv",
+      "sha": "2ba3412e2512a4829aa7104090fe1492d3a982a8",
+      "size": 4467585
+    },
+    {
+      "path": "Subject352/Subject352_2019_0108_152431_whole.csv",
+      "sha": "3bdec99d6df3379efdd2cb650dd714e550cb1dbf",
+      "size": 2837752
+    },
+    {
+      "path": "Subject352/Subject352_2019_0114_153119_whole.csv",
+      "sha": "970aaecd431e6644f165cbd1e18504425338248a",
+      "size": 2744326
+    },
+    {
+      "path": "Subject352/Subject352_2019_0114_154611_whole.csv",
+      "sha": "33fd97df81745c870bc91a72f1418b43df950b50",
+      "size": 2596880
+    },
+    {
+      "path": "Subject353/Subject353_2019_0103_203618_whole.csv",
+      "sha": "b1db64bd3b7c719043c21e71bf746afc6e0a288c",
+      "size": 3505756
+    },
+    {
+      "path": "Subject353/Subject353_2019_0103_205515_whole.csv",
+      "sha": "0a87ed9d319213d82daab14657c4149e652969cd",
+      "size": 4691631
+    },
+    {
+      "path": "Subject353/Subject353_2019_0107_201808_whole.csv",
+      "sha": "385676fa9c2109e59931d7eb0f4cc8ccc8a87ca3",
+      "size": 3006618
+    },
+    {
+      "path": "Subject353/Subject353_2019_0107_203456_whole.csv",
+      "sha": "f7b6cde19320f699a2aa02cdb7fd57e7cecae550",
+      "size": 3317268
+    },
+    {
+      "path": "Subject353/Subject353_2019_0124_191856_whole.csv",
+      "sha": "6390ba47f9633b16bef17d2e811847f71391d21d",
+      "size": 3336647
+    },
+    {
+      "path": "Subject353/Subject353_2019_0124_193722_whole.csv",
+      "sha": "0fc4d0bfbc9eef5af5cbf58ef47b3f7a4c12ba99",
+      "size": 3767539
+    },
+    {
+      "path": "Subject354/Subject354_2019_0109_180310_whole.csv",
+      "sha": "287f3a1f03032571f5057093de96cb5fadd87503",
+      "size": 2987027
+    },
+    {
+      "path": "Subject354/Subject354_2019_0109_181938_whole.csv",
+      "sha": "04d9edb86790ef3b57713631021667c0b6410d4e",
+      "size": 2088527
+    },
+    {
+      "path": "Subject354/Subject354_2019_0110_150141_whole.csv",
+      "sha": "fb9e968f41e72ed8cdfc04a556dfff06893e9cfc",
+      "size": 2099359
+    },
+    {
+      "path": "Subject354/Subject354_2019_0110_151256_whole.csv",
+      "sha": "d953e4731da8cfd399b35d22ba17c5dbc4bbc05b",
+      "size": 2079528
+    },
+    {
+      "path": "Subject354/Subject354_2019_0114_162305_whole.csv",
+      "sha": "1bd72979a2b6f06fffc16e0540883a7bb32072b3",
+      "size": 1816387
+    },
+    {
+      "path": "Subject354/Subject354_2019_0114_163319_whole.csv",
+      "sha": "400659f0fcf2ab0a15e90dcc9c43ad05bc32baae",
+      "size": 1923692
+    },
+    {
+      "path": "Subject376/Subject376_2019_0108_173654_whole.csv",
+      "sha": "9c7ad6635e744c0d26d8aaa01f9de1b047b2e32a",
+      "size": 2755824
+    },
+    {
+      "path": "Subject376/Subject376_2019_0108_175159_whole.csv",
+      "sha": "52deb3739d802fde41cc537cd4aa71db6cc9c2a6",
+      "size": 1838031
+    },
+    {
+      "path": "Subject376/Subject376_2019_0114_173333_whole.csv",
+      "sha": "0df1d463c03aabeb7e3efcfca5edc19fdc1354d5",
+      "size": 1573603
+    },
+    {
+      "path": "Subject376/Subject376_2019_0114_174255_whole.csv",
+      "sha": "266f58714d182347d3c2e34d0f64d6389449f29f",
+      "size": 1396003
+    },
+    {
+      "path": "Subject376/Subject376_2019_0117_160604_whole.csv",
+      "sha": "bb8a4e53b7b92f0d6ca11eacb813438c12e7f245",
+      "size": 1643218
+    },
+    {
+      "path": "Subject376/Subject376_2019_0117_161501_whole.csv",
+      "sha": "8adc99723d3762a0d5c3be92a1d7f5d26f0ac67d",
+      "size": 1406067
+    },
+    {
+      "path": "Subject424/Subject424_2019_0108_180710_whole.csv",
+      "sha": "afd76dd6a1c0658f15163af3bd72ff522e06fd53",
+      "size": 2458227
+    },
+    {
+      "path": "Subject424/Subject424_2019_0108_182018_whole.csv",
+      "sha": "24f002f2a0b37379141bd563e8d4aa91249b4226",
+      "size": 2066754
+    },
+    {
+      "path": "Subject424/Subject424_2019_0114_175524_whole.csv",
+      "sha": "3bfe293789065073c1b0e5a697b528d6238b6e6c",
+      "size": 1598073
+    },
+    {
+      "path": "Subject424/Subject424_2019_0114_180434_whole.csv",
+      "sha": "a817decc907320ff6b0527892a1da4a2db9f4529",
+      "size": 1596570
+    },
+    {
+      "path": "Subject424/Subject424_2019_0117_162633_whole.csv",
+      "sha": "806e86972df78c363afc46af26aa38ee3a1aa43b",
+      "size": 1822269
+    },
+    {
+      "path": "Subject424/Subject424_2019_0117_163633_whole.csv",
+      "sha": "cc7eb7d13e30ace6cd8e84818f5b45a5bcfdcdf9",
+      "size": 1793979
+    },
+    {
+      "path": "Subject455/Subject455_2019_0107_120158_whole.csv",
+      "sha": "3d6b6a7bbf16a2843254ad4637820a2821f1c5d6",
+      "size": 3056174
+    },
+    {
+      "path": "Subject455/Subject455_2019_0107_121815_whole.csv",
+      "sha": "2eb9628e3f3784343374d887ba0e3af0c811d736",
+      "size": 2241585
+    },
+    {
+      "path": "Subject455/Subject455_2019_0108_122903_whole.csv",
+      "sha": "8f5591a5b05d7b75fb420058202f27cd9978dc1b",
+      "size": 2003109
+    },
+    {
+      "path": "Subject455/Subject455_2019_0108_124006_whole.csv",
+      "sha": "189ff92af6b1f989432b49b1b4a5d784de17ecc8",
+      "size": 2253877
+    },
+    {
+      "path": "Subject455/Subject455_2019_0111_123146_whole.csv",
+      "sha": "231a149eb60434e84567555592295a4b3132ce4a",
+      "size": 2025712
+    },
+    {
+      "path": "Subject455/Subject455_2019_0111_124250_whole.csv",
+      "sha": "7550e97cd38482ac943f40300c5d3614f192b52b",
+      "size": 2298375
+    },
+    {
+      "path": "Subject494/Subject494_2018_1228_111447_whole.csv",
+      "sha": "2ad2185a40ce9d931926898959b9320a6624c4e2",
+      "size": 2854278
+    },
+    {
+      "path": "Subject494/Subject494_2018_1228_113026_whole.csv",
+      "sha": "3f7d4b4af956ec625e7d9b714076dee82d517d00",
+      "size": 3449514
+    },
+    {
+      "path": "Subject494/Subject494_2019_0102_170931_whole.csv",
+      "sha": "7ed4d055b05988256f5e0642dfff0d8167c3a98b",
+      "size": 2290890
+    },
+    {
+      "path": "Subject494/Subject494_2019_0102_172151_whole.csv",
+      "sha": "939a23b826e0881ecd29cbc5b47ffeb020c60f17",
+      "size": 2816987
+    },
+    {
+      "path": "Subject494/Subject494_2019_0104_150729_whole.csv",
+      "sha": "67a9439309827969daf1e8b8d0cc2af1d3a468d8",
+      "size": 2326457
+    },
+    {
+      "path": "Subject494/Subject494_2019_0104_152003_whole.csv",
+      "sha": "7259e881dff526b476ebced7b7e493ed10f0fb4a",
+      "size": 2539356
+    },
+    {
+      "path": "Subject504/Subject504_2018_1127_172851_whole.csv",
+      "sha": "270aafa794b9b740a614b52f926383f85e56f613",
+      "size": 4073663
+    },
+    {
+      "path": "Subject516/Subject516_2019_0108_135254_whole.csv",
+      "sha": "9595a54ddd84fe4adebbd9c51e428ad423e900e6",
+      "size": 3107680
+    },
+    {
+      "path": "Subject516/Subject516_2019_0108_140950_whole.csv",
+      "sha": "6d3a32916436d0ad3918b17019c3732066cf03f7",
+      "size": 2565960
+    },
+    {
+      "path": "Subject516/Subject516_2019_0109_095949_whole.csv",
+      "sha": "2be117ed16bad6b517647234a8988ef499e01d29",
+      "size": 2092756
+    },
+    {
+      "path": "Subject516/Subject516_2019_0109_101116_whole.csv",
+      "sha": "a94b2f2903d7eb351c41b08c2c87422c93cc4155",
+      "size": 2278860
+    },
+    {
+      "path": "Subject561/Subject561_2019_0115_110607_whole.csv",
+      "sha": "5390f57e3cdc0fe14f9ad9224185cd3c087b5c5f",
+      "size": 3456402
+    },
+    {
+      "path": "Subject561/Subject561_2019_0115_112516_whole.csv",
+      "sha": "0c462f00851ba9791931cdd93c1efc8e19ad9e14",
+      "size": 2611572
+    },
+    {
+      "path": "Subject561/Subject561_2019_0117_110245_whole.csv",
+      "sha": "6ca5aec7b8ae4f5db4b75e29086c2d4c2f700035",
+      "size": 2542316
+    },
+    {
+      "path": "Subject561/Subject561_2019_0117_111629_whole.csv",
+      "sha": "73cda98ffb0e00b1919fdd12472ea41fe5d427e9",
+      "size": 2567724
+    },
+    {
+      "path": "Subject561/Subject561_2019_0125_110712_whole.csv",
+      "sha": "ec4b1651afa2e55221c88ef27a4a47667a750eaa",
+      "size": 3267632
+    },
+    {
+      "path": "Subject561/Subject561_2019_0125_112503_whole.csv",
+      "sha": "f492c3f77358114a23df385fab4639ec566a349a",
+      "size": 3003413
+    },
+    {
+      "path": "Subject571/Subject571_2018_1207_152828_whole.csv",
+      "sha": "3c6cc390d1b1d032259713550ea13c7d330c46f8",
+      "size": 3432234
+    },
+    {
+      "path": "Subject571/Subject571_2018_1207_154908_whole.csv",
+      "sha": "013b757f45f2bf0ea51f969050d0763cb19d282b",
+      "size": 4788599
+    },
+    {
+      "path": "Subject571/Subject571_2019_0122_130522_whole.csv",
+      "sha": "2ec00ba208ac8c1e411abb03d688db00d8565a2f",
+      "size": 3251193
+    },
+    {
+      "path": "Subject571/Subject571_2019_0122_132400_whole.csv",
+      "sha": "adf94edc0fdccfa815e3065cbc5782d85f62daff",
+      "size": 2454378
+    },
+    {
+      "path": "Subject580/Subject580_2018_1221_150806_whole.csv",
+      "sha": "5f559a7dca5db97fe7bdb040d94fe5fbd0cea914",
+      "size": 3654469
+    },
+    {
+      "path": "Subject580/Subject580_2018_1221_152853_whole.csv",
+      "sha": "7d11cfe348fef1edb6e54fa47c0a336ea774ee59",
+      "size": 2556152
+    },
+    {
+      "path": "Subject580/Subject580_2018_1227_153640_whole.csv",
+      "sha": "ed8880392edce63b5a32d0b0dce5825f18d5a32f",
+      "size": 2885568
+    },
+    {
+      "path": "Subject580/Subject580_2018_1227_155228_whole.csv",
+      "sha": "4a984ccc320aa581f14e9d5edcc4e7d7abc48043",
+      "size": 2711521
+    },
+    {
+      "path": "Subject580/Subject580_2018_1228_160224_whole.csv",
+      "sha": "d7e7b18f304495d727bad24e5da4de1b6f8b84a6",
+      "size": 2428840
+    },
+    {
+      "path": "Subject580/Subject580_2018_1228_161524_whole.csv",
+      "sha": "fceae8eed0cbf41e53eed702915aa3343716b834",
+      "size": 2250922
+    },
+    {
+      "path": "Subject580/Subject580_2019_0107_170408_whole.csv",
+      "sha": "d38616f441641473a6f32e6d4df13db63cc9e467",
+      "size": 2382524
+    },
+    {
+      "path": "Subject580/Subject580_2019_0107_171728_whole.csv",
+      "sha": "1fc1071c5667a7ad6e852a082167a69a3e054298",
+      "size": 1848399
+    },
+    {
+      "path": "Subject602/Subject602_2018_1203_180904_whole.csv",
+      "sha": "19d51ce92cf6c14bbdadcde9ad96b0a1212a255b",
+      "size": 2664660
+    },
+    {
+      "path": "Subject602/Subject602_2018_1203_182423_whole.csv",
+      "sha": "050d5c0077e7fc2ebf36eaa831da383fcd210c98",
+      "size": 3163297
+    },
+    {
+      "path": "Subject602/Subject602_2019_0121_180158_whole.csv",
+      "sha": "2c7bbde30b983ffab06d7bb13066a8ac1bf72d3f",
+      "size": 3191766
+    },
+    {
+      "path": "Subject602/Subject602_2019_0121_182805_whole.csv",
+      "sha": "d3273a614e6e92b56a9cf7f6e72fb2bdec0ab12d",
+      "size": 2369380
+    },
+    {
+      "path": "Subject602/Subject602_2019_0122_180715_whole.csv",
+      "sha": "2a4d5fd54a445300281fbfab5f82d0b16648375e",
+      "size": 3325436
+    },
+    {
+      "path": "Subject602/Subject602_2019_0122_182533_whole.csv",
+      "sha": "814f57bdd0e8aa71e8ab48a6ded90d9819a2e47e",
+      "size": 3373426
+    },
+    {
+      "path": "Subject611/Subject611_2019_0103_170655_whole.csv",
+      "sha": "9f44cfd3bd2c7e2a304dbd341d28b80966d87f5e",
+      "size": 3613226
+    },
+    {
+      "path": "Subject611/Subject611_2019_0103_172639_whole.csv",
+      "sha": "22b3127e7778d6c598a40b26cacc0b064279d5b7",
+      "size": 2283511
+    },
+    {
+      "path": "Subject611/Subject611_2019_0107_123349_whole.csv",
+      "sha": "b9ea4f24c91954600024134b59e47bd9fda1c137",
+      "size": 2393596
+    },
+    {
+      "path": "Subject611/Subject611_2019_0107_124639_whole.csv",
+      "sha": "5d6046d708f883cf9ede6be195b7a8cca9d8cb87",
+      "size": 2584183
+    },
+    {
+      "path": "Subject611/Subject611_2019_0108_125349_whole.csv",
+      "sha": "a9d970478bff8a80d370319847caad36967d81dd",
+      "size": 1918800
+    },
+    {
+      "path": "Subject611/Subject611_2019_0108_130405_whole.csv",
+      "sha": "abe53bfa993b7118769ca07866cd26b0e8d472e3",
+      "size": 1910916
+    },
+    {
+      "path": "Subject711/Subject711_2019_0130_101200_whole.csv",
+      "sha": "dfdbce2a45136612284d11a1e2580dbee7e5f0f2",
+      "size": 5811618
+    },
+    {
+      "path": "Subject711/Subject711_2019_0130_104229_whole.csv",
+      "sha": "ab3d37626db685cebb9a93327c3061040f85972c",
+      "size": 2853425
+    },
+    {
+      "path": "Subject729/Subject729_2019_0108_201436_whole.csv",
+      "sha": "55dae34e5397852ea8daef96f07e816e7fe7453c",
+      "size": 4182550
+    },
+    {
+      "path": "Subject729/Subject729_2019_0108_203734_whole.csv",
+      "sha": "4c860f2e34a98c314d7786d86f948c6c342acc92",
+      "size": 2789009
+    },
+    {
+      "path": "Subject729/Subject729_2019_0115_200908_whole.csv",
+      "sha": "26a2f55c240170847e1f97f42a45271418828159",
+      "size": 2556285
+    },
+    {
+      "path": "Subject729/Subject729_2019_0115_202306_whole.csv",
+      "sha": "67ca69880b5e5584b5af50bf941276abcec7d365",
+      "size": 2371120
+    },
+    {
+      "path": "Subject729/Subject729_2019_0117_200410_whole.csv",
+      "sha": "9a5a58e32b14d3ac96eadf8c32549eb6383934d0",
+      "size": 2430410
+    },
+    {
+      "path": "Subject729/Subject729_2019_0117_201741_whole.csv",
+      "sha": "b1cbb5a54837580bbe2c0135c1e6a3519b134e65",
+      "size": 2192431
+    },
+    {
+      "path": "Subject731/Subject731_2019_0103_185044_whole.csv",
+      "sha": "1ffda147279b3266cd63df7c2e85bbc40ad9df60",
+      "size": 3332190
+    },
+    {
+      "path": "Subject731/Subject731_2019_0103_190937_whole.csv",
+      "sha": "ab1f2d611904c05bbb0d6c7124aa59e99dad53ef",
+      "size": 2728616
+    },
+    {
+      "path": "Subject731/Subject731_2019_0110_190353_whole.csv",
+      "sha": "71b3a3e84695779411d839ec050b2f5745608329",
+      "size": 2812940
+    },
+    {
+      "path": "Subject731/Subject731_2019_0110_191914_whole.csv",
+      "sha": "3509a97a1174f3fb40819486961d578395bcd496",
+      "size": 2527278
+    },
+    {
+      "path": "Subject741/Subject741_2018_1206_103555_whole.csv",
+      "sha": "06a80298c9e82cb9a9c8a0f165b85e3bb182fb58",
+      "size": 3225821
+    },
+    {
+      "path": "Subject741/Subject741_2018_1206_105452_whole.csv",
+      "sha": "9f170bf503a117e0962fc5d6401aaecbdaf516bc",
+      "size": 2420796
+    },
+    {
+      "path": "Subject741/Subject741_2019_0115_100342_whole.csv",
+      "sha": "73dd8588a22e9866eb2570b38b74831b94bd2743",
+      "size": 2457368
+    },
+    {
+      "path": "Subject741/Subject741_2019_0115_101708_whole.csv",
+      "sha": "53c6ea2d11c5e86d88c387460a09847120ffa7a2",
+      "size": 2382904
+    },
+    {
+      "path": "Subject741/Subject741_2019_0117_152430_whole.csv",
+      "sha": "ae4dfd0e8a50ecabc2f332445f0047e59d05a806",
+      "size": 2584670
+    },
+    {
+      "path": "Subject741/Subject741_2019_0117_153859_whole.csv",
+      "sha": "4f1912ba9afa2888aa5caf905b2ac7a6e5947b43",
+      "size": 2124311
+    },
+    {
+      "path": "Subject819/Subject819_2019_0115_130458_whole.csv",
+      "sha": "76f1684a2424060b338784ce20f2f2c5b97ac315",
+      "size": 4035168
+    },
+    {
+      "path": "Subject819/Subject819_2019_0115_132652_whole.csv",
+      "sha": "0588aeb17cf6caf51371c748249e89c71a489b1c",
+      "size": 2465230
+    },
+    {
+      "path": "Subject819/Subject819_2019_0122_140145_whole.csv",
+      "sha": "7653eba0cc4cf44f3f84cca7f25921ede8c9f9dd",
+      "size": 3322775
+    },
+    {
+      "path": "Subject819/Subject819_2019_0122_142123_whole.csv",
+      "sha": "be4adb2f0c972ac091aeb5c814dd35fccdbe20ba",
+      "size": 2676233
+    },
+    {
+      "path": "Subject819/Subject819_2019_0124_110421_whole.csv",
+      "sha": "740dfec9785f344312b9176209540a6baff5a80d",
+      "size": 2686691
+    },
+    {
+      "path": "Subject819/Subject819_2019_0124_111847_whole.csv",
+      "sha": "5bfb337bf7cea10a78b23517f9274b460afcde7a",
+      "size": 2571843
+    },
+    {
+      "path": "Subject843/Subject843_2018_1128_191123_whole.csv",
+      "sha": "72e11550d05f512385a3fadef1e7785f954aaa6b",
+      "size": 3647559
+    },
+    {
+      "path": "Subject843/Subject843_2018_1221_182203_whole.csv",
+      "sha": "0eb06a6308b63db1f6a2528dd02d1643d1238cee",
+      "size": 3546729
+    },
+    {
+      "path": "Subject843/Subject843_2018_1221_184132_whole.csv",
+      "sha": "b80a7b7a8b3a1af180f11add2aa144b60529eb77",
+      "size": 2558158
+    },
+    {
+      "path": "Subject843/Subject843_2018_1228_182037_whole.csv",
+      "sha": "ac7f45f80e185dfd23604c5ec80ba1d5779eb575",
+      "size": 2067259
+    },
+    {
+      "path": "Subject843/Subject843_2018_1228_183202_whole.csv",
+      "sha": "7533738dfd6fd2adc595ad19653da6b88dcc9b16",
+      "size": 2369537
+    },
+    {
+      "path": "Subject867/Subject867_2019_0108_155845_whole.csv",
+      "sha": "ca38a93436fdd0361e13960fc5f3428bc342192b",
+      "size": 3410316
+    },
+    {
+      "path": "Subject867/Subject867_2019_0108_161711_whole.csv",
+      "sha": "5caa93306c8612a5a954b18cb2b9a696f7ee9285",
+      "size": 2378466
+    },
+    {
+      "path": "Subject867/Subject867_2019_0114_095625_whole.csv",
+      "sha": "af23a74ff9779a0974e142f3cd43553a1e8db3ea",
+      "size": 2439215
+    },
+    {
+      "path": "Subject867/Subject867_2019_0114_100932_whole.csv",
+      "sha": "774b1813292255791fc41f54b8763feffc3b7b2f",
+      "size": 2215484
+    },
+    {
+      "path": "Subject867/Subject867_2019_0121_100318_whole.csv",
+      "sha": "24b0d64d850afb2f43615cbc174fa4a3945c66c7",
+      "size": 2521417
+    },
+    {
+      "path": "Subject867/Subject867_2019_0121_101655_whole.csv",
+      "sha": "77fd67041765d53324a65ac0f635bdb789720216",
+      "size": 2178719
+    },
+    {
+      "path": "Subject877/Subject877_2019_0117_113327_whole.csv",
+      "sha": "e6413fb7613f5ba887ffbef028d9cb249eff5be6",
+      "size": 3036025
+    },
+    {
+      "path": "Subject877/Subject877_2019_0117_115122_whole.csv",
+      "sha": "69c055ce1a46421f0863bf047c737078e7c9e23e",
+      "size": 2202391
+    },
+    {
+      "path": "Subject877/Subject877_2019_0122_110550_whole.csv",
+      "sha": "12f1faab8be641aaa54b2dc5ffe80125be6ce1cc",
+      "size": 2423170
+    },
+    {
+      "path": "Subject877/Subject877_2019_0122_111932_whole.csv",
+      "sha": "7a108d739ee5018e86420a1c6deef238479e0aff",
+      "size": 2621537
+    },
+    {
+      "path": "Subject877/Subject877_2019_0125_114556_whole.csv",
+      "sha": "8093ca6a7c0daf1fad625345f03283a25caaa392",
+      "size": 2715823
+    },
+    {
+      "path": "Subject877/Subject877_2019_0125_120055_whole.csv",
+      "sha": "2f8a33d9d457d49e459d8b5542e816a487178436",
+      "size": 2466683
+    },
+    {
+      "path": "Subject890/Subject890_2018_1219_151505_whole.csv",
+      "sha": "ef8ca7ba8c4199da5f36e4380eeaf818271ebfea",
+      "size": 3393801
+    },
+    {
+      "path": "Subject890/Subject890_2018_1219_153428_whole.csv",
+      "sha": "6b365ba0626fd12af6d045256159dcf132d5fe96",
+      "size": 3849559
+    },
+    {
+      "path": "Subject890/Subject890_2019_0129_112929_whole.csv",
+      "sha": "5fc2a7f93dbdc0196e23db2e9e9718e252a2ef32",
+      "size": 1747496
+    },
+    {
+      "path": "Subject890/Subject890_2019_0129_114354_whole.csv",
+      "sha": "3cd5d39f5ef1fb8c20ca8800f4c959f89a63c53a",
+      "size": 1787356
+    },
+    {
+      "path": "Subject890/Subject890_2019_0129_115324_whole.csv",
+      "sha": "427150ac67495459d7aa18663cdcfaca43cc83c4",
+      "size": 3493368
+    },
+    {
+      "path": "Subject912/Subject912_2019_0110_161501_whole.csv",
+      "sha": "766bad9e836f4c3a6796cbd0821ce512a45e2c57",
+      "size": 4152451
+    },
+    {
+      "path": "Subject912/Subject912_2019_0110_163706_whole.csv",
+      "sha": "6f2f3eb51099a6c50467079bbc4e6dc6ff7f530b",
+      "size": 2934208
+    },
+    {
+      "path": "Subject946/Subject946_2019_0106_195325_whole.csv",
+      "sha": "1bee3ee1acd5f441a1853e6e46f991c8b717ad55",
+      "size": 2880192
+    },
+    {
+      "path": "Subject946/Subject946_2019_0106_200857_whole.csv",
+      "sha": "82c8dc531ab62fa8203ad4be8637035459378165",
+      "size": 3093131
+    },
+    {
+      "path": "Subject969/Subject969_2019_0102_180836_whole.csv",
+      "sha": "fe617c1048f9a754d380ef8c1f536da386a8ca4d",
+      "size": 3537474
+    },
+    {
+      "path": "Subject969/Subject969_2019_0102_182755_whole.csv",
+      "sha": "e39ec1d214487fc3f5713b8cee27d33cf256394e",
+      "size": 2799847
+    },
+    {
+      "path": "Subject969/Subject969_2019_0116_180835_whole.csv",
+      "sha": "873f8c101055023bc3bbe1ca3804042e1073e130",
+      "size": 2870531
+    },
+    {
+      "path": "Subject969/Subject969_2019_0116_182431_whole.csv",
+      "sha": "2a092745cd6dff323adb2b5a8f86cb1b9b88263f",
+      "size": 2771925
+    }
+  ]
+}
