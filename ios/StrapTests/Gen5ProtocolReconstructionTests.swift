@@ -44,6 +44,63 @@ final class Gen5ProtocolReconstructionTests: XCTestCase {
         XCTAssertNil(sample?.nativeRespRateRPM)
     }
 
+    func testV18AllOpticalStatusWordsRetainBitsAndDetectEachChannel() throws {
+        var clean = realV18Inner()
+        clean[72] = 0x0C
+        let decoded = try XCTUnwrap(V18Decoder.decode(clean))
+        // Two words match the writer's non-reporting branch. Clear flag
+        // bits alone cannot establish that all channels reported status.
+        XCTAssertNil(decoded.opticalSaturated)
+        XCTAssertEqual(decoded.opticalStatusWords.compactMap { $0?.writerNonReportingPatternCompatible }, [false, true, true])
+        var allReporting = clean
+        allReporting[70] = 0x0B; allReporting[72] = 0x0B
+        XCTAssertEqual(V18Decoder.decode(allReporting)?.opticalSaturated, false)
+        XCTAssertEqual(decoded.opticalStatusWords.compactMap { $0?.channelIndex }, [0, 1, 2])
+        XCTAssertEqual(decoded.opticalStatusWords[2]?.auxiliaryBitsRaw, 1)
+        XCTAssertEqual(decoded.opticalStatusWords[0]?.agcOffsetIndexRaw, 4)
+        XCTAssertEqual(decoded.opticalStatusWords[0]?.ledCurrentIndexRaw, 11)
+        for offset in [68, 70, 72] {
+            var saturated = clean
+            saturated[offset] |= 0x20
+            XCTAssertEqual(V18Decoder.decode(saturated)?.opticalSaturated, true)
+        }
+        var mismatched = clean
+        mismatched[69] = 0
+        XCTAssertNil(V18Decoder.decode(mismatched)?.opticalSaturated)
+        mismatched[68] |= 0x20
+        XCTAssertEqual(V18Decoder.decode(mismatched)?.opticalSaturated, true)
+    }
+
+    func testV18WriterOpticalGroupsAndQuantizedMeanBounds() throws {
+        let word = try XCTUnwrap(V18OpticalStatusWord(0xAB90))
+        XCTAssertEqual(word.writerBits4To5Raw, 1)
+        XCTAssertEqual(word.writerBits6To7Raw, 2)
+        XCTAssertEqual(word.agcOffsetIndexRaw, 9)
+        for value in [0xC00, 0xC01, 0xC02, 0xC06] {
+            XCTAssertTrue(try XCTUnwrap(V18OpticalStatusWord(value)).writerNonReportingPatternCompatible)
+        }
+        for value in [0xC03, 0xC04, 0xC05, 0xC0A, 0xC42, 0x2C06] {
+            XCTAssertFalse(try XCTUnwrap(V18OpticalStatusWord(value)).writerNonReportingPatternCompatible)
+        }
+        for code in 1...254 {
+            let q = try XCTUnwrap(V18OpticalMeanQuantization(code))
+            XCTAssertEqual(q.sourceLowerInclusive, Double(code) / 8)
+            XCTAssertEqual(q.sourceUpperExclusive, Double(code + 1) / 8)
+        }
+        XCTAssertNil(V18OpticalMeanQuantization(0)?.sourceLowerInclusive)
+        XCTAssertEqual(V18OpticalMeanQuantization(0)?.sourceUpperExclusive, 0.125)
+        XCTAssertEqual(V18OpticalMeanQuantization(255)?.sourceLowerInclusive, 31.875)
+        XCTAssertNil(V18OpticalMeanQuantization(255)?.sourceUpperExclusive)
+        XCTAssertNil(V18OpticalMeanQuantization(-1))
+        XCTAssertNil(V18OpticalMeanQuantization(256))
+        XCTAssertNil(V18OpticalMeanQuantization(nil))
+        var bytes = realV18Inner()
+        bytes[98] = 0; bytes[99] = 255
+        let sample = try XCTUnwrap(V18Decoder.decode(bytes))
+        XCTAssertEqual(sample.auxiliaryDiagnostics?.writerMeanBQuantization?.rawCode, 0)
+        XCTAssertEqual(sample.auxiliaryDiagnostics?.writerMeanAQuantization?.rawCode, 255)
+    }
+
     func testV26SignExtendsBoth20BitMaskedAnd32BitFirmwareNegativesAndRejectsCorruptUpperBits() {
         func baseV26(_ anchorBits: UInt32) -> [UInt8] {
             var b = [UInt8](repeating: 0, count: 76)

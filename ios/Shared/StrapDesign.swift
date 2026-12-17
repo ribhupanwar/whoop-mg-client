@@ -60,10 +60,11 @@ enum StrapDesign {
         // their existing tokens. Scale down to fit smaller screens, not up
         // beyond the measured reference on large screens.
         static let referenceContentWidth: CGFloat = 408
-        static let referenceHomeDiameter: CGFloat = 88
+        // The updated morning Home photo measures about 108px across at 589px wide.
+        static let referenceHomeDiameter: CGFloat = 81
         static let referenceHomeStroke: CGFloat = 6
         static let referenceHomeColumnSpacing: CGFloat = 2
-        static let referenceHomeValueSize: CGFloat = 28
+        static let referenceHomeValueSize: CGFloat = 26
         static let referenceDetailDiameter: CGFloat = 260
         static let referenceDetailStroke: CGFloat = 16
         static let referenceDetailValueSize: CGFloat = 68
@@ -90,6 +91,17 @@ enum StrapDesign {
         static let pillRadius: CGFloat = 24
         static let coachSize: CGFloat = 58
         static let coachRadius: CGFloat = 23
+        // The owner-provided 1320 x 2868 reference is a 440-point viewport
+        // with a roughly 64-point-high floating capsule and Coach control.
+        // Keep compact hit targets and cap growth at the reference size.
+        static let referenceViewportWidth: CGFloat = 440
+        static let referenceHeight: CGFloat = 64
+
+        static func referenceBarHeight(viewportWidth: CGFloat) -> CGFloat {
+            guard viewportWidth.isFinite, viewportWidth > 0 else { return height }
+            return max(height, min(referenceHeight,
+                                   referenceHeight * viewportWidth / referenceViewportWidth))
+        }
     }
 
     enum Chart {

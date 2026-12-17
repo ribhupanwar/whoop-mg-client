@@ -10,9 +10,9 @@ enum SleepReport {
 
     // MARK: - Consistency
 
-    static func minutesOfDay(_ unix: Int) -> Int {
+    static func minutesOfDay(_ unix: Int, calendar: Calendar = .current) -> Int {
         // Sleep consistency compares local bed/wake clock times, not UTC.
-        let parts = Calendar.current.dateComponents(
+        let parts = calendar.dateComponents(
             [.hour, .minute],
             from: Date(timeIntervalSince1970: TimeInterval(unix))
         )
@@ -41,11 +41,11 @@ enum SleepReport {
 
     /// Percent of nights whose bedtime AND wake time sit within +/-60 min of
     /// the personal medians, plus how many nights were usable.
-    static func consistency(nights: [NightSpan]) -> (pct: Double?, nights: Int) {
+    static func consistency(nights: [NightSpan], calendar: Calendar = .current) -> (pct: Double?, nights: Int) {
         let usable = nights.filter { $0.endUnix > $0.startUnix }
         guard usable.count >= minConsistencyNights else { return (nil, usable.count) }
-        let beds = usable.map { minutesOfDay($0.startUnix) }
-        let wakes = usable.map { minutesOfDay($0.endUnix) }
+        let beds = usable.map { minutesOfDay($0.startUnix, calendar: calendar) }
+        let wakes = usable.map { minutesOfDay($0.endUnix, calendar: calendar) }
         let bedMedian = circularMedian(beds)
         let wakeMedian = circularMedian(wakes)
         var consistent = 0
@@ -79,21 +79,19 @@ enum SleepReport {
                 reason: "needs at least \(Recovery.minBaselineDays) sleep nights of baseline"
             )
         }
-        var buckets: [StressBucket: [Double]] = [:]
-        var seenSeconds = Set<Int>()
-        for sample in samples.sorted(by: { $0.unix < $1.unix }) {
-            guard sample.wearing, !sample.rrIntervalsMS.isEmpty,
-                  !seenSeconds.contains(sample.unix) else { continue }
-            let cleanRR = sample.rrIntervalsMS.map(Double.init).filter { (300...2000).contains($0) }
-            guard !cleanRR.isEmpty else { continue }
+        // Preserve the record clock and invalid-beat boundaries. Flattening
+        // only valid RR values joins unrelated beats across missing seconds.
+        // Keep the existing 300...2000 ms stress range and 5-minute buckets;
+        // the shared historical HRV estimator also enforces its clean-beat floor.
+        var buckets: [StressBucket: [V18Sample]] = [:]
+        for sample in samples where sample.wearing {
             for (periodIndex, period) in periods.enumerated()
             where period.startUnix <= sample.unix && sample.unix <= period.endUnix {
                 let key = StressBucket(
                     period: periodIndex,
                     window: (sample.unix - period.startUnix) / stressWindowS
                 )
-                seenSeconds.insert(sample.unix)
-                buckets[key, default: []].append(contentsOf: cleanRR)
+                buckets[key, default: []].append(sample)
                 break
             }
         }
@@ -102,9 +100,9 @@ enum SleepReport {
         var medium = 0
         var low = 0
         var scored = 0
-        for rr in buckets.values {
+        for rows in buckets.values {
             let result = Recovery.stressIndex(
-                lnRMSSD: Hrv.fromRR(rr).lnRMSSD, baseline: baseline
+                lnRMSSD: Hrv.fromSamples(rows, rrRange: 300...2000).lnRMSSD, baseline: baseline
             )
             guard let index = result.index else { continue }
             scored += 1
@@ -192,7 +190,8 @@ enum SleepReport {
         nights: [NightSpan], sleepBaseline: Baseline?,
         sleepNeedBreakdown: SleepNeedBreakdown? = nil,
         nocturnalStressV2: StressEngineV2.StressSplitV2? = nil,
-        useSPC2: Bool = true, allowNearCompleteEstimate: Bool = false
+        useSPC2: Bool = true, allowNearCompleteEstimate: Bool = false,
+        calendar: Calendar = .current
     ) -> SleepAnalysis? {
         let estimate = allowNearCompleteEstimate ? session.nearCompleteAsleepHours : nil
         // Evaluate efficiency over classified time. Unknown epochs belong to neither stage.
@@ -200,7 +199,8 @@ enum SleepReport {
         guard let asleep = session.asleepHours ?? estimate,
               let efficiency = session.efficiencyPct ?? estimatedEfficiency,
               needHours.isFinite, needHours > 0 else { return nil }
-        let consistencyResult = consistency(nights: nights)
+        let consistencyCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
+        let consistencyResult = consistency(nights: nights, calendar: consistencyCalendar)
         let period = SleepPeriod(
             startUnix: session.startUnix, endUnix: session.endUnix - 1,
             quietFraction: efficiency / 100, meanHR: 0, wakeEvents: session.movementBouts

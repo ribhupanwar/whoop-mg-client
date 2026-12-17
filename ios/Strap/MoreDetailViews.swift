@@ -94,7 +94,7 @@ struct ConnectionSyncView: View {
                         .foregroundStyle(Color.appMuted)
                         .padding(.bottom, 6)
 
-                    ForEach(DataQuality.inspect(store.lastCapture)) { item in
+                    ForEach(DataQuality.inspect(store.lastCapture, snapshot: store.band.featureProviderSnapshot)) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(item.name)
@@ -562,6 +562,27 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
 
+                    Button {
+                        restoreStatus = "Verifying latest automatic backup…"
+                        Task {
+                            do {
+                                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                                restorePreview = try await Task.detached(priority: .userInitiated) {
+                                    try StrapBackup.inspectLatestAutomatic(support: support)
+                                }.value
+                            } catch { restoreStatus = error.localizedDescription }
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "clock.arrow.circlepath")
+                            Text("Restore Latest Automatic Backup")
+                                .font(StrapTypography.body(13.5, weight: .semibold))
+                            Spacer()
+                        }
+                        .foregroundStyle(Color.appAccent)
+                        .padding(.vertical, 6)
+                    }
+
                     if let restoreStatus {
                         Text(restoreStatus)
                             .font(StrapTypography.body(11))
@@ -636,7 +657,7 @@ struct DataManagementView: View {
         .fileImporter(isPresented: $showWhoopImporter, allowedContentTypes: [.zip, .commaSeparatedText, .plainText]) { result in
             importWhoopFile(result)
         }
-        .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip]) { result in
+        .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip, .json]) { result in
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -653,11 +674,15 @@ struct DataManagementView: View {
                 do {
                     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     try StrapBackup.stage(preview, support: support)
+                    StrapBackup.discard(preview)
                     restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
                 } catch { restoreStatus = error.localizedDescription }
                 restorePreview = nil
             }
-            Button("Cancel", role: .cancel) { restorePreview = nil }
+            Button("Cancel", role: .cancel) {
+                if let preview = restorePreview { StrapBackup.discard(preview) }
+                restorePreview = nil
+            }
         } message: { Text(restorePreview?.description ?? "") }
     }
 
@@ -715,13 +740,12 @@ struct DataManagementView: View {
         Task {
             do {
                 if fullBackup { try await store.band.flushPersistedCaches() }
-                let preferences = UserDefaults.standard.dictionaryRepresentation()
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 exportURL = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: fullBackup)
+                        preferenceSource: { .defaults() }, fullBackup: fullBackup)
                 }.value
             } catch { exportError = error.localizedDescription }
             preparingExport = false
@@ -1055,9 +1079,17 @@ struct DiagnosticsSupportView: View {
     @State private var pipelineDiagnosticsURL: URL?
     @State private var exportError: String?
     @State private var preparingExport = false
+    @State private var diagnosticProgress: Progress?
+    @State private var diagnosticStage: PersistenceDiagnostics.Stage?
+    @State private var exportOperationReportURL: URL?
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
+    @State private var confirmLegacyRecovery = false
+    @State private var registeringLegacyRecovery = false
+    @State private var legacyRecoveryStatus: String?
+    @State private var legacyBackfillProgress: HistoryDatabase.OwnerLegacyBackfillProgress?
+    @State private var refreshingLegacyProgress = false
 
     var body: some View {
         Screen {
@@ -1219,6 +1251,17 @@ struct DiagnosticsSupportView: View {
                     }
                     .disabled(preparingExport)
 
+                    if let diagnosticProgress {
+                        HStack {
+                            Text(diagnosticStage?.label ?? "Preparing diagnostics")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            Spacer()
+                            Button("Cancel") { diagnosticProgress.cancel() }
+                                .font(StrapTypography.body(12, weight: .semibold))
+                        }
+                    }
+
                     if let exportURL {
                         Divider().background(Color.appLine).padding(.vertical, 4)
                         ShareLink(item: exportURL) {
@@ -1233,6 +1276,20 @@ struct DiagnosticsSupportView: View {
                         }
                     }
 
+                    Button("Generate Export Failure Report") {
+                        exportError = nil
+                        do {
+                            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                            exportOperationReportURL = try PersistenceDiagnostics.exportOperationReport(support: support)
+                        } catch { exportError = error.localizedDescription }
+                    }
+                    if let exportOperationReportURL {
+                        ShareLink("Share Export Failure JSON", item: exportOperationReportURL)
+                    }
+                    Text("Small operation log with sampled memory and last export stage. An incomplete operation is not proof of a crash.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
+
                     Button("Generate Activity Decision Report") {
                         preparingExport = true
                         exportError = nil
@@ -1246,6 +1303,29 @@ struct DiagnosticsSupportView: View {
                     .disabled(preparingExport)
                     if let activityDecisionURL {
                         ShareLink("Share Activity Decision JSON", item: activityDecisionURL)
+                    }
+
+                    Button("Recover Legacy Sensor Captures") {
+                        confirmLegacyRecovery = true
+                    }
+                    .disabled(registeringLegacyRecovery)
+                    Button("Refresh Legacy Recovery Progress") {
+                        refreshLegacyRecoveryProgress()
+                    }
+                    .disabled(refreshingLegacyProgress || registeringLegacyRecovery)
+                    if let progress = legacyBackfillProgress {
+                        infoRow("Legacy captures registered", value: String(progress.registeredFiles))
+                        infoRow("Legacy captures scanned", value: String(progress.scannedFiles))
+                        infoRow("Legacy captures pending", value: String(progress.pendingFiles))
+                        infoRow("New revision records inserted", value: String(progress.insertedRecords))
+                        infoRow("Exact / cross-transport duplicates", value: "\(progress.exactDuplicates) / \(progress.crossTransportDuplicates)")
+                        infoRow("Conflicts / rejected records", value: "\(progress.conflicts) / \(progress.rejectedRecords)")
+                        infoRow("Failed transactions", value: String(progress.failedTransactions))
+                    }
+                    if let legacyRecoveryStatus {
+                        Text(legacyRecoveryStatus)
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
                     }
 
                     Button("Generate Raw Pipeline Diagnostics JSON") {
@@ -1292,6 +1372,42 @@ struct DiagnosticsSupportView: View {
         }
         .navigationTitle("Diagnostics & Support")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Confirm legacy capture ownership", isPresented: $confirmLegacyRecovery,
+                            titleVisibility: .visible) {
+            Button("Confirm same band and recover") {
+                registeringLegacyRecovery = true
+                legacyRecoveryStatus = "Checking local capture identity..."
+                store.band.recoverOwnerConfirmedLegacyCaptures { result in
+                    registeringLegacyRecovery = false
+                    switch result {
+                    case .success(let count):
+                        legacyRecoveryStatus = count > 0
+                            ? "\(count) closed captures registered. Replay is queued; registration is not a recovered-record count."
+                            : "No additional eligible legacy captures found."
+                        refreshLegacyRecoveryProgress()
+                    case .failure(let error):
+                        legacyRecoveryStatus = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Confirm only if every older local STRAP capture came from this same paired physical band, with no imported captures or other bands. Raw records will be validated and deduplicated by STRAP. If unsure, cancel.")
+        }
+    }
+
+    private func refreshLegacyRecoveryProgress() {
+        refreshingLegacyProgress = true
+        store.band.readOwnerLegacyBackfillProgress { result in
+            refreshingLegacyProgress = false
+            switch result {
+            case .success(let progress):
+                legacyBackfillProgress = progress
+            case .failure(let error):
+                legacyBackfillProgress = nil
+                legacyRecoveryStatus = error.localizedDescription
+            }
+        }
     }
 
     private func infoRow(_ label: String, value: String) -> some View {
@@ -1324,22 +1440,37 @@ struct DiagnosticsSupportView: View {
         exportURL = nil
         exportError = nil
         preparingExport = true
+        let progress = Progress(totalUnitCount: 0)
+        diagnosticProgress = progress
         Task {
+            defer {
+                diagnosticProgress = nil
+                diagnosticStage = nil
+                preparingExport = false
+            }
             do {
-                var preferences = UserDefaults.standard.dictionaryRepresentation()
-                if anonymizeDiagnostics {
-                    preferences.removeValue(forKey: "strap.band.preferredID")
-                    preferences.removeValue(forKey: "strap.band.cachedSerial")
-                }
+                let anonymize = anonymizeDiagnostics
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                exportURL = try await Task.detached(priority: .userInitiated) {
+                let url = try await Task.detached(priority: .utility) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: false)
+                        preferenceSource: {
+                            .defaults(excluding: anonymize ? PersistenceDiagnostics.anonymizedExclusions : [])
+                        }, fullBackup: false, cancellation: progress) { stage in
+                            DispatchQueue.main.async {
+                                if diagnosticProgress === progress { diagnosticStage = stage }
+                            }
+                        }
                 }.value
-            } catch { exportError = error.localizedDescription }
-            preparingExport = false
+                if progress.isCancelled {
+                    try? fm.removeItem(at: url)
+                    throw CancellationError()
+                }
+                exportURL = url
+            } catch {
+                exportError = progress.isCancelled ? "Diagnostics export canceled." : error.localizedDescription
+            }
         }
     }
 }

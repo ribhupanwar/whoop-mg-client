@@ -219,7 +219,7 @@ struct SleepAnalysisView: View {
         let previous = snapshot.displayed[1] - snapshot.displayed[0]
         let proposed = Int(correctedSleepEnd.timeIntervalSince1970) - Int(correctedSleepStart.timeIntervalSince1970)
         guard proposed > 0, proposed < previous else { return nil }
-        return "Time in bed: \\(CoachFormat.duration(Double(previous) / 3600)) → \\(CoachFormat.duration(Double(proposed) / 3600))."
+        return "Time in bed: \(CoachFormat.duration(Double(previous) / 3600)) → \(CoachFormat.duration(Double(proposed) / 3600))."
     }
 
     private func saveSleepCorrection() {

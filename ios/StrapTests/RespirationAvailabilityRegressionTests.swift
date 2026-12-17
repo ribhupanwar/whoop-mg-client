@@ -85,6 +85,72 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         XCTAssertNil(result.reason)
     }
 
+    func testDailyCheckpointPublishesCanonicalRespiratoryGroup() throws {
+        let night = session()
+        let rows = (0..<900).map { sample($0, modulated: true) }
+        let expected = Respiration.estimate(rows)
+        XCTAssertNotNil(expected.breathsPerMinute)
+        let days = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 180,
+            analyzedSleepSessions: [night])
+        let recorded = try XCTUnwrap(DailyAnalysis.recoveryDay(for: night, in: days))
+        XCTAssertEqual(recorded.respiratoryRate, expected.breathsPerMinute)
+        XCTAssertEqual(recorded.respiratoryWindows, expected.windows)
+        XCTAssertEqual(recorded.respiratoryReason, expected.reason)
+        XCTAssertEqual(HealthMonitor.make(days: days, session: night)[.respiration].value,
+                       expected.breathsPerMinute)
+        let restored = try JSONDecoder().decode(DayMetrics.self, from: JSONEncoder().encode(recorded))
+        XCTAssertEqual(restored.respiratoryRate, expected.breathsPerMinute)
+        XCTAssertEqual(restored.respiratoryWindows, expected.windows)
+    }
+
+    func testQualifiedSameNightRespirationReplacesRejectedPartialResult() throws {
+        let night = session()
+        let rejected = try day(night, reason: "Insufficient RSA consensus", windows: 0)
+        let qualified = try day(night, rpm: 18.6, windows: 3)
+        let recovered = DailyAnalysis.mergeDay(previous: rejected, fresh: qualified, replacesSleep: false)
+        XCTAssertEqual(recovered.respiratoryRate, 18.6)
+        XCTAssertEqual(recovered.respiratoryWindows, 3)
+        XCTAssertNil(recovered.respiratoryReason)
+        let other = try day(night, rpm: 18.6, windows: 3, offset: 60)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: rejected, fresh: other,
+                                            replacesSleep: false).respiratoryRate)
+        let bad = try day(night, rpm: 18.6, windows: 0)
+        XCTAssertNil(DailyAnalysis.mergeDay(previous: rejected, fresh: bad,
+                                            replacesSleep: false).respiratoryRate)
+    }
+
+    func testPartialSameNightReconciliationPreservesQualifiedRespiration() throws {
+        let night = session()
+        let saved = try day(night, rpm: 18.6, windows: 12)
+        let rejected = try day(night, reason: "Insufficient RSA consensus", windows: 0)
+        let partial = DailyAnalysis.mergeDay(previous: saved, fresh: rejected, replacesSleep: true)
+        XCTAssertEqual(partial.respiratoryRate, 18.6)
+        XCTAssertEqual(partial.respiratoryWindows, 12)
+        XCTAssertNil(partial.respiratoryReason)
+        XCTAssertEqual(HealthMonitor.make(days: [partial], session: night)[.respiration].value, 18.6)
+
+        let weaker = try day(night, rpm: 17.2, windows: 3)
+        let kept = DailyAnalysis.mergeDay(previous: saved, fresh: weaker, replacesSleep: true)
+        XCTAssertEqual(kept.respiratoryRate, 18.6)
+        let authoritative = DailyAnalysis.mergeDay(previous: saved, fresh: weaker,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(authoritative.respiratoryRate, 17.2)
+        let completeRejection = DailyAnalysis.mergeDay(previous: saved, fresh: rejected,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertNil(completeRejection.respiratoryRate)
+        XCTAssertEqual(completeRejection.respiratoryReason, rejected.respiratoryReason)
+
+        let changed = try day(night, reason: "New bounds lack RR", offset: 60)
+        let replaced = DailyAnalysis.mergeDay(previous: saved, fresh: changed, replacesSleep: true)
+        XCTAssertNil(replaced.respiratoryRate)
+        XCTAssertEqual(replaced.respiratoryReason, changed.respiratoryReason)
+
+        let invalidSaved = try day(night, rpm: 18.6, windows: 0)
+        let recovered = DailyAnalysis.mergeDay(previous: invalidSaved, fresh: weaker, replacesSleep: false)
+        XCTAssertEqual(recovered.respiratoryRate, 17.2)
+        XCTAssertEqual(recovered.respiratoryWindows, 3)
+    }
+
     func testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne() throws {
         let night = session()
         let legacy = try day(night, windows: nil)
@@ -105,6 +171,43 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         let other = try day(night, reason: "Unrelated night", offset: -60)
         let mismatch = HealthMonitor.make(days: [other], session: night)
         XCTAssertNotEqual(mismatch[.respiration].referenceText, "Unrelated night")
+    }
+
+    func testInconsistentCachedRateCannotPublishOverItsExactNightRejection() throws {
+        let night = session()
+        let stale = try day(night, reason: "Insufficient RSA consensus", rpm: 18.6, windows: 3)
+        let refused = HealthMonitor.make(days: [stale], session: night)[.respiration]
+        XCTAssertNil(refused.value)
+        XCTAssertEqual(refused.referenceText, "Insufficient RSA consensus")
+
+        let qualified = try day(night, rpm: 18.6, windows: 3)
+        let reconciled = DailyAnalysis.mergeDay(previous: stale, fresh: qualified, replacesSleep: false)
+        XCTAssertEqual(HealthMonitor.make(days: [reconciled], session: night)[.respiration].value, 18.6)
+    }
+
+    func testDurableMorningRespirationFillsOnlyTheExactNightWhileCanonicalAnalysisRuns() throws {
+        var night = session()
+        // The fixture starts at 08:00 UTC. Give it a recorded overnight zone
+        // so classification is independent of the simulator's local timezone.
+        night.timezoneIdentifier = "America/Los_Angeles"
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [night]
+        summary.confirmedWakeSessionID = night.lifecycleID
+        summary.confirmedOnsetSessionID = night.lifecycleID
+        XCTAssertEqual(summary.latestSleepSession, night)
+        let refused = try day(night, reason: "Insufficient RSA consensus")
+        let qualified = try day(night, rpm: 18.6, windows: 3)
+        let priorQualified = try day(night, rpm: 16.5, windows: 3)
+        let otherWindow = try day(night, rpm: 19.6, windows: 3, offset: 60)
+
+        func rate(_ canonical: DayMetrics, _ morning: DayMetrics?) -> Double? {
+            AppStore.healthMonitorSnapshot(days: [canonical], summary: summary, analyzing: true,
+                                           immediateRecoveryDay: morning)[.respiration].value
+        }
+        XCTAssertEqual(rate(refused, qualified), 18.6)
+        XCTAssertEqual(rate(priorQualified, qualified), 16.5)
+        XCTAssertNil(rate(refused, otherWindow))
+        XCTAssertNil(rate(refused, nil))
     }
 
     func testFailureExplanationWinsOverExistingSevenNightReference() throws {

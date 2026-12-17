@@ -155,7 +155,19 @@ enum SleepUpgradeReconciliation {
             if hasUnreconciledCoveredSession { return false }
         }
         if let latest = summary.latestSleepSession {
-            return latest.isComplete || latest.isEdited
+            if latest.isComplete || latest.isEdited { return true }
+            // An indefinitely unstageable finalized night (e.g. authentic mid-night
+            // sensor gap) on a completely synced archive (`!hasIncompleteHistory`)
+            // that has already been evaluated at the current algorithm version must
+            // not trap durable upgrade settlement forever.
+            if latest.version >= SleepSession.algorithmVersion,
+               let firstUnix = samples.first?.unix,
+               let lastUnix = samples.last?.unix,
+               firstUnix <= latest.startUnix,
+               lastUnix >= latest.endUnix - 1 {
+                return true
+            }
+            return false
         }
         return true
     }
@@ -247,37 +259,30 @@ enum SleepUpgradeReconciliation {
 
     static let steadyHydrationWindowSeconds = 72 * 3600
     static let maxUpgradeHydrationWindowSeconds = 14 * 24 * 3600
-    private static let preOnsetHydrationPaddingSeconds = 12 * 3600
-
-    /// Expands SQLite hydration beyond the steady-state 72h window while an
-    /// upgrade reconciliation is pending so multi-day historical sessions and
-    /// DayMetrics (such as nights 3-14 days ago) are genuinely re-evaluated
-    /// from durable SQLite rows rather than clipped at the 72h boundary.
+    /// A missing calendar day may have no saved session or DayMetrics at all.
+    /// Audit the entire bounded archive horizon on an actual upgrade, rather
+    /// than deriving coverage from the very cache that is being repaired.
+    /// The SQLite query anchors this duration to its durable newest timestamp.
+    /// Never interpret absence of rows as a recovered night.
     static func hydrationWindowSeconds(
         upgradePending: Bool,
         summary: CaptureSummary?,
         days: [DayMetrics],
-        referenceUnix: Int = Int(Date().timeIntervalSince1970)
+        referenceUnix: Int = Int(Date().timeIntervalSince1970),
+        calendar: Calendar = .current
     ) -> Int {
-        guard upgradePending else { return steadyHydrationWindowSeconds }
-        let anchor = max(referenceUnix, summary?.lastUnix ?? 0)
-        guard anchor > 0 else { return maxUpgradeHydrationWindowSeconds }
-        let horizonFloor = max(1, anchor - maxUpgradeHydrationWindowSeconds)
-        var candidateStarts: [Int] = []
-        for session in summary?.sleepSessions ?? [] {
-            let start = min(session.startUnix, session.sourceStartUnix)
-            if start >= horizonFloor { candidateStarts.append(start) }
-        }
-        for day in days {
-            if let start = day.sleepStartUnix, start >= horizonFloor {
-                candidateStarts.append(start)
-            }
-        }
-        guard let earliest = candidateStarts.min() else {
-            return maxUpgradeHydrationWindowSeconds
-        }
-        let needed = anchor - earliest + preOnsetHydrationPaddingSeconds
-        return min(maxUpgradeHydrationWindowSeconds, max(steadyHydrationWindowSeconds, needed))
+        upgradePending ? maxUpgradeHydrationWindowSeconds : steadyHydrationWindowSeconds
+    }
+
+    /// Presentation and publication share the same nil fallback and validity
+    /// rule. A present but invalid primary score must not become a fake 0/100
+    /// or silently borrow an older estimate.
+    static func displaySleepPerformance(
+        report: Double?, estimated: Double?, pending: Bool
+    ) -> Double? {
+        guard !pending, let score = report ?? estimated,
+              score.isFinite, (0...100).contains(score) else { return nil }
+        return score
     }
 
     /// Only genuine upgrade or cross-store mismatch reasons arm score
@@ -305,11 +310,12 @@ enum SleepUpgradeReconciliation {
               !summary.latestSleepPublicationPending,
               let session = summary.latestSleepSession,
               session.version >= SleepSession.algorithmVersion,
-              session.isComplete || session.isEdited else {
+              session.isComplete || session.isEdited || session.nearCompleteAsleepHours != nil else {
             return false
         }
-        let score = sleepAnalysis?.performancePct ?? estimatedSleepPerformance
-        guard let score, score.isFinite, (0...100).contains(score) else {
+        guard displaySleepPerformance(report: sleepAnalysis?.performancePct,
+                                      estimated: estimatedSleepPerformance,
+                                      pending: false) != nil else {
             return false
         }
         let matchedDay = DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
@@ -356,13 +362,29 @@ enum SleepUpgradeReconciliation {
     /// Separates current-night Sleep/Recovery presentation from background
     /// historical reconciliation and durable upgrade settlement. Current-night
     /// scores are withheld while an upgrade is pending ONLY until a validated,
-    /// current-generation, correctly dated current-night result is published.
+    /// current-generation, correctly dated current-night result is published,
+    /// OR local canonical full-history reconciliation has finished evaluating
+    /// all retained rows (so a permanently unstageable night never traps the UI
+    /// in `Updating…`).
     static func shouldWithholdCurrentNightScores(
         upgradePending: Bool,
         withholdArmedAtLaunch: Bool,
-        hasValidatedCurrentNight: Bool
+        hasValidatedCurrentNight: Bool,
+        canonicalReconciliationSettledLocally: Bool = false
     ) -> Bool {
-        upgradePending && withholdArmedAtLaunch && !hasValidatedCurrentNight
+        upgradePending && withholdArmedAtLaunch && !hasValidatedCurrentNight && !canonicalReconciliationSettledLocally
+    }
+
+    /// Historical score withholding clears once local canonical full-history
+    /// reconciliation has evaluated all retained rows without pending local work,
+    /// even if durable build-stamp persistence remains withheld for missing BLE
+    /// history (`hasIncompleteHistory == true`) or an unstageable night.
+    static func shouldWithholdHistoricalScores(
+        upgradePending: Bool,
+        withholdArmedAtLaunch: Bool,
+        canonicalReconciliationSettledLocally: Bool = false
+    ) -> Bool {
+        upgradePending && withholdArmedAtLaunch && !canonicalReconciliationSettledLocally
     }
 
     /// Associates a completed canonical full-history reconciliation with the
@@ -428,6 +450,13 @@ enum SleepUpgradeReconciliation {
             return .reconcileCanonicalHistory
         }
         return .attemptSettlement
+    }
+
+    /// Eligibility is not persistence. An asynchronous write must succeed
+    /// and the settlement must still be eligible at callback time.
+    static func canFinalizeSettlement(snapshotSaved: Bool, initial: UpgradeSettlement,
+                                      final: UpgradeSettlement) -> Bool {
+        snapshotSaved && initial.persistReconciledStamp && final.persistReconciledStamp
     }
 
     /// Determines whether upgrade reconciliation has genuinely settled and is safe

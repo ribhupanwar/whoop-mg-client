@@ -61,7 +61,7 @@ struct CombinedLoadChart: View {
     }
     var body: some View {
         let days = points
-        Panel {
+        Panel(fill: .appCanvasCard) {
             CardHead(title: "Strain & Recovery", trailing: "7 days")
             GeometryReader { geometry in
                 let plotH: CGFloat = 180

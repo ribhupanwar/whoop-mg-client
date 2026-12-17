@@ -83,12 +83,7 @@ enum SensorTruthDiagnostics {
         let sortedSamples = samples.sorted { $0.unix < $1.unix }
         let windowStart = sortedSamples.first?.unix
         let windowEnd = sortedSamples.last?.unix
-        let duration: Int
-        if let windowStart, let windowEnd {
-            duration = max(0, windowEnd - windowStart + 1)
-        } else {
-            duration = 0
-        }
+        let duration = (windowStart != nil && windowEnd != nil) ? max(0, windowEnd! - windowStart! + 1) : 0
 
         // 1. Transmission & Decoding
         let declaredRRBeats = sortedSamples.reduce(0) { $0 + $1.rrIntervalsMS.count }
@@ -136,9 +131,9 @@ enum SensorTruthDiagnostics {
             }
 
             if let prevIdx = previousRecordIndex {
-                if Int64(idx) > Int64(prevIdx) + 1 {
+                if UInt64(idx) > UInt64(prevIdx) + 1 {
                     missingRecordIndexGaps += 1
-                    missingRecordIndexCount += Int(Int64(idx) - Int64(prevIdx) - 1)
+                    missingRecordIndexCount += Int(UInt64(idx) - UInt64(prevIdx) - 1)
                 }
             }
 
@@ -148,7 +143,7 @@ enum SensorTruthDiagnostics {
                     // Check if this is an RTC rollover anomaly:
                     // If recordIndex is strictly sequential but unix jumped by 2 seconds with subsecQ15 rolling over,
                     // it is an internal clock step.
-                    if let prevIdx = previousRecordIndex, Int64(idx) == Int64(prevIdx) + 1,
+                    if let prevIdx = previousRecordIndex, UInt64(idx) == UInt64(prevIdx) + 1,
                        let prevSub = previousSubsecQ15, prevSub > 25000 && sub < 5000 {
                         rtcDiscontinuities += 1
                     }
@@ -262,9 +257,10 @@ enum SensorTruthDiagnostics {
         let totalReceived = max(1, rawPacketsCount > 0 ? rawPacketsCount : sortedSamples.count)
         let decodeSuccessRate = Double(sortedSamples.count) / Double(totalReceived)
         let expectedRecords: Int
-        if let lastIdx = previousRecordIndex, let firstSample = sortedSamples.first {
-            let span = Int64(lastIdx) - Int64(firstSample.header.recordIndex) + 1
-            expectedRecords = span > 0 ? max(1, Int(span)) : max(1, sortedSamples.count)
+        if let previousRecordIndex,
+           let firstRecordIndex = sortedSamples.first?.header.recordIndex,
+           previousRecordIndex >= firstRecordIndex {
+            expectedRecords = max(1, Int(UInt64(previousRecordIndex) - UInt64(firstRecordIndex) + 1))
         } else {
             expectedRecords = max(1, sortedSamples.count)
         }

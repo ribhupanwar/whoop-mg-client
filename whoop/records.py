@@ -28,7 +28,7 @@ V20 = 20
 V20_INNER_LEN = 2128
 V20_NUM_BLOCKS = 5
 V20_BLOCK_LEN = 422
-V20_BODY_START = 18
+V20_BODY_START = 17  # leading per-channel flags; count at +1
 
 V22 = 22
 V22_INNER_LEN = 176
@@ -138,6 +138,82 @@ def parse_header(inner: bytes) -> RecordHeader | None:
     return _header_fields(inner)
 
 
+@dataclass(frozen=True)
+class V18OpticalStatusWord:
+    raw: int
+
+    @property
+    def channel_index(self) -> int:
+        return self.raw & 3
+
+    @property
+    def auxiliary_bits_raw(self) -> int:
+        return (self.raw >> 2) & 3
+
+    @property
+    def agc_offset_index_raw(self) -> int:
+        return (self.raw >> 4) & 15
+
+    @property
+    def writer_bits_4_to_5_raw(self) -> int:
+        return (self.raw >> 4) & 3
+
+    @property
+    def writer_bits_6_to_7_raw(self) -> int:
+        return (self.raw >> 6) & 3
+
+    @property
+    def led_current_index_raw(self) -> int:
+        return (self.raw >> 8) & 15
+
+    @property
+    def saturation_bits_raw(self) -> int:
+        return (self.raw >> 12) & 15
+
+    @property
+    def writer_non_reporting_pattern_compatible(self) -> bool:
+        return self.channel_index <= 2 and (
+            self.raw == (0x0C00 | self.channel_index) or self.raw == 0x0C06
+        )
+
+
+def _v18_optical_status_words(*words: int | None) -> tuple[V18OpticalStatusWord | None, ...]:
+    return tuple(V18OpticalStatusWord(w) if isinstance(w, int) and 0 <= w <= 0xffff else None
+                 for w in words)
+
+
+def _v18_optical_saturated(words: tuple[V18OpticalStatusWord | None, ...]) -> bool | None:
+    qualified = [w for index, w in enumerate(words)
+                 if w is not None and index < 3 and w.channel_index == index]
+    if any(w.saturation_bits_raw != 0 for w in qualified):
+        return True
+    if (len(words) == 3 and len(qualified) == 3
+            and not any(w.writer_non_reporting_pattern_compatible for w in qualified)):
+        return False
+    return None
+
+
+@dataclass(frozen=True)
+class V18OpticalMeanQuantization:
+    """Finite source bounds for truncate(clamp(source * 8, 0, 255)).
+
+    Endpoints are censored; source units and calibration are unverified.
+    """
+    raw_code: int
+
+    def __post_init__(self):
+        if type(self.raw_code) is not int or not 0 <= self.raw_code <= 255:
+            raise ValueError("invalid unsigned optical code")
+
+    @property
+    def source_lower_inclusive(self) -> float | None:
+        return None if self.raw_code == 0 else self.raw_code / 8
+
+    @property
+    def source_upper_exclusive(self) -> float | None:
+        return None if self.raw_code == 255 else (self.raw_code + 1) / 8
+
+
 @dataclass
 class V18Sample:
     header: RecordHeader
@@ -181,6 +257,133 @@ class V18Sample:
     status_word: int | None = None
     status_word_1: int | None = None
     status_word_2: int | None = None
+    # Exact layout, not an interpretation of unknown values. Mirrors Swift.
+    auxiliary_diagnostic_bytes: tuple[int, ...] | None = None
+
+    def auxiliary_byte(self, offset: int) -> int | None:
+        offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+        if self.auxiliary_diagnostic_bytes is None or offset not in offsets:
+            return None
+        return self.auxiliary_diagnostic_bytes[offsets.index(offset)]
+
+    def _auxiliary_word(self, offset: int) -> int | None:
+        lo, hi = self.auxiliary_byte(offset), self.auxiliary_byte(offset + 1)
+        return None if lo is None or hi is None else lo | (hi << 8)
+
+    @property
+    def packed_cardiac_state_word_raw(self) -> int | None:
+        return self._auxiliary_word(26)
+
+    @property
+    def mirrored_band_state_raw(self) -> int | None:
+        word = self.packed_cardiac_state_word_raw
+        return None if word is None else (word >> 13) & 3
+
+    @property
+    def unmapped_cardiac_word_low13_raw(self) -> int | None:
+        word = self.packed_cardiac_state_word_raw
+        return None if word is None else word & 0x1fff
+
+    @property
+    def cardiac_word_high_bit_raw(self) -> int | None:
+        word = self.packed_cardiac_state_word_raw
+        return None if word is None else (word >> 15) & 1
+
+    @property
+    def cardiac_byte24_bit6_raw(self) -> int | None:
+        value = self.auxiliary_byte(24)
+        return None if value is None else (value >> 6) & 1
+
+    @staticmethod
+    def _reference_word(*values: int | None) -> int | None:
+        if len(values) != 4 or any(type(v) is not int or not 0 <= v <= 255 for v in values):
+            return None
+        return int.from_bytes(bytes(values), "little")
+
+    @property
+    def sigproc_status_word_raw(self) -> int | None:
+        """Pinned reference serializer's inner[24:28], not inner[67:69]."""
+        if self.auxiliary_diagnostic_bytes is None or len(self.auxiliary_diagnostic_bytes) != 12:
+            return None
+        return self._reference_word(self.auxiliary_byte(24), self.cardiac_flags,
+                                    self.auxiliary_byte(26), self.auxiliary_byte(27))
+
+    @property
+    def sigproc_second_status_word_raw(self) -> int | None:
+        if self.auxiliary_diagnostic_bytes is None or len(self.auxiliary_diagnostic_bytes) != 12:
+            return None
+        return self._reference_word(self.hr_quality_flags, self.heart_rate_alt,
+                                    self.auxiliary_byte(30), self.auxiliary_byte(31))
+
+    @property
+    def sigproc_sleep_code_raw(self) -> int | None:
+        word = self.sigproc_status_word_raw
+        return None if word is None else (word >> 29) & 3
+
+    @property
+    def sigproc_signal_byte_raw(self) -> int | None:
+        return self.auxiliary_byte(97) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def quantized_optical_b_raw(self) -> int | None:
+        return self.auxiliary_byte(98) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def quantized_optical_a_raw(self) -> int | None:
+        return self.auxiliary_byte(99) if self.auxiliary_diagnostic_bytes is not None and len(self.auxiliary_diagnostic_bytes) == 12 else None
+
+    @property
+    def spo2_reference_98_ambiguous(self) -> bool | None:
+        """98 may be an estimate or fallback in 50.41.1.0; not a validity gate."""
+        return None if self.spo2_candidate_raw is None else self.spo2_candidate_raw == 98
+
+    @property
+    def packed_auxiliary_status_word_raw(self) -> int | None:
+        return self._auxiliary_word(30)
+
+    @property
+    def packed_rr_raw(self) -> int | None:
+        """Legacy name; bytes 30/31 are not an RR interval."""
+        return self.packed_auxiliary_status_word_raw
+
+    @property
+    def cardiac_status_raw(self) -> int | None:
+        return self.auxiliary_byte(32)
+
+    @property
+    def alternate_step_counter_raw(self) -> int | None:
+        return self._auxiliary_word(53)
+
+    @property
+    def step_override_candidate(self) -> bool | None:
+        raw = self.auxiliary_byte(56)
+        return {0: False, 0x10: True}.get(raw)
+
+    @property
+    def photodiode_mean_b_raw(self) -> int | None:
+        return self.auxiliary_byte(98)
+
+    @property
+    def photodiode_mean_a_raw(self) -> int | None:
+        return self.auxiliary_byte(99)
+
+    @property
+    def writer_mean_a_quantization(self) -> V18OpticalMeanQuantization | None:
+        raw = self.photodiode_mean_a_raw
+        return V18OpticalMeanQuantization(raw) if raw is not None else None
+
+    @property
+    def writer_mean_b_quantization(self) -> V18OpticalMeanQuantization | None:
+        raw = self.photodiode_mean_b_raw
+        return V18OpticalMeanQuantization(raw) if raw is not None else None
+
+    @property
+    def available_psnr_b(self) -> int | None:
+        return None if self.psnr_b == -128 else self.psnr_b
+
+    @property
+    def available_psnr_a(self) -> int | None:
+        return None if self.psnr_a == -128 else self.psnr_a
 
     @property
     def unix(self) -> int:
@@ -208,11 +411,67 @@ class V18Sample:
         return self.step_motion_counter
 
     @property
-    def optical_saturated(self) -> bool | None:
-        """True when high nibble of inner[71:73] status_word_2 indicates optical saturation."""
-        if self.status_word_2 is None:
+    def alternate_source_hold_bit(self) -> bool | None:
+        return None if self.hr_quality_flags is None else bool(self.hr_quality_flags & 0x20)
+
+    @property
+    def quality_bit6_raw(self) -> int | None:
+        return None if self.hr_quality_flags is None else (self.hr_quality_flags >> 6) & 1
+
+    @property
+    def additional_state_raw(self) -> int | None:
+        return None if self.sleep_state_byte is None else (self.sleep_state_byte >> 6) & 3
+
+    @property
+    def step_source_provenance(self) -> str:
+        """Provenance of R18 step_motion_counter from inner[56] & 0x10."""
+        override = self.step_override_candidate
+        if override is True:
+            return "software_mlp"
+        if override is False:
+            return "hardware_edmp"
+        return "unknown"
+
+    @property
+    def optical_quality_raw(self) -> int | None:
+        """29-tree optical signal quality byte at inner[32] (0x000aeaec -> 0x000ad668)."""
+        return self.auxiliary_byte(32)
+
+    @property
+    def spectral_peak_bin(self) -> int | None:
+        """R18 inner[97] motion-harmonic FFT bin index in [0, 255] (0.732421875 cpm/bin)."""
+        return self.auxiliary_byte(97)
+
+    @property
+    def spectral_peak_cpm(self) -> float | None:
+        """Optical motion-harmonic cadence in cycles/min from inner[97] (None if 0/absent)."""
+        bin_idx = self.spectral_peak_bin
+        if bin_idx is None or bin_idx <= 0:
             return None
-        return ((self.status_word_2 >> 12) & 0x0F) != 0
+        return bin_idx * (25.0 / 2048.0) * 60.0
+
+    @property
+    def hardware_step_counter_candidate(self) -> int | None:
+        override = self.step_override_candidate
+        alternate = self.alternate_step_counter_raw
+        if override is None or alternate is None:
+            return None
+        if override:
+            return alternate
+        return self.step_motion_counter if alternate == 0 else None
+
+    @property
+    def software_step_counter_candidate(self) -> int | None:
+        return self.step_motion_counter if self.step_override_candidate is True else None
+
+    @property
+    def optical_status_words(self) -> tuple[V18OpticalStatusWord | None, ...]:
+        return _v18_optical_status_words(self.status_word, self.status_word_1, self.status_word_2)
+
+    @property
+    def optical_saturated(self) -> bool | None:
+        """Positive reference flags; incomplete/non-reporting-compatible status is unknown."""
+        return _v18_optical_saturated(self.optical_status_words)
 
     @property
     def strap_fit_state_raw(self) -> int | None:
@@ -369,6 +628,9 @@ def decode_v18(inner: bytes) -> V18Sample | None:
         status_word=_u16(inner, 67),
         status_word_1=_u16(inner, 69),
         status_word_2=_u16(inner, 71),
+        auxiliary_diagnostic_bytes=tuple(inner[i] for i in
+            (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99))
+            if len(inner) == 112 else None,
     )
 
 
@@ -397,6 +659,47 @@ class V26Waveform:
     burst_seq: int = 0
     primary_flags_byte: int = 0
     aligned_tail_byte: int = 0
+    raw_deltas: tuple[int, ...] | None = None
+    anchor_bits_raw: int | None = None
+
+    @property
+    def first_ambiguous_index(self) -> int | None:
+        if self.raw_deltas is None:
+            return len(self.samples) if self.saturated else None
+        return next((i for i, delta in enumerate(self.raw_deltas, 1)
+                     if delta in (-32768, 32767)), None)
+
+    @property
+    def approximate_codes(self) -> tuple[int, ...]:
+        if self.raw_deltas is None or not self.samples:
+            return tuple(self.samples)
+        codes = [self.samples[0]]
+        for delta in self.raw_deltas:
+            codes.append(codes[-1] + delta)
+        return tuple(codes)
+
+    @property
+    def out_of_range_count(self) -> int:
+        return sum(not -524288 <= code <= 524287 for code in self.approximate_codes)
+
+    @property
+    def rail_code_count(self) -> int:
+        return sum(code in (-524288, 524287) for code in self.approximate_codes)
+
+    @property
+    def has_complete_non_rail_codes(self) -> bool:
+        return (not self.saturated and len(self.approximate_codes) == 25
+                and self.first_ambiguous_index is None
+                and self.out_of_range_count == 0 and self.rail_code_count == 0)
+
+    @property
+    def is_clean_25hz_waveform(self) -> bool:
+        return (self.header.ppg_sample_rate_hz == 25 and self.morphology_pass == 1
+                and self.has_complete_non_rail_codes and len(set(self.approximate_codes)) > 1)
+
+    @property
+    def writer_state_field_compatible(self) -> bool:
+        return 0 <= self.primary_flags_byte <= 3
 
     @property
     def unix(self) -> int:
@@ -420,9 +723,10 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     raw delta block is 3.6x rougher than the reconstructed signal, and only the
     reconstruction reproduces the 49 beats v18 reported for the same window.
 
-    A delta sitting on an int16 rail means the true step overflowed, so every
-    sample after it is wrong. Those are dropped rather than returned as
-    plausible-looking data, and `saturated` says the record is partial.
+    The producer clamps adjacent differences to signed int16. A delta on
+    either rail may hide clipping, so later samples are ambiguous. Keep the
+    existing truncated samples view and retain all raw deltas separately;
+    approximate_codes is diagnostic only, not a qualified waveform.
     """
     if len(inner) != V26_INNER_LEN or inner[1] != V26:
         return None
@@ -440,10 +744,10 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
     else:
         return None
 
+    raw_deltas = struct.unpack_from(f"<{V26_DELTA_COUNT}h", inner, V26_DELTA_OFFSET)
     samples = [anchor]
     saturated = False
-    for i in range(V26_DELTA_COUNT):
-        delta = struct.unpack_from("<h", inner, V26_DELTA_OFFSET + 2 * i)[0]
+    for delta in raw_deltas:
         if delta in DELTA_RAILS:
             saturated = True
             break
@@ -463,7 +767,74 @@ def decode_v26(inner: bytes) -> V26Waveform | None:
         burst_seq=struct.unpack_from("<H", inner, 13)[0],
         primary_flags_byte=inner[73],
         aligned_tail_byte=inner[75],
+        raw_deltas=raw_deltas,
+        anchor_bits_raw=raw_anchor,
     )
+
+
+@dataclass(frozen=True)
+class V21RawMetadata:
+    """Exact wire metadata; range codes are NOT IMU register selectors.
+
+    Preserve both complete prefixes, including declared counts, flags and
+    signed bias words. ODR/FSR/bias interpretation is independent of the
+    legacy scaled sample view. Never apply a second correction from a
+    raw code without firmware-specific physical validation.
+    """
+    accel_prefix: bytes
+    gyro_prefix: bytes
+
+    def __post_init__(self):
+        if len(self.accel_prefix) != 7 or len(self.gyro_prefix) != 12:
+            raise ValueError("V21 metadata requires complete 7/12-byte prefixes")
+
+    @property
+    def imu_peripheral_raw(self) -> int:
+        return self.accel_prefix[0]
+
+    @property
+    def accel_odr_raw(self) -> int:
+        return struct.unpack_from("<H", self.accel_prefix, 1)[0]
+
+    @property
+    def accel_count_raw(self) -> int:
+        return struct.unpack_from("<H", self.accel_prefix, 3)[0]
+
+    @property
+    def accel_range_raw(self) -> int:
+        return self.accel_prefix[5]
+
+    @property
+    def accel_flags_raw(self) -> int:
+        return self.accel_prefix[6]
+
+    @property
+    def gyro_odr_raw(self) -> int:
+        return struct.unpack_from("<H", self.gyro_prefix, 0)[0]
+
+    @property
+    def gyro_count_raw(self) -> int:
+        return struct.unpack_from("<H", self.gyro_prefix, 2)[0]
+
+    @property
+    def gyro_range_raw(self) -> int:
+        return self.gyro_prefix[4]
+
+    @property
+    def gyro_flags_raw(self) -> int:
+        return self.gyro_prefix[5]
+
+    @property
+    def gyro_bias_raw(self) -> tuple[int, int, int]:
+        """Legacy name; the examined writer emits six zero bytes."""
+        return struct.unpack_from("<3h", self.gyro_prefix, 6)
+
+    @property
+    def writer_fixed_fields_match(self) -> bool:
+        """Fixed R21 writer shape only, not physical calibration."""
+        return (self.accel_prefix[0] == 4 and self.accel_prefix[1:3] == b"\x64\x00"
+                and self.accel_prefix[5] == 3 and self.gyro_prefix[:2] == b"\x64\x00"
+                and self.gyro_prefix[4] == 5 and self.gyro_prefix[6:] == bytes(6))
 
 
 @dataclass
@@ -471,6 +842,11 @@ class IMUBuffer:
     header: RecordHeader
     accel_g: list[tuple[float, float, float]]
     gyro_dps: list[tuple[float, float, float]]
+    raw_metadata: V21RawMetadata | None = None
+    # Count declared raw vectors, not individual clipped components.
+    # None denotes unavailable raw evidence, including absent acceleration.
+    accel_rail_sample_count: int | None = None
+    gyro_rail_sample_count: int | None = None
 
     @property
     def unix(self) -> int:
@@ -490,7 +866,7 @@ class IMUBuffer:
 
     @property
     def gyro_warmup_sentinel_count(self) -> int:
-        """Diagnostic-only count of samples at the signed-int16 gyro rail."""
+        """Legacy negative-rail component count, not the vector rail count."""
         return sum(component == -2000.0 for sample in self.gyro_dps for component in sample)
 
     @property
@@ -512,6 +888,8 @@ def diagnose_v21_rejection(inner: bytes) -> str | None:
         return f"v21_wrong_packet_type_{pkt}"
     if len(inner) != V21_INNER_LEN:
         return f"v21_bad_length_{len(inner)}"
+    if inner[1] != V21:
+        return f"v21_wrong_revision_{inner[1]}"
     accel_count = struct.unpack_from("<H", inner, V21_ACCEL_COUNT_OFFSET)[0]
     gyro_count = struct.unpack_from("<H", inner, V21_GYRO_COUNT_OFFSET)[0]
     if accel_count > V21_MAX_SAMPLES:
@@ -549,11 +927,22 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
             for i in range(count)
         ]
 
+    def rail_count(start: int, count: int) -> int | None:
+        if count == 0:
+            return None
+        return sum(any(
+            struct.unpack_from("<h", inner, start + axis * V21_AXIS_STRIDE_BYTES + 2 * i)[0]
+            in (-32768, 32767) for axis in range(3)
+        ) for i in range(count))
+
     return (
         IMUBuffer(
             header=header,
             accel_g=block(V21_ACCEL_OFFSET, accel_count, V21_ACCEL_G_PER_LSB, 4),
             gyro_dps=block(V21_GYRO_OFFSET, gyro_count, V21_GYRO_DPS_PER_LSB, 2),
+            raw_metadata=V21RawMetadata(bytes(inner[13:20]), bytes(inner[620:632])),
+            accel_rail_sample_count=rail_count(V21_ACCEL_OFFSET, accel_count),
+            gyro_rail_sample_count=rail_count(V21_GYRO_OFFSET, gyro_count),
         ),
         None,
     )
@@ -562,21 +951,21 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
 def decode_v21(inner: bytes) -> IMUBuffer | None:
     """Decode a v21 six-axis IMU buffer (100 Hz, up to 100 samples per axis).
 
-    Identified by shape, not by hist_version: the buffer is the only 1232-byte
-    record and each axis block declares 0..100 samples (at least one block must
-    be non-empty: real WHOOP 5.0 firmware 50.43.1.0 captures emit accel=100,
-    gyro=0 in the startup frame before gyro samples arrive). It arrives both as
-    a historical record (0x2F) and as a live realtime frame (0x2B), with an
-    identical header, so this decoder never looks at the packet type.
+    Require revision 21, the 1232-byte layout, and a verified route (0x2F
+    history or 0x2B live). Each axis block declares 0..100 samples, with at
+    least one populated. Physical 50.43.1.0 and 50.44.1.0 startup frames
+    carry accel=100, gyro=0 before gyro samples arrive. Unknown selectors
+    with matching lengths/counts remain opaque instead of becoming IMU.
 
     Layout, from byte-level cross-project verification: an accelerometer block
     whose sample count is the u16 at inner[16], then x/y/z int16 blocks of 200
     bytes each from inner[20]; a gyroscope block whose count is the u16 at
-    inner[622], then x/y/z int16 blocks of 200 bytes each from inner[632]. Each
-    block is prefixed by [u16 capacity][u16 count][u8 sensor][u8 flags], so the
-    count is the second word, not the capacity. Counts are independent: read
-    only what each block declares, because the rest of the capacity holds stale
-    bytes that would otherwise decode as motion.
+    inner[622], then x/y/z int16 blocks of 200 bytes each from inner[632].
+    Prefixes retain the peripheral selector, raw rate/range/count/flag fields
+    and three signed gyro-bias words. The first halfword of each sensor
+    prefix is a rate field candidate, not the sample array capacity. Counts
+    are independent: read only declared samples, not stale capacity. The
+    existing physical scale and nominal sample timing remain unchanged.
     """
     buf, _ = decode_v21_with_reason(inner)
     return buf
@@ -607,7 +996,11 @@ class V20OpticalBlock:
     drive_b: int
     detector_a: V20Detector
     detector_b: V20Detector
-    reserved: int
+    flags: int
+
+    @property
+    def is_dark_block(self) -> bool:
+        return self.drive_a == 0 and self.drive_b == 0
 
 
 @dataclass
@@ -616,19 +1009,34 @@ class V20OpticalBuffer:
     raw_body: bytes
     sample_rate_hz: int | None
     blocks: list[V20OpticalBlock]
+    afe_peripheral: int
+    collection_configuration: int
+    padding: int
 
     @property
     def unix(self) -> int:
         return self.header.unix
 
+    @property
+    def writer_fallback_route_raw(self) -> bool:
+        """Header bit 0 selects the alternate fourth-block source in the writer."""
+        return bool(self.header.flags & 1)
+
 
 def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
     """Decode historical Type 47 revision 20 from a CRC-verified inner frame."""
-    if len(inner) != V20_INNER_LEN or inner[0] != 0x2F or inner[1] != V20:
+    return _decode_v20_body(inner, 0x2F)
+
+
+def decode_live_v20(inner: bytes) -> V20OpticalBuffer | None:
+    """Reference-derived Type 43 optical route, separate from history."""
+    return _decode_v20_body(inner, 0x2B)
+
+
+def _decode_v20_body(inner: bytes, packet_type: int) -> V20OpticalBuffer | None:
+    if len(inner) != V20_INNER_LEN or inner[0] != packet_type or inner[1] != V20:
         return None
-    header = parse_header(inner)
-    if header is None:
-        return None
+    header = _header_fields(inner)
 
     def detector(metadata: int, data: int, count: int) -> V20Detector:
         selector, adc_range, offset = struct.unpack_from("<BIh", inner, metadata)
@@ -640,17 +1048,18 @@ def decode_v20(inner: bytes) -> V20OpticalBuffer | None:
     blocks = []
     for index in range(V20_NUM_BLOCKS):
         start = V20_BODY_START + index * V20_BLOCK_LEN
-        count, source_a, drive_a, source_b, drive_b = struct.unpack_from("<BBHBH", inner, start)
+        count, source_a, drive_a, source_b, drive_b = struct.unpack_from("<BBHBH", inner, start + 1)
         if count > 50:
             return None
         blocks.append(V20OpticalBlock(
             source_a, drive_a, source_b, drive_b,
-            detector(start + 7, start + 21, count),
-            detector(start + 14, start + 221, count),
-            inner[start + 421],
+            detector(start + 8, start + 22, count),
+            detector(start + 15, start + 222, count),
+            inner[start],
         ))
     rate, = struct.unpack_from("<H", inner, 15)
-    return V20OpticalBuffer(header, inner[13:], rate or None, blocks)
+    return V20OpticalBuffer(header, inner[13:], rate or None, blocks,
+                            inner[13], inner[14], inner[2127])
 
 
 def v20_group3_alignment_candidates(inner: bytes) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None:
@@ -683,15 +1092,48 @@ class V20DrainQuality:
     invalid_samples: int = 0
     saturated_samples: int = 0
     flatline_slots: int = 0
+    dark_active_blocks: int = 0
+    # Declared counts, not the fixed capacity of each detector. An empty
+    # detector is not a zero-valued optical sample.
+    declared_samples: int = 0
+    valid_samples: int = 0
+    empty_detector_slots: int = 0
+
+    @property
+    def valid_sample_fraction(self) -> float | None:
+        """Container validity only; rail samples are valid codes, not usable physiology."""
+        return self.valid_samples / self.declared_samples if self.declared_samples else None
 
     def record(self, frame: V20OpticalBuffer) -> None:
         self.frames += 1
         for block in frame.blocks:
+            if block.is_dark_block and (block.detector_a.samples or block.detector_b.samples):
+                self.dark_active_blocks += 1
             for slot in (block.detector_a, block.detector_b):
-                self.invalid_samples += sum(sample is None for sample in slot.samples)
+                count = len(slot.samples)
+                invalid = sum(sample is None for sample in slot.samples)
+                self.declared_samples += count
+                self.valid_samples += count - invalid
+                self.invalid_samples += invalid
+                if count == 0:
+                    self.empty_detector_slots += 1
                 self.saturated_samples += slot.saturated_sample_count
                 if slot.is_flatline:
                     self.flatline_slots += 1
+
+    def diagnostic_summary(self) -> dict:
+        """Aggregate counters only; no raw waveform or clinical quality claim."""
+        return {
+            "frames": self.frames,
+            "declared_samples": self.declared_samples,
+            "valid_samples": self.valid_samples,
+            "invalid_samples": self.invalid_samples,
+            "valid_sample_fraction": self.valid_sample_fraction,
+            "saturated_samples": self.saturated_samples,
+            "empty_detector_slots": self.empty_detector_slots,
+            "flatline_slots": self.flatline_slots,
+            "dark_active_blocks": self.dark_active_blocks,
+        }
 
 
 @dataclass
@@ -706,12 +1148,42 @@ class V22QueuedOptical:
     def is_retained_channel(self) -> bool:
         return self.channel != 0
 
+    # R22 v9/sub0 reference-defined raw bit groups, not physical units.
+    @property
+    def metadata_group_raw(self) -> int:
+        return self.packed_metadata & 3
+
+    @property
+    def metadata_bit2_raw(self) -> int:
+        return (self.packed_metadata >> 2) & 1
+
+    @property
+    def metadata_bit3_raw(self) -> int:
+        return (self.packed_metadata >> 3) & 1
+
+    @property
+    def metadata_bits4_to5_raw(self) -> int:
+        return (self.packed_metadata >> 4) & 3
+
+    @property
+    def metadata_bits6_to7_raw(self) -> int:
+        return (self.packed_metadata >> 6) & 3
+
+    @property
+    def metadata_bits8_to11_raw(self) -> int:
+        return (self.packed_metadata >> 8) & 15
+
+    @property
+    def metadata_upper_nibble_raw(self) -> int:
+        return (self.packed_metadata >> 12) & 15
+
 
 @dataclass
 class V22OpticalWindow:
     inner_offset: int
     first_adc: int
     deltas: list[int]
+    unassigned_trailing_word_raw: int | None = None
 
     @property
     def first_ambiguous_index(self) -> int | None:
@@ -740,6 +1212,107 @@ class V22TaggedFields:
     acceleration_axes_g: list[list[float]]
 
 
+@dataclass(frozen=True)
+class V22QueuedWireFields:
+    prefix_word_raw: int
+    prefix_halfword_raw: int
+    numeric_field_raw: int
+    anchor_bits: int
+    deltas_raw: tuple[int, ...]
+    suffix_word_raw: int
+    packed_metadata_raw: int
+    flag_raw: int
+    reserved_byte_raw: int
+    channel_raw: int
+    opaque_tail: bytes
+
+
+@dataclass(frozen=True)
+class V22Tag5WireFields:
+    """Raw tag-5 reference writer view; no physical freshness or validity claim."""
+    embedded_word_raw: int
+    prefix_halfwords_raw: tuple[int, int]
+    anchor_bits: int
+    deltas_raw: tuple[int, ...]
+    suffix_word_raw: int
+    suffix_halfword_raw: int
+    source_flag_raw: int
+    source_processing_result_raw: int
+    copied_ring_suffix_raw: bytes
+    opaque_tail: bytes
+
+
+@dataclass(frozen=True)
+class V22Tag6WireFields:
+    """Raw body fields corroborated by the pinned 50.41.1.0 tag-6 writer.
+
+    No calibration, units, timing or freshness is inferred from metadata.
+    The final two bytes were not written by this routine and remain opaque.
+    """
+    prefix_halfword_raw: int
+    prefix_byte_raw: int
+    acceleration_axes_raw: tuple[tuple[int, ...], ...]
+    axis_activity_counters_raw: tuple[int, int, int]
+    suffix_byte_raw: int
+    suffix_halfword_raw: int
+    opaque_tail: bytes
+
+    @property
+    def suffix_high_byte_zero(self) -> bool:
+        """The observed writer zero-extends an input byte; diagnostic only."""
+        return self.suffix_halfword_raw <= 0xFF
+
+    @property
+    def acceleration_g(self) -> tuple[tuple[float, ...], ...]:
+        """Convert 25 Hz raw int16 axes to g using verified 1/4096 LSB/g scaling."""
+        scale = 1.0 / 4096.0
+        return tuple(tuple(v * scale for v in axis) for axis in self.acceleration_axes_raw)
+
+    @property
+    def mean_gravity_g(self) -> tuple[float, float, float] | None:
+        axes = self.acceleration_g
+        if len(axes) != 3 or any(not ax for ax in axes):
+            return None
+        return (
+            sum(axes[0]) / len(axes[0]),
+            sum(axes[1]) / len(axes[1]),
+            sum(axes[2]) / len(axes[2]),
+        )
+
+    @property
+    def axis_zero_crossings(self) -> tuple[int, int, int]:
+        """X/Y/Z sign-change zero-crossings around window mean (0x000b1b04..0x000b1b50)."""
+        return self.axis_activity_counters_raw
+
+    @property
+    def dynamic_accel_peak_jerk_g(self) -> float | None:
+        """Max adjacent 25 Hz sample-to-sample magnitude delta |mag[i] - mag[i-1]| in g."""
+        axes = self.acceleration_g
+        if len(axes) != 3 or len(axes[0]) < 2 or not (len(axes[0]) == len(axes[1]) == len(axes[2])):
+            return None
+        mags = [
+            math.sqrt(axes[0][i] ** 2 + axes[1][i] ** 2 + axes[2][i] ** 2)
+            for i in range(len(axes[0]))
+        ]
+        return max(abs(mags[i] - mags[i - 1]) for i in range(1, len(mags)))
+
+
+@dataclass(frozen=True)
+class V22Tag3FirmwareLayout:
+    """Candidate layout from the pinned firmware 50.41.1.0 tag-3 writer.
+
+    The writer stores 23 deltas per anchor, not 24. Two intervening words
+    are not written by that routine. This view is research-only: the outer
+    packet linkage and cross-firmware equivalence are not yet established.
+    """
+    windows: tuple[V22OpticalWindow, V22OpticalWindow]
+    unwritten_words_raw: tuple[int, int]
+    signal_words_raw: tuple[int, ...]
+    metadata_words_raw: tuple[int, int, int]
+    flags_raw: tuple[int, int]
+    opaque_tail: bytes
+
+
 @dataclass
 class V22ResearchRecord:
     header: RecordHeader
@@ -749,6 +1322,100 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def is_optical_ring_copy_of_r26(self) -> bool:
+        """True for R22 Tag-5 copies of the 72B PIP ring buffer shared with R26."""
+        return self.tag == 5 and len(self.raw_body) == 163 and self.raw_body[1] == 0
+
+    @property
+    def is_unsupported_opaque_tag8(self) -> bool:
+        """Tag 8 has no wire body serializer in Maverick 50.41.1.0; keep opaque."""
+        return self.tag == 8
+
+    @property
+    def tag3_firmware_layout(self) -> V22Tag3FirmwareLayout | None:
+        """Separate writer-backed 24-sample windows from unwritten words.
+
+        Do not silently substitute this for the reference-based tagged_fields
+        view or use it for physiological scoring before capture validation.
+        """
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 3 or body[:2] != b"\x03\x00":
+            return None
+        windows = tuple(
+            V22OpticalWindow(
+                offset + V22_TAG_OFFSET,
+                struct.unpack_from("<i", body, offset)[0],
+                list(struct.unpack_from("<23h", body, offset + 4)),
+            )
+            for offset in (2, 54)
+        )
+        return V22Tag3FirmwareLayout(
+            windows=(windows[0], windows[1]),
+            unwritten_words_raw=(struct.unpack_from("<H", body, 52)[0],
+                                 struct.unpack_from("<H", body, 104)[0]),
+            signal_words_raw=struct.unpack_from("<5I", body, 106),
+            metadata_words_raw=struct.unpack_from("<3H", body, 126),
+            flags_raw=(body[132], body[133]),
+            opaque_tail=body[134:163],
+        )
+
+    @property
+    def tag5_wire_fields(self) -> V22Tag5WireFields | None:
+        """Compare tag 5/sub0 with the pinned 50.41.1.0 ring copy.
+
+        Neither copied byte 69 nor the unwritten tail is a validity gate.
+        This additive raw view does not establish installed firmware identity.
+        """
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 5 or body[:2] != b"\x05\x00":
+            return None
+        return V22Tag5WireFields(
+            embedded_word_raw=struct.unpack_from("<I", body, 2)[0],
+            prefix_halfwords_raw=struct.unpack_from("<2H", body, 6),
+            anchor_bits=struct.unpack_from("<I", body, 10)[0],
+            deltas_raw=struct.unpack_from("<24h", body, 14),
+            suffix_word_raw=struct.unpack_from("<I", body, 62)[0],
+            suffix_halfword_raw=struct.unpack_from("<H", body, 66)[0],
+            source_flag_raw=body[68],
+            source_processing_result_raw=body[69],
+            copied_ring_suffix_raw=body[2:70],
+            opaque_tail=body[70:163],
+        )
+
+    @property
+    def tag6_wire_fields(self) -> V22Tag6WireFields | None:
+        """Expose exact raw tag-6 offsets without changing the existing decoder."""
+        body = self.raw_body
+        if len(body) != 163 or self.tag != 6 or body[:2] != b"\x06\x00":
+            return None
+        return V22Tag6WireFields(
+            prefix_halfword_raw=struct.unpack_from("<H", body, 2)[0],
+            prefix_byte_raw=body[4],
+            acceleration_axes_raw=tuple(struct.unpack_from("<25h", body, start)
+                                        for start in (5, 55, 105)),
+            axis_activity_counters_raw=(body[155], body[156], body[157]),
+            suffix_byte_raw=body[158],
+            suffix_halfword_raw=struct.unpack_from("<H", body, 159)[0],
+            opaque_tail=body[161:163],
+        )
+
+    @property
+    def queued_wire_fields(self) -> V22QueuedWireFields | None:
+        body = self.raw_body
+        if len(body) != 163 or body[:2] != b"\x09\x00" or body[120] > 5:
+            return None
+        return V22QueuedWireFields(
+            struct.unpack_from("<I", body, 2)[0],
+            struct.unpack_from("<H", body, 6)[0],
+            struct.unpack_from("<H", body, 8)[0],
+            struct.unpack_from("<I", body, 10)[0],
+            struct.unpack_from("<49h", body, 14),
+            struct.unpack_from("<I", body, 112)[0],
+            struct.unpack_from("<H", body, 116)[0],
+            body[118], body[119], body[120], body[121:163],
+        )
 
     @property
     def queued_optical(self) -> V22QueuedOptical | None:
@@ -772,6 +1439,17 @@ class V22ResearchRecord:
             first_ambiguous_index=ambiguous,
             packed_metadata=struct.unpack_from("<H", self.raw_body, 116)[0],
         )
+
+    @property
+    def legacy_tag3_windows(self) -> list[V22OpticalWindow] | None:
+        """Alternate raw 24-delta interpretation, not the primary writer view."""
+        if self.tag != 3 or len(self.raw_body) != 163 or self.raw_body[1] != 0:
+            return None
+        return [
+            V22OpticalWindow(offset, struct.unpack_from("<i", self.raw_body, offset - V22_TAG_OFFSET)[0],
+                             list(struct.unpack_from("<24h", self.raw_body, offset + 4 - V22_TAG_OFFSET)))
+            for offset in (15, 67)
+        ]
 
     @property
     def tagged_fields(self) -> V22TaggedFields | None:
@@ -798,9 +1476,9 @@ class V22ResearchRecord:
             val = struct.unpack_from("<f", self.raw_body, inner_off - V22_TAG_OFFSET)[0]
             return val if math.isfinite(val) else None
 
-        def window(offset: int, count: int) -> V22OpticalWindow:
+        def window(offset: int, count: int, unassigned_word: int | None = None) -> V22OpticalWindow:
             deltas = [i16(offset + 4 + 2 * i) for i in range(count)]
-            return V22OpticalWindow(offset, i32(offset), deltas)
+            return V22OpticalWindow(offset, i32(offset), deltas, unassigned_word)
 
         if self.tag in (1, 2, 4):
             return V22TaggedFields(
@@ -813,7 +1491,9 @@ class V22ResearchRecord:
             )
         if self.tag == 3:
             return V22TaggedFields(
-                windows=[window(15, 24), window(67, 24)],
+                # 0x6893e/0x6896e: 23 written deltas. 0x4f7e0 copies
+                # the tagged body to the R22 envelope. Keep extra words raw.
+                windows=[window(15, 23, u16(65)), window(67, 23, u16(117))],
                 embedded_unix=None,
                 motion_delta_raw=f32(123),
                 channel_state_raw=u16(139),
@@ -893,6 +1573,26 @@ class ECGStatus:
     def variability_raw(self) -> int | None:
         return None if self.hrv_related_raw == 0xFFFF else self.hrv_related_raw
 
+    @property
+    def entered_state_one_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x01)
+
+    @property
+    def state_one_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x02)
+
+    @property
+    def one_to_two_transition_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x04)
+
+    @property
+    def presence_bit_raw(self) -> bool:
+        return bool(self.state_bits & 0x08)
+
+    @property
+    def state_reserved_bits_raw(self) -> int:
+        return self.state_bits & 0xF0
+
 
 def _parse_ecg_status(inner: bytes) -> ECGStatus:
     return ECGStatus(
@@ -955,6 +1655,18 @@ class R16Sample:
     code: int
     flags_and_reserved: int
 
+    @property
+    def sample_flag6_raw(self) -> bool:
+        return bool(self.flags_and_reserved & 0x40)
+
+    @property
+    def lead_state_flag7_raw(self) -> bool:
+        return bool(self.flags_and_reserved & 0x80)
+
+    @property
+    def reserved_bits_raw(self) -> int:
+        return self.flags_and_reserved & 0x3C
+
 
 @dataclass(frozen=True)
 class R16Packet:
@@ -965,6 +1677,11 @@ class R16Packet:
     lead_i: tuple[int, ...]
     lead_q: tuple[int, ...]
     tail: bytes
+
+    @property
+    def unassigned_status_byte20_raw(self) -> int:
+        """R16 writer skips this slot; retain its exact raw byte."""
+        return self.status.additional_hr_raw
 
     @property
     def unix(self) -> int:

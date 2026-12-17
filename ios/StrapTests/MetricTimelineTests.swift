@@ -20,6 +20,49 @@ final class MetricTimelineTests: XCTestCase {
         MetricTimeline.make(days: days, live: live, manual: [], caloriesByDay: [:], ending: date(10),
                             count: count, sleepNeedHours: 8, calendar: calendar)
     }
+    func testCurrentStrainUsesSameLiveAndRecordedEvidence() throws {
+        let today = JournalStore.dayKey(for: date(10), calendar: calendar)
+        let yesterday = JournalStore.dayKey(for: date(9), calendar: calendar)
+        func resolve(_ recorded: Double?, _ live: Double?, key: String) -> Double? {
+            MetricTimeline.localStrain(recorded: recorded, live: live, liveDateKey: key, dateKey: today)
+        }
+        XCTAssertEqual(resolve(nil, 0, key: today), 0)
+        XCTAssertEqual(resolve(2, 3, key: today), 3)
+        XCTAssertEqual(resolve(3, 2, key: today), 3)
+        XCTAssertEqual(resolve(3, 20, key: yesterday), 3)
+        XCTAssertNil(resolve(nil, 20, key: yesterday))
+        XCTAssertNil(resolve(nil, nil, key: today))
+        XCTAssertNil(resolve(.nan, .infinity, key: today))
+        XCTAssertEqual(resolve(4, 22, key: today), 4)
+        XCTAssertEqual(resolve(-1, 0.3, key: today), 0.3)
+
+        // Reproduce Home's live zero while the archived day is absent.
+        let history = timeline([day(9)])
+        let shown = MetricTimeline.applyingCurrentStrain(history, todayKey: today,
+            localStrain: resolve(nil, 0, key: today))
+        XCTAssertEqual(shown.last?.value(.strain), 0)
+        XCTAssertNil(shown.last?.recorded)
+        XCTAssertNil(history.last?.value(.strain))
+        XCTAssertEqual(shown[shown.count - 2].value(.strain), history[history.count - 2].value(.strain))
+        let missing = MetricTimeline.applyingCurrentStrain(shown, todayKey: today, localStrain: nil)
+        XCTAssertNil(missing.last?.value(.strain))
+    }
+
+    func testCurrentStrainDoesNotMislabelLocalEvidenceAsImported() throws {
+        let key = JournalStore.dayKey(for: date(10), calendar: calendar)
+        var imported = WhoopImportedDay(dateKey: key)
+        imported.strain = 5
+        let history = MetricTimeline.make(days: [day(9)], live: [], manual: [], caloriesByDay: [:],
+            ending: date(10), count: 2, sleepNeedHours: 8, imported: [key: imported], calendar: calendar)
+        XCTAssertTrue(try XCTUnwrap(history.last).usesWHOOP(.strain))
+        let shown = MetricTimeline.applyingCurrentStrain(history, todayKey: key, localStrain: 0.3)
+        let row = try XCTUnwrap(shown.last)
+        XCTAssertEqual(row.value(.strain), 0.3)
+        XCTAssertFalse(row.usesWHOOP(.strain))
+        XCTAssertNil(row.recorded)
+        XCTAssertEqual(row.imported?.strain, 5)
+    }
+
     func testLatestNightDisplayReplacesOnlyPresentationNotArchive() throws {
         var stale = day(10, steps: 321)
         stale.sleepPerformancePct = 52
@@ -74,6 +117,85 @@ final class MetricTimelineTests: XCTestCase {
         XCTAssertEqual(row.value(.sleepPerformance), 67)
         XCTAssertEqual(row.value(.rhr), 60)
         XCTAssertNil(row.value(.steps))
+    }
+
+    func testLatestNightScoreFallbackMatchesHomeAndRejectsInvalidValues() throws {
+        let fresh = day(10)
+        let score = SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: 67, pending: false)
+        XCTAssertEqual(score, 67)
+        let presentation = LatestNightDisplay(dateKey: fresh.dateKey, pending: false,
+            recoveryScore: nil, sleepPerformance: score, day: fresh)
+        let row = try XCTUnwrap(MetricTimeline.applyingLatestNight(
+            timeline([day(9)]), latestNight: presentation).last)
+        XCTAssertEqual(row.value(.sleepPerformance), 67)
+        XCTAssertEqual(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: 0, estimated: 67, pending: false), 0)
+        XCTAssertEqual(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: 100, estimated: 67, pending: false), 100)
+        XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: 67, pending: true))
+        XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+            report: nil, estimated: nil, pending: false))
+        for invalid in [Double.nan, Double.infinity, -1, 101] {
+            XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+                report: invalid, estimated: 67, pending: false))
+            XCTAssertNil(SleepUpgradeReconciliation.displaySleepPerformance(
+                report: nil, estimated: invalid, pending: false))
+        }
+    }
+
+    func testDailyVitalsShareExactNightAcrossDashboardChartAndMonitor() throws {
+        let wake = Int(date(10).timeIntervalSince1970)
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: wake - 27_000, startUnix: wake - 26_000, endUnix: wake,
+            staging: .unavailable, heartRate: [], movementBouts: 0, isEdited: true,
+            timezoneIdentifier: calendar.timeZone.identifier)
+        // The fixture's wake calendar is New York, but CI may run in UTC.
+        // Classify using the recorded sleep timezone, not the runner timezone.
+        XCTAssertEqual(session.classification, .overnight)
+        let today = JournalStore.dayKey(for: date(10), calendar: calendar)
+        func row(start: Int, hrv: Double, rhr: Double, seconds: Int) -> DayMetrics {
+            DayMetrics(dateKey: today, state: "sleep", restingHR: rhr, lnRMSSD: log(hrv),
+                hrvWindowSeconds: seconds, sleepHours: 7, sleepStartUnix: start,
+                sleepEndUnix: wake - 1, strain: nil, steps: nil, restingHRWindowSeconds: seconds)
+        }
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [session]
+        let stale = row(start: wake - 27_000, hrv: 42, rhr: 65, seconds: 300)
+        let exact = row(start: session.startUnix, hrv: 26, rhr: 76, seconds: 300)
+        let incomplete = row(start: session.startUnix, hrv: 26, rhr: 76, seconds: 299)
+        for (fresh, expected) in [(exact, true), (incomplete, false)] {
+            let publication = DailyMetricPublication.make(days: [day(9), stale], summary: summary,
+                immediateDay: fresh, reconciling: false, archiveRevision: 9, recovery: nil,
+                sleepPerformance: nil, now: date(10), calendar: calendar)
+            let snapshot = try XCTUnwrap(publication.byDate[today])
+            XCTAssertEqual(snapshot.sleepSessionID, session.lifecycleID)
+            XCTAssertEqual(snapshot.archiveRevision, 9)
+            XCTAssertEqual(snapshot.measuredAt, Date(timeIntervalSince1970: Double(wake - 1)))
+            XCTAssertEqual(snapshot.hrvStatus, expected ? .qualified : .unavailable)
+            XCTAssertEqual(snapshot.rhrStatus, expected ? .qualified : .unavailable)
+            XCTAssertEqual(snapshot.hrv?.rounded(), expected ? 26 : nil)
+            XCTAssertEqual(snapshot.rhr, expected ? 76 : nil)
+            let chart = try XCTUnwrap(publication.applying(to: timeline([day(9), stale])).last)
+            XCTAssertEqual(chart.value(.hrv), snapshot.hrv)
+            XCTAssertEqual(chart.value(.rhr), snapshot.rhr)
+            let monitor = HealthMonitor.make(days: [fresh], session: session, calendar: calendar, dailyVitals: snapshot)
+            XCTAssertEqual(monitor[.hrv].value, snapshot.hrv)
+            XCTAssertEqual(monitor[.rhr].value, snapshot.rhr)
+        }
+
+        let rolledOver = DailyMetricPublication.make(days: [exact], summary: summary, immediateDay: nil,
+            reconciling: false, archiveRevision: 9, recovery: nil, sleepPerformance: nil,
+            now: date(11), calendar: calendar)
+        XCTAssertNil(rolledOver.byDate[rolledOver.todayKey]?.hrv)
+        XCTAssertNil(rolledOver.byDate[rolledOver.todayKey]?.rhr)
+        XCTAssertEqual(rolledOver.byDate[today]?.rhr, 76)
+        let upgrading = DailyMetricPublication.make(days: [exact], summary: summary, immediateDay: nil,
+            reconciling: true, archiveRevision: 10, recovery: nil, sleepPerformance: nil,
+            now: date(10), calendar: calendar)
+        XCTAssertEqual(upgrading.byDate[today]?.hrvStatus, .pending)
+        XCTAssertNil(upgrading.byDate[today]?.hrv)
     }
 
     func testDayWithoutStrengthActivityDoesNotInventZeroStrengthMinutes() {

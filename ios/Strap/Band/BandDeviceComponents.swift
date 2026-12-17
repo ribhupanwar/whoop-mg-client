@@ -116,54 +116,57 @@ struct HomeBandStatusGlyph: View {
     let battery: BandBatteryPresentation
     let connection: BandConnectionPresentation
     let charging: Bool
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 23
+    // Ref: IMG_3302, 3x home header. Taller and narrower than the
+    // previous outline; the status remains sourced from the connection state.
+    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 26
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Canvas { context, bounds in
-                let sx = bounds.width / 24
+                let sx = bounds.width / 22
                 let sy = bounds.height / 26
                 func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
                     CGPoint(x: x * sx, y: y * sy)
                 }
                 let outline = Path { p in
-                    p.move(to: pt(17, 2))
-                    p.addLine(to: pt(8, 2))
-                    p.addQuadCurve(to: pt(3, 10), control: pt(4, 3))
-                    p.addQuadCurve(to: pt(4, 20), control: pt(2, 16))
-                    p.addQuadCurve(to: pt(9, 24), control: pt(6, 24))
-                    p.addLine(to: pt(15, 24))
-                    p.addQuadCurve(to: pt(21, 13), control: pt(21, 24))
-                    p.move(to: pt(17, 2))
-                    p.addQuadCurve(to: pt(13, 19), control: pt(12, 7))
-                    p.addLine(to: pt(14, 21))
+                    // Slim, angled wearable silhouette. Separate the sensor
+                    // face from the strap and leave room for the status dot.
+                    p.move(to: pt(17.2, 2))
+                    p.addLine(to: pt(8.2, 2))
+                    p.addCurve(to: pt(2.5, 15.5), control1: pt(4.7, 3), control2: pt(2.8, 9))
+                    p.addCurve(to: pt(7.0, 23.5), control1: pt(2.2, 21), control2: pt(4.1, 23.5))
+                    p.addLine(to: pt(14.2, 23.5))
+                    p.addCurve(to: pt(19.2, 10.8), control1: pt(17.8, 23.3), control2: pt(19.0, 15.2))
+                    p.move(to: pt(16.9, 2.3))
+                    p.addCurve(to: pt(12.7, 18.3), control1: pt(13.7, 5.3), control2: pt(12.2, 12.5))
+                    p.addQuadCurve(to: pt(14.2, 23.1), control: pt(12.9, 21.7))
                 }
                 let ink: Color = battery.isCurrent || charging ? .appFG : .appMuted
                 context.stroke(outline, with: .color(ink),
-                               style: StrokeStyle(lineWidth: 1.4 * min(sx, sy),
+                               style: StrokeStyle(lineWidth: 1.2 * min(sx, sy),
                                                   lineCap: .round, lineJoin: .round))
                 if !charging {
                     let seam = Path { p in
-                        p.move(to: pt(6, 18))
-                        p.addLine(to: pt(11, 18))
+                        p.move(to: pt(3.2, 18.1))
+                        p.addLine(to: pt(10.6, 18.1))
                     }
                     context.stroke(seam, with: .color(ink),
-                                   style: StrokeStyle(lineWidth: 1.4 * min(sx, sy), lineCap: .round))
+                                   style: StrokeStyle(lineWidth: 1.15 * min(sx, sy), lineCap: .round))
                 }
             }
             if charging {
                 Image(systemName: "bolt.fill")
-                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .font(.system(size: height * 0.40, weight: .semibold))
                     .foregroundStyle(Color.appGood)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.trailing, size * 0.25)
+                    .padding(.trailing, height * 0.20)
             }
             Circle()
                 .fill(connection.tint)
-                .frame(width: size * 0.23, height: size * 0.23)
-                .padding(.top, size * 0.14)
+                .frame(width: height * 0.20, height: height * 0.20)
+                .padding(.top, height * 0.13)
         }
-        .frame(width: size, height: size * 26 / 24)
+        .frame(width: height * 20 / 26, height: height)
         .accessibilityHidden(true)
     }
 }

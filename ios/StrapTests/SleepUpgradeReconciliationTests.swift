@@ -837,6 +837,89 @@ extension SleepUpgradeReconciliationTests {
         )
     }
 
+    func testEmptyUpgradeRequiresSuccessfulCurrentSnapshotBeforeFinalization() {
+        let eligible = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: nil, days: [], samples: [], hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false, hasPendingLocalWork: false,
+            canonicalPublicationCurrent: true)
+        let interrupted = SleepUpgradeReconciliation.evaluateSettlement(
+            summary: nil, days: [], samples: [], hasUnsavedArchiveRecords: false,
+            hasIncompleteHistory: false, hasPendingLocalWork: false,
+            canonicalPublicationCurrent: false)
+        XCTAssertTrue(eligible.persistReconciledStamp)
+        XCTAssertFalse(SleepUpgradeReconciliation.canFinalizeSettlement(
+            snapshotSaved: false, initial: eligible, final: eligible))
+        XCTAssertFalse(SleepUpgradeReconciliation.canFinalizeSettlement(
+            snapshotSaved: true, initial: eligible, final: interrupted))
+        XCTAssertFalse(SleepUpgradeReconciliation.canFinalizeSettlement(
+            snapshotSaved: true, initial: interrupted, final: eligible))
+        XCTAssertTrue(SleepUpgradeReconciliation.canFinalizeSettlement(
+            snapshotSaved: true, initial: eligible, final: eligible))
+    }
+
+    func testMissingUncachedDaysHydrateAndUnchangedExtendedReadsAreReused() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strap-upgrade-missing-days-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = dir.appendingPathComponent("history.json")
+        let writer = HistoricalArchiveWriter(url: archive)
+        let tail = nightStart + 14 * 24 * 3600
+        let missing = tail - 6 * 24 * 3600
+        let outside = nightStart - 1
+        let seed = [makeSample(outside), makeSample(nightStart),
+                    makeSample(missing), makeSample(tail)]
+        let external = try HistoryDatabase(url: writer.databaseURL)
+        _ = try external.commitReportingProgress(seed, token: nil)
+        let recentDay = DayMetrics(dateKey: JournalStore.dayKey(
+            for: Date(timeIntervalSince1970: Double(tail))),
+            state: "sleep", restingHR: 54, lnRMSSD: 4, hrvWindowSeconds: 300,
+            sleepHours: 6, sleepStartUnix: tail - 6 * 3600,
+            sleepEndUnix: tail, strain: nil, steps: nil, sleepDurationReliable: true)
+        let window = SleepUpgradeReconciliation.hydrationWindowSeconds(
+            upgradePending: true, summary: nil, days: [recentDay], referenceUnix: tail)
+        XCTAssertEqual(window, SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
+
+        func hydrate(_ seconds: Int) throws -> [V18Sample] {
+            let done = expectation(description: "hydrate \(seconds)")
+            var outcome: Result<[V18Sample], Error>?
+            writer.mergeReportingProgress([], windowSeconds: seconds) { result in
+                outcome = result.map { $0.samples }
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+            return try XCTUnwrap(outcome).get()
+        }
+        XCTAssertEqual(try hydrate(window).map(\.unix), [nightStart, missing, tail])
+        XCTAssertEqual(writer.hydrationCount, 1)
+        XCTAssertEqual(try hydrate(window).map(\.unix), [nightStart, missing, tail])
+        XCTAssertEqual(writer.hydrationCount, 1, "Unchanged archive must not decode again")
+
+        // External raw replay invalidates the cache even if the tail is unchanged.
+        _ = try external.commitReportingProgress([makeSample(missing + 1)], token: nil)
+        XCTAssertEqual(try hydrate(window).map(\.unix), [nightStart, missing, missing + 1, tail])
+        XCTAssertEqual(writer.hydrationCount, 2)
+
+        // The writer's own commits do not change PRAGMA data_version.
+        let saved = expectation(description: "persist a newly arrived historical row")
+        writer.persistRecordsReportingProgress([makeSample(missing + 2)]) { result in
+            if case .failure(let error) = result { XCTFail("\(error)") }
+            saved.fulfill()
+        }
+        wait(for: [saved], timeout: 5)
+        XCTAssertEqual(try hydrate(window).map(\.unix),
+                       [nightStart, missing, missing + 1, missing + 2, tail])
+        XCTAssertEqual(writer.hydrationCount, 3)
+
+        writer.discardExtendedHydration()
+        let steady = SleepUpgradeReconciliation.hydrationWindowSeconds(
+            upgradePending: false, summary: nil, days: [recentDay], referenceUnix: tail)
+        XCTAssertEqual(steady, 72 * 3600)
+        XCTAssertEqual(try hydrate(steady).map(\.unix), [tail])
+        XCTAssertEqual(try external.samples(from: outside, through: tail).map(\.unix),
+                       [outside, nightStart, missing, missing + 1, missing + 2, tail])
+    }
+
     func testMultiDayHistoricalArchiveHydrationAndDayMetricsPersistenceBeyond72Hours() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("strap-multiday-upgrade-\(UUID().uuidString)", isDirectory: true)

@@ -2,10 +2,28 @@ import Foundation
 import CryptoKit
 import SQLite3
 import ZIPFoundation
+#if os(iOS) && !targetEnvironment(simulator)
+import os
+#endif
 
 /// Reads the installed container without opening the application's migrating writer.
 /// A SQLite online backup includes committed WAL rows without checkpointing the source.
 enum PersistenceDiagnostics {
+    enum Stage: Equatable {
+        case database(copied: Int32, total: Int32)
+        case collectingFiles
+        case packaging
+
+        var label: String {
+            switch self {
+            case let .database(copied, total) where total > 0:
+                return "Copying committed history · \(copied) of \(total) pages"
+            case .database: return "Copying committed history"
+            case .collectingFiles: return "Collecting diagnostic files"
+            case .packaging: return "Compressing archive"
+            }
+        }
+    }
     struct FileRecord: Codable {
         let path: String
         let bytes: Int
@@ -40,51 +58,195 @@ enum PersistenceDiagnostics {
         let persistedRecords: [RecordInventory]
         let missing: [String]
         let note: String
+        /// Optional privacy-preserving paired-band identity evidence. Older
+        /// archives have no such block and still decode (nil), so strict
+        /// restore validation and the Python verifier stay compatible.
+        let deviceIdentity: DeviceIdentityEvidence.Record?
     }
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
     }
+    // A manual export and a scheduled backup must never package simultaneously.
+    private static let exportLock = NSLock()
+    // Inventory is descriptive metadata, not the authoritative persisted bytes.
+    // Avoid a second large JSON object graph; the original bytes remain in the plist.
+    static let maximumInventoryJSONBytes = 8 * 1024 * 1024
+    // Advisory safety margin, not a device-independent iOS limit.
+    static let minimumExportHeadroom: UInt64 = 128 * 1024 * 1024
+
+    static func availableMemoryBytes() -> UInt64? {
+        #if os(iOS) && !targetEnvironment(simulator)
+        return UInt64(os_proc_available_memory())
+        #else
+        return nil // Simulator/macOS do not provide the iOS app jetsam budget.
+        #endif
+    }
+
+    static func requireMemoryHeadroom(_ available: UInt64?) throws {
+        guard let available else { return }
+        guard available >= minimumExportHeadroom else {
+            throw Failure(message: "Export stopped safely because available app memory is low. Retry after sync or analysis finishes. Original data is unchanged.")
+        }
+    }
+
+    /// Bounded, private breadcrumbs: no health records, filenames, hardware IDs or error strings.
+    /// A running marker after relaunch is evidence of interruption, not proof of a crash.
+    struct ExportCheckpoint: Codable {
+        let operation: String
+        let build: String
+        let startedAt: Date
+        var updatedAt: Date
+        var stage: String
+        var outcome: String
+        var sampledFootprintBytes: UInt64?
+        var peakSampledFootprintBytes: UInt64?
+        // Optional for backward compatibility with earlier checkpoint JSON.
+        var availableMemoryBytes: UInt64? = nil
+        var processedFiles: Int
+    }
+
+    private static let checkpointName = "last-export-operation.json"
+    private static let interruptedName = "previous-interrupted-export.json"
+
+    private final class ExportJournal {
+        let url: URL
+        var state: ExportCheckpoint
+        var lastSampleUptime: TimeInterval = -Double.infinity
+
+        init(support: URL, fullBackup: Bool) {
+            let fm = FileManager.default
+            let checkpointURL = support.appendingPathComponent(PersistenceDiagnostics.checkpointName)
+            url = checkpointURL
+            if let size = try? checkpointURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size <= 16_384, let bytes = try? Data(contentsOf: checkpointURL),
+               let previous = try? JSONDecoder().decode(ExportCheckpoint.self, from: bytes),
+               previous.outcome == "running" {
+                try? bytes.write(to: support.appendingPathComponent(PersistenceDiagnostics.interruptedName), options: .atomic)
+            }
+            let now = Date()
+            state = ExportCheckpoint(operation: fullBackup ? "backup" : "diagnostics",
+                build: BuildInfo.revision, startedAt: now, updatedAt: now,
+                stage: "starting", outcome: "running", sampledFootprintBytes: nil,
+                peakSampledFootprintBytes: nil, processedFiles: 0)
+            try? fm.createDirectory(at: support, withIntermediateDirectories: true)
+            update("starting", force: true)
+        }
+
+        func update(_ stage: String, files: Int? = nil, force: Bool = false) {
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if let files { state.processedFiles = files }
+            guard force || stage != state.stage || uptime - lastSampleUptime >= 2 else { return }
+            lastSampleUptime = uptime
+            state.stage = stage
+            state.updatedAt = Date()
+            state.availableMemoryBytes = PersistenceDiagnostics.availableMemoryBytes()
+            if let sample = HistoryProcessResources.read() {
+                state.sampledFootprintBytes = sample.footprintBytes
+                state.peakSampledFootprintBytes = max(state.peakSampledFootprintBytes ?? 0, sample.footprintBytes)
+            }
+            if let bytes = try? JSONEncoder().encode(state) { try? bytes.write(to: url, options: .atomic) }
+        }
+
+        func finish(_ outcome: String) {
+            state.outcome = outcome
+            update(state.stage, force: true)
+        }
+    }
+
+    /// Snapshot only small operation records; never starts a database or capture export.
+    static func exportOperationReport(support: URL, destinationDirectory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        var records: [String: ExportCheckpoint] = [:]
+        for (label, name) in [("latest", checkpointName), ("previousInterrupted", interruptedName)] {
+            let url = support.appendingPathComponent(name)
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size <= 16_384, let data = try? Data(contentsOf: url),
+                  let record = try? JSONDecoder().decode(ExportCheckpoint.self, from: data) else { continue }
+            records[label] = record
+        }
+        let output = destinationDirectory.appendingPathComponent("STRAP-export-operation-" + UUID().uuidString + ".json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(records).write(to: output, options: .atomic)
+        return output
+    }
+
+    static func deferredInventory(key: String) -> RecordInventory {
+        RecordInventory(key: key, decoding: "JSON inventory deferred (size limit); original bytes preserved",
+            counts: [:], oldestUnix: nil, latestUnix: nil, sleepAlgorithmVersions: [])
+    }
+
     static func inventory(_ values: [String: Any]) -> [RecordInventory] {
         values.keys.sorted().compactMap { key in
-            guard var decoded = values[key] else { return nil }
-            var status = "property list"
-            if let data = decoded as? Data {
-                if let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
-                    decoded = json; status = "JSON decoded"
-                } else { status = "undecodable JSON; original bytes preserved" }
-            }
-            var counts: [String: Int] = [:]
-            var starts: [Int] = [], ends: [Int] = [], versions: [Int] = []
-            func inspect(_ object: [String: Any]) {
-                if let start = object["startUnix"] as? Int ?? object["firstUnix"] as? Int ?? object["unix"] as? Int { starts.append(start) }
-                if let end = object["endUnix"] as? Int ?? object["lastUnix"] as? Int ?? object["unix"] as? Int { ends.append(end) }
-            }
-            if let rows = decoded as? [[String: Any]] {
-                counts["records"] = rows.count
-                rows.forEach(inspect)
-            } else if let object = decoded as? [String: Any] {
-                counts["entries"] = object.count
-                inspect(object)
-                for field in ["sleepSessions", "sleepPeriods", "activities"] {
-                    if let rows = object[field] as? [[String: Any]] {
-                        counts[field] = rows.count
-                        if field == "sleepSessions" { versions = rows.compactMap { $0["version"] as? Int } }
+            autoreleasepool { () -> RecordInventory? in
+                guard var decoded = values[key] else { return nil }
+                var status = "property list"
+                if let data = decoded as? Data {
+                    guard data.count <= maximumInventoryJSONBytes else { return deferredInventory(key: key) }
+                    if let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                        decoded = json; status = "JSON decoded"
+                    } else { status = "undecodable JSON; original bytes preserved" }
+                }
+                var counts: [String: Int] = [:]
+                var oldest: Int?, latest: Int?
+                var versions = Set<Int>()
+                func inspect(_ object: [String: Any]) {
+                    if let start = object["startUnix"] as? Int ?? object["firstUnix"] as? Int ?? object["unix"] as? Int { oldest = min(oldest ?? start, start) }
+                    if let end = object["endUnix"] as? Int ?? object["lastUnix"] as? Int ?? object["unix"] as? Int { latest = max(latest ?? end, end) }
+                }
+                if let rows = decoded as? [[String: Any]] {
+                    counts["records"] = rows.count
+                    rows.forEach(inspect)
+                } else if let object = decoded as? [String: Any] {
+                    counts["entries"] = object.count
+                    inspect(object)
+                    for field in ["sleepSessions", "sleepPeriods", "activities"] {
+                        if let rows = object[field] as? [[String: Any]] {
+                            counts[field] = rows.count
+                            if field == "sleepSessions" {
+                                for row in rows { if let version = row["version"] as? Int { versions.insert(version) } }
+                            }
+                        }
                     }
                 }
+                return RecordInventory(key: key, decoding: status, counts: counts,
+                    oldestUnix: oldest, latestUnix: latest, sleepAlgorithmVersions: versions.sorted())
             }
-            return RecordInventory(key: key, decoding: status, counts: counts,
-                oldestUnix: starts.min(), latestUnix: ends.max(), sleepAlgorithmVersions: Array(Set(versions)).sorted())
         }
     }
 
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
+
+    static func fileRecord(_ url: URL, relativePath: String, cancellation: Progress? = nil) throws -> FileRecord {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        var size = 0
+        while true {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            let count = try autoreleasepool { () -> Int in
+                guard let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty else { return 0 }
+                hash.update(data: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+            size += count
+        }
+        return FileRecord(path: relativePath, bytes: size,
+                          sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+    }
     // Explicit data keys only: never export arbitrary strap.* tokens/credentials.
-    static func permittedKey(_ key: String) -> Bool {
+    // `strap.capture.sourceMap.v1` and `strap.capture.sourceOrder.v1` map local
+    // capture filenames to raw `CBPeripheral` UUID strings and are intentionally
+    // excluded so diagnostic plists/manifests never leak device identifiers;
+    // verified capture ownership travels privately inside `history.sqlite`
+    // (`capture_inventory`) during full-backup restore.
+    private static var permittedKeys: Set<String> {
         let exact: Set<String> = [
-            "strap.days.v1", "strap.capture.summary.v1", "strap.sleep.analysis.v1",
+            "strap.days.v1", "strap.capture.summary.v1", "strap.sleep.analysis.v1", BandMetricsStorage.estimateKey,
             "strap.live.rr.samples.v1", "strap.history.retained.count.v1", "strap.history.lastComplete.v1",
             SleepCorrectionStore.defaultsKey, "strap.settings.v1", "strap.activities.v1", "strap.journal.entries.v1",
             "strap.live.sessions.v1", "strap.detected.activities.v1",
@@ -100,12 +262,101 @@ enum PersistenceDiagnostics {
             "strap.lowBatteryNoticeEnabled", "strap.recoveryRecapNoticeEnabled",
             "strap.workoutSavedNoticeEnabled"
         ]
-        return exact.contains(key) || ["physiological_cycles", "sleeps", "workouts", "journal_entries"].contains { key == "strap.whoop.import." + $0 + ".v1" }
+        return exact.union(["physiological_cycles", "sleeps", "workouts", "journal_entries"].map { "strap.whoop.import." + $0 + ".v1" })
+    }
+
+    static func permittedKey(_ key: String) -> Bool { permittedKeys.contains(key) }
+
+    /// Lazy, allowlist-scoped view of the preferences to export. Unlike a
+    /// dictionary it holds no values: each is loaded, written and released one
+    /// at a time. It never calls `dictionaryRepresentation()`, so unrelated
+    /// defaults (including other large blobs) are never copied.
+    struct PreferenceSource {
+        let keys: [String]
+        let load: (String) throws -> Any?
+        /// Keys that must contribute nothing, including identity evidence.
+        var excluded: Set<String> = []
+
+        static func defaults(_ defaults: UserDefaults = .standard, excluding: Set<String> = []) -> PreferenceSource {
+            let keys = PersistenceDiagnostics.permittedKeys
+                .union([DeviceIdentityEvidence.preferredBandIDKey]).subtracting(excluding).sorted()
+            return PreferenceSource(keys: keys, load: { key in
+                guard !excluding.contains(key) else { return nil }
+                try PersistenceDiagnostics.requireMemoryHeadroom(PersistenceDiagnostics.availableMemoryBytes())
+                return defaults.object(forKey: key)
+            }, excluded: excluding)
+        }
+
+        static func dictionary(_ values: [String: Any]) -> PreferenceSource {
+            PreferenceSource(keys: values.keys.sorted(), load: { values[$0] })
+        }
+    }
+
+    /// Identifiers withheld from anonymized diagnostics. These are the keys the
+    /// app really stores (`BandLink.Keys.preferredBandID` and `.cachedSerial`);
+    /// the earlier literals did not match them, so nothing was excluded.
+    static let anonymizedExclusions: Set<String> = [
+        DeviceIdentityEvidence.preferredBandIDKey, "strap.band.cached_serial_number"
+    ]
+
+    /// Capture only the allowlisted records and the identity hash input.
+    /// Materializes every value at once; exports use `PreferenceSource.defaults`.
+    static func capturePreferences(_ defaults: UserDefaults = .standard) throws -> [String: Any] {
+        var values: [String: Any] = [:]
+        for key in permittedKeys.union([DeviceIdentityEvidence.preferredBandIDKey]) {
+            try requireMemoryHeadroom(availableMemoryBytes())
+            autoreleasepool {
+                if let value = defaults.object(forKey: key) { values[key] = value }
+            }
+        }
+        return values
     }
 
     static func write(support: URL, documents: URL, preferences: [String: Any],
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
-                      fullBackup: Bool = false) throws -> URL {
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard,
+                      cancellation: Progress? = nil,
+                      report: (Stage) -> Void = { _ in }) throws -> URL {
+        try write(support: support, documents: documents, preferencesProvider: { preferences },
+                  destinationDirectory: destinationDirectory, fullBackup: fullBackup,
+                  defaults: defaults, cancellation: cancellation, report: report)
+    }
+
+    /// Dictionary-returning provider kept for existing callers and fixtures.
+    static func write(support: URL, documents: URL, preferencesProvider: () throws -> [String: Any],
+                      destinationDirectory: URL = FileManager.default.temporaryDirectory,
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard,
+                      cancellation: Progress? = nil,
+                      report: (Stage) -> Void = { _ in },
+                      packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
+        try write(support: support, documents: documents,
+                  preferenceSource: { .dictionary(try preferencesProvider()) },
+                  destinationDirectory: destinationDirectory, fullBackup: fullBackup,
+                  defaults: defaults, cancellation: cancellation, report: report, packager: packager)
+    }
+
+    /// Acquire the export lease before creating any large preference snapshot.
+    /// Call from a background worker. Preferences are streamed key by key into
+    /// the plist; no full dictionary or serialized buffer is ever built.
+    static func write(support: URL, documents: URL, preferenceSource: () throws -> PreferenceSource,
+                      destinationDirectory: URL = FileManager.default.temporaryDirectory,
+                      fullBackup: Bool = false,
+                      defaults: UserDefaults = .standard,
+                      cancellation: Progress? = nil,
+                      report: (Stage) -> Void = { _ in },
+                      packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
+        func checkCancellation() throws {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            try requireMemoryHeadroom(availableMemoryBytes())
+        }
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
+        defer { exportLock.unlock() }
+        let journal = ExportJournal(support: support, fullBackup: fullBackup)
+        var outcome = "failed"
+        defer { journal.finish(cancellation?.isCancelled == true && outcome != "completed" ? "cancelled" : outcome) }
         let fm = FileManager.default
         let folder = destinationDirectory.appendingPathComponent("STRAP-\(fullBackup ? "backup" : "diagnostics")-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -113,41 +364,68 @@ enum PersistenceDiagnostics {
         var files: [FileRecord] = []
         var missing: [String] = []
         func record(_ relative: String) throws {
-            let bytes = try Data(contentsOf: folder.appendingPathComponent(relative), options: .mappedIfSafe)
-            files.append(FileRecord(path: relative, bytes: bytes.count, sha256: digest(bytes)))
+            try autoreleasepool {
+                files.append(try fileRecord(folder.appendingPathComponent(relative),
+                                            relativePath: relative, cancellation: cancellation))
+            }
+            if journal.state.stage == "collectingFiles" { journal.update("collectingFiles", files: files.count) }
         }
-        let safe = preferences.filter { permittedKey($0.key) }
-        let plist = try PropertyListSerialization.data(fromPropertyList: safe, format: .binary, options: 0)
-        try plist.write(to: folder.appendingPathComponent("persisted-records.plist"), options: .atomic)
+        journal.update("preferences", force: true)
+        try checkCancellation()
+        // Stream preferences straight into the plist: one value in memory at a
+        // time, plus compact inventory and identity evidence for later phases.
+        let preferenceEvidence = try writePreferenceSnapshot(
+            source: try preferenceSource(), support: support,
+            to: folder.appendingPathComponent("persisted-records.plist"),
+            defaults: defaults, checkCancellation: checkCancellation)
+        try checkCancellation()
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
         var database: DatabaseRecord?
+        var checkpoint: DeviceIdentityEvidence.CheckpointIdentity?
         if fm.fileExists(atPath: databaseURL.path) {
-            database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"))
+            journal.update("database", force: true)
+            report(.database(copied: 0, total: 0))
+            database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"),
+                                    cancellation: cancellation) { stage in
+                journal.update("database")
+                report(stage)
+            }
+            try checkCancellation()
+            // Read checkpoint identity from the standalone copy, never the live file.
+            checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
-            // Inventory sidecars, but do not copy live WAL/SHM independently: they
-            // can change between reads. The online snapshot is the coherent copy.
+            // Record live database files by stat() only. They are never opened:
+            // closing any extra descriptor on a live SQLite file in this process
+            // can release the app connections' POSIX locks, and WAL/SHM change
+            // between reads. The online snapshot is the coherent copy.
             for suffix in ["", "-wal", "-shm"] {
                 let url = URL(fileURLWithPath: databaseURL.path + suffix)
                 if fm.fileExists(atPath: url.path) {
-                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
-                    files.append(FileRecord(path: "source-inventory/" + url.lastPathComponent,
-                                            bytes: data.count, sha256: digest(data)))
+                    files.append(observedRecord(url, relativePath: "source-inventory/" + url.lastPathComponent))
                 } else { missing.append(url.lastPathComponent) }
             }
         } else { missing.append(databaseURL.lastPathComponent) }
+        journal.update("collectingFiles", force: true)
+        report(.collectingFiles)
+        try checkCancellation()
         let legacy = support.appendingPathComponent("strap-history-v18.json")
         if fm.fileExists(atPath: legacy.path) {
             try fm.copyItem(at: legacy, to: folder.appendingPathComponent(legacy.lastPathComponent))
             try record(legacy.lastPathComponent)
         } else { missing.append(legacy.lastPathComponent) }
         let captures = documents.appendingPathComponent("captures", isDirectory: true)
+        let resolvedCaptures = captures.resolvingSymlinksInPath().path
+        let capturesPrefix = resolvedCaptures.hasSuffix("/") ? resolvedCaptures : resolvedCaptures + "/"
         if let entries = fm.enumerator(at: captures, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
             for case let url as URL in entries {
+                try checkCancellation()
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
-                      ["bin", "json", "raw", "jsonl"].contains(url.pathExtension.lowercased()) else { continue }
-                let relative = "captures/" + String(url.path.dropFirst(captures.path.count + 1))
+                      ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) else { continue }
+                let resolvedURL = url.resolvingSymlinksInPath().path
+                guard resolvedURL.hasPrefix(capturesPrefix) else { continue }
+                let relative = "captures/" + String(resolvedURL.dropFirst(capturesPrefix.count))
                 let target = folder.appendingPathComponent(relative)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.copyItem(at: url, to: target)
@@ -165,6 +443,7 @@ enum PersistenceDiagnostics {
             let shadow = WorkoutCalorieShadowCapture.directory(support: support)
             if let entries = try? fm.contentsOfDirectory(at: shadow, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) {
                 for url in entries where url.pathExtension == "json" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+                    try checkCancellation()
                     let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
                     guard values.isRegularFile == true, values.isSymbolicLink != true,
                           let size = values.fileSize, size <= 32_000_000 else { continue }
@@ -183,35 +462,138 @@ enum PersistenceDiagnostics {
                 try record("sleep-recovery/" + url.lastPathComponent)
             }
         }
+        journal.update("manifest", files: files.count, force: true)
+        try checkCancellation()
+        // Optional identity evidence for the upgrade verifier. Contains only a
+        // salted SHA-256 of the paired-band identifier, never the raw value.
+        let deviceIdentity = DeviceIdentityEvidence.make(
+            identifier: preferenceEvidence.identifier,
+            checkpoint: checkpoint)
+        let inventoryRecords = preferenceEvidence.records
+        try checkCancellation()
         let manifest = Manifest(formatVersion: 1, purpose: fullBackup ? "strap-backup" : "diagnostics", createdAt: Date(),
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
-            files: files.sorted { $0.path < $1.path }, persistedRecords: inventory(safe), missing: missing,
-            note: "Versioned persisted-record snapshot; health data is private. Source sidecar checksums are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.")
+            files: files.sorted { $0.path < $1.path }, persistedRecords: inventoryRecords, missing: missing,
+            note: "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
+            deviceIdentity: deviceIdentity)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(manifest).write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
+        // Automatic backups store the staged tree incrementally instead of zipping it.
+        if let packager {
+            try checkCancellation()
+            journal.update("packaging", files: 0, force: true)
+            report(.packaging)
+            let published = try packager(folder, manifest)
+            outcome = "completed"
+            return published
+        }
         let destination = destinationDirectory.appendingPathComponent(folder.lastPathComponent + ".zip")
         do {
+            try checkCancellation()
+            journal.update("packaging", files: 0, force: true)
+            report(.packaging)
             // Package only checksum-manifest entries. Platform-generated SQLite
             // sidecars or filesystem metadata must not leak into the ZIP and
             // produce a backup its own strict restore preflight cannot accept.
             let archive = try Archive(url: destination, accessMode: .create)
+            var packaged = 0
             for file in manifest.files where !file.path.hasPrefix("source-inventory/") {
-                try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate)
+                try checkCancellation()
+                try autoreleasepool {
+                    try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
+                                         progress: cancellation)
+                }
+                packaged += 1
+                journal.update("packaging", files: packaged)
             }
-            try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate)
+            try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate,
+                                 progress: cancellation)
+            try checkCancellation()
+            outcome = "completed"
             return destination
         } catch { try? fm.removeItem(at: destination); throw error }
     }
 
-    static func snapshot(_ source: URL, to destination: URL) throws -> DatabaseRecord {
+    /// Placeholder digest for live files that are deliberately not read. Restore
+    /// and the upgrade verifier skip `source-inventory/` entries.
+    static let unreadLiveFileDigest = "not-read:live-sqlite-file"
+
+    /// Size-only observation of a live SQLite file; performs no open or read.
+    static func observedRecord(_ url: URL, relativePath: String) -> FileRecord {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return FileRecord(path: relativePath, bytes: size, sha256: unreadLiveFileDigest)
+    }
+
+    /// Streams the allowlisted preferences into `url` as an XML property list.
+    /// SQLite-held metrics payloads replace their legacy defaults keys (same
+    /// rule as before) and are copied with incremental blob reads.
+    static func writePreferenceSnapshot(source: PreferenceSource, support: URL, to url: URL,
+                                        defaults: UserDefaults,
+                                        checkCancellation: () throws -> Void) throws -> (identifier: String?, records: [RecordInventory]) {
+        try BandMetricsStorage.withRawPreferenceSnapshot(support: support) {
+            (stored: BandMetricsStorage.RawPreferenceSnapshot?) throws -> (identifier: String?, records: [RecordInventory]) in
+            let storedKeys = Set(stored?.keys ?? [])
+            var keys = Set(source.keys)
+            if stored != nil { keys.subtract(BandMetricsStorage.legacyKeys) }
+            keys.formUnion(storedKeys)
+            let writer = try StreamingPreferencePlistWriter(url: url)
+            var finished = false
+            defer { if !finished { writer.abandon() } }
+            var records: [RecordInventory] = []
+            for key in keys.sorted() where permittedKey(key) {
+                try checkCancellation()
+                try autoreleasepool {
+                    if let stored, storedKeys.contains(key) {
+                        let size = stored.byteCount(of: key) ?? 0
+                        try writer.beginData(key: key)
+                        try stored.forEachChunk(of: key) { piece in
+                            try checkCancellation()
+                            try writer.append(piece)
+                        }
+                        try writer.endData()
+                        if size > maximumInventoryJSONBytes {
+                            records.append(deferredInventory(key: key))
+                        } else {
+                            let bytes = try stored.data(of: key)
+                            records += inventory([key: bytes])
+                        }
+                    } else if let value = try source.load(key) {
+                        try writer.write(key: key, value: value)
+                        records += inventory([key: value])
+                    }
+                }
+            }
+            try writer.finish()
+            finished = true
+            // An anonymized export carries no paired-band identity evidence, and
+            // must not fall back to reading it from defaults either.
+            if source.excluded.contains(DeviceIdentityEvidence.preferredBandIDKey) { return (nil, records) }
+            let preferred = try source.load(DeviceIdentityEvidence.preferredBandIDKey)
+            let identifier = DeviceIdentityEvidence.preferredBandID(
+                preferences: preferred.map { [DeviceIdentityEvidence.preferredBandIDKey: $0] } ?? [:],
+                defaults: defaults)
+            return (identifier, records)
+        }
+    }
+
+    static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
+                         report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
         var input: OpaquePointer?, output: OpaquePointer?
         guard sqlite3_open_v2(source.path, &input, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             sqlite3_close(input); throw Failure(message: "Cannot read retained SQLite history; original files preserved.")
         }
         defer { sqlite3_close(input) }
+        sqlite3_busy_timeout(input, 5000)
+        // Pin one WAL read snapshot for the whole copy. Writers keep committing
+        // to the WAL meanwhile, yet the backup neither restarts nor mixes pages
+        // from different commits. The deferred ROLLBACK below runs before close.
+        guard sqlite3_exec(input, "BEGIN; SELECT COUNT(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK else {
+            throw Failure(message: "History is busy; retry diagnostics after sync finishes.")
+        }
+        defer { sqlite3_exec(input, "ROLLBACK", nil, nil, nil) }
         guard sqlite3_open_v2(destination.path, &output, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
             sqlite3_close(output); throw Failure(message: "Cannot create diagnostic snapshot.")
         }
@@ -219,8 +601,28 @@ enum PersistenceDiagnostics {
         guard let backup = sqlite3_backup_init(output, "main", input, "main") else {
             throw Failure(message: "Cannot initialize read-only history snapshot.")
         }
-        let status = sqlite3_backup_step(backup, -1)
+        var status = SQLITE_OK
+        var bestRemaining = Int32.max
+        var lastReportedRemaining = Int32.max
+        var lastProgress = ProcessInfo.processInfo.systemUptime
+        while status == SQLITE_OK || status == SQLITE_BUSY || status == SQLITE_LOCKED {
+            if cancellation?.isCancelled == true { break }
+            status = sqlite3_backup_step(backup, 512)
+            let remaining = sqlite3_backup_remaining(backup)
+            let total = sqlite3_backup_pagecount(backup)
+            if total > 0 && remaining < bestRemaining {
+                bestRemaining = remaining
+                lastProgress = ProcessInfo.processInfo.systemUptime
+                if remaining == 0 || lastReportedRemaining - remaining >= max(1, total / 100) {
+                    report(.database(copied: total - remaining, total: total))
+                    lastReportedRemaining = remaining
+                }
+            }
+            if ProcessInfo.processInfo.systemUptime - lastProgress > 10 { break }
+            if status == SQLITE_BUSY || status == SQLITE_LOCKED { Thread.sleep(forTimeInterval: 0.05) }
+        }
         let finished = sqlite3_backup_finish(backup)
+        if cancellation?.isCancelled == true { throw CancellationError() }
         guard status == SQLITE_DONE, finished == SQLITE_OK else {
             throw Failure(message: "History changed or is busy; retry diagnostics after sync finishes.")
         }
@@ -230,6 +632,13 @@ enum PersistenceDiagnostics {
         guard sqlite3_exec(output, "PRAGMA journal_mode=DELETE", nil, nil, nil) == SQLITE_OK else {
             throw Failure(message: "Cannot finalize portable diagnostic snapshot.")
         }
+        if let cancellation {
+            sqlite3_progress_handler(output, 4096, { context in
+                guard let context else { return 0 }
+                return Unmanaged<Progress>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
+            }, Unmanaged.passUnretained(cancellation).toOpaque())
+        }
+        defer { sqlite3_progress_handler(output, 0, nil, nil) }
         func query(_ sql: String) throws -> [[String?]] {
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(output, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -240,25 +649,30 @@ enum PersistenceDiagnostics {
             while true {
                 let result = sqlite3_step(statement)
                 if result == SQLITE_DONE { return rows }
+                if result == SQLITE_INTERRUPT, cancellation?.isCancelled == true { throw CancellationError() }
                 guard result == SQLITE_ROW else { throw Failure(message: "Cannot inspect history rows.") }
                 rows.append((0..<sqlite3_column_count(statement)).map { column in
                     sqlite3_column_text(statement, column).map { String(cString: $0) }
                 })
             }
         }
-        let schema = try query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
-            .compactMap { $0.first ?? nil }
-        let bounds = try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM history_sample").first ?? [nil, nil, nil]
-        let hasRR = !(try query("SELECT name FROM sqlite_master WHERE type='table' AND name='live_rr_record'")).isEmpty
-        let rr = hasRR
-            ? (try query("SELECT COUNT(*), MIN(unix), MAX(unix) FROM live_rr_record").first ?? [nil, nil, nil])
-            : [nil, nil, nil]
-        func col(_ row: [String?], _ index: Int) -> String? {
-            row.indices.contains(index) ? row[index] : nil
+        let schema = try query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name").compactMap { $0[0] }
+        // Separate COUNT from the bound lookups so SQLite can use the integer
+        // B-tree endpoints rather than aggregating across every payload row.
+        func bounds(_ table: String) throws -> [String?] {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            return try query("""
+                SELECT (SELECT COUNT(*) FROM \(table)),
+                    (SELECT MIN(unix) FROM \(table)),
+                    (SELECT MAX(unix) FROM \(table))
+                """)[0]
         }
-        return DatabaseRecord(schema: schema, rows: Int64(col(bounds, 0) ?? "0") ?? 0,
-            oldestUnix: col(bounds, 1).flatMap(Int64.init), latestUnix: col(bounds, 2).flatMap(Int64.init),
-            liveRRRecords: col(rr, 0).flatMap(Int64.init), liveRROldestUnix: col(rr, 1).flatMap(Int64.init),
-            liveRRLatestUnix: col(rr, 2).flatMap(Int64.init))
+        let history = try bounds("history_sample")
+        let hasRR = !(try query("SELECT name FROM sqlite_master WHERE type='table' AND name='live_rr_record'")).isEmpty
+        let rr = hasRR ? try bounds("live_rr_record") : [nil, nil, nil]
+        return DatabaseRecord(schema: schema, rows: Int64(history[0] ?? "0") ?? 0,
+            oldestUnix: history[1].flatMap(Int64.init), latestUnix: history[2].flatMap(Int64.init),
+            liveRRRecords: rr[0].flatMap(Int64.init), liveRROldestUnix: rr[1].flatMap(Int64.init),
+            liveRRLatestUnix: rr[2].flatMap(Int64.init))
     }
 }

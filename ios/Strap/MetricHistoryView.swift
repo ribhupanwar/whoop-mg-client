@@ -45,7 +45,7 @@ struct MetricHistoryView: View {
             return MetricPreviewTimeline.make(ending: ending, count: window,
                 referenceToday: StrapPreviewClock.now(isPreview: true))
         }
-        return store.applyingLatestNight(to: MetricTimeline.make(
+        return store.applyingLatestNight(to: MetricTimelineMemoizer.shared.timeline(
             days: store.band.days,
             live: store.liveActivities,
             manual: store.manualActivities,
@@ -182,6 +182,14 @@ struct MetricHistoryView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Text("TREND VIEW").font(StrapTypography.body(12, weight: .bold)).tracking(1)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    MetricComparisonView(points: points, initialMetric: selectedMetric)
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .accessibilityLabel("Compare metrics and days")
+                }
             }
         }
         .sheet(isPresented: $showLogger) { ActivityLoggerView() }

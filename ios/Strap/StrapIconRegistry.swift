@@ -30,6 +30,8 @@ enum StrapIcon {
 
     // MARK: - Sleep & Sleep Stages
     enum Sleep {
+        static let bedtime = "sleep.bedtime"
+        static let bandAlarm = "sleep.bandAlarm"
         static let sleep = "moon.fill"
         static let nap = "moon.zzz.fill"
         static let awake = "sun.max.fill"

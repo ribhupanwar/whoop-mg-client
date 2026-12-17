@@ -14,20 +14,26 @@ struct HomeRefreshReveal {
     }
 }
 
-/// A simple independently drawn W, fitted to its own frame including its stroke.
-/// The glyph is never trimmed or clipped by the pull-to-refresh progress.
+/// An independently drawn segmented W monogram, with intentional internal
+/// negative-space breaks. No stroke is clipped or trimmed during reveal.
 struct HomeRefreshMonogram: Shape {
     var strokeWidth: CGFloat = HomeRefreshConstants.glyphStrokeWidth
 
     func path(in rect: CGRect) -> Path {
         let inset = min(max(0, strokeWidth / 2), min(rect.width, rect.height) / 2)
         let bounds = rect.insetBy(dx: inset, dy: inset)
+        guard bounds.width > 0, bounds.height > 0 else { return Path() }
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: bounds.minX + bounds.width * x, y: bounds.minY + bounds.height * y)
+        }
         var path = Path()
-        path.move(to: CGPoint(x: bounds.minX, y: bounds.minY))
-        path.addLine(to: CGPoint(x: bounds.minX + bounds.width * 0.25, y: bounds.maxY))
-        path.addLine(to: CGPoint(x: bounds.midX, y: bounds.minY + bounds.height * 0.26))
-        path.addLine(to: CGPoint(x: bounds.minX + bounds.width * 0.75, y: bounds.maxY))
-        path.addLine(to: CGPoint(x: bounds.maxX, y: bounds.minY))
+        path.move(to: point(0, 0))
+        path.addLine(to: point(0.25, 1))
+        path.move(to: point(0.39, 0.70))
+        path.addLine(to: point(0.51, 0.22))
+        path.addLine(to: point(0.75, 1))
+        path.move(to: point(0.88, 0.66))
+        path.addLine(to: point(1, 0))
         return path
     }
 }

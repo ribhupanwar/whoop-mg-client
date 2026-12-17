@@ -1,6 +1,49 @@
 import BackgroundTasks
 import Foundation
 
+/// Single-execution completion gate guaranteeing `BGTask.setTaskCompleted`
+/// runs at most once even if expiration and async persistence callbacks race.
+final class BackgroundSyncCompletionGate {
+    private let lock = NSLock()
+    private var finished = false
+    private let completion: (Bool) -> Void
+
+    init(completion: @escaping (Bool) -> Void) {
+        self.completion = completion
+    }
+
+    @discardableResult
+    func finish(_ success: Bool) -> Bool {
+        lock.lock()
+        let shouldFinish = !finished
+        finished = true
+        lock.unlock()
+        if shouldFinish {
+            completion(success)
+        }
+        return shouldFinish
+    }
+}
+
+/// Budget checks for non-BGProcessingTask history drains. A positive infinite
+/// value is an unlimited budget; unknown/NaN budgets fail closed.
+enum BackgroundHistoryBudgetPolicy {
+    static let minimumStartTimeRemaining: TimeInterval = 15
+    static let abortTimeRemainingThreshold: TimeInterval = 5
+
+    static func canStartHistoryDrain(isForeground: Bool, hasActiveBGProcessingTask: Bool,
+                                     backgroundTimeRemaining: TimeInterval) -> Bool {
+        if isForeground || hasActiveBGProcessingTask { return true }
+        return backgroundTimeRemaining >= minimumStartTimeRemaining
+    }
+
+    static func shouldAbortActiveDrain(isForeground: Bool, hasActiveBGProcessingTask: Bool,
+                                       backgroundTimeRemaining: TimeInterval) -> Bool {
+        if isForeground || hasActiveBGProcessingTask { return false }
+        return backgroundTimeRemaining.isNaN || backgroundTimeRemaining <= abortTimeRemainingThreshold
+    }
+}
+
 /// Opportunistic BGProcessingTask scheduler for background BLE history sync.
 /// iOS decides when to grant background execution; force-quit apps are not woken.
 final class BackgroundSyncScheduler {
@@ -11,8 +54,12 @@ final class BackgroundSyncScheduler {
     private var registrationAccepted: Bool?
     private let lock = NSLock()
     private var syncHandler: ((@escaping (Bool) -> Void) -> Void)?
+    private var expirationHook: (() -> Void)?
+    private var eligibleProvider: (() -> Bool)?
+    private var activeSessionID: UUID?
     private var _lastScheduledAt: Date?
     private var _lastExecutedAt: Date?
+    private var _lastExpirationAt: Date?
     private var _lastSubmitErrorDescription: String?
     private var _lastSubmitErrorKey: String?
     private var _lastSubmitFailedAt: Date?
@@ -25,6 +72,11 @@ final class BackgroundSyncScheduler {
     var lastExecutedAt: Date? {
         lock.lock(); defer { lock.unlock() }
         return _lastExecutedAt
+    }
+
+    var lastExpirationAt: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return _lastExpirationAt
     }
 
     var lastSubmitErrorDescription: String? {
@@ -44,9 +96,15 @@ final class BackgroundSyncScheduler {
 
     private init() {}
 
-    func setSyncHandler(_ handler: @escaping (@escaping (Bool) -> Void) -> Void) {
+    func setSyncHandler(
+        isEligible: (() -> Bool)? = nil,
+        onExpiration: (() -> Void)? = nil,
+        _ handler: @escaping (@escaping (Bool) -> Void) -> Void
+    ) {
         lock.lock()
         syncHandler = handler
+        expirationHook = onExpiration
+        eligibleProvider = isEligible
         lock.unlock()
     }
 
@@ -68,7 +126,9 @@ final class BackgroundSyncScheduler {
         registrationAccepted = accepted
         lock.unlock()
         if !accepted {
-            BLEDiagnosticLog.shared.log("bgSyncRegister rejected identifier=\(Self.taskIdentifier)")
+            let configuredIdentifiers = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String] ?? []
+            let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+            BLEDiagnosticLog.shared.log("bgSyncRegister rejected identifier=\(Self.taskIdentifier) permitted=\(configuredIdentifiers.contains(Self.taskIdentifier)) processing=\(modes.contains("processing"))")
         }
     }
 
@@ -83,63 +143,123 @@ final class BackgroundSyncScheduler {
     func scheduleIfPermitted(
         isPaired: Bool,
         now: Date = Date(),
-        submitter: (BGTaskRequest) throws -> Void = { try BGTaskScheduler.shared.submit($0) }
+        submitter: ((BGTaskRequest) throws -> Void)? = nil
     ) {
         guard isPaired else { return }
-        do {
-            try submitter(makeRequest())
-            lock.lock()
-            _lastScheduledAt = now
-            _lastSubmitErrorDescription = nil
-            _lastSubmitErrorKey = nil
-            lock.unlock()
-        } catch {
-            let nsError = error as NSError
-            let errorKey = "\(nsError.domain):\(nsError.code)"
-            let description = "\(errorKey) \(error.localizedDescription)"
-            var shouldLog = false
-            lock.lock()
-            if _lastSubmitErrorKey != errorKey {
-                _lastSubmitErrorKey = errorKey
-                shouldLog = true
+        if let submitter {
+            do {
+                try submitter(makeRequest())
+                lock.lock()
+                _lastScheduledAt = now
+                _lastSubmitErrorDescription = nil
+                _lastSubmitErrorKey = nil
+                lock.unlock()
+            } catch {
+                recordSubmitFailure(error, now: now)
             }
-            _lastSubmitErrorDescription = description
-            _lastSubmitFailedAt = now
-            lock.unlock()
-            if shouldLog {
-                BLEDiagnosticLog.shared.log("bgSyncSubmit failed domain=\(nsError.domain) code=\(nsError.code) error=\(error.localizedDescription)")
+            return
+        }
+
+        guard isRegistrationAccepted == true else { return }
+        BGTaskScheduler.shared.getPendingTaskRequests { [weak self] requests in
+            guard let self else { return }
+            if requests.contains(where: { $0.identifier == Self.taskIdentifier }) { return }
+            do {
+                try BGTaskScheduler.shared.submit(self.makeRequest())
+                self.lock.lock()
+                self._lastScheduledAt = Date()
+                self._lastSubmitErrorDescription = nil
+                self._lastSubmitErrorKey = nil
+                self.lock.unlock()
+            } catch {
+                self.recordSubmitFailure(error, now: Date())
             }
         }
     }
 
-    private func handle(_ task: BGProcessingTask) {
+    private func recordSubmitFailure(_ error: Error, now: Date) {
+        let nsError = error as NSError
+        let errorKey = "\(nsError.domain):\(nsError.code)"
+        let description = "\(errorKey) \(error.localizedDescription)"
+        var shouldLog = false
         lock.lock()
-        _lastExecutedAt = Date()
-        let handler = syncHandler
+        if _lastSubmitErrorKey != errorKey {
+            _lastSubmitErrorKey = errorKey
+            shouldLog = true
+        }
+        _lastSubmitErrorDescription = description
+        _lastSubmitFailedAt = now
         lock.unlock()
+        if shouldLog {
+            BLEDiagnosticLog.shared.log("bgSyncSubmit failed domain=\(nsError.domain) code=\(nsError.code) error=\(error.localizedDescription)")
+        }
+    }
 
-        scheduleIfPermitted(isPaired: true)
+    private func handle(_ task: BGProcessingTask) {
+        runExecutionSession(
+            setTaskCompleted: { success in task.setTaskCompleted(success: success) },
+            installExpiration: { handler in task.expirationHandler = handler }
+        )
+    }
 
-        guard let handler else {
-            task.setTaskCompleted(success: true)
+    /// Testable execution runner preserving single-flight ownership via `sessionID`,
+    /// true pairing/disconnect eligibility gating, and single-completion safety.
+    func runExecutionSession(
+        isPairedOverride: Bool? = nil,
+        submitter: ((BGTaskRequest) throws -> Void)? = nil,
+        setTaskCompleted: @escaping (Bool) -> Void,
+        installExpiration: (@escaping () -> Void) -> Void
+    ) {
+        let sessionID = UUID()
+        lock.lock()
+        if activeSessionID != nil {
+            lock.unlock()
+            setTaskCompleted(false)
             return
         }
+        activeSessionID = sessionID
+        _lastExecutedAt = Date()
+        let handler = syncHandler
+        let onExpire = expirationHook
+        let eligible = isPairedOverride ?? eligibleProvider?() ?? false
+        lock.unlock()
 
-        let finishLock = NSLock()
-        var completed = false
-        let finish: (Bool) -> Void = { success in
-            finishLock.lock()
-            let already = completed
-            completed = true
-            finishLock.unlock()
-            guard !already else { return }
-            task.setTaskCompleted(success: success)
+        if eligible {
+            scheduleIfPermitted(isPaired: true, submitter: submitter)
         }
 
-        task.expirationHandler = {
-            finish(false)
+        let gate = BackgroundSyncCompletionGate { [weak self] success in
+            self?.lock.lock()
+            if self?.activeSessionID == sessionID {
+                self?.activeSessionID = nil
+            }
+            self?.lock.unlock()
+            setTaskCompleted(success)
         }
 
-        handler(finish)
+        installExpiration { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let ownsSession = (self.activeSessionID == sessionID)
+            if ownsSession {
+                self._lastExpirationAt = Date()
+            }
+            self.lock.unlock()
+            guard ownsSession else { return }
+            onExpire?()
+            gate.finish(false)
+        }
+
+        guard eligible, let handler else {
+            gate.finish(false)
+            return
+        }
+        handler { [weak self] success in
+            self?.lock.lock()
+            let ownsSession = (self?.activeSessionID == sessionID)
+            self?.lock.unlock()
+            guard ownsSession else { return }
+            gate.finish(success)
+        }
     }
 }
