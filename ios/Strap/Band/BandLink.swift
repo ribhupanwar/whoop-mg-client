@@ -392,7 +392,12 @@ final class BandLink: NSObject, ObservableObject {
             revisionHydrationCancellation?.cancel()
             return
         }
-        guard optionalHistoryLaneAvailable else { return }
+        guard optionalHistoryLaneAvailable else {
+            if memoryPressureRelief != nil {
+                clearRetainedDeepBuffersIfIdle(maxTailFrames: 128)
+            }
+            return
+        }
         // Hydration owns the inputs to deep reports. Do not load a second
         // snapshot while a report still holds the previous raw arrays.
         if revisionHydrationPending {
@@ -9132,7 +9137,7 @@ final class BandLink: NSObject, ObservableObject {
                             }
                         }
                         if !snapshot.recentFrames.isEmpty {
-                            self.retainedDeepFrames = snapshot.recentFrames
+                            self.retainedDeepFrames = Array(snapshot.recentFrames.suffix(512))
                             self.retainedDeepFramesDeviceID = capturedDeviceID
                             if force || !self.nativeDeepTelemetry.hasAnyRecords {
                                 if telemetry.hasAnyRecords {
@@ -9242,6 +9247,7 @@ final class BandLink: NSObject, ObservableObject {
                         guard let self else { return }
                         self.deepReportRunning = false
                         self.deepReportCancellation = nil
+                        self.clearRetainedDeepBuffersIfIdle()
                         self.updateHistoryResearchAvailability()
                     }
                 }

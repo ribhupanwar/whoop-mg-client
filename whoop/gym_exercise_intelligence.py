@@ -172,6 +172,8 @@ class ExerciseSetSegment:
     shadow_hierarchical_exercise: ExerciseKind | None = None
     shadow_hierarchical_confidence: float | None = None
     unilateral_alternating: bool = False
+    observed_single_wrist_reps: int = 0
+    inferred_alternating_total_reps: int | None = None
     rep_events: tuple[RepEvent, ...] = ()
 
 
@@ -567,9 +569,18 @@ def embed_canonical_temporal_56d(
         for f_lo, f_hi in ((0.15, 0.45), (0.45, 1.20), (1.20, 3.00)):
             p_band = 0.0
             for f in (f_lo, 0.5 * (f_lo + f_hi), f_hi):
-                w = 2.0 * math.pi * f / sample_rate_hz
-                re_v = sum(c[i] * math.cos(w * i) for i in range(0, n, 2))
-                im_v = sum(c[i] * math.sin(w * i) for i in range(0, n, 2))
+                w2 = 2.0 * (2.0 * math.pi * f / sample_rate_hz)
+                cs_s, sn_s = math.cos(w2), math.sin(w2)
+                c_r, s_r = 1.0, 0.0
+                re_v = 0.0
+                im_v = 0.0
+                for i in range(0, n, 2):
+                    ci = c[i]
+                    re_v += ci * c_r
+                    im_v += ci * s_r
+                    c_next = c_r * cs_s - s_r * sn_s
+                    s_r = c_r * sn_s + s_r * cs_s
+                    c_r = c_next
                 p_band += re_v * re_v + im_v * im_v
             bands.append(p_band)
         btot = max(1e-9, sum(bands))
@@ -803,6 +814,24 @@ def _canonical_invariants_9d(
     return [skew_par, tilt_sweep, j_par / j_tot, half_ratio, g_arc_frac, g_par_frac, lin_to_rot, impulse_asym, amac]
 
 
+def _extract_canonical_65_components(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None,
+    gy_dps: Sequence[float] | None,
+    gz_dps: Sequence[float] | None,
+    sample_rate_hz: float,
+) -> tuple[list[float], list[float]]:
+    """Single-pass extraction returning (f56, inv9) without duplicating canonical rotations."""
+    f56 = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    n = min(len(ax), len(ay), len(az))
+    if n < 10:
+        return f56, [0.0] * 9
+    inv9 = _canonical_invariants_9d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+    return f56, inv9
+
+
 def embed_canonical_hierarchical_62d(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -814,8 +843,7 @@ def embed_canonical_hierarchical_62d(
     sample_rate_hz: float = 50.0,
 ) -> list[float]:
     """Strictly coordinate-free 62-D wrist/mount-invariant embedding (left/right & top/bottom normalized)."""
-    f56 = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
-    inv9 = _canonical_invariants_9d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+    f56, inv9 = _extract_canonical_65_components(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
     return [f56[0]] + f56[4:] + inv9
 
 
@@ -830,9 +858,83 @@ def embed_hybrid_65d(
     sample_rate_hz: float = 50.0,
 ) -> list[float]:
     """Hybrid 65-D embedding combining canonical 56-D gravity frame + 9 angular/impulse invariants."""
-    f56 = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
-    inv9 = _canonical_invariants_9d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+    f56, inv9 = _extract_canonical_65_components(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
     return f56 + inv9
+
+
+def fit_fisher_centered_multi_centroid(
+    samples_by_label: dict[str, Sequence[Sequence[float]]],
+    *,
+    k_per_class: int = 4,
+    floor_w: float = 0.45,
+    cap_w: float = 2.2,
+    prior_wvar: float = 0.20,
+) -> tuple[list[float], list[float], list[float], list[float], dict[str, list[list[float]]]]:
+    """Train regularized Fisher-weighted, global-mean-centered L2 multi-centroids (removes hubness & dead axes)."""
+    all_vecs = [list(v) for vecs in samples_by_label.values() for v in vecs]
+    if not all_vecs:
+        return [0.0] * 65, [1.0] * 65, [1.0] * 65, [0.0] * 65, {}
+    d = len(all_vecs[0])
+    mu = [statistics.fmean(v[i] for v in all_vecs) for i in range(d)]
+    sd = [max(1e-6, math.sqrt(statistics.fmean((v[i] - mu[i]) ** 2 for v in all_vecs))) for i in range(d)]
+    z_by: dict[str, list[list[float]]] = {
+        c: [[(v[i] - mu[i]) / sd[i] for i in range(d)] for v in vs]
+        for c, vs in samples_by_label.items()
+        if vs
+    }
+    c_means = {c: [statistics.fmean(v[i] for v in zs) for i in range(d)] for c, zs in z_by.items()}
+    g_mean = [statistics.fmean(v[i] for zs in z_by.values() for v in zs) for i in range(d)]
+    n_tot = max(1, len(all_vecs))
+    fw: list[float] = []
+    for i in range(d):
+        if sd[i] <= 1e-5:
+            fw.append(0.0)
+            continue
+        b_var = sum(len(z_by[c]) * (c_means[c][i] - g_mean[i]) ** 2 for c in z_by) / n_tot
+        w_var = sum(sum((v[i] - c_means[c][i]) ** 2 for v in z_by[c]) for c in z_by) / n_tot
+        fw.append(min(cap_w, max(floor_w, math.sqrt(b_var / (w_var + prior_wvar)))))
+
+    w_all = {c: [[z[i] * fw[i] for i in range(d)] for z in zs] for c, zs in z_by.items()}
+    w_g = [statistics.fmean(v[i] for zs in w_all.values() for v in zs) for i in range(d)]
+    centroids: dict[str, list[list[float]]] = {}
+    for cls, vs in sorted(w_all.items()):
+        embs = [_l2_normalize([v[i] - w_g[i] for i in range(d)]) for v in vs]
+        step = max(1, len(embs) // max(1, k_per_class))
+        subs = [
+            _l2_normalize([statistics.fmean(grp[r][j] for r in range(len(grp))) for j in range(d)])
+            for grp in (embs[i : i + step] for i in range(0, len(embs), step))
+            if grp
+        ]
+        if subs:
+            centroids[cls] = subs
+    return mu, sd, fw, w_g, centroids
+
+
+def score_fisher_centered_multi_centroid(
+    feats: Sequence[float],
+    mu: Sequence[float],
+    sd: Sequence[float],
+    fw: Sequence[float],
+    w_g: Sequence[float],
+    centroids: dict[str, Sequence[Sequence[float]]],
+    *,
+    reject_sim: float = 0.25,
+    reject_margin: float = 0.02,
+) -> tuple[str | None, float, float]:
+    """Score feature vector under regularized Fisher weighting and hubness centering."""
+    d = len(mu)
+    if not centroids or len(feats) < d:
+        return None, 0.0, 0.0
+    e = _l2_normalize([((feats[i] - mu[i]) / max(1e-6, sd[i])) * fw[i] - w_g[i] for i in range(d)])
+    scored = sorted(
+        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    best_cls, best_sim = scored[0]
+    margin = best_sim - (scored[1][1] if len(scored) > 1 else 0.0)
+    accepted = best_sim >= reject_sim and margin >= reject_margin
+    return (best_cls if accepted else None), best_sim, margin
 
 
 def score_hierarchical_model(
@@ -870,10 +972,10 @@ def score_hierarchical_model(
     return (top_fam if fam_accepted else None), (best_cls if exact_accepted else None), fam_sim, best_sim
 
 
-_HYBRID_65D_BUNDLE: tuple[list[float], list[float], dict[str, list[list[float]]]] | None = None
+_HYBRID_65D_BUNDLE: tuple[list[float], list[float], list[float], list[float], dict[str, list[list[float]]]] | None = None
 
 
-def _get_hybrid_65d_bundle() -> tuple[list[float], list[float], dict[str, list[list[float]]]]:
+def _get_hybrid_65d_bundle() -> tuple[list[float], list[float], list[float], list[float], dict[str, list[list[float]]]]:
     global _HYBRID_65D_BUNDLE
     if _HYBRID_65D_BUNDLE is not None:
         return _HYBRID_65D_BUNDLE
@@ -898,7 +1000,7 @@ def _get_hybrid_65d_bundle() -> tuple[list[float], list[float], dict[str, list[l
                 gz_l.append(0.2 * gdps * c)
             vecs.append(embed_hybrid_65d(ax_l, ay_l, az_l, gx_l, gy_l, gz_l, sample_rate_hz=hz))
         samples_by_label[kind.value] = vecs
-    _HYBRID_65D_BUNDLE = fit_canonical_multi_centroid(samples_by_label, k_per_class=4)
+    _HYBRID_65D_BUNDLE = fit_fisher_centered_multi_centroid(samples_by_label, k_per_class=4)
     return _HYBRID_65D_BUNDLE
 
 
@@ -912,19 +1014,32 @@ def classify_hierarchical_shadow_65d(
     *,
     sample_rate_hz: float = 50.0,
 ) -> tuple[ExerciseFamily, ExerciseKind, float]:
-    """Shadow hierarchical Family -> Exact Exercise classifier over 65-D canonical + invariant features."""
+    """Shadow hierarchical Family -> Exact Exercise classifier over Fisher-centered 65-D features."""
     n = min(len(ax), len(ay), len(az))
     if n < 20:
         return ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0
     feats = embed_hybrid_65d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
-    mu, sd, centroids = _get_hybrid_65d_bundle()
-    fam_map = {k.value: exercise_family(k).value for k in ExerciseKind if k != ExerciseKind.UNKNOWN}
-    fam_s, ex_s, fam_sim, ex_sim = score_hierarchical_model(
-        feats, mu, sd, centroids, fam_map, reject_sim=0.50, reject_margin=0.015
+    mu, sd, fw, w_g, centroids = _get_hybrid_65d_bundle()
+    d = len(mu)
+    e = _l2_normalize([((feats[i] - mu[i]) / max(1e-6, sd[i])) * fw[i] - w_g[i] for i in range(d)])
+    ex_scores = sorted(
+        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        key=lambda item: item[1],
+        reverse=True,
     )
-    fam = ExerciseFamily(fam_s) if fam_s else ExerciseFamily.UNKNOWN
-    ex = ExerciseKind(ex_s) if ex_s else ExerciseKind.UNKNOWN
-    conf = ex_sim if ex != ExerciseKind.UNKNOWN else fam_sim
+    fam_map = {k.value: exercise_family(k).value for k in ExerciseKind if k != ExerciseKind.UNKNOWN}
+    fam_scores: dict[str, float] = {}
+    for cls, sc in ex_scores:
+        fm = fam_map.get(cls, "unknown")
+        if fm not in fam_scores or sc > fam_scores[fm]:
+            fam_scores[fm] = sc
+    top_fam_s, fam_sim = sorted(fam_scores.items(), key=lambda kv: kv[1], reverse=True)[0]
+    in_fam = [(cls, sc) for cls, sc in ex_scores if fam_map.get(cls) == top_fam_s]
+    best_cls, best_sim = in_fam[0]
+    margin = best_sim - (in_fam[1][1] if len(in_fam) > 1 else 0.0)
+    fam = ExerciseFamily(top_fam_s) if fam_sim >= 0.30 else ExerciseFamily.UNKNOWN
+    ex = ExerciseKind(best_cls) if (fam != ExerciseFamily.UNKNOWN and margin >= 0.015) else ExerciseKind.UNKNOWN
+    conf = best_sim if ex != ExerciseKind.UNKNOWN else fam_sim
     return fam, ex, round(min(0.99, max(0.0, conf)), 3)
 
 
@@ -1072,11 +1187,11 @@ def _detect_rep_events_internal(
             }
             if acf:
                 best_lag = max(acf, key=lambda k: acf[k])
-                # Only promote half-period bounce harmonics (<1.8s) to 2*lag; avoid falsely halving 2-3.5s reps
-                if best_lag < 18:
+                # Only promote half-period bounce harmonics (<1.6s) to 2*lag when 2*lag strictly dominates (>1.12x)
+                if best_lag < 16:
                     dbl = best_lag * 2
                     for cand_d in (dbl - 1, dbl, dbl + 1):
-                        if cand_d in acf and acf[cand_d] >= 0.82 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
+                        if cand_d in acf and acf[cand_d] > 1.12 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
                             best_lag = cand_d
                             break
                 if acf[best_lag] >= 0.25:
@@ -1409,10 +1524,16 @@ def analyze_gym_session(
         rej_cnt = max(partial_rejected if cl_idx == 0 else 0, cc_rej if use_cc else 0)
         is_alt = False
         if use_cc and len(cc_evs_in) >= 3 and (ex in _ROTATIONAL_EXERCISES or hier_fam == ExerciseFamily.ROTATIONAL_ISOLATION):
-            gaps_s = [cc_evs_in[k].onset_s - cc_evs_in[k - 1].completion_s for k in range(1, len(cc_evs_in))]
-            act_s = [max(0.1, ev.completion_s - ev.onset_s) for ev in cc_evs_in]
-            duty = statistics.fmean(act_s) / max(0.1, statistics.fmean(act_s) + max(0.0, statistics.fmean(gaps_s)))
-            is_alt = duty < 0.55 and statistics.fmean(gaps_s) >= 0.85
+            cycles_s = [cc_evs_in[k].return_s - cc_evs_in[k - 1].return_s for k in range(1, len(cc_evs_in))]
+            act_s = [
+                min(max(0.1, ev.return_s - ev.onset_s), 2.5 * max(0.1, ev.return_s - ev.peak_s))
+                for ev in cc_evs_in
+            ]
+            mean_cycle = max(0.1, statistics.fmean(cycles_s))
+            mean_act = statistics.fmean(act_s)
+            dwell_s = max(0.0, mean_cycle - mean_act)
+            duty = mean_act / mean_cycle
+            is_alt = duty < 0.55 and dwell_s >= 0.85
         sets.append(
             ExerciseSetSegment(
                 start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
@@ -1430,6 +1551,8 @@ def analyze_gym_session(
                 shadow_hierarchical_exercise=hier_ex,
                 shadow_hierarchical_confidence=hier_conf,
                 unilateral_alternating=is_alt,
+                observed_single_wrist_reps=rep_cnt,
+                inferred_alternating_total_reps=(2 * rep_cnt if is_alt else None),
                 rep_events=tuple(cc_evs_in if use_cc else ()),
             )
         )

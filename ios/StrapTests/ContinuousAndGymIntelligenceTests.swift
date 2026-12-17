@@ -314,5 +314,22 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(upgraded[0].sport, .mixedHIIT)
         XCTAssertEqual(upgraded[0].provenance, .r21Primary)
         XCTAssertEqual(AppStore.userFacingActivitySession(from: upgraded[0])?.kind, "workout")
+
+        // Fisher-centered centroids zero out dead axes & legacy JSON decodes observedSingleWristReps safely
+        let eSPNoGyro = GymExerciseIntelligence.embedHybrid65D(ax: sp.ax, ay: sp.ay, az: sp.az, sampleRateHz: 50.0)
+        let chWave = synthGymWave(seconds: 15, hz: 50, repHz: 0.4, gxDC: 0.25, gyDC: 0.85, gzDC: 0.35, axAmp: 0.05, ayAmp: 0.05, azAmp: 0.55, gyroAmpDPS: 22)
+        let eCHNoGyro = GymExerciseIntelligence.embedHybrid65D(ax: chWave.ax, ay: chWave.ay, az: chWave.az, sampleRateHz: 50.0)
+        let fc = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(
+            samplesByLabel: ["shoulder_press": [eSPNoGyro, eSPNoGyro], "chest_press": [eCHNoGyro, eCHNoGyro]]
+        )
+        XCTAssertEqual(fc.fw[25], 0.0)
+        let fcPred = GymExerciseIntelligence.scoreFisherCenteredMultiCentroid(
+            feats: eSPNoGyro, mu: fc.mu, sd: fc.sd, fw: fc.fw, wg: fc.wg, centroids: fc.centroids,
+            rejectSim: 0.1, rejectMargin: 0.01
+        )
+        XCTAssertEqual(fcPred.label, "shoulder_press")
+        XCTAssertEqual(decodedLegacy.observedSingleWristReps, 6)
+        XCTAssertNil(decodedLegacy.inferredAlternatingTotalReps)
+        XCTAssertEqual(spSess.sets.first?.observedSingleWristReps, spSess.sets.first?.repCount)
     }
 }
