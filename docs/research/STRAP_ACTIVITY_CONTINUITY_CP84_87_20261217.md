@@ -108,3 +108,43 @@ Results are identical for the two inactive label types; no emitted interval boun
 
 ### Verification
 6 original boundary conditions plus 6 isolated lower-bound ablations; 9 original terminal length cases; 10 pause seam cases; reproducer syntax compiled successfully. This is synthetic/local, not device accuracy or native validation. No physiological algorithms, BLE, history persistence or user-facing shadow gates touched. Original WHOOP goal remains unresolved, including qualified R19/R25 body evidence and actual private cloud feature selection; nothing in this batch demonstrates WHOOP uses these local rules.
+
+
+## CP91–93 — bounded archived-data replay of missing-interval and boundary candidates (2026-12-17)
+
+CP84 documented real timestamp discontinuities, CP85 reproduced gap crossing on synthetic input, CP88 isolated a synthetic boundary-overlap failure. This batch adds actual stored STRAP samples with label-blind gap selection and contiguous negative controls. It does not claim that any originally stored user-facing workout was erroneous or that a physical workout did or did not occur in a missing interval. The original WHOOP backend classifier/R19/R25 producer remains unresolved.
+
+Sources: same pinned Python detector c4907ebaee2eac5fbdadcf2119abca75a29581b7, records 1174cdc70f6167d472295e5088cb43f2fb4101a4, firmware telemetry f51d941e0860970afdbbd851bbcdbd115df3e94d. Used existing own-code `hydrate_v18_payload` from revision_verification.py blob 748862c11db6737a72a0de271b412fec28245d72. In this partial checkout, extracted only that function and its four exact helpers by Python AST to avoid unavailable unrelated imports, not a new decoder or guessed sensor layout. Reproducer in full checkout: `tools/research/strap_gap_replay_cp91.py` commit d62d49211d47c3638912ea237487c04c77712589; Python syntax compilation passed.
+
+### CP91 — actual archive replay reproduces crossing unobserved intervals
+
+Reused the CP80/84 historical owner diagnostic ZIP locally, CRC-verified root history.sqlite, no journal sidecars. Queried immutable SQLite read-only and discarded temporary extracted database. Selected every one of the 45 adjacent timestamp deltas >90 seconds, at most 900 seconds of history on either side (including the adjacent boundary observations). 71,846/71,846 row occurrences hydrated; no auxiliary diagnostic bytes present among those occurrences. Max 1,800 rows in a gap replay case; overlapping neighborhoods may repeat observations, so counts are sample occurrences rather than unique measurements. V18-only replay, default detector resting HR, no R21/R22 summary hydration, no historical labels/actual start-stop truth. No owner readings, dates, equipment IDs, individual session details or raw data committed.
+
+| Gap-centered replay measure | Original detector |
+|---|---:|
+| Cases | 45 |
+| Cases with emitted sessions | 29 |
+| Session occurrences | 42 |
+| Cases where session spans the target missing interval | 18 |
+| Cases with overlapping emitted session intervals | 0 |
+
+A crossing means an emitted interval begins no later than the last observed timestamp on the left and ends no earlier than the first observed timestamp on the right. This is evidence that the current independent detector can cross an unobserved interval on actual archived sample input, not a physical false-positive rate. For the 18 crossing cases, the target missing duration sums to 198,655 seconds across distinct selected gaps. This is **not** an amount of known wrongly credited exercise or a real historical workout-duration total: the replay uses intentionally bounded neighborhoods and an independent detector with missing motion channels.
+
+### CP92 — apply both previously isolated research candidates
+
+First rerun each gap case with independent chunks separated where missing seconds (timestamp delta minus one) exceed existing default max-pause 90s. Second run isolated CP88 lower-bound ablation using bisect_right with key on sorted samples, avoiding a separate timestamp-list allocation. Finally combine the two. The lower-bound ablation is source-guarded and in-memory only, not a production solution for every clipped/empty range.
+
+| Measure | Original | Gap splitting | Combined |
+|---|---:|---:|---:|
+| Target gap-crossing cases | 18 | 0 | 0 |
+| Emitted session occurrences | 42 | 35 | 35 |
+| Changed case output (intervals and sport labels) | — | 21 | 21 |
+| Overlap cases | 0 | — | 0 |
+
+The gap-only comparison had 23 nonempty cases (vs 29 baseline). The separate lower-bound-only ablation changed zero cases and found no overlaps in this sample; CP88's synthetic overlap was not reproduced here. Gap splitting intentionally resets the detector and its HR context at chunk boundaries; it may fragment a real workout or change acceptance for other reasons. No thresholds were calibrated on this archive and no claim about precision/recall is possible without independent physical annotations. Missingness remains unknown rather than rest.
+
+### CP93 — contiguous archive controls, not an accuracy benchmark
+
+Identified 821 nonoverlapping 1,800-second tiles in contiguous timestamp runs. Selected 45 evenly spaced tile ranks across the archive before classifying (no selection by labels or sport). All 45 controls retained 1,800 hydrated rows with strictly contiguous timestamps. Original and combined research candidate both returned eight session occurrences; zero differences in start/end/sport signature, zero overlap cases. This is a bounded equivalence check on this archive, not universal parity, cross-process determinism or physically correct sport classification. Controls may overlap selected gap neighborhoods; they are not an independent subject/test set.
+
+This batch provides actual evidence that gap accounting is worth prioritizing ahead of model tuning. Before production promotion, need tests of complete native device windows, labeled physical workouts across BLE outages, separate observed motion/known rest/unknown time and bounded causal context preservation. Preserve raw evidence, do not invent data for R19/R25, and do not send data to vendor services. No native execution, production patch, protected physiology, BLE or historical persistence changes. PR #663 is the research vehicle; this work did not recover a vendor classifier or its signals beyond prior public/archived evidence.
