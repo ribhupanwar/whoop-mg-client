@@ -880,11 +880,17 @@ enum GymExerciseIntelligence {
         let wBox = max(5, Int((1.0 * sampleRateHz).rounded()))
         var psX = [Double](repeating: 0.0, count: n + 1), psY = [Double](repeating: 0.0, count: n + 1), psZ = [Double](repeating: 0.0, count: n + 1)
         for i in 0..<n { psX[i + 1] = psX[i] + ax[i]; psY[i + 1] = psY[i] + ay[i]; psZ[i + 1] = psZ[i] + az[i] }
-        let bx = (0..<n).map { (psX[$0 + 1] - psX[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
-        let by = (0..<n).map { (psY[$0 + 1] - psY[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
-        let bz = (0..<n).map { (psZ[$0 + 1] - psZ[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
+        let bx = trailingWindowMeans(prefix: psX, count: n, width: wBox)
+        let by = trailingWindowMeans(prefix: psY, count: n, width: wBox)
+        let bz = trailingWindowMeans(prefix: psZ, count: n, width: wBox)
         let mbx = Stats.mean(bx), mby = Stats.mean(by), mbz = Stats.mean(bz)
-        let varB = Stats.mean((0..<n).map { (bx[$0] - mbx)*(bx[$0] - mbx) + (by[$0] - mby)*(by[$0] - mby) + (bz[$0] - mbz)*(bz[$0] - mbz) })
+        let squaredDeviations: [Double] = (0..<n).map { i in
+            let dx: Double = bx[i] - mbx
+            let dy: Double = by[i] - mby
+            let dz: Double = bz[i] - mbz
+            return dx * dx + dy * dy + dz * dz
+        }
+        let varB: Double = Stats.mean(squaredDeviations)
         let tiltStd = min(1.0, varB.squareRoot())
 
         let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
@@ -892,11 +898,23 @@ enum GymExerciseIntelligence {
         while si < n { s10.append(vel[si]); si += step10 }
         var cycleHz = 0.0
         if s10.count >= 40 {
-            let m10 = Stats.mean(s10), c10 = s10.map { $0 - m10 }, e10 = c10.reduce(0.0) { $0 + $1 * $1 }
+            let m10: Double = Stats.mean(s10)
+            let c10: [Double] = s10.map { $0 - m10 }
+            let e10: Double = c10.reduce(0.0) { $0 + $1 * $1 }
             if e10 > 1e-9 {
                 let maxL = min(55, c10.count / 2 - 1)
-                let ac = (0...maxL).map { l in l == 0 ? 1.0 : (l..<c10.count).reduce(0.0) { $0 + c10[$1] * c10[$1 - l] } / e10 }
-                let pks = (10..<maxL).filter { ac[$0] >= ac[$0 - 1] && ac[$0] >= ac[$0 + 1] && ac[$0] >= 0.20 }
+                let ac: [Double] = (0...maxL).map { lag -> Double in
+                    if lag == 0 { return 1.0 }
+                    var sum: Double = 0.0
+                    for i in lag..<c10.count {
+                        sum += c10[i] * c10[i - lag]
+                    }
+                    return sum / e10
+                }
+                let pks: [Int] = (10..<maxL).filter { i in
+                    let current: Double = ac[i]
+                    return current >= ac[i - 1] && current >= ac[i + 1] && current >= 0.20
+                }
                 if let bl = pks.max(by: { ac[$0] < ac[$1] }) { cycleHz = 10.0 / Double(bl) }
             }
         }
@@ -904,6 +922,20 @@ enum GymExerciseIntelligence {
                 jerkP95, jerkPar, dipDrive, amagIQR,
                 gPlanarity, g1Grav, g1U1, gParIQR,
                 gP95Med, tiltStd, cycleHz, min(3.0, parVelRMS)]
+    }
+
+    // Preserve the causal prefix-sum window and its clipped initial denominator.
+    private static func trailingWindowMeans(prefix: [Double], count: Int, width: Int) -> [Double] {
+        var result: [Double] = []
+        result.reserveCapacity(count)
+        for i in 0..<count {
+            let end: Int = i + 1
+            let start: Int = max(0, end - width)
+            let denominator: Double = Double(min(width, end))
+            let windowSum: Double = prefix[end] - prefix[start]
+            result.append(windowSum / denominator)
+        }
+        return result
     }
 
     static func embedCanonicalHierarchical78D(
@@ -1239,7 +1271,7 @@ enum GymExerciseIntelligence {
         let win = max(3, Int((0.28 * sampleRateHz).rounded()))
         var ps = [Double](repeating: 0.0, count: n + 1)
         for i in 0..<n { ps[i + 1] = ps[i] + raw[i] }
-        var smooth = (0..<n).map { (ps[$0 + 1] - ps[max(0, $0 - win + 1)]) / Double(min(win, $0 + 1)) }
+        var smooth: [Double] = trailingWindowMeans(prefix: ps, count: n, width: win)
 
         let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
         var s10: [Double] = []
@@ -1282,17 +1314,18 @@ enum GymExerciseIntelligence {
                             for a in rawLin { vAcc = rhoSlow * vAcc + a * scaleV; velSlow.append(vAcc) }
                             var psSl = [Double](repeating: 0.0, count: n + 1)
                             for i in 0..<n { psSl[i + 1] = psSl[i] + velSlow[i] }
-                            smooth = (0..<n).map { (psSl[$0 + 1] - psSl[max(0, $0 - win + 1)]) / Double(min(win, $0 + 1)) }
+                            smooth = trailingWindowMeans(prefix: psSl, count: n, width: win)
                         }
                     }
                 }
             }
         }
         let srt = smooth.sorted()
-        let dynRange = max(
-            srt[min(n - 1, Int(0.90 * Double(n)))] - srt[Int(0.10 * Double(n))],
-            0.65 * (srt[min(n - 1, Int(0.98 * Double(n)))] - srt[Int(0.02 * Double(n))])
-        )
+        let p90: Double = srt[min(n - 1, Int(0.90 * Double(n)))]
+        let p10: Double = srt[Int(0.10 * Double(n))]
+        let p98: Double = srt[min(n - 1, Int(0.98 * Double(n)))]
+        let p02: Double = srt[Int(0.02 * Double(n))]
+        let dynRange: Double = max(p90 - p10, 0.65 * (p98 - p02))
         guard dynRange >= 0.05 else { return ([], 0, []) }
         let effProm = max(minProminence, 0.28 * dynRange)
         let minGap = max(2, Int((minGapS * sampleRateHz).rounded()))
@@ -1369,8 +1402,9 @@ enum GymExerciseIntelligence {
         let medAll = Stats.median(sortedRoms)
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : min(Stats.median(upper), 1.45 * medAll)
         let floor = max(effProm * 0.85, 0.42 * refRom)
-        let keptEvents = nmsCands.filter { $0.rom >= floor }
-        return (keptEvents.map(\.returnS), nmsCands.count - keptEvents.count, keptEvents)
+        let keptEvents: [RepEvent] = nmsCands.filter { $0.rom >= floor }
+        let returnTimes: [Double] = keptEvents.map { event in event.returnS }
+        return (returnTimes, nmsCands.count - keptEvents.count, keptEvents)
     }
 
     private static func countRepsDetailed(
