@@ -120,3 +120,22 @@ Both `45s` and `90s` tripled daytime false positives (`1 -> 4`), so `_refine_bou
   - `81D (prior_wvar=0.15)`: `uLift DEV = 25/30 (83.3%)`, `RecoFit DEV = 33/36 (91.7%)` **(Rejected — RecoFit dev regression)**.
 - **Preserved Historical/Held-Out Baselines (unchanged classifier/lazy paths)**: MM-Fit LOSO `97.7%`, Cross-wrist `91.3%`, RecoFit `F1-4 RepMAE 0.73` / `All-5 0.82`, uLift `RepMAE 0.83`, Continuous `11/11`, Sleep FP `0` (32.4h), Dec 11 FP `1`, Python `tracemalloc peak 4.30MB`.
 - **Post-Edit Verification**: `1,837` Python unit tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py --base origin/main` passed (`16` protected tests), 11 Swift files `brace_delta=0` (native `xcodebuild`/XCTest not run on Windows).
+
+## 9. Xcode 26 Swift CI Fix & Additional Dev-Only Experiments (Batch Continuation)
+
+### Native iOS CI Failure Fix (`50024994686` on `974b5036`)
+- **Inspected Failure**: `build-test-ipa` on Xcode 26.2 failed exclusively in `ios/Strap/Analysis/GymExerciseIntelligence.swift` on 10 lines:
+  - Type-checker expression timeouts on dense `.map`/prefix-sum expressions at lines 883–887, 898–899 (`kinematicPCACycleInvariants16D`), and lines 1261, 1304, 1311 (`detectRepEventsInternal`).
+  - Tuple/member key-path inference error at line 1392 (`keptEvents.map(\.returnS)`).
+- **Fix**: Split those closures into explicit typed loops and sub-expressions (`bx/by/bz`, `ac`, `smooth`, `dynRange`, `{ $0.returnS }`, and `{ $0.dist }` / `{ $0.0 }` in `AppStore.swift` / `ContinuousAndGymIntelligenceTests.swift`) without changing any numerical formula or Python parity.
+
+### Additional Phase 251-280 Dev-Only Hypotheses Evaluated & Rejected (`uLift DEV-10`, `RecoFit DEV(0,1)`)
+- **Retained Baseline (`81D Reg-Fisher k=4`)**: `uLift DEV = 23/30 (76.7%)`, `RecoFit DEV(0,1) = 34/36 (94.4%)`.
+- **Cycle-Phase `85Dc` (`RepEvent` concentric ratio, pre-onset dip, crest, cycle CV)**: `23/30 (76.7%)` | `34/36 (94.4%)` (**Rejected** — zero dev gain over `81D`).
+- **Centroid granularity `k_per_class` (`k=2, 3, 6`)**: improved `uLift DEV` (`25..26/30`) but degraded `RecoFit DEV` (`32..33/36`) (**Rejected**).
+- **Deterministic Spherical k-Means Sub-Centroids (`k=2..5`)**: `21..26/30` on `uLift DEV`, degraded `RecoFit DEV` to `31..32/36 (86.1..88.9%)` (**Rejected**).
+
+### Fresh Post-Edit Verification
+- `python -m unittest discover -s tests -q`: **`1837` tests OK (`skipped=92, expected failures=6`)**.
+- `python scripts/check_algorithm_freeze.py --base origin/main`: **Passed** (`16` protected regression tests present).
+- **Fresh Observed Benchmarks**: `MM-Fit 81D LOSO 735/752 (97.7%)`, `Cross-Wrist 158/173 (91.3%)`, `RecoFit F1-4 RepMAE 0.73` / `All-5 RepMAE 0.82`, `uLift UNSEEN 26/30 (86.7%, RepMAE 0.83)`, `MHEALTH 65D 174/188 (92.6%, unk_rej 6/6)`, `DSADS 31/32 (96.9%, unk_rej 36/36)`, `All 11 Real Continuous 11/11 (lat 91.1s, Sleep FP=0, Dec 11 FP=1)`, `30,000s tracemalloc peak 4.30MB`, `Synthetic 12-Ex 36/36 (RepMAE 0.83)`.

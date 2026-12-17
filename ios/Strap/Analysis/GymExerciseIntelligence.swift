@@ -880,11 +880,23 @@ enum GymExerciseIntelligence {
         let wBox = max(5, Int((1.0 * sampleRateHz).rounded()))
         var psX = [Double](repeating: 0.0, count: n + 1), psY = [Double](repeating: 0.0, count: n + 1), psZ = [Double](repeating: 0.0, count: n + 1)
         for i in 0..<n { psX[i + 1] = psX[i] + ax[i]; psY[i + 1] = psY[i] + ay[i]; psZ[i + 1] = psZ[i] + az[i] }
-        let bx = (0..<n).map { (psX[$0 + 1] - psX[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
-        let by = (0..<n).map { (psY[$0 + 1] - psY[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
-        let bz = (0..<n).map { (psZ[$0 + 1] - psZ[max(0, $0 + 1 - wBox)]) / Double(min(wBox, $0 + 1)) }
+        var bx = [Double](repeating: 0.0, count: n)
+        var by = [Double](repeating: 0.0, count: n)
+        var bz = [Double](repeating: 0.0, count: n)
+        for i in 0..<n {
+            let lo = max(0, i + 1 - wBox)
+            let cnt = Double(min(wBox, i + 1))
+            bx[i] = (psX[i + 1] - psX[lo]) / cnt
+            by[i] = (psY[i + 1] - psY[lo]) / cnt
+            bz[i] = (psZ[i + 1] - psZ[lo]) / cnt
+        }
         let mbx = Stats.mean(bx), mby = Stats.mean(by), mbz = Stats.mean(bz)
-        let varB = Stats.mean((0..<n).map { (bx[$0] - mbx)*(bx[$0] - mbx) + (by[$0] - mby)*(by[$0] - mby) + (bz[$0] - mbz)*(bz[$0] - mbz) })
+        var sumBVar = 0.0
+        for i in 0..<n {
+            let dxB = bx[i] - mbx, dyB = by[i] - mby, dzB = bz[i] - mbz
+            sumBVar += dxB * dxB + dyB * dyB + dzB * dzB
+        }
+        let varB = sumBVar / Double(n)
         let tiltStd = min(1.0, varB.squareRoot())
 
         let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
@@ -895,8 +907,16 @@ enum GymExerciseIntelligence {
             let m10 = Stats.mean(s10), c10 = s10.map { $0 - m10 }, e10 = c10.reduce(0.0) { $0 + $1 * $1 }
             if e10 > 1e-9 {
                 let maxL = min(55, c10.count / 2 - 1)
-                let ac = (0...maxL).map { l in l == 0 ? 1.0 : (l..<c10.count).reduce(0.0) { $0 + c10[$1] * c10[$1 - l] } / e10 }
-                let pks = (10..<maxL).filter { ac[$0] >= ac[$0 - 1] && ac[$0] >= ac[$0 + 1] && ac[$0] >= 0.20 }
+                var ac = [Double](repeating: 0.0, count: maxL + 1)
+                ac[0] = 1.0
+                for l in 1...maxL {
+                    var sumL = 0.0
+                    for i in l..<c10.count { sumL += c10[i] * c10[i - l] }
+                    ac[l] = sumL / e10
+                }
+                let pks = (10..<maxL).filter { l in
+                    ac[l] >= ac[l - 1] && ac[l] >= ac[l + 1] && ac[l] >= 0.20
+                }
                 if let bl = pks.max(by: { ac[$0] < ac[$1] }) { cycleHz = 10.0 / Double(bl) }
             }
         }
@@ -1258,7 +1278,11 @@ enum GymExerciseIntelligence {
         let win = max(3, Int((0.28 * sampleRateHz).rounded()))
         var ps = [Double](repeating: 0.0, count: n + 1)
         for i in 0..<n { ps[i + 1] = ps[i] + raw[i] }
-        var smooth = (0..<n).map { (ps[$0 + 1] - ps[max(0, $0 - win + 1)]) / Double(min(win, $0 + 1)) }
+        var smooth = [Double](repeating: 0.0, count: n)
+        for i in 0..<n {
+            let lo = max(0, i - win + 1)
+            smooth[i] = (ps[i + 1] - ps[lo]) / Double(min(win, i + 1))
+        }
 
         let step10 = max(1, Int((sampleRateHz / 10.0).rounded()))
         var s10: [Double] = []
@@ -1301,17 +1325,23 @@ enum GymExerciseIntelligence {
                             for a in rawLin { vAcc = rhoSlow * vAcc + a * scaleV; velSlow.append(vAcc) }
                             var psSl = [Double](repeating: 0.0, count: n + 1)
                             for i in 0..<n { psSl[i + 1] = psSl[i] + velSlow[i] }
-                            smooth = (0..<n).map { (psSl[$0 + 1] - psSl[max(0, $0 - win + 1)]) / Double(min(win, $0 + 1)) }
+                            var nextSmooth = [Double](repeating: 0.0, count: n)
+                            for i in 0..<n {
+                                let lo = max(0, i - win + 1)
+                                nextSmooth[i] = (psSl[i + 1] - psSl[lo]) / Double(min(win, i + 1))
+                            }
+                            smooth = nextSmooth
                         }
                     }
                 }
             }
         }
         let srt = smooth.sorted()
-        let dynRange = max(
-            srt[min(n - 1, Int(0.90 * Double(n)))] - srt[Int(0.10 * Double(n))],
-            0.65 * (srt[min(n - 1, Int(0.98 * Double(n)))] - srt[Int(0.02 * Double(n))])
-        )
+        let lo10 = srt[Int(0.10 * Double(n))]
+        let hi90 = srt[min(n - 1, Int(0.90 * Double(n)))]
+        let lo02 = srt[Int(0.02 * Double(n))]
+        let hi98 = srt[min(n - 1, Int(0.98 * Double(n)))]
+        let dynRange = max(hi90 - lo10, 0.65 * (hi98 - lo02))
         guard dynRange >= 0.05 else { return ([], 0, []) }
         let effProm = max(minProminence, 0.28 * dynRange)
         let minGap = max(2, Int((minGapS * sampleRateHz).rounded()))
@@ -1382,14 +1412,14 @@ enum GymExerciseIntelligence {
                 nmsCands.append(ev)
             }
         }
-        guard nmsCands.count > 2 else { return (nmsCands.map(\.returnS), 0, nmsCands) }
-        let sortedRoms = nmsCands.map(\.rom).sorted()
+        guard nmsCands.count > 2 else { return (nmsCands.map { $0.returnS }, 0, nmsCands) }
+        let sortedRoms = nmsCands.map { $0.rom }.sorted()
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let medAll = Stats.median(sortedRoms)
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : min(Stats.median(upper), 1.45 * medAll)
         let floor = max(effProm * 0.85, 0.42 * refRom)
         let keptEvents = nmsCands.filter { $0.rom >= floor }
-        return (keptEvents.map(\.returnS), nmsCands.count - keptEvents.count, keptEvents)
+        return (keptEvents.map { $0.returnS }, nmsCands.count - keptEvents.count, keptEvents)
     }
 
     private static func countRepsDetailed(
