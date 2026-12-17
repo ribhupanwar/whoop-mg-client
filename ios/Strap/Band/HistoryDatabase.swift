@@ -891,6 +891,20 @@ final class HistoryDatabase {
         sqlite3_bind_int64(statement, 2, Int64(end))
         return try readSamples(statement)
     }
+    /// A stable SQLite cursor, with bounded decoded batches. Use for archive
+    /// operations whose results need not be materialized simultaneously.
+    /// Callback must consume the batch synchronously without re-entering this
+    /// connection. A thrown error finalizes the cursor and releases its snapshot.
+    func forEachSampleBatch(from start: Int, through end: Int, batchSize: Int = 2000,
+                            _ accept: ([V18Sample]) throws -> Void) throws {
+        guard start <= end else { return }
+        let statement = try prepare(HistoryStatement.range.rawValue)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        try streamDecodedBatches(V18Sample.self, statement: statement, batchSize: batchSize, accept)
+    }
+
     /// Require one committed history row for every second in the half-open night.
     /// The primary key makes retries unable to hide a missing second.
     func hasCompleteOxygenCoverage(in night: NightSpan, analyzedSeconds: Int) throws -> Bool {
@@ -954,7 +968,12 @@ final class HistoryDatabase {
                         documentsCapturesDirectory: URL? = nil,
                         backupCapturesDirectory: URL? = nil,
                         legacyLiveRRImported: Bool = false,
+                        legacyJSON: URL? = nil,
+                        allowMalformedLegacy: Bool = false,
                         accompanyingWrites: () throws -> Void) throws {
+        // Keep eligibility keys on SQLite's temporary storage rather than
+        // retaining every restored second in a Swift collection.
+        if legacyJSON != nil { try execute("PRAGMA temp_store=FILE") }
         try transaction {
             let lookup = try prepare("SELECT 1 FROM history_sample WHERE unix = ?")
             defer { sqlite3_finalize(lookup) }
@@ -969,6 +988,12 @@ final class HistoryDatabase {
                 }
                 _ = try insert(missing)
             }
+            // The last lookup may still be positioned on SQLITE_ROW. Reset
+            // it before temporary-schema DDL in the legacy savepoint.
+            sqlite3_reset(lookup)
+            if let legacyJSON {
+                try restoreLegacyJSON(at: legacyJSON, allowMalformed: allowMalformedLegacy)
+            }
             try liveRRStream { _ = try insertLiveRR($0) }
             if let revisionArchive {
                 try restoreRevisionEvidence(
@@ -982,6 +1007,56 @@ final class HistoryDatabase {
             }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
+        }
+    }
+
+    /// A legacy backup can contain duplicate seconds across JSON batches.
+    /// Remember only seconds absent at the START of this legacy stream, so
+    /// HistoricalRecordSelection still chooses among its duplicates without
+    /// ever replacing a retained second or an earlier SQLite-backup row.
+    private func restoreLegacyJSON(at url: URL, allowMalformed: Bool) throws {
+        try execute("SAVEPOINT restore_legacy_json")
+        do {
+            try execute("CREATE TEMP TABLE restore_legacy_eligible (unix INTEGER PRIMARY KEY)")
+            try insertEligibleLegacyRows(at: url)
+            try execute("DROP TABLE restore_legacy_eligible")
+            try execute("RELEASE SAVEPOINT restore_legacy_json")
+        } catch let error as LegacyJSONArrayReader.Failure {
+            // A malformed tail must not leave a prefix of legacy-only rows.
+            try execute("ROLLBACK TO SAVEPOINT restore_legacy_json")
+            try execute("RELEASE SAVEPOINT restore_legacy_json")
+            // Preserve the old fallback policy only for malformed JSON when
+            // a coherent SQLite backup was already read. Oversize is explicit.
+            if case .malformed = error, allowMalformed { return }
+            throw error
+        }
+    }
+
+    private func insertEligibleLegacyRows(at url: URL) throws {
+        let mark = try prepare("""
+            INSERT OR IGNORE INTO restore_legacy_eligible(unix)
+            SELECT ? WHERE NOT EXISTS(SELECT 1 FROM history_sample WHERE unix = ?)
+            """)
+        defer { sqlite3_finalize(mark) }
+        let eligible = try prepare("SELECT 1 FROM restore_legacy_eligible WHERE unix = ?")
+        defer { sqlite3_finalize(eligible) }
+        try LegacyJSONArrayReader.forEachBatch(V18Sample.self, at: url) { rows in
+            var selected: [V18Sample] = []
+            selected.reserveCapacity(rows.count)
+            for row in rows {
+                sqlite3_reset(mark)
+                guard sqlite3_bind_int64(mark, 1, Int64(row.unix)) == SQLITE_OK,
+                      sqlite3_bind_int64(mark, 2, Int64(row.unix)) == SQLITE_OK,
+                      sqlite3_step(mark) == SQLITE_DONE else { throw failure() }
+                sqlite3_reset(eligible)
+                guard sqlite3_bind_int64(eligible, 1, Int64(row.unix)) == SQLITE_OK else { throw failure() }
+                switch sqlite3_step(eligible) {
+                case SQLITE_ROW: selected.append(row)
+                case SQLITE_DONE: break
+                default: throw failure()
+                }
+            }
+            _ = try insert(selected)
         }
     }
 
@@ -1453,6 +1528,26 @@ final class HistoryDatabase {
             return try liveRRCount()
         }
     }
+    /// Preserve exact legacy notification IDs and original suffix ordering
+    /// while decoding at most one bounded JSON batch at a time. The marker
+    /// and all insertions share one rollback boundary.
+    func migrateLegacyLiveRR(data: Data) throws -> (count: Int, recent: [LiveSample], sourceCount: Int) {
+        try transaction {
+            let needsMigration = try metadata("legacy_live_rr_preferences_imported") == nil
+            var recent: [LiveSample] = []
+            var sourceCount = 0
+            try LegacyJSONArrayReader.forEachBatch(LiveSample.self, data: data) { batch in
+                sourceCount += batch.count
+                if needsMigration {
+                    _ = try insertLiveRR(batch.map { try LiveRRRecord.legacy($0) })
+                }
+                recent.append(contentsOf: batch)
+                if recent.count > 3600 { recent.removeFirst(recent.count - 3600) }
+            }
+            if needsMigration { try setMetadata("legacy_live_rr_preferences_imported", value: "1") }
+            return (try liveRRCount(), recent, sourceCount)
+        }
+    }
     @discardableResult
     func commitLiveRR<Rows: Collection>(_ rows: Rows) throws -> Int where Rows.Element == LiveRRRecord {
         guard !rows.isEmpty else { return 0 }
@@ -1500,6 +1595,41 @@ final class HistoryDatabase {
             rows.append(row)
         }
     }
+
+    /// Same timestamp/source ordering as liveRR(from:through:), including
+    /// distinct notifications in one second. Older backup schemas may lack
+    /// the table entirely; that is an empty legacy stream, not invented data.
+    func forEachLiveRRBatch(from start: Int, through end: Int, batchSize: Int = 2000,
+                            _ accept: ([LiveRRRecord]) throws -> Void) throws {
+        guard start <= end, try hasTable("live_rr_record") else { return }
+        let statement = try prepare("SELECT payload FROM live_rr_record WHERE unix BETWEEN ? AND ? ORDER BY unix, source_id")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        try streamDecodedBatches(LiveRRRecord.self, statement: statement, batchSize: batchSize, accept)
+    }
+
+    private func streamDecodedBatches<T: Decodable>(_ type: T.Type, statement: OpaquePointer,
+                                                     batchSize: Int,
+                                                     _ accept: ([T]) throws -> Void) throws {
+        let limit = min(2000, max(1, batchSize))
+        var batch: [T] = []
+        batch.reserveCapacity(limit)
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE {
+                if !batch.isEmpty { try autoreleasepool { try accept(batch) } }
+                return
+            }
+            guard status == SQLITE_ROW else { throw failure() }
+            batch.append(try autoreleasepool { try decoder.decode(type, from: blob(statement, column: 0)) })
+            if batch.count == limit {
+                try autoreleasepool { try accept(batch) }
+                batch.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
     private func insertLiveRR<Rows: Collection>(_ rows: Rows) throws -> Int where Rows.Element == LiveRRRecord {
         let statement = try prepare("INSERT OR IGNORE INTO live_rr_record(source_id, unix, payload) VALUES (?, ?, ?)")
         defer { sqlite3_finalize(statement) }

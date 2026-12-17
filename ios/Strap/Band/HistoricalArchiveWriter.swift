@@ -718,6 +718,10 @@ final class HistoricalArchiveWriter {
             let opened = try open()
             if let legacy = pendingLegacyLiveRR {
                 liveRRCount = try opened.migrateLegacyLiveRR(legacy)
+                if case .encoded(let data) = legacy {
+                    try SleepRecoveryVault.preserve(data, key: "strap.live.rr.samples.v1",
+                        directory: databaseURL.deletingLastPathComponent().appendingPathComponent("sleep-recovery", isDirectory: true))
+                }
                 pendingLegacyLiveRR = nil
             }
             let inserted = try opened.commitLiveRR(pendingLiveRR.values)

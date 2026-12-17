@@ -79,12 +79,54 @@ final class StrapBackupTests: XCTestCase {
         // Use a separate second in the current container as well.
         try restored.commit([sample(300)])
         defaults.set(["100": [110, 190]], forKey: SleepCorrectionStore.defaultsKey)
-        try StrapBackup.stage(preview, support: destination)
+        XCTAssertFalse(fm.fileExists(atPath: preview.folder.path))
+        let repeatPreview = try StrapBackup.inspect(backup)
+        defer { StrapBackup.discard(repeatPreview) }
+        try StrapBackup.stage(repeatPreview, support: destination)
+        XCTAssertFalse(fm.fileExists(atPath: repeatPreview.folder.path))
         try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
         XCTAssertEqual(try restored.samples(from: 0, through: 300).count, 4)
         XCTAssertEqual(try restored.revisionEvidenceCounts(source: owner)[26], 1)
         XCTAssertEqual(try restored.revisionEvidenceConflictCount(source: owner), 1)
         XCTAssertEqual(defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]], ["100": [110, 190]])
+    }
+
+    func testScopedExportRetainsOriginalPreferenceBytesAndCompactManifestEvidence() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let suite = "StrapBackupTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "strap.capture.summary.v1"
+        let oversized = Data(repeating: 0x20, count: PersistenceDiagnostics.maximumInventoryJSONBytes + 1)
+        let pairedID = "fixture-band"
+        let backup = try PersistenceDiagnostics.write(support: root, documents: root,
+            preferencesProvider: {
+                [key: oversized, DeviceIdentityEvidence.preferredBandIDKey: pairedID,
+                 "strap.auth.token": "not-for-export"]
+            }, destinationDirectory: root, fullBackup: true, defaults: defaults)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        let plistData = try Data(contentsOf: preview.folder.appendingPathComponent("persisted-records.plist"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+        XCTAssertEqual(plist[key] as? Data, oversized)
+        XCTAssertNil(plist[DeviceIdentityEvidence.preferredBandIDKey])
+        XCTAssertNil(plist["strap.auth.token"])
+        XCTAssertEqual(preview.manifest.persistedRecords.map(\.key), [key])
+        XCTAssertTrue(preview.manifest.persistedRecords.first?.decoding.contains("deferred") == true)
+        XCTAssertEqual(preview.manifest.deviceIdentity?.bandIdHash, DeviceIdentityEvidence.hash(pairedID))
+    }
+
+    func testExtractionBudgetSupportsLargeHistoryButPreservesDiskReserve() throws {
+        let gib: Int64 = 1024 * 1024 * 1024
+        XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: nil))
+        XCTAssertThrowsError(try StrapBackup.extractionBudget(availableBytes: gib / 2))
+        XCTAssertEqual(try StrapBackup.extractionBudget(availableBytes: 5 * gib),
+                       UInt64(5 * gib - gib / 2))
+        XCTAssertEqual(try StrapBackup.extractionBudget(availableBytes: 64 * gib),
+                       UInt64(16 * gib))
     }
 
     func testBackupDirectoryMetadataRejectsTraversalAndUnsupportedRoots() {
@@ -185,6 +227,97 @@ extension StrapBackupTests {
         XCTAssertEqual(defaults.data(forKey: "strap.days.v1"), expected)
         XCTAssertFalse(fm.fileExists(atPath: support.appendingPathComponent("restore-pending").path))
         XCTAssertEqual(try database.metadata("restore:interrupted"), "committed")
+    }
+
+    func testInterruptedCaptureCopyRestartsWithoutPartialOrOverwritingRetainedFile() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = root.appendingPathComponent("source")
+        let sourceDocuments = root.appendingPathComponent("source-documents")
+        let targetSupport = root.appendingPathComponent("target")
+        let targetDocuments = root.appendingPathComponent("target-documents")
+        let relative = "captures/fixture.raw"
+        let retainedRelative = "captures/retained.raw"
+        let restoredBytes = Data(repeating: 0xA5, count: 2 * 1024 * 1024 + 7)
+        let retainedBytes = Data("original retained capture".utf8)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try restoredBytes.write(to: sourceDocuments.appendingPathComponent(relative))
+        try Data("different archived capture".utf8).write(to: sourceDocuments.appendingPathComponent(retainedRelative))
+        try retainedBytes.write(to: targetDocuments.appendingPathComponent(retainedRelative))
+        let backup = try PersistenceDiagnostics.write(support: source, documents: sourceDocuments,
+            preferences: [:], destinationDirectory: root, fullBackup: true)
+        let preview = try StrapBackup.inspect(backup)
+        defer { try? fm.removeItem(at: preview.folder) }
+        try StrapBackup.stage(preview, support: targetSupport)
+        let record = try XCTUnwrap(preview.manifest.files.first { $0.path == relative })
+        let journal = StrapBackup.Journal(token: UUID().uuidString, absentKeys: [], createdFiles: [record])
+        try JSONEncoder().encode(journal).write(to: targetSupport.appendingPathComponent("restore-pending/restore-journal.json"))
+        let target = targetDocuments.appendingPathComponent(relative)
+        let partial = StrapBackup.temporaryRestoreFile(for: target, relativePath: relative, token: journal.token)
+        try Data([0xA5]).write(to: partial)
+        let suite = "InterruptedCaptureRestore-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+        XCTAssertEqual(try Data(contentsOf: target), restoredBytes)
+        XCTAssertEqual(try Data(contentsOf: targetDocuments.appendingPathComponent(retainedRelative)), retainedBytes)
+        XCTAssertFalse(fm.fileExists(atPath: partial.path))
+        XCTAssertFalse(fm.fileExists(atPath: targetSupport.appendingPathComponent("restore-pending").path))
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: targetDocuments.appendingPathComponent("captures").path)),
+            Set(["fixture.raw", "retained.raw"]))
+    }
+
+    func testStreamedLegacyRestoreMatchesWholeArraySelectionAcrossBatchBoundaries() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("streamed.sqlite"))
+        let reference = try HistoryDatabase(url: root.appendingPathComponent("reference.sqlite"))
+        let retained = sample(90, hr: 70)
+        let sqliteRow = sample(95, hr: 65)
+        let rows = [sample(100, hr: 0), sample(90, hr: 99), sample(95, hr: 99)]
+            + (101..<2105).map { sample($0) } + [sample(100, hr: 61)]
+        let legacy = root.appendingPathComponent("legacy.json")
+        let bytes = try JSONEncoder().encode(rows)
+        try bytes.write(to: legacy)
+        try database.commit([retained])
+        try reference.commit([retained, sqliteRow])
+        try reference.restoreMissing(rows, token: "full-array-reference") {}
+        try database.restoreMissing(token: "streamed-legacy", stream: { accept in
+            try accept([sqliteRow, retained])
+        }, legacyJSON: legacy) {}
+        XCTAssertEqual(try database.samples(from: 0, through: 3000),
+                       try reference.samples(from: 0, through: 3000))
+        XCTAssertEqual(try database.metadata("restore:streamed-legacy"), "committed")
+        XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+    }
+
+    func testMalformedLegacyTailNeverCommitsPrefixWithOrWithoutSQLiteFallback() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let retained = sample(90)
+        let sqliteRow = sample(95)
+        try database.commit([retained])
+        var malformed = try JSONEncoder().encode((100..<2205).map { sample($0) })
+        malformed.removeLast()
+        malformed.append(Data(",{".utf8))
+        let legacy = root.appendingPathComponent("malformed.json")
+        try malformed.write(to: legacy)
+        XCTAssertThrowsError(try database.restoreMissing(token: "legacy-only", stream: { _ in },
+            legacyJSON: legacy) {})
+        XCTAssertEqual(try database.samples(from: 0, through: 3000), [retained])
+        XCTAssertNil(try database.metadata("restore:legacy-only"))
+        try database.restoreMissing(token: "sqlite-fallback", stream: { accept in
+            try accept([sqliteRow])
+        }, legacyJSON: legacy, allowMalformedLegacy: true) {}
+        XCTAssertEqual(try database.samples(from: 0, through: 3000), [retained, sqliteRow])
+        XCTAssertEqual(try database.metadata("restore:sqlite-fallback"), "committed")
+        XCTAssertEqual(try Data(contentsOf: legacy), malformed)
     }
 
     func testExistingRawSecondWinsDuringBackupRestore() throws {
