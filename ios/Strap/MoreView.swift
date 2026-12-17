@@ -372,11 +372,10 @@ private struct BackupRestoreSettingsView: View {
                   let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
                 throw CocoaError(.fileNoSuchFile)
             }
-            let preferences = UserDefaults.standard.dictionaryRepresentation()
             let archive = try await Task.detached(priority: .userInitiated) {
                 let archive = try PersistenceDiagnostics.write(
                     support: support, documents: documents,
-                    preferences: preferences, fullBackup: true)
+                    preferenceSource: { .defaults() }, fullBackup: true)
                 let inspected = try StrapBackup.inspect(archive)
                 try? FileManager.default.removeItem(at: inspected.folder)
                 return archive
