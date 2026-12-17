@@ -32,7 +32,9 @@ from whoop.gym_exercise_intelligence import (
     embed_motion_window_70d,
     exercise_family,
     fit_canonical_multi_centroid,
+    fit_fisher_centered_multi_centroid,
     score_canonical_multi_centroid,
+    score_fisher_centered_multi_centroid,
 )
 from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
 
@@ -444,6 +446,56 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             for t in range(420)
         ]
         self.assertEqual(detect_continuous_workouts(sed_stream, resting_hr=62.0), [])
+
+    def test_fisher_centered_65d_fast_14s_reps_and_observed_vs_alternating_counts(self):
+        # Fisher-centered centroid handles dead zero-variance axes (accel-only) & removes hubness cleanly
+        sp = _synth_gym_wave(15, 50.0, 0.4, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        ch = _synth_gym_wave(15, 50.0, 0.4, 0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)
+        e_sp = embed_hybrid_65d(sp[0], sp[1], sp[2], sample_rate_hz=50.0)
+        e_ch = embed_hybrid_65d(ch[0], ch[1], ch[2], sample_rate_hz=50.0)
+        mu, sd, fw, w_g, cents = fit_fisher_centered_multi_centroid(
+            {"shoulder_press": [e_sp, e_sp], "chest_press": [e_ch, e_ch]}
+        )
+        # Gyro features (0.0 across accel-only sets) receive fw == 0.0 without NaN
+        self.assertEqual(fw[25], 0.0)
+        lbl, _, _ = score_fisher_centered_multi_centroid(e_sp, mu, sd, fw, w_g, cents, reject_sim=0.1, reject_margin=0.01)
+        self.assertEqual(lbl, "shoulder_press")
+
+        # Fast 1.4s (~0.71 Hz) push-press cadence must NOT be halved by the <1.6s bounce octave guard
+        fast_sp = _synth_gym_wave(14, 50.0, 0.71, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)
+        fast_evs = detect_rep_events(*fast_sp, sample_rate_hz=50.0, exercise_hint=ExerciseKind.SHOULDER_PRESS)
+        self.assertGreaterEqual(len(fast_evs), 8)
+
+        # Alternating curl pattern: 5 physical single-arm pulses separated by 1.6s resting dwells (observed=5, inferred=10)
+        hz = 50.0
+        n = 900  # 18s = 5 alternating 1.6s curls + 2.0s rest dwell between each left/right cycle
+        ax_a, ay_a, az_a, gx_a, gy_a, gz_a = [], [], [], [], [], []
+        for i in range(n):
+            t = i / hz
+            phase = t % 3.6
+            if 0.2 <= phase <= 1.6:
+                s = math.sin(math.pi * (phase - 0.2) / 1.4)
+                c = math.cos(math.pi * (phase - 0.2) / 1.4)
+                ax_a.append(0.18 + 0.05 * s)
+                ay_a.append(0.55 + 0.28 * s)
+                az_a.append(0.72 + 0.28 * s)
+                gx_a.append(135.0 * c)
+                gy_a.append(40.0 * s)
+                gz_a.append(25.0 * c)
+            else:
+                ax_a.append(0.18)
+                ay_a.append(0.55)
+                az_a.append(0.72)
+                gx_a.append(0.0)
+                gy_a.append(0.0)
+                gz_a.append(0.0)
+        alt_summ = analyze_gym_session(ax_a, ay_a, az_a, gx_a, gy_a, gz_a, sample_rate_hz=hz)
+        self.assertEqual(len(alt_summ.sets), 1)
+        seg = alt_summ.sets[0]
+        self.assertEqual(seg.observed_single_wrist_reps, seg.rep_count)
+        self.assertLessEqual(abs(seg.observed_single_wrist_reps - 5), 1)
+        self.assertTrue(seg.unilateral_alternating)
+        self.assertEqual(seg.inferred_alternating_total_reps, 2 * seg.observed_single_wrist_reps)
 
 
 if __name__ == "__main__":

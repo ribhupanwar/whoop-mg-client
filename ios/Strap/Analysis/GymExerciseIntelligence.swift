@@ -65,6 +65,8 @@ enum GymExerciseIntelligence {
         var shadowHierarchicalExercise: ExerciseKind? = nil
         var shadowHierarchicalConfidence: Double? = nil
         var unilateralAlternating: Bool = false
+        var observedSingleWristReps: Int = 0
+        var inferredAlternatingTotalReps: Int? = nil
         var repEvents: [RepEvent] = []
 
         enum CodingKeys: String, CodingKey {
@@ -72,7 +74,7 @@ enum GymExerciseIntelligence {
             case partialRepsRejected, shadow70DExercise, shadow70DConfidence
             case shadowCanonicalExercise, shadowCanonicalConfidence
             case shadowFamily, shadowHierarchicalExercise, shadowHierarchicalConfidence
-            case unilateralAlternating, repEvents
+            case unilateralAlternating, observedSingleWristReps, inferredAlternatingTotalReps, repEvents
         }
 
         init(
@@ -91,6 +93,8 @@ enum GymExerciseIntelligence {
             shadowHierarchicalExercise: ExerciseKind? = nil,
             shadowHierarchicalConfidence: Double? = nil,
             unilateralAlternating: Bool = false,
+            observedSingleWristReps: Int? = nil,
+            inferredAlternatingTotalReps: Int? = nil,
             repEvents: [RepEvent] = []
         ) {
             self.startUnix = startUnix
@@ -108,6 +112,8 @@ enum GymExerciseIntelligence {
             self.shadowHierarchicalExercise = shadowHierarchicalExercise
             self.shadowHierarchicalConfidence = shadowHierarchicalConfidence
             self.unilateralAlternating = unilateralAlternating
+            self.observedSingleWristReps = observedSingleWristReps ?? repCount
+            self.inferredAlternatingTotalReps = inferredAlternatingTotalReps
             self.repEvents = repEvents
         }
 
@@ -128,6 +134,8 @@ enum GymExerciseIntelligence {
             shadowHierarchicalExercise = try c.decodeIfPresent(ExerciseKind.self, forKey: .shadowHierarchicalExercise)
             shadowHierarchicalConfidence = try c.decodeIfPresent(Double.self, forKey: .shadowHierarchicalConfidence)
             unilateralAlternating = try c.decodeIfPresent(Bool.self, forKey: .unilateralAlternating) ?? false
+            observedSingleWristReps = try c.decodeIfPresent(Int.self, forKey: .observedSingleWristReps) ?? repCount
+            inferredAlternatingTotalReps = try c.decodeIfPresent(Int.self, forKey: .inferredAlternatingTotalReps)
             repEvents = try c.decodeIfPresent([RepEvent].self, forKey: .repEvents) ?? []
         }
     }
@@ -551,13 +559,18 @@ enum GymExerciseIntelligence {
             for (fLo, fHi) in bandRanges {
                 var pBand = 0.0
                 for f in [fLo, 0.5 * (fLo + fHi), fHi] {
-                    let w = 2.0 * Double.pi * f / sampleRateHz
+                    let w2 = 2.0 * (2.0 * Double.pi * f / sampleRateHz)
+                    let csS = cos(w2), snS = sin(w2)
+                    var cR = 1.0, sR = 0.0
                     var reV = 0.0, imV = 0.0
                     var i = 0
                     while i < n {
-                        let angle = w * Double(i)
-                        reV += c[i] * cos(angle)
-                        imV += c[i] * sin(angle)
+                        let ci = c[i]
+                        reV += ci * cR
+                        imV += ci * sR
+                        let cNext = cR * csS - sR * snS
+                        sR = cR * snS + sR * csS
+                        cR = cNext
                         i += 2
                     }
                     pBand += reV * reV + imV * imV
@@ -827,7 +840,86 @@ enum GymExerciseIntelligence {
         return (famAccepted ? topFam.key : nil, exAccepted ? bestEx.0 : nil, topFam.value, bestEx.1)
     }
 
-    private static let hybrid65DBundle: (mu: [Double], sd: [Double], centroids: [String: [[Double]]]) = {
+    static func fitFisherCenteredMultiCentroid(
+        samplesByLabel: [String: [[Double]]],
+        kPerClass: Int = 4,
+        floorW: Double = 0.45,
+        capW: Double = 2.2,
+        priorWVar: Double = 0.20
+    ) -> (mu: [Double], sd: [Double], fw: [Double], wg: [Double], centroids: [String: [[Double]]]) {
+        let allVecs = samplesByLabel.values.flatMap { $0 }
+        guard let d = allVecs.first?.count, d > 0 else {
+            let z = [Double](repeating: 0.0, count: 65)
+            let o = [Double](repeating: 1.0, count: 65)
+            return (z, o, o, z, [:])
+        }
+        let mu = (0..<d).map { i in Stats.mean(allVecs.map { $0[i] }) }
+        let sd = (0..<d).map { i in max(1e-6, Stats.mean(allVecs.map { ($0[i] - mu[i]) * ($0[i] - mu[i]) }).squareRoot()) }
+        var zBy: [String: [[Double]]] = [:]
+        for (cls, vecs) in samplesByLabel where !vecs.isEmpty {
+            zBy[cls] = vecs.map { v in (0..<d).map { (v[$0] - mu[$0]) / sd[$0] } }
+        }
+        let cMeans = zBy.mapValues { zs in (0..<d).map { i in Stats.mean(zs.map { $0[i] }) } }
+        let zAll = zBy.values.flatMap { $0 }
+        let gMean = (0..<d).map { i in Stats.mean(zAll.map { $0[i] }) }
+        let nTot = Double(max(1, allVecs.count))
+        var fw: [Double] = []; fw.reserveCapacity(d)
+        for i in 0..<d {
+            if sd[i] <= 1e-5 { fw.append(0.0); continue }
+            var bVar = 0.0, wVar = 0.0
+            for (c, zs) in zBy {
+                let cm = cMeans[c]![i]
+                bVar += Double(zs.count) * (cm - gMean[i]) * (cm - gMean[i])
+                for z in zs { wVar += (z[i] - cm) * (z[i] - cm) }
+            }
+            fw.append(min(capW, max(floorW, ((bVar / nTot) / ((wVar / nTot) + priorWVar)).squareRoot())))
+        }
+        let wBy = zBy.mapValues { zs in zs.map { z in (0..<d).map { z[$0] * fw[$0] } } }
+        let wAll = wBy.values.flatMap { $0 }
+        let wg = (0..<d).map { i in Stats.mean(wAll.map { $0[i] }) }
+        var centroids: [String: [[Double]]] = [:]
+        for cls in wBy.keys.sorted() {
+            guard let ws = wBy[cls], !ws.isEmpty else { continue }
+            let embs = ws.map { v in l2Normalize((0..<d).map { v[$0] - wg[$0] }) }
+            let step = max(1, embs.count / max(1, kPerClass))
+            var subs: [[Double]] = []
+            var idx = 0
+            while idx < embs.count {
+                let grp = Array(embs[idx..<min(embs.count, idx + step)])
+                if !grp.isEmpty {
+                    subs.append(l2Normalize((0..<d).map { j in Stats.mean(grp.map { $0[j] }) }))
+                }
+                idx += step
+            }
+            if !subs.isEmpty { centroids[cls] = subs }
+        }
+        return (mu, sd, fw, wg, centroids)
+    }
+
+    static func scoreFisherCenteredMultiCentroid(
+        feats: [Double],
+        mu: [Double],
+        sd: [Double],
+        fw: [Double],
+        wg: [Double],
+        centroids: [String: [[Double]]],
+        rejectSim: Double = 0.25,
+        rejectMargin: Double = 0.02
+    ) -> (label: String?, similarity: Double, margin: Double) {
+        let d = mu.count
+        guard !centroids.isEmpty, feats.count >= d else { return (nil, 0.0, 0.0) }
+        let e = l2Normalize((0..<d).map { ((feats[$0] - mu[$0]) / max(1e-6, sd[$0])) * fw[$0] - wg[$0] })
+        let scored = centroids.map { cls, cts -> (String, Double) in
+            let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            return (cls, s)
+        }.sorted { $0.1 > $1.1 }
+        let best = scored[0]
+        let margin = best.1 - (scored.count > 1 ? scored[1].1 : 0.0)
+        let accepted = best.1 >= rejectSim && margin >= rejectMargin
+        return (accepted ? best.0 : nil, best.1, margin)
+    }
+
+    private static let hybrid65DBundle: (mu: [Double], sd: [Double], fw: [Double], wg: [Double], centroids: [String: [[Double]]]) = {
         let specs: [(ExerciseKind, (Double, Double, Double, Double, Double, Double, Double))] = [
             (.shoulderPress,   (0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22.0)),
             (.chestPress,      (0.25, 0.85, 0.35, 0.05, 0.05, 0.55, 22.0)),
@@ -862,7 +954,7 @@ enum GymExerciseIntelligence {
             }
             samplesByLabel[kind.rawValue] = vecs
         }
-        return fitCanonicalMultiCentroid(samplesByLabel: samplesByLabel, kPerClass: 4)
+        return fitFisherCenteredMultiCentroid(samplesByLabel: samplesByLabel, kPerClass: 4)
     }()
 
     static func classifyHierarchicalShadow65D(
@@ -873,15 +965,26 @@ enum GymExerciseIntelligence {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= 20 else { return (.unknown, .unknown, 0) }
         let feats = embedHybrid65D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
-        let bundle = hybrid65DBundle
+        let b = hybrid65DBundle
+        let d = b.mu.count
+        let e = l2Normalize((0..<d).map { ((feats[$0] - b.mu[$0]) / max(1e-6, b.sd[$0])) * b.fw[$0] - b.wg[$0] })
+        let exScores = b.centroids.map { cls, cts -> (String, Double) in
+            let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            return (cls, s)
+        }.sorted { $0.1 > $1.1 }
         let famMap = Dictionary(uniqueKeysWithValues: ExerciseKind.allCases.filter { $0 != .unknown }.map { ($0.rawValue, $0.family.rawValue) })
-        let sc = scoreHierarchicalModel(
-            feats: feats, mu: bundle.mu, sd: bundle.sd, centroids: bundle.centroids,
-            familyByLabel: famMap, rejectSim: 0.50, rejectMargin: 0.015
-        )
-        let fam = sc.family.flatMap(ExerciseFamily.init(rawValue:)) ?? .unknown
-        let ex = sc.label.flatMap(ExerciseKind.init(rawValue:)) ?? .unknown
-        return (fam, ex, min(0.99, max(0.0, ex == .unknown ? sc.familySim : sc.exactSim)))
+        var famScores: [String: Double] = [:]
+        for (cls, sc) in exScores {
+            let fm = famMap[cls] ?? "unknown"
+            if famScores[fm] == nil || sc > famScores[fm]! { famScores[fm] = sc }
+        }
+        let topFam = famScores.sorted { $0.value > $1.value }[0]
+        let inFam = exScores.filter { famMap[$0.0] == topFam.key }
+        let best = inFam[0]
+        let margin = best.1 - (inFam.count > 1 ? inFam[1].1 : 0.0)
+        let fam = topFam.value >= 0.30 ? (ExerciseFamily(rawValue: topFam.key) ?? .unknown) : .unknown
+        let ex = (fam != .unknown && margin >= 0.015) ? (ExerciseKind(rawValue: best.0) ?? .unknown) : .unknown
+        return (fam, ex, min(0.99, max(0.0, ex == .unknown ? topFam.value : best.1)))
     }
 
     static func buildTemporalRepWindow11Ch(
@@ -1017,10 +1120,10 @@ enum GymExerciseIntelligence {
                 }
                 if var bestLag = acf.max(by: { $0.value < $1.value })?.key {
                     let bestVal = acf[bestLag] ?? 0.0
-                    if bestLag < 18 {
+                    if bestLag < 16 {
                         let dbl = bestLag * 2
                         for candD in [dbl - 1, dbl, dbl + 1] {
-                            if let v = acf[candD], v >= 0.82 * max(0.0, bestVal), v >= 0.25 {
+                            if let v = acf[candD], v > 1.12 * max(0.0, bestVal), v >= 0.25 {
                                 bestLag = candD
                                 break
                             }
@@ -1269,12 +1372,15 @@ enum GymExerciseIntelligence {
             let rejCnt = max(idxCl == 0 ? detailed.partialRejected : 0, useCC ? cc.partialRejected : 0)
             var isAlt = false
             if useCC, ccEvsIn.count >= 3, (rotationalExercises.contains(ex) || hierFam == .rotationalIsolation) {
-                let gaps = (1..<ccEvsIn.count).map { ccEvsIn[$0].onsetS - ccEvsIn[$0 - 1].completionS }
-                let acts = ccEvsIn.map { max(0.1, $0.completionS - $0.onsetS) }
+                let cycles = (1..<ccEvsIn.count).map { ccEvsIn[$0].returnS - ccEvsIn[$0 - 1].returnS }
+                let acts = ccEvsIn.map {
+                    min(max(0.1, $0.returnS - $0.onsetS), 2.5 * max(0.1, $0.returnS - $0.peakS))
+                }
+                let meanCycle = max(0.1, Stats.mean(cycles))
                 let meanAct = Stats.mean(acts)
-                let meanGap = max(0.0, Stats.mean(gaps))
-                let duty = meanAct / max(0.1, meanAct + meanGap)
-                isAlt = duty < 0.55 && meanGap >= 0.85
+                let dwellS = max(0.0, meanCycle - meanAct)
+                let duty = meanAct / meanCycle
+                isAlt = duty < 0.55 && dwellS >= 0.85
             }
             sets.append(ExerciseSetSegment(
                 startUnix: startUnix + max(0, cl[0] - 1.0),
@@ -1289,6 +1395,8 @@ enum GymExerciseIntelligence {
                 shadowHierarchicalExercise: hierEx,
                 shadowHierarchicalConfidence: hierConf,
                 unilateralAlternating: isAlt,
+                observedSingleWristReps: repCnt,
+                inferredAlternatingTotalReps: isAlt ? (2 * repCnt) : nil,
                 repEvents: useCC ? ccEvsIn : []
             ))
         }
