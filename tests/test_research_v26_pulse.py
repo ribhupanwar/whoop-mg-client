@@ -90,6 +90,19 @@ class V26PulseEvidenceTests(unittest.TestCase):
         evidence.ingest(_records(60.0, count=8)[-1])
         self.assertIsNotNone(evidence.candidate)
 
+    def test_raw_burst_wrap_and_channel_state_each_reset_optical_window(self):
+        for field, before, after in (("burst_seq", 65535, 0), ("channel_state", 1, 2)):
+            with self.subTest(field=field):
+                evidence = V26PulseEvidence()
+                for i, record in enumerate(_records(60.0, count=16)):
+                    setattr(record, field, before if i < 8 else after)
+                    evidence.ingest(record)
+                    if i in (7, 15):
+                        self.assertIsNotNone(evidence.candidate)
+                        self.assertAlmostEqual(evidence.candidate.bpm, 60.0, delta=1.5)
+                    else:
+                        self.assertIsNone(evidence.candidate)
+
     def test_non_morphology_record_resets_the_window(self):
         records = _records(60.0)
         records[3].morphology_pass = 0

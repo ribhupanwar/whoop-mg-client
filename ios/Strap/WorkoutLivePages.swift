@@ -392,7 +392,8 @@ struct MapPage<RecenterButton: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             // Keep horizontal swipes available to the pager over the map.
-            Map(position: $mapPosition, interactionModes: [.zoom]) {
+            ZStack(alignment: .bottomTrailing) {
+                Map(position: $mapPosition, interactionModes: [.zoom]) {
                 UserAnnotation()
                 if route.count >= 2 {
                     MapPolyline(coordinates: route.map(\.coordinate))
@@ -414,9 +415,11 @@ struct MapPage<RecenterButton: View>: View {
                         .allowsHitTesting(false)
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
+                // Keep the SwiftUI control outside the native Map accessibility subtree.
                 recenterButton.padding(15)
+                    .zIndex(1)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack(spacing: 0) {
                 WorkoutMetric(label: "DISTANCE", value: availability == .available || !route.isEmpty

@@ -2,6 +2,66 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testForegroundIntentSurvivesStartupUntilTheDrainActuallyBegins() {
+        var intent = ForegroundHistoryIntent()
+        let launch = Date(timeIntervalSince1970: 1000)
+        XCTAssertTrue(intent.activate(at: launch))
+        // Connection and notification readiness can arrive as separate events.
+        XCTAssertFalse(intent.activate(at: launch.addingTimeInterval(0.1)))
+        XCTAssertEqual(intent.pendingAt, launch)
+        XCTAssertEqual(intent.beginDrain(), launch)
+        XCTAssertNil(intent.beginDrain())
+        XCTAssertFalse(intent.activate(at: launch.addingTimeInterval(1)))
+        XCTAssertNil(intent.pendingAt)
+    }
+
+    func testWarmActivationQueuesOneSyncDuringAnExistingDrainOrSave() {
+        var intent = ForegroundHistoryIntent()
+        let now = Date(timeIntervalSince1970: 1000)
+        intent.activate(at: now)
+        XCTAssertEqual(intent.beginDrain(), now)
+        intent.deactivate()
+        let resumedAt = now.addingTimeInterval(2)
+        XCTAssertTrue(intent.activate(at: resumedAt))
+        XCTAssertFalse(intent.activate(at: resumedAt.addingTimeInterval(0.1)))
+        XCTAssertEqual(intent.pendingAt, resumedAt)
+        XCTAssertEqual(intent.beginDrain(), resumedAt)
+        intent.deactivate()
+        XCTAssertNil(intent.pendingAt)
+    }
+
+    func testInactiveSceneCanResumeWithoutDroppingAnOutstandingIntent() {
+        var intent = ForegroundHistoryIntent()
+        let launch = Date(timeIntervalSince1970: 1000)
+        intent.activate(at: launch)
+        intent.sceneBecameInactive()
+        XCTAssertTrue(intent.isActive, "A transient inactive scene still has foreground execution budget")
+        XCTAssertTrue(intent.activate(at: launch.addingTimeInterval(1)))
+        XCTAssertEqual(intent.beginDrain(), launch)
+        intent.sceneBecameInactive()
+        let resumedAt = launch.addingTimeInterval(2)
+        XCTAssertTrue(intent.activate(at: resumedAt))
+        XCTAssertEqual(intent.beginDrain(), resumedAt)
+    }
+
+    func testDurableCompletionCannotAppearAlongsideNewerWorkOrFailure() {
+        func stage(preparing: Bool = false, receiving: Bool = false, validating: Bool = false,
+                   saving: Bool = false, analyzing: Bool = false, failed: Bool = false,
+                   incomplete: Bool = false) -> HistorySyncPresentation {
+            HistorySyncPresentation(preparing: preparing, receiving: receiving, validating: validating,
+                saving: saving, analyzing: analyzing, failed: failed, incomplete: incomplete,
+                hasDurableCompletion: true)
+        }
+        XCTAssertEqual(stage(), .complete)
+        XCTAssertEqual(stage(preparing: true), .preparing)
+        XCTAssertEqual(stage(receiving: true, failed: true), .receiving)
+        XCTAssertEqual(stage(receiving: true, validating: true), .validating)
+        XCTAssertEqual(stage(saving: true, analyzing: true), .saving)
+        XCTAssertEqual(stage(analyzing: true), .analyzing)
+        XCTAssertEqual(stage(failed: true), .failed)
+        XCTAssertEqual(stage(incomplete: true), .idle)
+    }
+
     func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
         let start = Date(timeIntervalSince1970: 1000)
         func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,
@@ -28,6 +88,97 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(95, queued: 24, written: 70), .firmwareResponse)
         XCTAssertNil(timeout(104.9, queued: 24, written: 70, accepted: 80))
         XCTAssertEqual(timeout(105, queued: 24, written: 70, accepted: 80), .firstFrame)
+    }
+
+    func testEmptyDrainRecentFrontierConfirmationRequiresRecentFrontierClockAndZeroBacklog() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let recent = Int(now.timeIntervalSince1970) - 1800
+        let thirtySixHoursOld = Int(now.timeIntervalSince1970) - 36 * 3600
+        let futureFrontier = Int(now.timeIntervalSince1970) + 1800
+
+        XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        // OpenStrap kDrainedEmptyGapSec (300s) allows small clock/buffer lead <= 300s.
+        XCTAssertTrue(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent + 240, durableFrontierUnix: recent
+        ))
+        // A 36-hour-old archive or absent/future frontier must never confirm up-to-date.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: thirtySixHoursOld, durableFrontierUnix: thirtySixHoursOld
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: futureFrontier
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: nil
+        ))
+        // Missing range preflight correlation, missing pages, missing strap newest,
+        // or unauthenticated hardware must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: false, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: nil,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: nil, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: false, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        // Contradictory backlog or clock/generation mismatch or >300s strap lead must reject.
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 5,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: false,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: false, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent, durableFrontierUnix: recent
+        ))
+        XCTAssertFalse(HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
+            now: now, completed: true, persistClean: true, integrityClean: true,
+            generationMatches: true, connectionMatches: true, clockRevisionMatches: true,
+            authenticated: true, rangePreflightConfirmed: true, reportedPages: 0,
+            strapReportedNewestUnix: recent + 301, durableFrontierUnix: recent
+        ))
     }
 
     func testMatchingPendingRangeDoesNotSettleOrReleaseFallback() {
@@ -71,6 +222,32 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(range.maySendHistory(now: start.addingTimeInterval(4)))
     }
 
+    func testConfirmedRangeWakeupRequiresBothCallbacksAndRejectsPendingOrRetiredReplies() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        var range = HistoryRangePreflight(queuedAt: now)
+        range.noteDispatch(sequence: 7)
+        XCTAssertFalse(range.isConfirmed)
+        XCTAssertTrue(range.receive(sequence: 7))
+        XCTAssertFalse(range.isConfirmed)
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.isConfirmed)
+        XCTAssertTrue(range.maySendHistory(now: now))
+        range.noteDispatch(sequence: 8)
+        XCTAssertFalse(range.isConfirmed)
+        range.noteWrite(at: now)
+        XCTAssertFalse(range.receive(sequence: 7))
+        XCTAssertTrue(range.notePending(sequence: 8))
+        XCTAssertFalse(range.isConfirmed)
+        XCTAssertFalse(range.maySendHistory(now: now.addingTimeInterval(6)))
+        XCTAssertTrue(range.receive(sequence: 8))
+        XCTAssertTrue(range.isConfirmed)
+        XCTAssertTrue(range.maySendHistory(now: now))
+        range.noteDispatch(sequence: 9)
+        range.noteWrite(at: now)
+        XCTAssertTrue(range.maySendHistory(now: now.addingTimeInterval(5)))
+        XCTAssertFalse(range.isConfirmed, "A timer fallback is not a confirmed callback wakeup")
+    }
+
     func testRangeFallbackStartsAtActualWriteAndDoesNotShortenHistoryBudget() {
         let start = Date(timeIntervalSince1970: 1_000)
         var range = HistoryRangePreflight(queuedAt: start.addingTimeInterval(24))
@@ -98,6 +275,109 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(timeout(148, sent: 88), .commandWrite)
         XCTAssertNil(timeout(154.9, sent: 88, written: 110, accepted: 130))
         XCTAssertEqual(timeout(155, sent: 88, written: 110, accepted: 130), .firstFrame)
+    }
+
+    private func incident(stage: HistoryOffloadIncident.Stage = .firstFrame,
+                          bytes: Int = 0, afterAcceptance: Int = 0, rejected: Int = 0,
+                          pages: Int? = nil, written: Bool = true, accepted: Bool = true) -> HistoryOffloadIncident {
+        HistoryOffloadIncident(peerID: "fixture-peer", observedAt: Date(timeIntervalSince1970: 1000),
+                               firmware: "fixture-version", stage: stage, requestWritten: written,
+                               requestAccepted: accepted, reportedPages: pages, dataBytesDuringPass: bytes,
+                               dataBytesAfterAcceptance: afterAcceptance, rejectedDataCallbacks: rejected,
+                               historicalFrames: 0)
+    }
+
+    func testHistoryIncidentDistinguishesSilenceFromUnusablePayload() {
+        let silent = incident()
+        XCTAssertTrue(silent.diagnosis.contains("no nonempty data callbacks"))
+        XCTAssertTrue(incident(bytes: 512, afterAcceptance: 512).diagnosis.contains("no history records were decoded"))
+        XCTAssertTrue(incident(rejected: 1).diagnosis.contains("callbacks were rejected"))
+        XCTAssertTrue(incident(stage: .backlogWithoutRecords, pages: 3).diagnosis.contains("reported stored pages"))
+        XCTAssertTrue(incident(stage: .emptyRecoveryWithoutRange).diagnosis.contains("confirmed history range"))
+        XCTAssertTrue(incident(stage: .persistence, bytes: 512).diagnosis.contains("durable archive write failed"))
+        XCTAssertTrue(incident(stage: .firmwareResponse, accepted: false).diagnosis.contains("No final firmware response"))
+        XCTAssertTrue(incident(stage: .commandWrite, written: false, accepted: false).diagnosis.contains("write was not confirmed"))
+        XCTAssertTrue(incident(stage: .rangeWrite, written: false, accepted: false).diagnosis.contains("range query write"))
+        XCTAssertTrue(incident(stage: .notificationReadiness, written: false, accepted: false).diagnosis.contains("subscription was not ready"))
+        XCTAssertTrue(silent.evidence.contains("Reported pages: unknown"))
+        XCTAssertFalse(silent.evidence.contains("fixture-peer"))
+        XCTAssertTrue(incident(pages: 0).evidence.contains("Reported pages: 0"))
+    }
+
+    func testEmptyRecoveryRequiresConfirmedRangeOrHistoricalFrames() {
+        for recovering in [false, true] {
+            XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: 0, reportedPages: 4, recoveringSilentOffload: recovering), .backlogWithoutRecords)
+            XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+                historicalFrames: 0, reportedPages: 0, recoveringSilentOffload: recovering))
+        }
+        XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 0, reportedPages: nil, recoveringSilentOffload: true), .emptyRecoveryWithoutRange)
+        XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 0, reportedPages: nil, recoveringSilentOffload: false))
+        XCTAssertNil(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: 1, reportedPages: nil, recoveringSilentOffload: true))
+    }
+
+    func testHistoryIncidentRoundTripAndPeerScope() throws {
+        let original = incident(bytes: 2048, afterAcceptance: 1024, rejected: 2, pages: 8)
+        let restored = try JSONDecoder().decode(HistoryOffloadIncident.self, from: JSONEncoder().encode(original))
+        XCTAssertEqual(restored, original)
+        XCTAssertTrue(restored.belongs(to: "fixture-peer"))
+        XCTAssertFalse(restored.belongs(to: "other-peer"))
+        XCTAssertFalse(restored.belongs(to: nil))
+        XCTAssertTrue(restored.evidence.contains("Bytes after acceptance: 1024"))
+    }
+
+    func testResponsiveEmptyCompletionGetsOnlyOneNonTrimmingRetry() {
+        var failure = incident(stage: .backlogWithoutRecords, bytes: 1024,
+                               afterAcceptance: 1024, pages: 3)
+        var evidence = HistoryOffloadDataEvidence()
+        evidence.observe(type: BandPacket.metadata)
+        failure.dataRouteEvidence = evidence
+        func shouldRetry(_ value: HistoryOffloadIncident, attempts: Int = 0, silent: Int = 0) -> Bool {
+            HistorySyncPolicy.shouldRetryResponsiveEmptyCompletion(
+                incident: value, repairAttempts: attempts, silentFailures: silent)
+        }
+        XCTAssertFalse(shouldRetry(failure), "A completion marker alone cannot establish a responsive payload route")
+        evidence.observe(type: BandPacket.realtimeData)
+        evidence.observe(type: BandPacket.consoleLog)
+        failure.dataRouteEvidence = evidence
+        XCTAssertEqual(evidence.historicalFrames, 0)
+        XCTAssertEqual(evidence.nonMetadataFrames, 2)
+        XCTAssertTrue(shouldRetry(failure))
+        XCTAssertFalse(shouldRetry(failure, attempts: 1))
+        XCTAssertFalse(shouldRetry(failure, silent: 1))
+        XCTAssertFalse(shouldRetry(incident(stage: .backlogWithoutRecords, bytes: 1024, afterAcceptance: 1024, pages: 3)))
+        var rejected = incident(stage: .backlogWithoutRecords, bytes: 1024,
+                                afterAcceptance: 1024, rejected: 1, pages: 3)
+        rejected.dataRouteEvidence = evidence
+        XCTAssertFalse(shouldRetry(rejected))
+        var corrupt = evidence
+        corrupt.recordReassembly(dropped: 1, bad: 1, unsupported: 0)
+        failure.dataRouteEvidence = corrupt
+        XCTAssertFalse(shouldRetry(failure))
+        evidence.observe(type: BandPacket.historicalData)
+        failure.dataRouteEvidence = evidence
+        XCTAssertFalse(shouldRetry(failure), "Actual history must follow the ordinary integrity path")
+        XCTAssertTrue(failure.evidence.contains("0x2F:1"))
+    }
+
+    func testHistoryRouteCensusReceiptRoundTripAndLegacyReceipt() throws {
+        var original = incident(stage: .backlogWithoutRecords, bytes: 1024, afterAcceptance: 1024, pages: 3)
+        var evidence = HistoryOffloadDataEvidence()
+        evidence.observe(type: BandPacket.realtimeData)
+        evidence.observe(type: BandPacket.metadata)
+        original.dataRouteEvidence = evidence
+        let encoded = try JSONEncoder().encode(original)
+        XCTAssertEqual(try JSONDecoder().decode(HistoryOffloadIncident.self, from: encoded), original)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "dataRouteEvidence")
+        let restored = try JSONDecoder().decode(HistoryOffloadIncident.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.dataRouteEvidence)
+        XCTAssertEqual(restored.historicalFrames, 0)
+        XCTAssertEqual(restored.reportedPages, 3)
     }
 
     func testSilentOffloadCooldownEscalatesAndRemainsBounded() {

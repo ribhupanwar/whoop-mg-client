@@ -28,7 +28,7 @@ struct HomeView: View {
     @State private var isPullRefreshing = false
     @State private var syncSuccessAt: Date?
     @State private var syncSuccessDismissal: Task<Void, Never>?
-    @State private var hasObservedInitialSync = false
+    @State private var lastPresentedSyncAt: Date?
     @State private var dayOffset = 0
     @State private var historicalScores: HomeDatedScores?
     @State private var showLogger = false
@@ -68,11 +68,11 @@ struct HomeView: View {
         if previewsActiveRefresh { return true }
         guard !demo else { return false }
         return isPullRefreshing || HomeHistoryRefresh.isActive(
-            status: store.band.status,
-            saving: store.band.isSavingHistory,
-            analyzing: store.band.isAnalyzingHistory,
-            failed: store.band.historySyncError != nil
-        )
+            status: store.band.status, stage: store.band.historySyncPresentation)
+    }
+
+    private var presentableSyncCompletion: Date? {
+        store.band.historySyncPresentation == .complete ? store.band.lastHistorySyncAt : nil
     }
 
     private var isRefreshingVisible: Bool {
@@ -94,7 +94,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        Screen(canvas: .appDeepCanvas) {
+        Screen(canvas: .appHomeCanvas) {
             VStack(alignment: .leading, spacing: 0) {
                 if dayOffset != 0 {
                     Text("Recorded scores and activities · Health, Stress and Day in Review show latest available data")
@@ -103,7 +103,8 @@ struct HomeView: View {
                         .padding(.bottom, 5)
                         .accessibilityIdentifier("home.history.scope")
                 }
-                if let completedAt = syncSuccessAt {
+                if let completedAt = syncSuccessAt,
+                   store.band.historySyncPresentation == .complete {
                     syncSuccessBanner(completedAt: completedAt)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
@@ -129,8 +130,8 @@ struct HomeView: View {
                 }
                 monitorDuo
                 myDayOutlook
-                activitiesCard
                 if dayOffset == 0 { tonightCard }
+                activitiesCard
                 journalCard
                 planCard
                 dashboardSection
@@ -144,7 +145,7 @@ struct HomeView: View {
         .onAppear {
             UIRefreshControl.appearance().tintColor = .clear
             // An existing persisted completion is not a new sync success.
-            hasObservedInitialSync = true
+            lastPresentedSyncAt = store.band.lastHistorySyncAt
             AppOpenDayTracker.recordOpen()
             appStreak = AppOpenStreak.stored().current
             nextWake = WakeAlarm.nextWakeDate()
@@ -190,7 +191,7 @@ struct HomeView: View {
                 // When expanded, let the unified screen canvas show through continuously without an abrupt bar.
                 if compactScores {
                     LinearGradient(
-                        colors: [.appCanvasTop, .appHomeHeaderBottom],
+                        colors: [.appHomeStickyTop, .appHomeHeaderBottom],
                         startPoint: .top, endPoint: .bottom
                     )
                     .ignoresSafeArea(edges: .top)
@@ -208,9 +209,7 @@ struct HomeView: View {
         .refreshable {
             guard !demo,
                   HomeHistoryRefresh.canRequest(
-                    status: store.band.status,
-                    saving: store.band.isSavingHistory,
-                    analyzing: store.band.isAnalyzingHistory
+                    status: store.band.status, stage: store.band.historySyncPresentation
                   ) else { return }
             isPullRefreshing = true
             defer { isPullRefreshing = false }
@@ -224,15 +223,11 @@ struct HomeView: View {
             let startTime = Date()
             var observedActive = false
             while Date().timeIntervalSince(startTime) < 35 {
-                if store.band.historySyncError != nil {
+                let stage = store.band.historySyncPresentation
+                if stage == .failed {
                     break
                 }
-                let active = HomeHistoryRefresh.isActive(
-                    status: store.band.status,
-                    saving: store.band.isSavingHistory,
-                    analyzing: store.band.isAnalyzingHistory,
-                    failed: false
-                )
+                let active = HomeHistoryRefresh.isActive(status: store.band.status, stage: stage)
                 if active {
                     observedActive = true
                 } else if observedActive || Date().timeIntervalSince(startTime) > 1.2 {
@@ -245,15 +240,24 @@ struct HomeView: View {
                 }
             }
         }
-        .onChange(of: store.band.lastHistorySyncAt) { _, completedAt in
-            guard hasObservedInitialSync, let completedAt,
-                  store.band.historySyncError == nil else { return }
+        .onChange(of: presentableSyncCompletion) { _, completedAt in
+            guard let completedAt, completedAt != lastPresentedSyncAt else { return }
+            lastPresentedSyncAt = completedAt
             syncSuccessDismissal?.cancel()
             withAnimation(.easeInOut(duration: 0.25)) { syncSuccessAt = completedAt }
             syncSuccessDismissal = Task { @MainActor in
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { return }
                 withAnimation(.easeInOut(duration: 0.25)) { syncSuccessAt = nil }
+            }
+        }
+        .onChange(of: store.band.historySyncPresentation) { _, stage in
+            switch stage {
+            case .preparing, .receiving, .validating, .failed:
+                syncSuccessDismissal?.cancel()
+                syncSuccessAt = nil
+            case .idle, .saving, .analyzing, .complete:
+                break
             }
         }
         .onDisappear {
@@ -349,14 +353,9 @@ struct HomeView: View {
                     .environmentObject(store)
             }
         }
-        .sheet(isPresented: $showDeviceSettings) {
+        .fullScreenCover(isPresented: $showDeviceSettings) {
             NavigationStack {
                 DeviceSettingsView()
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { showDeviceSettings = false }
-                        }
-                    }
             }
         }
         .sheet(isPresented: $showDashboardCustomize) {
@@ -556,8 +555,8 @@ struct HomeView: View {
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.88)))
             }
             Text("STRAP")
-                .font(StrapTypography.body(18, weight: .medium))
-                .tracking(3.2)
+                .font(StrapTypography.body(16 * homeFontScale, weight: .medium))
+                .tracking(2.2 * homeFontScale)
                 .foregroundStyle(Color.appFG)
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, HomeRefreshConstants.titleToRingsGap)
@@ -656,17 +655,8 @@ struct HomeView: View {
 
     private var strain: Double? {
         if dayOffset != 0 { return selectedHistoricalScores?.strain }
-        // Keep the Home ring consistent with the daily Strain History bar while
-        // updating reactively in real time as live heart rate is streamed.
-        let today = JournalStore.dayKey(for: Date())
-        let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
-        if store.band.liveDayStrainDateKey == today, let live = store.band.liveDayStrain {
-            if let batch = batchStrain {
-                return max(batch, live)
-            }
-            return live
-        }
-        return batchStrain
+        // Same date-scoped local source as Strain detail, trends and widget.
+        return store.currentLocalStrain()
     }
 
     private func trioItem(label: String, text: String, progress: Double?, color: Color, ringSize: CGFloat) -> some View {
@@ -919,25 +909,28 @@ struct HomeView: View {
             .padding(.horizontal, 3)
             Button(action: openInsights) {
                 HStack(spacing: 10) {
-                    Image(systemName: "sun.max")
-                        .font(.system(size: 19 * homeFontScale))
-                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
+                    Image(systemName: "moon")
+                        .font(.system(size: 18 * homeFontScale, weight: .regular))
+                        .foregroundStyle(Color.appDayReviewIcon)
                     Text(dailyOutlookTitle)
-                        .font(StrapTypography.body(15 * homeFontScale, weight: .medium))
+                        .font(StrapTypography.body(14 * homeFontScale, weight: .semibold))
                         .foregroundStyle(Color.appFG)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.adaptive(dark: 0xE3C79C, light: 0x5E4B34))
+                        .foregroundStyle(Color.appAccent)
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 18)
-                .frame(minHeight: 48 * homeFontScale)
+                .padding(.leading, 12 * homeFontScale)
+                .padding(.trailing, 18 * homeFontScale)
+                .frame(minHeight: max(44, 48 * homeFontScale))
                 .background(
-                    LinearGradient(colors: [Color.adaptive(dark: 0x807765, light: 0xF2E5D8), Color.adaptive(dark: 0x324855, light: 0xE2F0F3)], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(stops: [
+                        .init(color: .appDayReviewLeading, location: 0),
+                        .init(color: .appDayReviewMiddle, location: 0.5),
+                        .init(color: .appDayReviewTrailing, location: 1)
+                    ], startPoint: .leading, endPoint: .trailing)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 )
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("home.dailyOutlook")
@@ -948,9 +941,9 @@ struct HomeView: View {
     private var dailyOutlookTitle: String {
         if dayOffset != 0 { return "View latest day in review" }
         guard let first = profileName.split(whereSeparator: \.isWhitespace).first else {
-            return "Daily Outlook"
+            return "Day In Review"
         }
-        return "\(first)'s Daily Outlook"
+        return "\(first)'s Day In Review"
     }
 
     private var homeSleepPresentation: HomeSleepPresentation {
@@ -1012,7 +1005,7 @@ struct HomeView: View {
     private var activitiesCard: some View {
         Panel(fill: .appCanvasCard) {
             HStack {
-                Text(dayOffset == 0 ? "TODAY'S ACTIVITIES" : dayLabel + " ACTIVITIES")
+                Text("ACTIVITIES")
                     .font(StrapTypography.body(11.5 * homeFontScale, weight: .bold))
                     .tracking(1.15)
                     .foregroundStyle(Color.appFG)
@@ -1498,7 +1491,7 @@ struct HomeView: View {
         Panel(fill: .appCanvasCard) {
             HStack {
                 Text("MY JOURNAL")
-                    .font(StrapTypography.body(11, weight: .medium))
+                    .font(StrapTypography.body(11.5 * homeFontScale, weight: .bold))
                     .tracking(0.8)
                     .foregroundStyle(Color.appFG)
                 Spacer()
@@ -1569,14 +1562,14 @@ struct HomeView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text("CUSTOMIZE")
-                            .font(StrapTypography.body(11, weight: .bold))
-                            .tracking(0.7)
+                            .font(StrapTypography.body(10.5 * homeFontScale, weight: .bold))
+                            .tracking(1.0 * homeFontScale)
                         Image(systemName: "pencil")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 13 * homeFontScale, weight: .medium))
                     }
-                    .foregroundStyle(Color.appFG)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9 * homeFontScale)
+                    .padding(.vertical, 5 * homeFontScale)
                     .background(
                         RoundedRectangle(cornerRadius: 5).fill(
                             LinearGradient(colors: [Color.appCustomizeStart, Color.appCustomizeEnd],
@@ -1633,14 +1626,21 @@ struct HomeView: View {
 
     private var planCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("My Plan").font(StrapTypography.body(24, weight: .bold))
+            Text("My Plan").font(StrapTypography.body(21 * homeFontScale, weight: .semibold))
             Button(action: openPlan) {
                 Panel(fill: .appCanvasCard) {
                     HStack(spacing: 18) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Build Your Best Self").font(StrapTypography.body(18, weight: .bold))
-                            Text("Set goals, track progress, and build a consistent routine.").font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                            Label("EXPLORE PLANS", systemImage: "arrow.right").font(StrapTypography.body(10, weight: .bold)).foregroundStyle(Color.appAccent)
+                            Text("Build Your Best Self").font(StrapTypography.body(14 * homeFontScale, weight: .semibold))
+                            Text("Set goals, track progress, and turn small actions into long-term wins.")
+                                .font(StrapTypography.body(12 * homeFontScale, weight: .medium))
+                                .foregroundStyle(Color.appMuted)
+                            HStack(spacing: 8) {
+                                Text("EXPLORE PLANS").tracking(0.8)
+                                Image(systemName: "arrow.right").font(.system(size: 13 * homeFontScale, weight: .medium))
+                            }
+                            .font(StrapTypography.body(11 * homeFontScale, weight: .bold))
+                            .foregroundStyle(Color.appAccent)
                         }
                         PlanOrbitView().frame(width: 90, height: 96)
                     }.foregroundStyle(Color.appFG)
@@ -1815,13 +1815,13 @@ enum HomeRefreshConstants {
 }
 
 enum HomeHistoryRefresh {
-    static func isActive(status: BandStatus, saving: Bool, analyzing: Bool, failed: Bool) -> Bool {
-        guard !failed else { return false }
-        return status == .authenticating || status == .draining || saving || analyzing
+    static func isActive(status: BandStatus, stage: HistorySyncPresentation) -> Bool {
+        guard stage != .failed else { return false }
+        return status == .authenticating || stage.isWorking
     }
 
-    static func canRequest(status: BandStatus, saving: Bool, analyzing: Bool) -> Bool {
-        guard !saving, !analyzing else { return false }
+    static func canRequest(status: BandStatus, stage: HistorySyncPresentation) -> Bool {
+        guard !stage.isWorking else { return false }
         switch status {
         case .authenticating, .draining, .scanning, .connecting, .reconnecting:
             return false

@@ -800,7 +800,7 @@ struct DashboardMetricIcon: View {
 // MARK: - Metric rows and tiles
 
 struct MetricRow: View {
-    private let valueFontSize: CGFloat = 20
+    private let valueFontSize: CGFloat = 21.5
     let icon: String
     let title: String
     let value: String
@@ -825,7 +825,7 @@ struct MetricRow: View {
             VStack(alignment: .trailing, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(value)
-                        .font(StrapTypography.metric(valueFontSize, compactFallback: true))
+                        .font(StrapTypography.metric(valueFontSize * layoutScale, compactFallback: true))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .foregroundStyle(Color.appFG)
@@ -838,7 +838,7 @@ struct MetricRow: View {
                         Image(systemName: "triangle.fill")
                             .font(.system(size: 7, weight: .bold))
                             .rotationEffect(.degrees(trendUp ? 0 : 180))
-                            .foregroundStyle(trendFavourable ? Color.appGood : Color.appWarn)
+                            .foregroundStyle(trendFavourable ? Color.appGood : Color.appDashboardUnfavourable)
                             .accessibilityLabel(trendFavourable ? "Favourable trend" : "Unfavourable trend")
                     }
                     if showsDisclosure {
@@ -850,8 +850,8 @@ struct MetricRow: View {
                 }
                 if let detail {
                     Text(detail)
-                        .font(StrapTypography.metric(11 * layoutScale, weight: .regular, compactFallback: true))
-                        .foregroundStyle(detailColor)
+                        .font(StrapTypography.metric(10 * layoutScale, weight: .medium, compactFallback: true))
+                        .foregroundStyle(detailColor == .appMuted ? Color.appDashboardSecondary : detailColor)
                         .multilineTextAlignment(.trailing)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)

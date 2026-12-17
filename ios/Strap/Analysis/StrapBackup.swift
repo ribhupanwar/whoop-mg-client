@@ -8,6 +8,9 @@ enum StrapBackup {
     struct Preview {
         let folder: URL
         let manifest: PersistenceDiagnostics.Manifest
+        /// True when `folder` is a temporary tree this module created for the
+        /// preview. The caller may discard it after staging or cancellation.
+        var isDisposable = false
         var description: String {
             "\(manifest.database?.rows ?? 0) SQLite records plus retained legacy/capture evidence · \(manifest.files.filter { !$0.path.hasPrefix("source-inventory/") }.count) files. Existing raw seconds and storage keys are retained. Conflicting collections are kept in the recovery archive, not silently replaced. Apply on next app launch."
         }
@@ -43,11 +46,83 @@ enum StrapBackup {
             || name == "sleep-recovery" || name.hasPrefix("sleep-recovery/")
             || name == "Strap"
     }
+    // Bound expanded data by free storage as well as an absolute safety ceiling.
+    // The previous 2 GB aggregate limit rejected legitimately retained history.
+    // The per-entry limit stays unchanged pending large-entry/ZIP64 validation.
+    static func extractionBudget(availableBytes: Int64?) throws -> UInt64 {
+        let reserve: Int64 = 512 * 1024 * 1024
+        let ceiling: UInt64 = 16 * 1024 * 1024 * 1024
+        guard let availableBytes, availableBytes > reserve else {
+            throw failure("Insufficient or unknown free storage for safe backup verification.")
+        }
+        return min(UInt64(availableBytes - reserve), ceiling)
+    }
+
+    /// Restores from an automatic incremental snapshot manifest. Every chunk and
+    /// file digest is verified while the tree is rebuilt in a temporary folder,
+    /// then the rebuilt tree goes through the same manifest, path, checksum and
+    /// preference validation as a ZIP before it can be staged.
+    ///
+    /// Encrypted snapshots use the Keychain key when present; otherwise pass the
+    /// recovery key (`recoveryKey`), which also re-saves the key to the Keychain.
+    static func inspectSnapshot(_ manifestURL: URL, recoveryKey: String? = nil,
+                                keyStore: BackupKeyStoring = defaultKeyStore) throws -> Preview {
+        let directory = manifestURL.deletingLastPathComponent()
+        guard manifestURL.pathExtension == "json", directory.lastPathComponent == "snapshots" else {
+            throw failure("Unsupported backup snapshot.")
+        }
+        var repository = ChunkedBackupRepository(root: directory.deletingLastPathComponent())
+        let manager = BackupEncryptionManager(store: keyStore)
+        if manager.isEnabled(repositoryRoot: repository.root) {
+            if let recoveryKey {
+                repository.keys = try manager.recover(repositoryRoot: repository.root, recoveryKey: recoveryKey)
+            } else {
+                repository.keys = try manager.keys(repositoryRoot: repository.root)
+            }
+        }
+        let id = manifestURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
+        do {
+            try repository.materialize(id, to: folder)
+            var preview = try validate(folder)
+            preview.isDisposable = true
+            return preview
+        } catch {
+            try? fm.removeItem(at: folder)
+            try? fm.removeItem(at: folder.appendingPathExtension("partial"))
+            throw error
+        }
+    }
+
+    /// Newest automatic snapshot that fully verifies. A damaged newer snapshot is
+    /// skipped (and reported only if none verifies), never partially restored.
+    static var defaultKeyStore: BackupKeyStoring {
+        #if canImport(Security)
+        return KeychainBackupKeyStore()
+        #else
+        return UnavailableKeyStore()
+        #endif
+    }
+
+    static func inspectLatestAutomatic(support: URL) throws -> Preview {
+        let repository = DailyLocalBackup.repository(in: support.appendingPathComponent("daily-backups", isDirectory: true))
+        var firstError: Error?
+        for url in repository.manifestFilesNewestFirst().prefix(5) {
+            do { return try inspectSnapshot(url) } catch { firstError = firstError ?? error }
+        }
+        throw firstError ?? failure("No automatic backup is available.")
+    }
+
     static func inspect(_ url: URL) throws -> Preview {
+        if url.pathExtension.lowercased() == "json" { return try inspectSnapshot(url) }
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
+            let space = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+            let budget = try extractionBudget(availableBytes: space.volumeAvailableCapacityForImportantUsage
+                ?? space.volumeAvailableCapacity.map(Int64.init))
             let archive = try Archive(url: url, accessMode: .read)
             var size: UInt64 = 0
             var paths = Set<String>()
@@ -60,7 +135,9 @@ enum StrapBackup {
                     throw failure("Unsafe, unknown or duplicate backup path: " + entry.path)
                 }
                 let bytes = UInt64(entry.uncompressedSize)
-                guard bytes <= 1_000_000_000, size <= 2_000_000_000 - bytes else { throw failure("Backup exceeds 2 GB extraction limit.") }
+                guard bytes <= 1_000_000_000, bytes <= budget, size <= budget - bytes else {
+                    throw failure("Backup exceeds available staging space or supported archive limits.")
+                }
                 size += bytes
             }
             // Preflight every path (including directories) before extraction.
@@ -81,20 +158,30 @@ enum StrapBackup {
                 _ = try archive.extract(entry) { chunk in
                     actual += UInt64(chunk.count)
                     extracted += UInt64(chunk.count)
-                    guard actual <= UInt64(entry.uncompressedSize), extracted <= 2_000_000_000 else {
+                    guard actual <= UInt64(entry.uncompressedSize), extracted <= size, extracted <= budget else {
                         throw failure("Backup extraction exceeds declared size.")
                     }
                     try handle.write(contentsOf: chunk)
                 }
                 guard actual == UInt64(entry.uncompressedSize) else { throw failure("Incomplete backup file.") }
             }
-            return try validate(folder)
+            guard extracted == size else { throw failure("Incomplete backup extraction.") }
+            var preview = try validate(folder)
+            preview.isDisposable = true
+            return preview
         } catch {
             try? fm.removeItem(at: folder)
             throw error
         }
     }
     static func validate(_ folder: URL, allowJournal: Bool = false) throws -> Preview {
+        let preview = try validateFiles(folder, allowJournal: allowJournal)
+        // Do not retain the decoded preference payload after verification.
+        try autoreleasepool { _ = try preferenceKeys(folder) }
+        return preview
+    }
+
+    private static func validateFiles(_ folder: URL, allowJournal: Bool) throws -> Preview {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let manifest = try decoder.decode(PersistenceDiagnostics.Manifest.self,
@@ -103,17 +190,22 @@ enum StrapBackup {
         var paths = Set<String>()
         for record in manifest.files where !record.path.hasPrefix("source-inventory/") {
             guard allowedPath(record.path), paths.insert(record.path).inserted else { throw failure("Invalid backup manifest path.") }
-            let data = try Data(contentsOf: folder.appendingPathComponent(record.path), options: .mappedIfSafe)
-            guard data.count == record.bytes, PersistenceDiagnostics.digest(data) == record.sha256 else {
+            let actual = try PersistenceDiagnostics.fileRecord(folder.appendingPathComponent(record.path), relativePath: record.path)
+            guard actual.bytes == record.bytes, actual.sha256 == record.sha256 else {
                 throw failure("Backup checksum mismatch: " + record.path)
             }
         }
+        let resolvedFolder = folder.resolvingSymlinksInPath().path
+        let folderPrefix = resolvedFolder.hasSuffix("/") ? resolvedFolder : resolvedFolder + "/"
         if let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
             for case let url as URL in entries {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isSymbolicLink != true else { throw failure("Backup contains a symbolic link.") }
                 if values.isRegularFile == true {
-                    let path = String(url.path.dropFirst(folder.path.count + 1))
+                    let resolvedURL = url.resolvingSymlinksInPath().path
+                    let path = resolvedURL.hasPrefix(folderPrefix)
+                        ? String(resolvedURL.dropFirst(folderPrefix.count))
+                        : String(url.path.dropFirst(folder.path.count + 1))
                     guard path == "manifest.json" || paths.contains(path) || (allowJournal && path == "restore-journal.json") else {
                         throw failure("Backup file is missing from the checksum manifest.")
                     }
@@ -121,11 +213,45 @@ enum StrapBackup {
             }
         }
         guard paths.contains("persisted-records.plist") else { throw failure("Backup has no persisted-record snapshot.") }
-        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: folder.appendingPathComponent("persisted-records.plist")), format: nil)
-        guard let preferences = plist as? [String: Any], preferences.keys.allSatisfy(PersistenceDiagnostics.permittedKey) else {
-            throw failure("Backup contains unsupported settings.")
-        }
         return Preview(folder: folder, manifest: manifest)
+    }
+
+    /// Streaming validation pass: every key must be allowlisted and unique and
+    /// the file well formed. Large values are consumed in pieces and dropped.
+    private static func preferenceKeys(_ folder: URL) throws -> [String] {
+        var keys: [String] = []
+        var visitor = PreferencePlistReader.Visitor()
+        visitor.begin = { keys.append($0) }
+        visitor.value = { key, _ in keys.append(key) }
+        try PreferencePlistReader.visit(folder.appendingPathComponent("persisted-records.plist"),
+                                        isAllowed: PersistenceDiagnostics.permittedKey, visitor)
+        return keys
+    }
+
+    /// Delivers wanted preferences one at a time. A `Data` value is assembled
+    /// only for the key being delivered, so peak memory is one value.
+    private static func forEachPreference(_ folder: URL, wanted: Set<String>,
+                                          _ body: (String, Any) throws -> Void) throws {
+        // `Visitor` stores escaping closures, so a non-escaping `body` cannot be
+        // captured directly. The visit completes synchronously before this
+        // returns, so `body` never actually outlives the call.
+        try withoutActuallyEscaping(body) { deliver in
+            var current: (key: String, data: Data)?
+            var visitor = PreferencePlistReader.Visitor()
+            visitor.begin = { key in if wanted.contains(key) { current = (key, Data()) } }
+            visitor.chunk = { piece in if current != nil { current?.data.append(piece) } }
+            visitor.end = { _ in
+                if let finished = current {
+                    current = nil
+                    try autoreleasepool { try deliver(finished.key, finished.data) }
+                }
+            }
+            visitor.value = { key, value in
+                if wanted.contains(key) { try autoreleasepool { try deliver(key, value) } }
+            }
+            try PreferencePlistReader.visit(folder.appendingPathComponent("persisted-records.plist"),
+                                            isAllowed: PersistenceDiagnostics.permittedKey, visitor)
+        }
     }
     static func stage(_ preview: Preview, support: URL) throws {
         _ = try validate(preview.folder)
@@ -134,6 +260,8 @@ enum StrapBackup {
         guard !FileManager.default.fileExists(atPath: pending.path) else { throw failure("A restore is already pending. Restart STRAP to finish it.") }
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         // Copy to a unique sibling, then atomically publish the pending request.
+        // Preserve borrowed folders. Consume an owned preview only after the
+        // pending copy has been successfully published.
         let staging = support.appendingPathComponent("restore-staging-" + UUID().uuidString)
         do {
             try fm.copyItem(at: preview.folder, to: staging)
@@ -144,57 +272,47 @@ enum StrapBackup {
             try? fm.removeItem(at: staging)
             throw error
         }
+        // Publication already succeeded; a temporary cleanup failure must not
+        // turn a committed restore into a reported staging failure.
+        discard(preview)
     }
+    /// Removes the temporary tree of a preview the person declined. Never touches
+    /// folders this module did not create, and is harmless after a successful stage.
+    static func discard(_ preview: Preview) {
+        guard preview.isDisposable else { return }
+        try? FileManager.default.removeItem(at: preview.folder)
+    }
+
     static func streamSamples(_ url: URL, accept: ([V18Sample]) throws -> Void) throws {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            sqlite3_close(db); throw failure("Cannot read backup history.")
-        }
-        defer { sqlite3_close(db) }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT payload FROM history_sample ORDER BY unix", -1, &statement, nil) == SQLITE_OK else {
-            throw failure("Unsupported backup history schema.")
-        }
-        defer { sqlite3_finalize(statement) }
-        var result: [V18Sample] = []
-        while true {
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { if !result.isEmpty { try accept(result) }; return }
-            guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else { throw failure("Unreadable backup record.") }
-            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-            result.append(try JSONDecoder().decode(V18Sample.self, from: data))
-            if result.count >= 1000 { try accept(result); result.removeAll(keepingCapacity: true) }
-        }
+        let database = try HistoryDatabase(url: url, readOnly: true)
+        try database.forEachSampleBatch(from: Int.min, through: Int.max, batchSize: 1000, accept)
     }
+
     static func streamLiveRR(_ url: URL, accept: ([LiveRRRecord]) throws -> Void) throws {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            sqlite3_close(db); throw failure("Cannot read live R-R backup history.")
+        let database = try HistoryDatabase(url: url, readOnly: true)
+        try database.forEachLiveRRBatch(from: Int.min, through: Int.max, batchSize: 1000, accept)
+    }
+
+    /// Use a deterministic sibling so interrupted copies can be removed by
+    /// the existing transaction journal. The hash avoids long filenames or
+    /// path separators while keeping the temporary file on the target volume.
+    static func temporaryRestoreFile(for target: URL, relativePath: String, token: String) -> URL {
+        let name = PersistenceDiagnostics.digest(Data((token + "|" + relativePath).utf8))
+        return target.deletingLastPathComponent().appendingPathComponent(".strap-restore-" + name + ".partial")
+    }
+
+    private static func copyRestoreFile(from source: URL, to target: URL, relativePath: String, token: String) throws {
+        let fm = FileManager.default
+        let temporary = temporaryRestoreFile(for: target, relativePath: relativePath, token: token)
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard !fm.fileExists(atPath: target.path), !fm.fileExists(atPath: temporary.path) else {
+            throw failure("Restore destination already exists; original files preserved.")
         }
-        defer { sqlite3_close(db) }
-        var check: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name='live_rr_record'", -1, &check, nil) == SQLITE_OK else {
-            throw failure("Cannot inspect live R-R backup schema.")
-        }
-        let present = sqlite3_step(check) == SQLITE_ROW
-        sqlite3_finalize(check)
-        guard present else { return }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT payload FROM live_rr_record ORDER BY unix, source_id", -1, &statement, nil) == SQLITE_OK else {
-            throw failure("Unsupported live R-R backup schema.")
-        }
-        defer { sqlite3_finalize(statement) }
-        var batch: [LiveRRRecord] = []
-        while true {
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { if !batch.isEmpty { try accept(batch) }; return }
-            guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else {
-                throw failure("Unreadable live R-R backup record.")
-            }
-            batch.append(try JSONDecoder().decode(LiveRRRecord.self,
-                from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))))
-            if batch.count >= 1000 { try accept(batch); batch.removeAll(keepingCapacity: true) }
-        }
+        defer { try? fm.removeItem(at: temporary) }
+        // Use the filesystem copy instead of materializing the capture in Data.
+        // Publish only after the complete copy, without overwriting a target.
+        try fm.copyItem(at: source, to: temporary)
+        try fm.moveItem(at: temporary, to: target)
     }
 
     /// Crash recovery uses the SQLite commit marker to distinguish rollback
@@ -203,11 +321,26 @@ enum StrapBackup {
         let fm = FileManager.default
         let pending = support.appendingPathComponent("restore-pending", isDirectory: true)
         guard fm.fileExists(atPath: pending.path) else { return }
-        let preview = try validate(pending, allowJournal: true)
-        let plistData = try Data(contentsOf: pending.appendingPathComponent("persisted-records.plist"))
-        guard let preferences = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] else {
-            throw failure("Corrupt persisted-records.plist in restore payload")
+        // Remove interrupted staging copies; no live writer exists yet.
+        for entry in (try? fm.contentsOfDirectory(atPath: support.path)) ?? [] where entry.hasPrefix("restore-staging-") {
+            try? fm.removeItem(at: support.appendingPathComponent(entry))
         }
+        // Verify hashes and paths, then stream-validate the allowlisted plist.
+        let journalExists = fm.fileExists(atPath: pending.appendingPathComponent("restore-journal.json").path)
+        let preview: Preview
+        do { preview = try validateFiles(pending, allowJournal: true) }
+        catch {
+            // A staged backup that never began activation and fails validation
+            // can never succeed. Set it aside so startup is not blocked forever.
+            if !journalExists {
+                let rejected = support.appendingPathComponent("restore-rejected-" + UUID().uuidString, isDirectory: true)
+                if (try? fm.moveItem(at: pending, to: rejected)) != nil {
+                    throw failure("The staged backup failed validation and was set aside. Existing records are unchanged.")
+                }
+            }
+            throw error
+        }
+        let restoredKeys = try preferenceKeys(pending)
         let journalURL = pending.appendingPathComponent("restore-journal.json")
         let database = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
         func destination(_ path: String) -> URL {
@@ -218,9 +351,12 @@ enum StrapBackup {
             guard defaults.synchronize() else { throw failure("Cannot persist restore rollback; restart to retry.") }
             for file in journal.createdFiles {
                 let target = destination(file.path)
+                let temporary = temporaryRestoreFile(for: target, relativePath: file.path, token: journal.token)
+                if fm.fileExists(atPath: temporary.path) { try fm.removeItem(at: temporary) }
                 if fm.fileExists(atPath: target.path) {
                     // Startup owns these files; refuse to erase unexpected edits.
-                    guard PersistenceDiagnostics.digest(try Data(contentsOf: target)) == file.sha256 else {
+                    let actual = try PersistenceDiagnostics.fileRecord(target, relativePath: file.path)
+                    guard actual.bytes == file.bytes, actual.sha256 == file.sha256 else {
                         throw failure("Restore rollback found changed evidence; original files preserved.")
                     }
                     try fm.removeItem(at: target)
@@ -237,16 +373,16 @@ enum StrapBackup {
             if try database.metadata("restore:" + journal.token) == "committed" {
                 // Repair preference delivery if the process stopped after the
                 // SQLite commit. Never replace an existing value on replay.
-                for key in journal.absentKeys where defaults.object(forKey: key) == nil {
-                    defaults.set(preferences[key], forKey: key)
-                }
+                let missing = Set(journal.absentKeys.filter { key in autoreleasepool { defaults.object(forKey: key) == nil } })
+                try forEachPreference(pending, wanted: missing) { key, value in defaults.set(value, forKey: key) }
                 guard defaults.synchronize() else { throw failure("Cannot finish restored preferences.") }
                 try finish(journal.token)
                 return
             }
             try rollback(journal)
         }
-        let absent = preferences.keys.filter { defaults.object(forKey: $0) == nil }.sorted()
+        let absent = restoredKeys.filter { key in autoreleasepool { defaults.object(forKey: key) == nil } }.sorted()
+        let absentSet = Set(absent)
         let files = preview.manifest.files.filter { record in
             allowedPath(record.path) && !["persisted-records.plist", "history.sqlite", "strap-history-v18.json"].contains(record.path)
                 && !fm.fileExists(atPath: destination(record.path).path)
@@ -257,30 +393,23 @@ enum StrapBackup {
         try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
         do {
             try database.restoreMissing(token: journal.token, stream: { accept in
-                let hasDatabase = fm.fileExists(atPath: source.path)
-                if hasDatabase { try streamSamples(source, accept: accept) }
-                if fm.fileExists(atPath: legacy.path) {
-                    let bytes = try Data(contentsOf: legacy)
-                    if let rows = try? JSONDecoder().decode([V18Sample].self, from: bytes) {
-                        try accept(rows)
-                    } else if !hasDatabase {
-                        throw failure("No decodable history source; original backup retained.")
-                    }
-                }
-                // The legacy source remains in restore-history, never at the
-                // live migration path: later startup must not reimport older
-                // backup packets over existing valid seconds.
-
+                if fm.fileExists(atPath: source.path) { try streamSamples(source, accept: accept) }
+                // Legacy is streamed separately inside a SQLite savepoint.
+                // The source stays in restore-history, not the live migration path.
             }, liveRRStream: { accept in
                 if fm.fileExists(atPath: source.path) { try streamLiveRR(source, accept: accept) }
-            }, legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil) {
+            }, revisionArchive: fm.fileExists(atPath: source.path) ? source : nil,
+               documentsCapturesDirectory: documents.appendingPathComponent("captures", isDirectory: true),
+               backupCapturesDirectory: pending.appendingPathComponent("captures", isDirectory: true),
+               legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil,
+               legacyJSON: fm.fileExists(atPath: legacy.path) ? legacy : nil,
+               allowMalformedLegacy: fm.fileExists(atPath: source.path)) {
                 for file in files {
                     let target = destination(file.path)
-                    try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try Data(contentsOf: pending.appendingPathComponent(file.path), options: .mappedIfSafe)
-                        .write(to: target, options: .atomic)
+                    try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,
+                                        relativePath: file.path, token: journal.token)
                 }
-                for key in absent { defaults.set(preferences[key], forKey: key) }
+                try forEachPreference(pending, wanted: absentSet) { key, value in defaults.set(value, forKey: key) }
                 guard defaults.synchronize() else { throw failure("Cannot persist restored preferences; SQLite restore rolled back.") }
             }
         } catch {
@@ -289,4 +418,11 @@ enum StrapBackup {
         }
         try finish(journal.token)
     }
+}
+
+/// Used only where the Security framework is unavailable (never on iOS).
+struct UnavailableKeyStore: BackupKeyStoring {
+    func masterKey() throws -> Data? { nil }
+    func save(_ key: Data) throws { throw ChunkedBackupRepository.Failure(message: "No key store available.") }
+    func delete() throws {}
 }

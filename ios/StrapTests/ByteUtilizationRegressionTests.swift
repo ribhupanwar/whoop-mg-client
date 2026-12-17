@@ -158,6 +158,50 @@ final class ByteUtilizationRegressionTests: XCTestCase {
         XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-LIVE-R17")[17], 2)
     }
 
+    // Live R16 must traverse the real BLE ingress and source-scoped archive.
+    func testLiveR16PersistenceAndSignalShape() throws {
+        let dir = try makeDir("LiveR16")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let archiveURL = dir.appendingPathComponent("history.json")
+        let sqliteURL = dir.appendingPathComponent("history.sqlite")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-LIVE-R16")
+        var idle = [UInt8](repeating: 0, count: 1572)
+        idle[0] = 0x2B; idle[1] = 16; idle[2] = 3
+        writeLE32(1, into: &idle, offset: 3)
+        writeLE32(1_769_000_010, into: &idle, offset: 7)
+        XCTAssertEqual(MGRawECGPacket.decodeVerifiedInner(idle)?.wireSignalShape, .empty)
+        var flat = idle
+        writeLE32(2, into: &flat, offset: 3)
+        writeLE32(1_769_000_011, into: &flat, offset: 7)
+        writeLE16(2, into: &flat, offset: 24)
+        flat.replaceSubrange(26..<32, with: [0, 0, 7, 0xC0, 0, 7])
+        XCTAssertEqual(MGRawECGPacket.decodeVerifiedInner(flat)?.wireSignalShape, .flatline)
+        var varying = flat
+        writeLE32(3, into: &varying, offset: 3)
+        writeLE32(1_769_000_012, into: &varying, offset: 7)
+        varying[31] = 8
+        XCTAssertEqual(MGRawECGPacket.decodeVerifiedInner(varying)?.wireSignalShape, .varying)
+        var malformed = varying
+        writeLE16(501, into: &malformed, offset: 24)
+        XCTAssertFalse(HistoryDatabase.isPersistableRevisionFrame(malformed))
+        for frame in [idle, flat, varying, malformed] {
+            band.feedDataInnerForTesting(frame)
+        }
+        band.flushLivePendingRevisionsForTesting()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts[16] == 3 })
+        XCTAssertEqual(band.nativeDeepTelemetry.rawECGFrames, 3)
+        XCTAssertNil(band.passiveECG)
+        let db = try HistoryDatabase(url: sqliteURL)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-LIVE-R16")[16], 3)
+        XCTAssertEqual(MGEcgPacket(samples: []).wireSignalShape, .empty)
+        XCTAssertEqual(MGEcgPacket(samples: [0, 0]).wireSignalShape, .flatline)
+        XCTAssertEqual(MGEcgPacket(samples: [4, 4]).wireSignalShape, .flatline)
+        XCTAssertEqual(MGEcgPacket(samples: [0, 1]).wireSignalShape, .varying)
+    }
+
     // 2. Live and historical V21 duplicates preserve transport provenance without conflict or consumer duplication
     func test02LiveAndHistoricalV21CrossTransportProvenanceAndDeduplication() throws {
         let dir = try makeDir("CrossV21")
@@ -937,5 +981,70 @@ final class ByteUtilizationRegressionTests: XCTestCase {
             session: sleep
         ))
         XCTAssertGreaterThanOrEqual(resp.v26ValidBursts, 1)
+    }
+}
+
+
+extension ByteUtilizationRegressionTests {
+    func testCancellableRawHydrationPreservesExactWindowAndTransportAtLimit() throws {
+        let dir = try makeDir("CancellableRaw")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        let base = 1_770_600_000
+        let expected = (0..<320).map {
+            makeV21Frame(packetType: 0x2F, unix: UInt32(base + $0), seq: UInt32($0 + 1))
+        }
+        var input = expected
+        // Include transport duplicates at the first and last accepted key of
+        // both the ascending window and descending tail.
+        for index in [0, 9, 310, 319] {
+            input.append(makeV21Frame(packetType: 0x2B, unix: UInt32(base + index), seq: UInt32(index + 1)))
+        }
+        _ = try db.commitRevisionEvidenceBatched(source: "BAND-CANCEL", frames: input)
+        let countBefore = try db.revisionEvidenceCounts(source: "BAND-CANCEL")
+        var checks = 0
+        XCTAssertThrowsError(try db.revisionFramesInWindow(source: "BAND-CANCEL", revisions: [21],
+            startUnix: Int64(base), endUnixExclusive: Int64(base + 320), shouldContinue: {
+                checks += 1
+                return checks < 3
+            })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertGreaterThanOrEqual(checks, 3)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-CANCEL"), countBefore)
+        XCTAssertEqual(try db.revisionFramesInWindow(source: "BAND-CANCEL", revisions: [21],
+            startUnix: Int64(base), endUnixExclusive: Int64(base + 320)), expected)
+        XCTAssertEqual(try db.revisionFramesInWindow(source: "BAND-CANCEL", revisions: [21],
+            startUnix: Int64(base), endUnixExclusive: Int64(base + 320),
+            maxFramesPerRevision: 10), Array(expected.prefix(10)))
+        XCTAssertEqual(try db.latestRevisionFrames(source: "BAND-CANCEL", revisions: [21],
+            limitPerRevision: 10), Array(expected.suffix(10)))
+        XCTAssertThrowsError(try db.latestRevisionFrames(source: "BAND-CANCEL", revisions: [21],
+            shouldContinue: { false })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertThrowsError(try db.imuSecondSummaries(source: "BAND-CANCEL",
+            shouldContinue: { false })) { XCTAssertTrue($0 is CancellationError) }
+
+        let baseline = try db.imuSecondSummaries(source: "BAND-CANCEL")
+        XCTAssertEqual(baseline.count, expected.count)
+        var imuChecks = 0
+        XCTAssertThrowsError(try db.imuSecondSummaries(source: "BAND-CANCEL", shouldContinue: {
+            imuChecks += 1
+            return imuChecks < 4
+        })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try db.imuSecondSummaries(source: "BAND-CANCEL"), baseline)
+    }
+
+    func testArchiveWriterCancelledHydrationReturnsNoPartialSnapshot() throws {
+        let dir = try makeDir("CancelledSnapshot")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writer = HistoricalArchiveWriter(url: dir.appendingPathComponent("history.json"))
+        let callback = expectation(description: "cancelled hydration")
+        writer.revisionEvidenceWithOpticalBursts(source: "BAND-CANCEL",
+            shouldContinue: { false }) { result in
+            switch result {
+            case .success: XCTFail("Cancelled hydration returned a snapshot")
+            case .failure(let error): XCTAssertTrue(error is CancellationError)
+            }
+            callback.fulfill()
+        }
+        wait(for: [callback], timeout: 5)
     }
 }

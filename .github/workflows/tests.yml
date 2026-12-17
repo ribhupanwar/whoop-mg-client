@@ -29,3 +29,60 @@ jobs:
       # The protocol tests need no Bluetooth radio and no third-party packages,
       # so they run on any CI runner. BLE behaviour is validated locally instead.
       - run: python -m unittest discover -s tests -t . -v
+  
+  activity-research-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: node --test tests/activity_*.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: python -m tools.test_research_activity_validation_v360 -v
+      - run: python -m tools.research_activity_temporal_repair_v343 -v
+      - run: python -m tools.test_research_activity_failure_funnel -v
+
+  activity-temporal-full-replay:
+    if: ${{ github.event_name == 'pull_request' && github.head_ref == 'fix/activity-confirmed-sleep-boundary-20261214' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned research dependencies
+        run: python -m pip install numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1
+      - name: Verify seed support and boundary constraints
+        run: |
+          python -c "import numpy, scipy, sklearn"
+          python -m tools.research_activity_temporal_repair_v343
+          python -m unittest tests.test_activity_recofit_seeded_v342 -v
+      - name: Verify hierarchical and quality balance contracts
+        run: |
+          python -m tools.research_activity_hierarchical_names --self-test
+          python -m tools.research_activity_quality_balance --self-test
+          python -m tools.research_activity_quality_overlap --self-test
+          python -m tools.research_activity_quality_edges --self-test
+          python -m unittest tests.test_activity_recofit_count_evidence tests.test_activity_recofit_boundary_rescue -v
+          python -m unittest tests.test_activity_count_crossfit tests.test_activity_local_boundaries tests.test_activity_recgym tests.test_activity_recgym_acquire tests.test_activity_recgym_robust tests.test_activity_recgym_segments -v
+      - name: Acquire validated RecGym data and replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
+          mkdir -p "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/seeded-report"
+          python -m tools.research_activity_recgym_acquire "$RUNNER_TEMP/recgym" "$RUNNER_TEMP/seeded-report"
+      - name: Preserve aggregate report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: activity-recgym-verified-source-${{ github.sha }}
+          path: ${{ runner.temp }}/seeded-report/*.json
+          if-no-files-found: ignore
+          retention-days: 14

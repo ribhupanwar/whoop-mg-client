@@ -732,6 +732,14 @@ struct LiveWorkoutStepAccumulator {
             return nil
         }
         if let highWaterUnix, block.unix <= highWaterUnix { return nil }
+        // A clipped signed ADC vector is not a trustworthy gait waveform.
+        // Break continuity without modifying previously credited steps.
+        guard block.accelRailSampleCount == 0 else {
+            interrupt()
+            highWaterUnix = block.unix
+            lastBlock = nil
+            return nil
+        }
         if let previous = lastBlock {
             let subsecDelta = abs(Int(block.rawSubsecond) - Int(previous.rawSubsecond))
             let allowedStartupShift = (previous.accelerationG.first?.count ?? 100) < 100 && subsecDelta <= 655

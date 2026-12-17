@@ -114,6 +114,26 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(result.reference?.calibrationDays, 14)
     }
 
+    func testReconciledPriorDaysUnlockStressWithoutASecondEarlyScoringPass() {
+        let start = 1_700_049_600
+        let rows = quietMinute(unix: start)
+        let now = start + 59
+        let early = CaptureSummary.make(samples: rows, sex: .male, maxHR: 180,
+            deferStressV2: true)
+        XCTAssertNil(early.stressEngineV2)
+        XCTAssertNil(StressEngineV2.build(samples: rows, nowUnix: now, calendar: utc).reference)
+        let days = (1...3).map { offset in
+            let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(start - offset * 86400)),
+                                          calendar: utc)
+            return DayMetrics(dateKey: key, state: "awake", restingHR: nil, lnRMSSD: nil,
+                hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+                strain: nil, steps: nil, awakeLnRMSSD: log(40), awakeRestingHR: 65)
+        }
+        let result = StressEngineV2.build(samples: rows, priorDays: days, nowUnix: now, calendar: utc)
+        XCTAssertEqual(result.reference?.calibrationDays, 3)
+        XCTAssertNotNil(result.live)
+    }
+
     // MARK: - HR-only fallback
 
     func testHROnlyFallbackWhenRRMissing() {
@@ -543,6 +563,28 @@ final class StressEngineV2Tests: XCTestCase {
     }
 
     // MARK: - Production monitor source selection
+
+    func testRelaunchWithEmptyHistoryRetainsQualifiedCalibrationWithoutInventingStress() throws {
+        let defaults = UserDefaults.standard
+        let key = "strap.stress.engine.v2.calibration.v2"
+        let original = defaults.object(forKey: key)
+        defer { defaults.set(original, forKey: key) }
+        let now = 1_700_049_600
+        let reference = StressEngineV2.QuietAwakeReference(
+            hrMean: 60, hrMAD: 4, lnRMSSDMedian: log(45), lnRMSSDMAD: 0.2,
+            calibrationDays: 3, dateRangeStart: now - 4 * 86_400, dateRangeEnd: now - 86_400)
+        let saved = StressEngineV2.CalibrationRecord(
+            reference: reference, lastCalibratedUnix: now - 1, eligibleDays: 3)
+        defaults.set(try JSONEncoder().encode(saved), forKey: key)
+
+        let result = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc, reuseCalibration: true)
+        XCTAssertEqual(result.reference, reference)
+        XCTAssertTrue(result.diagnostics.baselineAdmission)
+        XCTAssertTrue(result.minutes.isEmpty)
+        XCTAssertNil(result.live)
+        XCTAssertNil(StressEngineV2.build(samples: [], nowUnix: now + 15 * 86_400,
+                                           calendar: utc, reuseCalibration: true).reference)
+    }
 
     func testMonitorSelectsV2AndExpiresWithoutRebuild() {
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60)

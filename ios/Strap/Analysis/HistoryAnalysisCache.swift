@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Durable work checkpoints. A fingerprint covers the exact input, settings and
 /// recipe version; a completed unit is reusable across app termination/relaunch.
@@ -11,6 +14,24 @@ final class HistoryAnalysisCache {
     // PR #106 changed the daily RHR statistic from minimum to median.
     // Keep staged-night checkpoints reusable while refreshing daily metrics.
     static func dailyKey(_ dateKey: String) -> String { "day-accuracy-v3:\(dateKey)" }
+    static func incrementalDailyKey(_ dateKey: String) -> String { "day-incremental-v1:\(dateKey)" }
+
+    /// Dependency-aware incremental day feature summary stored alongside `DayMetrics`.
+    /// Covers continuous incremental HRV monoid (`IncrementalHrvSummary`), ENMO
+    /// immobility stats, and wearing HR centered moments (`RunningMoments`) so
+    /// archive hydration reuses unchanged days across relaunches.
+    struct DailyIncrementalCheckpoint: Codable, Equatable {
+        let dateKey: String
+        let sampleCount: Int
+        let firstUnix: Int?
+        let lastUnix: Int?
+        let sleepDependencies: [String]
+        let nightlyHRV: IncrementalHrvSummary
+        let enmoSampleCount: Int
+        let enmoMeanG: Double?
+        let immobileFraction: Double?
+        let hrMoments: RunningMoments
+    }
 
     struct Ticket: Equatable, Hashable {
         let key: String
@@ -23,7 +44,9 @@ final class HistoryAnalysisCache {
         let misses: Int
         let stores: Int
         let l1EntryCount: Int
+        let l1PayloadBytes: Int
         let totalHashNanoseconds: UInt64
+        let fingerprintedSampleCount: UInt64
     }
 
     private struct MemoryEntry {
@@ -37,31 +60,60 @@ final class HistoryAnalysisCache {
     private let lock = NSLock()
     private var memoryCache: [String: MemoryEntry] = [:]
     private let maxMemoryEntries: Int
+    private let maxMemoryBytes: Int
+    private var memoryPayloadBytes = 0
+    private var memoryWarningObserver: NSObjectProtocol?
     private var accessCounter: UInt64 = 0
     private var l1Hits = 0
     private var l2Hits = 0
     private var misses = 0
     private var stores = 0
     private var totalHashNanoseconds: UInt64 = 0
+    private var fingerprintedSampleCount: UInt64 = 0
     private(set) var lastError: String?
 
-    init(url: URL, maxMemoryEntries: Int = 96) throws {
+    init(url: URL, maxMemoryEntries: Int = 96, maxMemoryBytes: Int = 16 * 1024 * 1024) throws {
         database = try HistoryDatabase(url: url)
         self.maxMemoryEntries = max(8, maxMemoryEntries)
+        self.maxMemoryBytes = max(0, maxMemoryBytes)
         encoder.outputFormatting = [.sortedKeys]
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.invalidateMemoryCache() }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
     }
 
     /// Zero-allocation canonical SHA-256 fingerprint across `context` and every field
     /// of every `V18Sample` + `BandRecordHeader`. Preserves bit-exact invalidation across
     /// field edits, optional nil-vs-value changes, timezone changes, and sample order.
-    func ticket<T: Encodable>(key: String, samples: [V18Sample], context: T) -> Ticket? {
+    func ticket<T: Encodable>(key: String, samples: [V18Sample], context: T,
+                              shouldContinue: () -> Bool = { true }) -> Ticket? {
+        ticket(key: key, sampleSlices: [samples[...]], context: context, shouldContinue: shouldContinue)
+    }
+
+    /// Hash ordered, disjoint slices as one logical input sequence. The byte
+    /// stream and recipe remain identical to the historical contiguous-array
+    /// fingerprint, so existing on-disk checkpoint rows are still usable.
+    func ticket<T: Encodable>(key: String, sampleSlices: [ArraySlice<V18Sample>], context: T,
+                              shouldContinue: () -> Bool = { true }) -> Ticket? {
         let startNs = DispatchTime.now().uptimeNanoseconds
+        var visited = 0
         defer {
             let elapsed = DispatchTime.now().uptimeNanoseconds &- startNs
             lock.lock()
             totalHashNanoseconds &+= elapsed
+            fingerprintedSampleCount &+= UInt64(visited)
             lock.unlock()
         }
+        guard shouldContinue() else { return nil }
         do {
             var hasher = SHA256()
             // Version tag isolates canonical digests from older JSON-encoded fingerprints cleanly
@@ -70,10 +122,16 @@ final class HistoryAnalysisCache {
             let contextData = try encoder.encode(context)
             Self.hashInt(contextData.count, into: &hasher)
             hasher.update(data: contextData)
-            Self.hashInt(samples.count, into: &hasher)
-            for sample in samples {
-                Self.feedCanonicalSample(sample, into: &hasher)
+            let count = sampleSlices.reduce(0) { $0 + $1.count }
+            Self.hashInt(count, into: &hasher)
+            for slice in sampleSlices {
+                for sample in slice {
+                    if visited.isMultiple(of: 256), !shouldContinue() { return nil }
+                    Self.feedCanonicalSample(sample, into: &hasher)
+                    visited += 1
+                }
             }
+            guard shouldContinue() else { return nil }
             let digestBytes = hasher.finalize()
             let digest = Self.hexString(digestBytes)
             return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: "canon-v1:\(digest)")
@@ -83,6 +141,41 @@ final class HistoryAnalysisCache {
             lock.unlock()
             return nil
         }
+    }
+
+    /// The logical key namespaces the value but is not part of its digest.
+    /// Use only for a second value with exactly the same rows and context.
+    func pairedTicket(from ticket: Ticket?, key: String) -> Ticket? {
+        guard let ticket else { return nil }
+        return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: ticket.fingerprint)
+    }
+
+    /// Exact-window detector reuse. A changed sample, ordering, calendar or
+    /// app build invalidates the result. Never splice sleep boundaries from
+    /// an earlier prefix: detection uses whole-window evidence.
+    func sleepPeriods(samples: [V18Sample], calendar: Calendar,
+                      traceSink: SleepDetect.TraceSink? = nil,
+                      shouldContinue: () -> Bool = { true }) -> (periods: [SleepPeriod], reused: Bool) {
+        struct Context: Codable {
+            let build: SleepUpgradeReconciliation.BuildStamp
+            let onsetRecipe: Int
+            let calendar: Calendar
+            let operatingSystem: String
+        }
+        guard shouldContinue() else { return ([], false) }
+        let context = Context(build: SleepUpgradeReconciliation.BuildStamp.current(),
+                              onsetRecipe: SleepDetect.onsetRecipe, calendar: calendar,
+                              operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString)
+        let ticket = ticket(key: "sleep-detector-exact-window-v1", samples: samples,
+                            context: context, shouldContinue: shouldContinue)
+        guard shouldContinue() else { return ([], false) }
+        if let periods = load([SleepPeriod].self, ticket: ticket) {
+            traceSink?(["gate": "exactWindowCheckpoint", "verdict": "reused", "periodCount": periods.count])
+            return (periods, true)
+        }
+        let periods = SleepDetect.detect(samples, calendar: calendar, traceSink: traceSink)
+        if shouldContinue() { save(periods, ticket: ticket) }
+        return (periods, false)
     }
 
     func load<T: Decodable>(_ type: T.Type, ticket: Ticket?) -> T? {
@@ -104,11 +197,11 @@ final class HistoryAnalysisCache {
         }
 
         do {
-            if let diskValue = try database.cached(type, key: ticket.key, fingerprint: ticket.fingerprint) {
-                if let encodable = diskValue as? any Encodable,
-                   let data = try? encodeAnyEncodable(encodable) {
-                    storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: data, countStore: false)
-                }
+            if let data = try database.cachedPayload(key: ticket.key, fingerprint: ticket.fingerprint),
+               let diskValue = try? autoreleasepool(invoking: { try JSONDecoder().decode(type, from: data) }) {
+                // The original bytes are already the validated checkpoint. Do
+                // not serialize the decoded object again to populate L1.
+                storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: data, countStore: false)
                 lock.lock()
                 l2Hits += 1
                 lock.unlock()
@@ -133,9 +226,11 @@ final class HistoryAnalysisCache {
     func save<T: Encodable>(_ value: T, ticket: Ticket?) {
         guard let ticket else { return }
         do {
-            let encoded = try JSONEncoder().encode(value)
+            // Sorted keys match the existing SQLite encoder. Encode once,
+            // share the immutable Data with L1, and bind it directly for L2.
+            let encoded = try autoreleasepool { try encoder.encode(value) }
             storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: encoded, countStore: true)
-            try database.cache(value, key: ticket.key, fingerprint: ticket.fingerprint)
+            try database.cacheEncoded(encoded, key: ticket.key, fingerprint: ticket.fingerprint)
         } catch {
             lock.lock()
             lastError = error.localizedDescription
@@ -147,9 +242,10 @@ final class HistoryAnalysisCache {
         lock.lock()
         defer { lock.unlock() }
         if let key {
-            memoryCache.removeValue(forKey: key)
+            removeMemoryEntry(key)
         } else {
-            memoryCache.removeAll()
+            memoryCache.removeAll(keepingCapacity: false)
+            memoryPayloadBytes = 0
         }
     }
 
@@ -162,7 +258,9 @@ final class HistoryAnalysisCache {
             misses: misses,
             stores: stores,
             l1EntryCount: memoryCache.count,
-            totalHashNanoseconds: totalHashNanoseconds
+            l1PayloadBytes: memoryPayloadBytes,
+            totalHashNanoseconds: totalHashNanoseconds,
+            fingerprintedSampleCount: fingerprintedSampleCount
         )
     }
 
@@ -198,17 +296,28 @@ final class HistoryAnalysisCache {
     private func storeMemory(key: String, fingerprint: String, data: Data, countStore: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        if countStore { stores += 1 }
+        // Replace stale entries even when the new payload cannot be cached.
+        // L1 contains derived, reconstructible bytes only; the SQLite save is
+        // still performed by the caller for every value.
+        removeMemoryEntry(key)
+        guard maxMemoryBytes > 0, data.count <= maxMemoryBytes else { return }
+        // Evict before insertion; subtraction avoids an overflowing sum.
+        while memoryCache.count >= maxMemoryEntries || memoryPayloadBytes > maxMemoryBytes - data.count {
+            guard let oldest = memoryCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key else { return }
+            removeMemoryEntry(oldest)
+        }
         accessCounter &+= 1
         memoryCache[key] = MemoryEntry(fingerprint: fingerprint, payload: data, lastAccessTick: accessCounter)
-        if countStore { stores += 1 }
-        while memoryCache.count > maxMemoryEntries,
-              let oldestKey = memoryCache.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key {
-            memoryCache.removeValue(forKey: oldestKey)
-        }
+        memoryPayloadBytes += data.count
     }
 
-    private func encodeAnyEncodable<E: Encodable>(_ value: E) throws -> Data {
-        try JSONEncoder().encode(value)
+    /// Caller holds lock. Budget accounts for retained encoded payload bytes,
+    /// not Foundation/Dictionary overhead or the active decoder's transient work.
+    private func removeMemoryEntry(_ key: String) {
+        if let removed = memoryCache.removeValue(forKey: key) {
+            memoryPayloadBytes -= removed.payload.count
+        }
     }
 
     // MARK: - Canonical binary SHA-256 encoder (zero heap allocation per sample)

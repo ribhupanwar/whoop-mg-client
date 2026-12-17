@@ -138,13 +138,14 @@ final class VisualCaptureTests: XCTestCase {
 
         let outlook = app.buttons["home.dailyOutlook"]
         reveal(outlook, in: app)
-        XCTAssertTrue(outlook.label.contains("Daily Outlook"))
+        XCTAssertTrue(outlook.label.contains("Day In Review"))
         let activities = element("home.activitiesHeading", in: app)
         let tonight = app.staticTexts["home.tonightHeading"]
         XCTAssertTrue(activities.exists)
         XCTAssertTrue(tonight.exists)
-        XCTAssertLessThan(outlook.frame.maxY, activities.frame.minY)
-        XCTAssertLessThan(activities.frame.maxY, tonight.frame.minY)
+        XCTAssertEqual(activities.label, "ACTIVITIES")
+        XCTAssertLessThan(outlook.frame.maxY, tonight.frame.minY)
+        XCTAssertLessThan(tonight.frame.maxY, activities.frame.minY)
 
         let alarm = app.buttons["home.sleepPlanner"]
         reveal(alarm, in: app)
@@ -466,7 +467,7 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(start.waitForExistence(timeout: 12))
         let history = app.buttons["running.history"]
         XCTAssertTrue(history.waitForExistence(timeout: 5))
-        XCTAssertTrue(history.isHittable)
+        assertHittable(history, "Activity history must be reachable on prestart")
         XCTAssertGreaterThanOrEqual(history.frame.width, 44)
         XCTAssertGreaterThanOrEqual(history.frame.height, 44)
         XCTAssertEqual(app.buttons.matching(identifier: "running.history").count, 1)
@@ -731,6 +732,25 @@ final class VisualCaptureTests: XCTestCase {
         // Navigation is read-only: do not toggle appearance, widget sharing,
         // research capture or a workout setting merely to take screenshots.
         goBack(in: app)
+        // Do not begin scrolling the outgoing destination during the pop.
+        guard preferencesTitle.waitForNonExistence(timeout: 8) else {
+            XCTFail("App Preferences dismissal must return to More")
+            return
+        }
+        assertHittable(app.buttons["tab.more"], "App Preferences dismissal must restore the More tab")
+        // The restored scroll offset may be below the target. The generic
+        // reveal helper only scrolls upward when the target has no AX frame.
+        // Recover from a known top anchor before performing the same real tap.
+        if !preferencesLink.isHittable {
+            let scroll = app.scrollViews.firstMatch
+            XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+            let profile = app.buttons["more.profile"]
+            for _ in 0..<8 where !profile.isHittable && !preferencesLink.isHittable {
+                scroll.swipeDown()
+            }
+            XCTAssertTrue(profile.isHittable || preferencesLink.isHittable,
+                          "More root or App Preferences must be reachable after dismissal")
+        }
         reveal(preferencesLink, in: app)
         preferencesLink.tap()
         XCTAssertTrue(preferencesTitle.waitForExistence(timeout: 8))

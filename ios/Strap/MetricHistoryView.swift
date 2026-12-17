@@ -183,6 +183,14 @@ struct MetricHistoryView: View {
             ToolbarItem(placement: .principal) {
                 Text("TREND VIEW").font(StrapTypography.body(12, weight: .bold)).tracking(1)
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink {
+                    MetricComparisonView(points: points, initialMetric: selectedMetric)
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .accessibilityLabel("Compare metrics and days")
+                }
+            }
         }
         .sheet(isPresented: $showLogger) { ActivityLoggerView() }
         .sheet(isPresented: Binding(get: { learnTopic != nil }, set: { if !$0 { learnTopic = nil } })) {

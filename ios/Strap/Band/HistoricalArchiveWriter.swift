@@ -39,8 +39,16 @@ final class HistoricalArchiveWriter {
     private var pendingRevisions: [String: [[UInt8]]] = [:]
     private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
+    private let liveRRRetrySpool: LiveRRRetrySpool
+    // Always reconcile retained segments on the first RR operation after launch.
+    private var liveRRRetryNeedsReplay = true
     private var liveRRCount: Int?
-    private var pendingLegacyLiveRR: [LiveSample]?
+    private var pendingLegacyLiveRR: LegacyLiveRRInput?
+    // These are diagnostic high-water marks, not admission limits. A failed
+    // transaction must retain its records; never cap a retry by dropping rows.
+    private var historyBacklog = ArchiveBacklogMilestone(minimum: 8192)
+    private var revisionBacklog = ArchiveBacklogMilestone(minimum: 4096)
+    private var liveRRBacklog = ArchiveBacklogMilestone(minimum: 1024)
     private let hydrationLock = NSLock()
     private var hydrations = 0
     private var _lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome?
@@ -68,13 +76,41 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    private struct PendingCaptureRegistration {
+        let filename: String
+        let source: String
+        let confidence: String
+    }
+
+    private struct PendingCaptureCheckpoint {
+        let url: URL
+        let filename: String
+        let source: String
+        let fileSize: Int64
+        let modifiedUnix: Double
+        let status: String
+    }
+
+    private var pendingCaptureRegistrations: [PendingCaptureRegistration] = []
+    private var pendingCaptureCheckpoints: [PendingCaptureCheckpoint] = []
+    private var _captureSourceConflictCount = 0
     private var scheduledOpticalRebuildWorkItem: DispatchWorkItem?
     private var lastOpticalRebuildErrorBySource: [String: Error] = [:]
+
+    var captureSourceConflictCount: Int {
+        hydrationLock.lock(); defer { hydrationLock.unlock() }
+        return _captureSourceConflictCount
+    }
 
     init(url: URL, captureDirectory: URL? = nil) {
         legacyURL = url
         self.captureDirectory = captureDirectory
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
+        // The production writer supplies Documents/captures. Tests and custom
+        // archives without a capture directory use their own isolated sibling.
+        let root = captureDirectory ?? url.deletingLastPathComponent()
+        liveRRRetrySpool = LiveRRRetrySpool(directory: root.appendingPathComponent(
+            "live-rr-retry", isDirectory: true))
     }
 
     var lastRecoveryOutcome: HistoryDatabase.SafeRecoveryOutcome? {
@@ -179,9 +215,24 @@ final class HistoricalArchiveWriter {
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
                                          checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                          revisionBatches: [RevisionBatch] = [],
+                                         emptyDrainDeviceID: String? = nil,
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches) }
+            let result = Result {
+                var progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
+                if let deviceID = emptyDrainDeviceID {
+                    // Query after the serial durable transaction, before the
+                    // main-queue completion. No 72-hour window hydration.
+                    do {
+                        progress.verifiedEmptyDrainFrontierUnix = try self.open().verifiedEmptyDrainFrontier(for: deviceID)
+                    } catch {
+                        // A failed diagnostic read must never certify freshness
+                        // or misreport a successfully committed transaction.
+                        BLEDiagnosticLog.shared.log("history durable frontier query failed: \(error.localizedDescription)")
+                    }
+                }
+                return progress
+            }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -202,6 +253,55 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    enum BurstInput {
+        case validated(HistoryBurstReceipt, frames: Set<Data>)
+        case marker(device: String, link: UUID, end: Data)
+    }
+
+    func persistBurst(
+        _ incoming: [V18Sample], token: String, checkpoint: HistoryDatabase.SyncCheckpoint,
+        revisionBatches: [RevisionBatch], input: BurstInput,
+        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void
+    ) {
+        queue.async {
+            let result = Result {
+                let db = try self.open()
+                let receipt: HistoryBurstReceipt
+                let frames: Set<Data>
+                let recoveredMarker: Bool
+                switch input {
+                case .validated(let validated, let v18Frames):
+                    receipt = validated
+                    frames = v18Frames
+                    recoveredMarker = false
+                case .marker(let device, let link, let end):
+                    guard let pending = try db.pendingBurstReceipt(device: device, link: link, end: end),
+                          let directory = self.captureDirectory,
+                          try HistoricalCaptureRecovery.containsBurstReceipt(directory: directory, receipt: pending)
+                    else {
+                        var held = checkpoint
+                        held.lastToken = nil
+                        return try self.commit(incoming, token: nil, checkpoint: held, revisionBatches: revisionBatches)
+                    }
+                    receipt = pending
+                    frames = []
+                    recoveredMarker = true
+                }
+                let candidates: Set<Data>
+                if !receipt.gaps.isEmpty, let directory = self.captureDirectory {
+                    candidates = try HistoricalCaptureRecovery.sequenceCandidates(
+                        directory: directory, inventory: db.allCaptureInventoryEntries(), receipt: receipt)
+                } else {
+                    candidates = []
+                }
+                return try self.commit(incoming, token: token, checkpoint: checkpoint, revisionBatches: revisionBatches,
+                    burst: HistoryDatabase.BurstCommit(receipt: receipt, currentFrames: frames,
+                                                       archiveCandidates: candidates, recoveredMarker: recoveredMarker))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     func samples(from start: Int, through end: Int,
                  completion: @escaping (Result<[V18Sample], Error>) -> Void) {
         queue.async {
@@ -218,9 +318,128 @@ final class HistoricalArchiveWriter {
     }
 
     func registerCaptureSource(filename: String, source: String, confidence: String = "explicit_runtime") {
-        guard !filename.isEmpty, !source.isEmpty else { return }
+        guard HistoryDatabase.isValidCaptureFilename(filename),
+              HistoryDatabase.isValidCaptureSource(source) else { return }
         queue.async {
-            try? self.open().registerCaptureSource(filename: filename, source: source, confidence: confidence)
+            if !self.pendingCaptureRegistrations.contains(where: {
+                $0.filename == filename && $0.source == source && $0.confidence == confidence
+            }) {
+                self.pendingCaptureRegistrations.append(
+                    PendingCaptureRegistration(filename: filename, source: source, confidence: confidence)
+                )
+            }
+            self.flushPendingCaptureMetadata(using: nil)
+        }
+    }
+
+    func checkpointCaptureFileMetadata(
+        url: URL,
+        source: String,
+        fileSize: Int64,
+        modifiedUnix: Double,
+        status: String
+    ) {
+        let filename = url.lastPathComponent
+        guard HistoryDatabase.isValidCaptureFilename(filename),
+              HistoryDatabase.isValidCaptureSource(source),
+              fileSize > 0, modifiedUnix.isFinite, modifiedUnix > 0 else { return }
+        queue.async {
+            self.pendingCaptureCheckpoints.removeAll { $0.filename == filename && $0.source == source }
+            self.pendingCaptureCheckpoints.append(
+                PendingCaptureCheckpoint(
+                    url: url,
+                    filename: filename,
+                    source: source,
+                    fileSize: fileSize,
+                    modifiedUnix: modifiedUnix,
+                    status: status
+                )
+            )
+            self.flushPendingCaptureMetadata(using: nil)
+        }
+    }
+
+    private func flushPendingCaptureMetadata(using existingDatabase: HistoryDatabase?) {
+        guard !pendingCaptureRegistrations.isEmpty || !pendingCaptureCheckpoints.isEmpty else { return }
+        let opened: HistoryDatabase
+        if let existingDatabase {
+            opened = existingDatabase
+        } else {
+            do {
+                opened = try open()
+            } catch {
+                BLEDiagnosticLog.shared.log("capture metadata flush deferred: \(error.localizedDescription)")
+                return
+            }
+        }
+
+        while !pendingCaptureRegistrations.isEmpty {
+            let item = pendingCaptureRegistrations[0]
+            do {
+                try opened.registerCaptureSource(
+                    filename: item.filename,
+                    source: item.source,
+                    confidence: item.confidence
+                )
+                pendingCaptureRegistrations.removeFirst()
+            } catch {
+                let message = error.localizedDescription
+                BLEDiagnosticLog.shared.log("capture source registration error file=\(item.filename): \(message)")
+                if message.contains("Conflicting capture source") || message.contains("Invalid capture") {
+                    pendingCaptureRegistrations.removeFirst()
+                    hydrationLock.lock()
+                    _captureSourceConflictCount += 1
+                    hydrationLock.unlock()
+                } else {
+                    break
+                }
+            }
+        }
+
+        while !pendingCaptureCheckpoints.isEmpty {
+            let item = pendingCaptureCheckpoints[0]
+            do {
+                let existing = try opened.captureInventoryEntry(filename: item.filename)
+                let expectedPriorBytes = existing?.prefixBytes ?? 0
+                let expectedPriorSha = existing?.prefixSha256
+                let snapshot = try HistoryDatabase.verifiedPrefixSnapshot(
+                    of: item.url,
+                    expectedPriorBytes: expectedPriorBytes,
+                    expectedPriorSha256: expectedPriorSha,
+                    targetPrefixBytes: item.fileSize
+                )
+                try opened.checkpointCaptureFileMetadata(
+                    filename: item.filename,
+                    source: item.source,
+                    fileSize: snapshot.fileSize,
+                    modifiedUnix: item.modifiedUnix,
+                    prefixBytes: snapshot.prefixBytes,
+                    prefixSha256: snapshot.prefixSha256,
+                    status: item.status,
+                    priorPrefixVerified: true
+                )
+                pendingCaptureCheckpoints.removeFirst()
+            } catch {
+                let message = error.localizedDescription
+                BLEDiagnosticLog.shared.log("capture checkpoint metadata error file=\(item.filename): \(message)")
+                if message.contains("Conflicting capture source")
+                    || message.contains("shrunk")
+                    || message.contains("Invalid capture")
+                    || message.contains("mismatch")
+                    || message.contains("replaced")
+                    || message.contains("truncated")
+                    || message.contains("Prefix")
+                    || message.contains("prefix") {
+                    pendingCaptureCheckpoints.removeFirst()
+                    if message.contains("Conflicting capture source") {
+                        hydrationLock.lock()
+                        _captureSourceConflictCount += 1
+                        hydrationLock.unlock()
+                    }
+                } else {
+                    break
+                }
+            }
         }
     }
 
@@ -259,12 +478,15 @@ final class HistoricalArchiveWriter {
         queue.async(qos: .utility) {
             let result = Result {
                 let db = try self.open()
+                self.flushPendingCaptureMetadata(using: db)
                 let audit = try HistoricalCaptureRecovery.replayIntoAudited(
                     directory: directory,
                     database: db,
                     budget: budget,
                     scope: scope,
                     rebuildOpticalBeforeReturn: false,
+                    adaptiveBatching: budget.maxWallTimeSeconds >= 0.75,
+                    sourceResolver: { CaptureSourceRegistry.source(for: $0, database: db) },
                     shouldContinue: shouldContinue
                 )
                 if audit.recoveredSamples > 0 {
@@ -318,6 +540,7 @@ final class HistoricalArchiveWriter {
         windowStartUnix: Int64? = nil,
         windowEndUnixExclusive: Int64? = nil,
         burstLimit: Int = 2048,
+        shouldContinue: @escaping () -> Bool = { true },
         completion: @escaping (Result<RevisionEvidenceSnapshotResult, Error>) -> Void
     ) {
         guard !source.isEmpty else {
@@ -328,10 +551,12 @@ final class HistoricalArchiveWriter {
         }
         queue.async {
             let result = Result {
+                let keepReading = { self.allowsOpticalMaintenance && shouldContinue() }
+                guard keepReading() else { throw CancellationError() }
                 let db = try self.open()
-                guard self.allowsOpticalMaintenance else { throw CancellationError() }
+                guard keepReading() else { throw CancellationError() }
                 if let ensured = try db.ensureOpticalRespiratoryBurstsCurrent(
-                    source: source, shouldContinue: { self.allowsOpticalMaintenance }
+                    source: source, shouldContinue: keepReading
                 ) {
                     if ensured.didRebuildFromRaw {
                         self.streamingV26RespBySource[source] = ensured.v26
@@ -350,7 +575,8 @@ final class HistoricalArchiveWriter {
                         revisions: revisions,
                         startUnix: start,
                         endUnixExclusive: end,
-                        maxFramesPerRevision: limitPerRevision
+                        maxFramesPerRevision: limitPerRevision,
+                        shouldContinue: keepReading
                     )
                 } else if limitPerRevision > 512,
                           let newest = try db.latestRevisionEpoch(source: source, revisions: revisions) {
@@ -361,13 +587,17 @@ final class HistoricalArchiveWriter {
                         revisions: revisions,
                         startUnix: start,
                         endUnixExclusive: newest + 1,
-                        maxFramesPerRevision: limitPerRevision
+                        maxFramesPerRevision: limitPerRevision,
+                        shouldContinue: keepReading
                     )
                 } else {
-                    frames = try db.latestRevisionFrames(source: source, revisions: revisions, limitPerRevision: limitPerRevision)
+                    frames = try db.latestRevisionFrames(source: source, revisions: revisions,
+                        limitPerRevision: limitPerRevision, shouldContinue: keepReading)
                 }
+                guard keepReading() else { throw CancellationError() }
                 let bursts = try db.opticalRespiratoryBursts(source: source, limitPerRevision: burstLimit)
-                let imuSummaries = try db.imuSecondSummaries(source: source)
+                let imuSummaries = try db.imuSecondSummaries(source: source, shouldContinue: keepReading)
+                guard keepReading() else { throw CancellationError() }
                 let imuBackfillPending = try db.imuSummaryBackfillPending(source: source)
                 return RevisionEvidenceSnapshotResult(
                     counts: counts,
@@ -405,9 +635,18 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+    /// Wait for submitted RR work without opening the database just for a no-op.
+    func waitForLiveRRWrites(completion: @escaping () -> Void) {
+        queue.async { DispatchQueue.main.async(execute: completion) }
+    }
+
     func importLegacyLiveRR(_ samples: [LiveSample], completion: @escaping (Result<Int, Error>) -> Void) {
+        importLegacyLiveRR(.samples(samples), completion: completion)
+    }
+
+    func importLegacyLiveRR(_ input: LegacyLiveRRInput, completion: @escaping (Result<Int, Error>) -> Void) {
         queue.async {
-            self.pendingLegacyLiveRR = samples
+            self.pendingLegacyLiveRR = input
             let result = Result { try self.commitLiveRR([]) }
             DispatchQueue.main.async { completion(result) }
         }
@@ -417,6 +656,7 @@ final class HistoricalArchiveWriter {
             let result = Result {
                 _ = try self.commit([], token: nil)
                 let liveCount = try self.commitLiveRR([])
+                self.flushPendingCaptureMetadata(using: nil)
                 try self.drainPendingOpticalBurstRebuilds(throwingOnFailure: true)
                 return liveCount
             }
@@ -471,18 +711,47 @@ final class HistoricalArchiveWriter {
     }
     private func commitLiveRR(_ records: [LiveRRRecord]) throws -> Int {
         for record in records { pendingLiveRR[record.id] = record }
+        if liveRRBacklog.note(pendingLiveRR.count) {
+            BLEDiagnosticLog.shared.log("archiveBacklog kind=liveRR rows=\(pendingLiveRR.count)")
+        }
         do {
             let opened = try open()
             if let legacy = pendingLegacyLiveRR {
                 liveRRCount = try opened.migrateLegacyLiveRR(legacy)
+                if case .encoded(let data) = legacy {
+                    try SleepRecoveryVault.preserve(data, key: "strap.live.rr.samples.v1",
+                        directory: databaseURL.deletingLastPathComponent().appendingPathComponent("sleep-recovery", isDirectory: true))
+                }
                 pendingLegacyLiveRR = nil
             }
-            let inserted = try opened.commitLiveRR(Array(pendingLiveRR.values))
-            pendingLiveRR.removeAll(keepingCapacity: true)
-            let count = try liveRRCount.map { $0 + inserted } ?? opened.liveRRCount()
+            let inserted = try opened.commitLiveRR(pendingLiveRR.values)
+            // Keep small reusable allocations, release high-water storage
+            // only after the transaction succeeds.
+            pendingLiveRR.removeAll(keepingCapacity: pendingLiveRR.count < 1024)
+            liveRRBacklog.reset()
+            let recovered = liveRRRetryNeedsReplay ? try liveRRRetrySpool.replay(into: opened) : 0
+            liveRRRetryNeedsReplay = false
+            let count = try liveRRCount.map { $0 + inserted + recovered } ?? opened.liveRRCount()
             liveRRCount = count
             return count
         } catch {
+            // A failed main transaction is not a reason to discard notifications.
+            // Spill bounded immutable segments when the filesystem is writable.
+            // A successfully published/synchronized segment owns those rows;
+            // all unspilled rows remain in the original retry dictionary.
+            liveRRRetryNeedsReplay = true
+            do {
+                let spilled = try liveRRRetrySpool.spill(&pendingLiveRR)
+                if spilled > 0 {
+                    BLEDiagnosticLog.shared.log("liveRRRetrySpool retained rows=\(spilled)")
+                }
+                if pendingLiveRR.isEmpty {
+                    pendingLiveRR.removeAll(keepingCapacity: false)
+                    liveRRBacklog.reset()
+                }
+            } catch {
+                BLEDiagnosticLog.shared.log("liveRRRetrySpool write failed; rows still in RAM=\(pendingLiveRR.count)")
+            }
             database = nil; liveRRCount = nil
             throw error
         }
@@ -492,17 +761,30 @@ final class HistoricalArchiveWriter {
         if let database { return database }
         hydratedWindow = nil
         earliestHydrationChange = nil
+        // An interrupted rebuild or promotion must finish before any normal
+        // write, even if the file on disk happens to open.
+        if HistoryCorruptionRecovery.isPending(databaseURL) {
+            return try recoverAndReopen(cause: nil)
+        }
         do {
             let opened = try HistoryDatabase(url: databaseURL)
             try opened.migrateLegacyJSON(at: legacyURL)
             database = opened
             return opened
         } catch {
+            return try recoverAndReopen(cause: error)
+        }
+    }
+
+    private func recoverAndReopen(cause: Error?) throws -> HistoryDatabase {
+        do {
             let captures = captureDirectory
                 ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
                     .appendingPathComponent("captures", isDirectory: true)
             let legacy = legacyURL
-            let pendingLiveSnapshot = Array(pendingLiveRR.values)
+            // Immutable COW snapshot of the retry dictionary; SQLite consumes
+            // its values directly without a second materialized row array.
+            let pendingLiveSnapshot = pendingLiveRR.values
             let legacyLiveSnapshot = pendingLegacyLiveRR
             var captureAudit = HistoricalCaptureRecovery.ReplayAudit(
                 completed: captures == nil,
@@ -514,11 +796,20 @@ final class HistoricalArchiveWriter {
                 internalGapSeconds: 0
             )
             var restoredLiveRR = 0
-            let outcome = try HistoryDatabase.recoverSafelyIfCorrupted(
+            var salvage = HistoryCorruptionRecovery.Salvage()
+            // Preserves the database and WAL pair, salvages readable rows and
+            // promotes atomically. Every phase is resumable; any failure throws
+            // and leaves the original for the next attempt.
+            let outcome = try HistoryCorruptionRecovery.recover(
                 databaseURL: databaseURL,
+                report: { salvage = $0 },
                 additionalRecovery: { staged in
                     if let captures {
-                        captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: captures, database: staged)
+                        captureAudit = try HistoricalCaptureRecovery.replayIntoAudited(
+                            directory: captures,
+                            database: staged,
+                            sourceResolver: { CaptureSourceRegistry.source(for: $0, database: staged) }
+                        )
                     }
                     try staged.migrateLegacyJSON(at: legacy)
                     if let legacyLiveSnapshot {
@@ -531,7 +822,11 @@ final class HistoricalArchiveWriter {
                 }
             )
             var quarantinedWasPopulatedEmptyRecovery = false
+            var recoveredDatabaseRequiresCompletenessReview = false
             if case .recovered(let quarantinedURL, let restoredRows) = outcome {
+                // The salvage path does not yet restore every evidence/metadata table.
+                // Retaining a quarantine copy is not proof of complete active history.
+                recoveredDatabaseRequiresCompletenessReview = true
                 let qSize = (try? FileManager.default.attributesOfItem(atPath: quarantinedURL.path)[.size] as? NSNumber)?.intValue ?? 0
                 if qSize > 16_384 && restoredRows == 0 && restoredLiveRR == 0 && captureAudit.recoveredRevisionFrames == 0 {
                     quarantinedWasPopulatedEmptyRecovery = true
@@ -541,6 +836,8 @@ final class HistoricalArchiveWriter {
                 || !captureAudit.skippedUntaggedRevisionFiles.isEmpty
                 || !captureAudit.partialCaptureFiles.isEmpty
                 || quarantinedWasPopulatedEmptyRecovery
+                || recoveredDatabaseRequiresCompletenessReview
+                || !salvage.complete
             let incompleteReason: String? = {
                 var reasons: [String] = []
                 if !captureAudit.completed { reasons.append("replay interrupted") }
@@ -552,6 +849,12 @@ final class HistoricalArchiveWriter {
                 }
                 if quarantinedWasPopulatedEmptyRecovery {
                     reasons.append("corrupt populated database quarantined with zero local capture rows restored")
+                }
+                if !salvage.complete {
+                    reasons.append("salvage unreadable rows (\(salvage.unreadableRows)), sources (\(salvage.unreadableSources))")
+                }
+                if recoveredDatabaseRequiresCompletenessReview {
+                    reasons.append("quarantined evidence retained; complete history and evidence restoration unverified")
                 }
                 return reasons.isEmpty ? nil : reasons.joined(separator: "; ")
             }()
@@ -575,16 +878,23 @@ final class HistoricalArchiveWriter {
                 BLEDiagnosticLog.shared.log("history sqlite corrupted; quarantined=\(quarantinedURL.lastPathComponent) restoredRows=\(restoredRows) incomplete=\(incomplete)")
                 let reopened = try HistoryDatabase(url: databaseURL)
                 database = reopened
+                liveRRRetryNeedsReplay = true
+                liveRRCount = nil
                 return reopened
             case .transientLockPreserved, .healthy:
-                throw error
+                if let cause { throw cause }
+                let reopened = try HistoryDatabase(url: databaseURL)
+                try reopened.migrateLegacyJSON(at: legacyURL)
+                database = reopened
+                return reopened
             }
         }
     }
 
     private func commit(_ incoming: [V18Sample], token: String?,
                         checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
-                        revisionBatches: [RevisionBatch] = []) throws -> HistoryDatabase.CommitProgress {
+                        revisionBatches: [RevisionBatch] = [],
+                        burst: HistoryDatabase.BurstCommit? = nil) throws -> HistoryDatabase.CommitProgress {
         for sample in incoming {
             if let old = pending[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
             pending[sample.unix] = sample
@@ -594,6 +904,13 @@ final class HistoricalArchiveWriter {
                 pendingRevisions[batch.source, default: []].append(frame)
             }
         }
+        if historyBacklog.note(pending.count) {
+            BLEDiagnosticLog.shared.log("archiveBacklog kind=history rows=\(pending.count)")
+        }
+        let revisionCount = pendingRevisions.values.reduce(0) { $0 + $1.count }
+        if revisionBacklog.note(revisionCount) {
+            BLEDiagnosticLog.shared.log("archiveBacklog kind=revision rows=\(revisionCount)")
+        }
         let orderedRevisionBatches = pendingRevisions
             .keys.sorted()
             .compactMap { source -> (source: String, frames: [[UInt8]])? in
@@ -602,6 +919,7 @@ final class HistoricalArchiveWriter {
             }
         do {
             let opened = try open()
+            flushPendingCaptureMetadata(using: opened)
             var wasDirtyOrStaleBySource: [String: Bool] = [:]
             var hadPriorV26BeforeCommit: [String: Bool] = [:]
             var hadPriorV20BeforeCommit: [String: Bool] = [:]
@@ -616,10 +934,13 @@ final class HistoricalArchiveWriter {
             }
 
             let progress = try opened.commitReportingProgress(
-                Array(pending.values),
+                // Pending keys are unique by unix. Sort directly into one
+                // array instead of materializing and then sorting a copy.
+                pending.values.sorted { $0.unix < $1.unix },
                 token: token,
                 checkpoint: checkpoint,
-                revisionBatches: orderedRevisionBatches
+                revisionBatches: orderedRevisionBatches,
+                burst: burst
             )
             // PRAGMA data_version excludes commits on this connection.
             // Track inserts and replacements, including out-of-order replay,
@@ -627,9 +948,11 @@ final class HistoricalArchiveWriter {
             if let changed = progress.earliestChangedUnix {
                 earliestHydrationChange = min(earliestHydrationChange ?? changed, changed)
             }
-            pending.removeAll(keepingCapacity: true)
-            pendingRevisions.removeAll(keepingCapacity: true)
-            pendingRevisionKeys.removeAll(keepingCapacity: true)
+            pending.removeAll(keepingCapacity: pending.count < 8192)
+            pendingRevisions.removeAll(keepingCapacity: revisionCount < 4096)
+            pendingRevisionKeys.removeAll(keepingCapacity: revisionCount < 4096)
+            historyBacklog.reset()
+            revisionBacklog.reset()
 
             // Maintain derived optical respiratory bursts after durable Phase 1 commit so raw durability
             // and BLE ACK progress never stall or lose state. Identical retransmissions insert zero new
