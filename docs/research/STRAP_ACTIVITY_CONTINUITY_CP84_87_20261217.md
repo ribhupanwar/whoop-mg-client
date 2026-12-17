@@ -47,3 +47,64 @@ Python flush uses `max(set(kinds), key=kinds.count)`, which lacks an explicit ti
 
 ## Verification and boundaries
 Ran all 15 gap pairs (original + segmentation ablation), 2 transition seam cases, 8 separate hash-seed processes, and Python syntax compilation of the reproducer. Not a native build or real accuracy benchmark. No source algorithms, historical rows, BLE, Sleep, Recovery, Strain, HRV, Respiratory Rate, Temperature, Calories or production promotion gates changed. Existing user-facing generic activity gate still applies. CP80–83 remain in earlier PR #658. This is local STRAP timing/acceptance evidence only; exact WHOOP cloud model, sport producer and fresh R19/R25 acquisition remain unverified.
+
+
+## CP88–90 — boundary ownership, terminal motion accounting and onset pause accounting (2026-12-17)
+
+Continues CP84–87 on main Python blob c4907ebaee2eac5fbdadcf2119abca75a29581b7 and previously matched native blob da589bd63f3b12993b937a7e8ac854bfd22a4053. Checked the earlier CP25 one-to-one rep assignment and CP84–87 continuity/ambiguity research; this batch is about session boundaries and timing, not repetitions, model ranking or long-gap phantom continuity. Executed synthetic Python tests, no native runtime, no owner records modified, no vendor service access or new R19/R25 evidence.
+
+Reproducer: `tools/research/strap_activity_boundary_cp88.py` commit 847e0501b2e83c193f61d5a31d4b40f5cd4e6d46 (CP84 reproducer is sibling dependency). Original algorithm executed unmodified in CP88/89; optional boundary comparison executes a single source-line replacement in an isolated module. CP90 uses a deliberate scorer seam.
+
+### CP88 — one missing second breaks nonoverlap at an otherwise stable sport transition
+
+Python _refine_boundaries looks up the exact timestamp last_emitted_end+1 in pos_map. If it is missing, the lower-bound index defaults to zero; backward refinement can cross a previously emitted end. Swift refineBoundaries has the analogous expression using posMap and nil coalescing. The bug is distinct from CP85 long gaps: even one absent sample at a boundary reopens already claimed time.
+
+Executed a continuous synthetic 480-second worn sequence: fixed 180 seconds cycling-like motion (R21 RMS .10 g/20 deg/s, zero steps), then 300 seconds elliptical-like motion (.17 g/50 deg/s, step increments of two/second, common HR 110). All results from the actual existing Python window scorer and FSM, not injected labels. These are artificial evidence sequences, not independently verified physical sports. Removed only specific observed seconds around the existing emitted boundary.
+
+| Removed synthetic seconds (offsets) | Existing overlap | Research-only lower-bound ablation overlap |
+|---|---:|---:|
+| None | 0 s | 0 s |
+| 194 | 59 s | 0 s |
+| 195 | 60 s | 0 s |
+| 196 (negative control) | 0 s | 0 s |
+| 195–199 | 60 s | 0 s |
+| 195–209 | 30 s | 0 s |
+
+With no omissions, intervals are [0,194] cycling and [195,479] elliptical. With offset 195 omitted, unchanged detector outputs [0,194] and [135,479]; isolated ordered lower-bound lookup yields [0,194] and [196,479]. The internally reported second-session latency changes from 120 to 59 seconds, an interval-ownership correction, not measured faster live notification. 4/6 original cases overlap; all six ablation cases are disjoint. The ablation intentionally materializes a timestamp list and does not handle every no-valid-remaining-sample edge; it is not a memory-safe production patch. A production fix should use an efficient binary search on the existing sorted timeline, reject empty/clipped ranges, and verify replay/Swift parity. No claim that persisted activity merge necessarily exposes the exact overlapping sessions to a user.
+
+### CP89 — secondary motion can fall out of all emitted sessions at terminal acceptance
+
+Existing FSM holds a differing label in pending_shift until confirmed. On confirmation, flush of the old activity and later independent minimum duration acceptance can leave motion unrepresented, and end-of-input flush does not add an unconfirmed pending shift. This is separate from CP86 unstable sport voting. Using the actual same synthetic first 180 seconds and varying the terminal elliptical-like motion span:
+
+| Terminal motion duration | Seconds after final emitted end |
+|---:|---:|
+| 15 | 15 |
+| 30 | 15 |
+| 45 | 30 |
+| 60 | 45 |
+| 75 | 60 |
+| 90 | 75 |
+| 105 | 90 |
+| 120 | 105 |
+| 150 | 0 |
+
+For the 120-second terminal bout, only [0,194] is emitted on a 300-second timeline; at 150 seconds an additional [195,329] session is emitted. This reflects actual local acceptance and refined interval duration, not a demonstration of a correctly labeled missed real workout. Short secondary named bouts may intentionally be rejected. However, generic activity support and named-sport eligibility must be separately accounted for; a rejected name should not silently become evidence of rest. Preserve an uncertain terminal interval in research outputs, measure coverage and abstention, and test complete sessions vs truncated captures. Do not reduce the minimum-duration gate merely to increase detection counts.
+
+### CP90 — pre-confirmation inactivity is included in session but not pause accounting
+
+Python admits one inactive window into onset_buf, resets onset_miss on activity, and copies onset_buf into active when onset confirmation succeeds. bridged_pause_seconds is incremented only on resumption after already-confirmed active state. Swift has the analogous onsetBuf and bridgedPauseSeconds path. Thus identical amounts of classified inactivity get different pause accounting solely by position relative to confirmation.
+
+Executed ten isolated scorer seam cases, 300 contiguous worn seconds, all synthetic scores .95 and an otherwise cycling sequence. Each window begins 15 seconds after the previous one. The seam labels selected windows stationary_rest or unknown; it does not constitute measured physical resting time.
+
+| Inactive window starts (indices) | Count of inactive windows | Reported paused seconds |
+|---|---:|---:|
+| 1 | 1 | 0 |
+| 5 | 1 | 15 |
+| 1,3 | 2 | 0 |
+| 5,7 | 2 | 30 |
+| 1,3,5,7 | 4 | 30 |
+
+Results are identical for the two inactive label types; no emitted interval bounds change (0..299). Unknown is not demonstrated rest, and averaging overlapping windows is not exact second-level support. Recommend distinct observed rest, ambiguity and missingness accounting with explicit overlap-aware duration semantics; verify pre-confirm and post-confirm rules rather than indiscriminately counting all unqualified time as pause. No production acceptance change.
+
+### Verification
+6 original boundary conditions plus 6 isolated lower-bound ablations; 9 original terminal length cases; 10 pause seam cases; reproducer syntax compiled successfully. This is synthetic/local, not device accuracy or native validation. No physiological algorithms, BLE, history persistence or user-facing shadow gates touched. Original WHOOP goal remains unresolved, including qualified R19/R25 body evidence and actual private cloud feature selection; nothing in this batch demonstrates WHOOP uses these local rules.
