@@ -480,6 +480,10 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var respiratoryEvidenceSummary: RespiratoryEvidenceSummary?
     @Published private(set) var oxygenPipelineAssessment: OxygenPipelineAssessment?
     @Published private(set) var activityMotionReport: ActivityMotionIntelligence.Report?
+    @Published private(set) var continuousActivityReport: PhysiologicalFeatureProvider.Snapshot.ContinuousActivityAndGymReport?
+    @Published private(set) var persistedContinuousWorkouts: [ContinuousActivityIntelligence.ContinuousSession] = []
+    @Published private(set) var persistedShadowGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = []
+    @Published private(set) var hasMoreContinuousWorkouts: Bool = false
     struct AssessmentIdentity: Equatable {
         let deviceID: String?
         let archiveRevision: Int
@@ -723,6 +727,8 @@ final class BandLink: NSObject, ObservableObject {
         respiratoryEvidenceSummary = nil
         oxygenPipelineAssessment = nil
         activityMotionReport = nil
+        continuousActivityReport = nil
+        persistedContinuousWorkouts = []
         retainedDeepFrames = []
         retainedDeepFramesDeviceID = nil
         retainedIMUSummaries = []
@@ -9039,6 +9045,7 @@ final class BandLink: NSObject, ObservableObject {
         let capturedGeneration = revisionHydrationGeneration
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
+        let workoutDatabaseURL = archiveWriter.databaseURL
         let horizonSeconds = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
         let sleepEndUnix = (summary?.sleepSessions ?? []).map { $0.endUnix }.max() ?? 0
         let activityEndUnix = (summary?.activities ?? []).map { $0.endUnix }.max() ?? 0
@@ -9073,12 +9080,14 @@ final class BandLink: NSObject, ObservableObject {
                 let telemetry = deep
                 let imuEvidence = imu
                 let ecg = latestEcg
+                let hydratedContinuousWorkouts = (try? HistoryDatabase(url: workoutDatabaseURL).queryContinuousWorkouts(source: capturedDeviceID, limit: 128)) ?? []
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     guard self.revisionHydrationGeneration == capturedGeneration,
                           self.activeRevisionDeviceID == capturedDeviceID else {
                         return
                     }
+                    self.persistedContinuousWorkouts = hydratedContinuousWorkouts
                     self.revisionHydrationInFlight = false
                     self.revisionHydrationCancellation = nil
                     if cancellation.isCancelled || !self.allowsHistoryResearch {
@@ -9223,6 +9232,7 @@ final class BandLink: NSObject, ObservableObject {
         let rhythmCandidate = nativeDeepTelemetry.rhythm.candidate ?? liveIMURhythm.candidate
         let framesCopy = deepFrames
         let imuSummariesCopy = retainedIMUSummariesDeviceID == expectedDeviceID ? retainedIMUSummaries : []
+        let workoutDatabaseURL = archiveWriter.databaseURL
 
         analysisQueue.async(qos: .utility) { [weak self] in
             var delivered = false
@@ -9295,6 +9305,24 @@ final class BandLink: NSObject, ObservableObject {
                 rhythmCandidate: rhythmCandidate,
                 minArchiveRevision: archiveRevAtStart
             )
+            let continuousReport = provider.evaluateContinuousActivityAndGym(
+                expectedDeviceID: expectedDeviceID,
+                restingHR: matchedDay?.restingHR ?? 62.0,
+                minArchiveRevision: archiveRevAtStart,
+                deepFrames: framesCopy
+            )
+            var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
+            var allPersistedGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = continuousReport?.gymSummary?.sets ?? []
+            if let db = try? HistoryDatabase(url: workoutDatabaseURL) {
+                if let continuousReport, !continuousReport.continuousSessions.isEmpty {
+                    try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
+                }
+                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.continuousSessions ?? [])
+                if let sets = continuousReport?.gymSummary?.sets, !sets.isEmpty {
+                    try? db.persistShadowGymSets(source: expectedDeviceID, sets: sets)
+                }
+                allPersistedGymSets = (try? db.queryShadowGymSets(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.gymSummary?.sets ?? [])
+            }
             _ = calendar
 
             delivered = true
@@ -9324,6 +9352,46 @@ final class BandLink: NSObject, ObservableObject {
                 self.respiratoryEvidenceSummary = respSummary
                 self.oxygenPipelineAssessment = oxyAssessment
                 self.activityMotionReport = activityReport
+                self.continuousActivityReport = continuousReport
+                if !allPersistedContinuous.isEmpty {
+                    self.persistedContinuousWorkouts = allPersistedContinuous
+                    self.hasMoreContinuousWorkouts = allPersistedContinuous.count >= 128
+                }
+                if !allPersistedGymSets.isEmpty {
+                    self.persistedShadowGymSets = allPersistedGymSets
+                }
+                self.clearRetainedDeepBuffersIfIdle()
+            }
+        }
+    }
+
+    /// Bounds in-memory raw deep frames once background evidence evaluation finishes and persists to SQLite.
+    private func clearRetainedDeepBuffersIfIdle(maxTailFrames: Int = 512) {
+        guard !deepReportPending, !deepReportRunning, retainedDeepFrames.count > maxTailFrames else { return }
+        retainedDeepFrames = Array(retainedDeepFrames.suffix(maxTailFrames))
+    }
+
+    func loadOlderContinuousWorkoutsPage(limit: Int = 64) {
+        guard let deviceID = activeRevisionDeviceID, !deviceID.isEmpty else { return }
+        let oldestStart = persistedContinuousWorkouts.map(\.startUnix).min()
+        let clampedLimit = max(1, min(256, limit))
+        let dbURL = archiveWriter.databaseURL
+        analysisQueue.async(qos: .utility) { [weak self] in
+            guard let db = try? HistoryDatabase(url: dbURL),
+                  let page = try? db.queryContinuousWorkouts(source: deviceID, limit: clampedLimit, beforeStartUnix: oldestStart) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !page.isEmpty else {
+                    self?.hasMoreContinuousWorkouts = false
+                    return
+                }
+                var byStart: [Int: ContinuousActivityIntelligence.ContinuousSession] = Dictionary(
+                    uniqueKeysWithValues: self.persistedContinuousWorkouts.map { ($0.startUnix, $0) }
+                )
+                for row in page { byStart[row.startUnix] = row }
+                self.persistedContinuousWorkouts = byStart.values.sorted { $0.startUnix < $1.startUnix }
+                self.hasMoreContinuousWorkouts = page.count >= clampedLimit
             }
         }
     }

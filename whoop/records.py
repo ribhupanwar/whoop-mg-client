@@ -423,6 +423,34 @@ class V18Sample:
         return None if self.sleep_state_byte is None else (self.sleep_state_byte >> 6) & 3
 
     @property
+    def step_source_provenance(self) -> str:
+        """Provenance of R18 step_motion_counter from inner[56] & 0x10."""
+        override = self.step_override_candidate
+        if override is True:
+            return "software_mlp"
+        if override is False:
+            return "hardware_edmp"
+        return "unknown"
+
+    @property
+    def optical_quality_raw(self) -> int | None:
+        """29-tree optical signal quality byte at inner[32] (0x000aeaec -> 0x000ad668)."""
+        return self.auxiliary_byte(32)
+
+    @property
+    def spectral_peak_bin(self) -> int | None:
+        """R18 inner[97] motion-harmonic FFT bin index in [0, 255] (0.732421875 cpm/bin)."""
+        return self.auxiliary_byte(97)
+
+    @property
+    def spectral_peak_cpm(self) -> float | None:
+        """Optical motion-harmonic cadence in cycles/min from inner[97] (None if 0/absent)."""
+        bin_idx = self.spectral_peak_bin
+        if bin_idx is None or bin_idx <= 0:
+            return None
+        return bin_idx * (25.0 / 2048.0) * 60.0
+
+    @property
     def hardware_step_counter_candidate(self) -> int | None:
         override = self.step_override_candidate
         alternate = self.alternate_step_counter_raw
@@ -1234,6 +1262,40 @@ class V22Tag6WireFields:
         """The observed writer zero-extends an input byte; diagnostic only."""
         return self.suffix_halfword_raw <= 0xFF
 
+    @property
+    def acceleration_g(self) -> tuple[tuple[float, ...], ...]:
+        """Convert 25 Hz raw int16 axes to g using verified 1/4096 LSB/g scaling."""
+        scale = 1.0 / 4096.0
+        return tuple(tuple(v * scale for v in axis) for axis in self.acceleration_axes_raw)
+
+    @property
+    def mean_gravity_g(self) -> tuple[float, float, float] | None:
+        axes = self.acceleration_g
+        if len(axes) != 3 or any(not ax for ax in axes):
+            return None
+        return (
+            sum(axes[0]) / len(axes[0]),
+            sum(axes[1]) / len(axes[1]),
+            sum(axes[2]) / len(axes[2]),
+        )
+
+    @property
+    def axis_zero_crossings(self) -> tuple[int, int, int]:
+        """X/Y/Z sign-change zero-crossings around window mean (0x000b1b04..0x000b1b50)."""
+        return self.axis_activity_counters_raw
+
+    @property
+    def dynamic_accel_peak_jerk_g(self) -> float | None:
+        """Max adjacent 25 Hz sample-to-sample magnitude delta |mag[i] - mag[i-1]| in g."""
+        axes = self.acceleration_g
+        if len(axes) != 3 or len(axes[0]) < 2 or not (len(axes[0]) == len(axes[1]) == len(axes[2])):
+            return None
+        mags = [
+            math.sqrt(axes[0][i] ** 2 + axes[1][i] ** 2 + axes[2][i] ** 2)
+            for i in range(len(axes[0]))
+        ]
+        return max(abs(mags[i] - mags[i - 1]) for i in range(1, len(mags)))
+
 
 @dataclass(frozen=True)
 class V22Tag3FirmwareLayout:
@@ -1260,6 +1322,16 @@ class V22ResearchRecord:
     @property
     def unix(self) -> int:
         return self.header.unix
+
+    @property
+    def is_optical_ring_copy_of_r26(self) -> bool:
+        """True for R22 Tag-5 copies of the 72B PIP ring buffer shared with R26."""
+        return self.tag == 5 and len(self.raw_body) == 163 and self.raw_body[1] == 0
+
+    @property
+    def is_unsupported_opaque_tag8(self) -> bool:
+        """Tag 8 has no wire body serializer in Maverick 50.41.1.0; keep opaque."""
+        return self.tag == 8
 
     @property
     def tag3_firmware_layout(self) -> V22Tag3FirmwareLayout | None:

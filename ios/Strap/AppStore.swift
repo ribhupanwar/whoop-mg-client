@@ -42,6 +42,7 @@ final class AppStore: ObservableObject {
     private let settingsKey = "strap.settings.v1"
     private var bandCancellable: AnyCancellable?
     private var summaryCancellable: AnyCancellable?
+    private var continuousActivityCancellable: AnyCancellable?
     private var sleepScoringCancellable: AnyCancellable?
     private var calendarZoneCancellable: AnyCancellable?
     private var healthCancellable: AnyCancellable?
@@ -136,6 +137,14 @@ final class AppStore: ObservableObject {
         summaryCancellable = band.$summary.sink { [weak self] fresh in
             self?.syncDetectedActivities(fresh)
             self?.syncSleepLifecycle(fresh)
+        }
+        continuousActivityCancellable = Publishers.Merge(
+            band.$persistedContinuousWorkouts.map { _ in () }.eraseToAnyPublisher(),
+            band.$continuousActivityReport.map { _ in () }.eraseToAnyPublisher()
+        )
+        .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
+        .sink { [weak self] in
+            self?.syncContinuousDetectedActivities()
         }
         sleepScoringCancellable = Publishers.CombineLatest(band.$lastSleepAnalysis, band.$estimatedSleepPerformance)
             .dropFirst()
@@ -363,6 +372,76 @@ final class AppStore: ObservableObject {
                 self?.healthWidgetCoalescer.requestReload {
                     for kind in HealthWidgetMetric.kinds { WidgetCenter.shared.reloadTimelines(ofKind: kind) }
                 }
+            }
+        }
+    }
+
+    static let detectedLabelOverrideKey = "strap.detected.activity.labels.v1"
+
+    /// Maps continuous automatic workouts to user-facing `ActivitySession` entries while
+    /// keeping unvalidated multi-sport & gym sub-labels in shadow mode (`"workout"`).
+    static func userFacingActivitySession(from session: ContinuousActivityIntelligence.ContinuousSession) -> ActivitySession? {
+        guard session.sport != .stationaryRest, session.sport != .unknown else { return nil }
+        let userKind: String
+        switch session.sport {
+        case .walking: userKind = "walk"
+        case .running: userKind = "run"
+        case .cycling, .indoorCycling, .outdoorCycling, .elliptical, .rowing, .strengthTraining, .mixedHIIT, .stationaryRest, .unknown:
+            userKind = "workout"
+        }
+        return ActivitySession(
+            startUnix: session.startUnix,
+            endUnix: session.endUnix,
+            kind: userKind,
+            steps: 0,
+            meanHR: session.meanHRBPM,
+            walkTicks: session.sport == .walking ? session.durationS : 0,
+            runTicks: session.sport == .running ? session.durationS : 0
+        )
+    }
+
+    func setUserCorrectedActivity(_ session: ActivitySession, kind: ActivityKind) {
+        var map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
+        map["band-\(session.startUnix)"] = kind.rawValue
+        defaults.set(map, forKey: Self.detectedLabelOverrideKey)
+    }
+
+    func userCorrectedActivityKind(for session: ActivitySession) -> ActivityKind? {
+        let map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
+        if let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
+            return exact
+        }
+        // Preserve user labels across minor <= 60s retrospective boundary refinements
+        for (key, value) in map where key.hasPrefix("band-") {
+            if let ts = Int(key.dropFirst("band-".count)), abs(ts - session.startUnix) <= 60,
+               let kind = ActivityKind(rawValue: value) {
+                return kind
+            }
+        }
+        return nil
+    }
+
+    private func syncContinuousDetectedActivities() {
+        let candidates = (band.persistedContinuousWorkouts + (band.continuousActivityReport?.continuousSessions ?? []))
+            .compactMap(Self.userFacingActivitySession(from:))
+        guard !candidates.isEmpty else { return }
+        detectedGeneration += 1
+        let generation = detectedGeneration
+        let activityStore = activities
+        let baselineSessions = band.summary?.activities ?? []
+        activityQueue.async { [weak self] in
+            let deletedStarts = Set(activityStore.deletedDetectedStartTimes())
+            let nonOverlapping = candidates.filter { cand in
+                let wasDeleted = activityStore.isDetectedDeleted(cand) || deletedStarts.contains { abs($0 - cand.startUnix) <= 60 }
+                return !wasDeleted && !baselineSessions.contains { ActivityStore.overlaps($0, cand) }
+            }
+            if !nonOverlapping.isEmpty {
+                activityStore.mergeDetected(nonOverlapping)
+            }
+            let merged = activityStore.detectedActivities()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.detectedGeneration == generation else { return }
+                if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
             }
         }
     }
