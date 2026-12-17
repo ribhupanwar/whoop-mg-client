@@ -616,3 +616,52 @@ Executed 900-second past context followed by identical, qualified synthetic cycl
 | 300 s | indoor_cycling 0.99 | strength_training 0.78 | indoor_cycling 0.99 |
 
 A single-line eligibility ablation runs in an isolated module with the same algorithm; no modification to checked-in production code. Resting HR/HRV calculation and physiological baselines are not changed. The effect concerns only the continuous activity detector's existing contextual HR baseline. Before adding a historical exercise preference/context model from CP76, first qualify the current HR-history input, instantaneous pairing, and motion provenance, so false observations are not learned as preferences. Test off-wrist, sensor gaps, signed/unknown motion-source evidence, legitimate worn high HR and actual device captures. No production mutation or native Swift runtime test; no claim of new vendor firmware or cloud architecture evidence.
+
+
+## CP80–83 — R19/R25 archive acquisition boundary and independent temporal HR/motion evaluation (2026-12-17)
+
+Continues CP74–79, with two parallel tracks: existing STRAP owner diagnostic evidence (read-only) and independent published activity-recognition research with a synthetic local sensitivity experiment. No new live firmware, IPA/APK execution, requests to vendor services, or private model recovery. The relevant older V52/V53/V56 reports, revision registry, acquisition parity report and archived platform reports were checked for duplication. The actual archive schema result below is a direct observation, not a repeat of earlier binary category searches.
+
+### CP80 — exact missing strict-evaluator table and durable revision census
+
+Read the owner's previously used V52/V53 diagnostic archive locally. ZIP central directory has 6,725 members, exactly one root history.sqlite (1,204,817,920 bytes), and no root SQLite WAL, SHM or journal sidecar. Extracted only that member to a temporary directory with ZIP CRC verification, opened SQLite immutable read-only with query_only enabled, and queried aggregate counts and schema names. No raw blobs, wearer values, timestamps, or record identities exported or committed; temporary extracted DB removed.
+
+| Evidence | Observed result |
+|---|---:|
+| history_sample rows | 1,577,646 |
+| revision_evidence R20 | 92 |
+| revision_evidence R21 | 92 |
+| revision_evidence R26 | 4,483 |
+| Total durable revision_evidence rows | 4,667 |
+| revision_evidence R19 | 0 |
+| revision_evidence R25 | 0 |
+| optical_respiratory_burst | 0 rows |
+| revision_evidence_conflict | Table absent |
+
+V53's strict-copy assessment previously reported missing required schema without isolating the exact missing table. Both history_sample and revision_evidence exist; the omitted table is revision_evidence_conflict. The conflict qualification therefore cannot be retrospectively assumed, and no empty conflict table should be fabricated in the source archive. This is one historical snapshot, not the complete current firmware wire stream. Zero R19/R25 *durably retained* rows does not establish zero band emissions or zero use by another client. Earlier direct JSONL census and durable archive counts have different scopes; no new full JSONL scan claimed.
+
+### CP81 — R19/R25 category support does not establish actual sensor input
+
+Pinned own revision registry blob 0ca9a925ffef73716c371b31d73897a2e4006f3e marks both R19 and R25 unsupported, with no expected body length, decoder or physically qualified availability. Previous acquisition parity work already documented that native durable retention excludes these revisions; the above archive census is consistent with that limitation, not proof of hardware absence. Earlier bounded firmware common-writer census did not qualify an R19/R25 writer among the inspected paths, and archived client category evidence separates research and optical groups. Do not elevate category names, readiness checks, or older hardware revision numbers into confirmed current-generation sensor layouts, sport identifiers or actual server feature selection.
+
+The appropriate local next gate is an owner-authorized normal-use diagnostic observation, with source/generation provenance and explicit unsupported/missing accounting, not manufacturing R19/R25 decoded values or inferring a proprietary request body. Existing raw R21 motion, qualified HR and valid R22 complementary evidence support independent activity research in the meantime. Current original general sport producer and precise remote input selection still unresolved.
+
+### CP82 — quantitative independent evidence for separate HR and motion features
+
+New public literature comparison, not a WHOOP model specification. Mehrang et al., [Sensors 2018, 18(2), 613](https://doi.org/10.3390/s18020613), evaluated 20 participants with five activity categories and leave-one-subject-out evaluation. Combined HR and acceleration achieved 89.6 ± 3.9% overall, compared with 89.3 ± 3.9% acceleration alone. The authors report an approximately seven percentage-point gain for higher-intensity stationary cycling from adding HR. The overall gain was small; this is not a demonstrated general sport benefit and their activities do not cover the STRAP target taxonomy. They discuss using different window lengths for HR and movement and adapting around transitions as a future direction, not as an evaluated result. No raw dataset availability or license confirmed. 
+
+Garcia-Ceja et al., [Sensors 2014, 14(12), 22500](https://doi.org/10.3390/s141222500), long-term wrist activity study with two subjects (11 and 10 days) and leave-one-day-out testing, reports time-only prediction at 44% and time-only HMM at 47%. Domestic labels and exercise category are not a general sport benchmark. Data and code are linked by the article; not acquired or licensed for reuse here. This is a specific reason to include a time/context-only negative-control baseline alongside motion-only and HR+motion on future chronological testing. A contextual prior is not an independent movement observation and must not create a workout on its own. Preserve the already-established distinction between automatically named results, manually chosen suggestions and final edited records.
+
+### CP83 — executed independent STRAP sensitivity to HR rise timing
+
+Ran synthetic Python experiment on the same exact continuous_activity_intelligence.py, records.py and firmware_telemetry.py blobs as CP77–79. Reproducer `tools/research/activity_hr_timing_cp83.py`, commit 83be084b66653245dd48bf17c944419101de7ea1. Identical worn, fixed cycling-like movement summaries with no steps, 900 seconds of quiet HR-62 history and 120 seconds of quiet post-motion data. Only the time at which a synthetic HR value steps from 62 to 110 changes. Durations 240/300/600 seconds x delays 0/30/60/120/180 seconds = 15 conditions, not real exercise observations.
+
+| Fixed movement duration | Delay 0 s | 30 s | 60 s | 120 s | 180 s |
+|---|---|---|---|---|---|
+| 240 s | 0.990 | 0.990 | 0.990 | 0.860 | no session |
+| 300 s | 0.990 | 0.990 | 0.990 | 0.893 | 0.795 |
+| 600 s | 0.990 | 0.990 | 0.990 | 0.947 | 0.903 |
+
+Entries are detector-reported confidence for indoor_cycling, not calibrated correctness probabilities. All 14 emitted sessions retain exact synthetic movement bounds and report the existing internal detection-latency field as 119 seconds. This field is not the actual wall-clock publication or vendor notification timing. One 240-second case has no emitted workout despite identical movement. This isolates timing sensitivity of the existing independent algorithm, not a verified clinical HR lag, not proof of WHOOP's algorithm, and not evidence of a safe threshold adjustment. 
+
+Next independent experiment should compare separately timed causal HR-response and motion windows, with an explicitly bounded complete-session reevaluation in shadow mode. Use actual separately annotated walking/running/cycling/elliptical/rest captures, counterbalanced by ordinary time and intensity, and hold out entire sessions/participants/chronological blocks. Include time-only baseline, false positives, unknown rejection, acceptance delay and boundary errors; require wear-qualified temporally aligned provenance before fusion. No forced model promotion, no production or physiological algorithm changes, no private service access, and no new accuracy claim. The original general automatic sport-ID producer remains unconfirmed.
