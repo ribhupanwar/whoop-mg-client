@@ -57,6 +57,27 @@ final class LiveRRArchiveTests: XCTestCase {
         XCTAssertEqual(Set(try db.liveRR(from: 100, through: 100).map(\.id)), ["first", "second"])
         XCTAssertEqual(try db.liveRRCount(), 2)
     }
+    func testBoundedLiveRRCursorKeepsSameSecondNotificationsAcrossBatchBoundaries() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("history.sqlite")
+        let writer = try HistoryDatabase(url: url)
+        let rows = (0..<4003).map { record(1000 + $0 / 3, id: "rr-\($0)") }
+        _ = try writer.commitLiveRR(Array(rows.reversed()))
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+        let expected = try reader.liveRR(from: 1000, through: 3000)
+        var sizes: [Int] = []
+        var actual: [LiveRRRecord] = []
+        try reader.forEachLiveRRBatch(from: 1000, through: 3000, batchSize: 9000) { batch in
+            sizes.append(batch.count)
+            actual.append(contentsOf: batch)
+        }
+        XCTAssertEqual(sizes, [2000, 2000, 3])
+        XCTAssertEqual(actual, expected)
+        XCTAssertEqual(Set(actual.map(\.id)).count, rows.count)
+        XCTAssertEqual(try reader.liveRRCount(), rows.count)
+    }
+
     func testExistingNotificationNeverGetsOverwrittenByAConflictingRestore() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -111,8 +132,11 @@ final class LiveRRArchiveTests: XCTestCase {
         defer { try? fm.removeItem(at: preview.folder) }
         XCTAssertEqual(preview.manifest.database?.liveRRRecords, 2)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "LiveRRRestore-" + UUID().uuidString))
-        for _ in 0..<2 {
-            try StrapBackup.stage(preview, support: target)
+        for iteration in 0..<2 {
+            let currentPreview = iteration == 0 ? preview : try StrapBackup.inspect(zip)
+            defer { StrapBackup.discard(currentPreview) }
+            try StrapBackup.stage(currentPreview, support: target)
+            XCTAssertFalse(fm.fileExists(atPath: currentPreview.folder.path))
             try StrapBackup.activatePending(support: target, documents: root.appendingPathComponent("restored-documents"), defaults: defaults)
         }
         let restored = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
@@ -132,6 +156,27 @@ final class LiveRRArchiveTests: XCTestCase {
 }
 
 extension LiveRRArchiveTests {
+    func testEncodedLegacyMigrationPreservesEntireHistoryAndOnlyRetainsRecentSuffix() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let source = (0..<4205).map { LiveSample(unix: 1000 + $0, heartRate: 60, rrIntervalsMS: [900]) }
+        let bytes = try JSONEncoder().encode(source)
+        var truncated = bytes
+        truncated.removeLast()
+        truncated.append(Data(",{".utf8))
+        XCTAssertThrowsError(try db.migrateLegacyLiveRR(data: truncated))
+        XCTAssertEqual(try db.liveRRCount(), 0)
+        XCTAssertNil(try db.metadata("legacy_live_rr_preferences_imported"))
+        let migrated = try db.migrateLegacyLiveRR(data: bytes)
+        XCTAssertEqual(migrated.count, source.count)
+        XCTAssertEqual(migrated.recent, Array(source.suffix(3600)))
+        XCTAssertEqual(try db.liveRR(from: 0, through: 10000).map(\.sample), source)
+        let again = try db.migrateLegacyLiveRR(data: bytes)
+        XCTAssertEqual(again.count, source.count)
+        XCTAssertEqual(again.recent, migrated.recent)
+    }
+
     func testMigrationRunsOnlyOnceAndDoesNotDuplicateLaterNotificationPreferences() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

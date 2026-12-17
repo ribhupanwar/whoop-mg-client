@@ -824,6 +824,39 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(request.requiresExternalPower)
     }
 
+    // Reconciled from #526: use the existing injected submitter, not real BGTask scheduling.
+    func testBackgroundSyncSchedulerSubmissionErrorObservabilityAndRecovery() {
+        let scheduler = BackgroundSyncScheduler.shared
+        let failedAt = Date(timeIntervalSince1970: 1_765_000_000)
+        let simulatedError = NSError(domain: "BGTaskSchedulerErrorDomain", code: 1,
+                                     userInfo: [NSLocalizedDescriptionKey: "Background refresh unavailable"])
+        var unpairedCalls = 0
+        scheduler.scheduleIfPermitted(isPaired: false, now: failedAt) { _ in
+            unpairedCalls += 1
+        }
+        XCTAssertEqual(unpairedCalls, 0)
+
+        let priorScheduledAt = scheduler.lastScheduledAt
+        scheduler.scheduleIfPermitted(isPaired: true, now: failedAt) { _ in
+            throw simulatedError
+        }
+        XCTAssertEqual(scheduler.lastScheduledAt, priorScheduledAt)
+        XCTAssertEqual(scheduler.lastSubmitFailedAt, failedAt)
+        XCTAssertTrue(scheduler.lastSubmitErrorDescription?.contains("BGTaskSchedulerErrorDomain:1") == true)
+
+        let scheduledAt = failedAt.addingTimeInterval(60)
+        var successfulCalls = 0
+        scheduler.scheduleIfPermitted(isPaired: true, now: scheduledAt) { request in
+            successfulCalls += 1
+            XCTAssertEqual(request.identifier, BackgroundSyncScheduler.taskIdentifier)
+        }
+        XCTAssertEqual(successfulCalls, 1)
+        XCTAssertEqual(scheduler.lastScheduledAt, scheduledAt)
+        XCTAssertNil(scheduler.lastSubmitErrorDescription)
+        // The historical failure timestamp remains visible even after recovery.
+        XCTAssertEqual(scheduler.lastSubmitFailedAt, failedAt)
+    }
+
     func testHistoryDatabaseCommitsAndHydratesBatchedRevisionEvidenceAcross256FrameBoundary() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rev-evidence-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
