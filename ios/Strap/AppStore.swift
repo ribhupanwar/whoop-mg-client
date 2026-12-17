@@ -478,9 +478,17 @@ final class AppStore: ObservableObject {
             return best.kind
         }
 
-        // Deterministic fallback over legacy v1 overrides without arbitrary Dictionary order or cross-session leakage.
+        // A valid v2 record already had its identity and interval evaluated above.
+        // Its retained v1 mirror is not independent evidence for a different session.
+        let v2BackedStarts: Set<Int> = Set(recordsV2.compactMap { record -> Int? in
+            guard ActivityKind(rawValue: record.kindRaw) != nil,
+                  record.endUnix >= record.startUnix else { return nil }
+            return record.startUnix
+        })
+        // Deterministic fallback over genuinely legacy v1 overrides.
         let map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
-        if let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
+        if !v2BackedStarts.contains(session.startUnix),
+           let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
             return exact
         }
         let knownOtherStarts = Set(
@@ -493,6 +501,7 @@ final class AppStore: ObservableObject {
             guard let ts = Int(key.dropFirst("band-".count)),
                   abs(ts - session.startUnix) <= 60,
                   !knownOtherStarts.contains(ts),
+                  !v2BackedStarts.contains(ts),
                   ts <= session.endUnix,
                   let kind = ActivityKind(rawValue: value) else {
                 continue
