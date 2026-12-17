@@ -306,21 +306,8 @@ enum ContinuousActivityIntelligence {
         var latchedBase: Double? = nil
         var lastEvU: Int? = nil
         var segFloorIdx = 0
-        var lastScanIdx = 0
         var segID = 0
         while idx < ordered.count {
-            while lastScanIdx < idx {
-                let nxt = lastScanIdx + 1
-                if ordered[nxt].unix - ordered[lastScanIdx].unix - 1 > maxPauseS {
-                    segFloorIdx = nxt
-                    segID += 1
-                    loB = max(loB, segFloorIdx)
-                    hiB = max(hiB, segFloorIdx)
-                    latchedBase = nil
-                    lastEvU = nil
-                }
-                lastScanIdx = nxt
-            }
             let startU = ordered[idx].unix
             while loB < idx && ordered[loB].unix < startU - 900 { loB += 1 }
             while hiB < idx && ordered[hiB].unix <= startU - 180 { hiB += 1 }
@@ -345,7 +332,22 @@ enum ContinuousActivityIntelligence {
                 }
                 windows.append((ev, useBase, segID, segFloorIdx))
             }
-            idx += 15
+            var nextIdx = min(ordered.count, idx + 15)
+            var scan = idx + 1
+            while scan <= nextIdx && scan < ordered.count {
+                if ordered[scan].unix - ordered[scan - 1].unix - 1 > maxPauseS {
+                    segFloorIdx = scan
+                    segID += 1
+                    loB = scan
+                    hiB = scan
+                    latchedBase = nil
+                    lastEvU = nil
+                    nextIdx = scan
+                    break
+                }
+                scan += 1
+            }
+            idx = nextIdx
         }
 
         var sessions: [ContinuousSession] = []

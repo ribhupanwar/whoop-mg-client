@@ -319,19 +319,8 @@ def detect_continuous_workouts(
     latched_base: float | None = None
     last_ev_u: int | None = None
     seg_floor_idx = 0
-    last_scan_idx = 0
     seg_id = 0
     while idx < len(ordered):
-        while last_scan_idx < idx:
-            nxt = last_scan_idx + 1
-            if ordered[nxt].unix - ordered[last_scan_idx].unix - 1 > max_pause_s:
-                seg_floor_idx = nxt
-                seg_id += 1
-                lo_b = max(lo_b, seg_floor_idx)
-                hi_b = max(hi_b, seg_floor_idx)
-                latched_base = None
-                last_ev_u = None
-            last_scan_idx = nxt
         start_u = ordered[idx].unix
         while lo_b < idx and ordered[lo_b].unix < start_u - 900:
             lo_b += 1
@@ -363,7 +352,20 @@ def detect_continuous_workouts(
                 if s0 is not None and s1 is not None and s1 >= s0:
                     steps = s1 - s0
             windows.append((w[0].unix, w[-1].unix, kind, conf, prov, mhr, macc, steps, ocnt, scpm, use_base, seg_id, seg_floor_idx))
-        idx += step_s
+        next_idx = min(len(ordered), idx + step_s)
+        scan = idx + 1
+        while scan <= next_idx and scan < len(ordered):
+            if ordered[scan].unix - ordered[scan - 1].unix - 1 > max_pause_s:
+                seg_floor_idx = scan
+                seg_id += 1
+                lo_b = scan
+                hi_b = scan
+                latched_base = None
+                last_ev_u = None
+                next_idx = scan
+                break
+            scan += 1
+        idx = next_idx
 
     sessions: list[ContinuousWorkoutSession] = []
     active: list[tuple] = []

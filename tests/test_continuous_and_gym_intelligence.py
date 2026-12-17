@@ -1097,6 +1097,55 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(tie_a, tie_b)
         self.assertEqual(tie_a[0].sport, SportKind.INDOOR_CYCLING)
 
+    def test_cp105_post_gap_grid_reset_all_offsets_durations_and_consecutive_gaps(self) -> None:
+        def _row(t: int, hr: int = 110, dyn: float = 0.10) -> V18Sample:
+            return _v18(100_000 + t, hr=hr, dyn=dyn, steps=0, gait=0, spectral_bin=123)
+
+        # 1. Pre-gap lengths spanning all 15 mod-15 grid offsets (0..14) x post-gap durations 119..150s
+        #    must yield exact isolated-session equivalence for every post-gap segment.
+        for offset in range(15):
+            pre_len = 30 + offset
+            pre_rows = [_row(t, hr=62, dyn=0.01) for t in range(pre_len)]
+            pre_imu = [R21SecondSummary(r.unix, 0.01, 2.0) for r in pre_rows]
+            for dur in range(119, 151):
+                seg_start = pre_len + 300
+                seg_rows = [_row(seg_start + t) for t in range(dur)]
+                seg_imu = [R21SecondSummary(r.unix, 0.10, 20.0) for r in seg_rows]
+
+                combined = detect_continuous_workouts(pre_rows + seg_rows, pre_imu + seg_imu)
+                isolated = detect_continuous_workouts(seg_rows, seg_imu)
+                if dur == 119:
+                    self.assertEqual(isolated, [], f"offset={offset} dur=119 isolated")
+                    self.assertEqual(combined, [], f"offset={offset} dur=119 combined")
+                else:
+                    self.assertEqual(len(isolated), 1, f"offset={offset} dur={dur}")
+                    self.assertEqual(combined, isolated, f"mismatch at offset={offset} dur={dur}")
+
+        # 2. Consecutive gaps across short intermediate fragments must still align at offset 0 of final segment
+        for mid_len in (1, 5, 14, 15, 29):
+            for dur in (119, 120, 125, 134, 135, 150):
+                p0 = [_row(t) for t in range(127)]  # 127 % 15 == 7
+                p1 = [_row(500 + t, hr=62, dyn=0.01) for t in range(mid_len)]
+                p2 = [_row(900 + t, hr=62, dyn=0.01) for t in range(mid_len)]
+                seg = [_row(1500 + t) for t in range(dur)]
+                all_rows = p0 + p1 + p2 + seg
+                all_imu = [R21SecondSummary(r.unix, 0.01 if 500 <= (r.unix - 100_000) < 1400 else 0.10, 2.0 if 500 <= (r.unix - 100_000) < 1400 else 20.0) for r in all_rows]
+                combined = detect_continuous_workouts(all_rows, all_imu)
+                isolated_p0 = detect_continuous_workouts(p0, [R21SecondSummary(r.unix, 0.10, 20.0) for r in p0])
+                isolated_seg = detect_continuous_workouts(seg, [R21SecondSummary(r.unix, 0.10, 20.0) for r in seg])
+                self.assertEqual(combined, isolated_p0 + isolated_seg, f"mid_len={mid_len} dur={dur}")
+
+        # 3. Sub-window gap (max_pause_s=10 < 30s) consecutive gaps preserve isolated-session equivalence
+        sub_p0 = [_row(t) for t in range(127)]
+        sub_frag = [_row(145 + t, hr=62, dyn=0.01) for t in range(7)]
+        sub_seg = [_row(170 + t) for t in range(125)]
+        sub_imu = [R21SecondSummary(r.unix, 0.01 if 145 <= (r.unix - 100_000) < 160 else 0.10, 20.0) for r in (sub_p0 + sub_frag + sub_seg)]
+        self.assertEqual(
+            detect_continuous_workouts(sub_p0 + sub_frag + sub_seg, sub_imu, max_pause_s=10),
+            detect_continuous_workouts(sub_p0, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_p0], max_pause_s=10)
+            + detect_continuous_workouts(sub_seg, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_seg], max_pause_s=10),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

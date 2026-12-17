@@ -685,4 +685,92 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             XCTAssertLessThan(bRes[0].endUnix, bRes[1].startUnix)
         }
     }
+
+    func testCP105PostGapGridResetAllOffsetsDurationsAndConsecutiveGaps() {
+        func mkRow(_ t: Int, hr: Int = 110, dyn: Double = 0.10) -> V18Sample {
+            sample(100_000 + t, hr: hr, dyn: dyn, steps: 0, gait: 0, spectralBin: 123)
+        }
+        func mkIMU(_ rows: [V18Sample], restRanges: [ClosedRange<Int>] = []) -> [Int: PhysiologicalFeatureProvider.V21SecondSummary] {
+            Dictionary(uniqueKeysWithValues: rows.map { r in
+                let rel = r.unix - 100_000
+                let isRest = restRanges.contains { $0.contains(rel) }
+                return (r.unix, PhysiologicalFeatureProvider.V21SecondSummary(
+                    unix: r.unix,
+                    centeredAccelerationRMSG: isRest ? 0.01 : 0.10,
+                    angularVelocityRMSDPS: isRest ? 2.0 : 20.0,
+                    magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                    meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                    accelSampleCount: 100, gyroSampleCount: 100
+                ))
+            })
+        }
+
+        // 1. All 15 modulo-15 alignment offsets x post-gap durations 119..150s match isolated-session output
+        for offset in 0..<15 {
+            let preLen = 30 + offset
+            let preRows = (0..<preLen).map { mkRow($0, hr: 62, dyn: 0.01) }
+            for dur in 119...150 {
+                let segStart = preLen + 300
+                let segRows = (0..<dur).map { mkRow(segStart + $0) }
+                let combined = ContinuousActivityIntelligence.detect(
+                    samples: preRows + segRows,
+                    imuByUnix: mkIMU(preRows + segRows, restRanges: [0...(preLen - 1)])
+                )
+                let isolated = ContinuousActivityIntelligence.detect(samples: segRows, imuByUnix: mkIMU(segRows))
+                if dur == 119 {
+                    XCTAssertTrue(isolated.isEmpty)
+                    XCTAssertTrue(combined.isEmpty)
+                } else {
+                    XCTAssertEqual(isolated.count, 1)
+                    XCTAssertEqual(combined.count, isolated.count, "offset=\(offset) dur=\(dur)")
+                    if let c = combined.first, let iso = isolated.first {
+                        XCTAssertEqual(c.startUnix, iso.startUnix)
+                        XCTAssertEqual(c.endUnix, iso.endUnix)
+                        XCTAssertEqual(c.sport, iso.sport)
+                        XCTAssertEqual(c.confidence, iso.confidence, accuracy: 1e-9)
+                        XCTAssertEqual(c.meanHRBPM, iso.meanHRBPM, accuracy: 1e-9)
+                        XCTAssertEqual(c.meanDynAccelG, iso.meanDynAccelG, accuracy: 1e-9)
+                        XCTAssertEqual(c.pausedSeconds, iso.pausedSeconds)
+                        XCTAssertEqual(c.confirmedUnix, iso.confirmedUnix)
+                        XCTAssertEqual(c.detectionLatencyS, iso.detectionLatencyS)
+                    }
+                }
+            }
+        }
+
+        // 2. Consecutive gaps across intermediate short fragments match isolated evaluation of final segment
+        let p0 = (0..<127).map { mkRow($0) }
+        for midLen in [1, 5, 14, 15, 29] {
+            let p1 = (0..<midLen).map { mkRow(500 + $0, hr: 62, dyn: 0.01) }
+            let p2 = (0..<midLen).map { mkRow(900 + $0, hr: 62, dyn: 0.01) }
+            for dur in [119, 120, 125, 134, 135, 150] {
+                let seg = (0..<dur).map { mkRow(1500 + $0) }
+                let allRows = p0 + p1 + p2 + seg
+                let combined = ContinuousActivityIntelligence.detect(
+                    samples: allRows,
+                    imuByUnix: mkIMU(allRows, restRanges: [500...1399])
+                )
+                let expected = ContinuousActivityIntelligence.detect(samples: p0, imuByUnix: mkIMU(p0))
+                    + ContinuousActivityIntelligence.detect(samples: seg, imuByUnix: mkIMU(seg))
+                XCTAssertEqual(combined.map(\.startUnix), expected.map(\.startUnix))
+                XCTAssertEqual(combined.map(\.endUnix), expected.map(\.endUnix))
+                XCTAssertEqual(combined.map(\.sport), expected.map(\.sport))
+            }
+        }
+
+        // 3. Sub-window gap (maxPauseS=10 < 30) consecutive splits preserve isolated equivalence
+        let subFrag = (0..<7).map { mkRow(145 + $0, hr: 62, dyn: 0.01) }
+        let subSeg = (0..<125).map { mkRow(170 + $0) }
+        let subAll = p0 + subFrag + subSeg
+        let subCombined = ContinuousActivityIntelligence.detect(
+            samples: subAll,
+            imuByUnix: mkIMU(subAll, restRanges: [145...159]),
+            maxPauseS: 10
+        )
+        let subExpected = ContinuousActivityIntelligence.detect(samples: p0, imuByUnix: mkIMU(p0), maxPauseS: 10)
+            + ContinuousActivityIntelligence.detect(samples: subSeg, imuByUnix: mkIMU(subSeg), maxPauseS: 10)
+        XCTAssertEqual(subCombined.map(\.startUnix), subExpected.map(\.startUnix))
+        XCTAssertEqual(subCombined.map(\.endUnix), subExpected.map(\.endUnix))
+        XCTAssertEqual(subCombined.map(\.sport), subExpected.map(\.sport))
+    }
 }

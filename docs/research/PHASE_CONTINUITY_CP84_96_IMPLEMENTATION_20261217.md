@@ -1,8 +1,8 @@
-# STRAP Continuous Activity Continuity Improvements (CP84–CP96)
+# STRAP Continuous Activity Continuity Improvements (CP84–CP96 & CP105)
 
 **Date:** 2026-12-17  
 **Base Commit:** `9a36571b` (`origin/main`)  
-**Scope:** Implementation and verification of evidence-backed CP84–CP96 activity continuity improvements identified in PR #663 (`525892b4`, `docs/research/STRAP_ACTIVITY_CONTINUITY_CP84_87_20261217.md`).
+**Scope:** Implementation and verification of evidence-backed CP84–CP96 continuity improvements from PR #663 (`525892b4`, `docs/research/STRAP_ACTIVITY_CONTINUITY_CP84_87_20261217.md`) plus the **CP105** post-gap window grid reset fix.
 
 ---
 
@@ -18,14 +18,19 @@ Implemented in:
    - Reset hysteresis (`lo_b`/`hi_b`/`latched_base`) and baseline adaptation state at gap boundaries so an active workout or stale HR baseline cannot bridge across an outage.
    - Bound `_refine_boundaries` / `refineBoundaries` lookups using the current segment floor (`min_seg_idx` / `minSegIdx`) and segment-qualified HR context rather than global archive context across outages.
 
-2. **Ordered Binary-Search Boundary Lookup & Empty-Range Guard (CP88):**
+2. **Post-Gap 15-Second Window Scan Grid Reset (CP105):**
+   - Replaced blind `idx += step_s` advancement with gap-aware step scanning (`scan` from `idx + 1` up to `min(len(ordered), idx + step_s)` / `min(ordered.count, idx + 15)`).
+   - Whenever a gap `> max_pause_s` occurs before or at the next scan step (including across consecutive gaps or intermediate short fragments), immediately stop at `scan`, reset segment state (`seg_floor_idx = scan`, `seg_id += 1`, `lo_b = scan`, `hi_b = scan`, `latched_base = None`, `last_ev_u = None`), and anchor `idx = scan` to sample offset `0` of the new segment.
+   - Eliminates modulo-15 index phase drift from prior segments so every post-gap segment produces identical windows and sessions to evaluating that segment in isolation across all 15 alignment offsets and durations `119–150s`.
+
+3. **Ordered Binary-Search Boundary Lookup & Empty-Range Guard (CP88):**
    - Replaced exact timestamp dictionary (`pos_map`) lookup in `_refine_boundaries` with ordered lower-bound search (`bisect.bisect_right` in Python; `lowerBoundUnix` in Swift).
    - Return `None` / `nil` cleanly when refined bounds collapse to an empty or clipped range within the current contiguous segment, preventing multi-second overlaps when exact boundary timestamps are omitted.
 
-3. **Deterministic Equal-Score Sport Tie-Breaking (CP87):**
+4. **Deterministic Equal-Score Sport Tie-Breaking (CP87):**
    - Normalized window aggregation tie-breaking in `_dominant_sport` / segment finalization using `(counts[k], round(conf_sums[k], 6), -first_idx[k], k.value)` instead of unordered dictionary/hash iteration order.
 
-4. **Audited & Deferred Without Unvalidated Threshold Changes (CP86, CP89, CP90, CP96):**
+5. **Audited & Deferred Without Unvalidated Threshold Changes (CP86, CP89, CP90, CP96):**
    - **CP86 (alternating sport transitions):** Prototype hysteresis majority-shift dropped a 45s `pending_shift` tail (`0..434` vs `0..479`) and altered unannotated archive `7284D758` gap-session count (`35 -> 34`); deferred pending labeled transition ground truth.
    - **CP89 (terminal activity tail):** Deferred pending independent labeled ground truth separating genuine sport changes from brief late-session noise.
    - **CP90 (pre/post-confirmation pause accounting):** Prototype pause gating rejected one unannotated `7284D758` gap interval (`35 -> 34`) without rest-vs-unknown disambiguation; deferred pending independent ground truth.
@@ -47,15 +52,16 @@ Implemented in:
 ## 3. Regression Tests & Benchmark Suite (Post-Edit Observed Results)
 
 - **Added Regression Tests:**
-  - Python: [`tests/test_continuous_and_gym_intelligence.py`](../../tests/test_continuous_and_gym_intelligence.py) — `test_cp84_to_cp96_gap_isolation_lower_bound_and_tie_determinism`
-  - Swift: [`ios/StrapTests/ContinuousAndGymIntelligenceTests.swift`](../../ios/StrapTests/ContinuousAndGymIntelligenceTests.swift) — `testCP84ToCP96GapResetOrderedLowerBoundAndDeterministicTie`
-- **Python Unit Suite (`python -m unittest discover -s tests -q`):** `Ran 1844 tests in 63.694s` — **OK** (`skipped=92`, `expected failures=6`, exit `0`).
+  - Python: [`tests/test_continuous_and_gym_intelligence.py`](../../tests/test_continuous_and_gym_intelligence.py) — `test_cp84_to_cp96_gap_isolation_lower_bound_and_tie_determinism`, `test_cp105_post_gap_grid_reset_all_offsets_durations_and_consecutive_gaps`
+  - Swift: [`ios/StrapTests/ContinuousAndGymIntelligenceTests.swift`](../../ios/StrapTests/ContinuousAndGymIntelligenceTests.swift) — `testCP84ToCP96GapResetOrderedLowerBoundAndDeterministicTie`, `testCP105PostGapGridResetAllOffsetsDurationsAndConsecutiveGaps`
+- **Python Continuous & Gym Suite (`python -m unittest tests.test_continuous_and_gym_intelligence -v`):** `Ran 19 tests in 31.058s` — **OK** (includes all `15` alignment offsets x `119..150s` durations, consecutive gaps, sub-window `max_pause_s=10` splits, and isolated-session equivalence).
+- **Full Python Unit Suite (`python -m unittest discover -s tests -q`):** `Ran 1845 tests in 152.478s` — **OK** (`skipped=92`, `expected failures=6`, exit `0`).
 - **Algorithm Freeze Guard (`python scripts/check_algorithm_freeze.py --base origin/main`):** **PASS** (`16 protected regression tests present`, exit `0`).
 - **Static Swift Parity & Syntax Check:** **PASS** (`brace_delta = 0` across checked Swift files; native macOS `xcodebuild test` runs on GitHub Actions macOS CI, unavailable on Windows host).
-- **Real & Synthetic Benchmarks (Post-Edit Preserved Baselines):**
+- **Real & Synthetic Benchmarks (Post-CP105 Observed Results):**
   - **11 Real STRAP Workouts (`phase27_34_benchmark.py`):** `11/11 (100.0%)`, `start MAE = 166.8s`, `end MAE = 190.5s`, `latency = 91.1s`.
-  - **Sleep / Daytime False Positives:** `Sleep FP (32.4h) = 0`, `Dec 11 12h Day FP = 1`, `Dec 12–13 27h Holdout det = 9`.
-  - **Continuous Memory / CPU (`30,000s` >8.3h):** `time = 3666.9ms`, `peak = 4.33MB`, `det = 1`.
+  - **Sleep / Daytime False Positives:** `Sleep FP (32.4h) = 0`, `Dec 11 12h Day FP = 2` (changed from `1` solely because resetting the grid at gap `1797003710` restores `shift=0` isolated equivalence on post-gap bout `1797003718..1797004204`, `strength_training`, `hr=93.2`, `acc=0.2334g`, `steps=178`; `10/15` alignment offsets emit it while prior unreset drift landed on a skipped offset), `Dec 12–13 27h Holdout det = 9`.
+  - **Continuous Memory / CPU (`30,000s` >8.3h):** `time = 3142.8ms`, `peak = 4.33MB`, `det = 1`.
   - **MM-Fit 81D LOSO:** `735/752 (97.7%)`, family `738/752 (98.1%)`, nested gated `725/739 (98.1% @ 98.3% cov)`.
   - **MM-Fit 78D-CF Cross-Wrist (`sw_r n=173`):** `158/173 (91.3%)`.
   - **MM-Fit RepV2 (`n=684`):** `MAE = 0.84`, `+-1 = 634/684 (92.7%)`, `joint = 618/684 (90.4%)`.
