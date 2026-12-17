@@ -432,9 +432,24 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         sqlite3_close(rawDB)
 
         let db = try HistoryDatabase(url: dbURL)
-        let migrated = try db.queryShadowGymSets(source: "dev1")
+        let dbReopened = try HistoryDatabase(url: dbURL)
+        let migrated = try dbReopened.queryShadowGymSets(source: "dev1")
         XCTAssertEqual(migrated.count, 1)
         XCTAssertEqual(migrated[0].repCount, 7)
+
+        var checkDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &checkDB), SQLITE_OK)
+        var ddlStmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(checkDB, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'", -1, &ddlStmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(ddlStmt), SQLITE_ROW)
+        if let ddlPtr = sqlite3_column_text(ddlStmt, 0) {
+            let migratedDDL = String(cString: ddlPtr).lowercased().replacingOccurrences(of: " ", with: "")
+            XCTAssertTrue(migratedDDL.contains("primarykey(source,start_unix,exercise)"))
+        } else {
+            XCTFail("Expected sqlite_master DDL row for shadow_gym_set")
+        }
+        sqlite3_finalize(ddlStmt)
+        sqlite3_close(checkDB)
 
         let sBench0 = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 4, confidence: 0.90, source: "r21_primary_100hz")
         let sSquat3 = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 3, endUnix: 6, exercise: .squat, repCount: 4, confidence: 0.90, source: "r21_primary_100hz")
@@ -442,6 +457,46 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let sameB = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 1000, endUnix: 1015, exercise: .squat, repCount: 5, confidence: 0.89, source: "r21_primary_100hz")
         try db.persistShadowGymSets(source: "dev1", sets: [sBench0, sSquat3, sameA, sameB])
         XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").count, 5)
+
+        // CP33: Two disjoint same-exercise sets (0-2s and 3-5s bench press) stay distinct in both insertion orders and across replay
+        for (idx, pair) in [
+            [
+                GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 3, confidence: 0.90, source: "r21_primary_100hz"),
+                GymExerciseIntelligence.ExerciseSetSegment(startUnix: 3, endUnix: 5, exercise: .benchPress, repCount: 3, confidence: 0.90, source: "r21_primary_100hz"),
+            ],
+            [
+                GymExerciseIntelligence.ExerciseSetSegment(startUnix: 3, endUnix: 5, exercise: .benchPress, repCount: 3, confidence: 0.90, source: "r21_primary_100hz"),
+                GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 3, confidence: 0.90, source: "r21_primary_100hz"),
+            ],
+        ].enumerated() {
+            let src = "cp33-\(idx)"
+            try db.persistShadowGymSets(source: src, sets: [pair[0]])
+            try db.persistShadowGymSets(source: src, sets: [pair[1]])
+            try db.persistShadowGymSets(source: src, sets: pair)
+            let loadedSameEx = try db.queryShadowGymSets(source: src)
+            XCTAssertEqual(loadedSameEx.count, 2)
+            XCTAssertEqual(loadedSameEx.map(\.startUnix), [0.0, 3.0])
+            XCTAssertEqual(loadedSameEx.map(\.endUnix), [2.0, 5.0])
+        }
+
+        // CP34: Composite keyset pagination (limit: 1) retains all same-start exercises with zero skips or duplicates
+        let cp34Curl = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 90, endUnix: 102, exercise: .bicepCurl, repCount: 8, confidence: 0.91, source: "r21_primary_100hz")
+        let cp34Bench = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 100, endUnix: 112, exercise: .benchPress, repCount: 5, confidence: 0.90, source: "r21_primary_100hz")
+        let cp34Squat = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 100, endUnix: 115, exercise: .squat, repCount: 6, confidence: 0.92, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "cp34", sets: [cp34Curl, cp34Bench, cp34Squat])
+        var pagedKeys: [(Int, GymExerciseIntelligence.ExerciseKind)] = []
+        var curStart: Int? = nil
+        var curEx: GymExerciseIntelligence.ExerciseKind? = nil
+        while true {
+            let page = try db.queryShadowGymSets(source: "cp34", limit: 1, beforeStartUnix: curStart, beforeExercise: curEx)
+            if page.isEmpty { break }
+            XCTAssertEqual(page.count, 1)
+            pagedKeys.append((Int(page[0].startUnix.rounded()), page[0].exercise))
+            curStart = Int(page[0].startUnix.rounded())
+            curEx = page[0].exercise
+        }
+        XCTAssertEqual(pagedKeys.map(\.0), [100, 100, 90])
+        XCTAssertEqual(pagedKeys.map(\.1), [.squat, .benchPress, .bicepCurl])
 
         // Higher-confidence downward correction replaces inflated count
         let benchDown = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 3, confidence: 0.99, source: "r21_primary_100hz")

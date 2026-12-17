@@ -2389,11 +2389,13 @@ final class HistoryDatabase {
     }
 
     private func migrateShadowGymSetSchemaIfNeeded() throws {
-        let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
-        defer { sqlite3_finalize(st) }
-        guard sqlite3_step(st) == SQLITE_ROW, let sqlPtr = sqlite3_column_text(st, 0) else { return }
-        let ddl = String(cString: sqlPtr).lowercased().replacingOccurrences(of: " ", with: "")
-        guard !ddl.contains("primarykey(source,start_unix,exercise)") else { return }
+        let ddl: String? = try {
+            let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_step(st) == SQLITE_ROW, let sqlPtr = sqlite3_column_text(st, 0) else { return nil }
+            return String(cString: sqlPtr).lowercased().replacingOccurrences(of: " ", with: "")
+        }()
+        guard let ddl, !ddl.contains("primarykey(source,start_unix,exercise)") else { return }
         try execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
         try execute("CREATE TABLE shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
         try execute("""
@@ -2415,11 +2417,15 @@ final class HistoryDatabase {
         _ cand: GymExerciseIntelligence.ExerciseSetSegment
     ) -> Bool {
         guard abs(existing.startUnix - cand.startUnix) <= 3.0 else { return false }
-        if existing.exercise == cand.exercise { return true }
-        if existing.exercise != .unknown && cand.exercise != .unknown { return false }
+        if existing.exercise != cand.exercise && existing.exercise != .unknown && cand.exercise != .unknown {
+            return false
+        }
         let overlap = min(existing.endUnix, cand.endUnix) - max(existing.startUnix, cand.startUnix)
         let minDur = min(max(0.0, existing.endUnix - existing.startUnix), max(0.0, cand.endUnix - cand.startUnix))
-        return (minDur > 0.0 && overlap >= 0.5 * minDur) || (minDur == 0.0 && abs(existing.startUnix - cand.startUnix) <= 1.0)
+        if minDur > 0.0 {
+            return overlap >= 0.5 * minDur
+        }
+        return abs(existing.startUnix - cand.startUnix) <= 1.0 && abs(existing.endUnix - cand.endUnix) <= 1.0
     }
 
     private static func shouldReplaceShadowSet(
@@ -2452,18 +2458,21 @@ final class HistoryDatabase {
         let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
         let maxWin = Int64((sets.map(\.endUnix).max() ?? 0.0) + 60.0)
         try transaction {
-            let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC")
-            defer { sqlite3_finalize(exSt) }
-            guard sqlite3_bind_text(exSt, 1, source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_int64(exSt, 2, minWin) == SQLITE_OK,
-                  sqlite3_bind_int64(exSt, 3, maxWin) == SQLITE_OK else { throw failure() }
-            var merged: [GymExerciseIntelligence.ExerciseSetSegment] = []
-            while true {
-                let st = sqlite3_step(exSt)
-                if st == SQLITE_DONE { break }
-                guard st == SQLITE_ROW else { throw failure() }
-                merged.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 0)))
-            }
+            var merged: [GymExerciseIntelligence.ExerciseSetSegment] = try {
+                let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC")
+                defer { sqlite3_finalize(exSt) }
+                guard sqlite3_bind_text(exSt, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(exSt, 2, minWin) == SQLITE_OK,
+                      sqlite3_bind_int64(exSt, 3, maxWin) == SQLITE_OK else { throw failure() }
+                var existingRows: [GymExerciseIntelligence.ExerciseSetSegment] = []
+                while true {
+                    let st = sqlite3_step(exSt)
+                    if st == SQLITE_DONE { break }
+                    guard st == SQLITE_ROW else { throw failure() }
+                    existingRows.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 0)))
+                }
+                return existingRows
+            }()
             for cand in sets {
                 if let idx = merged.firstIndex(where: { Self.shadowSetsMatch($0, cand) }) {
                     if Self.shouldReplaceShadowSet(existing: merged[idx], cand: cand, authoritative: authoritative) {
@@ -2473,12 +2482,14 @@ final class HistoryDatabase {
                     merged.append(cand)
                 }
             }
-            let del = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?")
-            defer { sqlite3_finalize(del) }
-            guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_int64(del, 2, minWin) == SQLITE_OK,
-                  sqlite3_bind_int64(del, 3, maxWin) == SQLITE_OK,
-                  sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+            try {
+                let del = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?")
+                defer { sqlite3_finalize(del) }
+                guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(del, 2, minWin) == SQLITE_OK,
+                      sqlite3_bind_int64(del, 3, maxWin) == SQLITE_OK,
+                      sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+            }()
             let ins = try prepare("INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)")
             defer { sqlite3_finalize(ins) }
             for row in merged.sorted(by: {
@@ -2499,16 +2510,33 @@ final class HistoryDatabase {
     func queryShadowGymSets(
         source: String,
         limit: Int? = 128,
-        beforeStartUnix: Int? = nil
+        beforeStartUnix: Int? = nil,
+        beforeExercise: GymExerciseIntelligence.ExerciseKind? = nil
     ) throws -> [GymExerciseIntelligence.ExerciseSetSegment] {
         guard !source.isEmpty else { return [] }
         let pageLimit = max(1, min(limit ?? 128, 256))
-        let upper: Int64 = beforeStartUnix.map { Int64($0) - 1 } ?? Int64.max
-        let st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?")
+        let st: OpaquePointer
+        if let beforeStartUnix, let beforeExercise {
+            st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND (start_unix < ? OR (start_unix = ? AND exercise < ?)) ORDER BY start_unix DESC, exercise DESC LIMIT ?")
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, Int64(beforeStartUnix)) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, Int64(beforeStartUnix)) == SQLITE_OK,
+                  sqlite3_bind_text(st, 4, beforeExercise.rawValue, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int(st, 5, Int32(pageLimit)) == SQLITE_OK else {
+                sqlite3_finalize(st)
+                throw failure()
+            }
+        } else {
+            let upper: Int64 = beforeStartUnix.map { Int64($0) - 1 } ?? Int64.max
+            st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?")
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, upper) == SQLITE_OK,
+                  sqlite3_bind_int(st, 3, Int32(pageLimit)) == SQLITE_OK else {
+                sqlite3_finalize(st)
+                throw failure()
+            }
+        }
         defer { sqlite3_finalize(st) }
-        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
-              sqlite3_bind_int64(st, 2, upper) == SQLITE_OK,
-              sqlite3_bind_int(st, 3, Int32(pageLimit)) == SQLITE_OK else { throw failure() }
         var out: [GymExerciseIntelligence.ExerciseSetSegment] = []
         while true {
             let s = sqlite3_step(st)

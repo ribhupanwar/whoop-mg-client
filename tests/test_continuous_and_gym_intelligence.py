@@ -821,6 +821,119 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_cp32_cp33_cp34_migration_same_exercise_overlap_and_composite_pagination(self) -> None:
+        import os
+        import sqlite3
+        import tempfile
+        from whoop.gym_exercise_intelligence import (
+            ExerciseSetSegment,
+            ensure_shadow_gym_set_table,
+            persist_shadow_gym_sets,
+            query_shadow_gym_sets,
+        )
+
+        # CP32: On-disk legacy DB migration completes without SQLITE_LOCKED, preserves history, rolls back atomically, and reopens idempotently
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy_shadow.sqlite")
+            raw = sqlite3.connect(db_path)
+            try:
+                raw.execute(
+                    "CREATE TABLE shadow_gym_set ("
+                    "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+                    "PRIMARY KEY(source, start_unix)) WITHOUT ROWID"
+                )
+                raw.execute(
+                    "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+                    (
+                        "legacy-dev",
+                        400,
+                        "bench_press",
+                        '{"startUnix":400,"endUnix":418,"exercise":"bench_press","repCount":7,"confidence":0.88,"source":"r21_primary_100hz"}'.encode("utf-8"),
+                    ),
+                )
+                raw.commit()
+            finally:
+                raw.close()
+
+            reopened = sqlite3.connect(db_path)
+            try:
+                with reopened:
+                    ensure_shadow_gym_set_table(reopened)
+                ensure_shadow_gym_set_table(reopened)
+                ddl = reopened.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'").fetchone()[0]
+                self.assertIn("primarykey(source,start_unix,exercise)", ddl.lower().replace(" ", ""))
+                rows_leg = query_shadow_gym_sets(reopened, "legacy-dev")
+                self.assertEqual(len(rows_leg), 1)
+                self.assertEqual(rows_leg[0].rep_count, 7)
+            finally:
+                reopened.close()
+
+            reopened2 = sqlite3.connect(db_path)
+            try:
+                ensure_shadow_gym_set_table(reopened2)
+                self.assertEqual(len(query_shadow_gym_sets(reopened2, "legacy-dev")), 1)
+            finally:
+                reopened2.close()
+
+        # CP33: Disjoint same-exercise sets (0-2s and 3-5s bench press) must remain separate in both insertion orders and across replay
+        for order_idx, pair in enumerate(
+            [
+                [
+                    ExerciseSetSegment(0.0, 2.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                    ExerciseSetSegment(3.0, 5.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                ],
+                [
+                    ExerciseSetSegment(3.0, 5.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                    ExerciseSetSegment(0.0, 2.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                ],
+            ]
+        ):
+            conn = sqlite3.connect(":memory:")
+            try:
+                src = f"cp33-{order_idx}"
+                persist_shadow_gym_sets(conn, src, [pair[0]])
+                persist_shadow_gym_sets(conn, src, [pair[1]])
+                persist_shadow_gym_sets(conn, src, pair)
+                loaded = query_shadow_gym_sets(conn, src)
+                self.assertEqual([(r.start_unix, r.end_unix, r.exercise, r.rep_count) for r in loaded], [
+                    (0.0, 2.0, ExerciseKind.BENCH_PRESS, 3),
+                    (3.0, 5.0, ExerciseKind.BENCH_PRESS, 3),
+                ])
+            finally:
+                conn.close()
+
+        # CP34: Composite keyset pagination with limit=1 preserves all same-start rows with zero skips or duplicates
+        conn_p = sqlite3.connect(":memory:")
+        try:
+            s_curl = ExerciseSetSegment(90.0, 102.0, ExerciseKind.BICEP_CURL, 8, 0.91, "r21_primary_100hz")
+            s_bench = ExerciseSetSegment(100.0, 112.0, ExerciseKind.BENCH_PRESS, 5, 0.90, "r21_primary_100hz")
+            s_squat = ExerciseSetSegment(100.0, 115.0, ExerciseKind.SQUAT, 6, 0.92, "r21_primary_100hz")
+            persist_shadow_gym_sets(conn_p, "cp34", [s_curl, s_bench, s_squat])
+
+            seen: list[tuple[float, ExerciseKind]] = []
+            cursor_u: int | None = None
+            cursor_ex: ExerciseKind | None = None
+            while True:
+                page = query_shadow_gym_sets(
+                    conn_p, "cp34", limit=1, before_start_unix=cursor_u, before_exercise=cursor_ex
+                )
+                if not page:
+                    break
+                self.assertEqual(len(page), 1)
+                seen.append((page[0].start_unix, page[0].exercise))
+                cursor_u = int(round(page[0].start_unix))
+                cursor_ex = page[0].exercise
+            self.assertEqual(
+                seen,
+                [
+                    (100.0, ExerciseKind.SQUAT),
+                    (100.0, ExerciseKind.BENCH_PRESS),
+                    (90.0, ExerciseKind.BICEP_CURL),
+                ],
+            )
+        finally:
+            conn_p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

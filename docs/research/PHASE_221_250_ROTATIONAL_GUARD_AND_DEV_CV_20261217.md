@@ -79,3 +79,18 @@ Both `45s` and `90s` tripled daytime false positives (`1 -> 4`), so `_refine_bou
   - Match only same-exercise sets within `<= 3.0s` (or `.unknown` <-> known with `>= 50%` temporal overlap), keeping distinct neighboring exercises separate.
   - Rank replacements via `authoritative == true` > `.unknown -> known` upgrade > source provenance (`r21 > r22`) > higher confidence (`> +1e-6`) > wider window duration (`> +0.5s`), allowing downward corrections while rejecting shorter/lower-confidence fragments and maintaining replay idempotence.
 - **Post-CP25/26 Regression Suite**: `1,835` Python unit tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py` passed (`16` protected regression tests), 9 Swift files `brace_delta=0`, and all real benchmarks preserved (`MM-Fit 97.7%`, `RecoFit F1-4 MAE 0.73` / `All-5 0.82`, `uLift MAE 0.83`, `tracemalloc peak 4.30MB`).
+
+## 7. PR #661 Audit Fixes (Checkpoints 32-34)
+
+### CP32 — P0 SQLite Migration Lock (`HistoryDatabase.migrateShadowGymSetSchemaIfNeeded`)
+- **Root Cause**: `SELECT sql FROM sqlite_master ...` stepped once to `SQLITE_ROW` and kept the statement handle open via deferred `sqlite3_finalize(st)` while `ALTER/CREATE/INSERT/DROP` executed, risking `SQLITE_LOCKED (6)` on `DROP TABLE shadow_gym_set_legacy`.
+- **Fix**: Scoped the `sqlite_master` `SELECT` (and `persistShadowGymSets` read/delete statements) inside tight closures (`{ ... }()`) so `sqlite3_finalize` executes before subsequent DDL/DML inside `HistoryDatabase.init`'s atomic transaction. Added matching explicit `cur.close()` in Python `ensure_shadow_gym_set_table`.
+
+### CP33 — Same-Exercise Disjoint Set Preservation
+- **Reproduced Before Fix (`974b5036`)**: Two disjoint `bench_press` sets (`0..2s` and `3..5s`, each 3 reps, `0.90` confidence) collapsed to `[(3.0, 5.0, 'bench_press')]`.
+- **Fix (`HistoryDatabase.shadowSetsMatch`, `_shadow_sets_match`)**: Replaced start-time-only same-exercise matching with overlap-aware set identity (`overlap >= 0.5 * min_dur` when `min_dur > 0`, or `<= 1.0s` start/end distance for zero-duration points), keeping distinct adjacent sets separate in both insertion orders and across replay while preserving downward corrections and source priority (`r21 > r22`).
+
+### CP34 — Composite Keyset Pagination (`queryShadowGymSets` / `query_shadow_gym_sets`)
+- **Reproduced Before Fix (`974b5036`)**: Persisting `bench_press @ 100s` and `squat @ 100s` with `limit=1` returned `squat @ 100s`, and `before_start_unix=100` returned `[]` (skipping `bench_press @ 100s`).
+- **Fix**: Added `beforeExercise` / `before_exercise` composite keyset cursor `(start_unix < ? OR (start_unix = ? AND exercise < ?))` while preserving backward-compatible `start_unix <= before_start_unix - 1` semantics when `beforeExercise` is `nil`. Verified `limit=1` pagination yields `[squat@100, bench_press@100, bicep_curl@90]` with zero skipped or duplicated rows.
+- **Post-Edit Verification**: `1,836` Python tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py` passed (`16` protected tests), 9 Swift files `brace_delta=0` (`xcodebuild`/XCTest not executed locally on Windows).

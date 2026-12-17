@@ -1827,13 +1827,15 @@ def _shadow_source_priority(source: str) -> int:
 def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -> bool:
     if abs(existing.start_unix - cand.start_unix) > 3.0:
         return False
-    if existing.exercise == cand.exercise:
-        return True
-    if existing.exercise != ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN:
+    if existing.exercise != cand.exercise and (
+        existing.exercise != ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN
+    ):
         return False
     overlap = min(existing.end_unix, cand.end_unix) - max(existing.start_unix, cand.start_unix)
     min_dur = min(max(0.0, existing.end_unix - existing.start_unix), max(0.0, cand.end_unix - cand.start_unix))
-    return (min_dur > 0.0 and overlap >= 0.5 * min_dur) or (min_dur == 0.0 and abs(existing.start_unix - cand.start_unix) <= 1.0)
+    if min_dur > 0.0:
+        return overlap >= 0.5 * min_dur
+    return abs(existing.start_unix - cand.start_unix) <= 1.0 and abs(existing.end_unix - cand.end_unix) <= 1.0
 
 
 def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSegment, authoritative: bool) -> bool:
@@ -1948,7 +1950,11 @@ def _decode_shadow_set_payload(blob: bytes | str) -> ExerciseSetSegment:
 
 def ensure_shadow_gym_set_table(conn: sqlite3.Connection) -> None:
     """Create or safely migrate SQLite shadow_gym_set table to key by (source, start_unix, exercise)."""
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'").fetchone()
+    cur = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
+    try:
+        row = cur.fetchone()
+    finally:
+        cur.close()
     if row is None:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS shadow_gym_set ("
@@ -2010,17 +2016,26 @@ def query_shadow_gym_sets(
     *,
     limit: int = 128,
     before_start_unix: int | None = None,
+    before_exercise: ExerciseKind | None = None,
 ) -> list[ExerciseSetSegment]:
-    """Query persisted shadow gym sets ascending by start time (Swift parity helper)."""
+    """Query persisted shadow gym sets ascending by (start_unix, exercise) with composite keyset pagination."""
     if not source:
         return []
     ensure_shadow_gym_set_table(conn)
     page_limit = max(1, min(limit, 256))
-    upper = (before_start_unix - 1) if before_start_unix is not None else (2**63 - 1)
-    rows = conn.execute(
-        "SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?",
-        (source, upper, page_limit),
-    ).fetchall()
+    if before_start_unix is not None and before_exercise is not None:
+        rows = conn.execute(
+            "SELECT payload FROM shadow_gym_set "
+            "WHERE source = ? AND (start_unix < ? OR (start_unix = ? AND exercise < ?)) "
+            "ORDER BY start_unix DESC, exercise DESC LIMIT ?",
+            (source, int(before_start_unix), int(before_start_unix), before_exercise.value, page_limit),
+        ).fetchall()
+    else:
+        upper = (int(before_start_unix) - 1) if before_start_unix is not None else (2**63 - 1)
+        rows = conn.execute(
+            "SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?",
+            (source, upper, page_limit),
+        ).fetchall()
     out = [_decode_shadow_set_payload(r[0]) for r in rows]
     out.reverse()
     return out
