@@ -200,3 +200,36 @@ Audit anchored to PR #659 head 7b9293f49625336ed5969c0c751b5ce455260ed2; not an 
 ### CP27 — coordinated handoff and constraints
 
 The above STRAP findings are new regression targets to hand to Hydrogen rather than editing its active classifier branch concurrently. Do not describe the repCount output itself as shadow-only just because the auxiliary exercise label models are shadow fields; the inspected output flows to the separately named shadow gym-set table. No claim that this table drives physiology, any observed installed-app score, or a crash. Native memory/accuracy validation remains required. Neither vendor event accumulation nor the independent STRAP mock fixture proves original WHOOP automatic 45-sport assignment or final persistence. No production changes, historical rewrites, firmware, BLE, medical/physiological algorithms, model weights, or private network requests. No unmocked native or physical testing in this batch.
+
+
+## Consolidated checkpoints 28–31 — DetectionEvent type and set/detection lifecycle vocabulary
+
+This batch targets the actual element type of the local finalized-result collection, not another count algorithm or model filename scan. Dedup: reviewed CP20–27, CP04 event schemas, V63/V64 alternate inference census and prior Android strength prediction boundary. Default-branch searches for DetectionEvent, setCompleted and setCanceled returned no matching reports; detectionStarted matched the previously qualified Android strength-save detectionStartedAt field, not this Swift enum. Search index coverage is limited and the exact earlier V63 0x106a7bd20 candidate was already known as a vector-math owner; the new evidence is its direct relationship to the exercise finalization chain.
+
+### CP28 — element type qualification
+
+- CP24's array append consumer passes element metadata at 0x10b8916e0 to Swift array initialization; the new read of that metadata area returned an adjacent pointer at +8 to 0x10aa26fbc. The new read of the latter is explicitly qualified as TargetEnumDescriptor in the Swift constant region and has an indexed data reference from that metadata pointer slot. This supplies a concrete descriptor candidate for the element type rather than relying on array payload size.
+- Bounded raw descriptor bytes verify enum context flags and the signed relative name pointer. Reading the resulting bounded constant string gives the exact name **DetectionEvent**. The descriptor's relative field-metadata pointer resolves to 0x10ade0c74 in __swift5_fieldmd, with a 12-byte record size and six enum field records. This qualifies the local result collection's element type association; exact type namespace, payload layouts, tag values and all runtime case selections are not established by this alone.
+
+### CP29 — actual named local event cases
+
+A bounded reflection-string window confirms all six names, in field metadata order:
+1. detectionStarted
+2. detectionEnded
+3. setStarted
+4. setResumed
+5. setCompleted
+6. setCanceled
+
+This is actual local exercise-detection event vocabulary and distinguishes detection lifecycle from set lifecycle. Metadata order alone must not be used as the runtime discriminant or numeric general sport-ID map. In particular, a setCompleted case existing in the enum does not establish when it is selected, persisted, uploaded or accepted. No copy of vendor code, model or weights is needed for an independently designed STRAP lifecycle.
+
+### CP30 — previously ambiguous vector helper narrowed by direct call evidence
+
+- Xrefs for CP24's two upstream callees each return an indexed direct caller and an imported data reference. The first caller is 0x106a7bd20: this exact function was previously inspected in V63 as a dot-product-related candidate, with its ownership unresolved and no final general sport assignment. The verified direct call to the now-qualified exercise result-return route links this function to the local detection-event path. The fresh decompilation is partial (15,000 of 21,291 characters) and includes empty/nonempty collection accumulation and state helpers. This is a concrete exercise-state association, not exhaustive classification of every path or a general sport producer. Retire treating this dot-product owner alone as fresh general-WAD evidence absent a distinct new value-flow lead.
+- Second caller 0x106a7b3bc decompiled completely (9,137 chars). It verifies a path invoking the already qualified finalization/collection helper and forwarding results into the known collection accumulator, then returning the collection. Other branches may return an empty collection or alternate populated arrays. This is a further concrete local DetectionEvent collection-routing edge, not a proof of UI publication, database persistence or network upload.
+
+### CP31 — original general sport boundary and next gate
+
+The six observed names do not include sport IDs, and the prior motion/exercise/rep inference and set finalization evidence identifies a separate local exercise subsystem. The broader original 45-type general sport producer and automatic whole-workout start/stop/acceptance still remain unresolved. Next discriminate actual runtime case selection and consuming event-router path from collection construction. Separately require new independent activity times plus first unedited official automatic labels for the general sport path; a final exported workout alone remains insufficient. No duplicate generic codec or selector census.
+
+Ten successful bounded read-only queries in this batch: two xref reads, two structured metadata reads, two function decompilations (one partial), four bounded raw descriptor/reflection reads. No tool errors. No new physical data, runtime execution, native build, vendor model content, service access, production code or protected physiology/storage/BLE/scoring changes. No measured accuracy claim. Hydrogen's independent classifier and CP25–26 fixes remain separate.
