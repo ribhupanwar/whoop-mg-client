@@ -1301,34 +1301,6 @@ def _detect_rep_events_internal(
         dz.append(az[i] - bz)
 
     stds = [math.sqrt(statistics.fmean(v * v for v in arr)) for arr in (dx, dy, dz)]
-    chunk = max(int(round(2.0 * sample_rate_hz)), 10)
-    # Consistent single dominant axis per already-segmented set avoids mid-rep 2s axis-flip transients;
-    # switch to median-chunk energy if an isolated >8x unrack outlier spike inflates a secondary axis.
-    if exercise_hint is not None:
-        dom_k = stds.index(max(stds))
-        c_vars: list[list[float]] = [[], [], []]
-        for base in range(0, n, chunk):
-            end = min(n, base + chunk)
-            if end - base >= max(5, chunk // 2):
-                for k, arr in enumerate((dx, dy, dz)):
-                    c_vars[k].append(statistics.fmean(v * v for v in arr[base:end]))
-        if len(c_vars[dom_k]) >= 3:
-            med_d = max(0.02, statistics.median(c_vars[dom_k]))
-            if max(c_vars[dom_k]) > 8.0 * med_d:
-                med_e = [statistics.median(cs) for cs in c_vars]
-                dom_k = med_e.index(max(med_e))
-        raw_lin = (dx, dy, dz)[dom_k]
-    else:
-        raw_lin = []
-        for base in range(0, n, chunk):
-            end = min(n, base + chunk)
-            sv = [
-                statistics.fmean(v * v for v in dx[base:end]),
-                statistics.fmean(v * v for v in dy[base:end]),
-                statistics.fmean(v * v for v in dz[base:end]),
-            ]
-            k = sv.index(max(sv))
-            raw_lin.extend((dx, dy, dz)[k][base:end])
     if exercise_hint in _ROTATIONAL_EXERCISES:
         use_rotational = True
     elif exercise_hint is not None and exercise_hint != ExerciseKind.UNKNOWN:
@@ -1341,6 +1313,36 @@ def _detect_rep_events_internal(
                 gstds = [math.sqrt(statistics.fmean(v * v for v in arr[:m])) for arr in (gx_dps, gy_dps, gz_dps)]
                 if max(gstds) > 45.0 and (max(gstds) / 140.0) > max(stds) * 1.15:
                     use_rotational = True
+
+    chunk = max(int(round(2.0 * sample_rate_hz)), 10)
+    # Consistent single dominant axis per already-segmented set avoids mid-rep 2s axis-flip transients;
+    # switch to median-chunk energy only for linear lifts when an >8x unrack outlier spike inflates a secondary axis.
+    if exercise_hint is not None:
+        dom_k = stds.index(max(stds))
+        if not use_rotational:
+            c_vars: list[list[float]] = [[], [], []]
+            for base in range(0, n, chunk):
+                end = min(n, base + chunk)
+                if end - base >= max(5, chunk // 2):
+                    for k, arr in enumerate((dx, dy, dz)):
+                        c_vars[k].append(statistics.fmean(v * v for v in arr[base:end]))
+            if len(c_vars[dom_k]) >= 3:
+                med_d = max(0.02, statistics.median(c_vars[dom_k]))
+                if max(c_vars[dom_k]) > 8.0 * med_d:
+                    med_e = [statistics.median(cs) for cs in c_vars]
+                    dom_k = med_e.index(max(med_e))
+        raw_lin = (dx, dy, dz)[dom_k]
+    else:
+        raw_lin = []
+        for base in range(0, n, chunk):
+            end = min(n, base + chunk)
+            sv = [
+                statistics.fmean(v * v for v in dx[base:end]),
+                statistics.fmean(v * v for v in dy[base:end]),
+                statistics.fmean(v * v for v in dz[base:end]),
+            ]
+            k = sv.index(max(sv))
+            raw_lin.extend((dx, dy, dz)[k][base:end])
 
     if exercise_hint == ExerciseKind.SHOULDER_PRESS:
         mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])

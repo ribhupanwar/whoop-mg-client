@@ -1182,26 +1182,42 @@ enum GymExerciseIntelligence {
             Stats.mean(dy.map { $0 * $0 }).squareRoot(),
             Stats.mean(dz.map { $0 * $0 }).squareRoot(),
         ]
+        var useRotational = false
+        if let hint = exerciseHint, hint != .unknown {
+            useRotational = rotationalExercises.contains(hint)
+        } else if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+            let m = min(n, min(gx.count, min(gy.count, gz.count)))
+            if m > 0 {
+                let gMax = [
+                    Stats.mean((0..<m).map { gx[$0] * gx[$0] }).squareRoot(),
+                    Stats.mean((0..<m).map { gy[$0] * gy[$0] }).squareRoot(),
+                    Stats.mean((0..<m).map { gz[$0] * gz[$0] }).squareRoot(),
+                ].max() ?? 0.0
+                if gMax > 45.0 && (gMax / 140.0) > (stds.max() ?? 0.0) * 1.15 { useRotational = true }
+            }
+        }
         var rawLin: [Double] = []
         let chunk = max(10, Int((2.0 * sampleRateHz).rounded()))
         if exerciseHint != nil {
             var domK = (stds[0] >= stds[1] && stds[0] >= stds[2]) ? 0 : (stds[1] >= stds[2] ? 1 : 2)
-            var cVars: [[Double]] = [[], [], []]
-            var base = 0
-            while base < n {
-                let end = min(n, base + chunk)
-                if end - base >= max(5, chunk / 2) {
-                    cVars[0].append(Stats.mean((base..<end).map { dx[$0] * dx[$0] }))
-                    cVars[1].append(Stats.mean((base..<end).map { dy[$0] * dy[$0] }))
-                    cVars[2].append(Stats.mean((base..<end).map { dz[$0] * dz[$0] }))
+            if !useRotational {
+                var cVars: [[Double]] = [[], [], []]
+                var base = 0
+                while base < n {
+                    let end = min(n, base + chunk)
+                    if end - base >= max(5, chunk / 2) {
+                        cVars[0].append(Stats.mean((base..<end).map { dx[$0] * dx[$0] }))
+                        cVars[1].append(Stats.mean((base..<end).map { dy[$0] * dy[$0] }))
+                        cVars[2].append(Stats.mean((base..<end).map { dz[$0] * dz[$0] }))
+                    }
+                    base = end
                 }
-                base = end
-            }
-            if cVars[domK].count >= 3 {
-                let medD = max(0.02, Stats.median(cVars[domK]))
-                if (cVars[domK].max() ?? 0.0) > 8.0 * medD {
-                    let medE = cVars.map { Stats.median($0) }
-                    domK = (medE[0] >= medE[1] && medE[0] >= medE[2]) ? 0 : (medE[1] >= medE[2] ? 1 : 2)
+                if cVars[domK].count >= 3 {
+                    let medD = max(0.02, Stats.median(cVars[domK]))
+                    if (cVars[domK].max() ?? 0.0) > 8.0 * medD {
+                        let medE = cVars.map { Stats.median($0) }
+                        domK = (medE[0] >= medE[1] && medE[0] >= medE[2]) ? 0 : (medE[1] >= medE[2] ? 1 : 2)
+                    }
                 }
             }
             rawLin = domK == 0 ? dx : (domK == 1 ? dy : dz)
@@ -1217,20 +1233,6 @@ enum GymExerciseIntelligence {
                 else if svy >= svz { rawLin.append(contentsOf: dy[base..<end]) }
                 else { rawLin.append(contentsOf: dz[base..<end]) }
                 base = end
-            }
-        }
-        var useRotational = false
-        if let hint = exerciseHint, hint != .unknown {
-            useRotational = rotationalExercises.contains(hint)
-        } else if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
-            let m = min(n, min(gx.count, min(gy.count, gz.count)))
-            if m > 0 {
-                let gMax = [
-                    Stats.mean((0..<m).map { gx[$0] * gx[$0] }).squareRoot(),
-                    Stats.mean((0..<m).map { gy[$0] * gy[$0] }).squareRoot(),
-                    Stats.mean((0..<m).map { gz[$0] * gz[$0] }).squareRoot(),
-                ].max() ?? 0.0
-                if gMax > 45.0 && (gMax / 140.0) > (stds.max() ?? 0.0) * 1.15 { useRotational = true }
             }
         }
         if exerciseHint == .shoulderPress {
