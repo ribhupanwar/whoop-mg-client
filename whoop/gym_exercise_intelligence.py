@@ -847,6 +847,182 @@ def embed_canonical_hierarchical_62d(
     return [f56[0]] + f56[4:] + inv9
 
 
+def _kinematic_pca_cycle_invariants_16d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None,
+    gy_dps: Sequence[float] | None,
+    gz_dps: Sequence[float] | None,
+    sample_rate_hz: float,
+) -> list[float]:
+    """Extract 16 coordinate-free 3D PCA, velocity/jerk asymmetry, dip-drive, and cycle-rate invariants."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 12:
+        return [0.0] * 16
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    cxx = statistics.fmean(v * v for v in dx)
+    cyy = statistics.fmean(v * v for v in dy)
+    czz = statistics.fmean(v * v for v in dz)
+    cxy = statistics.fmean(dx[i] * dy[i] for i in range(n))
+    cxz = statistics.fmean(dx[i] * dz[i] for i in range(n))
+    cyz = statistics.fmean(dy[i] * dz[i] for i in range(n))
+    tr_a = max(1e-9, cxx + cyy + czz)
+    ux, uy, uz = 1.0, 0.5, 0.25
+    for _ in range(18):
+        nx = cxx * ux + cxy * uy + cxz * uz
+        ny = cxy * ux + cyy * uy + cyz * uz
+        nz = cxz * ux + cyz * uy + czz * uz
+        nm = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nm <= 1e-12:
+            break
+        ux, uy, uz = nx / nm, ny / nm, nz / nm
+    lam1_a = max(
+        0.0,
+        ux * (cxx * ux + cxy * uy + cxz * uz)
+        + uy * (cxy * ux + cyy * uy + cyz * uz)
+        + uz * (cxz * ux + cyz * uy + czz * uz),
+    )
+    u1_grav_align = abs(ux * eg[0] + uy * eg[1] + uz * eg[2])
+    u1_sig = [dx[i] * ux + dy[i] * uy + dz[i] * uz for i in range(n)]
+    if u1_grav_align > 0.25 and (ux * eg[0] + uy * eg[1] + uz * eg[2]) < 0.0:
+        u1_sig = [-v for v in u1_sig]
+
+    rho = math.exp(-1.0 / (0.65 * sample_rate_hz))
+    vel: list[float] = []
+    v_par: list[float] = []
+    va = vp = 0.0
+    scv = (1.0 / sample_rate_hz) * 6.0
+    a_par = [dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2] for i in range(n)]
+    for i in range(n):
+        va = rho * va + u1_sig[i] * scv
+        vel.append(va)
+        vp = rho * vp + a_par[i] * scv
+        v_par.append(vp)
+    vs = sorted(vel)
+    vel_asym = (vs[min(n - 1, int(0.9 * n))] - vs[n // 2]) / max(1e-6, vs[min(n - 1, int(0.9 * n))] - vs[int(0.1 * n)])
+    par_vel_rms = math.sqrt(statistics.fmean(v * v for v in v_par))
+    tot_vel_rms = max(1e-6, math.sqrt(statistics.fmean(v * v for v in vel)))
+
+    dt_j = max(1, int(round(0.08 * sample_rate_hz)))
+    amag = [math.sqrt(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2) for i in range(n)]
+    if n > dt_j:
+        jerks = sorted(abs(amag[i] - amag[i - dt_j]) for i in range(dt_j, n))
+        jerk_p95 = jerks[min(len(jerks) - 1, int(0.95 * len(jerks)))] / max(1e-6, statistics.fmean(amag))
+        jerk_par = math.sqrt(statistics.fmean((a_par[i] - a_par[i - dt_j]) ** 2 for i in range(dt_j, n))) / max(
+            1e-6, math.sqrt(tr_a)
+        )
+    else:
+        jerk_p95, jerk_par = 0.0, 0.0
+    par_rms = max(1e-6, math.sqrt(statistics.fmean(v * v for v in a_par)))
+    neg_p = abs(min(a_par)) / par_rms
+    pos_p = max(a_par) / par_rms
+    dip_drive = min(3.0, (neg_p * pos_p) / max(1e-6, neg_p + pos_p))
+    raw_mag = sorted(math.sqrt(ax[i] ** 2 + ay[i] ** 2 + az[i] ** 2) for i in range(n))
+    amag_iqr = (raw_mag[min(n - 1, int(0.90 * n))] - raw_mag[int(0.10 * n)]) / max(1e-6, statistics.fmean(raw_mag))
+
+    g_planarity = g1_grav = g1_u1 = g_par_iqr = g_p95_med = 0.0
+    if gx_dps and gy_dps and gz_dps and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n:
+        gxx = statistics.fmean(gx_dps[i] ** 2 for i in range(n))
+        gyy = statistics.fmean(gy_dps[i] ** 2 for i in range(n))
+        gzz = statistics.fmean(gz_dps[i] ** 2 for i in range(n))
+        tr_g = gxx + gyy + gzz
+        if tr_g > 1e-4:
+            gxy = statistics.fmean(gx_dps[i] * gy_dps[i] for i in range(n))
+            gxz = statistics.fmean(gx_dps[i] * gz_dps[i] for i in range(n))
+            gyz = statistics.fmean(gy_dps[i] * gz_dps[i] for i in range(n))
+            vx_g, vy_g, vz_g = 1.0, 0.5, 0.25
+            for _ in range(18):
+                nx = gxx * vx_g + gxy * vy_g + gxz * vz_g
+                ny = gxy * vx_g + gyy * vy_g + gyz * vz_g
+                nz = gxz * vx_g + gyz * vy_g + gzz * vz_g
+                nm = math.sqrt(nx * nx + ny * ny + nz * nz)
+                if nm <= 1e-12:
+                    break
+                vx_g, vy_g, vz_g = nx / nm, ny / nm, nz / nm
+            lam1_g = max(
+                0.0,
+                vx_g * (gxx * vx_g + gxy * vy_g + gxz * vz_g)
+                + vy_g * (gxy * vx_g + gyy * vy_g + gyz * vz_g)
+                + vz_g * (gxz * vx_g + gyz * vy_g + gzz * vz_g),
+            )
+            g_planarity = lam1_g / tr_g
+            g1_grav = abs(vx_g * eg[0] + vy_g * eg[1] + vz_g * eg[2])
+            g1_u1 = abs(vx_g * ux + vy_g * uy + vz_g * uz)
+            gp_s = sorted(gx_dps[i] * eg[0] + gy_dps[i] * eg[1] + gz_dps[i] * eg[2] for i in range(n))
+            g_par_iqr = (gp_s[min(n - 1, int(0.9 * n))] - gp_s[int(0.1 * n)]) / max(1.0, math.sqrt(tr_g))
+            gmag_s = sorted(math.sqrt(gx_dps[i] ** 2 + gy_dps[i] ** 2 + gz_dps[i] ** 2) for i in range(n))
+            g_p95_med = min(6.0, gmag_s[min(n - 1, int(0.95 * n))] / max(1.0, gmag_s[n // 2]))
+
+    w_box = max(5, int(round(1.0 * sample_rate_hz)))
+    ps_x, ps_y, ps_z = [0.0] * (n + 1), [0.0] * (n + 1), [0.0] * (n + 1)
+    for i in range(n):
+        ps_x[i + 1] = ps_x[i] + ax[i]
+        ps_y[i + 1] = ps_y[i] + ay[i]
+        ps_z[i + 1] = ps_z[i] + az[i]
+    bx = [(ps_x[i + 1] - ps_x[max(0, i + 1 - w_box)]) / min(w_box, i + 1) for i in range(n)]
+    by = [(ps_y[i + 1] - ps_y[max(0, i + 1 - w_box)]) / min(w_box, i + 1) for i in range(n)]
+    bz = [(ps_z[i + 1] - ps_z[max(0, i + 1 - w_box)]) / min(w_box, i + 1) for i in range(n)]
+    tilt_std = min(1.0, math.sqrt(statistics.pvariance(bx) + statistics.pvariance(by) + statistics.pvariance(bz)))
+
+    step10 = max(1, int(round(sample_rate_hz / 10.0)))
+    s10 = vel[::step10]
+    cycle_hz = 0.0
+    if len(s10) >= 40:
+        m10 = statistics.fmean(s10)
+        c10 = [v - m10 for v in s10]
+        e10 = sum(v * v for v in c10)
+        if e10 > 1e-9:
+            max_l = min(55, len(c10) // 2 - 1)
+            ac = [sum(c10[i] * c10[i - l] for i in range(l, len(c10))) / e10 for l in range(max_l + 1)]
+            pks = [l for l in range(10, len(ac) - 1) if ac[l] >= ac[l - 1] and ac[l] >= ac[l + 1] and ac[l] >= 0.20]
+            if pks:
+                cycle_hz = 10.0 / max(pks, key=lambda l: ac[l])
+    return [
+        lam1_a / tr_a, u1_grav_align, vel_asym, min(2.0, par_vel_rms / tot_vel_rms),
+        jerk_p95, jerk_par, dip_drive, amag_iqr,
+        g_planarity, g1_grav, g1_u1, g_par_iqr,
+        g_p95_med, tilt_std, cycle_hz, min(3.0, par_vel_rms),
+    ]
+
+
+def embed_canonical_hierarchical_78d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[float]:
+    """Coordinate-free 78-D embedding (62-D canonical + 16-D PCA/jerk/cycle invariants for cross-wrist transfer)."""
+    return embed_canonical_hierarchical_62d(
+        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
+    ) + _kinematic_pca_cycle_invariants_16d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+
+
+def embed_hybrid_81d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[float]:
+    """Hybrid 81-D embedding combining 65-D canonical features + 16-D PCA/velocity/jerk/cycle invariants."""
+    return embed_hybrid_65d(
+        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
+    ) + _kinematic_pca_cycle_invariants_16d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz)
+
+
 def embed_hybrid_65d(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -868,9 +1044,9 @@ def fit_fisher_centered_multi_centroid(
     k_per_class: int = 4,
     floor_w: float = 0.45,
     cap_w: float = 2.2,
-    prior_wvar: float = 0.20,
+    prior_wvar: float | None = None,
 ) -> tuple[list[float], list[float], list[float], list[float], dict[str, list[list[float]]]]:
-    """Train regularized Fisher-weighted, global-mean-centered L2 multi-centroids (removes hubness & dead axes)."""
+    """Train Bayesian-shrunk Fisher-weighted, global-mean-centered L2 multi-centroids strictly from train data."""
     all_vecs = [list(v) for vecs in samples_by_label.values() for v in vecs]
     if not all_vecs:
         return [0.0] * 65, [1.0] * 65, [1.0] * 65, [0.0] * 65, {}
@@ -885,6 +1061,7 @@ def fit_fisher_centered_multi_centroid(
     c_means = {c: [statistics.fmean(v[i] for v in zs) for i in range(d)] for c, zs in z_by.items()}
     g_mean = [statistics.fmean(v[i] for zs in z_by.values() for v in zs) for i in range(d)]
     n_tot = max(1, len(all_vecs))
+    eff_prior = prior_wvar if prior_wvar is not None else max(0.20, min(1.0, 24.0 / n_tot))
     fw: list[float] = []
     for i in range(d):
         if sd[i] <= 1e-5:
@@ -892,7 +1069,7 @@ def fit_fisher_centered_multi_centroid(
             continue
         b_var = sum(len(z_by[c]) * (c_means[c][i] - g_mean[i]) ** 2 for c in z_by) / n_tot
         w_var = sum(sum((v[i] - c_means[c][i]) ** 2 for v in z_by[c]) for c in z_by) / n_tot
-        fw.append(min(cap_w, max(floor_w, math.sqrt(b_var / (w_var + prior_wvar)))))
+        fw.append(min(cap_w, max(floor_w, math.sqrt(b_var / (w_var + eff_prior)))))
 
     w_all = {c: [[z[i] * fw[i] for i in range(d)] for z in zs] for c, zs in z_by.items()}
     w_g = [statistics.fmean(v[i] for zs in w_all.values() for v in zs) for i in range(d)]
@@ -920,8 +1097,9 @@ def score_fisher_centered_multi_centroid(
     *,
     reject_sim: float = 0.25,
     reject_margin: float = 0.02,
+    max_z_radius: float | None = None,
 ) -> tuple[str | None, float, float]:
-    """Score feature vector under regularized Fisher weighting and hubness centering."""
+    """Score feature vector under regularized Fisher weighting, hubness centering, and optional z-radius OOD gate."""
     d = len(mu)
     if not centroids or len(feats) < d:
         return None, 0.0, 0.0
@@ -933,7 +1111,12 @@ def score_fisher_centered_multi_centroid(
     )
     best_cls, best_sim = scored[0]
     margin = best_sim - (scored[1][1] if len(scored) > 1 else 0.0)
-    accepted = best_sim >= reject_sim and margin >= reject_margin
+    z_ok = True
+    if max_z_radius is not None:
+        active_sq = [((feats[i] - mu[i]) / max(1e-6, sd[i])) ** 2 for i in range(d) if fw[i] > 0.0]
+        if active_sq and math.sqrt(statistics.fmean(active_sq)) > max_z_radius:
+            z_ok = False
+    accepted = best_sim >= reject_sim and margin >= reject_margin and z_ok
     return (best_cls if accepted else None), best_sim, margin
 
 
@@ -1170,33 +1353,38 @@ def _detect_rep_events_internal(
         raw_sig = vel
 
     win = max(3, int(round(0.28 * sample_rate_hz)))
-    smooth = [statistics.fmean(raw_sig[max(0, i - win + 1) : i + 1]) for i in range(n)]
+    ps_sm = [0.0] * (n + 1)
+    for i, v in enumerate(raw_sig):
+        ps_sm[i + 1] = ps_sm[i] + v
+    smooth = [(ps_sm[i + 1] - ps_sm[max(0, i - win + 1)]) / min(win, i + 1) for i in range(n)]
 
-    # Estimate fundamental rep period up to 5.5s (10 Hz lags 10..55) with strict (>1.05x) octave guard
+    # Estimate fundamental rep period up to 5.5s using local-max 10 Hz ACF (rejects zero-lag smoothing flank)
     step10 = max(1, int(round(sample_rate_hz / 10.0)))
     s10 = [smooth[i] for i in range(0, n, step10)]
     min_gap_s = 0.85 if use_rotational else max(min_period_s, 1.00 if exercise_hint is not None else min_period_s)
-    if len(s10) >= 60 and not use_rotational:
+    if len(s10) >= 50 and not use_rotational:
         m10 = statistics.fmean(s10)
         c10 = [v - m10 for v in s10]
         e10 = sum(v * v for v in c10)
         if e10 > 1e-9:
+            max_lag = min(56, len(c10) // 2)
             acf = {
                 lag: sum(c10[i] * c10[i - lag] for i in range(lag, len(c10))) / e10
-                for lag in range(10, min(56, len(c10) // 2))
+                for lag in range(8, max_lag + 1)
             }
-            if acf:
-                best_lag = max(acf, key=lambda k: acf[k])
-                # Only promote half-period bounce harmonics (<1.6s) to 2*lag when 2*lag strictly dominates (>1.12x)
+            loc_pks = [l for l in range(10, max_lag) if acf[l] >= acf[l - 1] and acf[l] >= acf[l + 1]]
+            cand_lags = loc_pks if loc_pks else list(range(10, max_lag))
+            if cand_lags:
+                best_lag = max(cand_lags, key=lambda k: acf[k])
                 if best_lag < 16:
                     dbl = best_lag * 2
                     for cand_d in (dbl - 1, dbl, dbl + 1):
-                        if cand_d in acf and acf[cand_d] > 1.12 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
+                        if cand_d in acf and acf[cand_d] > 1.05 * max(0.0, acf[best_lag]) and acf[cand_d] >= 0.25:
                             best_lag = cand_d
                             break
                 if acf[best_lag] >= 0.25:
                     est_period_s = best_lag / 10.0
-                    min_gap_s = max(min_gap_s, 0.72 * est_period_s)
+                    min_gap_s = max(min_gap_s, 0.85 * est_period_s)
                     # Adapt velocity leak tau=0.85s when dominant cycle is slow (>2.8s)
                     if est_period_s > 2.8:
                         rho_slow = math.exp(-1.0 / (0.85 * sample_rate_hz))
@@ -1205,11 +1393,16 @@ def _detect_rep_events_internal(
                         for a in raw_lin:
                             v_acc = rho_slow * v_acc + a * scale_v
                             vel_slow.append(v_acc)
-                        smooth = [statistics.fmean(vel_slow[max(0, i - win + 1) : i + 1]) for i in range(n)]
-                        min_gap_s = max(min_gap_s, 0.72 * est_period_s)
+                        ps_sl = [0.0] * (n + 1)
+                        for i, v in enumerate(vel_slow):
+                            ps_sl[i + 1] = ps_sl[i] + v
+                        smooth = [(ps_sl[i + 1] - ps_sl[max(0, i - win + 1)]) / min(win, i + 1) for i in range(n)]
 
     srt = sorted(smooth)
-    dyn_range = srt[min(n - 1, int(0.90 * n))] - srt[int(0.10 * n)]
+    dyn_range = max(
+        srt[min(n - 1, int(0.90 * n))] - srt[int(0.10 * n)],
+        0.65 * (srt[min(n - 1, int(0.98 * n))] - srt[int(0.02 * n)]),
+    )
     if dyn_range < 0.05:
         return [], 0, []
     eff_prom = max(min_prominence, 0.28 * dyn_range)
@@ -1309,7 +1502,8 @@ def _detect_rep_events_internal(
 
     roms_sorted = sorted(ev.rom for ev in nms_cands)
     upper_half = roms_sorted[len(roms_sorted) // 2 :]
-    ref_rom = statistics.median(upper_half) if upper_half else roms_sorted[-1]
+    med_all = statistics.median(roms_sorted)
+    ref_rom = upper_half[-1] if not upper_half else min(statistics.median(upper_half), 1.45 * med_all)
     rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
     kept_events = [ev for ev in nms_cands if ev.rom >= rom_floor]
     rejected = len(nms_cands) - len(kept_events)
