@@ -130,7 +130,8 @@ final class HistoryDatabase {
                 try execute("CREATE TABLE IF NOT EXISTS firmware_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
                 // Bounded automatic continuous-activity & shadow gym-set persistence keyed per source and start unix.
                 try execute("CREATE TABLE IF NOT EXISTS continuous_activity_session (source TEXT NOT NULL, start_unix INTEGER NOT NULL, sport TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
-                try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
+                try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
+                try migrateShadowGymSetSchemaIfNeeded()
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -2387,16 +2388,71 @@ final class HistoryDatabase {
         return out
     }
 
-    /// Persists shadow-only gym exercise sets with overlapping-window deduplication (`O(new)` memory).
+    private func migrateShadowGymSetSchemaIfNeeded() throws {
+        let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_step(st) == SQLITE_ROW, let sqlPtr = sqlite3_column_text(st, 0) else { return }
+        let ddl = String(cString: sqlPtr).lowercased().replacingOccurrences(of: " ", with: "")
+        guard !ddl.contains("primarykey(source,start_unix,exercise)") else { return }
+        try execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
+        try execute("CREATE TABLE shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
+        try execute("""
+            INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload)
+            SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy
+            """)
+        try execute("DROP TABLE shadow_gym_set_legacy")
+    }
+
+    private static func shadowSetSourcePriority(_ source: String) -> Int {
+        let low = source.lowercased()
+        if low.contains("r21") { return 2 }
+        if low.contains("r22") { return 1 }
+        return 0
+    }
+
+    private static func shadowSetsMatch(
+        _ existing: GymExerciseIntelligence.ExerciseSetSegment,
+        _ cand: GymExerciseIntelligence.ExerciseSetSegment
+    ) -> Bool {
+        guard abs(existing.startUnix - cand.startUnix) <= 3.0 else { return false }
+        if existing.exercise == cand.exercise { return true }
+        if existing.exercise != .unknown && cand.exercise != .unknown { return false }
+        let overlap = min(existing.endUnix, cand.endUnix) - max(existing.startUnix, cand.startUnix)
+        let minDur = min(max(0.0, existing.endUnix - existing.startUnix), max(0.0, cand.endUnix - cand.startUnix))
+        return (minDur > 0.0 && overlap >= 0.5 * minDur) || (minDur == 0.0 && abs(existing.startUnix - cand.startUnix) <= 1.0)
+    }
+
+    private static func shouldReplaceShadowSet(
+        existing: GymExerciseIntelligence.ExerciseSetSegment,
+        cand: GymExerciseIntelligence.ExerciseSetSegment,
+        authoritative: Bool
+    ) -> Bool {
+        if authoritative { return true }
+        if existing.exercise == .unknown && cand.exercise != .unknown { return true }
+        if existing.exercise != .unknown && cand.exercise == .unknown { return false }
+        let candPri = shadowSetSourcePriority(cand.source)
+        let exPri = shadowSetSourcePriority(existing.source)
+        if candPri != exPri { return candPri > exPri }
+        if cand.confidence > existing.confidence + 1e-6 { return true }
+        if cand.confidence < existing.confidence - 1e-6 { return false }
+        let candDur = max(0.0, cand.endUnix - cand.startUnix)
+        let exDur = max(0.0, existing.endUnix - existing.startUnix)
+        if candDur > exDur + 0.5 { return true }
+        if candDur < exDur - 0.5 { return false }
+        return true
+    }
+
+    /// Persists shadow-only gym exercise sets with exercise-aware dedup and authoritative correction support (`O(new)` memory).
     func persistShadowGymSets(
         source: String,
-        sets: [GymExerciseIntelligence.ExerciseSetSegment]
+        sets: [GymExerciseIntelligence.ExerciseSetSegment],
+        authoritative: Bool = false
     ) throws {
         guard !source.isEmpty, !sets.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
         let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
         let maxWin = Int64((sets.map(\.endUnix).max() ?? 0.0) + 60.0)
         try transaction {
-            let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC")
+            let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC")
             defer { sqlite3_finalize(exSt) }
             guard sqlite3_bind_text(exSt, 1, source, -1, transient) == SQLITE_OK,
                   sqlite3_bind_int64(exSt, 2, minWin) == SQLITE_OK,
@@ -2409,8 +2465,8 @@ final class HistoryDatabase {
                 merged.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 0)))
             }
             for cand in sets {
-                if let idx = merged.firstIndex(where: { abs($0.startUnix - cand.startUnix) <= 3.0 }) {
-                    if cand.repCount > merged[idx].repCount || (cand.repCount == merged[idx].repCount && cand.confidence >= merged[idx].confidence) {
+                if let idx = merged.firstIndex(where: { Self.shadowSetsMatch($0, cand) }) {
+                    if Self.shouldReplaceShadowSet(existing: merged[idx], cand: cand, authoritative: authoritative) {
                         merged[idx] = cand
                     }
                 } else {
@@ -2425,7 +2481,10 @@ final class HistoryDatabase {
                   sqlite3_step(del) == SQLITE_DONE else { throw failure() }
             let ins = try prepare("INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)")
             defer { sqlite3_finalize(ins) }
-            for row in merged.sorted(by: { $0.startUnix < $1.startUnix }) {
+            for row in merged.sorted(by: {
+                if $0.startUnix != $1.startUnix { return $0.startUnix < $1.startUnix }
+                return $0.exercise.rawValue < $1.exercise.rawValue
+            }) {
                 let encoded = try encoder.encode(row)
                 sqlite3_reset(ins); sqlite3_clear_bindings(ins)
                 guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
@@ -2445,7 +2504,7 @@ final class HistoryDatabase {
         guard !source.isEmpty else { return [] }
         let pageLimit = max(1, min(limit ?? 128, 256))
         let upper: Int64 = beforeStartUnix.map { Int64($0) - 1 } ?? Int64.max
-        let st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC LIMIT ?")
+        let st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?")
         defer { sqlite3_finalize(st) }
         guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
               sqlite3_bind_int64(st, 2, upper) == SQLITE_OK,

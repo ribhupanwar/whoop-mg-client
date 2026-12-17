@@ -8,9 +8,11 @@ plus explicit Unknown rejection, partial-rep rejection, and intra-set superset t
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+import json
 import math
+import sqlite3
 import statistics
 from typing import Sequence
 
@@ -1658,10 +1660,10 @@ def analyze_gym_session(
         else:
             split_clusters.append(cl)
 
+    active_clusters = [cl for cl in split_clusters if len(cl) >= min_reps_per_set]
     sets: list[ExerciseSetSegment] = []
-    for cl_idx, cl in enumerate(split_clusters):
-        if len(cl) < min_reps_per_set:
-            continue
+    owned_sess_times: list[list[float]] = []
+    for cl_idx, cl in enumerate(active_clusters):
         i0 = max(0, int(round((cl[0] - 1.0) * sample_rate_hz)))
         i1 = min(len(ax), int(round((cl[-1] + 0.5) * sample_rate_hz)))
         ex, conf = classify_exercise_window(
@@ -1711,23 +1713,63 @@ def analyze_gym_session(
             gz_dps[i0:i1] if gz_dps else None,
             sample_rate_hz=sample_rate_hz,
         )
-        t_lo = (i0 - w0_pad) / sample_rate_hz - 0.5
-        t_hi = (i1 - w0_pad) / sample_rate_hz + 0.5
-        cc_in = [t for t in cc_reps if t_lo <= t <= t_hi]
+        # Partition overlapping padding windows via half-open midpoint boundaries across adjacent sets
+        win_lo_s = (i0 / sample_rate_hz) - 0.5
+        win_hi_s = (i1 / sample_rate_hz) + 0.5
+        s_lo = max(win_lo_s, 0.5 * (active_clusters[cl_idx - 1][-1] + cl[0])) if cl_idx > 0 else win_lo_s
+        has_next = (cl_idx + 1) < len(active_clusters)
+        s_hi = min(win_hi_s, 0.5 * (cl[-1] + active_clusters[cl_idx + 1][0])) if has_next else win_hi_s
+        w0_s = w0_pad / sample_rate_hz
+        cc_in_sess = [
+            w0_s + t
+            for t in cc_reps
+            if (w0_s + t >= s_lo) and ((w0_s + t < s_hi) if has_next else (w0_s + t <= s_hi))
+        ]
         cc_evs_in = [
             RepEvent(
-                onset_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.onset_s), 3),
-                peak_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.peak_s), 3),
-                return_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.return_s), 3),
-                completion_s=round(start_unix + max(0.0, w0_pad / sample_rate_hz + ev.completion_s), 3),
+                onset_s=round(start_unix + max(0.0, w0_s + ev.onset_s), 3),
+                peak_s=round(start_unix + max(0.0, w0_s + ev.peak_s), 3),
+                return_s=round(start_unix + max(0.0, w0_s + ev.return_s), 3),
+                completion_s=round(start_unix + max(0.0, w0_s + ev.completion_s), 3),
                 rom=ev.rom,
                 confidence=ev.confidence,
             )
             for ev in cc_events
-            if t_lo <= ev.return_s <= t_hi
+            if (w0_s + ev.return_s >= s_lo)
+            and ((w0_s + ev.return_s < s_hi) if has_next else (w0_s + ev.return_s <= s_hi))
         ]
-        use_cc = len(cc_in) >= min_reps_per_set and abs(len(cc_in) - len(cl)) <= max(2, len(cl) // 2)
-        rep_cnt = len(cc_in) if use_cc else len(cl)
+        # Global one-to-one boundary jitter reconciliation against previous set (< 0.35s apart)
+        use_cc = len(cc_in_sess) >= min_reps_per_set and abs(len(cc_in_sess) - len(cl)) <= max(2, len(cl) // 2)
+        curr_times = list(cc_in_sess if use_cc else cl)
+        if sets and owned_sess_times[-1] and curr_times:
+            prev_cl = active_clusters[cl_idx - 1]
+            prev_times = owned_sess_times[-1]
+            while prev_times and curr_times and (curr_times[0] - prev_times[-1]) < 0.35:
+                prev_leaked = prev_times[-1] > prev_cl[-1] + 0.15 and len(prev_times) > len(prev_cl)
+                curr_leaked = curr_times[0] < cl[0] - 0.15 and len(curr_times) > len(cl)
+                drop_prev = prev_leaked or (
+                    not curr_leaked
+                    and abs(curr_times[0] - cl[0]) < abs(prev_times[-1] - prev_cl[-1])
+                )
+                if drop_prev and len(prev_times) > 1:
+                    prev_times.pop()
+                    prev_seg = sets[-1]
+                    n_prev = len(prev_times)
+                    sets[-1] = replace(
+                        prev_seg,
+                        rep_count=n_prev,
+                        observed_single_wrist_reps=n_prev,
+                        inferred_alternating_total_reps=(2 * n_prev if prev_seg.unilateral_alternating else None),
+                        rep_events=prev_seg.rep_events[:-1] if prev_seg.rep_events else (),
+                    )
+                elif len(curr_times) > 1:
+                    curr_times.pop(0)
+                    if use_cc and cc_evs_in:
+                        cc_evs_in.pop(0)
+                else:
+                    break
+        owned_sess_times.append(curr_times)
+        rep_cnt = len(curr_times)
         rej_cnt = max(partial_rejected if cl_idx == 0 else 0, cc_rej if use_cc else 0)
         is_alt = False
         if use_cc and len(cc_evs_in) >= 3 and (ex in _ROTATIONAL_EXERCISES or hier_fam == ExerciseFamily.ROTATIONAL_ISOLATION):
@@ -1771,3 +1813,214 @@ def analyze_gym_session(
             rests.append(RestSegment(start_unix=sets[i - 1].end_unix, end_unix=sets[i].start_unix, duration_seconds=dur))
 
     return GymWorkoutSummary(sets=sets, rests=rests, total_reps=sum(s.rep_count for s in sets))
+
+
+def _shadow_source_priority(source: str) -> int:
+    low = source.lower()
+    if "r21" in low:
+        return 2
+    if "r22" in low:
+        return 1
+    return 0
+
+
+def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -> bool:
+    if abs(existing.start_unix - cand.start_unix) > 3.0:
+        return False
+    if existing.exercise == cand.exercise:
+        return True
+    if existing.exercise != ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN:
+        return False
+    overlap = min(existing.end_unix, cand.end_unix) - max(existing.start_unix, cand.start_unix)
+    min_dur = min(max(0.0, existing.end_unix - existing.start_unix), max(0.0, cand.end_unix - cand.start_unix))
+    return (min_dur > 0.0 and overlap >= 0.5 * min_dur) or (min_dur == 0.0 and abs(existing.start_unix - cand.start_unix) <= 1.0)
+
+
+def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSegment, authoritative: bool) -> bool:
+    if authoritative:
+        return True
+    if existing.exercise == ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN:
+        return True
+    if existing.exercise != ExerciseKind.UNKNOWN and cand.exercise == ExerciseKind.UNKNOWN:
+        return False
+    cand_pri = _shadow_source_priority(cand.source)
+    ex_pri = _shadow_source_priority(existing.source)
+    if cand_pri != ex_pri:
+        return cand_pri > ex_pri
+    if cand.confidence > existing.confidence + 1e-6:
+        return True
+    if cand.confidence < existing.confidence - 1e-6:
+        return False
+    cand_dur = max(0.0, cand.end_unix - cand.start_unix)
+    ex_dur = max(0.0, existing.end_unix - existing.start_unix)
+    if cand_dur > ex_dur + 0.5:
+        return True
+    if cand_dur < ex_dur - 0.5:
+        return False
+    return True
+
+
+def merge_shadow_gym_sets(
+    existing: Sequence[ExerciseSetSegment],
+    candidates: Sequence[ExerciseSetSegment],
+    *,
+    authoritative: bool = False,
+) -> list[ExerciseSetSegment]:
+    """Merge incoming shadow gym sets into stored rows without discarding lower-count corrections or distinct adjacent exercises."""
+    merged = list(existing)
+    for cand in candidates:
+        match_idx = next((idx for idx, row in enumerate(merged) if _shadow_sets_match(row, cand)), None)
+        if match_idx is None:
+            merged.append(cand)
+        elif _should_replace_shadow_set(merged[match_idx], cand, authoritative):
+            merged[match_idx] = cand
+    merged.sort(key=lambda r: (r.start_unix, r.exercise.value))
+    return merged
+
+
+def _encode_shadow_set_payload(seg: ExerciseSetSegment) -> bytes:
+    payload = {
+        "startUnix": seg.start_unix,
+        "endUnix": seg.end_unix,
+        "exercise": seg.exercise.value,
+        "repCount": seg.rep_count,
+        "confidence": seg.confidence,
+        "source": seg.source,
+        "partialRepsRejected": seg.partial_reps_rejected,
+        "shadow70DExercise": seg.shadow_70d_exercise.value if seg.shadow_70d_exercise else None,
+        "shadow70DConfidence": seg.shadow_70d_confidence,
+        "shadowCanonicalExercise": seg.shadow_canonical_exercise.value if seg.shadow_canonical_exercise else None,
+        "shadowCanonicalConfidence": seg.shadow_canonical_confidence,
+        "shadowFamily": seg.shadow_family.value if seg.shadow_family else None,
+        "shadowHierarchicalExercise": seg.shadow_hierarchical_exercise.value if seg.shadow_hierarchical_exercise else None,
+        "shadowHierarchicalConfidence": seg.shadow_hierarchical_confidence,
+        "unilateralAlternating": seg.unilateral_alternating,
+        "observedSingleWristReps": seg.observed_single_wrist_reps,
+        "inferredAlternatingTotalReps": seg.inferred_alternating_total_reps,
+        "repEvents": [
+            {
+                "onsetS": ev.onset_s,
+                "peakS": ev.peak_s,
+                "returnS": ev.return_s,
+                "completionS": ev.completion_s,
+                "rom": ev.rom,
+                "confidence": ev.confidence,
+            }
+            for ev in seg.rep_events
+        ],
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def _decode_shadow_set_payload(blob: bytes | str) -> ExerciseSetSegment:
+    raw = json.loads(blob.decode("utf-8") if isinstance(blob, (bytes, bytearray)) else blob)
+    return ExerciseSetSegment(
+        start_unix=float(raw["startUnix"]),
+        end_unix=float(raw["endUnix"]),
+        exercise=ExerciseKind(raw["exercise"]),
+        rep_count=int(raw["repCount"]),
+        confidence=float(raw["confidence"]),
+        source=str(raw["source"]),
+        partial_reps_rejected=int(raw.get("partialRepsRejected", 0)),
+        shadow_70d_exercise=ExerciseKind(raw["shadow70DExercise"]) if raw.get("shadow70DExercise") else None,
+        shadow_70d_confidence=raw.get("shadow70DConfidence"),
+        shadow_canonical_exercise=ExerciseKind(raw["shadowCanonicalExercise"]) if raw.get("shadowCanonicalExercise") else None,
+        shadow_canonical_confidence=raw.get("shadowCanonicalConfidence"),
+        shadow_family=ExerciseFamily(raw["shadowFamily"]) if raw.get("shadowFamily") else None,
+        shadow_hierarchical_exercise=ExerciseKind(raw["shadowHierarchicalExercise"]) if raw.get("shadowHierarchicalExercise") else None,
+        shadow_hierarchical_confidence=raw.get("shadowHierarchicalConfidence"),
+        unilateral_alternating=bool(raw.get("unilateralAlternating", False)),
+        observed_single_wrist_reps=int(raw.get("observedSingleWristReps", raw["repCount"])),
+        inferred_alternating_total_reps=raw.get("inferredAlternatingTotalReps"),
+        rep_events=tuple(
+            RepEvent(
+                onset_s=float(ev["onsetS"]),
+                peak_s=float(ev["peakS"]),
+                return_s=float(ev["returnS"]),
+                completion_s=float(ev["completionS"]),
+                rom=float(ev["rom"]),
+                confidence=float(ev["confidence"]),
+            )
+            for ev in raw.get("repEvents", ())
+        ),
+    )
+
+
+def ensure_shadow_gym_set_table(conn: sqlite3.Connection) -> None:
+    """Create or safely migrate SQLite shadow_gym_set table to key by (source, start_unix, exercise)."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'").fetchone()
+    if row is None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS shadow_gym_set ("
+            "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+            "PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID"
+        )
+        return
+    ddl = (row[0] or "").lower().replace(" ", "")
+    if "primarykey(source,start_unix,exercise)" not in ddl:
+        conn.execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
+        conn.execute(
+            "CREATE TABLE shadow_gym_set ("
+            "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+            "PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload) "
+            "SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy"
+        )
+        conn.execute("DROP TABLE shadow_gym_set_legacy")
+
+
+def persist_shadow_gym_sets(
+    conn: sqlite3.Connection,
+    source: str,
+    sets: Sequence[ExerciseSetSegment],
+    *,
+    authoritative: bool = False,
+) -> None:
+    """Persist shadow gym sets transactionally in parity with HistoryDatabase.persistShadowGymSets."""
+    if not source or not sets:
+        return
+    ensure_shadow_gym_set_table(conn)
+    min_win = int(max(0.0, min(s.start_unix for s in sets) - 60.0))
+    max_win = int(max(s.end_unix for s in sets) + 60.0)
+    with conn:
+        rows = conn.execute(
+            "SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC",
+            (source, min_win, max_win),
+        ).fetchall()
+        existing = [_decode_shadow_set_payload(r[0]) for r in rows]
+        merged = merge_shadow_gym_sets(existing, sets, authoritative=authoritative)
+        conn.execute(
+            "DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?",
+            (source, min_win, max_win),
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+            [
+                (source, int(round(row.start_unix)), row.exercise.value, _encode_shadow_set_payload(row))
+                for row in merged
+            ],
+        )
+
+
+def query_shadow_gym_sets(
+    conn: sqlite3.Connection,
+    source: str,
+    *,
+    limit: int = 128,
+    before_start_unix: int | None = None,
+) -> list[ExerciseSetSegment]:
+    """Query persisted shadow gym sets ascending by start time (Swift parity helper)."""
+    if not source:
+        return []
+    ensure_shadow_gym_set_table(conn)
+    page_limit = max(1, min(limit, 256))
+    upper = (before_start_unix - 1) if before_start_unix is not None else (2**63 - 1)
+    rows = conn.execute(
+        "SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?",
+        (source, upper, page_limit),
+    ).fetchall()
+    out = [_decode_shadow_set_payload(r[0]) for r in rows]
+    out.reverse()
+    return out

@@ -57,3 +57,25 @@ Both `45s` and `90s` tripled daytime false positives (`1 -> 4`), so `_refine_bou
   - `DSADS (p7-8)`: `31/32 (96.9%)`, gated `24/24`, `unk_rej=36/36 (100.0%)`
   - `All 11 Real Continuous`: `11/11 (100.0%)`, `start=166.8s`, `end=190.5s`, `lat=91.1s`, `Real Sleep FP=0`, `Dec 11 Day FP=1`, `Dec 12-13 Holdout det=9`
 - **Synthetic 12-Exercise Perturbed Benchmark**: `36/36 (100.0%)`, `RepMAE=0.83`, `±1=36/36 (100.0%)`.
+
+## 6. PR #658 (Commit `47f307d9`) Checkpoints 25-26 Resolution
+
+### CP25 — Global One-to-One Rep Ownership Across Adjacent Supersets
+- **Reproduced Before Fix (`72ca6cad`)**:
+  - Case A (`[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]`): `2` sets, `total_reps=8` (`[[1.0, 2.0, 3.0, 4.0], [3.0, 4.0, 5.0, 6.0]]`).
+  - Case B (`[1.0, 2.5, 4.0, 5.0, 6.0, 7.0]`): `2` sets, `total_reps=8` (`[[1.0, 2.5, 4.0, 5.0], [4.0, 5.0, 6.0, 7.0]]`).
+- **Fix (`whoop/gym_exercise_intelligence.py`, `ios/Strap/Analysis/GymExerciseIntelligence.swift`)**:
+  - Partition adjacent clusters in session time via half-open midpoint intervals `[s_lo, s_hi)` while keeping full padded windows (`w0_pad:w1_pad`) for inference context.
+  - Added `< 0.35s` cross-boundary jitter deduplication attributing boundary events one-to-one to the owning cluster (`analyze_gym_session`, `analyzeSession`, and `partitionAdjacentSetRepTimestamps`).
+- **Post-Fix Verification**: Case A `total_reps=6` (`[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]`), Case B `total_reps=6` (`[[1.0, 2.5, 4.0], [5.0, 6.0, 7.0]]`), and `[1,2,3,3.45]` vs `[3.52,5,6]` jitter reconciles to `[3, 3] = 6` reps with minimum inter-set separation `>= 0.35s`.
+
+### CP26 — Shadow Gym-Set Persistence Downward Corrections & Distinct Exercise Preservation
+- **Root Causes in `HistoryDatabase.persistShadowGymSets`**:
+  1. `PRIMARY KEY(source, start_unix)` collided in SQLite whenever distinct exercises shared the same rounded second.
+  2. Matching used `abs(startUnix - cand.startUnix) <= 3.0` without checking exercise identity/overlap, conflating adjacent distinct superset sets (e.g., `benchPress @ 0..2` vs `squat @ 3..6`).
+  3. Replacement preferred `cand.repCount > existing.repCount`, blocking higher-confidence, higher-provenance (`r21 > r22`), or explicit authoritative downward corrections.
+- **Fix (`ios/Strap/Band/HistoryDatabase.swift`, parity helpers in `whoop/gym_exercise_intelligence.py`)**:
+  - Non-destructively migrate `shadow_gym_set` to `PRIMARY KEY(source, start_unix, exercise)` while preserving existing rows.
+  - Match only same-exercise sets within `<= 3.0s` (or `.unknown` <-> known with `>= 50%` temporal overlap), keeping distinct neighboring exercises separate.
+  - Rank replacements via `authoritative == true` > `.unknown -> known` upgrade > source provenance (`r21 > r22`) > higher confidence (`> +1e-6`) > wider window duration (`> +0.5s`), allowing downward corrections while rejecting shorter/lower-confidence fragments and maintaining replay idempotence.
+- **Post-CP25/26 Regression Suite**: `1,835` Python unit tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py` passed (`16` protected regression tests), 9 Swift files `brace_delta=0`, and all real benchmarks preserved (`MM-Fit 97.7%`, `RecoFit F1-4 MAE 0.73` / `All-5 0.82`, `uLift MAE 0.83`, `tracemalloc peak 4.30MB`).

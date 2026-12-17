@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Strap
 
@@ -384,5 +385,88 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         }
         let offSquat = GymExerciseIntelligence.detectRepEvents(ax: axO, ay: ayO, az: azO, sampleRateHz: hzS, exerciseHint: .squat)
         XCTAssertGreaterThanOrEqual(offSquat.count, 4)
+    }
+
+    func testAdjacentSupersetOneToOneRepOwnershipAndAuthoritativePersistence() throws {
+        // CP25: Half-open midpoint partitioning and <0.35s cross-boundary jitter reconciliation
+        let caseA = GymExerciseIntelligence.partitionAdjacentSetRepTimestamps(
+            clusters: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            perSetDetectedTimes: [[1.0, 2.0, 3.0, 4.0], [3.0, 4.0, 5.0, 6.0]]
+        )
+        XCTAssertEqual(caseA, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+
+        let caseB = GymExerciseIntelligence.partitionAdjacentSetRepTimestamps(
+            clusters: [[1.0, 2.5, 4.0], [5.0, 6.0, 7.0]],
+            perSetDetectedTimes: [[1.0, 2.5, 4.0, 5.0], [4.0, 5.0, 6.0, 7.0]]
+        )
+        XCTAssertEqual(caseB, [[1.0, 2.5, 4.0], [5.0, 6.0, 7.0]])
+
+        let jitter = GymExerciseIntelligence.partitionAdjacentSetRepTimestamps(
+            clusters: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            perSetDetectedTimes: [[1.0, 2.0, 3.0, 3.45], [3.52, 5.0, 6.0]]
+        )
+        XCTAssertEqual(jitter.map(\.count), [3, 3])
+        let flattened = jitter.flatMap { $0 }
+        for i in 1..<flattened.count {
+            XCTAssertGreaterThanOrEqual(flattened[i] - flattened[i - 1], 0.35)
+        }
+
+        // CP26: Native SQLite legacy migration, distinct adjacent/same-start exercises, downward corrections, and idempotence
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("cp26.sqlite")
+
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &rawDB), SQLITE_OK)
+        let createLegacySQL = """
+            CREATE TABLE shadow_gym_set (
+                source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL,
+                PRIMARY KEY(source, start_unix)
+            ) WITHOUT ROWID;
+            """
+        XCTAssertEqual(sqlite3_exec(rawDB, createLegacySQL, nil, nil, nil), SQLITE_OK)
+        let legacyJSON = #"{"startUnix":500,"endUnix":520,"exercise":"bench_press","repCount":7,"confidence":0.88,"source":"r21_primary_100hz"}"#
+        let insertSQL = "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES ('dev1', 500, 'bench_press', CAST('\(legacyJSON)' AS BLOB));"
+        XCTAssertEqual(sqlite3_exec(rawDB, insertSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        let db = try HistoryDatabase(url: dbURL)
+        let migrated = try db.queryShadowGymSets(source: "dev1")
+        XCTAssertEqual(migrated.count, 1)
+        XCTAssertEqual(migrated[0].repCount, 7)
+
+        let sBench0 = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 4, confidence: 0.90, source: "r21_primary_100hz")
+        let sSquat3 = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 3, endUnix: 6, exercise: .squat, repCount: 4, confidence: 0.90, source: "r21_primary_100hz")
+        let sameA = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 1000, endUnix: 1015, exercise: .benchPress, repCount: 6, confidence: 0.91, source: "r21_primary_100hz")
+        let sameB = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 1000, endUnix: 1015, exercise: .squat, repCount: 5, confidence: 0.89, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "dev1", sets: [sBench0, sSquat3, sameA, sameB])
+        XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").count, 5)
+
+        // Higher-confidence downward correction replaces inflated count
+        let benchDown = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 3, confidence: 0.99, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "dev1", sets: [benchDown])
+        XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").first(where: { $0.startUnix == 0 })?.repCount, 3)
+
+        // Higher-provenance downward correction & authoritative replacement
+        let r22Noisy = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 2000, endUnix: 2020, exercise: .shoulderPress, repCount: 6, confidence: 0.95, source: "r22_tag6_fallback")
+        let r21Clean = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 2000, endUnix: 2020, exercise: .shoulderPress, repCount: 4, confidence: 0.85, source: "r21_primary_100hz")
+        let r22Replay = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 2000, endUnix: 2020, exercise: .shoulderPress, repCount: 7, confidence: 0.99, source: "r22_tag6_fallback")
+        let lowConf = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 2000, endUnix: 2020, exercise: .shoulderPress, repCount: 9, confidence: 0.55, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "dev1", sets: [r22Noisy])
+        try db.persistShadowGymSets(source: "dev1", sets: [r21Clean])
+        try db.persistShadowGymSets(source: "dev1", sets: [r22Replay])
+        try db.persistShadowGymSets(source: "dev1", sets: [lowConf])
+        XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").first(where: { $0.startUnix == 2000 })?.repCount, 4)
+
+        let authFix = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 2000, endUnix: 2020, exercise: .shoulderPress, repCount: 3, confidence: 0.70, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "dev1", sets: [authFix], authoritative: true)
+        try db.persistShadowGymSets(source: "dev1", sets: [authFix], authoritative: true)
+        XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").first(where: { $0.startUnix == 2000 })?.repCount, 3)
+
+        // Upward higher-confidence update on migrated row remains intact
+        let benchUp = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 500, endUnix: 522, exercise: .benchPress, repCount: 8, confidence: 0.94, source: "r21_primary_100hz")
+        try db.persistShadowGymSets(source: "dev1", sets: [benchUp])
+        XCTAssertEqual(try db.queryShadowGymSets(source: "dev1").first(where: { $0.startUnix == 500 })?.repCount, 8)
     }
 }
