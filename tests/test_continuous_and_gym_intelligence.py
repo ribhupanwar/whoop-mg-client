@@ -1039,6 +1039,64 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(resolve_user_corrected_activity(s_shifted, v2_recs, v1_legacy, known_sessions=[s_shifted]), "cycling")
         self.assertEqual(v1_legacy["band-1000"], "cycling")
 
+    def test_cp84_to_cp96_gap_isolation_lower_bound_and_tie_determinism(self) -> None:
+        from unittest.mock import patch
+        import whoop.continuous_activity_intelligence as cai
+
+        def _row(t: int) -> V18Sample:
+            return _v18(100_000 + t, hr=110, dyn=0.10, steps=0, gait=0, spectral_bin=123)
+
+        # 1. CP84/CP95: Four 120s blocks separated by 300s gaps must produce 4 independent sessions with 0 bridging
+        rows_4x120 = [_row(t) for i in range(4) for t in range(i * 420, i * 420 + 120)]
+        imu_4x120 = [R21SecondSummary(r.unix, 0.10, 20.0) for r in rows_4x120]
+        res_4 = detect_continuous_workouts(rows_4x120, imu_4x120)
+        self.assertEqual(len(res_4), 4)
+        self.assertEqual(
+            [(s.start_unix - 100_000, s.end_unix - 100_000) for s in res_4],
+            [(0, 119), (420, 539), (840, 959), (1260, 1379)],
+        )
+        self.assertTrue(all(s.paused_seconds == 0 for s in res_4))
+
+        # 2. CP85: Sub-threshold 30s and 60s worn blocks separated by 300s or 3600s gaps must never bridge
+        for blk in (30, 60):
+            for gap in (300, 3600):
+                rows_short = [_row(t) for i in range(4) for t in range(i * (blk + gap), i * (blk + gap) + blk)]
+                imu_short = [R21SecondSummary(r.unix, 0.10, 20.0) for r in rows_short]
+                self.assertEqual(detect_continuous_workouts(rows_short, imu_short), [])
+
+        # 3. Configurable max_pause_s < win_s (30s): 15s gap with max_pause_s=10s must not bridge across window
+        rows_subwin = [_row(t) for t in range(125)] + [_row(t) for t in range(140, 270)]
+        imu_subwin = [R21SecondSummary(r.unix, 0.10, 20.0) for r in rows_subwin]
+        res_subwin = detect_continuous_workouts(rows_subwin, imu_subwin, max_pause_s=10)
+        self.assertEqual(len(res_subwin), 2)
+        self.assertLess(res_subwin[0].end_unix, res_subwin[1].start_unix)
+
+        # 4. CP88: Omitted boundary timestamps across stable sport transition yield zero overlap
+        for missing in ([], [194], [195], [196], list(range(195, 200)), list(range(195, 210))):
+            miss_set = set(missing)
+            rows_b = [
+                _v18(100_000 + t, hr=110, dyn=(0.17 if t >= 180 else 0.10), steps=(2 * (t - 180) if t >= 180 else 0), gait=0, spectral_bin=123)
+                for t in range(480)
+                if t not in miss_set
+            ]
+            imu_b = [R21SecondSummary(r.unix, 0.17 if r.unix >= 100_180 else 0.10, 50.0 if r.unix >= 100_180 else 20.0) for r in rows_b]
+            out_b = detect_continuous_workouts(rows_b, imu_b)
+            self.assertEqual(len(out_b), 2, f"missing={missing}")
+            self.assertLess(out_b[0].end_unix, out_b[1].start_unix, f"overlap for missing={missing}")
+
+        # 5. CP87: Equal-count equal-confidence sport tie resolves deterministically
+        tie_rows = [_row(t) for t in range(465)]
+        def _tie_score(w, *args):
+            i = (w[0].unix - 100_000) // 15
+            k = SportKind.ELLIPTICAL if ((i % 2 == 1 and i != 29) or i == 2) else SportKind.INDOOR_CYCLING
+            return (k, 0.95, MotionSourceProvenance.R21_PRIMARY, 110.0, 0.10, 0, None)
+        with patch.object(cai, "_score_window", side_effect=_tie_score):
+            tie_a = detect_continuous_workouts(tie_rows)
+            tie_b = detect_continuous_workouts(tie_rows)
+        self.assertEqual(len(tie_a), 1)
+        self.assertEqual(tie_a, tie_b)
+        self.assertEqual(tie_a[0].sport, SportKind.INDOOR_CYCLING)
+
 
 if __name__ == "__main__":
     unittest.main()

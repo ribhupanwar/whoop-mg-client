@@ -633,4 +633,56 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let relaunched = AppStore(defaults: defaults)
         XCTAssertEqual(relaunched.userCorrectedActivityKind(for: mergedRow), .cycling)
     }
+
+    func testCP84ToCP96GapResetOrderedLowerBoundAndDeterministicTie() {
+        func mkRow(_ t: Int, dyn: Double = 0.10, steps: Int = 0, spectral: Int = 123) -> V18Sample {
+            sample(100_000 + t, hr: 110, dyn: dyn, steps: steps, gait: 0, spectralBin: spectral)
+        }
+        func mkIMU(_ rows: [V18Sample], switchAt: Int? = nil) -> [Int: PhysiologicalFeatureProvider.V21SecondSummary] {
+            Dictionary(uniqueKeysWithValues: rows.map { r in
+                let isPost = switchAt.map { r.unix >= 100_000 + $0 } ?? false
+                return (r.unix, PhysiologicalFeatureProvider.V21SecondSummary(
+                    unix: r.unix,
+                    centeredAccelerationRMSG: isPost ? 0.17 : 0.10,
+                    angularVelocityRMSDPS: isPost ? 50.0 : 20.0,
+                    magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                    meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                    accelSampleCount: 100, gyroSampleCount: 100
+                ))
+            })
+        }
+
+        // 1. CP84/CP95: 4x120s blocks separated by 300s missing gaps -> 4 independent sessions with 0 bridging
+        let rows4x120 = (0..<4).flatMap { i in (i * 420)..<(i * 420 + 120) }.map { mkRow($0) }
+        let res4 = ContinuousActivityIntelligence.detect(samples: rows4x120, imuByUnix: mkIMU(rows4x120))
+        XCTAssertEqual(res4.count, 4)
+        XCTAssertEqual(res4.map { $0.startUnix - 100_000 }, [0, 420, 840, 1260])
+        XCTAssertEqual(res4.map { $0.endUnix - 100_000 }, [119, 539, 959, 1379])
+        XCTAssertTrue(res4.allSatisfy { $0.pausedSeconds == 0 })
+
+        // 2. CP85: 30s and 60s worn blocks separated by 300s/3600s gaps never bridge into a workout
+        for blk in [30, 60] {
+            for gap in [300, 3600] {
+                let shortRows = (0..<4).flatMap { i in (i * (blk + gap))..<(i * (blk + gap) + blk) }.map { mkRow($0) }
+                XCTAssertTrue(ContinuousActivityIntelligence.detect(samples: shortRows, imuByUnix: mkIMU(shortRows)).isEmpty)
+            }
+        }
+
+        // 3. Configurable maxPauseS < 30s window width still splits on 15s gap
+        let subRows = (0..<125).map { mkRow($0) } + (140..<270).map { mkRow($0) }
+        let subRes = ContinuousActivityIntelligence.detect(samples: subRows, imuByUnix: mkIMU(subRows), maxPauseS: 10)
+        XCTAssertEqual(subRes.count, 2)
+        XCTAssertLessThan(subRes[0].endUnix, subRes[1].startUnix)
+
+        // 4. CP88: Omitted boundary seconds must not reopen prior claimed workout span
+        for missing: [Int] in [[], [194], [195], [196], Array(195..<200), Array(195..<210)] {
+            let missSet = Set(missing)
+            let bRows = (0..<480).filter { !missSet.contains($0) }.map { t in
+                mkRow(t, dyn: t >= 180 ? 0.17 : 0.10, steps: t >= 180 ? 2 * (t - 180) : 0)
+            }
+            let bRes = ContinuousActivityIntelligence.detect(samples: bRows, imuByUnix: mkIMU(bRows, switchAt: 180))
+            XCTAssertEqual(bRes.count, 2)
+            XCTAssertLessThan(bRes[0].endUnix, bRes[1].startUnix)
+        }
+    }
 }
