@@ -578,3 +578,41 @@ Reproducer for CP74–75: `tools/research/firmware_activity_input_cp74.py` commi
 The public product explanation confirms use of workout history/context and personal cardiac response. Prior studies and CP13/CP37 already describe labeling and corrections. This audit distinguishes the actual current local detector input from the user-label correction store. At inspected main: `ContinuousActivityIntelligence.detect` signature (282–289) accepts biometric samples, R21 summaries, R22 summaries and resting HR; it has an internal trailing HR baseline but no explicit user-corrected activity-history context. `AppStore.swift` blob c7fe5897c713e053ce8a7e9148f883e53739f4ee, lines 382–388 contains stored correction session key, times, kind and update time. This is useful local metadata but not evidence the detector consumes manual labels as a classification prior. No context weight, timing bins, current vendor behavior or new accuracy claims inferred.
 
 Recommended independent research stage after CP68–75 source integrity: pass only validated, previous user-confirmed/independently annotated labels through a separate bounded context feature path and keep sensor-only scores available for auditing; exclude future corrections, duplicate/replayed labels, held-out-session records, external uncertain labels and deletion tombstones. Context alone must never create a workout or promote a physiologically/motion-unsupported sport. Compare sensor-only vs context-assisted shadow inference on chronological unseen workouts with explicit generic/unknown rejection, walking/running/cycling/elliptical false positives and no historical or physiological changes. Do not train or deploy on the owner's unqualified final WHOOP labels. No model trained here; this is the concrete local adoption direction. Original WHOOP exact cloud input selection and automatic acceptance are still unknown. All protected algorithms and existing shadow gates untouched.
+
+
+## CP77–79 — wear-qualified sensor fusion and causal HR context: executed local STRAP counterexamples (2026-12-17)
+
+Continues CP74–76 and addresses the previously documented public signals (paired HR/motion, individual HR response, historical context) without claiming to have recovered the original vendor model or its cloud feature selection. CP68 treats elapsed-time step-rate errors, CP69 valid-but-sparse motion selection, and CP74 optical/opaque R22 admission; new target is *whether sensor values used together actually belong to worn seconds*, including earlier baseline context. Checked previous ledger and targeted default-branch source/report searches; no identical off-wrist fusion fixture found in the inspected scope. No live tunnel, vendor traffic, data/model extraction, new datasets, or protected algorithm edits.
+
+Python executed against exact fetched main source of `whoop/continuous_activity_intelligence.py` blob c4907ebaee2eac5fbdadcf2119abca75a29581b7, `whoop/records.py` blob 1174cdc70f6167d472295e5088cb43f2fb4101a4 and `whoop/firmware_telemetry.py` blob f51d941e0860970afdbbd851bbcdbd115df3e94d (same source as CP68, not a different baseline). Cross-checked analogous current Swift source `ContinuousActivityIntelligence.swift` blob da589bd63f3b12993b937a7e8ac854bfd22a4053 and `PhysiologicalFeatureProvider.swift` blob 0b51df54cebc457a5227f28e6850127101551743. Reproducer `tools/research/firmware_wear_fusion_cp77.py` commit 4b3754dc648f74a9058a026b5d640325370e085d; run with PYTHONPATH pointing to the pinned checkout. All inputs are deliberately synthetic, not real wearer readings, activity accuracy measurements, or validation of the current wearing inference itself.
+
+### CP77 — wear gate is not wear-qualified HR fusion
+
+Python score-window lines 130–171 checks at least half of rows meet its existing wearing property but then aggregates all in-range HR, motion, gait, step and spectral values. Swift lines 127–177 has the analogous admission followed by aggregates across all rows. In contrast, Swift `queryActivity` lines 1045 and 1062 explicitly qualifies wearer/in-range HR and reports exact paired IMU-second count. These are different paths.
+
+Executed 30-second fixture: 15 rows meet current wearing property (HR 70, dynamic acceleration 0.10 g); 15 intentionally non-wearing rows (cold temperature, near-zero motion, synthetic in-range HR 180) fail that exact property. The original window scorer admits the mix, reports HR 125 and labels outdoor cycling at 0.99. A wear-qualified window ablation reports HR 70, indoor cycling at 0.60. The latter is not a known correct real-activity label; the counterexample establishes contaminated HR, changed class and inflated confidence. Wear classification is a separate uncertainty and unchanged; do not modify physiological algorithms based on fabricated inputs.
+
+### CP78 — motion entirely from non-wear seconds can produce a ten-minute workout
+
+Python lines 133–143 and Swift lines 134–143 align R21 by timestamp to *all* V18 rows surviving the window gate, not just wearer-qualified rows. Executed 600-second synthetic timeline: 450 wearer-qualified seconds (HR 110, dynamic acceleration 0.01 g) and 150 deliberately non-wearing seconds (HR 0, motion 0.20 g). All 150 R21 summaries occur ONLY on the non-wearing seconds; motion RMS 0.10 g and gyro RMS 20 deg/s. No R21 exists on any worn second.
+
+| Case | Actual Python detector output |
+|---|---|
+| Existing full timeline and non-wear R21 | 1 strength_training session, confidence 0.99, R21-primary, start 100003/end 100599 |
+| Identical V18 timeline without those R21 summaries | 0 sessions |
+| Identical V18 timeline with research-only wore-row window admission | 0 sessions |
+
+The in-process ablation filters the feature-scoring window, preserving the outer timeline; it is not a complete fix for sample gaps, steps, baseline, sparse coverage or session boundaries. Strength sublabels are shadow-only; no user-visible erroneous production workout was observed. Proposed invariant: a motion-source confidence rank must reflect actual qualified/coincident worn evidence, not merely presence of timestamp-aligned sensor rows. Do not require that R21 and R18 have identical motion units, and preserve missingness.
+
+### CP79 — non-wear historical HR alone can change cycling detection and sport family
+
+Python detection-loop lines 328–330 uses the preceding 3–15 min numeric-range HR median, then clamps it relative to configured resting HR; no wear filter. Swift lines 314–316 is analogous. The existing lazy baseline speed/parity optimization was previously validated, but it does not establish wear eligibility.
+
+Executed 900-second past context followed by identical, qualified synthetic cycling telemetry (HR 100, dynamic acceleration and R21 RMS 0.10 g, gyro 20 deg/s, no steps). Alternative past context is either worn HR 62 or HR 200 on explicitly non-wearing cold/quiet records. The latter does NOT change any workout sample or its R21 coverage. Actual full detector results:
+
+| Identical workout duration | Eligible worn history | Non-wear history | Non-wear history + isolated wear-qualified baseline |
+|---|---|---|---|
+| 240 s | indoor_cycling 0.99 | no emitted session | indoor_cycling 0.99 |
+| 300 s | indoor_cycling 0.99 | strength_training 0.78 | indoor_cycling 0.99 |
+
+A single-line eligibility ablation runs in an isolated module with the same algorithm; no modification to checked-in production code. Resting HR/HRV calculation and physiological baselines are not changed. The effect concerns only the continuous activity detector's existing contextual HR baseline. Before adding a historical exercise preference/context model from CP76, first qualify the current HR-history input, instantaneous pairing, and motion provenance, so false observations are not learned as preferences. Test off-wrist, sensor gaps, signed/unknown motion-source evidence, legitimate worn high HR and actual device captures. No production mutation or native Swift runtime test; no claim of new vendor firmware or cloud architecture evidence.
