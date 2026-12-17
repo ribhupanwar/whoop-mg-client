@@ -328,7 +328,7 @@ struct HomeView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Save") {
                             if let id = editingDetectedID {
-                                if let session = store.activities.detectedActivities(on: selectedDayKey).first(where: { "band-\($0.startUnix)" == id }) {
+                                if let session = store.detectedActivities(on: selectedDayKey).first(where: { "band-\($0.startUnix)" == id }) {
                                     store.setUserCorrectedActivity(session, kind: correctedKind)
                                 } else {
                                     var map = UserDefaults.standard.dictionary(forKey: AppStore.detectedLabelOverrideKey) as? [String: String] ?? [:]
