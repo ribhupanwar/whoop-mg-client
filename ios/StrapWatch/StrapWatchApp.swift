@@ -120,22 +120,29 @@ struct WatchRunView: View {
         }
         let retryUpload: Bool
         if case .failed = workout.stravaState { retryUpload = true } else { retryUpload = false }
-        return WatchStartPage(
+        return TimelineView(.periodic(from: .now, by: 5)) { context in
+            let gps = WatchGPSReadiness.evaluate(fix: workout.signalFix, now: context.date)
+            WatchStartPage(
             presentation: WatchStartPresentation(
                 retrySave: workout.run != nil, busy: workout.busy,
                 batteryMode: workout.batteryPolicy.mode, route: routeText, spokenRoute: spokenRoute,
                 status: workout.status, summary: summary,
-                uploadStatus: workout.stravaState.label, retryUpload: retryUpload),
+                uploadStatus: workout.stravaState.label, retryUpload: retryUpload,
+                gpsLabel: workout.gpsIssue ?? (workout.preparingGPS ? "Searching GPS" : gps.label),
+                gpsReady: workout.gpsIssue == nil && gps == .locked,
+                preparingGPS: workout.preparingGPS),
             startOrRetry: { if workout.run != nil { workout.deliver() } else { workout.start() } },
             retryUpload: { workout.retryStravaUpload() },
-            routePreview: { navigationPage(nil) }, coaching: { coachingSettings })
+            routePreview: { navigationPage(nil) }, coaching: { coachingSettings },
+            prepareGPS: { workout.prepareGPS() })
+        }
     }
 
     private var coachingSettings: some View {
         Form {
             Section("AirPods & Audio") {
                 Text(workout.airPodsConnected ? "AirPods / BT Audio Connected" : "Watch Speaker (pair AirPods)")
-                    .font(.caption).foregroundStyle(workout.airPodsConnected ? WatchStyle.positive : WatchStyle.secondary)
+                    .font(WatchTypography.caption).foregroundStyle(workout.airPodsConnected ? WatchStyle.positive : WatchStyle.secondary)
                 Toggle("Quiet Mode (Haptics Only)", isOn: $quietMode)
                 Toggle("Splits", isOn: $speakSplits)
                 Picker("Split Freq", selection: $splitFrequencyRaw) {
@@ -185,14 +192,14 @@ struct WatchRunView: View {
             }
             Section("Strava Direct Upload") {
                 NavigationLink("Strava OAuth") { stravaSettings }
-                Text(workout.stravaState.label).font(.caption2).foregroundStyle(.secondary)
+                Text(workout.stravaState.label).font(WatchTypography.caption).foregroundStyle(.secondary)
             }
             Section("Sensor Provenance") {
-                Text("GPS: \(workout.provenance.gpsSource)").font(.caption2)
-                Text("HR: \(workout.provenance.heartRateSource)").font(.caption2)
-                Text("Cadence: \(workout.provenance.cadenceSource)").font(.caption2)
+                Text("GPS: \(workout.provenance.gpsSource)").font(WatchTypography.caption)
+                Text("HR: \(workout.provenance.heartRateSource)").font(WatchTypography.caption)
+                Text("Cadence: \(workout.provenance.cadenceSource)").font(WatchTypography.caption)
                 Text("WHOOP 5.0 Watch BLE: \(workout.provenance.whoopWatchBleStatus)")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(WatchTypography.caption).foregroundStyle(.secondary)
             }
             Section("Battery") {
                 Toggle("Battery Saver", isOn: $forceBatterySaver)
@@ -236,7 +243,7 @@ struct WatchRunView: View {
     private func metricsPage(_ run: WatchRun) -> some View {
         TimelineView(.periodic(from: .now, by: workout.batteryPolicy.uiRefreshSeconds)) { context in
             let elapsed = run.elapsed(at: context.date)
-            let gps = WatchGPSReadiness.evaluate(fix: workout.fix, now: context.date)
+            let gps = WatchGPSReadiness.evaluate(fix: workout.signalFix, now: context.date)
             let livePace = (gps == .locked || gps == .fair) ? (workout.smoothedPace ?? run.currentPace) : nil
             WatchMetricsPage(presentation: WatchMetricsPresentation(
                 paused: run.phase == .paused, restored: workout.wasCrashRestored,
@@ -244,18 +251,26 @@ struct WatchRunView: View {
                 elapsed: clock(elapsed), distance: String(format: "%.2f km", run.distance / 1000),
                 pace: pace(livePace),
                 averagePace: pace(run.distance >= 100 ? elapsed * 1000 / run.distance : nil),
-                heartRate: run.heartRate.map { "\(Int($0)) bpm" }, gps: gps, dimmed: isLuminanceReduced))
+                heartRate: workout.liveHeartRate(at: context.date).map { "\(Int($0)) bpm" },
+                gps: gps, dimmed: isLuminanceReduced))
         }
     }
 
     // MARK: - Page 2: Physiology & Qualified Effort
 
     private func physiologyPage(_ run: WatchRun) -> some View {
+        TimelineView(.periodic(from: .now, by: workout.batteryPolicy.uiRefreshSeconds)) { context in
+        let heartRate = workout.liveHeartRate(at: context.date)
         ScrollView {
             VStack(alignment: .leading, spacing: WatchStyle.compactSpacing) {
                 pageTitle("Effort")
-                metric("Heart Rate", run.heartRate.map { "\(Int($0)) bpm" } ?? "—", prominent: true)
-                if let bpm = run.heartRate, maximumHR > 0 {
+                metric("Heart Rate", heartRate.map { "\(Int($0)) bpm" } ?? "—", prominent: true)
+                if heartRate == nil {
+                    Text(run.phase == .paused ? "Paused" : "Waiting for fresh Apple Watch heart rate. Check fit and Health access.")
+                        .font(WatchTypography.caption)
+                        .foregroundStyle(WatchStyle.secondary)
+                }
+                if let bpm = heartRate, maximumHR > 0 {
                     let zone = WatchCoaching.zone(bpm: bpm, maximum: maximumHR)
                     metric("Heart Rate Zone", "\(zone) / 5")
                     ProgressView(value: Double(zone), total: 5)
@@ -264,19 +279,21 @@ struct WatchRunView: View {
                 }
                 metricPair {
                     metric("Calories", run.calories.map { "\(Int($0)) kcal" } ?? "—")
-                    metric("Cadence", run.cadenceSpm.map { "\(Int($0)) spm" } ?? "—")
+                    metric("Cadence", workout.liveCadence(at: context.date).map { "\(Int($0)) spm" } ?? "—")
                 }
                 if let strain = run.qualifiedStrain {
                     metric("Qualified Strain", String(format: "%.1f / 21", strain))
                 } else {
                     metric("Qualified Strain", "—")
                     Text("Requires heart-rate samples and resting and maximum heart-rate settings.")
-                        .font(.caption2).foregroundStyle(WatchStyle.secondary)
+                        .font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+
+        }
 
     // MARK: - Page 3: Route & Navigation
 
@@ -300,7 +317,7 @@ struct WatchRunView: View {
 
                 if course.isEmpty && breadcrumbs.allSatisfy(\.isEmpty) {
                     Text("Import a GPX route in STRAP on iPhone.")
-                        .font(.caption).foregroundStyle(WatchStyle.secondary)
+                        .font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                 } else if showCachedBasemap {
                     CachedMapOverlayView(course: backToStart?.retraceSegments ?? course,
                                          breadcrumbs: backToStart == nil ? breadcrumbs : [],
@@ -308,7 +325,7 @@ struct WatchRunView: View {
                         .frame(height: WatchStyle.mapHeight)
                         .clipShape(RoundedRectangle(cornerRadius: WatchStyle.radius))
                     Text("Basemap uses cached tiles. Route geometry is available offline.")
-                        .font(.caption2).foregroundStyle(WatchStyle.secondary)
+                        .font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                 } else {
                     RouteDrawing(course: backToStart?.retraceSegments ?? course,
                                  breadcrumbs: backToStart == nil ? breadcrumbs : [],
@@ -316,7 +333,7 @@ struct WatchRunView: View {
                                  currentFix: workout.fix)
                         .frame(height: WatchStyle.mapHeight)
                     Text("Offline route")
-                        .font(.caption2).foregroundStyle(WatchStyle.secondary)
+                        .font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                 }
 
                 if let progress = workout.routeProgress, !workout.returnToStart {
@@ -329,18 +346,18 @@ struct WatchRunView: View {
                             .rotationEffect(.degrees(bts.bearingDegrees))
                         Text(bts.arrived ? "Arrived at Start" : "\(Int(bts.distanceToStartMeters)) m to start")
                     }
-                    .font(.caption.weight(.semibold)).foregroundStyle(WatchStyle.positive)
+                    .font(WatchTypography.captionStrong).foregroundStyle(WatchStyle.positive)
                 }
 
                 if !course.isEmpty || !breadcrumbs.allSatisfy(\.isEmpty) {
                     Toggle("Basemap (if cached)", isOn: $showCachedBasemap)
-                        .font(.caption)
+                        .font(WatchTypography.caption)
                 }
                 if breadcrumbs.contains(where: { !$0.isEmpty }) && workout.fix != nil {
                     Button(workout.returnToStart ? "Follow Route" : "Back to Start") {
                         workout.returnToStart.toggle()
                     }
-                    .font(.caption)
+                    .font(WatchTypography.caption)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -352,7 +369,7 @@ struct WatchRunView: View {
     private func pacingAndGhostPage(_ run: WatchRun) -> some View {
         TimelineView(.periodic(from: .now, by: workout.batteryPolicy.uiRefreshSeconds)) { context in
             let elapsed = run.elapsed(at: context.date)
-            let gps = WatchGPSReadiness.evaluate(fix: workout.fix, now: context.date)
+            let gps = WatchGPSReadiness.evaluate(fix: workout.signalFix, now: context.date)
             let livePace = (gps == .locked || gps == .fair) ? (workout.smoothedPace ?? run.currentPace) : nil
             let ghost = WatchRaceGhost.evaluate(distanceMeters: run.distance,
                                                 elapsedSeconds: elapsed,
@@ -384,7 +401,7 @@ struct WatchRunView: View {
                     } else {
                         metric("Race Ghost", "—")
                         Text("Requires at least 100 m and 20 sec of recorded running.")
-                            .font(.caption2).foregroundStyle(WatchStyle.secondary)
+                            .font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                     }
 
                     metric("Grade-Adjusted Pace", gap.map { "\(pace($0)) / km" } ?? "—")
@@ -396,7 +413,7 @@ struct WatchRunView: View {
                         Text("Full").tag(42_195.0)
                     }
                     .pickerStyle(.navigationLink)
-                    .font(.caption)
+                    .font(WatchTypography.caption)
 
                     if let projected, let remaining {
                         metricPair {
@@ -405,7 +422,7 @@ struct WatchRunView: View {
                         }
                     } else {
                         Text("Estimate requires at least 500 m and 60 sec of running toward the selected distance.")
-                            .font(.caption2).foregroundStyle(WatchStyle.secondary)
+                            .font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -429,14 +446,14 @@ struct WatchRunView: View {
 
     private func pageTitle(_ title: String) -> some View {
         Text(title)
-            .font(.headline.weight(.bold))
+            .font(WatchTypography.heading)
             .foregroundStyle(WatchStyle.text)
             .accessibilityAddTraits(.isHeader)
     }
 
     private func statusBadge(_ title: String, icon: String, tint: Color) -> some View {
         Label(title, systemImage: icon)
-            .font(.caption2.weight(.semibold))
+            .font(WatchTypography.captionStrong)
             .foregroundStyle(tint)
             .padding(.horizontal, WatchStyle.spacing)
             .padding(.vertical, WatchStyle.compactSpacing)
@@ -454,10 +471,10 @@ struct WatchRunView: View {
                         spokenLabel: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label)
-                .font(.caption2.weight(.semibold))
+                .font(WatchTypography.captionStrong)
                 .foregroundStyle(WatchStyle.secondary)
             Text(value)
-                .font(.system(prominent ? .title : .title3, design: .rounded).weight(.bold).monospacedDigit())
+                .font(WatchTypography.metric(prominent))
                 .foregroundStyle(WatchStyle.text)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .minimumScaleFactor(0.75)

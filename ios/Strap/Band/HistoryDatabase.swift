@@ -926,6 +926,146 @@ final class HistoryDatabase {
         return sqlite3_column_int64(statement, 0) == Int64(expected)
     }
 
+    /// Research-only archive bounds; not a continuous coverage assertion.
+    func researchSampleBounds() throws -> ClosedRange<Int>? {
+        let s = try prepare("SELECT MIN(unix), MAX(unix) FROM history_sample")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        guard sqlite3_column_type(s, 0) != SQLITE_NULL,
+              sqlite3_column_type(s, 1) != SQLITE_NULL else { return nil }
+        let first = Int(sqlite3_column_int64(s, 0))
+        let last = Int(sqlite3_column_int64(s, 1))
+        return first <= last ? first...last : nil
+    }
+
+    // Explicit research archive, isolated from strict production revision_evidence,
+    // derived-cache invalidation, physiological inputs and BLE ACK state.
+    private func prepareResearchRevisionEvidence() throws {
+        try execute("CREATE TABLE IF NOT EXISTS research_revision_evidence (source TEXT NOT NULL, revision INTEGER NOT NULL, epoch INTEGER NOT NULL, subsec INTEGER NOT NULL, sequence INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, epoch, subsec, sequence, payload)) WITHOUT ROWID")
+    }
+
+    private func researchTableExists() throws -> Bool {
+        let st = try prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_revision_evidence'")
+        defer { sqlite3_finalize(st) }
+        let status = sqlite3_step(st)
+        guard status == SQLITE_ROW || status == SQLITE_DONE else { throw failure() }
+        return status == SQLITE_ROW
+    }
+
+    /// Caller must supply CRC-verified inner frames. This is a raw research
+    /// envelope store, not admission to the production revision decoder.
+    @discardableResult
+    func commitResearchRevisionEvidence(source: String, frames: [[UInt8]]) throws -> Int {
+        let allowed: Set<UInt8> = [9, 10, 11, 12, 16, 17, 19, 20, 21, 22, 24, 25, 26]
+        guard source.hasPrefix("capture:"), source.utf8.count <= 128, !source.utf8.contains(0),
+              frames.count <= 128, frames.reduce(0, { $0 + $1.count }) <= 1_048_576,
+              frames.allSatisfy({ (13...4096).contains($0.count) && $0[0] == 0x2f &&
+                  allowed.contains($0[1]) && V18Decoder.header(of: $0).map { $0.subsecQ15 < 32768 } == true }) else {
+            throw Failure(message: "Invalid isolated research envelope batch")
+        }
+        try prepareResearchRevisionEvidence()
+        return try transaction {
+            let st = try prepare("INSERT OR IGNORE INTO research_revision_evidence(source, revision, epoch, subsec, sequence, payload) VALUES (?, ?, ?, ?, ?, ?)")
+            defer { sqlite3_finalize(st) }
+            var inserted = 0
+            for frame in frames {
+                guard let header = V18Decoder.header(of: frame) else { throw failure() }
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int(st, 2, Int32(header.version)) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 3, Int64(header.unix)) == SQLITE_OK,
+                      sqlite3_bind_int(st, 4, Int32(header.subsecQ15)) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 5, Int64(header.recordIndex)) == SQLITE_OK else { throw failure() }
+                let data = Data(frame)
+                let status = data.withUnsafeBytes {
+                    sqlite3_bind_blob(st, 6, $0.baseAddress, Int32(data.count), transient)
+                }
+                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                inserted += Int(sqlite3_changes(db))
+            }
+            return inserted
+        }
+    }
+
+    func researchRevisionEvidenceLatest(source: String, revision: UInt8) throws -> Double? {
+        guard try researchTableExists() else { return nil }
+        let st = try prepare("SELECT epoch, subsec FROM research_revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC, subsec DESC LIMIT 1")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int(st, 2, Int32(revision)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
+    }
+
+    /// Ordered, cursor-based research reader. Deliberately reads the isolated
+    /// table only; no cross-device pooling or mutation of production records.
+    func visitRevisionEvidence(_ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        guard try researchTableExists() else { return true }
+        let st = try prepare("SELECT source, payload FROM research_revision_evidence ORDER BY source, revision, epoch, subsec, sequence, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else { throw failure() }
+            if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+        }
+    }
+
+    /// Dedicated routes do not have a verified shared historical clock.
+    /// Preserve CRC-verified payloads in capture order, never as V18 samples.
+    func prepareSupplementalRoutes() throws {
+        try execute("CREATE TABLE IF NOT EXISTS supplemental_route (source TEXT NOT NULL, ordinal INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, ordinal, payload)) WITHOUT ROWID")
+    }
+
+    @discardableResult
+    func commitSupplementalRoutes(source: String, records: [SupplementalRoutes.Record]) throws -> Int {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              records.count <= 16,
+              records.allSatisfy({ $0.ordinal > 0 && (4...65_520).contains($0.bytes.count) && SupplementalRoutes.accepts($0.bytes) }),
+              records.reduce(0, { $0 + $1.bytes.count }) <= 1_048_576 else {
+            throw Failure(message: "Invalid supplemental route batch")
+        }
+        return try transaction {
+            let st = try prepare("INSERT OR IGNORE INTO supplemental_route(source, ordinal, payload) VALUES (?, ?, ?)")
+            defer { sqlite3_finalize(st) }
+            var changed = 0
+            for record in records {
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 2, Int64(record.ordinal)) == SQLITE_OK else { throw failure() }
+                let data = Data(record.bytes)
+                let status = data.withUnsafeBytes {
+                    sqlite3_bind_blob(st, 3, $0.baseAddress, Int32(data.count), transient)
+                }
+                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            return changed
+        }
+    }
+
+    func visitSupplementalRoutes(_ visit: (String, Int, [UInt8]) throws -> Bool) throws -> Bool {
+        let exists = try prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='supplemental_route'")
+        let status = sqlite3_step(exists)
+        sqlite3_finalize(exists)
+        if status == SQLITE_DONE { return true }
+        guard status == SQLITE_ROW else { throw failure() }
+        let st = try prepare("SELECT source, ordinal, payload FROM supplemental_route ORDER BY source, ordinal, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (4...65_520).contains(Int(sqlite3_column_bytes(st, 2))) else { throw failure() }
+            let ordinal = Int(sqlite3_column_int64(st, 1))
+            guard ordinal > 0 else { throw Failure(message: "Invalid supplemental route ordinal") }
+            if try !visit(String(cString: source), ordinal, [UInt8](blob(st, column: 2))) { return false }
+        }
+    }
+
     func metadata(_ key: String) throws -> String? {
         let s = try prepare("SELECT value FROM history_meta WHERE key = ?")
         defer { sqlite3_finalize(s) }
