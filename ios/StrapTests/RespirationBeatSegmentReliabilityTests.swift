@@ -273,7 +273,7 @@ final class RespirationBeatSegmentReliabilityTests: XCTestCase {
         let rpm = try XCTUnwrap(result.breathsPerMinute, result.reason ?? "no reason")
         XCTAssertEqual(rpm, 15, accuracy: 1.0)
         XCTAssertEqual(result.beats, fx.beatCount)
-        XCTAssertEqual(result.windows, 2)
+        XCTAssertEqual(result.windows, 5) // 600 / 120 s spectral windows
     }
 
     func testFourHourOvernightWithDriftingHeartRateProducesEstimate() throws {
@@ -289,7 +289,8 @@ final class RespirationBeatSegmentReliabilityTests: XCTestCase {
     }
 
     func testPreviouslyValidContinuousResultIsUnchanged() throws {
-        // One beat per second, no empty records: behaviour must be identical to before.
+        // One beat per second, no empty records: the rate and beat count remain
+        // unchanged; recipe 7 reports actual 120 s spectral-window counts.
         let rows = (0..<900).map { second in
             record(second, rr: [1000 + Int(80 * sin(2 * Double.pi * 15 * Double(second) / 60))])
         }
@@ -297,7 +298,7 @@ final class RespirationBeatSegmentReliabilityTests: XCTestCase {
         let result = Respiration.estimate(rows)
         let rpm = try XCTUnwrap(result.breathsPerMinute)
         XCTAssertEqual(rpm, 15.0, accuracy: 0.05)
-        XCTAssertEqual(result.windows, 3)
+        XCTAssertEqual(result.windows, 7)
         XCTAssertEqual(result.beats, 900)
     }
 
