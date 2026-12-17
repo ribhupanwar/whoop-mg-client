@@ -170,6 +170,25 @@ enum Hrv {
         let runs = contiguousRuns(ordered)
         return evaluateRuns(runs) { sample in
             // Keep an invalid beat as a boundary instead of joining its neighbours.
+            sample.rrIntervalsMS.map { rrRange.contains($0) ? $0 : 0 }
+        }
+    }
+
+    /// Research-only comparison for decoded invalid-slot provenance. Never used
+    /// by production scoring or daily publication. Use the same retransmission
+    /// selection, continuity rules and range gates as the pinned estimator.
+    static func shadowInvalidSlotBoundaryHRV(_ samples: [V18Sample]) -> HrvResult {
+        let rrRange = V18Decoder.minRRMS...V18Decoder.maxRRMS
+        var uniqueBySecond: [Int: V18Sample] = [:]
+        for sample in samples {
+            if let previous = uniqueBySecond[sample.unix],
+               !preferRetransmittedRR(sample.rrIntervalsMS, over: previous.rrIntervalsMS, rrRange: rrRange) {
+                continue
+            }
+            uniqueBySecond[sample.unix] = sample
+        }
+        let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
+        return evaluateRuns(contiguousRuns(ordered)) { sample in
             sample.rrWithInvalidBoundaries.map { rrRange.contains($0) ? $0 : 0 }
         }
     }
@@ -334,7 +353,7 @@ enum Hrv {
             var recent: [Double] = []
             var seedCandidate: Double?
             for sample in run {
-                let rr = sample.rrWithInvalidBoundaries.map(Double.init)
+                let rr = sample.rrIntervalsMS.map(Double.init)
                 rawBeats += rr.count
                 if rr.isEmpty {
                     previous = nil; recent.removeAll(); seedCandidate = nil
@@ -1056,7 +1075,7 @@ extension Hrv {
             var seedCandidate: Double?
             var seedTimestamp: Int?
             for sample in run {
-                let rr = sample.rrWithInvalidBoundaries.map(Double.init)
+                let rr = sample.rrIntervalsMS.map(Double.init)
                 rawBeats += rr.count
                 if rr.isEmpty {
                     previous = nil; recent.removeAll(); seedCandidate = nil; seedTimestamp = nil
@@ -1256,7 +1275,7 @@ extension Hrv {
                     windowsUsed: 0, windowSeconds: 0, rawBeats: 0, nnBeats: 0, rejectedBeats: 0
                 )
             }
-            let pooled = evaluateRuns(qualifying) { $0.rrWithInvalidBoundaries }
+            let pooled = evaluateRuns(qualifying) { $0.rrIntervalsMS }
             return ShadowCandidateSummary(
                 name: name,
                 rmssdMS: pooled.rmssdMS,

@@ -149,7 +149,7 @@ final class V18DecodeDiagnosticsTests: XCTestCase {
         XCTAssertTrue(over.rrWithInvalidBoundaries.isEmpty)
     }
 
-    func testHRVDoesNotPairAcrossDecodedInvalidSlots() throws {
+    func testShadowHRVDoesNotPairAcrossDecodedInvalidSlotsAndProductionIsUnchanged() throws {
         // Each record has two valid beats separated by an invalid slot. Different
         // values across slots create a nonzero delta only if the gap is bridged.
         // Timestamp gaps isolate each record, so neither side can seed a pair.
@@ -165,8 +165,16 @@ final class V18DecodeDiagnosticsTests: XCTestCase {
                 rrIntervalsMS: row.rrIntervalsMS))
         }
         let old = Hrv.fromSamples(legacyRows)
-        let repaired = Hrv.fromSamples(rows)
+        let unchanged = Hrv.fromSamples(rows)
+        let repaired = Hrv.shadowInvalidSlotBoundaryHRV(rows)
+        let shadowLegacy = Hrv.shadowInvalidSlotBoundaryHRV(legacyRows)
         XCTAssertEqual(try XCTUnwrap(old.rmssdMS), 100, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(unchanged.rmssdMS), 100, accuracy: 0.001)
+        XCTAssertEqual(unchanged.beats, old.beats)
+        XCTAssertEqual(unchanged.nnBeats, old.nnBeats)
+        XCTAssertEqual(try XCTUnwrap(shadowLegacy.rmssdMS), 100, accuracy: 0.001)
+        XCTAssertEqual(shadowLegacy.beats, old.beats)
+        XCTAssertEqual(shadowLegacy.nnBeats, old.nnBeats)
         XCTAssertEqual(repaired.beats, 36)
         XCTAssertNil(repaired.rmssdMS)
         XCTAssertEqual(repaired.nnBeats, 0)
