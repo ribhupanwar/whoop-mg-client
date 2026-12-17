@@ -148,3 +148,46 @@ The gap-only comparison had 23 nonempty cases (vs 29 baseline). The separate low
 Identified 821 nonoverlapping 1,800-second tiles in contiguous timestamp runs. Selected 45 evenly spaced tile ranks across the archive before classifying (no selection by labels or sport). All 45 controls retained 1,800 hydrated rows with strictly contiguous timestamps. Original and combined research candidate both returned eight session occurrences; zero differences in start/end/sport signature, zero overlap cases. This is a bounded equivalence check on this archive, not universal parity, cross-process determinism or physically correct sport classification. Controls may overlap selected gap neighborhoods; they are not an independent subject/test set.
 
 This batch provides actual evidence that gap accounting is worth prioritizing ahead of model tuning. Before production promotion, need tests of complete native device windows, labeled physical workouts across BLE outages, separate observed motion/known rest/unknown time and bounded causal context preservation. Preserve raw evidence, do not invent data for R19/R25, and do not send data to vendor services. No native execution, production patch, protected physiology, BLE or historical persistence changes. PR #663 is the research vehicle; this work did not recover a vendor classifier or its signals beyond prior public/archived evidence.
+
+
+## CP94–96 — state-only versus segment-qualified gap reset (2026-12-17)
+
+Continues CP91–93 on the same pinned local STRAP source and historical owner archive. This batch isolates why chunk-level replay may change activity acceptance after acquisition gaps. Research-only in-process variants, no modification of production algorithms. Reproducer: `tools/research/strap_state_reset_cp94.py` commit eb1a3a8bf5e4504abde725bbe45c0d0df2ca3daa, importing CP84 and CP91 scripts in full checkout. Partial scratch locally aliases the same five pinned hydration functions as CP91. Compiled reproducer; tested exact default max_pause_s=90, with a 30-second window and 15-second stride. The cutoff is an existing default used illustratively, not tuned on owner data.
+
+### CP94 — reset continuity at raw missing interval, not scoring-window absence
+
+Compare chunk re-invocation with a state-only ablation in the original detector. Preserve the existing scoring grid, rolling HR baseline and all score calculations. At each raw sample discontinuity exceeding max_pause_s missing seconds (delta minus one), the FSM flushes its prior active state and clears onset state before processing eligible windows in the next segment. Both variants also have CP88's ordered boundary lower bound. Use indices/ordered rows without duplicating a full timestamp list, but still allocate gap anchors proportional to observed discontinuities. This is not production memory profiling. A cutoff smaller than the window width can create a window spanning a gap; not covered by this test and requires explicit design/test coverage for configurable values.
+
+15 synthetic conditions from CP85: three observed block lengths x five gap lengths, four blocks each, worn motion/HR unchanged. For the six conditions with 300/3600 missing seconds, both variants remove all long-gap bridges (original six crossing sessions). For the nine shorter/no-gap conditions, the tested signatures remain unchanged. However, state-only reset at four 120-second blocks separated by 300 seconds produces **one** independent session instead of four when each block is independently processed. That is a counterexample to adopting FSM-only reset as a complete correction.
+
+### CP95 — segment-qualified HR context, not stale earlier activity context
+
+Instrumented synthetic fixture only: state-only reset's effective HR baseline at each of four block starts is [62,86,86,86], because earlier high-HR blocks remain in the existing trailing-baseline calculation, clamped at 86. Segment-context variant sets the rolling history's eligible lower bounds at each raw gap boundary and clears the latched baseline/last evidence state there; scoring grid otherwise unchanged. In the same fixture its synthetic baseline values are [62,62,62,62] and emitted count becomes four. This demonstrates sensitivity to baseline context admission, not physical validation of HR dynamics or a reason to tune configured resting HR. It does not fix the separately documented wear-eligibility flaws (CP77–79).
+
+| Synthetic block length, gap | Original emitted count | State-only reset | Segment context |
+|---|---:|---:|---:|
+| 4 x 30 s, 300 s | 1 | 0 | 0 |
+| 4 x 60 s, 300 s | 1 | 0 | 0 |
+| 4 x 120 s, 300 s | 1 | 1 | 4 |
+| 4 x 120 s, 3600 s | 1 | 4 | 4 |
+
+All ablation sessions in the long-gap cases do not span their missing intervals. Both segment-aware candidates retain existing short-gap decisions; the latter are still a missingness issue, not proven good. Do not change physiology baseline calculation: this experiment changes only the independent continuous activity detector's contextual input eligibility at discontinuities.
+
+### CP96 — actual bounded replay against previous candidate
+
+Same 45 gap neighborhoods and 45 label-blind contiguous controls as CP91–93. Same archive CRC/immutable extraction, V18-only, 71,846 hydrated row occurrences and bounded 1,800 rows/case; no individual timestamps, sensor measurements or sessions shared. 
+
+| Gap-centered replay metric | Original | Chunk split + lower bound | State-only reset + lower bound | Segment-context reset + lower bound |
+|---|---:|---:|---:|---:|
+| Target gap-crossing cases | 18 | 0 | 0 | 0 |
+| Session occurrences | 42 | 35 | 35 | 35 |
+| Nonempty cases | 29 | 23 | 23 | 23 |
+| Overlap cases | 0 | 0 | 0 | 0 |
+| Cases changed vs original signature | 0 | 21 | 20 | 21 |
+| Cases differing from chunk split | — | 0 | 1 | 0 |
+
+45 contiguous controls: all variants tested (original, state-only and segment-context) emit 8 session occurrences, zero changed start/end/sport signatures vs baseline. This is repeatable archive evidence and an ablation comparison, not independent labeled exercise accuracy. Chunk split resets its stride; segment-context preserves global scoring phase, which may differ on other inputs. No claim of universal equivalence. No native execution or proof of Jetsam improvement. Historical dataset lacks independently annotated true sport/intervals, and this replay omits R21/R22. 
+
+### Implementation handoff gate
+
+Separate implementation PR from current main: reproduce CP85/88/91/94–96, qualified segment context and safe lower-bound nonoverlap in Python and Swift; keep sport labels shadow-only. Check configurable gap thresholds including less than window width, boundary/empty intervals, stride phase, missing/unknown vs rest, overlap, legitimate resumed motion, provenance/step and HR context, and actual continuous labeled replay with unchanged false-positive budget. CP86/87 ambiguity/tie and CP89/90 terminal/pause need separate evidence-backed seams; do not conflate as a single threshold tune. Run native macOS CI/XCTests and algorithm freeze check. Exact WHOOP cloud sport-ID and R19/R25 body evidence remain unresolved; no service access or proprietary model recovery attempted.
