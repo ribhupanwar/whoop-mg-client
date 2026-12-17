@@ -1,11 +1,37 @@
+import Foundation
+import SwiftUI
 import XCTest
 @testable import Strap
 
 final class TypographyTests: XCTestCase {
-    func testDistributableAppUsesSystemTypography() {
-        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "UIAppFonts"))
-        XCTAssertNil(Bundle.main.url(forResource: "ProximaNova-Regular", withExtension: "ttf"))
-        XCTAssertNil(Bundle.main.url(forResource: "DINPro-Bold", withExtension: "ttf"))
+    func testPrivateFontSelectionUsesExactRoleAndClosestAvailableWeight() {
+        XCTAssertEqual(StrapTypography.bodyCandidates(.regular), ["ProximaNova-Regular"])
+        XCTAssertEqual(StrapTypography.bodyCandidates(.semibold), ["ProximaNova-Semibold", "ProximaNova-Bold"])
+        XCTAssertEqual(StrapTypography.metricCandidates(.light), ["DINPro-Light", "DINPro-Regular"])
+        XCTAssertEqual(StrapTypography.metricCandidates(.bold), ["DINPro-Bold"])
+        XCTAssertEqual(PrivateTypography.firstAvailable(StrapTypography.bodyCandidates(.semibold),
+            available: ["ProximaNova-Bold"]), "ProximaNova-Bold")
+        XCTAssertNil(PrivateTypography.firstAvailable(StrapTypography.metricCandidates(.bold),
+            available: ["ProximaNova-Bold", "OTS-derived-font"]))
+        XCTAssertNil(PrivateTypography.supportedPostScriptName(Data([0, 1, 2, 3])))
+        XCTAssertFalse(PrivateTypography.supportedNames.contains("OTS-derived-font"))
+        XCTAssertFalse(StrapBackup.allowedPath("PrivateTypography/DINPro-Bold.ttf"))
+    }
+
+    func testItalicUsesLicensedFaceForEachSupportedWeight() {
+        XCTAssertEqual(StrapTypography.bodyCandidates(.light, italic: true).first, "ProximaNova-LightIt")
+        XCTAssertEqual(StrapTypography.bodyCandidates(.regular, italic: true), ["ProximaNova-RegularIt"])
+        XCTAssertEqual(StrapTypography.bodyCandidates(.bold, italic: true).first, "ProximaNova-BoldIt")
+        XCTAssertFalse(PrivateTypography.resolvesInCoreTextAndUIKit("STRAP-UnavailableTestFace"))
+    }
+
+    func testAppBundleRegistersEveryLicensedFaceInCoreTextAndUIKit() {
+        XCTAssertNotNil(PrivateTypography.bundledDirectory)
+        XCTAssertEqual(PrivateTypography.activeNames, PrivateTypography.supportedNames)
+        for name in PrivateTypography.supportedNames {
+            XCTAssertEqual(PrivateTypography.activeSources[name], .bundled, name)
+            XCTAssertTrue(PrivateTypography.resolvesInCoreTextAndUIKit(name), name)
+        }
     }
 }
 

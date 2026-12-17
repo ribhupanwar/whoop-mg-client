@@ -1,0 +1,54 @@
+{
+  "ref": "WORKTREE",
+  "git_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "source_sha256": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+    "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+    "ios/Strap/SleepCoach.swift": "02a47a02adc39a6570330972ed36e5f61c02d7e3928331af641846ff27d7a94c"
+  },
+  "runner_sha256": "41670c12e911f5f96441b5bd68da65f9f7268424e6fafe6fa342e15947eafa28",
+  "sleep_algorithm_version": 15,
+  "scope": "Native Linux XCTest on synthetic aggregate fixtures; no iOS, detector, stager, SQLite, Combine, SwiftUI, or device execution",
+  "extraction": "AnalysisTypes prefix before struct StressSplit; SleepSession prefix through lifecycleID with closing brace appended; exact CoachFormat enum with Foundation import prepended",
+  "compiled_sources": {
+    "AnalysisTypes.swift": "c6d511462a0ca5062303c8739d2b96b52e151c8ee2f3eb23eb2fe3dd098ca11d",
+    "BoundaryTests.swift": "31210e11920a2d4ddfe6263698c914ed51af6add54dc8f8e8a73d358a503cd8c",
+    "CoachFormat.swift": "0cc8ed27fc3d9ef6447ad141b28e503550d6325fda86b6c13681701822c367a3",
+    "SleepSession.swift": "fcb7b1a1c639eaff5f51068e07a031eaa1f0937519ba9dd5c9691937683140fa",
+    "main.swift": "bb4eb06d3647f96f633d5925d1c463c860b8f6579ebcf700f5f8831724fe2be3"
+  },
+  "build_dir": "/tmp/strap-roundoff-zuhks23z",
+  "compile_command": [
+    "/workspace/scratch/cbff655a086e/toolchains/swift-6.0.3-RELEASE-ubuntu24.04/usr/bin/swiftc",
+    "-O",
+    "-module-cache-path",
+    "/tmp/strap-roundoff-zuhks23z/modules",
+    "/tmp/strap-roundoff-zuhks23z/AnalysisTypes.swift",
+    "/tmp/strap-roundoff-zuhks23z/BoundaryTests.swift",
+    "/tmp/strap-roundoff-zuhks23z/CoachFormat.swift",
+    "/tmp/strap-roundoff-zuhks23z/SleepSession.swift",
+    "/tmp/strap-roundoff-zuhks23z/main.swift",
+    "-o",
+    "/tmp/strap-roundoff-zuhks23z/probe"
+  ],
+  "compile_exit_code": 0,
+  "compiler_version": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu\n",
+  "xctest": {
+    "original_test_file": "/workspace/scratch/cbff655a086e/strap-reliability/ios/StrapTests/SleepNearCompleteBoundaryTests.swift",
+    "source_sha256": "32d68de2e609ebb6764bd8e274478cf74093ed12e27aecad2f0a43d0c0f83459",
+    "test_methods": [
+      "testExactlyOnePercentUnknownRetainsDisplayEstimate",
+      "testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate",
+      "testOneRealSecondAboveEitherLimitRemainsRejected",
+      "testInteriorEstimateAndCoverageFloorAreUnchanged",
+      "testNegativeAndNonfiniteStageDurationsRemainRejected",
+      "testOvercountAndEmptyWindowRemainRejected",
+      "testCompleteSessionRetainsCanonicalDurationWithoutEstimate"
+    ],
+    "transformation": "Remove @testable import Strap only; compile unchanged test bodies in the same executable as exact source slices"
+  },
+  "run_exit_code": 0,
+  "run_stdout": "Test Suite 'All tests' started at 2026-12-07 20:08:56.160\nTest Suite 'strap-roundoff-zuhks23z.xctest' started at 2026-12-07 20:08:56.162\nTest Suite 'SleepNearCompleteBoundaryTests' started at 2026-12-07 20:08:56.162\nTest Case 'SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate' started at 2026-12-07 20:08:56.162\nTest Case 'SleepNearCompleteBoundaryTests.testExactlyOnePercentUnknownRetainsDisplayEstimate' passed (0.001 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate' started at 2026-12-07 20:08:56.163\nTest Case 'SleepNearCompleteBoundaryTests.testExactlyTwoMinutesAndOnePercentUnknownRetainDisplayEstimate' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testOneRealSecondAboveEitherLimitRemainsRejected' started at 2026-12-07 20:08:56.164\nTest Case 'SleepNearCompleteBoundaryTests.testOneRealSecondAboveEitherLimitRemainsRejected' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testInteriorEstimateAndCoverageFloorAreUnchanged' started at 2026-12-07 20:08:56.164\nTest Case 'SleepNearCompleteBoundaryTests.testInteriorEstimateAndCoverageFloorAreUnchanged' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testNegativeAndNonfiniteStageDurationsRemainRejected' started at 2026-12-07 20:08:56.164\nTest Case 'SleepNearCompleteBoundaryTests.testNegativeAndNonfiniteStageDurationsRemainRejected' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testOvercountAndEmptyWindowRemainRejected' started at 2026-12-07 20:08:56.165\nTest Case 'SleepNearCompleteBoundaryTests.testOvercountAndEmptyWindowRemainRejected' passed (0.0 seconds)\nTest Case 'SleepNearCompleteBoundaryTests.testCompleteSessionRetainsCanonicalDurationWithoutEstimate' started at 2026-12-07 20:08:56.165\nTest Case 'SleepNearCompleteBoundaryTests.testCompleteSessionRetainsCanonicalDurationWithoutEstimate' passed (0.0 seconds)\nTest Suite 'SleepNearCompleteBoundaryTests' passed at 2026-12-07 20:08:56.165\n\t Executed 7 tests, with 0 failures (0 unexpected) in 0.003 (0.003) seconds\nTest Suite 'strap-roundoff-zuhks23z.xctest' passed at 2026-12-07 20:08:56.165\n\t Executed 7 tests, with 0 failures (0 unexpected) in 0.003 (0.003) seconds\nTest Suite 'All tests' passed at 2026-12-07 20:08:56.165\n\t Executed 7 tests, with 0 failures (0 unexpected) in 0.003 (0.003) seconds\n",
+  "run_stderr": "",
+  "output_sha256": "b4b3f814cedc6a1b2d2712e03f7fa7a88e08e8744cd8130383a6d4b1e09cd758"
+}

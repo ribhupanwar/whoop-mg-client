@@ -24,6 +24,11 @@ struct SettingsView: View {
     @State private var whoopThrough = Date()
     @State private var whoopImportStatus = "No WHOOP file imported"
     @State private var showPairingSheet = false
+    @StateObject private var biometricLock = AppBiometricLock.shared
+    @State private var reminders: [HabitMedicationReminder] = HabitReminderStore.load()
+    @State private var newReminderTitle = ""
+    @State private var newReminderCategory: HabitMedicationReminder.Category = .habit
+    @State private var newReminderTime = Date()
 
     var body: some View {
         Screen {
@@ -37,6 +42,7 @@ struct SettingsView: View {
                 healthPanel
                 spo2ResearchPanel
                 whoopImportPanel
+                securityAndRemindersPanel
                 previewPanel
                 aboutPanel
             }
@@ -394,11 +400,14 @@ struct SettingsView: View {
             } else {
                 Hint("Firmware revision unavailable until the band exposes its Device Information characteristic.")
             }
-            if let battery = store.band.batteryPercent {
-                Text("Battery \(battery)%")
-                    .font(StrapTypography.body(11))
-                    .foregroundStyle(Color.appMuted)
-                    .padding(.top, 8)
+            BandBatteryReading(band: store.band) { reading in
+                if reading.percent != nil {
+                    Text("Battery \(reading.compactText)")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .padding(.top, 8)
+                        .accessibilityLabel(reading.accessibilityText)
+                }
             }
             if store.band.lastHistoryRecordCount > 0 {
                 Text("Last history transfer: \(store.band.lastHistoryRecordCount) record frames")
@@ -440,7 +449,7 @@ struct SettingsView: View {
                     .foregroundStyle(Color.appAccent)
                     .padding(.top, 6)
             }
-            Hint("Two straps in range? Tap Find another band and pick the one on your wrist; the choice is saved by its Bluetooth identifier, so later connects go straight to it. The iPhone's own pairing to the strap must stay off — BLE allows one central, and a stale pairing blocks the app. The first write triggers a pairing prompt; accept it. History lands as a JSONL capture plus per-day metrics.")
+            Hint("Two bands in range? Tap Pair a Device and select the one on your wrist. STRAP saves your choice by its Bluetooth identifier for later connections. If iOS shows a Bluetooth pairing prompt during setup, tap Pair to continue. Keep the selected band near this iPhone and follow the connection status above. Synced history is stored locally as raw captures and daily metrics.")
         }
     }
 
@@ -632,6 +641,12 @@ struct SettingsView: View {
     private var healthPanel: some View {
         Panel {
             SectionTitle("Apple Health")
+            NavigationLink {
+                AppleWatchECGView()
+            } label: {
+                Label("Apple Watch ECG", systemImage: "waveform.path.ecg")
+            }
+
             Button {
                 store.setHealthKit(true)
             } label: {
@@ -706,6 +721,76 @@ struct SettingsView: View {
                 .padding(.top, 6)
             NavigationLink("View imported WHOOP data") { ImportHistoryView() }
             Hint("Select the whole WHOOP ZIP once. All four source categories are retained together. New and already-saved counts are shown separately; repeated imports add no duplicates. Dated WHOOP Recovery, Strain and Sleep values appear in history charts. Existing band measurements and edited sleep take precedence.")
+        }
+    }
+
+    // MARK: Security & Habit/Medication Reminders (Phase 16)
+
+    private var securityAndRemindersPanel: some View {
+        Panel {
+            SectionTitle("Privacy & Reminders")
+            Toggle("Require Face ID / Passcode to open STRAP", isOn: $biometricLock.isEnabled)
+                .font(StrapTypography.body(12))
+                .tint(.appAccent)
+            Hint("Opt-in local device authentication when foregrounding STRAP. Off by default.")
+
+            Divider().background(Color.appLine).padding(.vertical, 6)
+
+            SectionTitle("Habit & Medication Reminders")
+            HStack(spacing: 8) {
+                TextField("Reminder name", text: $newReminderTitle)
+                    .textFieldStyle(.plain)
+                    .font(StrapTypography.body(12))
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.appRaised))
+                Picker("", selection: $newReminderCategory) {
+                    Text("Habit").tag(HabitMedicationReminder.Category.habit)
+                    Text("Med").tag(HabitMedicationReminder.Category.medication)
+                }
+                .labelsHidden()
+                DatePicker("", selection: $newReminderTime, displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                Button("Add") {
+                    let trimmed = newReminderTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    let comps = Calendar.current.dateComponents([.hour, .minute], from: newReminderTime)
+                    let item = HabitMedicationReminder(
+                        title: trimmed,
+                        category: newReminderCategory,
+                        hour: comps.hour ?? 8,
+                        minute: comps.minute ?? 0
+                    )
+                    reminders.append(item)
+                    HabitReminderStore.save(reminders)
+                    reminders = HabitReminderStore.load()
+                    newReminderTitle = ""
+                }
+                .buttonStyle(.bordered)
+            }
+            ForEach(reminders) { item in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(StrapTypography.body(12, weight: .semibold))
+                            .foregroundStyle(Color.appFG)
+                        Text(String(format: "%@ · %02d:%02d",
+                                    item.category == .medication ? "Medication" : "Habit",
+                                    item.hour, item.minute))
+                            .font(StrapTypography.body(10.5))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        reminders.removeAll { $0.id == item.id }
+                        HabitReminderStore.save(reminders)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 4)
+            }
         }
     }
 

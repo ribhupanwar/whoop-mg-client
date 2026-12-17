@@ -24,9 +24,15 @@ extract_type() {
     extract_type 'struct LiveSample: Codable, Equatable, Identifiable' ios/Strap/Band/BandLink.swift
     extract_type 'enum WristContactState: String, Equatable, Codable, CaseIterable' ios/Strap/Band/BandHardwareEventDecoder.swift
 } > "$scratch/SupportingTypes.swift"
+# Match the current main offline replay harness: retain the Foundation-only
+# merged() helper, not the archive replay I/O / SQLite dependencies.
+{
+    sed '/^    static func decodeLine/,$d' ios/Strap/Band/HistoricalCaptureRecovery.swift
+    printf '}\n'
+} > "$scratch/HistoricalCaptureRecovery.swift"
 cp tools/replay_staging_v2.swift "$scratch/main.swift"
 "${SWIFTC:-swiftc}" -O -module-cache-path "$scratch/modules" \
     ios/Strap/Protocol/{V18Record,Gen5Frame,BandChecksums}.swift \
-    ios/Strap/Analysis/{Hrv,SleepStager,SleepStagerReplay,SleepStagerPersonalization}.swift \
+    ios/Strap/Analysis/{Hrv,SleepDetect,SleepStager,SleepStagerReplay,SleepStagerPersonalization}.swift \
     "$scratch/"*.swift -o "$scratch/replay"
 "$scratch/replay" "$capture" "$output" "$@"

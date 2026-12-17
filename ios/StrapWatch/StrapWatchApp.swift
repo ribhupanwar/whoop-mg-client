@@ -4,6 +4,9 @@ import WatchKit
 
 final class WatchAppDelegate: NSObject, WKApplicationDelegate {
     func handleActiveWorkoutRecovery() {
+        #if DEBUG && targetEnvironment(simulator)
+        guard WatchVisualCaptureConfiguration.current == nil else { return }
+        #endif
         DispatchQueue.main.async { WatchWorkout.shared.recover() }
     }
 }
@@ -14,16 +17,30 @@ struct StrapWatchApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
-        WindowGroup {
-            NavigationStack { WatchRunView(workout: .shared) }
-                .task { WatchWorkout.shared.activate() }
-                .onReceive(NotificationCenter.default.publisher(for: .watchRouteReceived)) { _ in
-                    WatchWorkout.shared.reloadRoute()
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { WatchWorkout.shared.activate() }
-                }
+        WindowGroup { root }
+    }
+
+    @ViewBuilder private var root: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if let configuration = WatchVisualCaptureConfiguration.current {
+            WatchVisualCaptureView(configuration: configuration)
+        } else {
+            liveRoot
         }
+        #else
+        liveRoot
+        #endif
+    }
+
+    private var liveRoot: some View {
+        NavigationStack { WatchRunView(workout: .shared) }
+            .task { WatchWorkout.shared.activate() }
+            .onReceive(NotificationCenter.default.publisher(for: .watchRouteReceived)) { _ in
+                WatchWorkout.shared.reloadRoute()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { WatchWorkout.shared.activate() }
+            }
     }
 }
 
@@ -59,14 +76,13 @@ struct WatchRunView: View {
     var body: some View {
         Group {
             if let run = workout.run, run.phase != .finished {
-                TabView {
-                    metricsPage(run)
-                    physiologyPage(run)
-                    navigationPage(run)
-                    pacingAndGhostPage(run)
-                    controlsPage(run)
+                WatchRunPager {
+                    metricsPage(run).tag(0)
+                    physiologyPage(run).tag(1)
+                    navigationPage(run).tag(2)
+                    pacingAndGhostPage(run).tag(3)
+                    controlsPage(run).tag(4)
                 }
-                .tabViewStyle(.page)
                 .confirmationDialog("Save this run?", isPresented: $confirmingFinish) {
                     Button("Finish and Save") { workout.finish() }
                     Button("Cancel", role: .cancel) {}
@@ -86,68 +102,33 @@ struct WatchRunView: View {
     }
 
     private var startPage: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: WatchStyle.spacing) {
-                pageTitle("Outdoor Run")
-                batteryModeBadge
-                if workout.run != nil {
-                    primaryAction("Retry Save", icon: "arrow.clockwise") { workout.deliver() }
-                } else {
-                    primaryAction("Start Run", icon: "play.fill") { workout.start() }
-                    if let route = workout.route {
-                        let km = route.totalDistanceMeters / 1000.0
-                        let elev = route.hasElevation ? " · +\(Int(route.elevationGainMeters))m" : ""
-                        Label(String(format: "%.1f km%@", km, elev), systemImage: "map")
-                            .font(.caption)
-                            .foregroundStyle(WatchStyle.accent)
-                            .accessibilityLabel(String(format: "Route, %.1f kilometers%@", km, elev))
-                    } else {
-                        Text("No GPX route loaded").font(.caption).foregroundStyle(WatchStyle.secondary)
-                    }
-                    NavigationLink {
-                        navigationPage(nil)
-                    } label: {
-                        Label("Route Preview", systemImage: "map")
-                    }
-                    NavigationLink {
-                        coachingSettings
-                    } label: {
-                        Label("Coach & Anchors", systemImage: "slider.horizontal.3")
-                    }
-                }
-                if !workout.status.isEmpty {
-                    Text(workout.status).font(.caption).foregroundStyle(WatchStyle.secondary)
-                }
-                if let summary = workout.lastSummary {
-                    VStack(alignment: .leading, spacing: WatchStyle.compactSpacing) {
-                        pageTitle("Last Run")
-                        metricPair {
-                            metric("Distance", String(format: "%.2f km", summary.distanceMeters / 1000))
-                            metric("Duration", clock(summary.elapsedSeconds))
-                        }
-                        if let drift = summary.cardiacDriftPercent {
-                            Text(String(format: "Cardiac drift: %.1f%%", drift))
-                                .font(.caption).foregroundStyle(WatchStyle.secondary)
-                        }
-                        if !summary.brokenPRs.isEmpty {
-                            Text("New PRs: \(summary.brokenPRs.joined(separator: ", "))")
-                                .font(.caption.weight(.semibold)).foregroundStyle(WatchStyle.positive)
-                        }
-                        Text(summary.coachingNote).font(.caption).foregroundStyle(WatchStyle.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(WatchStyle.compactSpacing)
-                    .background(WatchStyle.surface, in: RoundedRectangle(cornerRadius: WatchStyle.radius))
-                }
-                VStack(alignment: .leading, spacing: WatchStyle.compactSpacing) {
-                    Text(workout.stravaState.label).font(.caption2).foregroundStyle(WatchStyle.secondary)
-                    if case .failed = workout.stravaState {
-                        Button("Retry Strava Upload") { workout.retryStravaUpload() }.font(.caption)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let routeText = workout.route.map { route in
+            let elevation = route.hasElevation ? " · +\(Int(route.elevationGainMeters))m" : ""
+            return String(format: "%.1f km%@", route.totalDistanceMeters / 1000, elevation)
         }
+        let spokenRoute = workout.route.map { route in
+            let elevation = route.hasElevation ? " · +\(Int(route.elevationGainMeters))m" : ""
+            return String(format: "Route, %.1f kilometers%@", route.totalDistanceMeters / 1000, elevation)
+        }
+        let summary = workout.lastSummary.map { summary in
+            WatchSummaryPresentation(
+                distance: String(format: "%.2f km", summary.distanceMeters / 1000),
+                duration: clock(summary.elapsedSeconds),
+                cardiacDrift: summary.cardiacDriftPercent.map { String(format: "Cardiac drift: %.1f%%", $0) },
+                personalRecords: summary.brokenPRs.isEmpty ? nil : "New PRs: \(summary.brokenPRs.joined(separator: ", "))",
+                coachingNote: summary.coachingNote)
+        }
+        let retryUpload: Bool
+        if case .failed = workout.stravaState { retryUpload = true } else { retryUpload = false }
+        return WatchStartPage(
+            presentation: WatchStartPresentation(
+                retrySave: workout.run != nil, busy: workout.busy,
+                batteryMode: workout.batteryPolicy.mode, route: routeText, spokenRoute: spokenRoute,
+                status: workout.status, summary: summary,
+                uploadStatus: workout.stravaState.label, retryUpload: retryUpload),
+            startOrRetry: { if workout.run != nil { workout.deliver() } else { workout.start() } },
+            retryUpload: { workout.retryStravaUpload() },
+            routePreview: { navigationPage(nil) }, coaching: { coachingSettings })
     }
 
     private var coachingSettings: some View {
@@ -257,42 +238,13 @@ struct WatchRunView: View {
             let elapsed = run.elapsed(at: context.date)
             let gps = WatchGPSReadiness.evaluate(fix: workout.fix, now: context.date)
             let livePace = (gps == .locked || gps == .fair) ? (workout.smoothedPace ?? run.currentPace) : nil
-            ScrollView {
-                VStack(alignment: .leading, spacing: WatchStyle.compactSpacing) {
-                    metricPair {
-                        statusBadge(run.phase == .paused ? "Paused" : "Recording",
-                                    icon: run.phase == .paused ? "pause.fill" : "record.circle.fill",
-                                    tint: run.phase == .paused ? WatchStyle.caution : WatchStyle.positive)
-                        batteryModeBadge
-                    }
-                    if workout.wasCrashRestored {
-                        Text("Restored interrupted run")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(WatchStyle.caution)
-                    }
-                    metric("Elapsed", clock(elapsed), prominent: true)
-                    metric("Distance", String(format: "%.2f km", run.distance / 1000))
-                    metricPair {
-                        metric("Pace / km", pace(livePace), spokenLabel: "Pace per kilometer")
-                        metric("Avg. / km", pace(run.distance >= 100 ? elapsed * 1000 / run.distance : nil),
-                               spokenLabel: "Average pace per kilometer")
-                    }
-                    if !isLuminanceReduced {
-                        metricPair {
-                            let heartRate = run.heartRate.map { "\(Int($0)) bpm" }
-                            Label(heartRate ?? "—", systemImage: "heart.fill")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(WatchStyle.critical)
-                                .accessibilityLabel("Heart rate")
-                                .accessibilityValue(heartRate ?? "Unavailable")
-                            Label(gps.label, systemImage: "location.fill")
-                                .font(.caption2)
-                                .foregroundStyle(gps == .locked ? WatchStyle.positive : WatchStyle.caution)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .scrollBounceBehavior(.basedOnSize)
+            WatchMetricsPage(presentation: WatchMetricsPresentation(
+                paused: run.phase == .paused, restored: workout.wasCrashRestored,
+                batteryMode: workout.batteryPolicy.mode,
+                elapsed: clock(elapsed), distance: String(format: "%.2f km", run.distance / 1000),
+                pace: pace(livePace),
+                averagePace: pace(run.distance >= 100 ? elapsed * 1000 / run.distance : nil),
+                heartRate: run.heartRate.map { "\(Int($0)) bpm" }, gps: gps, dimmed: isLuminanceReduced))
         }
     }
 
@@ -400,11 +352,13 @@ struct WatchRunView: View {
     private func pacingAndGhostPage(_ run: WatchRun) -> some View {
         TimelineView(.periodic(from: .now, by: workout.batteryPolicy.uiRefreshSeconds)) { context in
             let elapsed = run.elapsed(at: context.date)
+            let gps = WatchGPSReadiness.evaluate(fix: workout.fix, now: context.date)
+            let livePace = (gps == .locked || gps == .fair) ? (workout.smoothedPace ?? run.currentPace) : nil
             let ghost = WatchRaceGhost.evaluate(distanceMeters: run.distance,
                                                 elapsedSeconds: elapsed,
                                                 targetPaceSecondsPerKm: Double(targetPace))
             let gap = WatchTerrainPacing.gradeAdjustedPace(
-                paceSecondsPerKm: workout.smoothedPace ?? run.currentPace,
+                paceSecondsPerKm: livePace,
                 distanceMeters: workout.recentElevationDistanceMeters,
                 elevationDeltaMeters: workout.recentElevationDeltaMeters
             )
@@ -462,27 +416,13 @@ struct WatchRunView: View {
     // MARK: - Page 5: Controls & Battery
 
     private func controlsPage(_ run: WatchRun) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: WatchStyle.spacing) {
-                pageTitle("Controls")
-                if run.phase == .running {
-                    Button("Pause", systemImage: "pause.fill") { workout.pause() }
-                        .tint(WatchStyle.caution)
-                } else if workout.canResume {
-                    Button("Resume", systemImage: "play.fill") { workout.resume() }
-                        .tint(WatchStyle.positive)
-                }
-                Button("Finish", systemImage: "stop.fill", role: .destructive) {
-                    confirmingFinish = true
-                }
-                Toggle("Battery Saver", isOn: $forceBatterySaver)
-                    .font(.caption)
-                batteryModeBadge
-                if !workout.status.isEmpty {
-                    Text(workout.status).font(.caption).foregroundStyle(WatchStyle.secondary)
-                }
-            }
-        }
+        WatchControlsPage(
+            presentation: WatchControlsPresentation(
+                running: run.phase == .running, canResume: workout.canResume,
+                batteryMode: workout.batteryPolicy.mode, status: workout.status),
+            forceBatterySaver: $forceBatterySaver,
+            pause: { workout.pause() }, resume: { workout.resume() },
+            finish: { confirmingFinish = true })
     }
 
     // MARK: - Helpers
@@ -494,16 +434,6 @@ struct WatchRunView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func primaryAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .frame(maxWidth: .infinity, minHeight: StrapDesign.Layout.minimumTarget)
-        }
-        .buttonStyle(.borderedProminent)
-        .foregroundStyle(WatchStyle.canvas)
-        .disabled(workout.busy)
-    }
-
     private func statusBadge(_ title: String, icon: String, tint: Color) -> some View {
         Label(title, systemImage: icon)
             .font(.caption2.weight(.semibold))
@@ -511,20 +441,6 @@ struct WatchRunView: View {
             .padding(.horizontal, WatchStyle.spacing)
             .padding(.vertical, WatchStyle.compactSpacing)
             .background(tint.opacity(0.16), in: Capsule())
-    }
-
-    @ViewBuilder
-    private var batteryModeBadge: some View {
-        switch workout.batteryPolicy.mode {
-        case .normal:
-            EmptyView()
-        case .saver:
-            statusBadge("Saver", icon: "bolt.slash", tint: WatchStyle.caution)
-                .accessibilityLabel("Battery Saver active")
-        case .ambient:
-            statusBadge("Dimmed", icon: "sun.min", tint: WatchStyle.secondary)
-                .accessibilityLabel("Always On display dimmed")
-        }
     }
 
     private func metricPair<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -586,7 +502,7 @@ struct WatchRunView: View {
     private func pace(_ seconds: Double?) -> String { seconds.map(clock) ?? "—" }
 }
 
-private enum WatchStyle {
+enum WatchStyle {
     static let canvas = color(StrapDesign.Palette.canvas)
     static let surface = color(StrapDesign.Palette.surface)
     static let text = color(StrapDesign.Palette.text)

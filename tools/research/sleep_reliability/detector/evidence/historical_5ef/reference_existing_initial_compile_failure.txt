@@ -1,0 +1,10 @@
+Included SleepBathroomBreakMergingTests: 14 unchanged test bodies
+Included SleepDetectInvalidMotionTests: 5 unchanged test bodies
+Included SleepEarlyEveningAndWakeGapRegressionTests: 8 unchanged test bodies
+/tmp/tmp.uHEi71rM2v/Existing_SleepBathroomBreakMergingTests.swift:134:23: error: cannot find 'SleepStager' in scope
+132 | 
+133 |         // Run staging on the merged period: verify bathroom break is scored as wake minutes
+134 |         let staging = SleepStager.stage(samples: samples, period: night)
+    |                       `- error: cannot find 'SleepStager' in scope
+135 |         XCTAssertGreaterThanOrEqual(staging.wakeMinutes, 10, "Bathroom break must be staged as awake time in bed")
+136 |         XCTAssertGreaterThan(staging.asleepMinutes, 300, "Asleep minutes must combine both sleep segments")

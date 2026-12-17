@@ -1,0 +1,434 @@
+{
+  "schema_version": "maverick-50.41-motion-contract-v3",
+  "generated_date": "2026-12-15",
+  "reference_firmware": {
+    "version": "50.41.1.0",
+    "architecture": "ARM:LE:32:Cortex",
+    "rebase_offset": "0x49000",
+    "binary_size_bytes": 1734960,
+    "binary_sha256": "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80",
+    "zbin_size_bytes": 1152584,
+    "zbin_sha256": "1eddf82b2f97d28cad36baf494eae250130e2bd0fe54a538fca68593f8ff0c04",
+    "executable_code_range": {
+      "file_offset_start": "0x000000",
+      "file_offset_end": "0x0adbdc",
+      "va_start": "0x049000",
+      "va_end": "0x0f6bdc",
+      "function_count": 2820
+    },
+    "non_code_rodata_and_init_range": {
+      "file_offset_start": "0x0adc00",
+      "file_offset_end": "0x1a7930",
+      "va_start": "0x0f6c00",
+      "va_end": "0x1f0930"
+    }
+  },
+  "installed_mg_target": {
+    "hardware_id": "WS50_r00",
+    "firmware_version": "50.44.1.0",
+    "local_firmware_archive_available": false,
+    "cross_version_equivalence_assumed": false
+  },
+  "packet_producers": {
+    "header_builder_va": "0x00098bfc",
+    "header_builder_file_offset": "0x04fbfc",
+    "active_revisions": [
+      {
+        "revision": 16,
+        "label": "R16",
+        "wrapper_va": "0x000991ec",
+        "serializer_va": "0x000989c8",
+        "purpose": "Raw 18-bit ECG (<=500 samples) + lead I/Q + 11-byte ECGStatus (byte 20 additional_hr_raw skipped)",
+        "motion_payload": false
+      },
+      {
+        "revision": 17,
+        "label": "R17",
+        "wrapper_va": "0x00099308",
+        "serializer_va": "0x0009883a",
+        "purpose": "Filtered 16-bit ECG (<=100 samples) + ECGStatus",
+        "motion_payload": false
+      },
+      {
+        "revision": 18,
+        "label": "R18",
+        "wrapper_va": "0x00098c48",
+        "serializer_va": "0x00098294",
+        "purpose": "Per-second biometric summary (112B inner) including accel summary, steps, gait, spectral peak, optical stats, SLEEPFLAG",
+        "motion_payload": true
+      },
+      {
+        "revision": 20,
+        "label": "R20",
+        "wrapper_va": "0x00098d60",
+        "serializer_va": "0x0009856c",
+        "purpose": "5-block optical PPG waveform buffer (2128B inner)",
+        "motion_payload": false
+      },
+      {
+        "revision": 21,
+        "label": "R21",
+        "wrapper_va": "0x00098e80",
+        "serializer_va": "0x00098694",
+        "purpose": "100 Hz 6-axis raw IMU (3-axis accel + 3-axis gyro, 1232B inner)",
+        "motion_payload": true
+      },
+      {
+        "revision": 22,
+        "label": "R22",
+        "wrapper_va": "0x00098fa0",
+        "serializer_va": "0x000987e0",
+        "purpose": "Diagnostic research telemetry (176B inner, tags 1..6, 8, and 9): IBI, tag4 steps, tag5 PIP copy, tag6 decimated 25 Hz accel + wrapping counters, tag8 PCONF-gated error counters",
+        "motion_payload": true
+      },
+      {
+        "revision": 26,
+        "label": "R26",
+        "wrapper_va": "0x000990cc",
+        "serializer_va": "0x0009879e",
+        "purpose": "25-sample 20-bit optical PIP waveform (76B inner) reading same 72-byte PIP ring buffer as R22 tag 5 bytes 15..82",
+        "motion_payload": false
+      }
+    ],
+    "absent_revisions": [9, 12, 19, 24, 25, 28],
+    "r19_24_25_28_producer_scan": {
+      "scan_range_va": "0x00094000..0x0009a000",
+      "scheduler_va": "0x00094ba0",
+      "verified_producers_found": 0,
+      "conclusion": "No R19, R24, R25, or R28 packet builders exist in 50.41.1.0; only R16, R17, R18, R20, R21, R22, and R26 are scheduled."
+    }
+  },
+  "firmware_models_and_fsms": [
+    {
+      "id": "edmp_hw_step_gait",
+      "kind": "imu_hardware_dmp",
+      "classifier_role": "gait_and_step_counter",
+      "is_general_sport_classifier": false,
+      "states": {"0": "STILL", "1": "WALK", "2": "RUN", "255": "UNINITIALIZED"},
+      "outputs": ["R18 inner[49:51] u16 steps", "R18 inner[51] u8 cadence_spm", "R18 inner[55] u8 gait_class"]
+    },
+    {
+      "id": "sw_step_selector_mlp_51_32_32_1",
+      "kind": "float32_mlp",
+      "topology": [51, 32, 32, 1],
+      "va": "0x000bc030",
+      "file_offset": "0x073030",
+      "weights_file_offset": "0x162010",
+      "weights_va": "0x001ab010",
+      "classifier_role": "software_step_vs_hw_pedometer_selector",
+      "is_general_sport_classifier": false,
+      "thresholds": {"ema_alpha": 0.7, "activation_threshold": 0.24},
+      "outputs": ["context+0xefb flag", "R18 inner[56] |= 0x10", "R18 inner[49:51] u16 SW steps"]
+    },
+    {
+      "id": "hr_adaptive_weight_mlp_45_15_10_10_1",
+      "kind": "int8_quantized_mlp",
+      "topology": [45, 15, 10, 10, 1],
+      "va": "0x000b1234",
+      "file_offset": "0x068234",
+      "scales_file_offset": "0x10b1a8",
+      "scales_va": "0x001541a8",
+      "weights_init_file_offset": "0x1a5f30",
+      "classifier_role": "hr_optical_vs_motion_weighting",
+      "is_general_sport_classifier": false,
+      "clamp_range": [103, 113],
+      "outputs": ["sigmoid weight [0.0348, 0.9652] to HR tracker 0x000ac6ec / 0x000b6d0c"]
+    },
+    {
+      "id": "strap_fit_detector_xgb",
+      "kind": "xgboost_ensemble",
+      "va": "0x000af1dc",
+      "file_offset": "0x0661dc",
+      "helper_va": "0x000af7e0",
+      "classifier_role": "wrist_fit_quality",
+      "is_general_sport_classifier": false,
+      "thresholds": {"score_threshold": 0.55, "confidence_gate": 0.4, "window_s": 60},
+      "states": ["0", "1", "2", "3"],
+      "outputs": ["internal fit quality state; 18 spectral features via 0x000ae404"]
+    },
+    {
+      "id": "optical_signal_quality_29tree",
+      "kind": "tree_ensemble",
+      "tree_count": 29,
+      "va": "0x000aeaec",
+      "file_offset": "0x065aec",
+      "caller_va": "0x000ad668",
+      "classifier_role": "optical_signal_quality",
+      "is_general_sport_classifier": false,
+      "scaling": "trunc(clamp((score + 2.0) * (0.5 or 0.25), 0.0, 1.0) * 255.0 + 0.5)",
+      "outputs": ["result+0xa41 -> R18 inner[32] (u8 0..255)"]
+    },
+    {
+      "id": "hr_cnn_lstm",
+      "kind": "conv1d_rnn_lstm",
+      "va": "0x000babc8",
+      "file_offset": "0x071bc8",
+      "caller_va": "0x000ac6ec",
+      "classifier_role": "heart_rate_estimator",
+      "is_general_sport_classifier": false,
+      "clamp_bpm": [30.0, 210.0],
+      "outputs": ["0x100ae914 float BPM -> R18 inner[14] / inner[29]"]
+    },
+    {
+      "id": "sleepflag_motion_fsm",
+      "kind": "state_machine",
+      "va": "0x000afbbc",
+      "file_offset": "0x066bbc",
+      "classifier_role": "sleep_stillness_posture_fsm",
+      "is_general_sport_classifier": false,
+      "history_window_s": 30,
+      "states": {"0": "WAKE", "1": "STILL", "2": "SLEEP", "3": "UP"},
+      "thresholds": {
+        "dynamic_accel_low": 0.025,
+        "dynamic_accel_mid": 0.03,
+        "dynamic_accel_high": 0.04,
+        "sleep_gate": 0.3
+      },
+      "outputs": ["R18 output+4 bits 29..30 -> inner[27] bits 5..6", "R18 inner[73] bits 4..5"]
+    }
+  ],
+  "motion_features": [
+    {
+      "id": "r18_dynamic_accel_g",
+      "packet": "R18",
+      "inner_offset": 33,
+      "frame_offset": 41,
+      "byte_length": 4,
+      "wire_type": "float32_le",
+      "unit": "g",
+      "sample_rate_hz": 100.0,
+      "window_samples": 100,
+      "padding_rule": "clamp index at (accel_count - 1), repeating last sample to 100",
+      "scale_from_raw": 0.000244140625,
+      "firmware_va": "0x000a221c",
+      "formula": "max_{i=1..99} abs(sqrt(x[i]^2+y[i]^2+z[i]^2) - sqrt(x[i-1]^2+y[i-1]^2+z[i-1]^2))",
+      "strap_decoder": "whoop.records.V18Sample.dynamic_accel_g",
+      "strap_utilization": "decoded_stored_consumed",
+      "strap_consumers": ["whoop/activity.py", "whoop/health.py", "whoop/accuracy/comparator.py", "whoop/accuracy/quality.py"],
+      "sport_utility": "Distinguishes high-jerk impacts (Running) and rapid strokes from smooth cyclic motion (Cycling/Stationary)"
+    },
+    {
+      "id": "r18_gravity_g",
+      "packet": "R18",
+      "inner_offset": 37,
+      "frame_offset": 45,
+      "byte_length": 12,
+      "wire_type": "float32_le[3]",
+      "unit": "g",
+      "sample_rate_hz": 100.0,
+      "window_samples": 100,
+      "scale_from_raw": 0.000244140625,
+      "firmware_va": "0x000a308e",
+      "helper_va": "0x000a0fdc",
+      "formula": "(mean(x_0..99), mean(y_0..99), mean(z_0..99))",
+      "strap_decoder": "whoop.records.V18Sample.gravity_g",
+      "strap_utilization": "decoded_stored_partially_consumed",
+      "strap_consumers": ["whoop/health.py (_run_is_deeply_quiescent orientation range check)"],
+      "sport_utility": "Separates handlebar-fixed pronated wrist (Cycling), barbell/dumbbell orientation shifts (Weightlifting), and arm-swing postures (Walking/Running/Rowing)"
+    },
+    {
+      "id": "r18_step_counter",
+      "packet": "R18",
+      "inner_offset": 49,
+      "frame_offset": 57,
+      "byte_length": 2,
+      "wire_type": "uint16_le",
+      "unit": "steps",
+      "selector_flag_offset": 56,
+      "selector_flag_mask": "0x10",
+      "formula": "ICM-45686 EDMP hardware step counter OR 0x000bc030 SW MLP override when inner[56]&0x10",
+      "strap_decoder": "whoop.records.V18Sample.step_motion_counter",
+      "strap_utilization": "decoded_stored_consumed",
+      "strap_consumers": ["whoop/steps.py", "whoop/activity.py"],
+      "sport_utility": "High step rate indicates Walking/Running/Elliptical; low step rate with high HR indicates Cycling/Rowing/Strength"
+    },
+    {
+      "id": "r18_step_cadence",
+      "packet": "R18",
+      "inner_offset": 51,
+      "frame_offset": 59,
+      "byte_length": 1,
+      "wire_type": "uint8",
+      "unit": "steps_per_minute_edmp",
+      "strap_decoder": "whoop.records.V18Sample.step_cadence",
+      "strap_utilization": "decoded_only_warned_half_scale",
+      "strap_consumers": ["Note in whoop/activity.py: reads lower than true steps/min"],
+      "sport_utility": "Secondary cadence cue; prefer step_motion_counter rate + R21 spectral peak"
+    },
+    {
+      "id": "r18_gait_class",
+      "packet": "R18",
+      "inner_offset": 55,
+      "frame_offset": 63,
+      "byte_length": 1,
+      "wire_type": "uint8",
+      "enum": {"0": "STILL", "1": "WALK", "2": "RUN", "255": "UNINITIALIZED"},
+      "strap_decoder": "whoop.records.V18Sample.activity_class",
+      "strap_utilization": "decoded_only_not_used_as_sport",
+      "strap_consumers": [],
+      "sport_utility": "Differentiates STILL/WALK/RUN hardware gait only; never maps Cycling/Rowing/Swimming/Weightlifting"
+    },
+    {
+      "id": "r18_spectral_dominant_freq",
+      "packet": "R18",
+      "inner_offset": 97,
+      "frame_offset": 105,
+      "byte_length": 1,
+      "wire_type": "uint8",
+      "sample_rate_hz": 25.0,
+      "fft_points": 2048,
+      "bin_spacing_hz": 0.01220703125,
+      "bin_spacing_cpm": 0.732421875,
+      "bin_clamp": [21, 573],
+      "wire_max_bin": 255,
+      "harmonic_matcher_max_cpm": 419.677734375,
+      "wire_max_cpm": 186.767578125,
+      "observation_window_samples": 250,
+      "observation_window_seconds": 10.0,
+      "firmware_va": "0x000ae404",
+      "harmonic_selector_va": "0x000b4074",
+      "saturator_va": "0x000a8b24",
+      "saturator_file_offset": "0x05fb24",
+      "ratio_gate_threshold": 1.666,
+      "low_freq_threshold_hz": 0.6,
+      "formula": "clamp_u8(round(peak_hz * 2048.0 / 25.0)) where 0=absent/gated and 255=saturated >= 186.77 cpm (3.1128 Hz); 573.0f in 0x000b4074 is the internal 20-harmonic FFT bin ceiling, not the uint8 denominator.",
+      "strap_decoder": "V18Sample.auxiliary_byte(97)",
+      "strap_utilization": "decoded_raw_auxiliary_unused_downstream",
+      "physical_role": "Optical PPG motion-harmonic cancellation fundamental frequency (21s median-filtered, +-25%/0.5 rate-limited); NOT a repetition counter.",
+      "sport_utility": "Periodic cadence cue up to ~187 cpm when nonzero (Rowing/Running/Cycling/Walking cadence), secondary to full-spectrum 100 Hz R21 Goertzel features."
+    },
+    {
+      "id": "r18_optical_stats_98_101",
+      "packet": "R18",
+      "inner_offset": 98,
+      "frame_offset": 106,
+      "byte_length": 4,
+      "wire_type": "uint8, uint8, int8, int8",
+      "sentinel": {"psnr_b_init": -128, "psnr_a_init": -128},
+      "formula": "inner[98]=trunc(clamp(stat_b*8,0,255)), inner[99]=trunc(clamp(stat_a*8,0,255)), inner[100]=i8(psnr_b), inner[101]=i8(psnr_a)",
+      "strap_decoder": "V18Sample.auxiliary_byte(98/99), V18Sample.psnr_b (100), V18Sample.psnr_a (101)",
+      "strap_utilization": "decoded_raw_auxiliary_unused_for_activity",
+      "sport_utility": "Optical artifact indicator (motion coupling into PPG); zero direct kinematic utility except artifact gating"
+    },
+    {
+      "id": "r18_byte32_disambiguation",
+      "packet": "R18",
+      "full_frame_offset_32": {
+        "frame_offset": 32,
+        "inner_offset": 24,
+        "meaning": "LSB of 32-bit SLEEPFLAG/status word output+4 (inner[24:28]), decoded via V18Sample.auxiliary_byte(24)"
+      },
+      "inner_offset_32": {
+        "frame_offset": 40,
+        "inner_offset": 32,
+        "meaning": "0x000aeaec 29-tree optical quality score scaled 0..255, decoded via V18Sample.auxiliary_byte(32)"
+      }
+    },
+    {
+      "id": "fw_internal_orientation_stillness_000b2574",
+      "packet": "INTERNAL_ONLY_NOT_ON_WIRE",
+      "firmware_va": "0x000b2574",
+      "file_offset": "0x069574",
+      "window_s": 5,
+      "thresholds": {
+        "axis_x_delta_g": 0.2,
+        "axis_y_delta_g": 0.12,
+        "stationary_flat_abs_x_max_g": 0.1,
+        "stationary_flat_abs_y_max_g": 0.5
+      },
+      "formula": "orientation_change_5s every 5s via |x.mean - prev_x| >= 0.20 or |y.mean - prev_y| >= 0.12; stationary_flat = |x.mean| < 0.10 and |y.mean| < 0.50",
+      "strap_utilization": "untransmitted_recomputable_in_strap_from_r18_gravity_g_or_r21",
+      "sport_utility": "Identifies flat stationary desk/nightstand state and discrete posture changes (set/rest/rep transitions)"
+    },
+    {
+      "id": "r21_six_axis_imu",
+      "packet": "R21",
+      "inner_length": 1232,
+      "inner_offsets": {
+        "accel_count_u16": 16,
+        "accel_xyz_int16_blocks": [20, 220, 420],
+        "gyro_count_u16": 622,
+        "gyro_xyz_int16_blocks": [632, 832, 1032]
+      },
+      "sample_rate_hz": 100.0,
+      "scales": {"accel_g_per_lsb": 0.000244140625, "gyro_dps_per_lsb": 0.06103515625},
+      "saturation_sentinels": [-32768, 32767],
+      "strap_decoder": "whoop.records.decode_v21_with_reason -> IMUBuffer",
+      "strap_utilization": "decoded_research_only_pr640_classifier",
+      "sport_utility": "Primary raw 100 Hz 6-DOF signal enabling PR #640 spectral, rotational, jerk, and repetition-counting features"
+    },
+    {
+      "id": "r22_tag6_decimated_motion",
+      "packet": "R22",
+      "tag": 6,
+      "inner_length": 176,
+      "sample_rate_hz": 25.0,
+      "window_samples": 25,
+      "body_offsets": {
+        "accel_xyz_25x_i16": [5, 55, 105],
+        "axis_activity_counters_u8": [155, 156, 157],
+        "suffix_byte_raw": 158,
+        "suffix_halfword_raw": 159
+      },
+      "counter_math": "signed 32-bit wrap -> uint8 difference / UDIV wrapping counters; zero-extended tail byte at body[159:161]",
+      "strap_decoder": "whoop.records.V22ResearchRecord.tag6_wire_fields",
+      "strap_utilization": "decoded_research_only",
+      "sport_utility": "Provides 25 Hz decimated accel and per-axis suprathreshold activity counters when full R21 is disabled"
+    },
+    {
+      "id": "r22_tag8_error_counters",
+      "packet": "R22",
+      "tag": 8,
+      "firmware_va": "0x000b1bec",
+      "file_offset": "0x068bec",
+      "pconf_flag": "enable_r22_v8_packets",
+      "formula": "Saturated uint8 counters of 0x3b/0x3c internal optical/motion error events copied into R22 tag 8 body",
+      "strap_utilization": "undecoded_diagnostic_tag",
+      "sport_utility": "Diagnostic quality counter only; no kinematic sport utility"
+    }
+  ],
+  "phase3_validation_summary": {
+    "indirect_dispatch_ghidra_total": 471,
+    "indirect_dispatch_linear_capstone_candidates": 681,
+    "indirect_dispatch_breakdown": {
+      "zephyr_log_cbprintf_vtable": 302,
+      "rtos_libc_cmsis_dsp": 46,
+      "zephyr_device_api_vtables": 34,
+      "cli_ble_flash_dispatchers": 8,
+      "sensor_region_sort_comparators": 5,
+      "other_driver_ble_shell_workqueue": 76,
+      "sport_classifier_indirect_sites": 0
+    },
+    "physical_r18_r21_cross_validation": {
+      "source_archive": "STRAP-diagnostics-95D19041-FE64-4838-A013-E7A20E3F29CF.zip",
+      "device_firmware": "50.44.1.0",
+      "paired_seconds_count": 20790,
+      "verified_lag_seconds": 0,
+      "dynamic_accel_mean_abs_err_g": 0.0,
+      "dynamic_accel_max_abs_err_f32_g": 0.0000010,
+      "gravity_xyz_max_abs_err_f32_g": 0.0,
+      "partial_r21_windows_matched": 55,
+      "sw_step_override_rate_all_r18": 0.02702
+    }
+  },
+  "pr640_handoff_mapping": {
+    "R21_HYBRID_DOMAIN": {
+      "dimension": 32,
+      "module": "whoop/accuracy/activity_hybrid.py (origin/pr-640)",
+      "firmware_source": "R21 100 Hz accel (1/4096 g/LSB) + gyro (2000/32768 dps/LSB)",
+      "recommended_additions": ["Compare computed maxAdjacentMagnitudeDelta vs R18 inner[33:37]", "Add 0x000b2574 stationary_flat & 5s orientation delta gates"]
+    },
+    "MOTION_DOMAIN": {
+      "dimension": 48,
+      "module": "whoop/accuracy/activity_sensor_fusion_v27.py (origin/pr-640)",
+      "firmware_source": "32-D hybrid + 16-D native 100 Hz Hann-tapered Goertzel spectral bands (0.3-15.0 Hz)",
+      "recommended_additions": ["Cross-check dominant spectral peak (Hz * 60) against R18 inner[97] 25 Hz 2048-pt FFT peak (0.7324 cpm/bin)"]
+    },
+    "JOINT_DOMAIN": {
+      "dimension": 58,
+      "module": "whoop/accuracy/activity_fusion_model_v28.py (origin/pr-640)",
+      "firmware_source": "48-D R21 motion + 10-D exact-clock R18 summary context",
+      "recommended_additions": ["Include R18 inner[56]&0x10 SW-step bit to disambiguate HW vs MLP step source", "Exclude unverified R18 inner[32] optical quality from kinematic inputs"]
+    }
+  }
+}

@@ -90,8 +90,14 @@ enum SleepStager {
         var lightToDeepTransitionScale = 1.0
         /// Shadow-only Deep->Light exit sensitivity; preserve the V1 row at 1.
         var deepToLightTransitionScale = 1.0
+        /// Shadow-only Light->REM entry sensitivity; preserve the V1 row at 1.
+        var lightToRemTransitionScale = 1.0
         /// Disable the REM clock bonus independently of the REM latency guard.
         var remClockPriorEnabled = true
+        /// Shadow-only multiplier on the positive late-night REM clock prior.
+        /// 1.0 = V1 (+0.60 * clock); 0.5 halves synthetic clock bias when
+        /// autonomicRatioWeight supplies physiological REM discrimination.
+        var remClockPriorScale = 1.0
         /// Disable only the firmware state-3 post-classification override.
         var state3WakeOverrideEnabled = true
         /// Test unclipped cardiac wake evidence during measured quiescence.
@@ -120,6 +126,21 @@ enum SleepStager {
         /// split RSA at rejected beats. Never infer beat continuity from HR in
         /// an empty RR second: V18 packet anchor/order remain unverified.
         var strictRRContinuity = false
+        /// Shadow-only. Allow bounded positive cardiac wake evidence during
+        /// measured quiescence only when corroborated by simultaneous local/robust
+        /// HR elevation and 5-minute HR variability (protecting low-variability REM).
+        var quietWakeCorroborated = false
+        /// Validated V4 autonomic sympathetic/parasympathetic balance weight on
+        /// quality-gated `log(SDNN / RMSSD)` z-score (+w for REM, -2/3 w for Deep).
+        /// 0 = V1 neutral.
+        var autonomicRatioWeight = 0.0
+        /// Validated V4 corroborated quiet-wake cardiac gate during quiescence.
+        /// Requires simultaneous elevated night-relative or local HR and HR variability.
+        var quietWakeCorroboratedV4 = false
+        /// Shadow-only. Optional epoch-aligned multimodal inputs (V21/V22 motion
+        /// artifact veto and clean-25Hz V20/V26 optical corroboration) bound to
+        /// the exact device, archive revision, and sleep session.
+        var multimodalEpochsByStart: [Int: MultimodalEpochInput]? = nil
 
         /// Replaces non-finite or out-of-domain experimental values with the V1
         /// neutral setting. Without this, one NaN reaches the Viterbi scores and
@@ -141,8 +162,11 @@ enum SleepStager {
             options.deepPriorOffset = coefficient(deepPriorOffset, 0)
             options.lightToDeepTransitionScale = nonNegative(lightToDeepTransitionScale, 1.0)
             options.deepToLightTransitionScale = nonNegative(deepToLightTransitionScale, 1.0)
+            options.lightToRemTransitionScale = nonNegative(lightToRemTransitionScale, 1.0)
+            options.remClockPriorScale = coefficient(nonNegative(remClockPriorScale, 1.0), 1.0)
             options.robustHRDeepWeight = coefficient(robustHRDeepWeight, 0)
             options.rmssdDeepWeight = coefficient(rmssdDeepWeight, 0)
+            options.autonomicRatioWeight = coefficient(nonNegative(autonomicRatioWeight, 0), 0)
             // A larger positive requirement intentionally withholds the feature.
             options.minRMSSDPairs = minRMSSDPairs > 0 ? minRMSSDPairs : 20
             options.maxRRArtifactFraction = maxRRArtifactFraction.isFinite
@@ -157,6 +181,11 @@ enum SleepStager {
                 // bounds reject malformed inputs; they do not change HR gates.
                 options.personalBaseline = nil
             }
+            if let multimodal = multimodalEpochsByStart {
+                options.multimodalEpochsByStart = multimodal.filter { key, item in
+                    key == item.startUnix && item.endUnixExclusive > item.startUnix
+                }
+            }
             return options
         }
 
@@ -169,6 +198,54 @@ enum SleepStager {
             options.rmssdDeepWeight = 0.3
             options.minNNCoverage = 0.5
             options.rmssdRequiresQuiescence = true
+            return options
+        }
+
+        /// V3 shadow candidate extending `candidate` with midrank flatness,
+        /// strict RR continuity, and corroborated quiet-awake discrimination.
+        static var candidateV3: V2Options {
+            var options = candidate
+            options.midrankFlatnessRank = true
+            options.strictRRContinuity = true
+            options.quietWakeCorroborated = true
+            return options
+        }
+
+        /// V4 shadow profile (reported Python reference benchmark on
+        /// 8,223 clinical DOD-H PSG epochs: kappa 0.159->0.231, Macro F1 0.352->0.410,
+        /// REM F1 0.297->0.407, Deep F1 0.455->0.491; and 20 real WHOOP 5.0 MG nights:
+        /// Deep 18.6%->23.9%, REM 13.4%->23.4%, Light 68.0%->52.8%, Wake F1 0.50->0.54).
+        static var candidateV4: V2Options {
+            var options = V2Options()
+            options.missingFlatnessNeutral = true
+            options.midrankFlatnessRank = true
+            options.autonomicRatioWeight = 0.45
+            options.quietWakeCorroboratedV4 = true
+            return options
+        }
+
+        /// Additional V4 candidate for native replay. Use the same scoring model
+        /// but refuse autonomic evidence from low-coverage or motion-corrupted RR.
+        static var candidateV4QualityGated: V2Options {
+            var options = candidateV4
+            options.strictRRContinuity = true
+            options.minNNCoverage = 0.5
+            options.rmssdRequiresQuiescence = true
+            return options
+        }
+
+        /// V5 shadow candidate extending `candidateV4QualityGated` with REM
+        /// consolidation (`lightToRemTransitionScale = 0.5`, `remClockPriorScale = 0.5`)
+        /// and gentle Deep consolidation (`deepToLightTransitionScale = 0.75`).
+        /// Replayed across 21 retained main nights (>= 3h) against 322-night WHOOP
+        /// personal reference (Deep 25.9%, REM 22.9%, Light 51.3%, Wake 13.1%):
+        /// eliminates V4's REM over-calling/fragmentation (33.0% / 12.0 bouts ->
+        /// ~24.8% / 8.6 bouts) while preserving V4's quiet-awake recovery (~14.1%).
+        static var candidateV5: V2Options {
+            var options = candidateV4QualityGated
+            options.lightToRemTransitionScale = 0.5
+            options.remClockPriorScale = 0.5
+            options.deepToLightTransitionScale = 0.75
             return options
         }
 
@@ -194,6 +271,7 @@ enum SleepStager {
                 ("rem_clock_prior_off", with { $0.remClockPriorEnabled = false }),
                 ("state3_wake_override_off", with { $0.state3WakeOverrideEnabled = false }),
                 ("quiet_wake_cardiac_unclipped", with { $0.quietWakeCardiacUnclipped = true }),
+                ("quiet_wake_corroborated", with { $0.quietWakeCorroborated = true }),
                 ("robust_hr_deep_0_4", with { $0.robustHRDeepWeight = 0.4 }),
                 ("rmssd_deep_0_3", with { $0.rmssdDeepWeight = 0.3 }),
                 ("rmssd_deep_0_3_coverage_only", with {
@@ -209,7 +287,11 @@ enum SleepStager {
                     $0.minNNCoverage = 0.5
                     $0.rmssdRequiresQuiescence = true
                 }),
-                ("candidate_v2", candidate)
+                ("candidate_v2", candidate),
+                ("candidate_v3", candidateV3),
+                ("candidate_v4", candidateV4),
+                ("candidate_v4_quality_gated", candidateV4QualityGated),
+                ("candidate_v5", candidateV5)
             ]
         }
     }
@@ -1082,16 +1164,45 @@ enum SleepStager {
     /// scales use the V1 row; even the largest finite scale cannot make a
     /// negative self-transition or a row with probability above one.
     static func transitionProbabilities(lightToDeepScale: Double = 1.0,
-                                        deepToLightScale: Double = 1.0)
+                                        deepToLightScale: Double = 1.0,
+                                        lightToRemScale: Double = 1.0)
         -> [SleepStage: [SleepStage: Double]] {
         var table = transition
-        if lightToDeepScale != 1.0, lightToDeepScale.isFinite, lightToDeepScale >= 0,
-           var row = table[.light] {
-            let base = row[.deep] ?? 0
-            let available = base + (row[.light] ?? 0)
-            let next = min(available, max(0, base * lightToDeepScale))
-            row[.deep] = next
-            row[.light] = available - next
+        // A neutral (or invalid) REM modifier must leave the existing
+        // Light-to-Deep-only transition contract intact. In particular,
+        // saturating the Deep transition cannot consume REM probability.
+        let remScale = lightToRemScale.isFinite && lightToRemScale >= 0
+            ? lightToRemScale : 1.0
+        if remScale == 1.0 {
+            if lightToDeepScale != 1.0, lightToDeepScale.isFinite, lightToDeepScale >= 0,
+               var row = table[.light] {
+                let base = row[.deep] ?? 0
+                let available = base + (row[.light] ?? 0)
+                let next = min(available, max(0, base * lightToDeepScale))
+                row[.deep] = next
+                row[.light] = available - next
+                table[.light] = row
+            }
+        } else if var row = table[.light] {
+            let baseDeep = row[.deep] ?? 0
+            let baseRem = row[.rem] ?? 0
+            let baseLight = row[.light] ?? 0
+            let budget = baseDeep + baseRem + baseLight
+            let nextDeep = (lightToDeepScale.isFinite && lightToDeepScale >= 0)
+                ? max(0, baseDeep * lightToDeepScale) : baseDeep
+            let nextRem = (lightToRemScale.isFinite && lightToRemScale >= 0)
+                ? max(0, baseRem * lightToRemScale) : baseRem
+            let outgoing = nextDeep + nextRem
+            if outgoing > budget, outgoing > 0 {
+                let scale = budget / outgoing
+                row[.deep] = nextDeep * scale
+                row[.rem] = nextRem * scale
+                row[.light] = 0
+            } else {
+                row[.deep] = nextDeep
+                row[.rem] = nextRem
+                row[.light] = budget - outgoing
+            }
             table[.light] = row
         }
         if deepToLightScale != 1.0, deepToLightScale.isFinite, deepToLightScale >= 0,
@@ -1108,10 +1219,12 @@ enum SleepStager {
 
     static func viterbi(_ emissions: [[SleepStage: Double]],
                        lightToDeepScale: Double = 1.0,
-                       deepToLightScale: Double = 1.0) -> [SleepStage] {
+                       deepToLightScale: Double = 1.0,
+                       lightToRemScale: Double = 1.0) -> [SleepStage] {
         guard !emissions.isEmpty else { return [] }
         let table = transitionProbabilities(lightToDeepScale: lightToDeepScale,
-                                            deepToLightScale: deepToLightScale)
+                                            deepToLightScale: deepToLightScale,
+                                            lightToRemScale: lightToRemScale)
         var logTransition: [SleepStage: [SleepStage: Double]] = [:]
         for (source, row) in table {
             var logged: [SleepStage: Double] = [:]
@@ -1249,7 +1362,8 @@ enum SleepStager {
         let base = baseEmissions(epochs, population: population, shadowV16: shadowV16,
                                  v2: v2, wantDetails: false)
         return viterbi(base.emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0,
-                       deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0)
+                       deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0,
+                       lightToRemScale: v2?.lightToRemTransitionScale ?? 1.0)
     }
 
     private static func stageEpochs(
@@ -1273,7 +1387,8 @@ enum SleepStager {
             }
         }
         var labels = viterbi(emissions, lightToDeepScale: v2?.lightToDeepTransitionScale ?? 1.0,
-                             deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0)
+                             deepToLightScale: v2?.deepToLightTransitionScale ?? 1.0,
+                             lightToRemScale: v2?.lightToRemTransitionScale ?? 1.0)
         if let originalEmissions {
             func winner(_ scores: [SleepStage: Double]) -> SleepStage {
                 stageOrder.max { (scores[$0] ?? -.infinity) < (scores[$1] ?? -.infinity) } ?? .light
@@ -1395,13 +1510,57 @@ enum SleepStager {
         return value
     }
 
+    private static func effectiveQuiescent(_ epoch: Epoch, _ options: V2Options?) -> Bool {
+        if let mm = options?.multimodalEpochsByStart?[epoch.start], mm.hasMotionArtifact {
+            return false
+        }
+        return motionQuiescent(epoch)
+    }
+
     /// RMSSD that may score Deep: quality-qualified and, when requested, measured
     /// during positively-evidenced motion quiescence. The same gate defines the
     /// z-score population so excluded epochs cannot skew the night's reference.
     private static func gatedRMSSD(_ epoch: Epoch, _ options: V2Options) -> Double? {
         guard let value = qualifiedRMSSD(epoch, options) else { return nil }
-        if options.rmssdRequiresQuiescence && !motionQuiescent(epoch) { return nil }
+        if options.rmssdRequiresQuiescence && !effectiveQuiescent(epoch, options) { return nil }
         return value
+    }
+
+    private static func qualifiedAutonomicLogRatio(_ epoch: Epoch, _ options: V2Options) -> Double? {
+        guard let rmssd = gatedRMSSD(epoch, options), rmssd > 0,
+              let sdnn = epoch.sdnn, sdnn.isFinite, sdnn > 0 else { return nil }
+        let ratio = log(sdnn / rmssd)
+        return ratio.isFinite ? ratio : nil
+    }
+
+    private static func corroboratedQuietWakeV4(
+        rawAwakeCardiac: Double,
+        zVar: Double,
+        localHRZ: Double,
+        robustHRZ: Double?
+    ) -> Double {
+        let rz = robustHRZ ?? 0
+        if rz > 1.4 && zVar > 0.5 {
+            return min(2.0, 0.8 * rz + 0.5 * zVar)
+        }
+        if localHRZ > 1.4 && zVar > 0.8 {
+            return min(1.8, 0.5 * localHRZ + 0.6 * zVar)
+        }
+        return min(0, rawAwakeCardiac)
+    }
+
+    private static func corroboratedQuietWake(
+        rawAwakeCardiac: Double,
+        zVar: Double,
+        localHRZ: Double,
+        robustHRZ: Double?
+    ) -> Double {
+        let rz = robustHRZ ?? 0
+        if (localHRZ > 1.25 && zVar > 0.75) || (rz > 1.8 && zVar > 0.25) {
+            let positive = max(rawAwakeCardiac, 0.45 * rz + 0.45 * max(0, zVar))
+            return min(1.8, 0.65 * positive)
+        }
+        return min(0, rawAwakeCardiac)
     }
 
     private static func baseEmissions(_ epochs: [Epoch], population: [Epoch], shadowV16: Bool,
@@ -1418,25 +1577,53 @@ enum SleepStager {
         let zRMSSD: ((Double?) -> Double)? = v2.map { options in
             zScorer(population.map { gatedRMSSD($0, options) })
         }
+        let zAutonomicRatio: ((Double?) -> Double)? = v2.flatMap { options in
+            guard options.autonomicRatioWeight > 0 else { return nil }
+            return zScorer(population.map { qualifiedAutonomicLogRatio($0, options) })
+        }
 
         var emissions: [[SleepStage: Double]] = []
         var details: [EmissionDetail] = []
         for (index, epoch) in epochs.enumerated() {
             let lhr = localHRZ[index]
+            let zv = zVar(epoch.hrVar)
+            let quiescent = effectiveQuiescent(epoch, v2)
+            let rawRobustHRZ: Double? = {
+                guard let reference = hrReference, let hr = epoch.hr else { return nil }
+                return (hr - reference.center) / reference.scale
+            }()
             var gate = deepGateSlope
                 * max(0, percentileRank(flatSorted, epoch.hrFlat11, midrank: midrank) - deepGateThreshold)
             if let v2 {
                 if epoch.hrFlat11 == nil && v2.missingFlatnessNeutral { gate = 0 }
                 gate *= v2.flatnessGateScale
             }
-            var awakeCardiac = 0.8 * zVar(epoch.hrVar) + 0.4 * lhr
-            if motionQuiescent(epoch) && !(v2?.quietWakeCardiacUnclipped ?? false) {
-                awakeCardiac = shadowV16 ? shadowQuietWake(zVar: zVar(epoch.hrVar), localHRZ: lhr) : min(0, awakeCardiac)
+            var awakeCardiac = 0.8 * zv + 0.4 * lhr
+            if quiescent && !(v2?.quietWakeCardiacUnclipped ?? false) {
+                if shadowV16 {
+                    awakeCardiac = shadowQuietWake(zVar: zv, localHRZ: lhr)
+                } else if v2?.quietWakeCorroboratedV4 == true {
+                    awakeCardiac = corroboratedQuietWakeV4(
+                        rawAwakeCardiac: awakeCardiac,
+                        zVar: zv,
+                        localHRZ: lhr,
+                        robustHRZ: rawRobustHRZ
+                    )
+                } else if v2?.quietWakeCorroborated == true {
+                    awakeCardiac = corroboratedQuietWake(
+                        rawAwakeCardiac: awakeCardiac,
+                        zVar: zv,
+                        localHRZ: lhr,
+                        robustHRZ: rawRobustHRZ
+                    )
+                } else {
+                    awakeCardiac = min(0, awakeCardiac)
+                }
             }
             var emission: [SleepStage: Double] = [
-                .deep: -1.1 * zVar(epoch.hrVar) - 0.5 * zMove(epoch.moveFrac)
+                .deep: -1.1 * zv - 0.5 * zMove(epoch.moveFrac)
                     - gate + baseLogPrior[.deep]!,
-                .rem: 0.6 * zVar(epoch.hrVar) - 0.6 * zMove(epoch.moveFrac)
+                .rem: 0.6 * zv - 0.6 * zMove(epoch.moveFrac)
                     + 0.4 * lhr + baseLogPrior[.rem]!,
                 .light: baseLogPrior[.light]!,
                 .wake: zMove(epoch.moveFrac) + awakeCardiac + baseLogPrior[.wake]!
@@ -1444,11 +1631,20 @@ enum SleepStager {
             // Pass 1 keeps the latency guards disabled; pass 2 re-adds them
             // from the onset that first pass finds.
             var prior = cyclePrior(clock: epoch.clock, minutesSinceOnset: .infinity)
-            if v2?.remClockPriorEnabled == false { prior[.rem] = 0 }
+            if v2?.remClockPriorEnabled == false {
+                prior[.rem] = 0
+            } else if let scale = v2?.remClockPriorScale, scale != 1.0 {
+                prior[.rem] = (prior[.rem] ?? 0) * scale
+            }
             for stage in stageOrder {
                 emission[stage]! += prior[stage]!
             }
-            if epoch.jerkMax > epoch.jerkScale * jerkFloorGateMult {
+            let v18JerkTriggered = epoch.jerkMax > epoch.jerkScale * jerkFloorGateMult
+            if v18JerkTriggered {
+                emission[.wake]! += motionGateBoost
+            } else if let mm = v2?.multimodalEpochsByStart?[epoch.start],
+                      mm.hasMotionArtifact,
+                      (epoch.dynamicMotionFraction ?? 0) < 0.25 {
                 emission[.wake]! += motionGateBoost
             }
             // Only substantial, sustained measured acceleration adds wake
@@ -1467,18 +1663,23 @@ enum SleepStager {
                 emission[.deep]! += v2.deepPriorOffset
                 // Relative-HR evidence needs positive evidence of quiescence;
                 // a missing or active motion channel contributes nothing.
-                if v2.robustHRDeepWeight != 0, let reference = hrReference,
-                   let hr = epoch.hr, motionQuiescent(epoch) {
-                    let z = min(3, max(-3, (hr - reference.center) / reference.scale))
+                if v2.robustHRDeepWeight != 0, let rawZ = rawRobustHRZ, quiescent {
+                    let z = min(3, max(-3, rawZ))
                     detail.robustHRZ = z
                     detail.hrTerm = -v2.robustHRDeepWeight * z
                     emission[.deep]! += detail.hrTerm
-                } else if let reference = hrReference, let hr = epoch.hr {
-                    detail.robustHRZ = min(3, max(-3, (hr - reference.center) / reference.scale))
+                } else if let rawZ = rawRobustHRZ {
+                    detail.robustHRZ = min(3, max(-3, rawZ))
                 }
                 if v2.rmssdDeepWeight != 0, let zRMSSD, let value = gatedRMSSD(epoch, v2) {
                     detail.rmssdTerm = v2.rmssdDeepWeight * min(3, max(-3, zRMSSD(value)))
                     emission[.deep]! += detail.rmssdTerm
+                }
+                if v2.autonomicRatioWeight > 0, let zAutonomicRatio,
+                   let logRatio = qualifiedAutonomicLogRatio(epoch, v2) {
+                    let zr = min(3, max(-3, zAutonomicRatio(logRatio)))
+                    emission[.rem]! += v2.autonomicRatioWeight * zr
+                    emission[.deep]! -= (2.0 / 3.0) * v2.autonomicRatioWeight * zr
                 }
             }
             emissions.append(emission)
@@ -1503,5 +1704,252 @@ enum SleepStager {
         }
 
         return (emissions, details)
+    }
+
+    // MARK: - Carbon Shadow Multimodal Feature Handoff
+
+    /// Production-ready per-epoch feature bundle aligned to exact 30s boundaries
+    /// for Carbon's sleep-classification work. Shadow-only until native replay
+    /// promotes specific stage weights; existing `SleepStager.stage` stays intact.
+    struct MultimodalEpochInput: Equatable, Codable {
+        let epochIndex: Int
+        let startUnix: Int
+        let endUnixExclusive: Int
+        let meanHRBPM: Double?
+        let rrIntervalCount: Int
+        let wearConfirmedFraction: Double?
+        let v21MovementIntensityG: Double?
+        let v21AngularVelocityDPS: Double?
+        let v22MovementG: Double?
+        let v21PostureTiltDeltaG: Double?
+        let opticalSignalQuality: Double?
+        let opticalRespiratoryRPM: Double?
+        let isMotionQuiescent: Bool
+        let hasMotionArtifact: Bool
+        let quietWakeScore: Double?
+        let remSupportScore: Double?
+        let nremSupportScore: Double?
+    }
+
+    struct MultimodalFeatureReport: Equatable, Codable {
+        let isShadowOnly: Bool
+        let deviceID: String
+        let archiveRevision: Int
+        let sleepSessionID: String
+        let startUnix: Int
+        let endUnixExclusive: Int
+        let totalEpochs: Int
+        let epochsWithV21IMU: Int
+        let epochsWithV22Motion: Int
+        let epochsWithOpticalQuality: Int
+        let epochsWithOpticalRespiration: Int
+        let distinctOpticalRespiratoryBursts: Int
+        let quiescentEpochCount: Int
+        let quietWakeCandidateCount: Int
+        let epochs: [MultimodalEpochInput]
+    }
+
+    static func evaluateMultimodalShadow(
+        provider: PhysiologicalFeatureProvider.Snapshot,
+        deviceID: String,
+        session: SleepSession,
+        minArchiveRevision: Int = 0
+    ) -> MultimodalFeatureReport? {
+        guard provider.isAuthorized(expectedDeviceID: deviceID, minArchiveRevision: minArchiveRevision),
+              provider.clockReliable,
+              session.endUnix > session.startUnix else {
+            return nil
+        }
+        var queried: [PhysiologicalFeatureProvider.SleepEpochFeatureQuery] = []
+        // Align epoch boundaries to the exact 30-second absolute grid used by
+        // `SleepStager.features` so non-multiple-of-30 sleep onsets (e.g. 23:51:36)
+        // align 1-to-1 with `SleepStager.stage`.
+        let gridStart = session.startUnix - ((session.startUnix % epochS + epochS) % epochS)
+        var gridCursor = gridStart
+        while gridCursor < session.endUnix {
+            let epochStart = max(session.startUnix, gridCursor)
+            let epochEnd = min(session.endUnix, gridCursor + epochS)
+            if epochEnd > epochStart {
+                let q = provider.querySleepEpoch(
+                    expectedDeviceID: deviceID,
+                    sleepSessionID: session.lifecycleID,
+                    epochStartUnix: epochStart,
+                    epochEndUnixExclusive: epochEnd,
+                    minArchiveRevision: minArchiveRevision
+                )
+                if q.staleOrMismatched { return nil }
+                queried.append(q)
+            }
+            gridCursor += epochS
+        }
+        guard !queried.isEmpty else { return nil }
+        let hrPopulation = queried.compactMap { $0.hrBPM.value }
+        let sessionMedianHR = hrPopulation.isEmpty ? nil : Stats.median(hrPopulation)
+
+        // Precompute V18 motion jerks and dynamic accel per epoch so V18-only or
+        // V18+V26 nights retain measured quiescence when V21/V22 are absent, while
+        // V21/V22 high-frequency motion vetoes false 1 Hz quiescence when present.
+        var allV18Jerks: [Double] = []
+        var epochV18Jerks: [[Double]] = []
+        var epochV18DynFracs: [Double?] = []
+        epochV18Jerks.reserveCapacity(queried.count)
+        epochV18DynFracs.reserveCapacity(queried.count)
+        for q in queried {
+            let spanS = q.endUnixExclusive - q.startUnix
+            var dynVals: [Double] = []
+            var jerks: [Double] = []
+            for u in q.startUnix..<q.endUnixExclusive {
+                if let sample = provider.v18ByUnix[u], sample.wearing,
+                   (35...220).contains(sample.heartRate) {
+                    if let d = sample.dynamicAccelG, d.isFinite, d >= 0 {
+                        dynVals.append(d)
+                    }
+                    if u > q.startUnix,
+                       let prev = provider.v18ByUnix[u - 1], prev.wearing,
+                       (35...220).contains(prev.heartRate),
+                       let a = finiteGravity(prev),
+                       let b = finiteGravity(sample) {
+                        let dx = a.0 - b.0, dy = a.1 - b.1, dz = a.2 - b.2
+                        let j = (dx * dx + dy * dy + dz * dz).squareRoot()
+                        if j.isFinite { jerks.append(j) }
+                    }
+                }
+            }
+            allV18Jerks.append(contentsOf: jerks)
+            epochV18Jerks.append(jerks)
+            epochV18DynFracs.append(observedMotionFraction(
+                moving: dynVals.filter { $0 >= 0.12 }.count,
+                observed: dynVals.count, expected: spanS))
+        }
+        let v18JerkScale = max(1e-6, allV18Jerks.isEmpty ? 1e-6 : Stats.median(allV18Jerks))
+        let v18MoveThresh = v18JerkScale * jerkFloorMoveMult
+
+        var previousGravityZ: Double?
+        var epochs: [MultimodalEpochInput] = []
+        epochs.reserveCapacity(queried.count)
+        var imuCount = 0
+        var v22Count = 0
+        var optQualCount = 0
+        var optRespCount = 0
+        var seenBurstIDs = Set<String>()
+        var quiescentCount = 0
+        var quietWakeCount = 0
+
+        for (index, q) in queried.enumerated() {
+            let imuMeanG = q.imuMovementIntensityG.value
+            let imuGyro = q.imuAngularVelocityDPS.value
+            let v22G = q.v22MovementG.value
+            if imuMeanG != nil { imuCount += 1 }
+            if v22G != nil { v22Count += 1 }
+            if q.opticalSignalQuality.value != nil { optQualCount += 1 }
+            if q.opticalRespiratoryRPM.value != nil { optRespCount += 1 }
+            for u in q.overlappingV20BurstEndUnix { seenBurstIDs.insert("v20:\(u)") }
+            for u in q.overlappingV26BurstEndUnix { seenBurstIDs.insert("v26:\(u)") }
+
+            // Compute posture/orientation delta from epoch median V21 gravity-Z if present.
+            let midUnix = q.startUnix..<q.endUnixExclusive
+            let zValues = midUnix.compactMap { unix -> Double? in
+                guard let row = provider.imuByUnix[unix], !row.hasConflictingFrames else { return nil }
+                return row.meanGravityZG
+            }
+            let meanZ = zValues.isEmpty ? nil : Stats.mean(zValues)
+            let tiltDelta: Double? = {
+                guard let meanZ else { return nil }
+                defer { previousGravityZ = meanZ }
+                guard let prev = previousGravityZ else { return nil }
+                return abs(meanZ - prev)
+            }()
+
+            let v18Jerks = epochV18Jerks[index]
+            let v18JerkMax = v18Jerks.max() ?? 0
+            let v18MoveFrac = observedMotionFraction(
+                moving: v18Jerks.filter { $0 > v18MoveThresh }.count,
+                observed: v18Jerks.count, expected: q.endUnixExclusive - q.startUnix - 1)
+            let v18DynFrac = epochV18DynFracs[index]
+            let v18Measured = (v18MoveFrac != nil || v18DynFrac != nil)
+            let v18Artifact = (v18DynFrac ?? 0) >= 0.25
+                || (v18MoveFrac ?? 0) >= 0.20
+                || (v18Measured && v18JerkMax > v18JerkScale * jerkFloorGateMult)
+            let v18Quiescent = v18Measured
+                && (v18MoveFrac ?? 0) == 0
+                && (v18DynFrac ?? 0) == 0
+                && v18JerkMax <= v18JerkScale * jerkFloorGateMult
+
+            let highFreqMeasured = (imuMeanG != nil || v22G != nil)
+            let highFreqArtifact = (imuMeanG ?? 0) > 0.08 || (v22G ?? 0) > 0.08 || (imuGyro ?? 0) > 25.0
+            let highFreqQuiescent = highFreqMeasured
+                && !highFreqArtifact
+                && (imuMeanG ?? 0) <= 0.025
+                && (v22G ?? 0) <= 0.025
+                && (imuGyro ?? 0) <= 12.0
+
+            let hasArtifact = highFreqArtifact || v18Artifact
+            let isQuiescent = !hasArtifact && (highFreqMeasured
+                ? (highFreqQuiescent && (!v18Measured || v18Quiescent))
+                : v18Quiescent)
+            if isQuiescent { quiescentCount += 1 }
+
+            let wearOk = (q.wearConfirmedFraction.value ?? 0) >= 0.8
+            let hrElevation = (q.hrBPM.value != nil && sessionMedianHR != nil)
+                ? (q.hrBPM.value! - sessionMedianHR!) : nil
+
+            // Shadow quiet-awake discrimination: positive only with measured wear + quiescence + sustained cardiac elevation.
+            let quietWakeScore: Double? = {
+                guard wearOk, isQuiescent, let hrElevation else { return nil }
+                let score = max(0, (hrElevation - 6.0) / 10.0)
+                if score >= 0.5 { quietWakeCount += 1 }
+                return score
+            }()
+
+            let remSupport: Double? = {
+                guard wearOk, !hasArtifact, let hrElevation else { return nil }
+                let respBoost = q.opticalRespiratoryRPM.value != nil ? 0.25 : 0.0
+                return isQuiescent ? (0.4 * max(0, hrElevation / 8.0) + respBoost) : nil
+            }()
+
+            let nremSupport: Double? = {
+                guard wearOk, isQuiescent, let hrElevation else { return nil }
+                let optQualityBoost = (q.opticalSignalQuality.value ?? 0) >= 0.8 ? 0.2 : 0.0
+                return (hrElevation <= 1.0 ? 0.6 : 0.1) + optQualityBoost
+            }()
+
+            epochs.append(MultimodalEpochInput(
+                epochIndex: index,
+                startUnix: q.startUnix,
+                endUnixExclusive: q.endUnixExclusive,
+                meanHRBPM: q.hrBPM.value,
+                rrIntervalCount: q.rrMS.value?.count ?? 0,
+                wearConfirmedFraction: q.wearConfirmedFraction.value,
+                v21MovementIntensityG: imuMeanG,
+                v21AngularVelocityDPS: imuGyro,
+                v22MovementG: v22G,
+                v21PostureTiltDeltaG: tiltDelta,
+                opticalSignalQuality: q.opticalSignalQuality.value,
+                opticalRespiratoryRPM: q.opticalRespiratoryRPM.value,
+                isMotionQuiescent: isQuiescent,
+                hasMotionArtifact: hasArtifact,
+                quietWakeScore: quietWakeScore,
+                remSupportScore: remSupport,
+                nremSupportScore: nremSupport
+            ))
+        }
+
+        return MultimodalFeatureReport(
+            isShadowOnly: true,
+            deviceID: deviceID,
+            archiveRevision: provider.archiveRevision,
+            sleepSessionID: session.lifecycleID,
+            startUnix: session.startUnix,
+            endUnixExclusive: session.endUnix,
+            totalEpochs: epochs.count,
+            epochsWithV21IMU: imuCount,
+            epochsWithV22Motion: v22Count,
+            epochsWithOpticalQuality: optQualCount,
+            epochsWithOpticalRespiration: optRespCount,
+            distinctOpticalRespiratoryBursts: seenBurstIDs.count,
+            quiescentEpochCount: quiescentCount,
+            quietWakeCandidateCount: quietWakeCount,
+            epochs: epochs
+        )
     }
 }

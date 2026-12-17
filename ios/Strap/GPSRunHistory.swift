@@ -5,6 +5,18 @@ struct GPSRunPoint: Codable, Equatable {
     let longitude: Double
     let unix: TimeInterval
     let accuracyMeters: Double
+    var altitudeMeters: Double? = nil
+    var verticalAccuracyMeters: Double? = nil
+
+    init(latitude: Double, longitude: Double, unix: TimeInterval, accuracyMeters: Double,
+         altitudeMeters: Double? = nil, verticalAccuracyMeters: Double? = nil) {
+        self.latitude = latitude
+        self.longitude = longitude
+        self.unix = unix
+        self.accuracyMeters = accuracyMeters
+        self.altitudeMeters = altitudeMeters
+        self.verticalAccuracyMeters = verticalAccuracyMeters
+    }
 }
 
 struct GPSRunRecord: Codable, Identifiable, Equatable {
@@ -14,6 +26,9 @@ struct GPSRunRecord: Codable, Identifiable, Equatable {
         let savedToAppleHealth: Bool
         var cadenceSpm: Double? = nil
         var qualifiedStrain: Double? = nil
+        var meanHeartRate: Double? = nil
+        var heartRateSampleCount: Int? = nil
+        var heartRateCoverageSeconds: Double? = nil
     }
 
     var id: UUID
@@ -24,6 +39,7 @@ struct GPSRunRecord: Codable, Identifiable, Equatable {
     let splitSeconds: [Int]
     let route: [GPSRunPoint]
     var watchMetrics: WatchMetrics? = nil
+    var vo2Observation: RunningVO2Observation? = nil
 
     var paceSecondsPerKM: Double? {
         guard distanceMeters >= 100, movingSeconds > 0 else { return nil }

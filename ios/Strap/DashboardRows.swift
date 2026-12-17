@@ -13,6 +13,9 @@ import UIKit
 /// what this stack shows.
 struct DashboardRows: View {
     @EnvironmentObject private var store: AppStore
+    var layoutScale: CGFloat = 1
+    var selectedDate = Date()
+    var dayOffset = 0
 
     private var demo: Bool { store.isPreview }
 
@@ -22,7 +25,7 @@ struct DashboardRows: View {
                 block(for: row)
             }
             if store.visibleDashboardRows.isEmpty {
-                Panel {
+                Panel(fill: .appCanvasCard) {
                     SectionTitle("No rows shown")
                     Hint("Every dashboard row is hidden. Open Customize to bring rows back.")
                 }
@@ -49,45 +52,48 @@ struct DashboardRows: View {
                 MetricRow(icon: "waveform.path.ecg", title: "Heart rate variability",
                           value: demo ? String(format: "%.0f", SampleData.hrvMS) : hrvText,
                           unit: nil,
-                          detail: demo ? "\(SampleData.hrvCompare)" : compactComparison(hrvDetail),
+                          detail: demo ? "\(SampleData.hrvCompare)" : hrvComparison,
                           detailColor: .appMuted,
                           trendUp: demo ? true : hrvTrendUp,
-                          trendFavourable: demo ? true : hrvTrendUp)
+                          trendFavourable: demo ? true : hrvTrendUp,
+                          layoutScale: layoutScale)
             }
         case .restingHR:
             historyRow(.rhr) {
                 MetricRow(icon: "heart.pulse", title: "Resting heart rate",
                           value: demo ? String(format: "%.0f", SampleData.rhr) : rhrText,
-                          detail: demo ? "\(SampleData.rhrCompare)" : compactComparison(rhrDetail),
+                          detail: demo ? "\(SampleData.rhrCompare)" : rhrComparison,
                           detailColor: .appMuted,
                           trendUp: demo ? true : rhrTrendUp,
-                          trendFavourable: demo ? false : rhrTrendUp.map { !$0 })
+                          trendFavourable: demo ? false : rhrTrendUp.map { !$0 },
+                          layoutScale: layoutScale)
             }
         case .steps:
             historyRow(.steps) {
                 MetricRow(icon: "figure.walk", title: "Steps",
                           value: demo ? SampleData.steps.formatted() : stepsText,
                           detail: demo ? SampleData.stepsCompare.formatted() : stepsDetail,
-                          detailColor: demo ? .appWarn : .appMuted)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .zonesLow:
             historyRow(.zonesLow) {
                 MetricRow(icon: "zones.low", title: "HR zones 1–3 (weekly)",
                           value: demo ? SampleData.zones13 : zoneText(high: false),
                           detail: demo ? SampleData.zones13Compare : nil,
-                          detailColor: demo ? .appGood : .appMuted)
+                          detailColor: demo ? .appGood : .appMuted, layoutScale: layoutScale)
             }
         case .zonesHigh:
             historyRow(.zonesHigh) {
                 MetricRow(icon: "zones.high", title: "HR zones 4–5 (weekly)",
                           value: demo ? SampleData.zones45 : zoneText(high: true),
                           detail: demo ? SampleData.zones45Compare : nil,
-                          detailColor: demo ? .appWarn : .appMuted)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .strength:
             historyRow(.strength) {
                 MetricRow(icon: "dumbbell", title: "Strength activity time",
-                          value: strengthText, detail: nil, detailColor: .appMuted)
+                          value: strengthText, detail: nil, detailColor: .appMuted,
+                          layoutScale: layoutScale)
             }
         case .vo2Max:
             vo2Block
@@ -97,7 +103,7 @@ struct DashboardRows: View {
                           value: demo ? SampleData.calories.formatted() : caloriesValue,
                           unit: nil,
                           detail: demo ? SampleData.caloriesCompare.formatted() : nil,
-                          detailColor: demo ? .appWarn : .appMuted)
+                          detailColor: demo ? .appWarn : .appMuted, layoutScale: layoutScale)
             }
         case .stress:
             stressRow
@@ -106,62 +112,46 @@ struct DashboardRows: View {
 
     private func historyRow<Content: View>(_ metric: DetailMetric,
                                            @ViewBuilder content: () -> Content) -> some View {
-        NavigationLink(value: Route.metricHistory(metric), label: content)
+        let route: Route = dayOffset != 0 && (metric == .hrv || metric == .rhr)
+            ? .metricHistoryDay(metric, dayOffset) : .metricHistory(metric)
+        return NavigationLink(value: route, label: content)
             .buttonStyle(.plain)
+            .accessibilityIdentifier("dashboard.metric." + metric.rawValue)
     }
 
     // MARK: Live values
 
     private var summary: CaptureSummary? { store.lastCapture }
 
-    private var latestNightHRV: Double? {
-        DailyAnalysis.latestNightHRV(from: store.band.days)
+    private var vitals: DailyMetricPresentation? {
+        store.dailyVitals(on: JournalStore.dayKey(for: selectedDate))
     }
 
-    private var hrvText: String {
-        ActivityFormat.whole(latestNightHRV) ?? "—"
+    private var comparison: (Baseline, days: Int)? { store.dailyComparison(on: selectedDate) }
+    private var hrvText: String { ActivityFormat.whole(vitals?.hrv) ?? "—" }
+    private var rhrText: String { ActivityFormat.whole(vitals?.rhr) ?? "—" }
+
+    private var hrvComparison: String? {
+        guard vitals?.hrv != nil, let baseline = comparison?.0 else { return nil }
+        let normal = exp(baseline.lnRMSSDMean)
+        return normal.isFinite && normal > 0 ? ActivityFormat.whole(normal) : nil
     }
 
-    private var hrvDetail: String {
-        guard latestNightHRV != nil else { return "needs a validated overnight RR window" }
-        if let baseline = store.band.baseline {
-            let norm = Int(exp(baseline.lnRMSSDMean).rounded())
-            return "\(norm)"
-        }
-        return "overnight reading"
-    }
-
-    /// Compact dashboard uses numerical comparisons only; long provenance stays in detail views.
-    private func compactComparison(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isNumber || $0 == "." || $0 == "-" }) else { return nil }
-        return trimmed
+    private var rhrComparison: String? {
+        guard vitals?.rhr != nil, let baseline = comparison?.0, baseline.rhrMean.isFinite else { return nil }
+        return ActivityFormat.whole(baseline.rhrMean)
     }
 
     private var hrvTrendUp: Bool? {
-        guard latestNightHRV != nil, store.hasRecoveryBaseline,
-              let value = latestNightHRV.map({ log($0) }),
-              let baseline = store.band.baseline,
-              value.isFinite, abs(value - baseline.lnRMSSDMean) >= 0.01 else { return nil }
-        return value > baseline.lnRMSSDMean
+        guard let value = vitals?.hrv, let comparison, comparison.days >= Recovery.minBaselineDays else { return nil }
+        let difference = log(value) - comparison.0.lnRMSSDMean
+        return difference.isFinite && abs(difference) >= 0.01 ? difference > 0 : nil
     }
 
     private var rhrTrendUp: Bool? {
-        guard store.hasRecoveryBaseline,
-              let value = store.measuredRestingHR,
-              let baseline = store.band.baseline,
-              value.isFinite, abs(value - baseline.rhrMean) >= 0.5 else { return nil }
-        return value > baseline.rhrMean
-    }
-
-    private var rhrText: String { ActivityFormat.whole(store.measuredRestingHR) ?? "—" }
-
-    private var rhrDetail: String {
-        guard store.measuredRestingHR != nil else { return "needs a capture" }
-        if let baseline = store.band.baseline {
-            return String(format: "%.0f", baseline.rhrMean)
-        }
-        return "resting window"
+        guard let value = vitals?.rhr, let comparison, comparison.days >= Recovery.minBaselineDays else { return nil }
+        let difference = value - comparison.0.rhrMean
+        return difference.isFinite && abs(difference) >= 0.5 ? difference > 0 : nil
     }
 
     private var todayRecordedSteps: Int? {
@@ -178,14 +168,14 @@ struct DashboardRows: View {
     }
 
     private var stepsDetail: String {
-        guard todayRecordedSteps != nil else { return "needs band history sync" }
-        if !store.band.isConnected { return "recorded minimum · disconnected" }
+        guard todayRecordedSteps != nil else { return "Needs history sync" }
+        if !store.band.isConnected { return "Recorded minimum" }
         guard let observed = store.band.capturedTodayStepAt else {
-            return "recorded minimum · last historical sync"
+            return "Last synced steps"
         }
         return Date().timeIntervalSince(observed) > 10 * 60
-            ? "recorded minimum · stale history"
-            : "today · recorded minimum"
+            ? "Last synced steps"
+            : "Recorded minimum"
     }
 
     private func zoneText(high: Bool) -> String {
@@ -228,38 +218,19 @@ struct DashboardRows: View {
     }
 
     private var stressCaption: String {
-        store.band.stress.reason ?? "Awake-quiet baseline"
+        guard let stamp = store.band.stress.diagnostics?.lastUpdateUnix else { return "No recent reading" }
+        let date = Date(timeIntervalSince1970: Double(stamp))
+        return "Last updated " + date.formatted(date: .omitted, time: .shortened)
     }
 
     // MARK: VO₂ max — published estimate, never a strap reading
 
     private var vo2Block: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            NavigationLink(value: Route.metricHistory(.vo2)) {
-                HStack(spacing: 11) {
-                    DashboardMetricIcon(symbol: "lungs")
-                    Text("VO₂ MAX")
-                        .font(StrapTypography.body(12.5, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Color.appFG)
-                    Spacer()
-                    Text(demo ? String(format: "%.1f", SampleData.vo2) : vo2Text)
-                        .font(StrapTypography.metric(21, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.appFG)
-                    Text("›")
-                        .font(StrapTypography.body(15))
-                        .foregroundStyle(Color.appMuted)
-                }
-                .padding(.horizontal, AppLayout.cardInset)
-                .frame(minHeight: AppLayout.dashboardRowHeight)
-                .background(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).fill(LinearGradient.dashboardCard))
-                .overlay(RoundedRectangle(cornerRadius: AppLayout.dashboardRowRadius).strokeBorder(Color.appLine.opacity(0.25), lineWidth: 0.5))
-            }
-            .buttonStyle(.plain)
-
+        historyRow(.vo2) {
+            MetricRow(icon: "lungs", title: "VO₂ max",
+                      value: demo ? String(format: "%.1f", SampleData.vo2) : vo2Text,
+                      showsDisclosure: true, layoutScale: layoutScale)
         }
-        .padding(.bottom, AppLayout.dashboardRowSpacing)
     }
 
     // MARK: Stress monitor row
@@ -281,8 +252,7 @@ struct DashboardRows: View {
                         .foregroundStyle(Color.appMuted)
                     Spacer()
                     Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue)
-                        .font(StrapTypography.body(11, weight: .medium))
-                        .tracking(0.5)
+                        .font(StrapTypography.metric(13, compactFallback: true))
                         .foregroundStyle(demo ? Color.appAccent : Color.appFG)
                 }
                 if demo {
@@ -293,7 +263,7 @@ struct DashboardRows: View {
                 }
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 13).fill(LinearGradient.dashboardCard))
+            .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
         }
         .buttonStyle(.plain)
