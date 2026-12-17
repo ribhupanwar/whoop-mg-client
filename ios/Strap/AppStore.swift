@@ -486,7 +486,7 @@ final class AppStore: ObservableObject {
         let knownOtherStarts = Set(
             activities.detectedActivities()
                 .filter { !ActivityStore.overlaps($0, session) }
-                .map(\.startUnix)
+                .map { $0.startUnix }
         )
         var legacyCands: [(ts: Int, dist: Int, kind: ActivityKind)] = []
         for (key, value) in map where key.hasPrefix("band-") {
@@ -499,7 +499,7 @@ final class AppStore: ObservableObject {
             }
             legacyCands.append((ts, abs(ts - session.startUnix), kind))
         }
-        guard let minDist = legacyCands.map(\.dist).min() else { return nil }
+        guard let minDist = legacyCands.map({ $0.dist }).min() else { return nil }
         let nearest = legacyCands.filter { $0.dist == minDist }
         let distinctKinds = Set(nearest.map { $0.kind.rawValue })
         return distinctKinds.count == 1 ? nearest.first?.kind : nil

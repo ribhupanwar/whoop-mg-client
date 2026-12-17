@@ -495,8 +495,8 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             curStart = Int(page[0].startUnix.rounded())
             curEx = page[0].exercise
         }
-        XCTAssertEqual(pagedKeys.map(\.0), [100, 100, 90])
-        XCTAssertEqual(pagedKeys.map(\.1), [.squat, .benchPress, .bicepCurl])
+        XCTAssertEqual(pagedKeys.map { $0.0 }, [100, 100, 90])
+        XCTAssertEqual(pagedKeys.map { $0.1 }, [.squat, .benchPress, .bicepCurl])
 
         // Higher-confidence downward correction replaces inflated count
         let benchDown = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 3, confidence: 0.99, source: "r21_primary_100hz")
