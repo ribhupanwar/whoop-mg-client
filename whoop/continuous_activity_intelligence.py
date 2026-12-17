@@ -307,7 +307,6 @@ def detect_continuous_workouts(
 
     r21_map = {r.unix: r for r in r21_summaries}
     tag6_map = r22_tag6_by_unix or {}
-    r_bases = _rolling_baselines(ordered)
     pos_map = {s.unix: i_s for i_s, s in enumerate(ordered)}
 
     step_s = 15
@@ -315,13 +314,19 @@ def detect_continuous_workouts(
     confirm_s = min(75, min_duration_s)
     windows = []
     idx = 0
+    lo_b = hi_b = 0
     latched_base: float | None = None
     last_ev_u: int | None = None
     while idx < len(ordered):
         start_u = ordered[idx].unix
+        while lo_b < idx and ordered[lo_b].unix < start_u - 900:
+            lo_b += 1
+        while hi_b < idx and ordered[hi_b].unix <= start_u - 180:
+            hi_b += 1
         w = [s for s in ordered[idx : idx + win_s] if s.unix - start_u < win_s]
         if len(w) >= 20:
-            rb = r_bases[idx]
+            hrs_b = [float(x.heart_rate) for x in ordered[lo_b:hi_b] if 35 <= x.heart_rate <= 220]
+            rb = statistics.median(hrs_b) if len(hrs_b) >= 30 else None
             eff_base = max(resting_hr, min(86.0, rb)) if rb is not None else resting_hr
             if last_ev_u is not None and start_u - last_ev_u > 120:
                 latched_base = None

@@ -295,20 +295,25 @@ enum ContinuousActivityIntelligence {
         let ordered = dedup.keys.sorted().compactMap { dedup[$0] }
         guard ordered.count >= minimumDurationS else { return [] }
 
-        let rBases = rollingBaselines(ordered)
         var posMap: [Int: Int] = [:]
         for (i, s) in ordered.enumerated() { posMap[s.unix] = i }
 
         let confirmS = min(75, minimumDurationS)
         var windows: [(eval: WindowEval, baseHR: Double)] = []
         var idx = 0
+        var loB = 0
+        var hiB = 0
         var latchedBase: Double? = nil
         var lastEvU: Int? = nil
         while idx < ordered.count {
             let startU = ordered[idx].unix
+            while loB < idx && ordered[loB].unix < startU - 900 { loB += 1 }
+            while hiB < idx && ordered[hiB].unix <= startU - 180 { hiB += 1 }
             let slice = ordered[idx..<min(ordered.count, idx + 30)].filter { $0.unix - startU < 30 }
             if slice.count >= 20 {
-                let effBase = rBases[idx].map { max(restingHR, min(86.0, $0)) } ?? restingHR
+                let hrsB = ordered[loB..<hiB].map(\.heartRate).filter { (35...220).contains($0) }.map(Double.init)
+                let rb: Double? = hrsB.count >= 30 ? Stats.median(hrsB) : nil
+                let effBase = rb.map { max(restingHR, min(86.0, $0)) } ?? restingHR
                 if let lu = lastEvU, startU - lu > 120 { latchedBase = nil }
                 let useBase = latchedBase ?? effBase
                 let ev = scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: useBase)
