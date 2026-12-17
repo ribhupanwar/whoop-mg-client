@@ -1,0 +1,59 @@
+# STRAP Activity Intelligence Phase 221-250: Rotational Outlier Guard, Dev-Only Discrimination CV, and Memory Scope Audit (2026-12-17)
+
+Baseline: PR #659 (`7b9293f4`) merged cleanly with `origin/main` (`d255e0e4`).
+
+## 1. Root Cause & Fix: RecoFit End-to-End Repetition Regression
+
+- **Symptom in PR #659 (`7b9293f4`)**: RecoFit end-to-end repetition MAE under OOF predicted exercise hints rose from `0.73` (Folds 1-4) / `0.82` (All-5) in `d5f9883` to `1.13` / `1.15`, despite true-hint RecoFit MAE remaining `0.73` / `0.82` and uLift improving to `0.83` (`28/30 = 93.3%` within `±1`).
+- **Root Cause**: A single misclassified segment (`rf[54]`, true=`Squat Rack Shoulder Press`, `reps=15`) predicted as `Lateral Raise` had `use_rotational=True` (which uses unfiltered `raw_lin` rather than leaky velocity `vel`). Because `> 8.0 * med_d` chunk-outlier axis switching ran before checking `use_rotational`, an isolated unrack transient flipped `dom_k` onto an off-axis high-frequency channel (`18 -> 49` predicted reps, adding `+31` absolute error across 78 / 94 segments).
+- **Fix (`whoop/gym_exercise_intelligence.py`, `ios/Strap/Analysis/GymExerciseIntelligence.swift`)**:
+  - Evaluate `use_rotational` before computing `c_vars` and gate the `> 8.0 * med_d` off-axis switch with `if not use_rotational:` (`if !useRotational` in Swift).
+  - Keeps the `> 8.0 * med_d` improvement on linear/velocity-integrated axes (uLift `0.83` MAE, `93.3% ±1` preserved) while restoring RecoFit end-to-end RepMAE (`0.73` Folds 1-4, `0.82` All-5).
+
+## 2. Strictly Dev-Only Discrimination CV (Zero Held-Out Tuning)
+
+To respect participant separation (`do not tune repeatedly against the same test subjects`), candidate features and non-linear classifiers were evaluated strictly on dev folds (`uLift DEV 10-subj n=30` internal LOSO and `RecoFit DEV-FOLDS(0,1) n=36`):
+
+| Candidate | uLift DEV-10 (`n=30`) | RecoFit DEV-Folds(0,1) (`n=36`) | Decision |
+|---|---|---|---|
+| `RegFisher(f81_full)` (current) | `23/30` (`76.7%`) | `34/36` (`94.4%`) | **Retained** |
+| `RegFisher(f81_trim 0.08..0.92)` | `26/30` (`86.7%`) | `33/36` (`91.7%`) | Rejected (hurts RecoFit dev) |
+| `RBF-Ridge` | `24..25/30` (`80.0..83.3%`) | `29..32/36` (`80.6..88.9%`) | Rejected |
+
+Because `f81_trim` and `RBF-Ridge` degraded `RecoFit DEV`, `RegFisher(f81_full)` was retained without touching held-out `RecoFit Folds 1-4` or `uLift UNSEEN`. Note that `Recofit` and `uLift` remain shadow-only below the `>=95%` classification target (`84.6%` / `86.7%`).
+
+## 3. Continuous Timing Boundary Experiment (`fwd_walk`)
+
+Testing symmetric forward active-second boundary extension inside `_refine_boundaries` on `All 11 Real` + `Dec 11 12h`:
+
+| Setting | Detection | Start MAE | End MAE | Causal Latency | Dec 11 Daytime FP |
+|---|---|---|---|---|---|
+| `fwd_walk = 0s` (current) | `11/11` | `166.8s` | `190.5s` | `91.1s` | `1` |
+| `fwd_walk = 45s` | `11/11` | `154.2s` | `179.8s` | `92.8s` | `4` (+3 FP) |
+| `fwd_walk = 90s` | `11/11` | `187.0s` | `173.0s` | `76.7s` | `4` (+3 FP) |
+
+Both `45s` and `90s` tripled daytime false positives (`1 -> 4`), so `_refine_boundaries` was left unchanged.
+
+## 4. Lazy HR Baseline Parity & Honest Memory Scope
+
+- **Python Bit-Equivalence**: Lazy window pointers inside `detect_continuous_workouts` match eager `_rolling_baselines` identically (`diffs=0`) on both contiguous (`1s` cadence) and gapped (`3s` cadence) streams (`test_lazy_hr_baseline_matches_eager_bit_for_bit`).
+- **Python `tracemalloc` Measurement**: `30,000s` (`>8.3h`) continuous benchmark measures `time=2852.9ms` (untraced) / `15525.8ms` vs `40793.1ms` (`tracemalloc` ~2.6x speedup) and `peak=4.30MB` vs `22.00MB` (`~5.1x` allocation reduction).
+- **Native iOS Memory Scope**: Executed on Windows (`no local Xcode/Instruments/iOS Simulator`). Python `tracemalloc` quantifies Python-path CPU/heap only and does **not** constitute native iOS Jetsam proof; native `xcodebuild` / XCTest / memory profiling runs via macOS GitHub CI and PR #646 bounds (`BandLink.retainedDeepFrames.suffix(512)`).
+
+## 5. Post-Edit Verification Results
+
+- **Python Unit Tests**: `1833` tests OK (`skipped=92, expected failures=6`).
+- **Algorithm Freeze Guard**: `python scripts/check_algorithm_freeze.py --base origin/main` passed (`16` protected regression tests present).
+- **Static Swift Parity/Brace Check**: 9 modified/related Swift files `brace_delta=0` (`xcodebuild` not run on Windows).
+- **Real Datasets**:
+  - `MM-Fit 81D LOSO`: `735/752 (97.7%)`, family `98.1%`, nested gated `725/739 (98.1% @ 98.3% cov)`
+  - `MM-Fit 78D-CF CrossWrist (sw_r n=173)`: `158/173 (91.3%)`
+  - `MM-Fit RepV2 (9 bilateral n=684)`: `MAE=0.84`, `±1=634/684 (92.7%)`, joint `618/684 (90.4%)`
+  - `MM-Fit Alt bicep_curls (n=68)`: `MAE=0.71`, `±2=61/68`
+  - `RecoFit Folds 1-4 FRESH`: `66/78 (84.6%)`, family `98.7%`, `@80%cov=88.7%`, **`RepMAE=0.73` (`±1 88.5%`)**, joint `58/78 (74.4%)`
+  - `RecoFit All-5`: `82/94 (87.2%)`, **`RepMAE=0.82` (`±1 87.2%`)**, joint `71/94 (75.5%)`
+  - `uLift UNSEEN (n=30)`: `26/30 (86.7%)`, **`RepMAE=0.83` (`±1 28/30 = 93.3%`)**, joint `25/30 (83.3%)`
+  - `MHEALTH 65D`: `174/188 (92.6%)`, gated `159/167 (95.2% @ 88.8% cov)`, `unk_rej=6/6`
+  - `DSADS (p7-8)`: `31/32 (96.9%)`, gated `24/24`, `unk_rej=36/36 (100.0%)`
+  - `All 11 Real Continuous`: `11/11 (100.0%)`, `start=166.8s`, `end=190.5s`, `lat=91.1s`, `Real Sleep FP=0`, `Dec 11 Day FP=1`, `Dec 12-13 Holdout det=9`
+- **Synthetic 12-Exercise Perturbed Benchmark**: `36/36 (100.0%)`, `RepMAE=0.83`, `±1=36/36 (100.0%)`.

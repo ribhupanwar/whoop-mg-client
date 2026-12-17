@@ -591,6 +591,59 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         off_evs = detect_rep_events(ax_off, ay_off, az_off, sample_rate_hz=hz, exercise_hint=ExerciseKind.SQUAT)
         self.assertGreaterEqual(len(off_evs), 4)
 
+        # 5. Rotational linear-only outlier gate: rotational exercises (e.g. Lateral Raise) must
+        #    not switch dom_k on >8x off-axis linear transients when unfiltered accel is used.
+        ax_rot, ay_rot, az_rot = [], [], []
+        for i in range(n_rep):
+            t = i / hz
+            vx = 0.18 * math.sin(2.0 * math.pi * 2.6 * t)
+            if 0.3 <= t <= 0.7:
+                vy = 1.0 + 2.8 * math.sin(math.pi * (t - 0.3) / 0.4)
+            elif 3.0 <= t <= 17.0 and ((t - 3.0) % 2.8) <= 2.4:
+                vy = 1.0 + 0.55 * math.sin(2.0 * math.pi * ((t - 3.0) % 2.8) / 2.4)
+            else:
+                vy = 1.0
+            ax_rot.append(vx)
+            ay_rot.append(vy)
+            az_rot.append(0.05)
+        rot_evs = detect_rep_events(ax_rot, ay_rot, az_rot, sample_rate_hz=hz, exercise_hint=ExerciseKind.LATERAL_RAISE)
+        self.assertGreaterEqual(len(rot_evs), 5)
+        self.assertLessEqual(len(rot_evs), 8)
+
+    def test_lazy_hr_baseline_matches_eager_bit_for_bit(self) -> None:
+        from whoop.continuous_activity_intelligence import _rolling_baselines
+
+        for gap in (1, 3):
+            stream = []
+            steps = 0
+            for i in range(1100):
+                active = i >= 650
+                if active:
+                    steps += 2 * gap
+                stream.append(
+                    _v18(
+                        1000 + i * gap,
+                        hr=142 if active else 60 + (i % 25),
+                        dyn=0.35 if active else 0.01,
+                        steps=steps,
+                        gait=2 if active else 0,
+                    )
+                )
+            eager = _rolling_baselines(stream)
+            lo_b = hi_b = 0
+            for idx in range(0, len(stream), 15):
+                su = stream[idx].unix
+                while lo_b < idx and stream[lo_b].unix < su - 900:
+                    lo_b += 1
+                while hi_b < idx and stream[hi_b].unix <= su - 180:
+                    hi_b += 1
+                hrs_b = [float(x.heart_rate) for x in stream[lo_b:hi_b] if 35 <= x.heart_rate <= 220]
+                lazy_med = statistics.median(hrs_b) if len(hrs_b) >= 30 else None
+                self.assertEqual(lazy_med, eager[idx])
+            workouts = detect_continuous_workouts(stream)
+            if gap == 1:
+                self.assertGreaterEqual(len(workouts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
