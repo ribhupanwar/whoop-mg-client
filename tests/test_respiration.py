@@ -74,6 +74,19 @@ class TestRespRateFromRR(unittest.TestCase):
         self.assertEqual(result.beats, 600)
         self.assertGreaterEqual(result.windows, 2)
 
+    def test_two_short_stretches_separated_by_empty_rr_are_not_joined(self):
+        rows = (rsa_series(0, 140, 15)
+                + [sample(i, ()) for i in range(140, 160)]
+                + rsa_series(160, 140, 15))
+        self.assertIsNone(resp_rate_from_rr(rows).breaths_per_min)
+
+    def test_minimum_continuous_beat_time_is_not_wall_clock_duration(self):
+        rows = [replace(sample(i, [800]), heart_rate=75) for i in range(150)]
+        result = resp_rate_from_rr(rows)
+        self.assertIsNone(result.breaths_per_min)
+        self.assertEqual(result.windows, 0)
+        self.assertIn("no continuous R-R segment met", result.reason)
+
     def test_replayed_invalid_padding_cannot_displace_valid_beats(self):
         good = sample(0, [900, 920])
         bad = sample(0, [900, 0, 65535])
@@ -163,6 +176,104 @@ class TestRespRateFromRR(unittest.TestCase):
         below_15 = resp_rate_from_rr(short_coherent + short_flat)
         self.assertIsNone(below_15.breaths_per_min)
         self.assertIn("Insufficient RSA consensus", below_15.reason)
+
+    def test_intermittent_empty_seconds_align_without_gap_split(self):
+        # At ~57 bpm (~1050ms RR), beat binning creates dozens of natural empty seconds;
+        # wall-clock alignment preserves window continuity without splitting segments.
+        phase = 2.0 * math.pi * (16.0 / 60.0)
+        by_sec: dict[int, list[int]] = {i: [] for i in range(720)}
+        t = 0.4
+        while t < 720.0:
+            rr = int(round(1050 + 90 * math.sin(phase * t)))
+            by_sec[int(t)].append(rr)
+            t += rr / 1000.0
+        self.assertGreater(sum(1 for v in by_sec.values() if not v), 20)
+        rows = [replace(sample(i, by_sec[i]), heart_rate=57) for i in range(720)]
+        res = resp_rate_from_rr(rows)
+        self.assertIsNotNone(res.breaths_per_min)
+        self.assertAlmostEqual(res.breaths_per_min, 16.0, delta=0.7)
+
+    def test_rr_gaps_and_ectopic_beats_are_isolated_and_rejected(self):
+        # Frequent >22% beat-to-beat ectopic spikes (>5% of beats) must reject the window.
+        clean = rsa_series(0, 480, 16)
+        ectopic = []
+        for idx, row in enumerate(clean):
+            rr = row.rr_intervals_ms[:]
+            if idx % 8 == 0:
+                rr = [int(rr[0] * 1.45)]
+            ectopic.append(replace(row, rr_intervals_ms=rr))
+        res = resp_rate_from_rr(ectopic)
+        self.assertIsNone(res.breaths_per_min)
+
+    def test_second_harmonic_prefers_fundamental_rate(self):
+        # Mix a strong 12 bpm fundamental (80 ms) with a 24 bpm harmonic (85 ms).
+        f1 = 2.0 * math.pi * (12.0 / 60.0)
+        f2 = 2.0 * math.pi * (24.0 / 60.0)
+        rows = [
+            sample(i, [int(round(1000 + 80 * math.sin(f1 * i) + 85 * math.sin(f2 * i)))])
+            for i in range(720)
+        ]
+        res = resp_rate_from_rr(rows)
+        self.assertIsNotNone(res.breaths_per_min)
+        self.assertAlmostEqual(res.breaths_per_min, 12.0, delta=0.7)
+
+
+class TestNightSkinTemperatureAccuracy(unittest.TestCase):
+    @staticmethod
+    def _temp_sample(unix, temp_c=34.2, motion=0.005):
+        return V18Sample(
+            header=RecordHeader(version=18, flags=0x80, record_index=unix, unix=unix, subsec_q15=0),
+            heart_rate=58,
+            rr_intervals_ms=[950],
+            dynamic_accel_g=motion,
+            skin_temp_c=temp_c,
+        )
+
+    def test_sparse_300s_inside_8h_sleep_is_rejected(self):
+        from whoop.health import night_skin_temperature
+
+        start = 1_000_000
+        end = start + 28_800
+        rows = [self._temp_sample(start + i, 33.8) for i in range(300)]
+        celsius, seconds = night_skin_temperature(rows, start, end)
+        self.assertIsNone(celsius)
+        self.assertEqual(seconds, 300)
+
+    def test_concentrated_single_third_is_rejected(self):
+        from whoop.health import night_skin_temperature
+
+        start = 1_000_000
+        end = start + 28_800
+        # 8,000s exceeds 25% (7,200s) but lies strictly within the first third.
+        rows = [self._temp_sample(start + i, 33.9) for i in range(8_000)]
+        celsius, seconds = night_skin_temperature(rows, start, end)
+        self.assertIsNone(celsius)
+        self.assertEqual(seconds, 8_000)
+
+    def test_warmup_and_active_motion_are_excluded_when_still_coverage_suffices(self):
+        from whoop.health import night_skin_temperature
+
+        start = 1_000_000
+        end = start + 28_800
+        # Warm-up (0..900s) is artificially cold (30.5C), and 0.025g bouts are noisy (31.5C).
+        rows = [self._temp_sample(start + i, 30.5, 0.005) for i in range(900)]
+        rows += [self._temp_sample(start + 1000 + i, 31.5, 0.025) for i in range(2_000)]
+        # Steady post-warmup stillness across all three thirds at 34.4C:
+        for base in (4_000, 12_000, 20_000):
+            rows.extend(self._temp_sample(start + base + i, 34.4, 0.005) for i in range(3_000))
+        celsius, _ = night_skin_temperature(rows, start, end)
+        self.assertIsNotNone(celsius)
+        self.assertAlmostEqual(celsius, 34.4, places=2)
+
+    def test_duplicate_timestamps_do_not_inflate_coverage(self):
+        from whoop.health import night_skin_temperature
+
+        start = 1_000_000
+        end = start + 28_800
+        once = [self._temp_sample(start + i * 2, 34.0) for i in range(3_600)]
+        celsius, seconds = night_skin_temperature(once + once, start, end)
+        self.assertIsNone(celsius)
+        self.assertEqual(seconds, 3_600)
 
 
 if __name__ == "__main__":

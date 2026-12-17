@@ -81,7 +81,8 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
     func testMessageChangesPreserveSupportedSyntheticOutput() throws {
         let result = Respiration.estimate((0..<900).map { sample($0, modulated: true) })
         XCTAssertEqual(try XCTUnwrap(result.breathsPerMinute), 15, accuracy: 0.5)
-        XCTAssertEqual(result.windows, 3)
+        // Recipe 7 counts actual non-overlapping 120 s spectral windows.
+        XCTAssertEqual(result.windows, 7)
         XCTAssertNil(result.reason)
     }
 
