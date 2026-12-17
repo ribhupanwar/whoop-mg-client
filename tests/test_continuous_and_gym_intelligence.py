@@ -644,6 +644,296 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             if gap == 1:
                 self.assertGreaterEqual(len(workouts), 1)
 
+    def test_cp25_adjacent_superset_one_to_one_rep_ownership_and_jitter(self) -> None:
+        from unittest.mock import patch
+        import whoop.gym_exercise_intelligence as gei
+
+        ax = [float(i) for i in range(900)]
+        zeros = [0.0] * 900
+
+        # Reproduce & assert unique ownership on CP25 Case A ([1,2,3,4,5,6]) and Case B ([1,2.5,4,5,6,7])
+        for ts_list, exp_a, exp_b in [
+            ([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]),
+            ([1.0, 2.5, 4.0, 5.0, 6.0, 7.0], [1.0, 2.5, 4.0], [5.0, 6.0, 7.0]),
+        ]:
+            lbls = (
+                [(ExerciseKind.BENCH_PRESS, 0.95)] * 3
+                + [(ExerciseKind.SQUAT, 0.95)] * 3
+                + [(ExerciseKind.BENCH_PRESS, 0.95), (ExerciseKind.SQUAT, 0.95)]
+            )
+
+            def fake_det(sx, *args, _ts=ts_list, **kwargs):
+                base = sx[0] / 100.0
+                locs = [t - base for t in _ts if -0.1 <= t - base <= len(sx) / 100.0 + 0.1]
+                evs = [
+                    RepEvent(
+                        onset_s=max(0.0, t - 0.3),
+                        peak_s=max(0.0, t - 0.15),
+                        return_s=t,
+                        completion_s=t,
+                        rom=1.0,
+                        confidence=0.95,
+                    )
+                    for t in locs
+                ]
+                return locs, 0, evs
+
+            with patch.object(gei, "_count_reps_detailed", return_value=(ts_list, 0)), \
+                 patch.object(gei, "_detect_rep_events_internal", side_effect=fake_det), \
+                 patch.object(gei, "classify_exercise_window", side_effect=lbls), \
+                 patch.object(gei, "classify_shadow_70d", return_value=(ExerciseKind.UNKNOWN, 0.0)), \
+                 patch.object(gei, "classify_canonical_shadow_56d", return_value=(ExerciseKind.UNKNOWN, 0.0)), \
+                 patch.object(gei, "classify_hierarchical_shadow_65d", return_value=(ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0)):
+                res = gei.analyze_gym_session(ax, zeros, zeros, sample_rate_hz=100.0)
+            self.assertEqual(len(res.sets), 2)
+            self.assertEqual(res.total_reps, 6)
+            self.assertEqual([s.rep_count for s in res.sets], [3, 3])
+            self.assertEqual([round(ev.return_s, 2) for ev in res.sets[0].rep_events], exp_a)
+            self.assertEqual([round(ev.return_s, 2) for ev in res.sets[1].rep_events], exp_b)
+
+        # Cross-boundary jitter (<0.35s apart across split midpoint) must reconcile one-to-one without double-counting
+        lbls_j = (
+            [(ExerciseKind.BENCH_PRESS, 0.95)] * 3
+            + [(ExerciseKind.SQUAT, 0.95)] * 3
+            + [(ExerciseKind.BENCH_PRESS, 0.95), (ExerciseKind.SQUAT, 0.95)]
+        )
+        per_set_j = [
+            ([1.0, 2.0, 3.0, 3.45], 0),
+            ([3.52, 5.0, 6.0], 0),
+        ]
+        call_j = {"i": 0}
+
+        def fake_det_jitter(sx, *args, **kwargs):
+            base = sx[0] / 100.0
+            ts_raw, _ = per_set_j[call_j["i"]]
+            call_j["i"] += 1
+            locs = [t - base for t in ts_raw]
+            evs = [
+                RepEvent(onset_s=max(0.0, t - 0.3), peak_s=max(0.0, t - 0.15), return_s=t, completion_s=t, rom=1.0, confidence=0.95)
+                for t in locs
+            ]
+            return locs, 0, evs
+
+        with patch.object(gei, "_count_reps_detailed", return_value=([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 0)), \
+             patch.object(gei, "_detect_rep_events_internal", side_effect=fake_det_jitter), \
+             patch.object(gei, "classify_exercise_window", side_effect=lbls_j), \
+             patch.object(gei, "classify_shadow_70d", return_value=(ExerciseKind.UNKNOWN, 0.0)), \
+             patch.object(gei, "classify_canonical_shadow_56d", return_value=(ExerciseKind.UNKNOWN, 0.0)), \
+             patch.object(gei, "classify_hierarchical_shadow_65d", return_value=(ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0)):
+            res_j = gei.analyze_gym_session(ax, zeros, zeros, sample_rate_hz=100.0)
+        self.assertEqual(len(res_j.sets), 2)
+        self.assertEqual(res_j.total_reps, 6)
+        self.assertEqual([s.rep_count for s in res_j.sets], [3, 3])
+        all_j_returns = [ev.return_s for s in res_j.sets for ev in s.rep_events]
+        self.assertEqual(len(all_j_returns), 6)
+        for k in range(1, len(all_j_returns)):
+            self.assertGreaterEqual(all_j_returns[k] - all_j_returns[k - 1], 0.35)
+
+    def test_cp26_shadow_gym_set_persistence_downward_correction_and_migration(self) -> None:
+        import sqlite3
+        from whoop.gym_exercise_intelligence import (
+            ExerciseSetSegment,
+            ensure_shadow_gym_set_table,
+            persist_shadow_gym_sets,
+            query_shadow_gym_sets,
+        )
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            # Seed a legacy PRIMARY KEY(source, start_unix) table + row and verify non-destructive migration
+            conn.execute(
+                "CREATE TABLE shadow_gym_set ("
+                "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+                "PRIMARY KEY(source, start_unix)) WITHOUT ROWID"
+            )
+            legacy_row = ExerciseSetSegment(500.0, 520.0, ExerciseKind.BENCH_PRESS, 7, 0.88, "r21_primary_100hz")
+            conn.execute(
+                "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+                ("dev1", 500, "bench_press", '{"startUnix":500,"endUnix":520,"exercise":"bench_press","repCount":7,"confidence":0.88,"source":"r21_primary_100hz"}'.encode("utf-8")),
+            )
+            ensure_shadow_gym_set_table(conn)
+            preserved = query_shadow_gym_sets(conn, "dev1")
+            self.assertEqual(len(preserved), 1)
+            self.assertEqual(preserved[0].rep_count, legacy_row.rep_count)
+
+            # 1. Near-start distinct exercises (0..2s bench, 3..6s squat) and same-start distinct exercises must coexist
+            s_bench0 = ExerciseSetSegment(0.0, 2.0, ExerciseKind.BENCH_PRESS, 4, 0.90, "r21_primary_100hz")
+            s_squat3 = ExerciseSetSegment(3.0, 6.0, ExerciseKind.SQUAT, 4, 0.90, "r21_primary_100hz")
+            persist_shadow_gym_sets(conn, "dev1", [s_bench0, s_squat3])
+            same_a = ExerciseSetSegment(1000.0, 1015.0, ExerciseKind.BENCH_PRESS, 6, 0.91, "r21_primary_100hz")
+            same_b = ExerciseSetSegment(1000.0, 1015.0, ExerciseKind.SQUAT, 5, 0.89, "r21_primary_100hz")
+            persist_shadow_gym_sets(conn, "dev1", [same_a, same_b])
+            rows_near = [r for r in query_shadow_gym_sets(conn, "dev1") if r.start_unix < 10.0 or r.start_unix == 1000.0]
+            self.assertEqual(len(rows_near), 4)
+
+            # 2. Higher-confidence downward correction replaces stale inflated count
+            persist_shadow_gym_sets(
+                conn,
+                "dev1",
+                [ExerciseSetSegment(0.0, 2.0, ExerciseKind.BENCH_PRESS, 3, 0.99, "r21_primary_100hz")],
+            )
+            bench_updated = [r for r in query_shadow_gym_sets(conn, "dev1") if r.start_unix == 0.0 and r.exercise == ExerciseKind.BENCH_PRESS][0]
+            self.assertEqual(bench_updated.rep_count, 3)
+
+            # 3. Higher-provenance R21 replaces noisy R22 even with lower rep count; R22 replay cannot clobber R21
+            persist_shadow_gym_sets(
+                conn,
+                "dev1",
+                [ExerciseSetSegment(2000.0, 2020.0, ExerciseKind.SHOULDER_PRESS, 6, 0.95, "r22_tag6_fallback")],
+            )
+            persist_shadow_gym_sets(
+                conn,
+                "dev1",
+                [ExerciseSetSegment(2000.0, 2020.0, ExerciseKind.SHOULDER_PRESS, 4, 0.85, "r21_primary_100hz")],
+            )
+            persist_shadow_gym_sets(
+                conn,
+                "dev1",
+                [ExerciseSetSegment(2000.0, 2020.0, ExerciseKind.SHOULDER_PRESS, 7, 0.99, "r22_tag6_fallback")],
+            )
+            sp_row = [r for r in query_shadow_gym_sets(conn, "dev1") if r.start_unix == 2000.0][0]
+            self.assertEqual(sp_row.rep_count, 4)
+            self.assertEqual(sp_row.source, "r21_primary_100hz")
+
+            # 4. Lower-confidence non-authoritative fragment rejected, whereas authoritative=True downward correction succeeds
+            persist_shadow_gym_sets(
+                conn,
+                "dev1",
+                [ExerciseSetSegment(2000.0, 2020.0, ExerciseKind.SHOULDER_PRESS, 9, 0.55, "r21_primary_100hz")],
+            )
+            sp_guarded = [r for r in query_shadow_gym_sets(conn, "dev1") if r.start_unix == 2000.0][0]
+            self.assertEqual(sp_guarded.rep_count, 4)
+
+            auth_fix = ExerciseSetSegment(2000.0, 2020.0, ExerciseKind.SHOULDER_PRESS, 3, 0.70, "r21_primary_100hz")
+            persist_shadow_gym_sets(conn, "dev1", [auth_fix], authoritative=True)
+            persist_shadow_gym_sets(conn, "dev1", [auth_fix], authoritative=True)
+            sp_auth = [r for r in query_shadow_gym_sets(conn, "dev1") if r.start_unix == 2000.0][0]
+            self.assertEqual(sp_auth.rep_count, 3)
+
+            # 5. Upward refinement still works and legacy row at t=500 remains intact
+            persist_shadow_gym_sets(
+                conn,
+                "dev1",
+                [ExerciseSetSegment(500.0, 522.0, ExerciseKind.BENCH_PRESS, 8, 0.94, "r21_primary_100hz")],
+            )
+            bench_500 = [r for r in query_shadow_gym_sets(conn, "dev1") if r.start_unix == 500.0][0]
+            self.assertEqual(bench_500.rep_count, 8)
+        finally:
+            conn.close()
+
+    def test_cp32_cp33_cp34_migration_same_exercise_overlap_and_composite_pagination(self) -> None:
+        import os
+        import sqlite3
+        import tempfile
+        from whoop.gym_exercise_intelligence import (
+            ExerciseSetSegment,
+            ensure_shadow_gym_set_table,
+            persist_shadow_gym_sets,
+            query_shadow_gym_sets,
+        )
+
+        # CP32: On-disk legacy DB migration completes without SQLITE_LOCKED, preserves history, rolls back atomically, and reopens idempotently
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy_shadow.sqlite")
+            raw = sqlite3.connect(db_path)
+            try:
+                raw.execute(
+                    "CREATE TABLE shadow_gym_set ("
+                    "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+                    "PRIMARY KEY(source, start_unix)) WITHOUT ROWID"
+                )
+                raw.execute(
+                    "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+                    (
+                        "legacy-dev",
+                        400,
+                        "bench_press",
+                        '{"startUnix":400,"endUnix":418,"exercise":"bench_press","repCount":7,"confidence":0.88,"source":"r21_primary_100hz"}'.encode("utf-8"),
+                    ),
+                )
+                raw.commit()
+            finally:
+                raw.close()
+
+            reopened = sqlite3.connect(db_path)
+            try:
+                with reopened:
+                    ensure_shadow_gym_set_table(reopened)
+                ensure_shadow_gym_set_table(reopened)
+                ddl = reopened.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'").fetchone()[0]
+                self.assertIn("primarykey(source,start_unix,exercise)", ddl.lower().replace(" ", ""))
+                rows_leg = query_shadow_gym_sets(reopened, "legacy-dev")
+                self.assertEqual(len(rows_leg), 1)
+                self.assertEqual(rows_leg[0].rep_count, 7)
+            finally:
+                reopened.close()
+
+            reopened2 = sqlite3.connect(db_path)
+            try:
+                ensure_shadow_gym_set_table(reopened2)
+                self.assertEqual(len(query_shadow_gym_sets(reopened2, "legacy-dev")), 1)
+            finally:
+                reopened2.close()
+
+        # CP33: Disjoint same-exercise sets (0-2s and 3-5s bench press) must remain separate in both insertion orders and across replay
+        for order_idx, pair in enumerate(
+            [
+                [
+                    ExerciseSetSegment(0.0, 2.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                    ExerciseSetSegment(3.0, 5.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                ],
+                [
+                    ExerciseSetSegment(3.0, 5.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                    ExerciseSetSegment(0.0, 2.0, ExerciseKind.BENCH_PRESS, 3, 0.90, "r21_primary_100hz"),
+                ],
+            ]
+        ):
+            conn = sqlite3.connect(":memory:")
+            try:
+                src = f"cp33-{order_idx}"
+                persist_shadow_gym_sets(conn, src, [pair[0]])
+                persist_shadow_gym_sets(conn, src, [pair[1]])
+                persist_shadow_gym_sets(conn, src, pair)
+                loaded = query_shadow_gym_sets(conn, src)
+                self.assertEqual([(r.start_unix, r.end_unix, r.exercise, r.rep_count) for r in loaded], [
+                    (0.0, 2.0, ExerciseKind.BENCH_PRESS, 3),
+                    (3.0, 5.0, ExerciseKind.BENCH_PRESS, 3),
+                ])
+            finally:
+                conn.close()
+
+        # CP34: Composite keyset pagination with limit=1 preserves all same-start rows with zero skips or duplicates
+        conn_p = sqlite3.connect(":memory:")
+        try:
+            s_curl = ExerciseSetSegment(90.0, 102.0, ExerciseKind.BICEP_CURL, 8, 0.91, "r21_primary_100hz")
+            s_bench = ExerciseSetSegment(100.0, 112.0, ExerciseKind.BENCH_PRESS, 5, 0.90, "r21_primary_100hz")
+            s_squat = ExerciseSetSegment(100.0, 115.0, ExerciseKind.SQUAT, 6, 0.92, "r21_primary_100hz")
+            persist_shadow_gym_sets(conn_p, "cp34", [s_curl, s_bench, s_squat])
+
+            seen: list[tuple[float, ExerciseKind]] = []
+            cursor_u: int | None = None
+            cursor_ex: ExerciseKind | None = None
+            while True:
+                page = query_shadow_gym_sets(
+                    conn_p, "cp34", limit=1, before_start_unix=cursor_u, before_exercise=cursor_ex
+                )
+                if not page:
+                    break
+                self.assertEqual(len(page), 1)
+                seen.append((page[0].start_unix, page[0].exercise))
+                cursor_u = int(round(page[0].start_unix))
+                cursor_ex = page[0].exercise
+            self.assertEqual(
+                seen,
+                [
+                    (100.0, ExerciseKind.SQUAT),
+                    (100.0, ExerciseKind.BENCH_PRESS),
+                    (90.0, ExerciseKind.BICEP_CURL),
+                ],
+            )
+        finally:
+            conn_p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

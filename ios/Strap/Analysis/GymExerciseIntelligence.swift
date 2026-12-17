@@ -1533,8 +1533,10 @@ enum GymExerciseIntelligence {
             }
         }
 
+        let activeClusters = splitClusters.filter { $0.count >= minRepsPerSet }
         var sets: [ExerciseSetSegment] = []
-        for (idxCl, cl) in splitClusters.enumerated() where cl.count >= minRepsPerSet {
+        var ownedSessTimes: [[Double]] = []
+        for (idxCl, cl) in activeClusters.enumerated() {
             let i0 = max(0, Int(((cl[0] - 1.0) * sampleRateHz).rounded()))
             let i1 = min(ax.count, Int(((cl.last! + 0.5) * sampleRateHz).rounded()))
             let gxS = gxDPS.map { Array($0[i0..<min($0.count, i1)]) }
@@ -1553,22 +1555,74 @@ enum GymExerciseIntelligence {
             )
             let (canEx, canConf) = classifyCanonicalShadow56D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
-            let tLo = Double(i0 - w0Pad) / sampleRateHz - 0.5
-            let tHi = Double(i1 - w0Pad) / sampleRateHz + 0.5
-            let ccIn = cc.reps.filter { $0 >= tLo && $0 <= tHi }
-            let w0OffsetS = startUnix + Double(w0Pad) / sampleRateHz
-            let ccEvsIn = cc.events.filter { $0.returnS >= tLo && $0.returnS <= tHi }.map { ev in
+            let winLoS = Double(i0) / sampleRateHz - 0.5
+            let winHiS = Double(i1) / sampleRateHz + 0.5
+            let sLo = idxCl > 0 ? max(winLoS, 0.5 * (activeClusters[idxCl - 1].last! + cl[0])) : winLoS
+            let hasNext = (idxCl + 1) < activeClusters.count
+            let sHi = hasNext ? min(winHiS, 0.5 * (cl.last! + activeClusters[idxCl + 1][0])) : winHiS
+            let w0OffsetS = Double(w0Pad) / sampleRateHz
+            let ccInSess = cc.reps.map { w0OffsetS + $0 }.filter { tSess in
+                tSess >= sLo && (hasNext ? tSess < sHi : tSess <= sHi)
+            }
+            var ccEvsIn = cc.events.filter { ev in
+                let tSess = w0OffsetS + ev.returnS
+                return tSess >= sLo && (hasNext ? tSess < sHi : tSess <= sHi)
+            }.map { ev in
                 RepEvent(
-                    onsetS: w0OffsetS + ev.onsetS,
-                    peakS: w0OffsetS + ev.peakS,
-                    returnS: w0OffsetS + ev.returnS,
-                    completionS: w0OffsetS + ev.completionS,
+                    onsetS: startUnix + max(0.0, w0OffsetS + ev.onsetS),
+                    peakS: startUnix + max(0.0, w0OffsetS + ev.peakS),
+                    returnS: startUnix + max(0.0, w0OffsetS + ev.returnS),
+                    completionS: startUnix + max(0.0, w0OffsetS + ev.completionS),
                     rom: ev.rom,
                     confidence: ev.confidence
                 )
             }
-            let useCC = ccIn.count >= minRepsPerSet && abs(ccIn.count - cl.count) <= max(2, cl.count / 2)
-            let repCnt = useCC ? ccIn.count : cl.count
+            let useCC = ccInSess.count >= minRepsPerSet && abs(ccInSess.count - cl.count) <= max(2, cl.count / 2)
+            var currTimes = useCC ? ccInSess : cl
+            if !sets.isEmpty && !ownedSessTimes[ownedSessTimes.count - 1].isEmpty && !currTimes.isEmpty {
+                let prevCl = activeClusters[idxCl - 1]
+                var prevTimes = ownedSessTimes[ownedSessTimes.count - 1]
+                while !prevTimes.isEmpty && !currTimes.isEmpty && (currTimes[0] - prevTimes.last!) < 0.35 {
+                    let prevLeaked = prevTimes.last! > prevCl.last! + 0.15 && prevTimes.count > prevCl.count
+                    let currLeaked = currTimes[0] < cl[0] - 0.15 && currTimes.count > cl.count
+                    let dropPrev = prevLeaked || (!currLeaked && abs(currTimes[0] - cl[0]) < abs(prevTimes.last! - prevCl.last!))
+                    if dropPrev && prevTimes.count > 1 {
+                        prevTimes.removeLast()
+                        let prevSeg = sets[sets.count - 1]
+                        let nPrev = prevTimes.count
+                        sets[sets.count - 1] = ExerciseSetSegment(
+                            startUnix: prevSeg.startUnix,
+                            endUnix: prevSeg.endUnix,
+                            exercise: prevSeg.exercise,
+                            repCount: nPrev,
+                            confidence: prevSeg.confidence,
+                            source: prevSeg.source,
+                            partialRepsRejected: prevSeg.partialRepsRejected,
+                            shadow70DExercise: prevSeg.shadow70DExercise,
+                            shadow70DConfidence: prevSeg.shadow70DConfidence,
+                            shadowCanonicalExercise: prevSeg.shadowCanonicalExercise,
+                            shadowCanonicalConfidence: prevSeg.shadowCanonicalConfidence,
+                            shadowFamily: prevSeg.shadowFamily,
+                            shadowHierarchicalExercise: prevSeg.shadowHierarchicalExercise,
+                            shadowHierarchicalConfidence: prevSeg.shadowHierarchicalConfidence,
+                            unilateralAlternating: prevSeg.unilateralAlternating,
+                            observedSingleWristReps: nPrev,
+                            inferredAlternatingTotalReps: prevSeg.unilateralAlternating ? (2 * nPrev) : nil,
+                            repEvents: prevSeg.repEvents.isEmpty ? [] : Array(prevSeg.repEvents.dropLast())
+                        )
+                    } else if currTimes.count > 1 {
+                        currTimes.removeFirst()
+                        if useCC && !ccEvsIn.isEmpty {
+                            ccEvsIn.removeFirst()
+                        }
+                    } else {
+                        break
+                    }
+                }
+                ownedSessTimes[ownedSessTimes.count - 1] = prevTimes
+            }
+            ownedSessTimes.append(currTimes)
+            let repCnt = currTimes.count
             let rejCnt = max(idxCl == 0 ? detailed.partialRejected : 0, useCC ? cc.partialRejected : 0)
             var isAlt = false
             if useCC, ccEvsIn.count >= 3, (rotationalExercises.contains(ex) || hierFam == .rotationalIsolation) {
@@ -1608,5 +1662,43 @@ enum GymExerciseIntelligence {
             }
         }
         return Summary(sets: sets, rests: rests, totalReps: sets.reduce(0) { $0 + $1.repCount })
+    }
+
+    /// Reconciles per-window rep timestamps into disjoint one-to-one set ownership using half-open midpoints and <0.35s jitter dedup.
+    static func partitionAdjacentSetRepTimestamps(
+        clusters: [[Double]],
+        perSetDetectedTimes: [[Double]]
+    ) -> [[Double]] {
+        guard clusters.count == perSetDetectedTimes.count else { return perSetDetectedTimes }
+        var owned: [[Double]] = []
+        for (idx, cl) in clusters.enumerated() where !cl.isEmpty {
+            let winLo = cl[0] - 1.5
+            let winHi = cl.last! + 1.0
+            let sLo = idx > 0 ? max(winLo, 0.5 * (clusters[idx - 1].last! + cl[0])) : winLo
+            let hasNext = (idx + 1) < clusters.count
+            let sHi = hasNext ? min(winHi, 0.5 * (cl.last! + clusters[idx + 1][0])) : winHi
+            var curr = perSetDetectedTimes[idx].filter { t in
+                t >= sLo && (hasNext ? t < sHi : t <= sHi)
+            }
+            if !owned.isEmpty && !owned[owned.count - 1].isEmpty && !curr.isEmpty {
+                let prevCl = clusters[idx - 1]
+                var prevTimes = owned[owned.count - 1]
+                while !prevTimes.isEmpty && !curr.isEmpty && (curr[0] - prevTimes.last!) < 0.35 {
+                    let prevLeaked = prevTimes.last! > prevCl.last! + 0.15 && prevTimes.count > prevCl.count
+                    let currLeaked = curr[0] < cl[0] - 0.15 && curr.count > cl.count
+                    let dropPrev = prevLeaked || (!currLeaked && abs(curr[0] - cl[0]) < abs(prevTimes.last! - prevCl.last!))
+                    if dropPrev && prevTimes.count > 1 {
+                        prevTimes.removeLast()
+                    } else if curr.count > 1 {
+                        curr.removeFirst()
+                    } else {
+                        break
+                    }
+                }
+                owned[owned.count - 1] = prevTimes
+            }
+            owned.append(curr)
+        }
+        return owned
     }
 }

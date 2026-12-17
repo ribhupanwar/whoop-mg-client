@@ -57,3 +57,40 @@ Both `45s` and `90s` tripled daytime false positives (`1 -> 4`), so `_refine_bou
   - `DSADS (p7-8)`: `31/32 (96.9%)`, gated `24/24`, `unk_rej=36/36 (100.0%)`
   - `All 11 Real Continuous`: `11/11 (100.0%)`, `start=166.8s`, `end=190.5s`, `lat=91.1s`, `Real Sleep FP=0`, `Dec 11 Day FP=1`, `Dec 12-13 Holdout det=9`
 - **Synthetic 12-Exercise Perturbed Benchmark**: `36/36 (100.0%)`, `RepMAE=0.83`, `±1=36/36 (100.0%)`.
+
+## 6. PR #658 (Commit `47f307d9`) Checkpoints 25-26 Resolution
+
+### CP25 — Global One-to-One Rep Ownership Across Adjacent Supersets
+- **Reproduced Before Fix (`72ca6cad`)**:
+  - Case A (`[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]`): `2` sets, `total_reps=8` (`[[1.0, 2.0, 3.0, 4.0], [3.0, 4.0, 5.0, 6.0]]`).
+  - Case B (`[1.0, 2.5, 4.0, 5.0, 6.0, 7.0]`): `2` sets, `total_reps=8` (`[[1.0, 2.5, 4.0, 5.0], [4.0, 5.0, 6.0, 7.0]]`).
+- **Fix (`whoop/gym_exercise_intelligence.py`, `ios/Strap/Analysis/GymExerciseIntelligence.swift`)**:
+  - Partition adjacent clusters in session time via half-open midpoint intervals `[s_lo, s_hi)` while keeping full padded windows (`w0_pad:w1_pad`) for inference context.
+  - Added `< 0.35s` cross-boundary jitter deduplication attributing boundary events one-to-one to the owning cluster (`analyze_gym_session`, `analyzeSession`, and `partitionAdjacentSetRepTimestamps`).
+- **Post-Fix Verification**: Case A `total_reps=6` (`[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]`), Case B `total_reps=6` (`[[1.0, 2.5, 4.0], [5.0, 6.0, 7.0]]`), and `[1,2,3,3.45]` vs `[3.52,5,6]` jitter reconciles to `[3, 3] = 6` reps with minimum inter-set separation `>= 0.35s`.
+
+### CP26 — Shadow Gym-Set Persistence Downward Corrections & Distinct Exercise Preservation
+- **Root Causes in `HistoryDatabase.persistShadowGymSets`**:
+  1. `PRIMARY KEY(source, start_unix)` collided in SQLite whenever distinct exercises shared the same rounded second.
+  2. Matching used `abs(startUnix - cand.startUnix) <= 3.0` without checking exercise identity/overlap, conflating adjacent distinct superset sets (e.g., `benchPress @ 0..2` vs `squat @ 3..6`).
+  3. Replacement preferred `cand.repCount > existing.repCount`, blocking higher-confidence, higher-provenance (`r21 > r22`), or explicit authoritative downward corrections.
+- **Fix (`ios/Strap/Band/HistoryDatabase.swift`, parity helpers in `whoop/gym_exercise_intelligence.py`)**:
+  - Non-destructively migrate `shadow_gym_set` to `PRIMARY KEY(source, start_unix, exercise)` while preserving existing rows.
+  - Match only same-exercise sets within `<= 3.0s` (or `.unknown` <-> known with `>= 50%` temporal overlap), keeping distinct neighboring exercises separate.
+  - Rank replacements via `authoritative == true` > `.unknown -> known` upgrade > source provenance (`r21 > r22`) > higher confidence (`> +1e-6`) > wider window duration (`> +0.5s`), allowing downward corrections while rejecting shorter/lower-confidence fragments and maintaining replay idempotence.
+- **Post-CP25/26 Regression Suite**: `1,835` Python unit tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py` passed (`16` protected regression tests), 9 Swift files `brace_delta=0`, and all real benchmarks preserved (`MM-Fit 97.7%`, `RecoFit F1-4 MAE 0.73` / `All-5 0.82`, `uLift MAE 0.83`, `tracemalloc peak 4.30MB`).
+
+## 7. PR #661 Audit Fixes (Checkpoints 32-34)
+
+### CP32 — P0 SQLite Migration Lock (`HistoryDatabase.migrateShadowGymSetSchemaIfNeeded`)
+- **Root Cause**: `SELECT sql FROM sqlite_master ...` stepped once to `SQLITE_ROW` and kept the statement handle open via deferred `sqlite3_finalize(st)` while `ALTER/CREATE/INSERT/DROP` executed, risking `SQLITE_LOCKED (6)` on `DROP TABLE shadow_gym_set_legacy`.
+- **Fix**: Scoped the `sqlite_master` `SELECT` (and `persistShadowGymSets` read/delete statements) inside tight closures (`{ ... }()`) so `sqlite3_finalize` executes before subsequent DDL/DML inside `HistoryDatabase.init`'s atomic transaction. Added matching explicit `cur.close()` in Python `ensure_shadow_gym_set_table`.
+
+### CP33 — Same-Exercise Disjoint Set Preservation
+- **Reproduced Before Fix (`974b5036`)**: Two disjoint `bench_press` sets (`0..2s` and `3..5s`, each 3 reps, `0.90` confidence) collapsed to `[(3.0, 5.0, 'bench_press')]`.
+- **Fix (`HistoryDatabase.shadowSetsMatch`, `_shadow_sets_match`)**: Replaced start-time-only same-exercise matching with overlap-aware set identity (`overlap >= 0.5 * min_dur` when `min_dur > 0`, or `<= 1.0s` start/end distance for zero-duration points), keeping distinct adjacent sets separate in both insertion orders and across replay while preserving downward corrections and source priority (`r21 > r22`).
+
+### CP34 — Composite Keyset Pagination (`queryShadowGymSets` / `query_shadow_gym_sets`)
+- **Reproduced Before Fix (`974b5036`)**: Persisting `bench_press @ 100s` and `squat @ 100s` with `limit=1` returned `squat @ 100s`, and `before_start_unix=100` returned `[]` (skipping `bench_press @ 100s`).
+- **Fix**: Added `beforeExercise` / `before_exercise` composite keyset cursor `(start_unix < ? OR (start_unix = ? AND exercise < ?))` while preserving backward-compatible `start_unix <= before_start_unix - 1` semantics when `beforeExercise` is `nil`. Verified `limit=1` pagination yields `[squat@100, bench_press@100, bicep_curl@90]` with zero skipped or duplicated rows.
+- **Post-Edit Verification**: `1,836` Python tests OK (`skipped=92, expected failures=6`), `check_algorithm_freeze.py` passed (`16` protected tests), 9 Swift files `brace_delta=0` (`xcodebuild`/XCTest not executed locally on Windows).
