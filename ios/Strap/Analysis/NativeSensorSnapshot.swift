@@ -25,6 +25,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let spo2CandidateRaw: Int?
     let spo2CandidateKind: Spo2CandidateKind
     var batteryVoltageMV: Int? = nil
+    var stepWireReference: FirmwareStepWireReference? = nil
 
     /// Raw R18 wire fields traced to the 50.41.1.0 writer. This does not
     /// establish sample firmware provenance or qualify a physiological unit.
@@ -267,6 +268,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
             batteryVoltageMV: statusPacket?.batteryMV,
+            stepWireReference: latestSample.flatMap { FirmwareStepWireReference.read($0) },
             writerFields: latestSample.flatMap { WriterFields(sample: $0) },
             wireEvidence: latestSample.map { WireEvidence($0) }
         )
@@ -303,8 +305,10 @@ struct NativeDeepTelemetry: Equatable {
         let features: Gen5IMUBuffer.BlockFeatures?
         let accelerationFeatures: Gen5IMUBuffer.AccelerationFeatures?
         let rawMetadata: Gen5IMUBuffer.RawMetadata?
+        let firmwareMotionReference: FirmwareMotionReference?
 
         init(_ record: Gen5IMUBuffer) {
+            firmwareMotionReference = FirmwareMotionReference.compare(record)
             gyroRailSampleCount = record.gyroRailSampleCount
             accelRailSampleCount = record.accelRailSampleCount
             features = record.gyroRailSampleCount == 0 && record.accelRailSampleCount == 0
@@ -574,6 +578,7 @@ struct NativeDeepTelemetry: Equatable {
     private(set) var optical: Optical?
     private(set) var motion: Motion?
     private(set) var tagged: Tagged?
+    private(set) var taggedActivityReference: FirmwareActivityWireReference?
     private(set) var pip: PIP?
 
     /// Called only for validated historical frame routes. Returns true for
@@ -652,6 +657,7 @@ struct NativeDeepTelemetry: Equatable {
             v22ReferenceOpticalCoverage.record(inner)
             if !record.hasKnownLayout { unknownV22Frames += 1 }
             if tagged.map({ record.header.unix >= $0.unix }) ?? true {
+                taggedActivityReference = FirmwareActivityWireReference.read(record)
                 let queued = record.queuedOptical
                 let fields = record.taggedFields
                 let accelRMSG = fields.flatMap { f -> Double? in

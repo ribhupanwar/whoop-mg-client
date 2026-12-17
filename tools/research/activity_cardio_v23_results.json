@@ -1,0 +1,642 @@
+{
+  "baseline": {
+    "known": 16,
+    "forced_correct": 15,
+    "accepted": 14,
+    "correct": 13,
+    "wrong_accepted": 1,
+    "unknown": 24,
+    "unknown_rejected": 23,
+    "per_class": {
+      "unknown_sitting": {
+        "n": 4,
+        "forced_correct": 0,
+        "accepted": 0,
+        "correct": 0,
+        "rejected": 4
+      },
+      "unknown_walking": {
+        "n": 4,
+        "forced_correct": 0,
+        "accepted": 0,
+        "correct": 0,
+        "rejected": 4
+      },
+      "unknown_running": {
+        "n": 4,
+        "forced_correct": 0,
+        "accepted": 0,
+        "correct": 0,
+        "rejected": 4
+      },
+      "unknown_stepper": {
+        "n": 4,
+        "forced_correct": 0,
+        "accepted": 1,
+        "correct": 0,
+        "rejected": 3
+      },
+      "elliptical": {
+        "n": 4,
+        "forced_correct": 4,
+        "accepted": 2,
+        "correct": 2,
+        "rejected": 2
+      },
+      "cycling": {
+        "n": 8,
+        "forced_correct": 7,
+        "accepted": 8,
+        "correct": 7,
+        "rejected": 0
+      },
+      "rowing": {
+        "n": 4,
+        "forced_correct": 4,
+        "accepted": 4,
+        "correct": 4,
+        "rejected": 0
+      },
+      "unknown_jumping": {
+        "n": 4,
+        "forced_correct": 0,
+        "accepted": 0,
+        "correct": 0,
+        "rejected": 4
+      },
+      "unknown_basketball": {
+        "n": 4,
+        "forced_correct": 0,
+        "accepted": 0,
+        "correct": 0,
+        "rejected": 4
+      }
+    },
+    "confusion": {
+      "unknown_sitting": {
+        "unknown": 4
+      },
+      "unknown_walking": {
+        "unknown": 4
+      },
+      "unknown_running": {
+        "unknown": 4
+      },
+      "unknown_stepper": {
+        "unknown": 3,
+        "elliptical": 1
+      },
+      "elliptical": {
+        "unknown": 2,
+        "elliptical": 2
+      },
+      "cycling": {
+        "cycling": 7,
+        "rowing": 1
+      },
+      "rowing": {
+        "rowing": 4
+      },
+      "unknown_jumping": {
+        "unknown": 4
+      },
+      "unknown_basketball": {
+        "unknown": 4
+      }
+    }
+  },
+  "format": "STRAP_ACTIVITY_CARDIO_V23",
+  "domain": "dsads-right-arm-25hz-five-second-hybrid-v1",
+  "sourceRows": 188,
+  "split": {
+    "train": 64,
+    "calibration": 56,
+    "test": 40
+  },
+  "selection": [
+    {
+      "optimization": {
+        "lambda": 0.01,
+        "iterations": 2000,
+        "initialLoss": 1.0986122886681084,
+        "finalLoss": 0.03820371120615157
+      },
+      "objective": 1,
+      "calibration": {
+        "known": 32,
+        "forcedCorrect": 32,
+        "accepted": 32,
+        "correct": 32,
+        "wrongAccepted": 0,
+        "unknown": 24,
+        "unknownRejected": 24,
+        "perClass": {
+          "elliptical": {
+            "n": 8,
+            "correctTarget": 8,
+            "accepted": 8,
+            "wrongAccepted": 0
+          },
+          "cycling": {
+            "n": 16,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          },
+          "rowing": {
+            "n": 8,
+            "correctTarget": 8,
+            "accepted": 8,
+            "wrongAccepted": 0
+          },
+          "unknown_sitting": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_walking": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_running": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_stepper": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_jumping": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_basketball": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          }
+        },
+        "confusion": {
+          "elliptical": {
+            "elliptical": 8
+          },
+          "cycling": {
+            "cycling": 16
+          },
+          "rowing": {
+            "rowing": 8
+          },
+          "unknown_sitting": {
+            "unknown": 4
+          },
+          "unknown_walking": {
+            "unknown": 4
+          },
+          "unknown_running": {
+            "unknown": 4
+          },
+          "unknown_stepper": {
+            "unknown": 4
+          },
+          "unknown_jumping": {
+            "unknown": 4
+          },
+          "unknown_basketball": {
+            "unknown": 4
+          }
+        },
+        "perSubject": {
+          "5": {
+            "n": 28,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          },
+          "6": {
+            "n": 28,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          }
+        }
+      },
+      "limits": {
+        "cycling": {
+          "distance": 0.569772578032841,
+          "margin": 0.877487994192471
+        },
+        "elliptical": {
+          "distance": 0.513523898595096,
+          "margin": 0.4921049536545603
+        },
+        "rowing": {
+          "distance": 1.3660115163882065,
+          "margin": 0.975275976507591
+        }
+      }
+    },
+    {
+      "optimization": {
+        "lambda": 0.1,
+        "iterations": 2000,
+        "initialLoss": 1.0986122886681084,
+        "finalLoss": 0.15283887189524564
+      },
+      "objective": 1,
+      "calibration": {
+        "known": 32,
+        "forcedCorrect": 32,
+        "accepted": 32,
+        "correct": 32,
+        "wrongAccepted": 0,
+        "unknown": 24,
+        "unknownRejected": 24,
+        "perClass": {
+          "elliptical": {
+            "n": 8,
+            "correctTarget": 8,
+            "accepted": 8,
+            "wrongAccepted": 0
+          },
+          "cycling": {
+            "n": 16,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          },
+          "rowing": {
+            "n": 8,
+            "correctTarget": 8,
+            "accepted": 8,
+            "wrongAccepted": 0
+          },
+          "unknown_sitting": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_walking": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_running": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_stepper": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_jumping": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_basketball": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          }
+        },
+        "confusion": {
+          "elliptical": {
+            "elliptical": 8
+          },
+          "cycling": {
+            "cycling": 16
+          },
+          "rowing": {
+            "rowing": 8
+          },
+          "unknown_sitting": {
+            "unknown": 4
+          },
+          "unknown_walking": {
+            "unknown": 4
+          },
+          "unknown_running": {
+            "unknown": 4
+          },
+          "unknown_stepper": {
+            "unknown": 4
+          },
+          "unknown_jumping": {
+            "unknown": 4
+          },
+          "unknown_basketball": {
+            "unknown": 4
+          }
+        },
+        "perSubject": {
+          "5": {
+            "n": 28,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          },
+          "6": {
+            "n": 28,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          }
+        }
+      },
+      "limits": {
+        "cycling": {
+          "distance": 0.569772578032841,
+          "margin": 0.703549878997984
+        },
+        "elliptical": {
+          "distance": 0.513523898595096,
+          "margin": 0.14139949188100476
+        },
+        "rowing": {
+          "distance": 1.3660115163882065,
+          "margin": 0.8494685396228588
+        }
+      }
+    },
+    {
+      "optimization": {
+        "lambda": 1,
+        "iterations": 2000,
+        "initialLoss": 1.0986122886681084,
+        "finalLoss": 0.46872179843012257
+      },
+      "objective": 0.8333333333333334,
+      "calibration": {
+        "known": 32,
+        "forcedCorrect": 28,
+        "accepted": 28,
+        "correct": 28,
+        "wrongAccepted": 0,
+        "unknown": 24,
+        "unknownRejected": 24,
+        "perClass": {
+          "elliptical": {
+            "n": 8,
+            "correctTarget": 4,
+            "accepted": 4,
+            "wrongAccepted": 0
+          },
+          "cycling": {
+            "n": 16,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          },
+          "rowing": {
+            "n": 8,
+            "correctTarget": 8,
+            "accepted": 8,
+            "wrongAccepted": 0
+          },
+          "unknown_sitting": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_walking": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_running": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_stepper": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_jumping": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          },
+          "unknown_basketball": {
+            "n": 4,
+            "correctTarget": 0,
+            "accepted": 0,
+            "wrongAccepted": 0
+          }
+        },
+        "confusion": {
+          "elliptical": {
+            "unknown": 4,
+            "elliptical": 4
+          },
+          "cycling": {
+            "cycling": 16
+          },
+          "rowing": {
+            "rowing": 8
+          },
+          "unknown_sitting": {
+            "unknown": 4
+          },
+          "unknown_walking": {
+            "unknown": 4
+          },
+          "unknown_running": {
+            "unknown": 4
+          },
+          "unknown_stepper": {
+            "unknown": 4
+          },
+          "unknown_jumping": {
+            "unknown": 4
+          },
+          "unknown_basketball": {
+            "unknown": 4
+          }
+        },
+        "perSubject": {
+          "5": {
+            "n": 28,
+            "correctTarget": 12,
+            "accepted": 12,
+            "wrongAccepted": 0
+          },
+          "6": {
+            "n": 28,
+            "correctTarget": 16,
+            "accepted": 16,
+            "wrongAccepted": 0
+          }
+        }
+      },
+      "limits": {
+        "cycling": {
+          "distance": 0.569772578032841,
+          "margin": 0.3894348305583813
+        },
+        "elliptical": {
+          "distance": 0.4466686990668397,
+          "margin": 0.12961198363640575
+        },
+        "rowing": {
+          "distance": 1.3660115163882065,
+          "margin": 0.47555874709836893
+        }
+      }
+    }
+  ],
+  "selectedLambda": 0.01,
+  "selectedLimits": {
+    "cycling": {
+      "distance": 0.569772578032841,
+      "margin": 0.877487994192471
+    },
+    "elliptical": {
+      "distance": 0.513523898595096,
+      "margin": 0.4921049536545603
+    },
+    "rowing": {
+      "distance": 1.3660115163882065,
+      "margin": 0.975275976507591
+    }
+  },
+  "test": {
+    "known": 16,
+    "forcedCorrect": 15,
+    "accepted": 12,
+    "correct": 11,
+    "wrongAccepted": 1,
+    "unknown": 24,
+    "unknownRejected": 23,
+    "perClass": {
+      "elliptical": {
+        "n": 4,
+        "correctTarget": 2,
+        "accepted": 2,
+        "wrongAccepted": 0
+      },
+      "cycling": {
+        "n": 8,
+        "correctTarget": 7,
+        "accepted": 8,
+        "wrongAccepted": 1
+      },
+      "rowing": {
+        "n": 4,
+        "correctTarget": 2,
+        "accepted": 2,
+        "wrongAccepted": 0
+      },
+      "unknown_sitting": {
+        "n": 4,
+        "correctTarget": 0,
+        "accepted": 0,
+        "wrongAccepted": 0
+      },
+      "unknown_walking": {
+        "n": 4,
+        "correctTarget": 0,
+        "accepted": 0,
+        "wrongAccepted": 0
+      },
+      "unknown_running": {
+        "n": 4,
+        "correctTarget": 0,
+        "accepted": 0,
+        "wrongAccepted": 0
+      },
+      "unknown_stepper": {
+        "n": 4,
+        "correctTarget": 0,
+        "accepted": 1,
+        "wrongAccepted": 1
+      },
+      "unknown_jumping": {
+        "n": 4,
+        "correctTarget": 0,
+        "accepted": 0,
+        "wrongAccepted": 0
+      },
+      "unknown_basketball": {
+        "n": 4,
+        "correctTarget": 0,
+        "accepted": 0,
+        "wrongAccepted": 0
+      }
+    },
+    "confusion": {
+      "elliptical": {
+        "unknown": 2,
+        "elliptical": 2
+      },
+      "cycling": {
+        "cycling": 7,
+        "rowing": 1
+      },
+      "rowing": {
+        "unknown": 2,
+        "rowing": 2
+      },
+      "unknown_sitting": {
+        "unknown": 4
+      },
+      "unknown_walking": {
+        "unknown": 4
+      },
+      "unknown_running": {
+        "unknown": 4
+      },
+      "unknown_stepper": {
+        "unknown": 3,
+        "elliptical": 1
+      },
+      "unknown_jumping": {
+        "unknown": 4
+      },
+      "unknown_basketball": {
+        "unknown": 4
+      }
+    },
+    "perSubject": {
+      "7": {
+        "n": 20,
+        "correctTarget": 4,
+        "accepted": 4,
+        "wrongAccepted": 0
+      },
+      "8": {
+        "n": 20,
+        "correctTarget": 7,
+        "accepted": 9,
+        "wrongAccepted": 2
+      }
+    }
+  },
+  "scope": "Exploratory reused DSADS people/segments. Model selection calibration-only; no independent deployment cohort, HR, calories, live MG or production changes.",
+  "fixtureGroupsPassed": 10,
+  "exploratoryGatePassed": false
+}

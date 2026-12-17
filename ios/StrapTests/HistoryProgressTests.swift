@@ -329,6 +329,57 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(restored.evidence.contains("Bytes after acceptance: 1024"))
     }
 
+    func testResponsiveEmptyCompletionGetsOnlyOneNonTrimmingRetry() {
+        var failure = incident(stage: .backlogWithoutRecords, bytes: 1024,
+                               afterAcceptance: 1024, pages: 3)
+        var evidence = HistoryOffloadDataEvidence()
+        evidence.observe(type: BandPacket.metadata)
+        failure.dataRouteEvidence = evidence
+        func shouldRetry(_ value: HistoryOffloadIncident, attempts: Int = 0, silent: Int = 0) -> Bool {
+            HistorySyncPolicy.shouldRetryResponsiveEmptyCompletion(
+                incident: value, repairAttempts: attempts, silentFailures: silent)
+        }
+        XCTAssertFalse(shouldRetry(failure), "A completion marker alone cannot establish a responsive payload route")
+        evidence.observe(type: BandPacket.realtimeData)
+        evidence.observe(type: BandPacket.consoleLog)
+        failure.dataRouteEvidence = evidence
+        XCTAssertEqual(evidence.historicalFrames, 0)
+        XCTAssertEqual(evidence.nonMetadataFrames, 2)
+        XCTAssertTrue(shouldRetry(failure))
+        XCTAssertFalse(shouldRetry(failure, attempts: 1))
+        XCTAssertFalse(shouldRetry(failure, silent: 1))
+        XCTAssertFalse(shouldRetry(incident(stage: .backlogWithoutRecords, bytes: 1024, afterAcceptance: 1024, pages: 3)))
+        var rejected = incident(stage: .backlogWithoutRecords, bytes: 1024,
+                                afterAcceptance: 1024, rejected: 1, pages: 3)
+        rejected.dataRouteEvidence = evidence
+        XCTAssertFalse(shouldRetry(rejected))
+        var corrupt = evidence
+        corrupt.recordReassembly(dropped: 1, bad: 1, unsupported: 0)
+        failure.dataRouteEvidence = corrupt
+        XCTAssertFalse(shouldRetry(failure))
+        evidence.observe(type: BandPacket.historicalData)
+        failure.dataRouteEvidence = evidence
+        XCTAssertFalse(shouldRetry(failure), "Actual history must follow the ordinary integrity path")
+        XCTAssertTrue(failure.evidence.contains("0x2F:1"))
+    }
+
+    func testHistoryRouteCensusReceiptRoundTripAndLegacyReceipt() throws {
+        var original = incident(stage: .backlogWithoutRecords, bytes: 1024, afterAcceptance: 1024, pages: 3)
+        var evidence = HistoryOffloadDataEvidence()
+        evidence.observe(type: BandPacket.realtimeData)
+        evidence.observe(type: BandPacket.metadata)
+        original.dataRouteEvidence = evidence
+        let encoded = try JSONEncoder().encode(original)
+        XCTAssertEqual(try JSONDecoder().decode(HistoryOffloadIncident.self, from: encoded), original)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "dataRouteEvidence")
+        let restored = try JSONDecoder().decode(HistoryOffloadIncident.self,
+            from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(restored.dataRouteEvidence)
+        XCTAssertEqual(restored.historicalFrames, 0)
+        XCTAssertEqual(restored.reportedPages, 3)
+    }
+
     func testSilentOffloadCooldownEscalatesAndRemainsBounded() {
         XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: -1), 90)
         XCTAssertEqual(HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 0), 90)

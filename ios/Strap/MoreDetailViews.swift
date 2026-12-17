@@ -562,6 +562,27 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
 
+                    Button {
+                        restoreStatus = "Verifying latest automatic backup…"
+                        Task {
+                            do {
+                                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                                restorePreview = try await Task.detached(priority: .userInitiated) {
+                                    try StrapBackup.inspectLatestAutomatic(support: support)
+                                }.value
+                            } catch { restoreStatus = error.localizedDescription }
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "clock.arrow.circlepath")
+                            Text("Restore Latest Automatic Backup")
+                                .font(StrapTypography.body(13.5, weight: .semibold))
+                            Spacer()
+                        }
+                        .foregroundStyle(Color.appAccent)
+                        .padding(.vertical, 6)
+                    }
+
                     if let restoreStatus {
                         Text(restoreStatus)
                             .font(StrapTypography.body(11))
@@ -636,7 +657,7 @@ struct DataManagementView: View {
         .fileImporter(isPresented: $showWhoopImporter, allowedContentTypes: [.zip, .commaSeparatedText, .plainText]) { result in
             importWhoopFile(result)
         }
-        .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip]) { result in
+        .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip, .json]) { result in
             do {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
@@ -653,11 +674,15 @@ struct DataManagementView: View {
                 do {
                     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                     try StrapBackup.stage(preview, support: support)
+                    StrapBackup.discard(preview)
                     restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
                 } catch { restoreStatus = error.localizedDescription }
                 restorePreview = nil
             }
-            Button("Cancel", role: .cancel) { restorePreview = nil }
+            Button("Cancel", role: .cancel) {
+                if let preview = restorePreview { StrapBackup.discard(preview) }
+                restorePreview = nil
+            }
         } message: { Text(restorePreview?.description ?? "") }
     }
 
@@ -715,13 +740,12 @@ struct DataManagementView: View {
         Task {
             do {
                 if fullBackup { try await store.band.flushPersistedCaches() }
-                let preferences = UserDefaults.standard.dictionaryRepresentation()
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 exportURL = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: fullBackup)
+                        preferenceSource: { .defaults() }, fullBackup: fullBackup)
                 }.value
             } catch { exportError = error.localizedDescription }
             preparingExport = false
@@ -1057,6 +1081,7 @@ struct DiagnosticsSupportView: View {
     @State private var preparingExport = false
     @State private var diagnosticProgress: Progress?
     @State private var diagnosticStage: PersistenceDiagnostics.Stage?
+    @State private var exportOperationReportURL: URL?
     @State private var anonymizeDiagnostics = true
     @State private var rawCaptureDurationSeconds: Double = 60
     @State private var rawCaptureLabel: String = "rest"
@@ -1251,6 +1276,20 @@ struct DiagnosticsSupportView: View {
                         }
                     }
 
+                    Button("Generate Export Failure Report") {
+                        exportError = nil
+                        do {
+                            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                            exportOperationReportURL = try PersistenceDiagnostics.exportOperationReport(support: support)
+                        } catch { exportError = error.localizedDescription }
+                    }
+                    if let exportOperationReportURL {
+                        ShareLink("Share Export Failure JSON", item: exportOperationReportURL)
+                    }
+                    Text("Small operation log with sampled memory and last export stage. An incomplete operation is not proof of a crash.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
+
                     Button("Generate Activity Decision Report") {
                         preparingExport = true
                         exportError = nil
@@ -1410,17 +1449,15 @@ struct DiagnosticsSupportView: View {
                 preparingExport = false
             }
             do {
-                var preferences = UserDefaults.standard.dictionaryRepresentation()
-                if anonymizeDiagnostics {
-                    preferences.removeValue(forKey: "strap.band.preferredID")
-                    preferences.removeValue(forKey: "strap.band.cachedSerial")
-                }
+                let anonymize = anonymizeDiagnostics
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 let url = try await Task.detached(priority: .utility) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferences: preferences, fullBackup: false, cancellation: progress) { stage in
+                        preferenceSource: {
+                            .defaults(excluding: anonymize ? PersistenceDiagnostics.anonymizedExclusions : [])
+                        }, fullBackup: false, cancellation: progress) { stage in
                             DispatchQueue.main.async {
                                 if diagnosticProgress === progress { diagnosticStage = stage }
                             }

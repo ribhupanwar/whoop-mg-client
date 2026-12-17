@@ -144,6 +144,66 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: legacy), original, "Keep the old file for recovery")
     }
 
+    func testBoundedLegacyMigrationMatchesFullCommitAndRollsBackMalformedTail() throws {
+        let legacy = directory.appendingPathComponent("bounded-history.json")
+        let rows = (1000..<3003).reversed().map { historySample($0) }
+            + [historySample(1500, rr: [910, 920])]
+        let original = try JSONEncoder().encode(rows)
+        try original.write(to: legacy)
+        var batchSizes: [Int] = []
+        var readRows: [V18Sample] = []
+        try LegacyJSONArrayReader.forEachBatch(V18Sample.self, at: legacy) { batch in
+            batchSizes.append(batch.count)
+            readRows.append(contentsOf: batch)
+        }
+        XCTAssertGreaterThan(batchSizes.count, 2)
+        XCTAssertTrue(batchSizes.allSatisfy { $0 <= LegacyJSONArrayReader.maximumBatchRows })
+        XCTAssertEqual(readRows, rows)
+
+        let database = try HistoryDatabase(url: url)
+        let retained = historySample(999)
+        try database.commit([retained])
+        var damaged = original
+        damaged.removeLast() // remove the closing array delimiter
+        damaged.append(Data(",{".utf8)) // interruption after multiple full batches
+        try damaged.write(to: legacy)
+        try database.migrateLegacyJSON(at: legacy)
+        XCTAssertNil(try database.metadata("legacy_json_imported"))
+        XCTAssertEqual(try database.samples(from: 0, through: 4000), [retained])
+        XCTAssertEqual(try Data(contentsOf: legacy), damaged)
+        let preserved = legacy.deletingPathExtension()
+            .appendingPathExtension("invalid-" + PersistenceDiagnostics.digest(damaged) + ".json")
+        XCTAssertEqual(try Data(contentsOf: preserved), damaged)
+
+        try original.write(to: legacy)
+        try database.migrateLegacyJSON(at: legacy)
+        let reference = try HistoryDatabase(url: directory.appendingPathComponent("reference.sqlite"))
+        try reference.commit([retained] + rows)
+        XCTAssertEqual(try database.samples(from: 0, through: 4000),
+                       try reference.samples(from: 0, through: 4000))
+        XCTAssertEqual(try database.metadata("legacy_json_imported"), "1")
+        XCTAssertEqual(try Data(contentsOf: legacy), original)
+    }
+
+    func testLegacyReaderHandlesEscapedStructuralBytesAndRejectsTrailingComma() throws {
+        struct Fixture: Codable, Equatable {
+            let detail: String
+            let nested: [[String]]
+        }
+        let file = directory.appendingPathComponent("reader.json")
+        let item = Fixture(detail: "quoted \" brace } bracket ] backslash \\", nested: [["a,b", "{"]])
+        var bytes = Data([0xEF, 0xBB, 0xBF])
+        bytes.append(try JSONEncoder().encode([item]))
+        try bytes.write(to: file)
+        var decoded: [Fixture] = []
+        try LegacyJSONArrayReader.forEachBatch(Fixture.self, at: file) { decoded.append(contentsOf: $0) }
+        XCTAssertEqual(decoded, [item])
+        bytes.removeLast()
+        bytes.append(Data(",]".utf8))
+        try bytes.write(to: file)
+        XCTAssertThrowsError(try LegacyJSONArrayReader.forEachBatch(Fixture.self, at: file) { _ in })
+    }
+
     func testPriorityReadOnlyConnectionSeesCommittedRowsDuringWriterLifetime() throws {
         let writer = try HistoryDatabase(url: url)
         let rows = [historySample(1000), historySample(1001), historySample(1002)]
@@ -376,6 +436,33 @@ final class HistoryDatabaseTests: XCTestCase {
         let reopened = try HistoryAnalysisCache(url: url)
         XCTAssertEqual(reopened.load([Double].self, ticket: new), [67.0])
         XCTAssertEqual(reopened.load([Double].self, ticket: old), [59.0])
+    }
+
+    func testBoundedSampleCursorPreservesInclusiveRangeAndStopsOnConsumerError() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("history.sqlite")
+        let writer = try HistoryDatabase(url: url)
+        let expected = (1000..<5003).map { historySample($0) }
+        _ = try writer.commit(Array(expected.reversed()))
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+        var sizes: [Int] = []
+        var actual: [V18Sample] = []
+        try reader.forEachSampleBatch(from: 1000, through: 5002, batchSize: 2000) { batch in
+            sizes.append(batch.count)
+            actual.append(contentsOf: batch)
+        }
+        XCTAssertEqual(sizes, [2000, 2000, 3])
+        XCTAssertEqual(actual, expected)
+        try reader.forEachSampleBatch(from: 5003, through: 6000) { _ in
+            XCTFail("Empty range must not emit a batch")
+        }
+        enum Stop: Error { case requested }
+        XCTAssertThrowsError(try reader.forEachSampleBatch(from: 1000, through: 5002) { _ in
+            throw Stop.requested
+        })
+        XCTAssertEqual(try reader.historySampleCount(), 4003)
+        XCTAssertEqual(try reader.samples(from: 5001, through: 5002), Array(expected.suffix(2)))
     }
 
     func testAnalysisCacheRequiresMatchingFingerprint() throws {
@@ -1004,5 +1091,51 @@ extension HistoryDatabaseTests {
         XCTAssertNil(try db.opticalRespiratoryBurstDirtyState(source: "BAND-DIRTY"))
         let bursts = try db.opticalRespiratoryBursts(source: "BAND-DIRTY").v26
         XCTAssertEqual(bursts.map(\.endUnix), [UInt32(baseUnix + 39), UInt32(baseUnix + 79)])
+    }
+}
+
+
+extension HistoryDatabaseTests {
+    func testStreamingLegacyMigrationAcrossBatchesMatchesExistingRecordSelection() throws {
+        let legacy = directory.appendingPathComponent("history-stream.json")
+        let expectedURL = directory.appendingPathComponent("expected.sqlite")
+        var rows = (1000..<2500).reversed().map { historySample($0) }
+        rows.append(historySample(1000, rr: [900, 920]))
+        rows.append(historySample(1700, hr: 0, rr: [800, 900]))
+        rows.append(historySample(2499, rr: [900, 910, 920]))
+        let original = try JSONEncoder().encode(rows)
+        try original.write(to: legacy)
+        let expected = try HistoryDatabase(url: expectedURL)
+        try expected.commit(rows)
+        let migrated = try HistoryDatabase(url: url)
+        try migrated.migrateLegacyJSON(at: legacy)
+        XCTAssertEqual(try migrated.samples(from: 0, through: 3000),
+                       try expected.samples(from: 0, through: 3000))
+        XCTAssertEqual(try migrated.historySampleCount(), 1500)
+        XCTAssertEqual(try migrated.metadata("legacy_json_imported"), "1")
+        XCTAssertEqual(try Data(contentsOf: legacy), original)
+    }
+
+    func testStreamingLegacyMigrationRollsBackAllEarlierBatchesOnTrailingDamage() throws {
+        let legacy = directory.appendingPathComponent("history-stream.json")
+        let rows = (1000..<1800).map { historySample($0) }
+        let valid = try JSONEncoder().encode(rows)
+        var damaged = Data(valid.dropLast())
+        damaged.append(contentsOf: ",{".utf8)
+        try damaged.write(to: legacy)
+        let database = try HistoryDatabase(url: url)
+        let preexisting = historySample(3000)
+        try database.commit([preexisting])
+        try database.migrateLegacyJSON(at: legacy)
+        XCTAssertEqual(try database.samples(from: 0, through: 4000), [preexisting])
+        XCTAssertNil(try database.metadata("legacy_json_imported"))
+        let evidence = legacy.deletingPathExtension()
+            .appendingPathExtension("invalid-\(PersistenceDiagnostics.digest(damaged)).json")
+        XCTAssertEqual(try Data(contentsOf: evidence), damaged)
+        XCTAssertEqual(try Data(contentsOf: legacy), damaged)
+        try valid.write(to: legacy)
+        try database.migrateLegacyJSON(at: legacy)
+        XCTAssertEqual(try database.historySampleCount(), 801)
+        XCTAssertEqual(try database.metadata("legacy_json_imported"), "1")
     }
 }

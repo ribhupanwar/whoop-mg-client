@@ -680,6 +680,11 @@ struct HealthView: View {
                         Hint("Raw oxygen code 98 is ambiguous in the reference firmware; it does not independently establish a calibrated oxygen value.")
                     }
                 }
+                if let stepReference = sensor.stepWireReference {
+                    Text(stepReference.diagnosticSummary + " · " + qualityFresh)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
                     Text("Native cadence raw: \(cadence) · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
                         .font(StrapTypography.body(12))
@@ -731,6 +736,11 @@ struct HealthView: View {
                 if let metadata = motion.rawMetadata {
                     let fixedFields = metadata.writerFixedFieldsMatch.map { $0 ? "writer shape match" : "writer shape differs" } ?? "writer shape unknown"
                     Text("IMU raw metadata: " + metadata.summary + " · " + fixedFields)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+                if let reference = motion.firmwareMotionReference {
+                    Text(reference.diagnosticSummary)
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                 }
@@ -829,6 +839,11 @@ struct HealthView: View {
                 Text("V22 latest tag: \(tagged.tag) (\(tagged.known ? "known tag" : "unknown tag")) · unknown frames: \(deep.unknownV22Frames)")
                     .font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
+                if let activityReference = deep.taggedActivityReference {
+                    Text(activityReference.diagnosticSummary)
+                        .font(StrapTypography.body(12))
+                        .foregroundStyle(Color.appMuted)
+                }
                 if let count = tagged.windowCount {
                     Text("R22 typed optical windows: \(count) · ambiguous: \(tagged.ambiguousWindowCount ?? 0)")
                         .font(StrapTypography.body(12))
