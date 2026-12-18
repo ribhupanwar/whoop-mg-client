@@ -174,6 +174,9 @@ enum ContinuousActivityIntelligence {
         let p90Dyn = dynVals.isEmpty ? 0 : dynVals[min(dynVals.count - 1, Int(0.90 * Double(dynVals.count)))]
         let burstRatio = dynVals.isEmpty ? 0 : p90Dyn - Stats.median(dynVals)
 
+        // Get spectral CPM early for use in bilateral symmetry and elliptical scoring
+        let spectralCPM = telemetry.optical.medianSpectralPeakCPM
+
         // Bilateral symmetry proxy: ratio of axis variance (elliptical has balanced x/y)
         // Note: single-wrist proxy only; true bilateral symmetry requires both wrists
         let axisVar = dynVals.isEmpty ? 0.0 : Stats.variance(dynVals)
@@ -189,8 +192,6 @@ enum ContinuousActivityIntelligence {
 
         // Fixed hand trajectory: low orientation change rate + low dynamic variance (elliptical handles fixed)
         let fixedHand = (orientChanges <= 1 && axisVar < 0.005) ? 1.0 : 0.0
-
-        let spectralCPM = telemetry.optical.medianSpectralPeakCPM
         let satFrac = Double(telemetry.optical.saturatedSeconds) / Double(windowV18.count)
         if satFrac > 0.70 && meanAccel < 0.08 {
             return WindowEval(startUnix: s0, endUnix: s1, sport: .unknown, confidence: 0.25,
@@ -456,8 +457,8 @@ enum ContinuousActivityIntelligence {
                 // IMU-enhanced: check R21 if available at this second
                 var imuOK = false
                 if let imu = imuByUnix[s.unix] {
-                    imuOK = imu.centeredAccelerationRMSG.map { $0 >= 0.05 } ?? false
-                        || imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 20.0 } ?? false
+                    imuOK = imu.centeredAccelerationRMSG >= 0.05
+                        || imu.angularVelocityRMSDPS >= 20.0
                 }
                 return dyn >= 0.060 || gaitOK || (hrOK && dyn >= 0.030) || imuOK
             }
@@ -478,8 +479,8 @@ enum ContinuousActivityIntelligence {
                 for lookback in 1...min(5, iStart - minI) {
                     let unix = ordered[iStart - lookback].unix
                     if let imu = imuByUnix[unix] {
-                        let accelOK = imu.centeredAccelerationRMSG.map { $0 >= 0.08 } ?? false
-                        let gyroOK = imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 30.0 } ?? false
+                        let accelOK = imu.centeredAccelerationRMSG >= 0.08
+                        let gyroOK = imu.angularVelocityRMSDPS >= 30.0
                         if accelOK || gyroOK { iStart -= lookback; break }
                     }
                 }
@@ -489,8 +490,8 @@ enum ContinuousActivityIntelligence {
                 for lookahead in 1...min(5, ordered.count - 1 - iEnd) {
                     let unix = ordered[iEnd + lookahead].unix
                     if let imu = imuByUnix[unix] {
-                        let accelQuiet = imu.centeredAccelerationRMSG.map { $0 < 0.03 } ?? false
-                        let gyroQuiet = imu.qualifiedAngularVelocityRMSDPS.map { $0 < 10.0 } ?? false
+                        let accelQuiet = imu.centeredAccelerationRMSG < 0.03
+                        let gyroQuiet = imu.angularVelocityRMSDPS < 10.0
                         if accelQuiet && gyroQuiet {
                             iEnd += lookahead
                         } else {
