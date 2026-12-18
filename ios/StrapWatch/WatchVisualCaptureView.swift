@@ -76,7 +76,8 @@ struct WatchVisualCaptureView: View {
                 retryUpload: { lastAction = "Sample upload retry" },
                 routePreview: { Text("Sample route destination") },
                 coaching: { Text("Sample coach destination") },
-                initialScrollTarget: fixture == .lastSummary ? "watch.start.summary" : nil)
+                initialScrollTarget: fixture == .lastSummary ? "watch.start.summary" : nil,
+                prepareGPS: { lastAction = "Sample GPS check" })
         case .pausedControls, .recording, .recordingSensors, .staleGPS, .staleGPSSensors, .missingHeartRate:
             WatchRunPager(initialPage: fixture == .pausedControls ? 4 : 0) {
                 WatchMetricsPage(presentation: metricsPresentation,

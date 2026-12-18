@@ -236,6 +236,9 @@ enum PhysiologicalFeatureProvider {
         var queuedChannelRaw: UInt8? = nil
         var queuedRetainedChannelRaw: Bool? = nil
         var hasConflictingFrames: Bool = false
+        var isOpticalRingCopyOfR26: Bool = false
+        var tag6AxisZeroCrossings: [Int]? = nil
+        var tag6PeakJerkG: Double? = nil
     }
 
     // Tag/subversion/channel are numeric wire identities, not wavelengths
@@ -304,16 +307,23 @@ enum PhysiologicalFeatureProvider {
             }
             let ambiguous = (fields?.windows.filter { $0.firstAmbiguousIndex != nil }.count ?? 0)
                 + (queued?.firstAmbiguousIndex != nil ? 1 : 0)
+            let isR26Copy = record.isOpticalRingCopyOfR26
+            let tag6 = record.tag6WireFields
+            let zeroCrossings = tag6?.axisZeroCrossings.map { [$0.x, $0.y, $0.z] }
             return V22SecondSummary(
                 unix: Int(record.header.unix), tag: record.tag,
                 hasKnownLayout: record.hasKnownLayout,
-                hasOpticalWindow: !(fields?.windows.isEmpty ?? true) || queued != nil,
-                ambiguousOpticalWindows: ambiguous, accelCenteredRMSG: motion,
+                hasOpticalWindow: !isR26Copy && (!(fields?.windows.isEmpty ?? true) || queued != nil),
+                ambiguousOpticalWindows: isR26Copy ? 0 : ambiguous,
+                accelCenteredRMSG: motion,
                 motionDeltaRaw: fields?.motionDeltaRaw, channelStateRaw: fields?.channelStateRaw,
                 primaryFlagsRaw: fields?.primaryFlagsRaw,
                 recordIndex: record.header.recordIndex, subsecQ15: record.header.subsecQ15,
                 embeddedUnixRaw: fields?.embeddedUnix,
-                queuedChannelRaw: queued?.channel, queuedRetainedChannelRaw: queued?.isRetainedChannel
+                queuedChannelRaw: queued?.channel, queuedRetainedChannelRaw: queued?.isRetainedChannel,
+                isOpticalRingCopyOfR26: isR26Copy,
+                tag6AxisZeroCrossings: zeroCrossings,
+                tag6PeakJerkG: tag6?.dynamicAccelPeakJerkG
             )
         }
 
@@ -548,6 +558,14 @@ enum PhysiologicalFeatureProvider {
         var independentAccelerationSeconds: Int = 0
         var meanMagnitudeVariationG: Double? = nil
         var meanAdjacentChangeRMSG: Double? = nil
+        var motionSourceProvenance: FirmwareMotionTelemetry.MotionSourceProvenance = .unavailable
+        var selectedMovementG: Double? = nil
+        var orientationChange5sCount: Int = 0
+        var stationaryFlatFraction: Double? = nil
+        var softwareMLPStepOverrideFraction: Double? = nil
+        var spectralHarmonicMedianCPM: Double? = nil
+        var axisZeroCrossings: [Int]? = nil
+        var tag6PeakJerkG: Double? = nil
     }
 
     struct LiveMeasurementFeatureQuery: Equatable {
@@ -1047,6 +1065,44 @@ enum PhysiologicalFeatureProvider {
             let highMotionCount = imuRows.filter { $0.centeredAccelerationRMSG >= 0.08 }.count
             let artifactFrac = imuRows.isEmpty ? nil : Double(highMotionCount) / Double(imuRows.count)
 
+            let v18AllRows = range.compactMap { v18ByUnix[$0] }
+            let telemetry = FirmwareMotionTelemetry.analyze(v18AllRows)
+            let provenance: FirmwareMotionTelemetry.MotionSourceProvenance
+            let selectedMoveG: Double?
+            if !imuRows.isEmpty {
+                provenance = .r21Primary
+                selectedMoveG = meanAccel
+            } else if !v22Accel.isEmpty {
+                provenance = .r22Tag6Fallback
+                selectedMoveG = meanV22
+            } else {
+                provenance = .unavailable
+                selectedMoveG = nil
+            }
+            let totalProvSeconds = telemetry.steps.hardwareEDMPSeconds + telemetry.steps.softwareMLPOverrideSeconds
+            let swOverrideFrac: Double? = totalProvSeconds > 0
+                ? Double(telemetry.steps.softwareMLPOverrideSeconds) / Double(totalProvSeconds)
+                : nil
+            let tag6Rows = range.compactMap { v22ByUnix[$0] }
+            let zcRows: [[Int]] = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
+            let meanZC: [Int]?
+            if zcRows.isEmpty {
+                meanZC = nil
+            } else {
+                var sumX: Int = 0
+                var sumY: Int = 0
+                var sumZ: Int = 0
+                for row in zcRows {
+                    sumX += row[0]
+                    sumY += row[1]
+                    sumZ += row[2]
+                }
+                let count: Int = zcRows.count
+                meanZC = [sumX / count, sumY / count, sumZ / count]
+            }
+            let tag6Jerks = tag6Rows.compactMap(\.tag6PeakJerkG)
+            let meanTag6Jerk = tag6Jerks.isEmpty ? nil : Stats.mean(tag6Jerks)
+
             return ActivityFeatureQuery(
                 staleOrMismatched: false,
                 activityID: session.id,
@@ -1090,7 +1146,185 @@ enum PhysiologicalFeatureProvider {
                 imuSecondCount: imuRows.count,
                 independentAccelerationSeconds: independentAccel.count,
                 meanMagnitudeVariationG: independentAccel.isEmpty ? nil : Stats.mean(independentAccel.map(\.magnitudeVariationG)),
-                meanAdjacentChangeRMSG: adjacentChanges.isEmpty ? nil : Stats.mean(adjacentChanges)
+                meanAdjacentChangeRMSG: adjacentChanges.isEmpty ? nil : Stats.mean(adjacentChanges),
+                motionSourceProvenance: provenance,
+                selectedMovementG: selectedMoveG,
+                orientationChange5sCount: telemetry.orientation.orientationChange5sCount,
+                stationaryFlatFraction: telemetry.orientation.stationaryFlatFraction,
+                softwareMLPStepOverrideFraction: swOverrideFrac,
+                spectralHarmonicMedianCPM: telemetry.optical.medianSpectralPeakCPM,
+                axisZeroCrossings: meanZC,
+                tag6PeakJerkG: meanTag6Jerk
+            )
+        }
+
+        struct ContinuousActivityAndGymReport: Codable, Equatable {
+            let deviceID: String
+            let archiveRevision: Int
+            let continuousSessions: [ContinuousActivityIntelligence.ContinuousSession]
+            let telemetrySummary: FirmwareMotionTelemetry.Summary?
+            var gymSummary: GymExerciseIntelligence.Summary? = nil
+        }
+
+        func evaluateContinuousActivityAndGym(
+            expectedDeviceID: String,
+            restingHR: Double = 62.0,
+            minArchiveRevision: Int = 0,
+            deepFrames: [[UInt8]] = []
+        ) -> ContinuousActivityAndGymReport? {
+            guard isAuthorized(expectedDeviceID: expectedDeviceID, minArchiveRevision: minArchiveRevision),
+                  clockReliable else { return nil }
+            let orderedV18 = v18ByUnix.keys.sorted().compactMap { v18ByUnix[$0] }
+            guard !orderedV18.isEmpty else {
+                return ContinuousActivityAndGymReport(
+                    deviceID: deviceID,
+                    archiveRevision: archiveRevision,
+                    continuousSessions: [],
+                    telemetrySummary: nil,
+                    gymSummary: nil
+                )
+            }
+            let sessions = ContinuousActivityIntelligence.detect(
+                samples: orderedV18,
+                imuByUnix: imuByUnix,
+                v22ByUnix: v22ByUnix,
+                restingHR: restingHR
+            )
+            let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
+
+            // Bounded incremental chunked R21 gym analysis across ALL frames (including >8h sessions without silent truncation):
+            // slices deepFrames in-place (zero Array copy) in 300-frame overlapping chunks (stride 240 -> 60s overlap)
+            // wrapped in autoreleasepool so peak transient decoded memory stays O(300) (~1.5 MB/chunk) + O(sets) output.
+            var gymSummary: GymExerciseIntelligence.Summary? = nil
+            if !deepFrames.isEmpty {
+                let frameEnd = deepFrames.count
+                let chunkSize = 300
+                let strideSize = 240
+                var mergedSets: [GymExerciseIntelligence.ExerciseSetSegment] = []
+                var offset = 0
+                while offset < frameEnd {
+                    let end = min(frameEnd, offset + chunkSize)
+                    autoreleasepool {
+                        var imuRecords: [Gen5IMUBuffer] = []
+                        imuRecords.reserveCapacity(end - offset)
+                        for frame in deepFrames[offset..<end] {
+                            if let decoded = Gen5IMUBuffer.decode(frame),
+                               decoded.accelRailSampleCount == 0,
+                               decoded.gyroRailSampleCount == 0,
+                               decoded.accelerationG.count == 3,
+                               decoded.angularVelocityDPS.count == 3 {
+                                imuRecords.append(decoded)
+                            }
+                        }
+                        imuRecords.sort { $0.unix < $1.unix }
+                        if let firstIMU = imuRecords.first {
+                            let cap = imuRecords.count * 100
+                            var ax: [Double] = []; ax.reserveCapacity(cap)
+                            var ay: [Double] = []; ay.reserveCapacity(cap)
+                            var az: [Double] = []; az.reserveCapacity(cap)
+                            var gx: [Double] = []; gx.reserveCapacity(cap)
+                            var gy: [Double] = []; gy.reserveCapacity(cap)
+                            var gz: [Double] = []; gz.reserveCapacity(cap)
+                            for rec in imuRecords {
+                                let m = min(rec.accelerationG[0].count, min(rec.angularVelocityDPS[0].count, 100))
+                                guard m > 0 else { continue }
+                                ax.append(contentsOf: rec.accelerationG[0].prefix(m))
+                                ay.append(contentsOf: rec.accelerationG[1].prefix(m))
+                                az.append(contentsOf: rec.accelerationG[2].prefix(m))
+                                gx.append(contentsOf: rec.angularVelocityDPS[0].prefix(m))
+                                gy.append(contentsOf: rec.angularVelocityDPS[1].prefix(m))
+                                gz.append(contentsOf: rec.angularVelocityDPS[2].prefix(m))
+                            }
+                            imuRecords.removeAll(keepingCapacity: false)
+                            if ax.count >= 200 {
+                                let chunkSummary = GymExerciseIntelligence.analyzeSession(
+                                    ax: ax, ay: ay, az: az,
+                                    gxDPS: gx, gyDPS: gy, gzDPS: gz,
+                                    sampleRateHz: 100.0,
+                                    startUnix: Double(firstIMU.unix),
+                                    source: "r21_primary_100hz"
+                                )
+                                for cand in chunkSummary.sets {
+                                    if let existingIdx = mergedSets.firstIndex(where: {
+                                        abs($0.startUnix - cand.startUnix) <= 2.5 || ($0.endUnix >= cand.startUnix - 1.0 && cand.endUnix >= $0.startUnix - 1.0)
+                                    }) {
+                                        if cand.repCount > mergedSets[existingIdx].repCount {
+                                            mergedSets[existingIdx] = cand
+                                        }
+                                    } else {
+                                        mergedSets.append(cand)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if end >= frameEnd { break }
+                    offset += strideSize
+                }
+                if !mergedSets.isEmpty {
+                    mergedSets.sort { $0.startUnix < $1.startUnix }
+                    var mergedRests: [GymExerciseIntelligence.RestSegment] = []
+                    for i in 1..<mergedSets.count {
+                        let dur = mergedSets[i].startUnix - mergedSets[i - 1].endUnix
+                        if dur >= 10.0 {
+                            mergedRests.append(.init(startUnix: mergedSets[i - 1].endUnix, endUnix: mergedSets[i].startUnix, durationSeconds: dur))
+                        }
+                    }
+                    gymSummary = GymExerciseIntelligence.Summary(
+                        sets: mergedSets,
+                        rests: mergedRests,
+                        totalReps: mergedSets.reduce(0) { $0 + $1.repCount }
+                    )
+                }
+            }
+            return ContinuousActivityAndGymReport(
+                deviceID: deviceID,
+                archiveRevision: archiveRevision,
+                continuousSessions: sessions,
+                telemetrySummary: telemetry,
+                gymSummary: gymSummary
+            )
+        }
+
+        func firmwareTelemetrySummary(
+            startUnix: Int? = nil,
+            endUnixInclusive: Int? = nil
+        ) -> (
+            telemetry: FirmwareMotionTelemetry.Summary,
+            motionSource: FirmwareMotionTelemetry.MotionSourceSelection,
+            shadowVitals: FirmwareMotionTelemetry.ShadowVitalQualityEvidence
+        )? {
+            guard !v18ByUnix.isEmpty || !imuByUnix.isEmpty || !v22ByUnix.isEmpty else { return nil }
+            let lo = startUnix ?? ([v18ByUnix.keys.min(), imuByUnix.keys.min(), v22ByUnix.keys.min()].compactMap { $0 }.min() ?? 0)
+            let hi = endUnixInclusive ?? ([v18ByUnix.keys.max(), imuByUnix.keys.max(), v22ByUnix.keys.max()].compactMap { $0 }.max() ?? lo)
+            guard hi >= lo else { return nil }
+            let v18Slice = v18ByUnix.values.filter { $0.unix >= lo && $0.unix <= hi }
+            let imuSlice = imuByUnix.values.filter { $0.unix >= lo && $0.unix <= hi && $0.qualifiedCenteredAccelerationRMSG != nil }
+            let v22AccelSlice = v22ByUnix.values.filter { $0.unix >= lo && $0.unix <= hi && $0.accelCenteredRMSG != nil }
+            let r22Tag5Dupes = v22ByUnix.values.filter { $0.unix >= lo && $0.unix <= hi && $0.isOpticalRingCopyOfR26 }.count
+
+            let provenance: FirmwareMotionTelemetry.MotionSourceProvenance
+            let selectedMean: Double?
+            if !imuSlice.isEmpty {
+                provenance = .r21Primary
+                selectedMean = Stats.mean(imuSlice.map(\.centeredAccelerationRMSG))
+            } else if !v22AccelSlice.isEmpty {
+                provenance = .r22Tag6Fallback
+                selectedMean = Stats.mean(v22AccelSlice.compactMap(\.accelCenteredRMSG))
+            } else {
+                provenance = .unavailable
+                selectedMean = nil
+            }
+            return (
+                telemetry: FirmwareMotionTelemetry.analyze(v18Slice),
+                motionSource: FirmwareMotionTelemetry.MotionSourceSelection(
+                    provenance: provenance,
+                    r21Seconds: imuSlice.count,
+                    r22Tag6Seconds: v22AccelSlice.count,
+                    r22Tag5DuplicateSuppressedCount: r22Tag5Dupes,
+                    selectedMeanMovementG: selectedMean
+                ),
+                shadowVitals: FirmwareMotionTelemetry.shadowVitalQuality(v18Slice)
             )
         }
 

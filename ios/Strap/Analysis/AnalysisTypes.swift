@@ -241,10 +241,15 @@ struct ActivitySession: Codable, Equatable, Identifiable {
     let runTicks: Int
     var maxHR: Int? = nil
     var strain: Double? = nil
+    var provenanceRank: Int? = nil
+    var confidence: Double? = nil
+    var correctionID: String? = nil
 
     var id: Int { startUnix }
     var durationS: Int { endUnix - startUnix + 1 }
     var minutes: Double { Double(durationS) / 60.0 }
+    var effectiveProvenanceRank: Int { provenanceRank ?? 1 }
+    var effectiveCorrectionKey: String { correctionID ?? "band-\(startUnix)-\(endUnix)" }
 }
 
 // MARK: - Baselines and scores

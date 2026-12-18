@@ -16,6 +16,27 @@ final class WatchEliteNavigationTests: XCTestCase {
         XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, accuracy: 18), now: start), .fair)
         XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, accuracy: 25), now: start), .searching)
         XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, accuracy: 5), now: start.addingTimeInterval(20)), .stale)
+        XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, at: 10), now: start), .searching)
+    }
+
+    func testLiveSensorLabelsRejectMissingStaleFutureAndPreviousSegmentValues() {
+        func value(_ bpm: Double?, _ offset: Double?, now: Double = 30) -> Double? {
+            WatchSensorFreshness.value(bpm, measuredAt: offset.map { start.addingTimeInterval($0) },
+                                       activeSince: start.addingTimeInterval(10),
+                                       now: start.addingTimeInterval(now), range: 35...230)
+        }
+        XCTAssertEqual(value(148, 25), 148)
+        XCTAssertNil(value(148, nil))
+        XCTAssertNil(value(148, 5))
+        XCTAssertNil(value(148, 10, now: 31))
+        XCTAssertNil(value(148, 33))
+        XCTAssertNil(value(.nan, 25))
+        XCTAssertNil(value(0, 25))
+    }
+
+    func testWatchBundleContainsAndResolvesLicensedFaces() {
+        XCTAssertEqual(WatchTypography.activeFaces, WatchTypography.requiredFaces)
+        XCTAssertNotNil(Bundle.main.object(forInfoDictionaryKey: "NSMotionUsageDescription") as? String)
     }
 
     func testPaceSmootherRejectsSpikesAndResetsAcrossGap() {

@@ -162,13 +162,12 @@ jobs:
           import sys
           import zipfile
           from pathlib import Path
-          from scripts.prepare_private_typography import FACES
+          from scripts.verify_ipa_font_payload import font_payload_checks
 
           directory, revision = sys.argv[1:]
           app = "Payload/Strap.app/"
           watch = app + "Watch/StrapWatch.app/Info.plist"
           staging = Path("ios/PrivateFontResources")
-          expected_fonts = {app + f"PrivateFontResources/{face}.ttf" for face in FACES}
           for name, includes_watch in (("STRAP-iPhone-Only.ipa", False), ("STRAP-Elite-Watch.ipa", True)):
               with zipfile.ZipFile(Path(directory) / name) as ipa:
                   info = plistlib.loads(ipa.read(app + "Info.plist"))
@@ -189,13 +188,7 @@ jobs:
                                                   "NSHealthShareUsageDescription", "NSHealthUpdateUsageDescription")
                       ),
                       "no embedded IPA": not any(file.lower().endswith(".ipa") for file in names),
-                      "only approved font resources": expected_fonts == {
-                          file for file in names if file.lower().endswith((".ttf", ".otf"))
-                      },
-                      "original font files": all(
-                          file in names and ipa.read(file) == (staging / Path(file).name).read_bytes()
-                          for file in expected_fonts
-                      ),
+                      **font_payload_checks(ipa, staging, includes_watch),
                   }
                   invalid = [key for key, passed in checks.items() if not passed]
                   if invalid:

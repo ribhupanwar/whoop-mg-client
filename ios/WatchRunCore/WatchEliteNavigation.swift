@@ -19,10 +19,23 @@ enum WatchGPSReadiness: String, Equatable {
     static func evaluate(fix: WatchFix?, now: Date) -> WatchGPSReadiness {
         guard let fix, fix.validCoordinate, fix.accuracy >= 0 else { return .searching }
         let age = now.timeIntervalSince(fix.date)
+        guard age.isFinite, age >= -1 else { return .searching }
         if age > 15 { return .stale }
         if fix.accuracy <= 12 { return .locked }
         if fix.accuracy <= 20 { return .fair }
         return .searching
+    }
+}
+
+/// Only fresh in-session observations may be shown as live.
+/// This gate does not change stored historical metrics.
+enum WatchSensorFreshness {
+    static func value(_ value: Double?, measuredAt: Date?, activeSince: Date?,
+                      now: Date, range: ClosedRange<Double>) -> Double? {
+        guard let value, let measuredAt, let activeSince,
+              value.isFinite, range.contains(value), measuredAt >= activeSince,
+              (-1...20).contains(now.timeIntervalSince(measuredAt)) else { return nil }
+        return value
     }
 }
 

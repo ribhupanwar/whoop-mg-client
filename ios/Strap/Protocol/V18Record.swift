@@ -146,6 +146,20 @@ struct V18AuxiliaryDiagnostics: Equatable, Codable {
     var photodiodeMeanARaw: Int? { rawByte(at: 99) }
     var writerMeanBQuantization: V18OpticalMeanQuantization? { V18OpticalMeanQuantization(photodiodeMeanBRaw) }
     var writerMeanAQuantization: V18OpticalMeanQuantization? { V18OpticalMeanQuantization(photodiodeMeanARaw) }
+
+    /// Firmware 0x000ae404 -> 0x000b4074 -> 0x000a8b24 optical motion-harmonic FFT bin
+    /// (250x 25 Hz -> 2048-pt RFFT, clamped uint8 [0, 255]; 0.732421875 cpm/bin).
+    var spectralPeakBinRaw: Int? { rawByte(at: 97) }
+    var spectralPeakCPM: Double? {
+        guard let bin = spectralPeakBinRaw, bin > 0 else { return nil }
+        return Double(bin) * (25.0 / 2048.0) * 60.0
+    }
+}
+
+enum V18StepSourceProvenance: String, Equatable, Codable {
+    case hardwareEDMP
+    case softwareMLP
+    case unknown
 }
 
 /// One second of v18 biometrics. Every field can be absent; an implausible
@@ -229,6 +243,16 @@ struct V18Sample: Equatable, Codable {
     /// Legacy raw values are retained; do not use this as a new score gate.
     var availablePSNRB: Int? { psnrB.flatMap { $0 == -128 ? nil : $0 } }
     var availablePSNRA: Int? { psnrA.flatMap { $0 == -128 ? nil : $0 } }
+    var opticalQualityRaw: Int? { auxiliaryDiagnostics?.cardiacStatusRaw }
+    var spectralPeakBinRaw: Int? { auxiliaryDiagnostics?.spectralPeakBinRaw }
+    var spectralPeakCPM: Double? { auxiliaryDiagnostics?.spectralPeakCPM }
+    var stepSourceProvenance: V18StepSourceProvenance {
+        switch auxiliaryDiagnostics?.stepOverrideCandidate {
+        case true: return .softwareMLP
+        case false: return .hardwareEDMP
+        case nil: return .unknown
+        }
+    }
 
     init(
         header: BandRecordHeader,

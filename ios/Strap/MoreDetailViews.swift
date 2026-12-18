@@ -94,7 +94,7 @@ struct ConnectionSyncView: View {
                         .foregroundStyle(Color.appMuted)
                         .padding(.bottom, 6)
 
-                    ForEach(DataQuality.inspect(store.lastCapture)) { item in
+                    ForEach(DataQuality.inspect(store.lastCapture, snapshot: store.band.featureProviderSnapshot)) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(item.name)

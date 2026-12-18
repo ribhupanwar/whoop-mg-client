@@ -125,6 +125,13 @@ final class HistoryDatabase {
                 // atomically alongside raw revision_evidence so full-night Sleep Staging, Activity,
                 // and SpO2 quality gates consume V21 across full 72h windows on relaunch.
                 try execute("CREATE TABLE IF NOT EXISTS imu_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
+                // Bounded per-second R22 Tag-6 fallback, Tag-5/R26 dedup, and Tag-9/8 status
+                // derived incrementally alongside revision_evidence without duplicating raw frames.
+                try execute("CREATE TABLE IF NOT EXISTS firmware_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
+                // Bounded automatic continuous-activity & shadow gym-set persistence keyed per source and start unix.
+                try execute("CREATE TABLE IF NOT EXISTS continuous_activity_session (source TEXT NOT NULL, start_unix INTEGER NOT NULL, sport TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
+                try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
+                try migrateShadowGymSetSchemaIfNeeded()
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -917,6 +924,146 @@ final class HistoryDatabase {
         sqlite3_bind_int64(statement, 2, Int64(night.endUnix))
         guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
         return sqlite3_column_int64(statement, 0) == Int64(expected)
+    }
+
+    /// Research-only archive bounds; not a continuous coverage assertion.
+    func researchSampleBounds() throws -> ClosedRange<Int>? {
+        let s = try prepare("SELECT MIN(unix), MAX(unix) FROM history_sample")
+        defer { sqlite3_finalize(s) }
+        guard sqlite3_step(s) == SQLITE_ROW else { throw failure() }
+        guard sqlite3_column_type(s, 0) != SQLITE_NULL,
+              sqlite3_column_type(s, 1) != SQLITE_NULL else { return nil }
+        let first = Int(sqlite3_column_int64(s, 0))
+        let last = Int(sqlite3_column_int64(s, 1))
+        return first <= last ? first...last : nil
+    }
+
+    // Explicit research archive, isolated from strict production revision_evidence,
+    // derived-cache invalidation, physiological inputs and BLE ACK state.
+    private func prepareResearchRevisionEvidence() throws {
+        try execute("CREATE TABLE IF NOT EXISTS research_revision_evidence (source TEXT NOT NULL, revision INTEGER NOT NULL, epoch INTEGER NOT NULL, subsec INTEGER NOT NULL, sequence INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, revision, epoch, subsec, sequence, payload)) WITHOUT ROWID")
+    }
+
+    private func researchTableExists() throws -> Bool {
+        let st = try prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_revision_evidence'")
+        defer { sqlite3_finalize(st) }
+        let status = sqlite3_step(st)
+        guard status == SQLITE_ROW || status == SQLITE_DONE else { throw failure() }
+        return status == SQLITE_ROW
+    }
+
+    /// Caller must supply CRC-verified inner frames. This is a raw research
+    /// envelope store, not admission to the production revision decoder.
+    @discardableResult
+    func commitResearchRevisionEvidence(source: String, frames: [[UInt8]]) throws -> Int {
+        let allowed: Set<UInt8> = [9, 10, 11, 12, 16, 17, 19, 20, 21, 22, 24, 25, 26]
+        guard source.hasPrefix("capture:"), source.utf8.count <= 128, !source.utf8.contains(0),
+              frames.count <= 128, frames.reduce(0, { $0 + $1.count }) <= 1_048_576,
+              frames.allSatisfy({ (13...4096).contains($0.count) && $0[0] == 0x2f &&
+                  allowed.contains($0[1]) && V18Decoder.header(of: $0).map { $0.subsecQ15 < 32768 } == true }) else {
+            throw Failure(message: "Invalid isolated research envelope batch")
+        }
+        try prepareResearchRevisionEvidence()
+        return try transaction {
+            let st = try prepare("INSERT OR IGNORE INTO research_revision_evidence(source, revision, epoch, subsec, sequence, payload) VALUES (?, ?, ?, ?, ?, ?)")
+            defer { sqlite3_finalize(st) }
+            var inserted = 0
+            for frame in frames {
+                guard let header = V18Decoder.header(of: frame) else { throw failure() }
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int(st, 2, Int32(header.version)) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 3, Int64(header.unix)) == SQLITE_OK,
+                      sqlite3_bind_int(st, 4, Int32(header.subsecQ15)) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 5, Int64(header.recordIndex)) == SQLITE_OK else { throw failure() }
+                let data = Data(frame)
+                let status = data.withUnsafeBytes {
+                    sqlite3_bind_blob(st, 6, $0.baseAddress, Int32(data.count), transient)
+                }
+                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                inserted += Int(sqlite3_changes(db))
+            }
+            return inserted
+        }
+    }
+
+    func researchRevisionEvidenceLatest(source: String, revision: UInt8) throws -> Double? {
+        guard try researchTableExists() else { return nil }
+        let st = try prepare("SELECT epoch, subsec FROM research_revision_evidence WHERE source = ? AND revision = ? ORDER BY epoch DESC, subsec DESC LIMIT 1")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int(st, 2, Int32(revision)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(st)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        return Double(sqlite3_column_int64(st, 0)) + Double(sqlite3_column_int(st, 1)) / 32768
+    }
+
+    /// Ordered, cursor-based research reader. Deliberately reads the isolated
+    /// table only; no cross-device pooling or mutation of production records.
+    func visitRevisionEvidence(_ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        guard try researchTableExists() else { return true }
+        let st = try prepare("SELECT source, payload FROM research_revision_evidence ORDER BY source, revision, epoch, subsec, sequence, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else { throw failure() }
+            if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+        }
+    }
+
+    /// Dedicated routes do not have a verified shared historical clock.
+    /// Preserve CRC-verified payloads in capture order, never as V18 samples.
+    func prepareSupplementalRoutes() throws {
+        try execute("CREATE TABLE IF NOT EXISTS supplemental_route (source TEXT NOT NULL, ordinal INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, ordinal, payload)) WITHOUT ROWID")
+    }
+
+    @discardableResult
+    func commitSupplementalRoutes(source: String, records: [SupplementalRoutes.Record]) throws -> Int {
+        guard !source.isEmpty, source.utf8.count <= 128, !source.utf8.contains(0),
+              records.count <= 16,
+              records.allSatisfy({ $0.ordinal > 0 && (4...65_520).contains($0.bytes.count) && SupplementalRoutes.accepts($0.bytes) }),
+              records.reduce(0, { $0 + $1.bytes.count }) <= 1_048_576 else {
+            throw Failure(message: "Invalid supplemental route batch")
+        }
+        return try transaction {
+            let st = try prepare("INSERT OR IGNORE INTO supplemental_route(source, ordinal, payload) VALUES (?, ?, ?)")
+            defer { sqlite3_finalize(st) }
+            var changed = 0
+            for record in records {
+                sqlite3_reset(st); sqlite3_clear_bindings(st)
+                guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(st, 2, Int64(record.ordinal)) == SQLITE_OK else { throw failure() }
+                let data = Data(record.bytes)
+                let status = data.withUnsafeBytes {
+                    sqlite3_bind_blob(st, 3, $0.baseAddress, Int32(data.count), transient)
+                }
+                guard status == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+                changed += Int(sqlite3_changes(db))
+            }
+            return changed
+        }
+    }
+
+    func visitSupplementalRoutes(_ visit: (String, Int, [UInt8]) throws -> Bool) throws -> Bool {
+        let exists = try prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='supplemental_route'")
+        let status = sqlite3_step(exists)
+        sqlite3_finalize(exists)
+        if status == SQLITE_DONE { return true }
+        guard status == SQLITE_ROW else { throw failure() }
+        let st = try prepare("SELECT source, ordinal, payload FROM supplemental_route ORDER BY source, ordinal, payload")
+        defer { sqlite3_finalize(st) }
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { return true }
+            guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                  (4...65_520).contains(Int(sqlite3_column_bytes(st, 2))) else { throw failure() }
+            let ordinal = Int(sqlite3_column_int64(st, 1))
+            guard ordinal > 0 else { throw Failure(message: "Invalid supplemental route ordinal") }
+            if try !visit(String(cString: source), ordinal, [UInt8](blob(st, column: 2))) { return false }
+        }
     }
 
     func metadata(_ key: String) throws -> String? {
@@ -1991,6 +2138,10 @@ final class HistoryDatabase {
                let summary = PhysiologicalFeatureProvider.V21SecondSummary.from(frame: b) {
                 try upsertIMUSecondSummary(source: source, summary: summary)
             }
+            if !isCrossTransportEquivalent && rowChanges > 0 && revision == 22,
+               let v22 = Gen5V22Record.decode(b) {
+                try upsertFirmwareSecondSummary(source: source, record: v22)
+            }
         }
         return outcome
     }
@@ -2139,6 +2290,402 @@ final class HistoryDatabase {
         guard shouldContinue() else { throw CancellationError() }
         rows.reverse()
         return rows
+    }
+
+    struct FirmwareSecondSummary: Codable, Equatable {
+        let unix: Int
+        let tag: UInt8
+        var hasTag6Accel: Bool = false
+        var tag6PeakJerkG: Double? = nil
+        var tag6MeanGravityG: [Double]? = nil
+        var tag6AxisZeroCrossings: [Int]? = nil
+        var isOpticalRingCopyOfR26: Bool = false
+        var isUnsupportedOpaqueTag8: Bool = false
+        var queuedOpticalChannel: UInt8? = nil
+    }
+
+    private func upsertFirmwareSecondSummary(source: String, record: Gen5V22Record) throws {
+        let tag6 = record.tag6WireFields
+        let summary = FirmwareSecondSummary(
+            unix: Int(record.header.unix),
+            tag: record.tag,
+            hasTag6Accel: tag6 != nil,
+            tag6PeakJerkG: tag6?.dynamicAccelPeakJerkG,
+            tag6MeanGravityG: tag6?.meanGravityG.map { [$0.x, $0.y, $0.z] },
+            tag6AxisZeroCrossings: tag6?.axisZeroCrossings.map { [$0.x, $0.y, $0.z] },
+            isOpticalRingCopyOfR26: record.isOpticalRingCopyOfR26,
+            isUnsupportedOpaqueTag8: record.isUnsupportedOpaqueTag8,
+            queuedOpticalChannel: record.queuedOptical?.channel
+        )
+        let encoded = try encoder.encode(summary)
+        let st = try prepare("INSERT OR REPLACE INTO firmware_second_summary (source, unix, payload) VALUES (?, ?, ?)")
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, Int64(summary.unix)) == SQLITE_OK else { throw failure() }
+        let bindStatus = encoded.withUnsafeBytes {
+            sqlite3_bind_blob(st, 3, $0.baseAddress, Int32(encoded.count), transient)
+        }
+        guard bindStatus == SQLITE_OK, sqlite3_step(st) == SQLITE_DONE else { throw failure() }
+    }
+
+    private func advanceFirmwareSummaryBackfill(source: String, cutoff: Int64, latest: Int64) throws {
+        let key = "firmware_summary_backfill_v1:" + source
+        let checkpoint = try metadata(key)
+        if checkpoint == "done" { return }
+        let upper = min(checkpoint.flatMap { Int64($0) } ?? latest, latest)
+        guard upper >= cutoff else {
+            try transaction { try setMetadata(key, value: "done") }
+            return
+        }
+        try transaction {
+            let st = try prepare("""
+                WITH selected_seconds AS (
+                    SELECT DISTINCT epoch FROM revision_evidence
+                    WHERE source = ? AND revision = 22 AND epoch BETWEEN ? AND ?
+                    ORDER BY epoch DESC LIMIT 1024
+                )
+                SELECT r.epoch, r.payload FROM selected_seconds s
+                JOIN revision_evidence r ON r.source = ? AND r.revision = 22 AND r.epoch = s.epoch
+                ORDER BY r.epoch DESC, r.subsec DESC, r.sequence DESC, r.payload
+                """)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, upper) == SQLITE_OK,
+                  sqlite3_bind_text(st, 4, source, -1, transient) == SQLITE_OK else { throw failure() }
+            var earliest: Int64?
+            var distinctSeconds = 0
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                let epoch = sqlite3_column_int64(st, 0)
+                if earliest != epoch { distinctSeconds += 1; earliest = epoch }
+                let bytes = [UInt8](try blob(st, column: 1))
+                if let v22 = Gen5V22Record.decode(bytes) {
+                    try upsertFirmwareSecondSummary(source: source, record: v22)
+                }
+            }
+            let next: String
+            if distinctSeconds == 1024, let earliest, earliest > cutoff {
+                next = String(earliest - 1)
+            } else {
+                next = "done"
+            }
+            try setMetadata(key, value: next)
+        }
+    }
+
+    func queryFirmwareSecondSummaries(
+        source: String,
+        maxAgeSeconds: Int = PhysiologicalFeatureProvider.maxRetainedSeconds,
+        limit: Int = 259_200
+    ) throws -> [FirmwareSecondSummary] {
+        guard !source.isEmpty else { return [] }
+        let cappedLimit = max(1, min(limit, 259_200))
+        guard let latestRaw = try revisionEvidenceLatest(source: source, revision: 22),
+              latestRaw.isFinite, latestRaw >= 0, latestRaw < Double(UInt32.max) + 1 else {
+            return []
+        }
+        let latest = Int64(latestRaw)
+        let retainedAge = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
+        let age = Int64(max(1, min(maxAgeSeconds, PhysiologicalFeatureProvider.maxRetainedSeconds)))
+        let cutoff = max(0, latest - age)
+        if sqlite3_db_readonly(db, "main") == 0 {
+            try advanceFirmwareSummaryBackfill(source: source, cutoff: max(0, latest - retainedAge), latest: latest)
+        }
+
+        let st = try prepare("""
+            SELECT payload FROM firmware_second_summary
+            WHERE source = ? AND unix BETWEEN ? AND ?
+            ORDER BY unix DESC LIMIT ?
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+              sqlite3_bind_int64(st, 3, latest) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(cappedLimit)) == SQLITE_OK else { throw failure() }
+        var rows: [FirmwareSecondSummary] = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            let decoded = try decoder.decode(FirmwareSecondSummary.self, from: blob(st, column: 0))
+            rows.append(decoded)
+        }
+        rows.reverse()
+        return rows
+    }
+
+    /// Incremental O(new) durable persistence of continuous automatic workouts.
+    /// Queries & deduplicates only the overlapping time window [minStart-600, maxEnd+600]
+    /// so historical workouts older than 72h are preserved without unbounded RAM growth.
+    func persistContinuousWorkouts(
+        source: String,
+        sessions: [ContinuousActivityIntelligence.ContinuousSession]
+    ) throws {
+        guard !source.isEmpty, !sessions.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
+        let minWin = (sessions.map(\.startUnix).min() ?? 0) - 600
+        let maxWin = (sessions.map(\.endUnix).max() ?? 0) + 600
+        try transaction {
+            let existingSt = try prepare("""
+                SELECT payload FROM continuous_activity_session
+                WHERE source = ? AND start_unix BETWEEN ? AND ?
+                ORDER BY start_unix ASC
+                """)
+            defer { sqlite3_finalize(existingSt) }
+            guard sqlite3_bind_text(existingSt, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(existingSt, 2, Int64(max(0, minWin))) == SQLITE_OK,
+                  sqlite3_bind_int64(existingSt, 3, Int64(maxWin)) == SQLITE_OK else { throw failure() }
+            var merged: [ContinuousActivityIntelligence.ContinuousSession] = []
+            while true {
+                let status = sqlite3_step(existingSt)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW else { throw failure() }
+                merged.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(existingSt, column: 0)))
+            }
+            for cand in sessions {
+                var replaced = false
+                for idx in merged.indices {
+                    let prev = merged[idx]
+                    let inter = max(0, min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1)
+                    let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
+                    if abs(prev.startUnix - cand.startUnix) <= 60 || (union > 0 && Double(inter) / Double(union) >= 0.5) {
+                        let rankCand = cand.provenance == .r21Primary ? 3 : (cand.provenance == .r22Tag6Fallback ? 2 : 1)
+                        let rankPrev = prev.provenance == .r21Primary ? 3 : (prev.provenance == .r22Tag6Fallback ? 2 : 1)
+                        // Allow delayed R21/R22 backfill evidence to refine prior V18-only detections
+                        if rankCand > rankPrev || (rankCand == rankPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence))) {
+                            merged[idx] = cand
+                        }
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced { merged.append(cand) }
+            }
+            let ordered = merged.sorted { $0.startUnix < $1.startUnix }
+            let maxEnd = ordered.map(\.endUnix).max() ?? 0
+            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ? AND start_unix BETWEEN ? AND ?")
+            defer { sqlite3_finalize(del) }
+            guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(del, 2, Int64(max(0, minWin))) == SQLITE_OK,
+                  sqlite3_bind_int64(del, 3, Int64(maxWin)) == SQLITE_OK,
+                  sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+
+            let ins = try prepare("INSERT OR REPLACE INTO continuous_activity_session (source, start_unix, sport, payload) VALUES (?, ?, ?, ?)")
+            defer { sqlite3_finalize(ins) }
+            for row in ordered {
+                let encoded = try encoder.encode(row)
+                sqlite3_reset(ins); sqlite3_clear_bindings(ins)
+                guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(ins, 2, Int64(row.startUnix)) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 3, row.sport.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
+                let bStat = encoded.withUnsafeBytes {
+                    sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient)
+                }
+                guard bStat == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+            }
+            try setMetadata("continuous_activity_backfill_v1:" + source, value: String(maxEnd))
+        }
+    }
+
+    /// Bounded keyset-paginated read of durable continuous workouts (`beforeStartUnix` pages backward).
+    func queryContinuousWorkouts(
+        source: String,
+        maxAgeSeconds: Int? = nil,
+        limit: Int? = 128,
+        beforeStartUnix: Int? = nil
+    ) throws -> [ContinuousActivityIntelligence.ContinuousSession] {
+        guard !source.isEmpty else { return [] }
+        let pageLimit = max(1, min(limit ?? 128, 256))
+        let latestSt = try prepare("SELECT MAX(start_unix) FROM continuous_activity_session WHERE source = ?")
+        defer { sqlite3_finalize(latestSt) }
+        guard sqlite3_bind_text(latestSt, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_step(latestSt) == SQLITE_ROW,
+              sqlite3_column_type(latestSt, 0) != SQLITE_NULL else { return [] }
+        let latest = sqlite3_column_int64(latestSt, 0)
+        let cutoff: Int64 = maxAgeSeconds.map { max(0, latest - Int64(max(1, $0))) } ?? 0
+        let upper: Int64 = beforeStartUnix.map { min(latest, Int64($0) - 1) } ?? latest
+        guard upper >= cutoff else { return [] }
+        let st = try prepare("""
+            SELECT payload FROM continuous_activity_session
+            WHERE source = ? AND start_unix BETWEEN ? AND ?
+            ORDER BY start_unix DESC LIMIT ?
+            """)
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(st, 2, cutoff) == SQLITE_OK,
+              sqlite3_bind_int64(st, 3, upper) == SQLITE_OK,
+              sqlite3_bind_int(st, 4, Int32(pageLimit)) == SQLITE_OK else { throw failure() }
+        var out: [ContinuousActivityIntelligence.ContinuousSession] = []
+        while true {
+            let status = sqlite3_step(st)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            out.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(st, column: 0)))
+        }
+        out.reverse()
+        return out
+    }
+
+    private func migrateShadowGymSetSchemaIfNeeded() throws {
+        let ddl: String? = try {
+            let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_step(st) == SQLITE_ROW, let sqlPtr = sqlite3_column_text(st, 0) else { return nil }
+            return String(cString: sqlPtr).lowercased().replacingOccurrences(of: " ", with: "")
+        }()
+        guard let ddl, !ddl.contains("primarykey(source,start_unix,exercise)") else { return }
+        try execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
+        try execute("CREATE TABLE shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
+        try execute("""
+            INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload)
+            SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy
+            """)
+        try execute("DROP TABLE shadow_gym_set_legacy")
+    }
+
+    private static func shadowSetSourcePriority(_ source: String) -> Int {
+        let low = source.lowercased()
+        if low.contains("r21") { return 2 }
+        if low.contains("r22") { return 1 }
+        return 0
+    }
+
+    private static func shadowSetsMatch(
+        _ existing: GymExerciseIntelligence.ExerciseSetSegment,
+        _ cand: GymExerciseIntelligence.ExerciseSetSegment
+    ) -> Bool {
+        guard abs(existing.startUnix - cand.startUnix) <= 3.0 else { return false }
+        if existing.exercise != cand.exercise && existing.exercise != .unknown && cand.exercise != .unknown {
+            return false
+        }
+        let overlap = min(existing.endUnix, cand.endUnix) - max(existing.startUnix, cand.startUnix)
+        let minDur = min(max(0.0, existing.endUnix - existing.startUnix), max(0.0, cand.endUnix - cand.startUnix))
+        if minDur > 0.0 {
+            return overlap >= 0.5 * minDur
+        }
+        return abs(existing.startUnix - cand.startUnix) <= 1.0 && abs(existing.endUnix - cand.endUnix) <= 1.0
+    }
+
+    private static func shouldReplaceShadowSet(
+        existing: GymExerciseIntelligence.ExerciseSetSegment,
+        cand: GymExerciseIntelligence.ExerciseSetSegment,
+        authoritative: Bool
+    ) -> Bool {
+        if authoritative { return true }
+        if existing.exercise == .unknown && cand.exercise != .unknown { return true }
+        if existing.exercise != .unknown && cand.exercise == .unknown { return false }
+        let candPri = shadowSetSourcePriority(cand.source)
+        let exPri = shadowSetSourcePriority(existing.source)
+        if candPri != exPri { return candPri > exPri }
+        if cand.confidence > existing.confidence + 1e-6 { return true }
+        if cand.confidence < existing.confidence - 1e-6 { return false }
+        let candDur = max(0.0, cand.endUnix - cand.startUnix)
+        let exDur = max(0.0, existing.endUnix - existing.startUnix)
+        if candDur > exDur + 0.5 { return true }
+        if candDur < exDur - 0.5 { return false }
+        return true
+    }
+
+    /// Persists shadow-only gym exercise sets with exercise-aware dedup and authoritative correction support (`O(new)` memory).
+    func persistShadowGymSets(
+        source: String,
+        sets: [GymExerciseIntelligence.ExerciseSetSegment],
+        authoritative: Bool = false
+    ) throws {
+        guard !source.isEmpty, !sets.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
+        let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
+        let maxWin = Int64((sets.map(\.endUnix).max() ?? 0.0) + 60.0)
+        try transaction {
+            var merged: [GymExerciseIntelligence.ExerciseSetSegment] = try {
+                let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC")
+                defer { sqlite3_finalize(exSt) }
+                guard sqlite3_bind_text(exSt, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(exSt, 2, minWin) == SQLITE_OK,
+                      sqlite3_bind_int64(exSt, 3, maxWin) == SQLITE_OK else { throw failure() }
+                var existingRows: [GymExerciseIntelligence.ExerciseSetSegment] = []
+                while true {
+                    let st = sqlite3_step(exSt)
+                    if st == SQLITE_DONE { break }
+                    guard st == SQLITE_ROW else { throw failure() }
+                    existingRows.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 0)))
+                }
+                return existingRows
+            }()
+            for cand in sets {
+                if let idx = merged.firstIndex(where: { Self.shadowSetsMatch($0, cand) }) {
+                    if Self.shouldReplaceShadowSet(existing: merged[idx], cand: cand, authoritative: authoritative) {
+                        merged[idx] = cand
+                    }
+                } else {
+                    merged.append(cand)
+                }
+            }
+            try {
+                let del = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?")
+                defer { sqlite3_finalize(del) }
+                guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(del, 2, minWin) == SQLITE_OK,
+                      sqlite3_bind_int64(del, 3, maxWin) == SQLITE_OK,
+                      sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+            }()
+            let ins = try prepare("INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)")
+            defer { sqlite3_finalize(ins) }
+            for row in merged.sorted(by: {
+                if $0.startUnix != $1.startUnix { return $0.startUnix < $1.startUnix }
+                return $0.exercise.rawValue < $1.exercise.rawValue
+            }) {
+                let encoded = try encoder.encode(row)
+                sqlite3_reset(ins); sqlite3_clear_bindings(ins)
+                guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(ins, 2, Int64(row.startUnix.rounded())) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 3, row.exercise.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
+                let bs = encoded.withUnsafeBytes { sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient) }
+                guard bs == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+            }
+        }
+    }
+
+    func queryShadowGymSets(
+        source: String,
+        limit: Int? = 128,
+        beforeStartUnix: Int? = nil,
+        beforeExercise: GymExerciseIntelligence.ExerciseKind? = nil
+    ) throws -> [GymExerciseIntelligence.ExerciseSetSegment] {
+        guard !source.isEmpty else { return [] }
+        let pageLimit = max(1, min(limit ?? 128, 256))
+        let st: OpaquePointer
+        if let beforeStartUnix, let beforeExercise {
+            st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND (start_unix < ? OR (start_unix = ? AND exercise < ?)) ORDER BY start_unix DESC, exercise DESC LIMIT ?")
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, Int64(beforeStartUnix)) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 3, Int64(beforeStartUnix)) == SQLITE_OK,
+                  sqlite3_bind_text(st, 4, beforeExercise.rawValue, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int(st, 5, Int32(pageLimit)) == SQLITE_OK else {
+                sqlite3_finalize(st)
+                throw failure()
+            }
+        } else {
+            let upper: Int64 = beforeStartUnix.map { Int64($0) - 1 } ?? Int64.max
+            st = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?")
+            guard sqlite3_bind_text(st, 1, source, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, upper) == SQLITE_OK,
+                  sqlite3_bind_int(st, 3, Int32(pageLimit)) == SQLITE_OK else {
+                sqlite3_finalize(st)
+                throw failure()
+            }
+        }
+        defer { sqlite3_finalize(st) }
+        var out: [GymExerciseIntelligence.ExerciseSetSegment] = []
+        while true {
+            let s = sqlite3_step(st)
+            if s == SQLITE_DONE { break }
+            guard s == SQLITE_ROW else { throw failure() }
+            out.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(st, column: 0)))
+        }
+        out.reverse()
+        return out
     }
 
     private func insertRevisionEvidenceChunked(
