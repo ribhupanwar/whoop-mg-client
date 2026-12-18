@@ -629,4 +629,107 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertNil(monitor.index)
         XCTAssertFalse(monitor.isRecent)
     }
+
+    func testLiveRecordsPopulateStressWithoutHistoricalV18Samples() throws {
+        let now = 1_700_049_600
+        let calibrationSamples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: now - 3 * 86_400)
+        let refResult = StressEngineV2.build(samples: calibrationSamples, nowUnix: now, calendar: utc, reuseCalibration: false)
+        XCTAssertTrue(refResult.diagnostics.baselineAdmission)
+
+        var liveRecords: [LiveRRRecord] = []
+        let targetMinute = now + 600
+        for offset in 0..<60 {
+            let t = targetMinute + offset
+            let sample = LiveSample(
+                unix: t,
+                heartRate: 68,
+                rrIntervalsMS: [offset.isMultiple(of: 2) ? 840 : 880]
+            )
+            liveRecords.append(LiveRRRecord.received(sample, source: "WHOOP Type-40", at: Date(timeIntervalSince1970: Double(t))))
+        }
+        // Invalid out-of-range RR intervals must still be filtered by quality gates.
+        liveRecords.append(LiveRRRecord.received(
+            LiveSample(unix: targetMinute + 60, heartRate: 68, rrIntervalsMS: [150, 3500]),
+            source: "WHOOP Type-40",
+            at: Date(timeIntervalSince1970: Double(targetMinute + 60))
+        ))
+
+        let built = StressEngineV2.build(
+            samples: [],
+            liveRecords: liveRecords,
+            priorDays: [],
+            nowUnix: targetMinute + 120,
+            calendar: utc,
+            reuseCalibration: true
+        )
+        XCTAssertFalse(built.minutes.isEmpty, "Retained live_rr_record should score minutes before V18 drain catches up")
+        XCTAssertEqual(built.minutes.first?.unix, targetMinute)
+        XCTAssertGreaterThan(built.minutes.first?.rrBeats ?? 0, 10)
+    }
+
+    func testDeviceIDScopesCalibrationPersistence() throws {
+        let deviceA = "band-A-\(UUID().uuidString)"
+        let deviceB = "band-B-\(UUID().uuidString)"
+        let keyA = StressEngineV2.calibrationDefaultsKey(deviceID: deviceA)
+        let keyB = StressEngineV2.calibrationDefaultsKey(deviceID: deviceB)
+        XCTAssertNotEqual(keyA, keyB)
+        defer {
+            UserDefaults.standard.removeObject(forKey: keyA)
+            UserDefaults.standard.removeObject(forKey: keyB)
+        }
+        let now = 1_700_049_600
+        let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: now - 3 * 86_400)
+        let builtA = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc, reuseCalibration: false, deviceID: deviceA)
+        XCTAssertNotNil(builtA.reference)
+
+        let builtB = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc, reuseCalibration: true, deviceID: deviceB)
+        XCTAssertNil(builtB.reference, "Device B must not inherit Device A calibration")
+        let builtAFromCache = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc, reuseCalibration: true, deviceID: deviceA)
+        XCTAssertEqual(builtAFromCache.reference, builtA.reference)
+    }
+
+    func testMonitorPreservesMidnightContinuityAndDayBoundedSeriesFromPersistedMinutes() throws {
+        // 2023-11-15 00:00:00 UTC is 1_700_006_400
+        let midnight = 1_700_006_400
+        let preMidnightMinute = StressEngineV2.StressMinute(
+            unix: midnight - 60,
+            index: 1.42,
+            unclampedScore: 1.42,
+            method: .hrv,
+            confidence: .high,
+            source: .historical,
+            rrBeats: 55,
+            hr: 64,
+            measuredDurationSeconds: 60,
+            estimated: false,
+            provenance: "test"
+        )
+        let twoMinutesPastMidnight = Date(timeIntervalSince1970: Double(midnight + 120))
+        let presentation = StressMonitorPresentation(
+            v2: nil,
+            legacy: nil,
+            legacySeries: [],
+            persistedMinutes: [preMidnightMinute],
+            now: twoMinutesPastMidnight,
+            calendar: utc
+        )
+        XCTAssertTrue(presentation.usesV2)
+        XCTAssertTrue(presentation.isRecent)
+        XCTAssertEqual(presentation.index, 1.42)
+        XCTAssertEqual(presentation.lastUpdateUnix, midnight - 60)
+        XCTAssertTrue(presentation.series.isEmpty, "Today's chart series must remain scoped to today's calendar day")
+
+        let staleTime = Date(timeIntervalSince1970: Double(midnight - 60 + StressEngineV2.freshnessSeconds + 30))
+        let expired = StressMonitorPresentation(
+            v2: nil,
+            legacy: nil,
+            legacySeries: [],
+            persistedMinutes: [preMidnightMinute],
+            now: staleTime,
+            calendar: utc
+        )
+        XCTAssertTrue(expired.usesV2)
+        XCTAssertFalse(expired.isRecent)
+        XCTAssertEqual(expired.band, "LAST ESTIMATE")
+    }
 }

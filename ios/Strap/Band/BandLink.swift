@@ -988,7 +988,14 @@ final class BandLink: NSObject, ObservableObject {
     private var liveRRSourceWindows = LiveRRSourceWindows()
     @Published private(set) var liveStressEstimate: StressEngineV2.StressMinute?
     @Published private(set) var liveStressV3Estimate: StressEngineV3.Point?
+    @Published private(set) var persistedStressMinutes: [StressEngineV2.StressMinute] = []
     private var lastLiveStressAttemptUnix: Int?
+    private var persistedStressDayKey: String?
+    private var persistedStressTimezoneID: String?
+    private var persistedStressDeviceID: String?
+    private var foregroundObserver: NSObjectProtocol?
+    private var dayChangeObserver: NSObjectProtocol?
+    private var timezoneChangeObserver: NSObjectProtocol?
     private var liveRRFlushWork: DispatchWorkItem?
     private var liveRRMigrationComplete = false
     private var liveRRRetryPending = false
@@ -1128,6 +1135,8 @@ final class BandLink: NSObject, ObservableObject {
     private var historyRecoveryPending = true
     private var historyRecoveryRunning = false
     private var historyNeedsHydration = false
+    private var consecutiveForegroundRecoverySlices = 0
+    private static let maxForegroundRecoverySlicesPerCycle = 2
     private let analysisQueue = DispatchQueue(label: "strap.history.analysis", qos: .userInitiated, autoreleaseFrequency: .workItem)
 
     var latestSleepSession: SleepSession? {
@@ -2196,12 +2205,34 @@ final class BandLink: NSObject, ObservableObject {
         // A CoreBluetooth background restoration must not launch a full raw
         // replay or allocate an entire recent history window.
         refreshRecordedTodaySteps()
+        hydratePersistedStressMinutesIfNeeded()
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name("UIApplicationDidEnterBackgroundNotification"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
             self?.handleApplicationDidEnterBackground()
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name("UIApplicationWillEnterForegroundNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleStressDayOrTimezoneChange()
+        }
+        dayChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleStressDayOrTimezoneChange()
+        }
+        timezoneChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleStressDayOrTimezoneChange()
         }
         #if canImport(UIKit)
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -2330,6 +2361,15 @@ final class BandLink: NSObject, ObservableObject {
         if let backgroundObserver {
             NotificationCenter.default.removeObserver(backgroundObserver)
         }
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+        if let dayChangeObserver {
+            NotificationCenter.default.removeObserver(dayChangeObserver)
+        }
+        if let timezoneChangeObserver {
+            NotificationCenter.default.removeObserver(timezoneChangeObserver)
+        }
         restoredConnectingDeadline?.cancel()
         restoredConnectingDeadline = nil
         rawCaptureDeadline?.cancel()
@@ -2409,6 +2449,56 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    var stressDeviceID: String? {
+        activeRevisionDeviceID
+    }
+
+    func hydratePersistedStressMinutesIfNeeded(force: Bool = false, now: Date = Date(), calendar: Calendar = .current) {
+        let dayKey = JournalStore.dayKey(for: now, calendar: calendar)
+        let tzID = calendar.timeZone.identifier
+        let deviceSnapshot = stressDeviceID
+        if !force,
+           persistedStressDayKey == dayKey,
+           persistedStressTimezoneID == tzID,
+           persistedStressDeviceID == deviceSnapshot {
+            return
+        }
+        persistedStressDayKey = dayKey
+        persistedStressTimezoneID = tzID
+        persistedStressDeviceID = deviceSnapshot
+        guard let roDB = try? HistoryDatabase(url: archiveWriter.databaseURL, readOnly: true) else {
+            persistedStressMinutes = []
+            return
+        }
+        let nowUnix = Int(now.timeIntervalSince1970)
+        // Hydrate up to 24h so midnight rollover keeps the immediately preceding valid
+        // stress minute available for freshness continuity while charting only today.
+        let windowStart = nowUnix - 86_400
+        let loaded = (try? StressStore.replay(
+            database: roDB,
+            modelVersion: StressEngineV2.modelVersion,
+            deviceID: deviceSnapshot,
+            from: windowStart,
+            through: nowUnix
+        )) ?? []
+        persistedStressMinutes = loaded
+    }
+
+    func handleStressDayOrTimezoneChange(now: Date = Date(), calendar: Calendar = .current) {
+        let dayKey = JournalStore.dayKey(for: now, calendar: calendar)
+        let tzID = calendar.timeZone.identifier
+        let deviceSnapshot = stressDeviceID
+        let changed = persistedStressDayKey != dayKey
+            || persistedStressTimezoneID != tzID
+            || persistedStressDeviceID != deviceSnapshot
+        if changed {
+            hydratePersistedStressMinutesIfNeeded(force: true, now: now, calendar: calendar)
+        }
+        if let lastLive = liveStressEstimate, lastLive.unix > Int(now.timeIntervalSince1970) {
+            liveStressEstimate = nil
+        }
+    }
+
     /// Lane 1 (foreground/current-day): recover only recent (<= 72h) raw captures
     /// serialized on `archiveWriter.queue` so current-day Sleep/Recovery is never
     /// blocked behind multi-week historical capture backlogs.
@@ -2417,6 +2507,7 @@ final class BandLink: NSObject, ObservableObject {
               drainStartedAt == nil, !isAnalyzingHistory else { return }
         historyRecoveryPending = false
         historyRecoveryRunning = true
+        consecutiveForegroundRecoverySlices += 1
         updateHistoryResearchAvailability()
         let cancellation = HistoryAnalysisCancellation()
         recoveryCancellation = cancellation
@@ -2446,6 +2537,9 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 let needsMoreRecent = !audit.completed || audit.failedTransactions > 0
                 self.historyRecoveryPending = self.historyRecoveryPending || needsMoreRecent
+                if !needsMoreRecent {
+                    self.consecutiveForegroundRecoverySlices = 0
+                }
                 if !audit.partialCaptureFiles.isEmpty || audit.failedTransactions > 0 {
                     self.hasIncompleteHistory = true
                     UserDefaults.standard.set(true, forKey: Keys.incompleteHistory)
@@ -2454,7 +2548,8 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
                 if self.historyRecoveryPending, !cancellation.isCancelled, audit.failedTransactions == 0,
-                   self.historyForegroundActive, self.drainStartedAt == nil {
+                   self.historyForegroundActive, self.drainStartedAt == nil,
+                   self.consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
                     scheduledFollowUp = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                         self?.recoverSavedCaptures()
@@ -2464,6 +2559,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
                 // Retry at the next foreground entry, not in a tight loop.
                 self.historyRecoveryPending = true
+                self.consecutiveForegroundRecoverySlices = 0
             }
             guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
             if self.historyRecoveryPending, cancellation.isCancelled {
@@ -2481,7 +2577,7 @@ final class BandLink: NSObject, ObservableObject {
                         self?.scheduleHistoricalBackfillIfIdle()
                     }
                 } else {
-                    if self.metricsRefreshPending {
+                    if self.metricsRefreshPending || (self.summary == nil && !self.retainedHistoricalSamples.isEmpty) {
                         self.recalculateRetainedMetrics()
                     }
                     self.scheduleHistoricalBackfillIfIdle()
@@ -2689,7 +2785,8 @@ final class BandLink: NSObject, ObservableObject {
             metricsRefreshPending = true
             return
         }
-        if historyRecoveryPending, drainStartedAt == nil, !isAnalyzingHistory {
+        if historyRecoveryPending, drainStartedAt == nil, !isAnalyzingHistory,
+           consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
             recoverSavedCaptures()
             return
         }
@@ -2765,6 +2862,7 @@ final class BandLink: NSObject, ObservableObject {
         let daysSnapshot = days
         let sessionsSnapshot = summary?.sleepSessions ?? []
         let summarySnapshotV3Reference = summary?.stressEngineV3?.reference
+        let stressDeviceSnapshot = stressDeviceID
         let wakeConfirmation = summary?.confirmedWakeSessionID
         // User-confirmed wake is separate from sensor-confirmed wake. Retain the
         // confirmation across analysis passes without inventing sensor evidence.
@@ -3017,12 +3115,24 @@ final class BandLink: NSObject, ObservableObject {
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
             let priorV3Reference = summarySnapshotV3Reference
             let nowUnix = Int(Date().timeIntervalSince1970)
-            // Build V2 once with reconciled calibration days and canonical sleep exclusions.
+            // Build V2 once with reconciled calibration days, canonical sleep exclusions,
+            // and bounded retained live RR records (when V18 lags or lacks beats).
             guard !cancellation.isCancelled else { return }
+            var retainedLiveRecords: [LiveRRRecord] = []
+            if let roDB {
+                let liveStart = max((samples.first?.unix ?? (nowUnix - 86_400)) - 180, nowUnix - 14 * 86_400)
+                let maxLiveRecords = 50_000
+                try? roDB.forEachLiveRRBatch(from: liveStart, through: nowUnix, batchSize: 2000) { batch in
+                    if cancellation.isCancelled || retainedLiveRecords.count >= maxLiveRecords { return }
+                    let remaining = maxLiveRecords - retainedLiveRecords.count
+                    retainedLiveRecords.append(contentsOf: batch.prefix(remaining))
+                }
+            }
             fresh.stressEngineV2 = StressEngineV2.build(
-                samples: samples, sleepWindows: sleepWindows,
+                samples: samples, liveRecords: retainedLiveRecords, sleepWindows: sleepWindows,
                 workoutWindows: sleepWindows + workoutWindows, priorDays: allDays,
-                nowUnix: nowUnix, calendar: calendar, reuseCalibration: true)
+                nowUnix: nowUnix, calendar: calendar, reuseCalibration: true,
+                deviceID: stressDeviceSnapshot)
             let workoutSpans = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
             // V3 research uses the retained, corrected sleep sessions plus a cached 14-day
             // calibration reference so bounded 72h rolling windows still unlock V3 scoring.
@@ -3061,7 +3171,8 @@ final class BandLink: NSObject, ObservableObject {
                 do {
                     let stressDB = try HistoryDatabase(url: databaseURL)
                     let inserted = try stressDB.commitStressMinutes(stressResult.minutes,
-                                                                    modelVersion: StressEngineV2.modelVersion)
+                                                                    modelVersion: StressEngineV2.modelVersion,
+                                                                    deviceID: stressDeviceSnapshot)
                     if inserted > 0 {
                         BLEDiagnosticLog.shared.log("stress persist model=\(StressEngineV2.modelVersion) inserted=\(inserted) total=\(stressResult.minutes.count)")
                     }
@@ -3287,9 +3398,16 @@ final class BandLink: NSObject, ObservableObject {
                 if let checkpointError {
                     self.historySyncError = "Results updated, but analysis checkpoints could not be saved: \(checkpointError)"
                 }
+                self.consecutiveForegroundRecoverySlices = 0
+                self.hydratePersistedStressMinutesIfNeeded(force: true)
                 if self.metricsRefreshPending {
                     self.metricsRefreshPending = false
                     self.recalculateRetainedMetrics()
+                }
+                if self.historyRecoveryPending, self.historyForegroundActive, self.drainStartedAt == nil {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        self?.recoverSavedCaptures()
+                    }
                 }
             }
         }
@@ -4529,6 +4647,9 @@ final class BandLink: NSObject, ObservableObject {
         serialNumber = nil
         modelNumber = nil
         resetPublishedRevisionTelemetry(incrementGeneration: true)
+        liveStressEstimate = nil
+        lastLiveStressAttemptUnix = nil
+        hydratePersistedStressMinutesIfNeeded(force: true)
         UserDefaults.standard.removeObject(forKey: Keys.preferredBandID)
         UserDefaults.standard.removeObject(forKey: Keys.preferredBandName)
         UserDefaults.standard.removeObject(forKey: Keys.cachedFirmware)
@@ -4793,7 +4914,7 @@ final class BandLink: NSObject, ObservableObject {
         let reference = StressEngineV2.referenceForLive(
             summaryReference: currentStress?.reference,
             summaryModelVersion: currentStress?.diagnostics.modelVersion,
-            priorDays: days, nowUnix: unix)
+            priorDays: days, nowUnix: unix, deviceID: stressDeviceID)
         liveStressEstimate = reference.flatMap {
             StressEngineV2.estimateLive(windows: liveRRSourceWindows,
                 reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)
@@ -9467,6 +9588,16 @@ final class BandLink: NSObject, ObservableObject {
     func setPreferredBandIDForTesting(_ id: String?) {
         preferredBandID = id
         resetPublishedRevisionTelemetry(incrementGeneration: true)
+        liveStressEstimate = nil
+        lastLiveStressAttemptUnix = nil
+        hydratePersistedStressMinutesIfNeeded(force: true)
+    }
+
+    var databaseURLForTesting: URL { archiveWriter.databaseURL }
+
+    func setConsecutiveForegroundRecoverySlicesForTesting(_ count: Int, recoveryPending: Bool = true) {
+        consecutiveForegroundRecoverySlices = count
+        historyRecoveryPending = recoveryPending
     }
 
     func forceHydrateRevisionEvidenceForTesting() {
