@@ -343,6 +343,9 @@ struct SleepAnalysisView: View {
     private var researchDetails: some View {
         VStack(alignment: .leading, spacing: 12) {
             experimentalScorePanel
+            if !sleepPending, let session {
+                RecordedSensorWindowPanel(band: store.band, startUnix: session.startUnix, endUnix: session.endUnix)
+            }
             if !sleepPending, let reference = store.whoopComparison, reference.validate(),
                let session, reference.nightIsAligned(endUnixExclusive: session.endUnix) {
                 SectionTitle("WHOOP reference · sleep")
@@ -1580,5 +1583,101 @@ private struct ConsistencyBedWakeChart: View {
         }
         .frame(height: 260)
         .accessibilityLabel("Bedtime and wake time for five calendar days; blank days have no recorded sleep")
+    }
+}
+
+/// Reusable in a recorded sleep or activity detail. This read-only evidence
+/// never replaces measured biometrics, stages, or scores. The request key
+/// prevents a completed read for a prior window from rendering on a new one.
+struct RecordedSensorWindowPanel: View {
+    @ObservedObject var band: BandLink
+    let startUnix: Int
+    let endUnix: Int
+
+    private struct Request: Equatable {
+        let start: Int
+        let end: Int
+        let generation: UInt64
+    }
+    private struct Loaded {
+        let request: Request
+        let report: ArchivedSensorResearch.WindowReport
+    }
+    @State private var generation: UInt64 = 0
+    @State private var loaded: Loaded?
+    @State private var failed: Request?
+
+    init(band: BandLink, startUnix: Int, endUnix: Int) {
+        self.band = band
+        self.startUnix = startUnix
+        self.endUnix = endUnix
+    }
+
+    private var request: Request {
+        Request(start: startUnix, end: endUnix, generation: generation)
+    }
+
+    var body: some View {
+        let key = request
+        Panel {
+            SectionTitle("RECORDED SENSOR EVIDENCE")
+            if let loaded, loaded.request == key {
+                evidence(loaded.report)
+            } else if failed == key {
+                Hint("Recorded sensor evidence is unavailable for this window. Your saved metrics are unchanged.")
+            } else {
+                ProgressView()
+                Hint("Reading committed sensor records for this window.")
+            }
+            Button("Refresh sensor evidence") { generation &+= 1 }
+                .font(StrapTypography.body(12, weight: .medium))
+        }
+        .task(id: key) {
+            do {
+                let report = try await band.recordedSensorEvidence(startUnix: key.start, endUnix: key.end)
+                guard !Task.isCancelled else { return }
+                loaded = Loaded(request: key, report: report)
+                failed = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = key
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func evidence(_ result: ArchivedSensorResearch.WindowReport) -> some View {
+        let archive = result.archive
+        if !archive.complete {
+            Hint("Partial archive scan. Coverage and candidate summaries are withheld until a complete read.")
+        } else if archive.scannedRecords == 0 {
+            Hint("No supplemental historical packets indexed for this window yet. V18 remains in ordinary history.")
+        } else {
+            let revisions = Set(archive.captures.map(\.revision)).sorted()
+            ForEach(revisions, id: \.self) { revision in
+                let groups = archive.captures.filter { $0.revision == revision }
+                let records = groups.reduce(0) { $0 + $1.records }
+                let decoded = groups.reduce(0) { $0 + $1.decoded }
+                let opaque = groups.reduce(0) { $0 + $1.opaqueRecords }
+                let conflicts = groups.reduce(0) { $0 + $1.conflictingSeconds }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("V\(revision) · \(decoded) decoded / \(records) archived")
+                        .font(StrapTypography.body(13, weight: .medium))
+                        .foregroundStyle(Color.appFG)
+                    if opaque > 0 || conflicts > 0 {
+                        Hint("\(opaque) opaque records · \(conflicts) conflicting seconds")
+                    }
+                }
+            }
+            if let motion = result.motion {
+                Hint("V21: \(motion.observedSeconds) complete paired-motion seconds out of \(result.endUnix - result.startUnix), from one capture source.")
+                Hint("Acceleration variation: " + String(format: "%.4f g", motion.meanAccelerationVariationG)
+                    + " · Mean angular speed: " + String(format: "%.2f°/s", motion.meanAngularSpeedDPS))
+            }
+            if archive.pulseCandidates > 0 || archive.respirationCandidates > 0 {
+                Hint("Optical research windows accepted: \(archive.pulseCandidates) pulse · \(archive.respirationCandidates) respiration. These are not calibrated vital signs.")
+            }
+            Hint("Header-time packet counts may include repeated observations across captures. ECG and opaque revisions are retained separately. No score or sleep stage is changed.")
+        }
     }
 }
