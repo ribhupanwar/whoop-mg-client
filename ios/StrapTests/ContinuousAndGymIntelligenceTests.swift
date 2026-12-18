@@ -917,14 +917,17 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let gx = workoutAxis(squat.gx, quiet.gx)
         let gy = workoutAxis(squat.gy, quiet.gy)
         let gz = workoutAxis(squat.gz, quiet.gz)
-        let summary = GymExerciseIntelligence.analyzeGymSession(
+        let summary = GymExerciseIntelligence.analyzeSession(
             ax: ax, ay: ay, az: az,
             gxDPS: gx, gyDPS: gy, gzDPS: gz,
             sampleRateHz: 50.0
         )
         XCTAssertEqual(summary.sets.count, 2)
         XCTAssertEqual(summary.rests.count, 1)
-        XCTAssertEqual(summary.rests[0].startUnix, summary.sets[0].endUnix, accuracy: 0.02)
-        XCTAssertEqual(summary.rests[0].endUnix, summary.sets[1].startUnix, accuracy: 0.02)
+        let rest = try XCTUnwrap(summary.rests.first)
+        let firstSet = try XCTUnwrap(summary.sets.first)
+        let nextSet = try XCTUnwrap(summary.sets.dropFirst().first)
+        XCTAssertEqual(rest.startUnix, firstSet.endUnix, accuracy: 0.02)
+        XCTAssertEqual(rest.endUnix, nextSet.startUnix, accuracy: 0.02)
     }
 }
