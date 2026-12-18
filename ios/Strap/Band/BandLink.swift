@@ -986,6 +986,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var persistedLiveRRCount: Int?
     private var pendingLiveRRRecords: [LiveRRRecord] = []
     private var liveRRSourceWindows = LiveRRSourceWindows()
+    private var liveStressReferenceSnapshot: (deviceID: String, reference: StressEngineV2.QuietAwakeReference, modelVersion: Int)?
     @Published private(set) var liveStressEstimate: StressEngineV2.StressMinute?
     @Published private(set) var liveStressV3Estimate: StressEngineV3.Point?
     @Published private(set) var persistedStressMinutes: [StressEngineV2.StressMinute] = []
@@ -3121,13 +3122,11 @@ final class BandLink: NSObject, ObservableObject {
             var retainedLiveRecords: [LiveRRRecord] = []
             if let roDB {
                 let liveStart = max((samples.first?.unix ?? (nowUnix - 86_400)) - 180, nowUnix - 14 * 86_400)
-                let maxLiveRecords = 50_000
-                try? roDB.forEachLiveRRBatch(from: liveStart, through: nowUnix, batchSize: 2000) { batch in
-                    if cancellation.isCancelled || retainedLiveRecords.count >= maxLiveRecords { return }
-                    let remaining = maxLiveRecords - retainedLiveRecords.count
-                    retainedLiveRecords.append(contentsOf: batch.prefix(remaining))
-                }
+                retainedLiveRecords = (try? StressEngineV2.retainedLiveRRForAnalysis(
+                    database: roDB, samples: samples, from: liveStart, through: nowUnix,
+                    deviceID: stressDeviceSnapshot, shouldContinue: { !cancellation.isCancelled })) ?? []
             }
+            guard !cancellation.isCancelled else { return }
             fresh.stressEngineV2 = StressEngineV2.build(
                 samples: samples, liveRecords: retainedLiveRecords, sleepWindows: sleepWindows,
                 workoutWindows: sleepWindows + workoutWindows, priorDays: allDays,
@@ -3273,7 +3272,8 @@ final class BandLink: NSObject, ObservableObject {
                 defer { self.updateHistoryResearchAvailability() }
                 guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.manualWakeRevision == wakeRevision,
-                      self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil else {
+                      self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil,
+                      self.stressDeviceID == stressDeviceSnapshot else {
                     // Never publish/persist a calculation begun before a new edit.
                     self.isAnalyzingHistory = false
                     self.historyProgress = nil
@@ -3358,6 +3358,12 @@ final class BandLink: NSObject, ObservableObject {
                            canonicalStrainDays: authoritativeStrainKeys,
                            daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
+                if let deviceID = stressDeviceSnapshot,
+                   let result = finalFresh.stressEngineV2, let reference = result.reference {
+                    self.liveStressReferenceSnapshot = (deviceID, reference, result.diagnostics.modelVersion)
+                } else {
+                    self.liveStressReferenceSnapshot = nil
+                }
                 // Newly reconciled calibration can unlock the existing connection-local RR window.
                 if self.liveStressConnected {
                     self.lastLiveStressAttemptUnix = nil
@@ -4913,11 +4919,17 @@ final class BandLink: NSObject, ObservableObject {
         guard liveStressConnected else { return }
         if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
         lastLiveStressAttemptUnix = unix
-        let currentStress = summary?.stressEngineV2
-        let reference = StressEngineV2.referenceForLive(
-            summaryReference: currentStress?.reference,
-            summaryModelVersion: currentStress?.diagnostics.modelVersion,
-            priorDays: days, nowUnix: unix, deviceID: stressDeviceID)
+        let reference: StressEngineV2.QuietAwakeReference?
+        if hrBondConfirmed, let peerID = peripheral?.identifier.uuidString,
+           peerID == stressDeviceID {
+            reference = StressEngineV2.referenceForVerifiedDeviceLive(
+                summaryReference: liveStressReferenceSnapshot?.reference,
+                summaryModelVersion: liveStressReferenceSnapshot?.modelVersion,
+                summaryDeviceID: liveStressReferenceSnapshot?.deviceID,
+                nowUnix: unix, verifiedDeviceID: peerID)
+        } else {
+            reference = nil
+        }
         liveStressEstimate = reference.flatMap {
             StressEngineV2.estimateLive(windows: liveRRSourceWindows,
                 reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)

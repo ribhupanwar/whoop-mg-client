@@ -321,6 +321,35 @@ enum StressEngineV2 {
         )
     }
 
+    /// Retain the newest eligible rows, not the oldest unfiltered prefix. Match
+    /// the existing scoring gates; no live record can establish a calibration.
+    static func retainedLiveRRForAnalysis(database: HistoryDatabase, samples: [V18Sample],
+                                          from start: Int, through end: Int, deviceID: String?,
+                                          limit: Int = 50_000,
+                                          shouldContinue: () -> Bool) throws -> [LiveRRRecord] {
+        guard shouldContinue() else { return [] }
+        let deviceToken = LiveRRRecord.stressDeviceToken(deviceID)
+        let wornHistoryMinutes: Set<Int> = deviceToken == nil
+            ? Set(HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= end }).values.lazy
+                .filter(\.wearing).map { $0.unix / scoringCadenceSeconds * scoringCadenceSeconds }) : []
+        return try database.newestEligibleLiveRR(from: start, through: end, limit: limit,
+                                                shouldContinue: shouldContinue) { row in
+            let sample = row.sample
+            guard sample.unix >= start, sample.unix <= end,
+                  let source = StressSource(rawValue: row.source),
+                  source == .type40 || source == .standard2A37,
+                  (35...220).contains(sample.heartRate),
+                  sample.rrIntervalsMS.contains(where: {
+                      (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0)
+                  }) else { return false }
+            if let deviceToken {
+                return row.stressEligibleDeviceToken == deviceToken && row.receivedAtUnix != nil
+            }
+            let minute = sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
+            return row.stressEligibleDeviceToken == nil && wornHistoryMinutes.contains(minute)
+        }
+    }
+
     /// Only reuse a real, recent personal calibration, never a default zero.
     static func validReference(_ r: QuietAwakeReference, nowUnix: Int) -> Bool {
         r.calibrationDays >= minCalibrationDays
@@ -335,6 +364,18 @@ enum StressEngineV2 {
     /// aggregates when history offload or upgrade reconciliation is still pending.
     /// The existing daily-reference builder applies the same date and value gates
     /// as the bounded history path. Never feed a model-1 reference to model-2 scoring.
+    /// A verified live device can use only its own in-memory result or its
+    /// scoped persisted calibration. Prior daily aggregates lack a device key.
+    static func referenceForVerifiedDeviceLive(summaryReference: QuietAwakeReference?,
+                                               summaryModelVersion: Int?, summaryDeviceID: String?,
+                                               nowUnix: Int, verifiedDeviceID: String) -> QuietAwakeReference? {
+        guard LiveRRRecord.stressDeviceToken(verifiedDeviceID) != nil else { return nil }
+        let sameDevice = summaryDeviceID == verifiedDeviceID
+        return referenceForLive(summaryReference: sameDevice ? summaryReference : nil,
+                                summaryModelVersion: sameDevice ? summaryModelVersion : nil,
+                                priorDays: [], nowUnix: nowUnix, deviceID: verifiedDeviceID)
+    }
+
     static func referenceForLive(summaryReference: QuietAwakeReference?,
                                  summaryModelVersion: Int?, priorDays: [DayMetrics],
                                  nowUnix: Int, calendar: Calendar = .current,

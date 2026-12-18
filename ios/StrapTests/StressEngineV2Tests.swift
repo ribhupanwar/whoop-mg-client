@@ -698,6 +698,98 @@ final class StressEngineV2Tests: XCTestCase {
         }
     }
 
+    func testBoundedReplayKeepsRecentDeviceMinutesAfterFiftyThousandUnqualifiedRows() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strap-stress-replay-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let dbURL = directory.appendingPathComponent("history.sqlite")
+        let writer = try HistoryDatabase(url: dbURL)
+        let deviceID = "stress-replay-" + UUID().uuidString
+        let key = StressEngineV2.calibrationDefaultsKey(deviceID: deviceID)
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let token = try XCTUnwrap(LiveRRRecord.stressDeviceToken(deviceID))
+        let other = try XCTUnwrap(LiveRRRecord.stressDeviceToken(deviceID + "-other"))
+        let now = 1_700_049_600
+        let target = now + 600
+        let start = now - 86_400
+
+        let historical = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60,
+                                        startUnix: now - 3 * 86_400)
+        XCTAssertTrue(StressEngineV2.build(samples: historical, nowUnix: now, calendar: utc,
+                                            reuseCalibration: true, deviceID: deviceID)
+            .diagnostics.baselineAdmission)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: key))
+
+        func row(_ id: String, _ unix: Int, token: String?, rr: [Int] = [840],
+                 receipt: Bool = true, source: String = "WHOOP Type-40") -> LiveRRRecord {
+            LiveRRRecord(id: id, source: source, receivedAtUnix: receipt ? Double(unix) : nil,
+                         sample: LiveSample(unix: unix, heartRate: 68, rrIntervalsMS: rr),
+                         stressEligibleDeviceToken: token)
+        }
+        let old = (0..<50_000).map { i in
+            row("old-\(i)", start + i, token: i.isMultiple(of: 2) ? other : nil,
+                receipt: i.isMultiple(of: 2))
+        }
+        let recent = (0..<60).map { i in
+            row("new-\(i)", target + i, token: token, rr: [i.isMultiple(of: 2) ? 840 : 880])
+        }
+        let rejected = [
+            row("wrong-token", target + 60, token: other),
+            row("unknown-receipt", target + 61, token: token, receipt: false),
+            row("bad-rr", target + 62, token: token, rr: [150, 3500]),
+            row("bad-source", target + 63, token: token, source: "retained-live-RR-preferences")
+        ]
+        XCTAssertEqual(try writer.commitLiveRR(old + recent + rejected), 50_064)
+        let reader = try HistoryDatabase(url: dbURL, readOnly: true)
+        let through = target + 120
+        var count = 0
+        let selected = try StressEngineV2.retainedLiveRRForAnalysis(database: reader, samples: [],
+            from: start, through: through, deviceID: deviceID, limit: 60,
+            shouldContinue: { count += 1; return true })
+        XCTAssertEqual(selected, recent)
+        XCTAssertLessThan(count, 100, "The read must stop before decoding the old archive prefix.")
+        let score = StressEngineV2.build(samples: [], liveRecords: selected, nowUnix: through,
+                                         calendar: utc, reuseCalibration: true, deviceID: deviceID)
+        XCTAssertEqual(score.minutes.first?.unix, target)
+        XCTAssertEqual(score.minutes.first?.method, .hrv)
+        XCTAssertFalse(score.diagnostics.historicalSync)
+
+        var cancellationChecks = 0
+        let canceled = try StressEngineV2.retainedLiveRRForAnalysis(database: reader, samples: [],
+            from: start, through: through, deviceID: deviceID,
+            shouldContinue: { cancellationChecks += 1; return cancellationChecks < 5 })
+        XCTAssertTrue(canceled.isEmpty)
+        XCTAssertEqual(cancellationChecks, 5)
+    }
+
+    func testVerifiedLiveDeviceRejectsOtherAndUnscopedSummaryReferences() throws {
+        let deviceA = "stress-origin-" + UUID().uuidString
+        let deviceB = "stress-current-" + UUID().uuidString
+        let keyB = StressEngineV2.calibrationDefaultsKey(deviceID: deviceB)
+        defer { UserDefaults.standard.removeObject(forKey: keyB) }
+        let now = 1_700_049_600
+        let start = now - 3 * 86_400
+        let dataA = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: start)
+        let refA = try XCTUnwrap(StressEngineV2.build(samples: dataA, nowUnix: now,
+            calendar: utc, reuseCalibration: false, deviceID: deviceA).reference)
+        func live(_ owner: String?, on device: String) -> StressEngineV2.QuietAwakeReference? {
+            StressEngineV2.referenceForVerifiedDeviceLive(summaryReference: refA,
+                summaryModelVersion: StressEngineV2.modelVersion, summaryDeviceID: owner,
+                nowUnix: now, verifiedDeviceID: device)
+        }
+        XCTAssertEqual(live(deviceA, on: deviceA), refA)
+        XCTAssertNil(live(deviceA, on: deviceB))
+        XCTAssertNil(live(nil, on: deviceB))
+
+        let dataB = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: start, rrMS: 880, hr: 68)
+        let refB = try XCTUnwrap(StressEngineV2.build(samples: dataB, nowUnix: now,
+            calendar: utc, reuseCalibration: true, deviceID: deviceB).reference)
+        XCTAssertNotEqual(refA, refB)
+        XCTAssertEqual(live(deviceA, on: deviceB), refB)
+        XCTAssertEqual(live(nil, on: deviceB), refB)
+    }
+
     func testDeviceIDScopesCalibrationPersistence() throws {
         let deviceA = "band-A-\(UUID().uuidString)"
         let deviceB = "band-B-\(UUID().uuidString)"

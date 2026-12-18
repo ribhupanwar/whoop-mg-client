@@ -1758,6 +1758,31 @@ final class HistoryDatabase {
         try streamDecodedBatches(LiveRRRecord.self, statement: statement, batchSize: batchSize, accept)
     }
 
+    /// A stress-analysis-only bounded read. The archive and its normal export
+    /// ordering stay unchanged. Stop stepping SQLite when canceled or full.
+    func newestEligibleLiveRR(from start: Int, through end: Int, limit: Int,
+                              shouldContinue: () -> Bool,
+                              accepts: (LiveRRRecord) -> Bool) throws -> [LiveRRRecord] {
+        guard start <= end, limit > 0, shouldContinue(), try hasTable("live_rr_record") else { return [] }
+        let statement = try prepare("SELECT payload FROM live_rr_record WHERE unix BETWEEN ? AND ? ORDER BY unix DESC, source_id DESC")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(start))
+        sqlite3_bind_int64(statement, 2, Int64(end))
+        var rows: [LiveRRRecord] = []
+        while rows.count < limit && shouldContinue() {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            // A malformed stored payload is not physiological evidence.
+            if let row = try? autoreleasepool(invoking: {
+                try decoder.decode(LiveRRRecord.self, from: blob(statement, column: 0))
+            }), accepts(row) {
+                rows.append(row)
+            }
+        }
+        return Array(rows.reversed())
+    }
+
     private func streamDecodedBatches<T: Decodable>(_ type: T.Type, statement: OpaquePointer,
                                                      batchSize: Int,
                                                      _ accept: ([T]) throws -> Void) throws {
