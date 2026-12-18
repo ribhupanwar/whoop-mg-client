@@ -387,7 +387,7 @@ final class AppStore: ObservableObject {
         let updatedAtUnix: Double
     }
 
-    private static func continuousProvenanceRank(_ provenance: ContinuousActivityIntelligence.MotionSourceProvenance) -> Int {
+    private static func continuousProvenanceRank(_ provenance: FirmwareMotionTelemetry.MotionSourceProvenance) -> Int {
         switch provenance {
         case .r21Primary: return 3
         case .r22Tag6Fallback: return 2
