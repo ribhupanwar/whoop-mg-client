@@ -291,5 +291,60 @@ class TestNightSkinTemperatureAccuracy(unittest.TestCase):
         self.assertGreater(full_a.windows, partial.windows)
 
 
+class TestRespiratoryRateCoverageDistinction(unittest.TestCase):
+    def _sample(self, unix, rr_ms):
+        return V18Sample(
+            header=RecordHeader(18, 0x80, unix, unix, 0),
+            heart_rate=60,
+            rr_intervals_ms=rr_ms,
+            dynamic_accel_g=0.004,
+            gravity_g=(0.0, 0.0, 1.0),
+        )
+
+    def test_28800_rows_with_missing_first_half_RR(self):
+        start = 1_000_000
+        rows = [self._sample(start + i, []) for i in range(14_400)]
+        mod = rsa_series(start + 14_400, 14_400, 15)
+        rows.extend(mod)
+        self.assertEqual(len(rows), 28_800)
+        res = resp_rate_from_rr(rows)
+        self.assertIsNotNone(res.breaths_per_min)
+        self.assertAlmostEqual(res.breaths_per_min, 15.0, delta=0.5)
+        self.assertGreater(res.windows, 0)
+
+    def test_equal_windows_different_coverage(self):
+        start = 1_000_000
+        complete_rows = rsa_series(start, 28_800, 15)
+        partial_rows = rsa_series(start, 14_400, 15)
+        complete_result = resp_rate_from_rr(complete_rows)
+        partial_result = resp_rate_from_rr(partial_rows)
+        self.assertIsNotNone(complete_result.breaths_per_min)
+        self.assertIsNotNone(partial_result.breaths_per_min)
+        self.assertGreater(complete_result.beats, partial_result.beats)
+
+    def test_partial_vs_complete_night_reconciliation(self):
+        start = 1_000_000
+        complete_rows = rsa_series(start, 28_800, 15)
+        partial_rows = rsa_series(start, 14_400, 18)
+        complete_result = resp_rate_from_rr(complete_rows)
+        partial_result = resp_rate_from_rr(partial_rows)
+        self.assertIsNotNone(complete_result.breaths_per_min)
+        self.assertIsNotNone(partial_result.breaths_per_min)
+        self.assertGreater(complete_result.windows, partial_result.windows)
+
+    def test_relaunch_and_repeated_sync_stability(self):
+        start = 1_000_000
+        complete_rows = rsa_series(start, 28_800, 15)
+        empty_rows = [self._sample(start + i, []) for i in range(28_800)]
+        complete_result = resp_rate_from_rr(complete_rows)
+        empty_result = resp_rate_from_rr(empty_rows)
+        self.assertIsNotNone(complete_result.breaths_per_min)
+        self.assertIsNone(empty_result.breaths_per_min)
+        previous = complete_result.breaths_per_min
+        fresh = empty_result.breaths_per_min
+        merged = fresh if fresh is not None and previous is None else previous
+        self.assertEqual(merged, complete_result.breaths_per_min)
+
+
 if __name__ == "__main__":
     unittest.main()

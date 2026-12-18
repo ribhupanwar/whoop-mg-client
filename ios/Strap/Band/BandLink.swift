@@ -8042,8 +8042,8 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            // The existing exact-night archive coverage proof is metric
-            // independent: reuse it without another database read.
+            // This proves timestamp rows only. mergeDay checks actual RR
+            // payload completeness separately before granting authority.
             let exactNightCoverage = daysWithCompleteOxygenCoverage.contains(day.dateKey)
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
