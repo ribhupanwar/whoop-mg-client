@@ -8,9 +8,20 @@ struct LiveRRRecord: Codable, Equatable, Identifiable {
     let source: String
     let receivedAtUnix: Double?
     let sample: LiveSample
+    // Only set at receipt for a bonded device confirmed worn, not charging or in workout mode.
+    // Older records decode with nil and cannot attest to live-only stress eligibility.
+    var stressEligibleDeviceToken: String? = nil
 
-    static func received(_ sample: LiveSample, source: String, at date: Date = Date()) -> LiveRRRecord {
-        LiveRRRecord(id: UUID().uuidString, source: source, receivedAtUnix: date.timeIntervalSince1970, sample: sample)
+    static func stressDeviceToken(_ deviceID: String?) -> String? {
+        guard let value = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        return PersistenceDiagnostics.digest(Data(("strap.stress.live.device:" + value).utf8))
+    }
+
+    static func received(_ sample: LiveSample, source: String, at date: Date = Date(),
+                         stressEligibleDeviceToken: String? = nil) -> LiveRRRecord {
+        LiveRRRecord(id: UUID().uuidString, source: source, receivedAtUnix: date.timeIntervalSince1970,
+                     sample: sample, stressEligibleDeviceToken: stressEligibleDeviceToken)
     }
     static func legacy(_ sample: LiveSample) throws -> LiveRRRecord {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]

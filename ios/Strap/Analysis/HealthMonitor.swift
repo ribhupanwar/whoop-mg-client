@@ -415,6 +415,8 @@ enum HealthMonitor {
                 value = dailyVitals.hrv
             } else if let dailyVitals, vital == .rhr {
                 value = dailyVitals.rhr
+            } else if let dailyVitals, vital == .respiration {
+                value = dailyVitals.respiration
             } else {
                 value = current.flatMap { measurement($0, vital: vital) }
             }

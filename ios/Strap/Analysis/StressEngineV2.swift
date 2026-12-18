@@ -206,15 +206,24 @@ enum StressEngineV2 {
         let calibration = reuseCalibration ? loadCalibration(deviceID: deviceID) : nil
         // 1. Deduplicate samples by second, preferring richer RR payloads.
         let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
-        guard !ordered.isEmpty else {
-            return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix, calibration: calibration)
-        }
-
-        // 2. Ingest live RR records into source-separated minute buckets.
+        // 2. Scope retained live evidence to the worn device recorded at receipt.
+        let deviceToken = LiveRRRecord.stressDeviceToken(deviceID)
+        let wearableHistoryMinutes = Set(ordered.lazy.filter(\.wearing).map {
+            $0.unix / scoringCadenceSeconds * scoringCadenceSeconds
+        })
         var liveByMinute: [Int: [LiveRRRecord]] = [:]
         for record in liveRecords where record.sample.unix <= nowUnix {
             let minute = record.sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
+            if let deviceToken {
+                guard record.stressEligibleDeviceToken == deviceToken, record.receivedAtUnix != nil else { continue }
+            } else {
+                // Unscoped analysis can only use legacy live beats with separate worn history.
+                guard record.stressEligibleDeviceToken == nil, wearableHistoryMinutes.contains(minute) else { continue }
+            }
             liveByMinute[minute, default: []].append(record)
+        }
+        guard !ordered.isEmpty || !liveByMinute.isEmpty else {
+            return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix, calibration: calibration)
         }
 
         // 3. Build per-minute evidence from historical samples.
@@ -278,7 +287,7 @@ enum StressEngineV2 {
             rrCoverage: evidence.contains { !$0.rrIntervalsMS.isEmpty },
             motionEligibility: evidence.contains { $0.dynamicAccelG != nil },
             wristContact: evidence.contains { $0.wearing },
-            historicalSync: true,
+            historicalSync: !ordered.isEmpty,
             cachePublished: true,
             staleTimestamps: live != nil,
             liveRRConsumer: liveRecords.contains { $0.source == StressSource.type40.rawValue || $0.source == StressSource.standard2A37.rawValue },
@@ -456,9 +465,8 @@ enum StressEngineV2 {
                 source = chosen.source
                 selectedLive = chosen.samples
                 observedRRSeconds = chosen.samples.count
-                // When historical V18 has not offloaded yet for this minute, live_rr_record
-                // rows (recorded strictly on-wrist) may supply HR and worn confirmation
-                // while motion remains unverified (`confidence = .low`).
+                // For a live-only minute, the builder already required a matching
+                // worn-device token. Motion still has not been measured.
                 if samples.isEmpty {
                     let liveHRs = chosen.samples.map(\.heartRate).filter { (35...220).contains($0) }.map(Double.init)
                     if !liveHRs.isEmpty {

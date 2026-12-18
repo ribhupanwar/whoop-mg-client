@@ -633,8 +633,14 @@ final class StressEngineV2Tests: XCTestCase {
     func testLiveRecordsPopulateStressWithoutHistoricalV18Samples() throws {
         let now = 1_700_049_600
         let calibrationSamples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: now - 3 * 86_400)
-        let refResult = StressEngineV2.build(samples: calibrationSamples, nowUnix: now, calendar: utc, reuseCalibration: false)
+        let deviceID = "live-only-\(UUID().uuidString)"
+        let key = StressEngineV2.calibrationDefaultsKey(deviceID: deviceID)
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let token = try XCTUnwrap(LiveRRRecord.stressDeviceToken(deviceID))
+        let refResult = StressEngineV2.build(samples: calibrationSamples, nowUnix: now,
+            calendar: utc, reuseCalibration: true, deviceID: deviceID)
         XCTAssertTrue(refResult.diagnostics.baselineAdmission)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: key))
 
         var liveRecords: [LiveRRRecord] = []
         let targetMinute = now + 600
@@ -645,13 +651,14 @@ final class StressEngineV2Tests: XCTestCase {
                 heartRate: 68,
                 rrIntervalsMS: [offset.isMultiple(of: 2) ? 840 : 880]
             )
-            liveRecords.append(LiveRRRecord.received(sample, source: "WHOOP Type-40", at: Date(timeIntervalSince1970: Double(t))))
+            liveRecords.append(LiveRRRecord.received(sample, source: "WHOOP Type-40",
+                at: Date(timeIntervalSince1970: Double(t)), stressEligibleDeviceToken: token))
         }
         // Invalid out-of-range RR intervals must still be filtered by quality gates.
         liveRecords.append(LiveRRRecord.received(
             LiveSample(unix: targetMinute + 60, heartRate: 68, rrIntervalsMS: [150, 3500]),
             source: "WHOOP Type-40",
-            at: Date(timeIntervalSince1970: Double(targetMinute + 60))
+            at: Date(timeIntervalSince1970: Double(targetMinute + 60)), stressEligibleDeviceToken: token
         ))
 
         let built = StressEngineV2.build(
@@ -660,11 +667,35 @@ final class StressEngineV2Tests: XCTestCase {
             priorDays: [],
             nowUnix: targetMinute + 120,
             calendar: utc,
-            reuseCalibration: true
+            reuseCalibration: true,
+            deviceID: deviceID
         )
-        XCTAssertFalse(built.minutes.isEmpty, "Retained live_rr_record should score minutes before V18 drain catches up")
+        XCTAssertFalse(built.minutes.isEmpty, "Wear-qualified, matching live evidence should score before V18 catches up")
         XCTAssertEqual(built.minutes.first?.unix, targetMinute)
         XCTAssertGreaterThan(built.minutes.first?.rrBeats ?? 0, 10)
+        XCTAssertEqual(built.minutes.first?.confidence, .low)
+        XCTAssertEqual(built.minutes.first?.method, .hrv)
+        XCTAssertFalse(built.diagnostics.historicalSync)
+
+        // Confirm legacy decode plus unmatched identity cannot assert wrist contact.
+        let untagged = liveRecords.map { row -> LiveRRRecord in
+            var row = row
+            row.stressEligibleDeviceToken = nil
+            return row
+        }
+        let restored = try JSONDecoder().decode([LiveRRRecord].self, from: JSONEncoder().encode(untagged))
+        let otherToken = try XCTUnwrap(LiveRRRecord.stressDeviceToken("different-" + deviceID))
+        let other = liveRecords.map { row -> LiveRRRecord in
+            var row = row
+            row.stressEligibleDeviceToken = otherToken
+            return row
+        }
+        for rejected in [restored, other] {
+            let result = StressEngineV2.build(samples: [], liveRecords: rejected, nowUnix: targetMinute + 120,
+                calendar: utc, reuseCalibration: true, deviceID: deviceID)
+            XCTAssertTrue(result.minutes.isEmpty)
+            XCTAssertFalse(result.diagnostics.wristContact)
+        }
     }
 
     func testDeviceIDScopesCalibrationPersistence() throws {
@@ -679,13 +710,24 @@ final class StressEngineV2Tests: XCTestCase {
         }
         let now = 1_700_049_600
         let samples = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: now - 3 * 86_400)
-        let builtA = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc, reuseCalibration: false, deviceID: deviceA)
-        XCTAssertNotNil(builtA.reference)
+        // Opting out can compute a reference but must not write a device calibration.
+        let noReuse = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc,
+            reuseCalibration: false, deviceID: deviceA)
+        XCTAssertNotNil(noReuse.reference)
+        XCTAssertNil(UserDefaults.standard.data(forKey: keyA))
 
-        let builtB = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc, reuseCalibration: true, deviceID: deviceB)
+        let builtA = StressEngineV2.build(samples: samples, nowUnix: now, calendar: utc,
+            reuseCalibration: true, deviceID: deviceA)
+        let savedReference = try XCTUnwrap(builtA.reference)
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: keyA))
+
+        let builtB = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc,
+            reuseCalibration: true, deviceID: deviceB)
         XCTAssertNil(builtB.reference, "Device B must not inherit Device A calibration")
-        let builtAFromCache = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc, reuseCalibration: true, deviceID: deviceA)
-        XCTAssertEqual(builtAFromCache.reference, builtA.reference)
+        XCTAssertNil(UserDefaults.standard.data(forKey: keyB))
+        let builtAFromCache = StressEngineV2.build(samples: [], nowUnix: now, calendar: utc,
+            reuseCalibration: true, deviceID: deviceA)
+        XCTAssertEqual(builtAFromCache.reference, savedReference)
     }
 
     func testMonitorPreservesMidnightContinuityAndDayBoundedSeriesFromPersistedMinutes() throws {

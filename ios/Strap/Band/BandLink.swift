@@ -4874,9 +4874,12 @@ final class BandLink: NSObject, ObservableObject {
     private func archiveLiveRR(unix: Int, heartRate: Int, intervals: [Int], source: String) {
         guard !intervals.isEmpty else { return }
         let entry = LiveSample(unix: unix, heartRate: heartRate, rrIntervalsMS: intervals)
-        let received = LiveRRRecord.received(entry, source: source)
+        let stressEligible = wristState == .onWrist && !isCharging && !workoutStepRecordingRequested
+        let stressToken = stressEligible && peripheral != nil && hrBondConfirmed
+            ? LiveRRRecord.stressDeviceToken(stressDeviceID) : nil
+        let received = LiveRRRecord.received(entry, source: source, stressEligibleDeviceToken: stressToken)
         pendingLiveRRRecords.append(received)
-        if wristState == .onWrist && !isCharging && !workoutStepRecordingRequested {
+        if stressEligible {
             liveRRSourceWindows.ingest(received)
             refreshLiveStressIfNeeded(unix: unix)
         } else {
