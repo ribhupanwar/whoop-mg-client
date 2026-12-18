@@ -704,27 +704,28 @@ final class StressEngineV2Tests: XCTestCase {
             estimated: false,
             provenance: "test"
         )
+        let legacy = StressResult(index: nil, reason: "unavailable", diagnostics: nil)
         let twoMinutesPastMidnight = Date(timeIntervalSince1970: Double(midnight + 120))
         let presentation = StressMonitorPresentation(
             v2: nil,
-            legacy: nil,
-            legacySeries: [],
             persistedMinutes: [preMidnightMinute],
+            legacy: legacy,
+            legacySeries: [],
             now: twoMinutesPastMidnight,
             calendar: utc
         )
         XCTAssertTrue(presentation.usesV2)
         XCTAssertTrue(presentation.isRecent)
         XCTAssertEqual(presentation.index, 1.42)
-        XCTAssertEqual(presentation.lastUpdateUnix, midnight - 60)
+        XCTAssertEqual(presentation.lastUnix, midnight - 60)
         XCTAssertTrue(presentation.series.isEmpty, "Today's chart series must remain scoped to today's calendar day")
 
         let staleTime = Date(timeIntervalSince1970: Double(midnight - 60 + StressEngineV2.freshnessSeconds + 30))
         let expired = StressMonitorPresentation(
             v2: nil,
-            legacy: nil,
-            legacySeries: [],
             persistedMinutes: [preMidnightMinute],
+            legacy: legacy,
+            legacySeries: [],
             now: staleTime,
             calendar: utc
         )
