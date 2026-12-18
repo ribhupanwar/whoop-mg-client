@@ -677,7 +677,8 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
                     angularVelocityRMSDPS: isPost ? 50.0 : 20.0,
                     magnitudeVariationG: nil, adjacentChangeRMSG: nil,
                     meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
-                    accelSampleCount: 100, gyroSampleCount: 100
+                    accelSampleCount: 100, gyroSampleCount: 100,
+                    gyroRailSampleCount: 0, accelRailSampleCount: 0
                 ))
             })
         }
@@ -702,7 +703,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         let subRows = (0..<125).map { mkRow($0) } + (140..<270).map { mkRow($0) }
         let subRes = ContinuousActivityIntelligence.detect(samples: subRows, imuByUnix: mkIMU(subRows), maxPauseS: 10)
         XCTAssertEqual(subRes.count, 2)
-        XCTAssertLessThan(subRes[0].endUnix, subRes[1].startUnix)
+        if subRes.count == 2 { XCTAssertLessThan(subRes[0].endUnix, subRes[1].startUnix) }
 
         // 4. CP88: Omitted boundary seconds must not reopen prior claimed workout span
         for missing: [Int] in [[], [194], [195], [196], Array(195..<200), Array(195..<210)] {
@@ -712,7 +713,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             }
             let bRes = ContinuousActivityIntelligence.detect(samples: bRows, imuByUnix: mkIMU(bRows, switchAt: 180))
             XCTAssertEqual(bRes.count, 2)
-            XCTAssertLessThan(bRes[0].endUnix, bRes[1].startUnix)
+            if bRes.count == 2 { XCTAssertLessThan(bRes[0].endUnix, bRes[1].startUnix) }
         }
     }
 
@@ -730,7 +731,8 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
                     angularVelocityRMSDPS: isRest ? 2.0 : 20.0,
                     magnitudeVariationG: nil, adjacentChangeRMSG: nil,
                     meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
-                    accelSampleCount: 100, gyroSampleCount: 100
+                    accelSampleCount: 100, gyroSampleCount: 100,
+                    gyroRailSampleCount: 0, accelRailSampleCount: 0
                 ))
             })
         }
