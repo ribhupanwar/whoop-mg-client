@@ -790,6 +790,74 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(live(nil, on: deviceB), refB)
     }
 
+    func testPersonalArchiveDoesNotRelabelSharedHistoryOrReuseOldDeviceCalibration() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("stress.sqlite")
+        let db = try HistoryDatabase(url: dbURL)
+        let deviceA = "band-A-" + UUID().uuidString
+        let deviceB = "band-B-" + UUID().uuidString
+        let personalKey = StressEngineV2.calibrationDefaultsKey()
+        let bKey = StressEngineV2.calibrationDefaultsKey(deviceID: deviceB)
+        let defaults = UserDefaults.standard
+        let priorPersonal = defaults.object(forKey: personalKey)
+        defaults.removeObject(forKey: personalKey)
+        defer {
+            defaults.set(priorPersonal, forKey: personalKey)
+            defaults.removeObject(forKey: bKey)
+        }
+
+        let now = 1_700_049_600
+        let historyStart = now - 3 * 86_400
+        let aHistory = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60, startUnix: historyStart)
+        let afterSwitch = StressEngineV2.buildPersonalArchive(samples: aHistory, nowUnix: now,
+            calendar: utc, liveEvidenceDeviceID: deviceB)
+        let personalReference = try XCTUnwrap(afterSwitch.reference)
+        XCTAssertNil(defaults.data(forKey: bKey))
+        XCTAssertNotNil(defaults.data(forKey: personalKey))
+        XCTAssertGreaterThan(try StressStore.persistPersonalArchive(afterSwitch, to: db), 0)
+        XCTAssertEqual(try db.stressMinuteCount(modelVersion: StressEngineV2.modelVersion, deviceID: deviceB), 0)
+        let reopened = try HistoryDatabase(url: dbURL, readOnly: true)
+        XCTAssertEqual(StressStore.replayPersonalArchive(database: reopened, from: historyStart,
+                                                        through: now), afterSwitch.minutes)
+
+        let bHistory = quietAwakeDays(dayCount: 3, quietMinutesPerDay: 60,
+                                     startUnix: historyStart, rrMS: 880, hr: 68)
+        let oldB = try XCTUnwrap(StressEngineV2.build(samples: bHistory, nowUnix: now,
+            calendar: utc, reuseCalibration: true, deviceID: deviceB).reference)
+        XCTAssertNotEqual(oldB, personalReference)
+        let oldBBytes = try XCTUnwrap(defaults.data(forKey: bKey))
+
+        let tokenA = try XCTUnwrap(LiveRRRecord.stressDeviceToken(deviceA))
+        let tokenB = try XCTUnwrap(LiveRRRecord.stressDeviceToken(deviceB))
+        let target = now + 600
+        func records(_ token: String) -> [LiveRRRecord] {
+            (0..<60).map { offset in
+                let unix = target + offset
+                return LiveRRRecord.received(LiveSample(unix: unix, heartRate: 68,
+                    rrIntervalsMS: [offset.isMultiple(of: 2) ? 840 : 880]),
+                    source: "WHOOP Type-40", at: Date(timeIntervalSince1970: Double(unix)),
+                    stressEligibleDeviceToken: token)
+            }
+        }
+        let end = target + 120
+        let wrong = StressEngineV2.buildPersonalArchive(samples: [], liveRecords: records(tokenA),
+            nowUnix: end, calendar: utc, liveEvidenceDeviceID: deviceB)
+        XCTAssertTrue(wrong.minutes.isEmpty)
+        let unverified = StressEngineV2.buildPersonalArchive(samples: [], liveRecords: records(tokenB),
+            nowUnix: end, calendar: utc, liveEvidenceDeviceID: nil)
+        XCTAssertTrue(unverified.minutes.isEmpty)
+        let active = StressEngineV2.buildPersonalArchive(samples: [], liveRecords: records(tokenB),
+            nowUnix: end, calendar: utc, liveEvidenceDeviceID: deviceB)
+        XCTAssertEqual(active.minutes.first?.unix, target)
+        XCTAssertEqual(active.minutes.first?.method, .hrv)
+        XCTAssertEqual(active.reference, personalReference)
+        XCTAssertEqual(StressEngineV2.personalArchiveReferenceForVerifiedLive(personalReference: nil,
+            personalModelVersion: nil, nowUnix: end, verifiedDeviceID: deviceB), personalReference)
+        XCTAssertEqual(defaults.data(forKey: bKey), oldBBytes)
+    }
+
     func testDeviceIDScopesCalibrationPersistence() throws {
         let deviceA = "band-A-\(UUID().uuidString)"
         let deviceB = "band-B-\(UUID().uuidString)"

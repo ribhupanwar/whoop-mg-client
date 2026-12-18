@@ -188,6 +188,21 @@ enum StressEngineV2 {
 
     // MARK: - Entry point: build from historical samples
 
+    /// The archive belongs to the person, not to the currently paired strap.
+    /// Use the verified device only to admit retained live records, never to
+    /// choose a calibration namespace for shared V18 or daily aggregates.
+    static func buildPersonalArchive(
+        samples: [V18Sample], liveRecords: [LiveRRRecord] = [],
+        sleepWindows: [(start: Int, end: Int)] = [],
+        workoutWindows: [(start: Int, end: Int)] = [], priorDays: [DayMetrics] = [],
+        nowUnix: Int, calendar: Calendar = .current, liveEvidenceDeviceID: String?
+    ) -> Result {
+        build(samples: samples, liveRecords: liveEvidenceDeviceID == nil ? [] : liveRecords,
+              sleepWindows: sleepWindows, workoutWindows: workoutWindows,
+              priorDays: priorDays, nowUnix: nowUnix, calendar: calendar,
+              reuseCalibration: true, deviceID: liveEvidenceDeviceID, personalArchiveCalibration: true)
+    }
+
     /// Build a V2 stress result from a captured sample window plus live RR
     /// evidence. `sleepWindows` and `workoutWindows` are [start, end] inclusive
     /// unix spans to exclude from the awake split. Optional `priorDays` supplements
@@ -201,9 +216,11 @@ enum StressEngineV2 {
         nowUnix: Int = Int(Date().timeIntervalSince1970),
         calendar: Calendar = .current,
         reuseCalibration: Bool = false,
-        deviceID: String? = nil
+        deviceID: String? = nil,
+        personalArchiveCalibration: Bool = false
     ) -> Result {
-        let calibration = reuseCalibration ? loadCalibration(deviceID: deviceID) : nil
+        let calibrationDeviceID = personalArchiveCalibration ? nil : deviceID
+        let calibration = reuseCalibration ? loadCalibration(deviceID: calibrationDeviceID) : nil
         // 1. Deduplicate samples by second, preferring richer RR payloads.
         let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
         // 2. Scope retained live evidence to the worn device recorded at receipt.
@@ -303,7 +320,8 @@ enum StressEngineV2 {
         let savedReferenceIsValid = calibration?.reference.map { validReference($0, nowUnix: nowUnix) } == true
         if reuseCalibration, let freshReference, validReference(freshReference, nowUnix: nowUnix),
            !savedReferenceIsValid || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
-            persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays, deviceID: deviceID)
+            persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays,
+                               deviceID: calibrationDeviceID)
         }
 
         return Result(
@@ -358,6 +376,18 @@ enum StressEngineV2 {
             && r.hrMean.isFinite && (40...130).contains(r.hrMean)
             && r.hrMAD.isFinite && r.hrMAD >= 0
             && r.lnRMSSDMedian.isFinite && r.lnRMSSDMAD.isFinite && r.lnRMSSDMAD >= 0
+    }
+
+    /// Explicit same-person calibration for verified connection-local RR.
+    /// This path never reads or writes a device-scoped calibration key.
+    static func personalArchiveReferenceForVerifiedLive(
+        personalReference: QuietAwakeReference?, personalModelVersion: Int?,
+        nowUnix: Int, verifiedDeviceID: String
+    ) -> QuietAwakeReference? {
+        guard LiveRRRecord.stressDeviceToken(verifiedDeviceID) != nil else { return nil }
+        return referenceForLive(summaryReference: personalReference,
+            summaryModelVersion: personalModelVersion, priorDays: [],
+            nowUnix: nowUnix, deviceID: nil)
     }
 
     /// Recover current-model normalization from genuine completed-day quiet-awake
@@ -1070,6 +1100,17 @@ extension Calendar {
 /// without losing the raw archive. A model-version bump naturally isolates
 /// minutes scored under a different engine.
 enum StressStore {
+    /// Replay only explicitly personal rows, never the all-device admin view.
+    static func replayPersonalArchive(database: HistoryDatabase, from start: Int, through end: Int)
+        -> [StressEngineV2.StressMinute] {
+        (try? database.personalStressMinutes(modelVersion: StressEngineV2.modelVersion,
+                                             from: start, through: end)) ?? []
+    }
+
+    static func persistPersonalArchive(_ result: StressEngineV2.Result, to database: HistoryDatabase) throws -> Int {
+        try database.commitStressMinutes(result.minutes, modelVersion: StressEngineV2.modelVersion)
+    }
+
     /// Replay durable minutes for a model version within an inclusive range.
     static func replay(database: HistoryDatabase,
                        modelVersion: Int = StressEngineV2.modelVersion,

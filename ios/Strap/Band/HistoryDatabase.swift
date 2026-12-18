@@ -4495,7 +4495,46 @@ final class HistoryDatabase {
     /// range, ordered chronologically. Used for replay and historical continuity.
     func stressMinutes(modelVersion: Int, from start: Int, through end: Int,
                        deviceID: String? = nil) throws -> [StressEngineV2.StressMinute] {
-        let normalizedDevice = Self.normalizedStressDeviceID(deviceID)
+        try stressMinutes(inDeviceScope: Self.normalizedStressDeviceID(deviceID),
+                          modelVersion: modelVersion, from: start, through: end)
+    }
+
+    /// Personal/legacy account history uses the empty scope, not all scopes.
+    func personalStressMinutes(modelVersion: Int, from start: Int, through end: Int)
+        throws -> [StressEngineV2.StressMinute] {
+        guard try hasTable("stress_minute") else { return [] }
+        // Cold relaunch can read an old, unpartitioned backup before the
+        // writer performs the schema migration. That table is personal-only
+        // by construction, never the wildcard case of a partitioned table.
+        let column = try prepare("SELECT COUNT(*) FROM pragma_table_info('stress_minute') WHERE name = 'device_id'")
+        defer { sqlite3_finalize(column) }
+        guard sqlite3_step(column) == SQLITE_ROW else { throw failure() }
+        if sqlite3_column_int(column, 0) > 0 {
+            return try stressMinutes(inDeviceScope: "", modelVersion: modelVersion, from: start, through: end)
+        }
+        // Never invoke the wildcard reader even here. This statement can
+        // return rows only from the old, unpartitioned schema.
+        let legacy = try prepare("""
+            SELECT payload FROM stress_minute WHERE model_version = ? AND unix BETWEEN ? AND ?
+            AND NOT EXISTS (SELECT 1 FROM pragma_table_info('stress_minute') WHERE name = 'device_id')
+            ORDER BY unix
+            """)
+        defer { sqlite3_finalize(legacy) }
+        sqlite3_bind_int64(legacy, 1, Int64(modelVersion))
+        sqlite3_bind_int64(legacy, 2, Int64(start))
+        sqlite3_bind_int64(legacy, 3, Int64(end))
+        var rows: [StressEngineV2.StressMinute] = []
+        while true {
+            let status = sqlite3_step(legacy)
+            if status == SQLITE_DONE { return rows }
+            guard status == SQLITE_ROW else { throw failure() }
+            rows.append(try decoder.decode(StressEngineV2.StressMinute.self, from: blob(legacy, column: 0)))
+        }
+    }
+
+    private func stressMinutes(inDeviceScope normalizedDevice: String?,
+                               modelVersion: Int, from start: Int, through end: Int)
+        throws -> [StressEngineV2.StressMinute] {
         let sql = normalizedDevice == nil
             ? "SELECT payload FROM stress_minute WHERE model_version = ? AND unix BETWEEN ? AND ? ORDER BY unix"
             : "SELECT payload FROM stress_minute WHERE model_version = ? AND device_id = ? AND unix BETWEEN ? AND ? ORDER BY unix"

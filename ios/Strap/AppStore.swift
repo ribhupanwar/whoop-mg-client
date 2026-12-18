@@ -420,7 +420,7 @@ final class AppStore: ObservableObject {
             startUnix: session.startUnix,
             endUnix: session.endUnix,
             kind: userKind,
-            steps: 0,
+            steps: max(0, session.stepDelta),
             meanHR: session.meanHRBPM,
             walkTicks: session.sport == .walking ? session.durationS : 0,
             runTicks: session.sport == .running ? session.durationS : 0,
@@ -549,6 +549,9 @@ final class AppStore: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.detectedGeneration == generation else { return }
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
+                if !eligible.isEmpty, self.settings.healthKitEnabled, self.health.state.isOn {
+                    Task { [weak self] in await self?.health.export(merged) }
+                }
             }
         }
     }

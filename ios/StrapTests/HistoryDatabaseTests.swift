@@ -1182,6 +1182,13 @@ extension HistoryDatabaseTests {
         sqlite3_close(handle)
         handle = nil
 
+        // A read-only launch must replay the personal history before migration.
+        do {
+            let coldReader = try HistoryDatabase(url: url, readOnly: true)
+            XCTAssertEqual(try coldReader.personalStressMinutes(modelVersion: 2, from: 0,
+                                                               through: 1_800_000_000), [legacyMinute])
+        }
+
         let db = try HistoryDatabase(url: url)
         XCTAssertEqual(try db.stressMinuteCount(modelVersion: 2), 1)
         XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000, deviceID: "band-A").count, 0)
@@ -1201,6 +1208,20 @@ extension HistoryDatabaseTests {
         XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000, deviceID: "band-B"), [minuteB])
         XCTAssertEqual(try db.latestStressMinute(modelVersion: 2, atOrBefore: 1_800_000_000, deviceID: "band-A"), minuteA)
         XCTAssertEqual(try db.latestStressMinute(modelVersion: 2, atOrBefore: 1_800_000_000, deviceID: "band-B"), minuteB)
+
+        // Deliberately collide on time across all three namespaces.
+        let personal = StressEngineV2.StressMinute(
+            unix: minuteA.unix, index: 1.8, unclampedScore: 1.8, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 45, hr: 66,
+            measuredDurationSeconds: 60, estimated: false, provenance: "personal")
+        XCTAssertEqual(try db.commitStressMinutes([personal], modelVersion: 2), 1)
+        XCTAssertEqual(try db.personalStressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000),
+                       [legacyMinute, personal])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: minuteA.unix,
+                                             through: minuteA.unix, deviceID: "band-A"), [minuteA])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: minuteB.unix,
+                                             through: minuteB.unix, deviceID: "band-B"), [minuteB])
+        XCTAssertEqual(try db.stressMinuteCount(modelVersion: 2), 4)
     }
 
     func testBandLinkHydratesPersistedStressAndYieldsRecoveryWithoutStarvation() throws {
@@ -1235,13 +1256,27 @@ extension HistoryDatabaseTests {
             estimated: false,
             provenance: "test-hydrate"
         )
-        try db.commitStressMinutes([minute], modelVersion: StressEngineV2.modelVersion, deviceID: bandA)
-
+        let scopedOnly = StressEngineV2.StressMinute(
+            unix: minute.unix, index: 2.15, unclampedScore: 2.15, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 50, hr: 72,
+            measuredDurationSeconds: 60, estimated: false, provenance: "legacy-scoped")
+        try db.commitStressMinutes([scopedOnly], modelVersion: StressEngineV2.modelVersion, deviceID: bandA)
+        try db.commitStressMinutes([minute], modelVersion: StressEngineV2.modelVersion)
         band.setPreferredBandIDForTesting(bandA)
         XCTAssertEqual(band.persistedStressMinutes, [minute])
 
         band.setPreferredBandIDForTesting(bandB)
-        XCTAssertTrue(band.persistedStressMinutes.isEmpty)
+        XCTAssertEqual(band.persistedStressMinutes, [minute])
+        let relaunched = BandLink(
+            restoreIdentifier: nil,
+            captureDirectory: dir.appendingPathComponent("captures", isDirectory: true),
+            archiveURL: dir.appendingPathComponent("history.json")
+        )
+        relaunched.setPreferredBandIDForTesting(bandB)
+        XCTAssertEqual(relaunched.persistedStressMinutes, [minute])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: StressEngineV2.modelVersion, from: now - 120,
+                                             through: now, deviceID: bandA), [scopedOnly])
+        XCTAssertEqual(try db.stressMinuteCount(modelVersion: StressEngineV2.modelVersion, deviceID: bandB), 0)
 
         // When recovery hit the per-cycle foreground budget, recalculateRetainedMetrics
         // must proceed rather than bouncing indefinitely back to recoverSavedCaptures.

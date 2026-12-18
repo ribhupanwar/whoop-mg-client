@@ -986,7 +986,10 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var persistedLiveRRCount: Int?
     private var pendingLiveRRRecords: [LiveRRRecord] = []
     private var liveRRSourceWindows = LiveRRSourceWindows()
-    private var liveStressReferenceSnapshot: (deviceID: String, reference: StressEngineV2.QuietAwakeReference, modelVersion: Int)?
+    // Personal calibration is not attributed to whichever band is connected.
+    private var personalStressReferenceSnapshot: (reference: StressEngineV2.QuietAwakeReference, modelVersion: Int)?
+    private var verifiedV2StressWindows = LiveRRSourceWindows()
+    private var verifiedV2StressToken: String?
     @Published private(set) var liveStressEstimate: StressEngineV2.StressMinute?
     @Published private(set) var liveStressV3Estimate: StressEngineV3.Point?
     @Published private(set) var persistedStressMinutes: [StressEngineV2.StressMinute] = []
@@ -2475,13 +2478,8 @@ final class BandLink: NSObject, ObservableObject {
         // Hydrate up to 24h so midnight rollover keeps the immediately preceding valid
         // stress minute available for freshness continuity while charting only today.
         let windowStart = nowUnix - 86_400
-        let loaded = (try? StressStore.replay(
-            database: roDB,
-            modelVersion: StressEngineV2.modelVersion,
-            deviceID: deviceSnapshot,
-            from: windowStart,
-            through: nowUnix
-        )) ?? []
+        let loaded = StressStore.replayPersonalArchive(database: roDB,
+                                                        from: windowStart, through: nowUnix)
         persistedStressMinutes = loaded
     }
 
@@ -3120,18 +3118,17 @@ final class BandLink: NSObject, ObservableObject {
             // and bounded retained live RR records (when V18 lags or lacks beats).
             guard !cancellation.isCancelled else { return }
             var retainedLiveRecords: [LiveRRRecord] = []
-            if let roDB {
+            if let roDB, stressDeviceSnapshot != nil {
                 let liveStart = max((samples.first?.unix ?? (nowUnix - 86_400)) - 180, nowUnix - 14 * 86_400)
                 retainedLiveRecords = (try? StressEngineV2.retainedLiveRRForAnalysis(
                     database: roDB, samples: samples, from: liveStart, through: nowUnix,
                     deviceID: stressDeviceSnapshot, shouldContinue: { !cancellation.isCancelled })) ?? []
             }
             guard !cancellation.isCancelled else { return }
-            fresh.stressEngineV2 = StressEngineV2.build(
+            fresh.stressEngineV2 = StressEngineV2.buildPersonalArchive(
                 samples: samples, liveRecords: retainedLiveRecords, sleepWindows: sleepWindows,
                 workoutWindows: sleepWindows + workoutWindows, priorDays: allDays,
-                nowUnix: nowUnix, calendar: calendar, reuseCalibration: true,
-                deviceID: stressDeviceSnapshot)
+                nowUnix: nowUnix, calendar: calendar, liveEvidenceDeviceID: stressDeviceSnapshot)
             let workoutSpans = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
             // V3 research uses the retained, corrected sleep sessions plus a cached 14-day
             // calibration reference so bounded 72h rolling windows still unlock V3 scoring.
@@ -3169,9 +3166,7 @@ final class BandLink: NSObject, ObservableObject {
             if let stressResult = fresh.stressEngineV2, !stressResult.minutes.isEmpty {
                 do {
                     let stressDB = try HistoryDatabase(url: databaseURL)
-                    let inserted = try stressDB.commitStressMinutes(stressResult.minutes,
-                                                                    modelVersion: StressEngineV2.modelVersion,
-                                                                    deviceID: stressDeviceSnapshot)
+                    let inserted = try StressStore.persistPersonalArchive(stressResult, to: stressDB)
                     if inserted > 0 {
                         BLEDiagnosticLog.shared.log("stress persist model=\(StressEngineV2.modelVersion) inserted=\(inserted) total=\(stressResult.minutes.count)")
                     }
@@ -3358,11 +3353,10 @@ final class BandLink: NSObject, ObservableObject {
                            canonicalStrainDays: authoritativeStrainKeys,
                            daysWithCompleteOxygenCoverage: verifiedOxygenDays)
                 self.summary = finalFresh
-                if let deviceID = stressDeviceSnapshot,
-                   let result = finalFresh.stressEngineV2, let reference = result.reference {
-                    self.liveStressReferenceSnapshot = (deviceID, reference, result.diagnostics.modelVersion)
+                if let result = finalFresh.stressEngineV2, let reference = result.reference {
+                    self.personalStressReferenceSnapshot = (reference, result.diagnostics.modelVersion)
                 } else {
-                    self.liveStressReferenceSnapshot = nil
+                    self.personalStressReferenceSnapshot = nil
                 }
                 // Newly reconciled calibration can unlock the existing connection-local RR window.
                 if self.liveStressConnected {
@@ -4887,9 +4881,14 @@ final class BandLink: NSObject, ObservableObject {
         pendingLiveRRRecords.append(received)
         if stressEligible {
             liveRRSourceWindows.ingest(received)
+            if verifiedV2StressToken != stressToken {
+                verifiedV2StressWindows = LiveRRSourceWindows()
+                verifiedV2StressToken = stressToken
+            }
+            if stressToken != nil { verifiedV2StressWindows.ingest(received) }
             refreshLiveStressIfNeeded(unix: unix)
         } else {
-            liveRRSourceWindows = LiveRRSourceWindows()
+            resetLiveStressInput()
             liveStressEstimate = nil
             liveStressV3Estimate = nil
         }
@@ -4915,23 +4914,29 @@ final class BandLink: NSObject, ObservableObject {
         }
         persistLiveRRArchive()
     }
+    private func resetLiveStressInput() {
+        liveRRSourceWindows = LiveRRSourceWindows()
+        verifiedV2StressWindows = LiveRRSourceWindows()
+        verifiedV2StressToken = nil
+    }
+
     private func refreshLiveStressIfNeeded(unix: Int) {
         guard liveStressConnected else { return }
         if let last = lastLiveStressAttemptUnix, unix >= last, unix - last < 15 { return }
         lastLiveStressAttemptUnix = unix
         let reference: StressEngineV2.QuietAwakeReference?
         if hrBondConfirmed, let peerID = peripheral?.identifier.uuidString,
-           peerID == stressDeviceID {
-            reference = StressEngineV2.referenceForVerifiedDeviceLive(
-                summaryReference: liveStressReferenceSnapshot?.reference,
-                summaryModelVersion: liveStressReferenceSnapshot?.modelVersion,
-                summaryDeviceID: liveStressReferenceSnapshot?.deviceID,
+           peerID == stressDeviceID, let token = LiveRRRecord.stressDeviceToken(peerID),
+           token == verifiedV2StressToken {
+            reference = StressEngineV2.personalArchiveReferenceForVerifiedLive(
+                personalReference: personalStressReferenceSnapshot?.reference,
+                personalModelVersion: personalStressReferenceSnapshot?.modelVersion,
                 nowUnix: unix, verifiedDeviceID: peerID)
         } else {
             reference = nil
         }
         liveStressEstimate = reference.flatMap {
-            StressEngineV2.estimateLive(windows: liveRRSourceWindows,
+            StressEngineV2.estimateLive(windows: verifiedV2StressWindows,
                 reference: $0, nowUnix: unix, onWrist: true, workoutActive: false)
         }
         liveStressV3Estimate = summary?.stressEngineV3?.reference.flatMap {
@@ -5304,7 +5309,7 @@ final class BandLink: NSObject, ObservableObject {
 
     func reconcileWorkoutStepStream(sessionID: UUID?, recording: Bool) {
         if workoutStepRecordingRequested != recording {
-            liveRRSourceWindows = LiveRRSourceWindows()
+            resetLiveStressInput()
             lastLiveStressAttemptUnix = nil
             liveStressEstimate = nil
             liveStressV3Estimate = nil
@@ -5626,7 +5631,7 @@ final class BandLink: NSObject, ObservableObject {
         conditionPagesBehind = nil
         conditionWristStateRaw = nil
         lastConditionBacklogSyncAt = nil
-        liveRRSourceWindows = LiveRRSourceWindows()
+        resetLiveStressInput()
         lastLiveStressAttemptUnix = nil
         liveStressEstimate = nil
         liveStressV3Estimate = nil
@@ -8178,8 +8183,8 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            // The existing exact-night archive coverage proof is metric
-            // independent: reuse it without another database read.
+            // This proves timestamp rows only. mergeDay checks actual RR
+            // payload completeness separately before granting authority.
             let exactNightCoverage = daysWithCompleteOxygenCoverage.contains(day.dateKey)
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
@@ -8677,6 +8682,17 @@ final class BandLink: NSObject, ObservableObject {
                 queuePendingRevisionFrame(inner, source: revisionSource)
                 burstUniqueValidatedCount += 1
                 pendingPipelineDiagnostics.recordDecoded("v\(inner[1])")
+                return
+            }
+            if revisionIsVerified, inner[1] == 24 {
+                guard let revisionSource = activeRevisionDeviceID else {
+                    historyPersistenceStalled = true
+                    pendingPipelineDiagnostics.recordRejected("v24_source_unresolved")
+                    return
+                }
+                queuePendingRevisionFrame(inner, source: revisionSource)
+                burstUniqueValidatedCount += 1
+                pendingPipelineDiagnostics.recordDecoded("v24")
                 return
             }
             // OpenStrap: v26, v21, v20, and v22 are optical waveform, IMU, or
@@ -9783,7 +9799,7 @@ final class BandLink: NSObject, ObservableObject {
             }
         }
         if wristState != previousState {
-            liveRRSourceWindows = LiveRRSourceWindows()
+            resetLiveStressInput()
             lastLiveStressAttemptUnix = nil
             liveStressEstimate = nil
             liveStressV3Estimate = nil
