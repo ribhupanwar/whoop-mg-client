@@ -266,4 +266,87 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         XCTAssertEqual(display.respiratoryRate, 17)
         XCTAssertNil(try reason(display))
     }
+
+    func testUnqualifiedRateRejectedUniformlyAcrossTimelinePublicationAndMonitor() throws {
+        var night = session()
+        night.timezoneIdentifier = "America/Los_Angeles"
+        let rejectedWithReason = try day(night, reason: "Too few windows", rpm: 19.2, windows: 2)
+        let zeroWindows = try day(night, rpm: 19.2, windows: 0)
+        let implausible = try day(night, rpm: 40.0, windows: 4)
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [night]
+        summary.confirmedWakeSessionID = night.lifecycleID
+        summary.confirmedOnsetSessionID = night.lifecycleID
+        let wakeDate = Date(timeIntervalSince1970: Double(night.endUnix - 1))
+        let wakeCalendar = Calendar(identifier: .gregorian)
+        for bad in [rejectedWithReason, zeroWindows, implausible] {
+            let latest = LatestNightDisplay(dateKey: bad.dateKey, pending: false,
+                recoveryScore: 70, sleepPerformance: 85, day: bad)
+            XCTAssertNil(latest.value(.respiration))
+            let publication = DailyMetricPublication.make(days: [bad], summary: summary, immediateDay: nil,
+                reconciling: false, archiveRevision: 1, recovery: 70, sleepPerformance: 85,
+                now: wakeDate, calendar: wakeCalendar)
+            XCTAssertNil(publication.byDate[bad.dateKey]?.respiration)
+            XCTAssertEqual(publication.byDate[bad.dateKey]?.respirationStatus, .unavailable)
+            let timeline = MetricTimeline.make(days: [bad], live: [], manual: [], caloriesByDay: [:],
+                ending: wakeDate, count: 1, sleepNeedHours: 8, calendar: wakeCalendar)
+            let applied = publication.applying(to: timeline)
+            XCTAssertNil(applied.last?.value(.respiration))
+            let monitor = AppStore.healthMonitorSnapshot(days: [bad], summary: summary, analyzing: false,
+                immediateRecoveryDay: nil, dailyVitals: publication.byDate[bad.dateKey])
+            XCTAssertNil(monitor[.respiration].value)
+        }
+    }
+
+    func testSettledRespirationNotOverwrittenByIncompleteOrEqualWindowSyncWhileProvisionalFillsGaps() throws {
+        var night = session()
+        night.timezoneIdentifier = "America/Los_Angeles"
+        let settled = try day(night, rpm: 18.4, windows: 12)
+        let incompleteEqual = try day(night, rpm: 19.2, windows: 12)
+        let incompleteFewer = try day(night, rpm: 17.8, windows: 6)
+        let stronger = try day(night, rpm: 18.5, windows: 15)
+
+        // Partial syncs with equal or fewer windows must never overwrite a qualified result,
+        // even when sleep metadata triggers replacesSleep=true.
+        for candidate in [incompleteEqual, incompleteFewer] {
+            for replaces in [false, true] {
+                let merged = DailyAnalysis.mergeDay(previous: settled, fresh: candidate, replacesSleep: replaces,
+                    respiratoryCoverageIsComplete: false)
+                XCTAssertEqual(merged.respiratoryRate, 18.4)
+                XCTAssertEqual(merged.respiratoryWindows, 12)
+            }
+        }
+        // Authoritative full-night recomputation OR strictly more qualifying windows updates cleanly.
+        let upgraded = DailyAnalysis.mergeDay(previous: settled, fresh: stronger, replacesSleep: false,
+            respiratoryCoverageIsComplete: false)
+        XCTAssertEqual(upgraded.respiratoryRate, 18.5)
+        XCTAssertEqual(upgraded.respiratoryWindows, 15)
+        let authoritative = DailyAnalysis.mergeDay(previous: settled, fresh: incompleteEqual, replacesSleep: true,
+            respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(authoritative.respiratoryRate, 19.2)
+
+        // Provisional immediateRecoveryDay unifies HealthMonitor and DailyMetricPublication when canonical lacks RR,
+        // without overriding a canonical night that already has qualified RR.
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [night]
+        summary.confirmedWakeSessionID = night.lifecycleID
+        summary.confirmedOnsetSessionID = night.lifecycleID
+        let canonicalPendingRR = try day(night, reason: "recomputing", windows: 0)
+        let wakeDate = Date(timeIntervalSince1970: Double(night.endUnix - 1))
+        let publication = DailyMetricPublication.make(days: [canonicalPendingRR], summary: summary,
+            immediateDay: settled, reconciling: false, archiveRevision: 2, recovery: 75, sleepPerformance: 85,
+            now: wakeDate)
+        let key = try XCTUnwrap(publication.latestNight?.dateKey)
+        XCTAssertEqual(publication.byDate[key]?.respiration, 18.4)
+        XCTAssertEqual(publication.latestNight?.value(.respiration), 18.4)
+        let monitor = AppStore.healthMonitorSnapshot(days: [canonicalPendingRR], summary: summary, analyzing: false,
+            immediateRecoveryDay: settled, dailyVitals: publication.byDate[key])
+        XCTAssertEqual(monitor[.respiration].value, 18.4)
+
+        let canonicalSettled = try day(night, rpm: 16.9, windows: 14)
+        let settledPub = DailyMetricPublication.make(days: [canonicalSettled], summary: summary,
+            immediateDay: settled, reconciling: false, archiveRevision: 3, recovery: 75, sleepPerformance: 85,
+            now: wakeDate)
+        XCTAssertEqual(settledPub.byDate[key]?.respiration, 16.9)
+    }
 }

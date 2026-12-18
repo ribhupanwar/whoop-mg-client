@@ -1048,7 +1048,7 @@ extension ByteUtilizationRegressionTests {
         wait(for: [callback], timeout: 5)
     }
 
-    func testLive0x2FRev24FrameMatchesDatabasePolicyWithoutQuarantine() throws {
+    func testHistorical0x2FRev24FrameMatchesDatabasePolicyWithoutQuarantine() throws {
         let dir = try makeDir("Rev24")
         defer { try? FileManager.default.removeItem(at: dir) }
         let captures = dir.appendingPathComponent("captures", isDirectory: true)
@@ -1068,20 +1068,34 @@ extension ByteUtilizationRegressionTests {
         writeLE32(1_800_000_000, into: &validRev24, offset: 7)
         XCTAssertTrue(HistoryDatabase.validateRevisionFrame(validRev24).isValid)
 
-        band.feedDataInnerForTesting(validRev24)
+        let validChunk = Data(Gen5Frame.build(validRev24))
+        // Historical frames on the data route still require an active drain.
+        band.feedHistoricalDataChunkForTesting(validChunk)
+        XCTAssertFalse(band.hasPendingRevisionEntriesForTesting)
+        XCTAssertEqual(band.unknownRecordCountForContract, 0)
+
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalDataChunkForTesting(validChunk)
+        XCTAssertTrue(waitUntil { band.hasPendingRevisionEntriesForTesting })
         XCTAssertEqual(band.unknownRecordCountForContract, 0)
         XCTAssertFalse(band.ingestQuarantined)
-        band.flushLivePendingRevisionsForTesting()
-        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts[24] == 1 })
 
-        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        // Await the real persist-only checkpoint. Optional telemetry hydration
+        // can be deferred during a drain and is not the durability contract.
+        let committed = expectation(description: "historical revision checkpoint")
+        band.retryArchivePersistenceForTesting { committed.fulfill() }
+        wait(for: [committed], timeout: 5)
+        XCTAssertFalse(band.hasPendingRevisionEntriesForTesting)
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"), readOnly: true)
         XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-REV24")[24], 1)
 
-        // Malformed rev-24 frame (epoch == 0) must still be rejected.
+        // CRC-valid transport does not make a malformed rev-24 payload eligible.
         var badRev24 = validRev24
         writeLE32(0, into: &badRev24, offset: 7)
         XCTAssertFalse(HistoryDatabase.validateRevisionFrame(badRev24).isValid)
-        band.feedDataInnerForTesting(badRev24)
-        XCTAssertEqual(band.unknownRecordCountForContract, 1)
+        band.feedHistoricalDataChunkForTesting(Data(Gen5Frame.build(badRev24)))
+        XCTAssertTrue(waitUntil { band.unknownRecordCountForContract == 1 })
+        XCTAssertFalse(band.hasPendingRevisionEntriesForTesting)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-REV24")[24], 1)
     }
 }
