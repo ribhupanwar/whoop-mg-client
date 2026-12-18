@@ -62,6 +62,15 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         return (ax, ay, az, gx, gy, gz)
     }
 
+    func testEllipticalSignatureRequiresObservedMotionEvidence() {
+        let values = Array(repeating: [0.10, 0.12], count: 15).flatMap { $0 }
+        let score = ContinuousActivityIntelligence.ellipticalSignatureScore
+        XCTAssertEqual(score(values, 0, 110, 0.01), 0.25, accuracy: 1e-12)
+        XCTAssertEqual(score([], 0, 110, 0), 0.15, accuracy: 1e-12)
+        XCTAssertEqual(score([], 0, nil, 0), 0, accuracy: 1e-12)
+        XCTAssertEqual(score(values, 0, 110, 0.08), 0.05, accuracy: 1e-12)
+    }
+
     func testProvenanceIsolatedStepRateIgnoresOverrideReset() {
         var rows: [V18Sample] = (0..<10).map { sample($0, steps: 500 + $0, swOverride: 0) }
         rows.append(contentsOf: (0..<10).map { sample(10 + $0, steps: 5 + $0, swOverride: 0x10) })

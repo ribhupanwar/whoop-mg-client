@@ -111,6 +111,18 @@ enum ContinuousActivityIntelligence {
         return totalSecs > 0 ? (Double(totalSteps) / Double(totalSecs)) * 60.0 : 0.0
     }
 
+    static func ellipticalSignatureScore(
+        dynamicAccel: [Double], orientationChanges: Int, spectralCPM: Double?, burstRatio: Double
+    ) -> Double {
+        // Scalar motion evidence cannot establish bilateral or inter-axis symmetry.
+        var score = spectralCPM.map { (60.0...180.0).contains($0) } == true ? 0.15 : 0.0
+        if dynamicAccel.count >= 2 && orientationChanges <= 1 && Stats.variance(dynamicAccel) < 0.005 {
+            score += 0.10
+        }
+        if burstRatio >= 0.08 { score -= 0.20 }
+        return max(0.0, score)
+    }
+
     private static func scoreWindow(
         _ windowV18: [V18Sample],
         imuByUnix: [Int: PhysiologicalFeatureProvider.V21SecondSummary],
@@ -190,6 +202,29 @@ enum ContinuousActivityIntelligence {
                               orientationChanges: orientChanges, spectralCPM: spectralCPM)
         }
 
+        // Enhanced unknown rejection: reject windows with conflicting sport signatures
+        var sigConflicts = 0
+        if runFrac >= 0.2 && walkFrac >= 0.2 { sigConflicts += 1 }
+        if meanGyro >= 30.0 && stepSPM >= 80.0 { sigConflicts += 1 }
+        if burstRatio >= 0.15 && stepSPM < 15.0 && meanGyro < 10.0 { sigConflicts += 1 }
+        if let cpm = spectralCPM {
+            if cpm < 30.0 && stepSPM >= 100.0 { sigConflicts += 1 }
+            if cpm > 120.0 && meanGyro < 15.0 && stepSPM < 20.0 { sigConflicts += 1 }
+        }
+        if sigConflicts >= 2 && hrLift < 15.0 {
+            return WindowEval(startUnix: s0, endUnix: s1, sport: .unknown, confidence: 0.25,
+                              provenance: prov, meanHR: meanHR, meanAccel: meanAccel,
+                              orientationChanges: orientChanges, spectralCPM: spectralCPM)
+        }
+
+        // Reject low-information windows (insufficient sensor diversity)
+        let hasIMU = prov != .unavailable
+        if !hasIMU && hrLift < 20.0 && stepSPM < 30.0 && meanAccel < 0.08 {
+            return WindowEval(startUnix: s0, endUnix: s1, sport: .unknown, confidence: 0.20,
+                              provenance: prov, meanHR: meanHR, meanAccel: meanAccel,
+                              orientationChanges: orientChanges, spectralCPM: spectralCPM)
+        }
+
         var scores: [SportKind: Double] = Dictionary(uniqueKeysWithValues: SportKind.allCases.map { ($0, 0.0) })
         if (65.0...136.0).contains(stepSPM) && (hrLift >= 12.0 || walkFrac >= 0.35) { scores[.walking, default: 0] += 0.48 }
         if walkFrac >= 0.35 && hrLift >= 10.0 { scores[.walking, default: 0] += 0.38 }
@@ -208,44 +243,103 @@ enum ContinuousActivityIntelligence {
         let isOutdoorBike = orientChanges >= 1 || burstRatio >= 0.025 || meanGyro >= 28.0
         scores[isOutdoorBike ? .outdoorCycling : .indoorCycling, default: 0] = bikeScore
 
+        // Elliptical: smooth bilateral swing without high impact jerk, elevated gyro (or accel+cadence smoothness when gyro absent)
+        // Use only observed spectral and scalar motion evidence.
+        var ellipticalBase = 0.0
         if (28.0...95.0).contains(meanGyro) && (0.09...0.26).contains(meanAccel) && burstRatio < 0.10 {
-            scores[.elliptical, default: 0] += 0.44
+            ellipticalBase += 0.44
         } else if meanGyro == 0.0 && (0.09...0.26).contains(meanAccel) && burstRatio < 0.10 && (85.0...145.0).contains(stepSPM) && walkFrac < 0.40 && runFrac < 0.10 {
-            scores[.elliptical, default: 0] += 0.24
+            ellipticalBase += 0.24
         }
         if (85.0...145.0).contains(stepSPM) && runFrac < 0.10 && walkFrac < 0.40 {
-            scores[.elliptical, default: 0] += 0.36
+            ellipticalBase += 0.36
         }
         if let cpm = spectralCPM, (95.0...150.0).contains(cpm) && runFrac < 0.10 {
-            scores[.elliptical, default: 0] += 0.18
+            ellipticalBase += 0.18
         }
+
+        scores[.elliptical, default: 0] += ellipticalBase + ellipticalSignatureScore(
+            dynamicAccel: dynVals, orientationChanges: orientChanges, spectralCPM: spectralCPM, burstRatio: burstRatio
+        )
 
         let zcRows = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
         let zcX = zcRows.isEmpty ? 0.0 : Stats.mean(zcRows.map { Double($0[0]) })
         let zcZ = zcRows.isEmpty ? 0.0 : Stats.mean(zcRows.map { Double($0[2]) })
+        var rowingBase = 0.0
         if stepSPM < 12.0 && meanGyro >= 42.0 && (0.09...0.32).contains(meanAccel) && burstRatio < 0.08 {
-            scores[.rowing, default: 0] += 0.48
+            rowingBase += 0.48
         } else if meanGyro == 0.0 && stepSPM < 12.0 && (0.09...0.32).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 2 && (zcX > zcZ || (spectralCPM.map { (18.0...46.0).contains($0) } ?? false)) {
-            scores[.rowing, default: 0] += 0.36
+            rowingBase += 0.36
         }
         if orientChanges <= 2 && burstRatio < 0.08 && (zcX > zcZ || (spectralCPM.map { (18.0...46.0).contains($0) } ?? false)) {
-            scores[.rowing, default: 0] += 0.38
+            rowingBase += 0.38
         }
         if hrLift >= 18.0 && stepSPM < 12.0 && burstRatio < 0.08 {
-            scores[.rowing, default: 0] += 0.16
+            rowingBase += 0.16
         }
 
+        // Rowing-specific: drive/recovery duty cycle estimation from R21 IMU
+        var rowingSig = 0.0
+        if !r21Rows.isEmpty {
+            // Estimate stroke rate from accel zero-crossings (drive phase = high accel, recovery = low accel)
+            let accelSeries = r21Rows.map(\.centeredAccelerationRMSG).compactMap { $0 }
+            if accelSeries.count >= 20 {
+                let meanA = Stats.mean(accelSeries)
+                let detrended = accelSeries.map { $0 - meanA }
+                var zc = 0
+                for i in 1..<detrended.count {
+                    if detrended[i-1] * detrended[i] <= 0 { zc += 1 }
+                }
+                let strokeRateCPM = (Double(zc) / 2.0) * (60.0 / Double(accelSeries.count)) * Double(windowV18.count)
+                if (18.0...40.0).contains(strokeRateCPM) { rowingSig += 0.30 }
+                // Drive/recovery asymmetry: drive has higher accel than recovery
+                let posPeaks = detrended.filter { $0 > 0.5 * (detrended.max() ?? 0) }
+                let negPeaks = detrended.filter { $0 < 0.5 * (detrended.min() ?? 0) }
+                if !posPeaks.isEmpty && !negPeaks.isEmpty {
+                    let driveRecoveryRatio = Stats.mean(posPeaks) / max(1e-6, abs(Stats.mean(negPeaks)))
+                    if (1.5...5.0).contains(driveRecoveryRatio) { rowingSig += 0.20 }
+                }
+            }
+        }
+
+        scores[.rowing, default: 0] += rowingBase + rowingSig
+
         let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06
+        var strengthBase = 0.0
         if (stepSPM < 42.0 && (
             (meanAccel >= 0.11 && (hrLift >= 8.0 || orientChanges >= 2 || burstRatio >= 0.08))
             || (meanAccel >= 0.062 && hrLift >= 11.0 && (nonSmooth || p90Dyn >= 0.075))
             || (meanGyro >= 18.0 && (orientChanges >= 2 || burstRatio >= 0.08))
         )) || (stepSPM < 68.0 && walkFrac < 0.45 && meanAccel >= 0.14 && nonSmooth && hrLift >= 7.0) {
-            scores[.strengthTraining, default: 0] += 0.56
+            strengthBase += 0.56
         }
-        if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (orientChanges >= 1 || burstRatio >= 0.08) { scores[.strengthTraining, default: 0] += 0.28 }
-        if p90Dyn >= 0.070 && hrLift >= 10.0 && stepSPM < 68.0 && walkFrac < 0.45 { scores[.strengthTraining, default: 0] += 0.22 }
-        if meanAccel >= 0.062 && hrLift >= 22.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { scores[.strengthTraining, default: 0] += 0.24 }
+        if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (orientChanges >= 1 || burstRatio >= 0.08) { strengthBase += 0.28 }
+        if p90Dyn >= 0.070 && hrLift >= 10.0 && stepSPM < 68.0 && walkFrac < 0.45 { strengthBase += 0.22 }
+        if meanAccel >= 0.062 && hrLift >= 22.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { strengthBase += 0.24 }
+
+        // Strength-specific IMU onset signatures (works even without HR elevation)
+        var strengthSig = 0.0
+        if !r21Rows.isEmpty {
+            // Crest factor: impulsive bursts have high peak/RMS ratio
+            let accelSeries = r21Rows.map(\.centeredAccelerationRMSG).compactMap { $0 }
+            if accelSeries.count >= 10 {
+                let rms = sqrt(Stats.mean(accelSeries.map { $0 * $0 }))
+                let peak = accelSeries.max() ?? 0
+                let crest = peak / max(1e-6, rms)
+                if crest >= 2.5 { strengthSig += 0.20 }
+                // Sparse chaotic bursts: high kurtosis (heavy tails)
+                let meanA = Stats.mean(accelSeries)
+                let centered = accelSeries.map { $0 - meanA }
+                let m4 = Stats.mean(centered.map { $0 * $0 * $0 * $0 })
+                let m2 = Stats.mean(centered.map { $0 * $0 })
+                let kurt = m4 / max(1e-12, m2 * m2) - 3.0
+                if kurt >= 1.5 { strengthSig += 0.15 }
+                // Gravity posture stability: low orientation variance during bursts
+                if orientChanges <= 2 && meanAccel >= 0.08 { strengthSig += 0.10 }
+            }
+        }
+
+        scores[.strengthTraining, default: 0] += strengthBase + strengthSig
 
         if hrLift >= 35.0 && meanHR >= 140.0 && meanAccel >= 0.18 && burstRatio >= 0.08 && orientChanges >= 2 && runFrac < 0.20 {
             scores[.mixedHIIT, default: 0] += 0.68
@@ -339,13 +433,25 @@ enum ContinuousActivityIntelligence {
             let minI = lastEmittedEnd > 0 ? (posMap[lastEmittedEnd + 1] ?? 0) : 0
             var iStart = max(minI, posMap[rawStart] ?? 0)
             var iEnd = posMap[rawEnd] ?? max(0, ordered.count - 1)
+
+            // Use R21 IMU for precise boundaries when available
+            let hasR21Start = imuByUnix[rawStart] != nil
+            let hasR21End = imuByUnix[rawEnd] != nil
+
             func isActiveSec(_ i: Int) -> Bool {
                 let s = ordered[i]
                 let dyn = (s.dynamicAccelG.flatMap { $0.isFinite ? $0 : nil }) ?? 0.0
                 let hrOK = (35...220).contains(s.heartRate) && (Double(s.heartRate) - baseHR) >= 14.0
                 let gaitOK = s.activityClass == 1 || s.activityClass == 2
-                return dyn >= 0.060 || gaitOK || (hrOK && dyn >= 0.030)
+                // IMU-enhanced: check R21 if available at this second
+                var imuOK = false
+                if let imu = imuByUnix[s.unix] {
+                    imuOK = imu.qualifiedCenteredAccelerationRMSG.map { $0 >= 0.05 } ?? false
+                        || imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 20.0 } ?? false
+                }
+                return dyn >= 0.060 || gaitOK || (hrOK && dyn >= 0.030) || imuOK
             }
+
             while iStart < iEnd && !isActiveSec(iStart) { iStart += 1 }
             while iEnd > iStart && !isActiveSec(iEnd) { iEnd -= 1 }
             var gap = 0
@@ -356,6 +462,33 @@ enum ContinuousActivityIntelligence {
                 else { gap += 1; if gap > 8 { break } }
                 cursor -= 1
             }
+
+            // Secondary pass: use IMU to detect precise movement onset/offset within ±5s
+            if hasR21Start && iStart > minI {
+                for lookback in 1...min(5, iStart - minI) {
+                    let unix = ordered[iStart - lookback].unix
+                    if let imu = imuByUnix[unix] {
+                        let accelOK = imu.qualifiedCenteredAccelerationRMSG.map { $0 >= 0.08 } ?? false
+                        let gyroOK = imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 30.0 } ?? false
+                        if accelOK || gyroOK { iStart -= lookback; break }
+                    }
+                }
+            }
+
+            if hasR21End && iEnd < ordered.count - 1 {
+                for lookahead in 1...min(5, ordered.count - 1 - iEnd) {
+                    let unix = ordered[iEnd + lookahead].unix
+                    if let imu = imuByUnix[unix] {
+                        let accelQuiet = imu.qualifiedCenteredAccelerationRMSG.map { $0 < 0.03 } ?? false
+                        let gyroQuiet = imu.qualifiedAngularVelocityRMSDPS.map { $0 < 10.0 } ?? false
+                        if accelQuiet && gyroQuiet {
+                            iEnd += lookahead
+                        }
+                    }
+                    break // Match the first-sample decision; do not move the index during the scan.
+                }
+            }
+
             return (ordered[iStart].unix, ordered[iEnd].unix)
         }
 

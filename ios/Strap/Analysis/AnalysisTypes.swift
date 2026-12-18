@@ -39,6 +39,14 @@ enum Stats {
         return (squares / Double(values.count)).squareRoot()
     }
 
+    /// Population variance (dividing by n), matching statistics.pvariance.
+    static func variance(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return .nan }
+        let average = mean(values)
+        let squares = values.reduce(0.0) { $0 + ($1 - average) * ($1 - average) }
+        return squares / Double(values.count)
+    }
+
     static func rounded(_ value: Double, _ digits: Int) -> Double {
         let scale = pow(10.0, Double(digits))
         return (value * scale).rounded() / scale
