@@ -841,6 +841,96 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(subCombined.map(\.sport), subExpected.map(\.sport))
     }
 
+    func testRowingStrokeRateDoesNotCountFlatSamplesOrGaps() {
+        func score(_ values: [Double], stride: Int = 1) -> Double {
+            let rows: [PhysiologicalFeatureProvider.V21SecondSummary] = values.enumerated().map { pair in
+                PhysiologicalFeatureProvider.V21SecondSummary(
+                    unix: 90_000 + pair.offset * stride,
+                    centeredAccelerationRMSG: pair.element, angularVelocityRMSDPS: 55.0,
+                    magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                    meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                    accelSampleCount: 100, gyroSampleCount: 100,
+                    gyroRailSampleCount: 0, accelRailSampleCount: 0
+                )
+            }
+            return ContinuousActivityIntelligence.rowingSignatureScore(
+                r21Rows: rows, spectralCPM: nil, zcX: 0, zcZ: 0, stepSPM: 0
+            )
+        }
+
+        let flat = Array(repeating: 0.25, count: 30)
+        let plateau = Array(repeating: [0.125, 0.25, 0.375, 0.25], count: 8).flatMap { $0 }
+        let alternating = Array(repeating: [0.125, 0.375], count: 15).flatMap { $0 }
+        XCTAssertEqual(score(flat), 0.0)
+        XCTAssertEqual(score(plateau), 0.0)
+        XCTAssertEqual(score(alternating, stride: 2), 0.0)
+        XCTAssertEqual(score(alternating), 0.30, accuracy: 0.000001)
+    }
+
+    func testBatch89RowingStrokeRateEllipticalSymmetryRunningAndGymRestQuiescence() throws {
+        // 1. Fixed rowing stroke rate (~30 SPM across 30s R21 window)
+        let rowV18 = (0..<180).map { t in
+            sample(50_000 + t, hr: 136, dyn: 0.16, gx: 0.8, gy: 0.1, gz: 0.5, steps: 2, gait: 0)
+        }
+        let rowR21 = Dictionary(uniqueKeysWithValues: (0..<180).map { t in
+            (50_000 + t, PhysiologicalFeatureProvider.V21SecondSummary(
+                unix: 50_000 + t, centeredAccelerationRMSG: t % 2 == 0 ? 0.22 : 0.12,
+                angularVelocityRMSDPS: 55.0, magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                accelSampleCount: 100, gyroSampleCount: 100,
+                gyroRailSampleCount: 0, accelRailSampleCount: 0
+            ))
+        })
+        let rowSessions = ContinuousActivityIntelligence.detect(samples: rowV18, imuByUnix: rowR21, restingHR: 60.0)
+        XCTAssertEqual(rowSessions.count, 1)
+        XCTAssertEqual(rowSessions[0].sport, .rowing)
+
+        // 2. Normal running with high gyro + high steps must not be rejected as a conflict
+        let runV18 = (0..<150).map { t in
+            sample(51_000 + t, hr: 70, dyn: 0.32, gx: 0.2, gy: 0.9, gz: 0.3, steps: t * 3, gait: 2)
+        }
+        let runR21 = Dictionary(uniqueKeysWithValues: (0..<150).map { t in
+            (51_000 + t, PhysiologicalFeatureProvider.V21SecondSummary(
+                unix: 51_000 + t, centeredAccelerationRMSG: 0.32,
+                angularVelocityRMSDPS: 95.0, magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                accelSampleCount: 100, gyroSampleCount: 100,
+                gyroRailSampleCount: 0, accelRailSampleCount: 0
+            ))
+        })
+        let runSessions = ContinuousActivityIntelligence.detect(samples: runV18, imuByUnix: runR21, restingHR: 62.0)
+        XCTAssertEqual(runSessions.count, 1)
+        XCTAssertEqual(runSessions[0].sport, .running)
+
+        // 3. Gym post-sets rest quiescence matches finalized set boundaries cleanly
+        let squat = synthGymWave(seconds: 14.0, hz: 50.0, repHz: 0.4, gxDC: 0.20, gyDC: 0.92, gzDC: 0.20, axAmp: 0.04, ayAmp: 0.35, azAmp: 0.10, gyroAmpDPS: 8.0)
+        let quiet = synthGymWave(seconds: 14.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.004, ayAmp: 0.004, azAmp: 0.004, gyroAmpDPS: 1.0)
+        func workoutAxis(_ active: [Double], _ rest: [Double]) -> [Double] {
+            var axis = active
+            axis.append(contentsOf: rest)
+            axis.append(contentsOf: active)
+            return axis
+        }
+        let ax = workoutAxis(squat.ax, quiet.ax)
+        let ay = workoutAxis(squat.ay, quiet.ay)
+        let az = workoutAxis(squat.az, quiet.az)
+        let gx = workoutAxis(squat.gx, quiet.gx)
+        let gy = workoutAxis(squat.gy, quiet.gy)
+        let gz = workoutAxis(squat.gz, quiet.gz)
+        let summary = GymExerciseIntelligence.analyzeSession(
+            ax: ax, ay: ay, az: az,
+            gxDPS: gx, gyDPS: gy, gzDPS: gz,
+            sampleRateHz: 50.0
+        )
+        XCTAssertEqual(summary.sets.count, 2)
+        XCTAssertEqual(summary.rests.count, 1)
+        let rest = try XCTUnwrap(summary.rests.first)
+        let firstSet = try XCTUnwrap(summary.sets.first)
+        let nextSet = try XCTUnwrap(summary.sets.dropFirst().first)
+        XCTAssertEqual(rest.startUnix, firstSet.endUnix, accuracy: 0.02)
+        XCTAssertEqual(rest.endUnix, nextSet.startUnix, accuracy: 0.02)
+    }
+
     func testContinuousSessionStepDeltaPropagatesAndLegacyJSONDefaultsToZero() throws {
         // Legacy persisted JSON without stepDelta must still decode cleanly.
         let legacyJSON = """

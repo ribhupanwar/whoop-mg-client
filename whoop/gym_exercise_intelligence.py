@@ -1519,7 +1519,12 @@ def _detect_rep_events_internal(
     upper_half = roms_sorted[len(roms_sorted) // 2 :]
     med_all = statistics.median(roms_sorted)
     ref_rom = upper_half[-1] if not upper_half else min(statistics.median(upper_half), 1.45 * med_all)
-    rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
+    if exercise_hint in (ExerciseKind.SQUAT, ExerciseKind.DEADLIFT):
+        rom_floor = max(eff_prom * 0.85, 0.50 * ref_rom)
+    elif exercise_hint in (ExerciseKind.BICEP_CURL, ExerciseKind.TRICEP_EXTENSION):
+        rom_floor = max(eff_prom * 0.85, 0.45 * ref_rom)
+    else:
+        rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
     kept_events = [ev for ev in nms_cands if ev.rom >= rom_floor]
     rejected = len(nms_cands) - len(kept_events)
     return [ev.return_s for ev in kept_events], rejected, kept_events
@@ -1808,9 +1813,23 @@ def analyze_gym_session(
 
     rests: list[RestSegment] = []
     for i in range(1, len(sets)):
-        dur = round(sets[i].start_unix - sets[i - 1].end_unix, 2)
+        curr_end = sets[i - 1].end_unix
+        next_start = sets[i].start_unix
+        dur = round(next_start - curr_end, 2)
         if dur >= 10.0:
-            rests.append(RestSegment(start_unix=sets[i - 1].end_unix, end_unix=sets[i].start_unix, duration_seconds=dur))
+            is_true_rest = True
+            if gx_dps and gy_dps and gz_dps:
+                r0 = int(round((curr_end - start_unix) * sample_rate_hz))
+                r1 = int(round((next_start - start_unix) * sample_rate_hz))
+                if 0 <= r0 < r1 <= len(gx_dps) and r1 <= len(gy_dps) and r1 <= len(gz_dps):
+                    g_rms = math.sqrt(
+                        statistics.fmean(g * g for g in gx_dps[r0:r1])
+                        + statistics.fmean(g * g for g in gy_dps[r0:r1])
+                        + statistics.fmean(g * g for g in gz_dps[r0:r1])
+                    )
+                    is_true_rest = g_rms < 18.0
+            if is_true_rest:
+                rests.append(RestSegment(start_unix=curr_end, end_unix=next_start, duration_seconds=dur))
 
     return GymWorkoutSummary(sets=sets, rests=rests, total_reps=sum(s.rep_count for s in sets))
 

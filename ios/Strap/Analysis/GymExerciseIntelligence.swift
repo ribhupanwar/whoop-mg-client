@@ -1420,7 +1420,14 @@ enum GymExerciseIntelligence {
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let medAll = Stats.median(sortedRoms)
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : min(Stats.median(upper), 1.45 * medAll)
-        let floor = max(effProm * 0.85, 0.42 * refRom)
+        let floor: Double
+        if exerciseHint == .squat || exerciseHint == .deadlift {
+            floor = max(effProm * 0.85, 0.50 * refRom)
+        } else if exerciseHint == .bicepCurl || exerciseHint == .tricepExtension {
+            floor = max(effProm * 0.85, 0.45 * refRom)
+        } else {
+            floor = max(effProm * 0.85, 0.42 * refRom)
+        }
         let keptEvents: [RepEvent] = nmsCands.filter { $0.rom >= floor }
         let returnTimes: [Double] = keptEvents.map { event in event.returnS }
         return (returnTimes, nmsCands.count - keptEvents.count, keptEvents)
@@ -1656,9 +1663,24 @@ enum GymExerciseIntelligence {
         }
         var rests: [RestSegment] = []
         for i in 1..<sets.count {
-            let dur = sets[i].startUnix - sets[i - 1].endUnix
+            let currEnd = sets[i - 1].endUnix
+            let nextStart = sets[i].startUnix
+            let dur = nextStart - currEnd
             if dur >= 10.0 {
-                rests.append(RestSegment(startUnix: sets[i - 1].endUnix, endUnix: sets[i].startUnix, durationSeconds: dur))
+                var isTrueRest = true
+                if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+                    let r0 = Int(((currEnd - startUnix) * sampleRateHz).rounded())
+                    let r1 = Int(((nextStart - startUnix) * sampleRateHz).rounded())
+                    if 0 <= r0 && r0 < r1 && r1 <= gx.count && r1 <= gy.count && r1 <= gz.count {
+                        let gx2 = Stats.mean(gx[r0..<r1].map { $0 * $0 })
+                        let gy2 = Stats.mean(gy[r0..<r1].map { $0 * $0 })
+                        let gz2 = Stats.mean(gz[r0..<r1].map { $0 * $0 })
+                        isTrueRest = (gx2 + gy2 + gz2).squareRoot() < 18.0
+                    }
+                }
+                if isTrueRest {
+                    rests.append(RestSegment(startUnix: currEnd, endUnix: nextStart, durationSeconds: dur))
+                }
             }
         }
         return Summary(sets: sets, rests: rests, totalReps: sets.reduce(0) { $0 + $1.repCount })
