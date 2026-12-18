@@ -393,17 +393,26 @@ enum ContinuousActivityIntelligence {
         for (i, s) in ordered.enumerated() { posMap[s.unix] = i }
 
         let confirmS = min(75, minimumDurationS)
-        var windows: [(eval: WindowEval, baseHR: Double)] = []
+        var windows: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
         var idx = 0
         var loB = 0
         var hiB = 0
         var latchedBase: Double? = nil
         var lastEvU: Int? = nil
+        var segFloorIdx = 0
+        var segID = 0
         while idx < ordered.count {
             let startU = ordered[idx].unix
             while loB < idx && ordered[loB].unix < startU - 900 { loB += 1 }
             while hiB < idx && ordered[hiB].unix <= startU - 180 { hiB += 1 }
-            let slice = ordered[idx..<min(ordered.count, idx + 30)].filter { $0.unix - startU < 30 }
+            var slice: [V18Sample] = []
+            slice.reserveCapacity(30)
+            let endCand = min(ordered.count, idx + 30)
+            for s in ordered[idx..<endCand] {
+                if s.unix - startU >= 30 { break }
+                if let prevS = slice.last, s.unix - prevS.unix - 1 > maxPauseS { break }
+                slice.append(s)
+            }
             if slice.count >= 20 {
                 let hrsB = ordered[loB..<hiB].map(\.heartRate).filter { (35...220).contains($0) }.map(Double.init)
                 let rb: Double? = hrsB.count >= 30 ? Stats.median(hrsB) : nil
@@ -415,29 +424,63 @@ enum ContinuousActivityIntelligence {
                     if latchedBase == nil { latchedBase = effBase }
                     lastEvU = slice.last?.unix
                 }
-                windows.append((ev, useBase))
+                windows.append((ev, useBase, segID, segFloorIdx))
             }
-            idx += 15
+            var nextIdx = min(ordered.count, idx + 15)
+            var scan = idx + 1
+            while scan <= nextIdx && scan < ordered.count {
+                if ordered[scan].unix - ordered[scan - 1].unix - 1 > maxPauseS {
+                    segFloorIdx = scan
+                    segID += 1
+                    loB = scan
+                    hiB = scan
+                    latchedBase = nil
+                    lastEvU = nil
+                    nextIdx = scan
+                    break
+                }
+                scan += 1
+            }
+            idx = nextIdx
         }
 
         var sessions: [ContinuousSession] = []
-        var active: [(eval: WindowEval, baseHR: Double)] = []
-        var paused: [(eval: WindowEval, baseHR: Double)] = []
-        var pendingShift: [(eval: WindowEval, baseHR: Double)] = []
-        var onsetBuf: [(eval: WindowEval, baseHR: Double)] = []
+        var active: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
+        var paused: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
+        var pendingShift: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
+        var onsetBuf: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
         var bridgedPauseSeconds = 0
         var causalConfirmU: Int? = nil
-        var lastEmittedEnd = 0
+        var lastEmittedEnd: Int? = nil
 
-        func refineBoundaries(rawStart: Int, rawEnd: Int, baseHR: Double) -> (Int, Int) {
-            let minI = lastEmittedEnd > 0 ? (posMap[lastEmittedEnd + 1] ?? 0) : 0
-            var iStart = max(minI, posMap[rawStart] ?? 0)
-            var iEnd = posMap[rawEnd] ?? max(0, ordered.count - 1)
+        func lowerBoundUnix(_ unixTarget: Int) -> Int {
+            var lo = 0
+            var hi = ordered.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if ordered[mid].unix <= unixTarget {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            return lo
+        }
 
-            // Use R21 IMU for precise boundaries when available
+        func refineBoundaries(rawStart: Int, rawEnd: Int, baseHR: Double, minSegIdx: Int) -> (Int, Int)? {
+            var minI = minSegIdx
+            if let lastEnd = lastEmittedEnd {
+                minI = max(minI, lowerBoundUnix(lastEnd))
+            }
+            let iEndInit = posMap[rawEnd] ?? max(0, ordered.count - 1)
+            guard minI < ordered.count, minI <= iEndInit else { return nil }
+            var iStart = max(minI, posMap[rawStart] ?? minI)
+            guard iStart <= iEndInit else { return nil }
+            var iEnd = iEndInit
+
+            // Preserve qualified R21 boundary evidence from main.
             let hasR21Start = imuByUnix[rawStart] != nil
             let hasR21End = imuByUnix[rawEnd] != nil
-
             func isActiveSec(_ i: Int) -> Bool {
                 let s = ordered[i]
                 let dyn = (s.dynamicAccelG.flatMap { $0.isFinite ? $0 : nil }) ?? 0.0
@@ -451,8 +494,8 @@ enum ContinuousActivityIntelligence {
                 }
                 return dyn >= 0.060 || gaitOK || (hrOK && dyn >= 0.030) || imuOK
             }
-
-            while iStart < iEnd && !isActiveSec(iStart) { iStart += 1 }
+            while iStart <= iEnd && !isActiveSec(iStart) { iStart += 1 }
+            guard iStart <= iEnd else { return nil }
             while iEnd > iStart && !isActiveSec(iEnd) { iEnd -= 1 }
             var gap = 0
             var cursor = iStart - 1
@@ -467,6 +510,7 @@ enum ContinuousActivityIntelligence {
             if hasR21Start && iStart > minI {
                 for lookback in 1...min(5, iStart - minI) {
                     let unix = ordered[iStart - lookback].unix
+                    if ordered[iStart].unix - unix > 5 || ordered[iStart - lookback + 1].unix - unix - 1 > maxPauseS { break }
                     if let imu = imuByUnix[unix] {
                         let accelOK = imu.qualifiedCenteredAccelerationRMSG.map { $0 >= 0.08 } ?? false
                         let gyroOK = imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 30.0 } ?? false
@@ -478,14 +522,15 @@ enum ContinuousActivityIntelligence {
             if hasR21End && iEnd < ordered.count - 1 {
                 for lookahead in 1...min(5, ordered.count - 1 - iEnd) {
                     let unix = ordered[iEnd + lookahead].unix
+                    if unix - ordered[iEnd].unix > 5 || unix - ordered[iEnd + lookahead - 1].unix - 1 > maxPauseS { break }
                     if let imu = imuByUnix[unix] {
                         let accelQuiet = imu.qualifiedCenteredAccelerationRMSG.map { $0 < 0.03 } ?? false
                         let gyroQuiet = imu.qualifiedAngularVelocityRMSDPS.map { $0 < 10.0 } ?? false
                         if accelQuiet && gyroQuiet {
                             iEnd += lookahead
                         }
+                        break // Stop at the first observed IMU row, as in Python.
                     }
-                    break // Match the first-sample decision; do not move the index during the scan.
                 }
             }
 
@@ -496,20 +541,42 @@ enum ContinuousActivityIntelligence {
             defer { active.removeAll(); paused.removeAll(); pendingShift.removeAll(); bridgedPauseSeconds = 0; causalConfirmU = nil }
             guard let first = active.first, let last = active.last,
                   last.eval.endUnix - first.eval.startUnix + 1 >= minimumDurationS else { return }
-            let kinds = active.map(\.eval.sport).filter { $0 != .stationaryRest && $0 != .unknown }
-            guard let dominant = Dictionary(grouping: kinds, by: { $0 }).max(by: { $0.value.count < $1.value.count })?.key else { return }
+            var counts: [SportKind: Int] = [:]
+            var confSums: [SportKind: Double] = [:]
+            var firstIdx: [SportKind: Int] = [:]
+            var kindsCount = 0
+            for (iW, item) in active.enumerated() {
+                let k = item.eval.sport
+                guard k != .stationaryRest && k != .unknown else { continue }
+                counts[k, default: 0] += 1
+                confSums[k, default: 0.0] += item.eval.confidence
+                if firstIdx[k] == nil { firstIdx[k] = iW }
+                kindsCount += 1
+            }
+            guard let dominant = counts.keys.max(by: { a, b in
+                let ca = counts[a, default: 0], cb = counts[b, default: 0]
+                if ca != cb { return ca < cb }
+                let sa = (confSums[a, default: 0.0] * 1_000_000.0).rounded()
+                let sb = (confSums[b, default: 0.0] * 1_000_000.0).rounded()
+                if sa != sb { return sa < sb }
+                let fa = firstIdx[a, default: Int.max], fb = firstIdx[b, default: Int.max]
+                if fa != fb { return fa > fb }
+                return a.rawValue < b.rawValue
+            }) else { return }
             let provs = Set(active.map(\.eval.provenance))
             let prov: FirmwareMotionTelemetry.MotionSourceProvenance = provs.contains(.r21Primary) ? .r21Primary : (provs.contains(.r22Tag6Fallback) ? .r22Tag6Fallback : .unavailable)
             let cpms = active.compactMap(\.eval.spectralCPM)
             let baseUsed = Stats.mean(active.map(\.baseHR))
-            let (refStart, refEnd) = refineBoundaries(rawStart: first.eval.startUnix, rawEnd: last.eval.endUnix, baseHR: baseUsed)
+            guard let (refStart, refEnd) = refineBoundaries(rawStart: first.eval.startUnix, rawEnd: last.eval.endUnix, baseHR: baseUsed, minSegIdx: first.segFloorIdx) else { return }
             let refDur = refEnd - refStart + 1
             let meanHRVal = Stats.mean(active.map(\.eval.meanHR))
             let netActiveS = max(0, refDur - bridgedPauseSeconds)
-            let spanSamples = ordered.filter { $0.unix >= refStart && $0.unix <= refEnd }
+            let loSpan = posMap[refStart] ?? 0
+            let hiSpan = posMap[refEnd] ?? (ordered.count - 1)
+            let spanSamples = loSpan <= hiSpan ? Array(ordered[loSpan...hiSpan]) : []
             let stepDeltaVal = provenanceStepDelta(spanSamples)
             let hasIMU = provs.contains { $0 != .unavailable }
-            let activeFrac = Double(kinds.count) / Double(max(1, active.count))
+            let activeFrac = Double(kindsCount) / Double(max(1, active.count))
             let minFrac = dominant == .strengthTraining ? 0.40 : 0.60
             let lowDriveBrief = (meanHRVal - baseUsed) < 28.0 && stepDeltaVal < 80 && netActiveS < 300
             let lowHRNonLocomotor = !hasIMU && meanHRVal < 96.5 && stepDeltaVal < 120
@@ -542,7 +609,14 @@ enum ContinuousActivityIntelligence {
         }
 
         var onsetMiss = 0
+        var prevSegID: Int? = nil
         for row in windows {
+            if let prevSegID, row.segID != prevSegID {
+                flush()
+                onsetBuf.removeAll()
+                onsetMiss = 0
+            }
+            prevSegID = row.segID
             let inactive = row.eval.sport == .stationaryRest || row.eval.sport == .unknown
             if active.isEmpty {
                 if !inactive {

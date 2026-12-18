@@ -11,6 +11,7 @@ Uses verified R21 100 Hz primary + R22 Tag-6 25 Hz fallback + R18 telemetry:
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass, replace
 from enum import Enum
 import math
@@ -413,13 +414,21 @@ def detect_continuous_workouts(
     lo_b = hi_b = 0
     latched_base: float | None = None
     last_ev_u: int | None = None
+    seg_floor_idx = 0
+    seg_id = 0
     while idx < len(ordered):
         start_u = ordered[idx].unix
         while lo_b < idx and ordered[lo_b].unix < start_u - 900:
             lo_b += 1
         while hi_b < idx and ordered[hi_b].unix <= start_u - 180:
             hi_b += 1
-        w = [s for s in ordered[idx : idx + win_s] if s.unix - start_u < win_s]
+        w = []
+        for s in ordered[idx : idx + win_s]:
+            if s.unix - start_u >= win_s:
+                break
+            if w and (s.unix - w[-1].unix - 1) > max_pause_s:
+                break
+            w.append(s)
         if len(w) >= 20:
             hrs_b = [float(x.heart_rate) for x in ordered[lo_b:hi_b] if 35 <= x.heart_rate <= 220]
             rb = statistics.median(hrs_b) if len(hrs_b) >= 30 else None
@@ -438,8 +447,21 @@ def detect_continuous_workouts(
                 s1 = w[-1].step_motion_counter
                 if s0 is not None and s1 is not None and s1 >= s0:
                     steps = s1 - s0
-            windows.append((w[0].unix, w[-1].unix, kind, conf, prov, mhr, macc, steps, ocnt, scpm, use_base))
-        idx += step_s
+            windows.append((w[0].unix, w[-1].unix, kind, conf, prov, mhr, macc, steps, ocnt, scpm, use_base, seg_id, seg_floor_idx))
+        next_idx = min(len(ordered), idx + step_s)
+        scan = idx + 1
+        while scan <= next_idx and scan < len(ordered):
+            if ordered[scan].unix - ordered[scan - 1].unix - 1 > max_pause_s:
+                seg_floor_idx = scan
+                seg_id += 1
+                lo_b = scan
+                hi_b = scan
+                latched_base = None
+                last_ev_u = None
+                next_idx = scan
+                break
+            scan += 1
+        idx = next_idx
 
     sessions: list[ContinuousWorkoutSession] = []
     active: list[tuple] = []
@@ -447,12 +469,18 @@ def detect_continuous_workouts(
     pending_shift: list[tuple] = []
     bridged_pause_seconds = 0
     causal_confirm_u: int | None = None
-    last_emitted_end = 0
+    last_emitted_end: int | None = None
 
-    def _refine_boundaries(raw_start: int, raw_end: int, bhr: float) -> tuple[int, int]:
-        min_i = pos_map.get(last_emitted_end + 1, 0) if last_emitted_end > 0 else 0
-        i_start = max(min_i, pos_map.get(raw_start, 0))
+    def _refine_boundaries(raw_start: int, raw_end: int, bhr: float, min_seg_idx: int) -> tuple[int, int] | None:
+        min_i = min_seg_idx
+        if last_emitted_end is not None:
+            min_i = max(min_i, bisect.bisect_right(ordered, last_emitted_end, key=lambda s: s.unix))
         i_end = pos_map.get(raw_end, len(ordered) - 1)
+        if min_i >= len(ordered) or min_i > i_end:
+            return None
+        i_start = max(min_i, pos_map.get(raw_start, min_i))
+        if i_start > i_end:
+            return None
 
         # Use R21 IMU for precise boundaries when available
         has_r21_start = raw_start in r21_map
@@ -470,8 +498,10 @@ def detect_continuous_workouts(
                 imu_ok = r21.accel_rms_g >= 0.05 or r21.gyro_rms_dps >= 20.0
             return dyn >= 0.060 or gait_ok or (hr_ok and dyn >= 0.030) or imu_ok
 
-        while i_start < i_end and not _is_active_sec(i_start):
+        while i_start <= i_end and not _is_active_sec(i_start):
             i_start += 1
+        if i_start > i_end:
+            return None
         while i_end > i_start and not _is_active_sec(i_end):
             i_end -= 1
         gap = 0
@@ -489,17 +519,23 @@ def detect_continuous_workouts(
 
         # Secondary pass: use IMU to detect precise movement onset/offset within ±5s
         if has_r21_start and i_start > min_i:
-            for lookback in range(1, min(5, i_start - min_i + 1)):
-                if ordered[i_start - lookback].unix in r21_map:
-                    r21 = r21_map[ordered[i_start - lookback].unix]
+            for lookback in range(1, min(5, i_start - min_i) + 1):
+                unix = ordered[i_start - lookback].unix
+                if ordered[i_start].unix - unix > 5 or ordered[i_start - lookback + 1].unix - unix - 1 > max_pause_s:
+                    break
+                if unix in r21_map:
+                    r21 = r21_map[unix]
                     if r21.accel_rms_g >= 0.08 or r21.gyro_rms_dps >= 30.0:
                         i_start -= lookback
                         break
 
         if has_r21_end and i_end < len(ordered) - 1:
-            for lookahead in range(1, min(5, len(ordered) - i_end)):
-                if ordered[i_end + lookahead].unix in r21_map:
-                    r21 = r21_map[ordered[i_end + lookahead].unix]
+            for lookahead in range(1, min(5, len(ordered) - 1 - i_end) + 1):
+                unix = ordered[i_end + lookahead].unix
+                if unix - ordered[i_end].unix > 5 or unix - ordered[i_end + lookahead - 1].unix - 1 > max_pause_s:
+                    break
+                if unix in r21_map:
+                    r21 = r21_map[unix]
                     if r21.accel_rms_g < 0.03 and r21.gyro_rms_dps < 10.0:
                         i_end += lookahead
                         break
@@ -518,8 +554,21 @@ def detect_continuous_workouts(
             return
         dur = active[-1][1] - active[0][0] + 1
         if dur >= min_duration_s:
-            kinds = [row[2] for row in active if row[2] not in (SportKind.STATIONARY_REST, SportKind.UNKNOWN)]
-            dom = max(set(kinds), key=kinds.count) if kinds else SportKind.UNKNOWN
+            counts: dict[SportKind, int] = {}
+            conf_sums: dict[SportKind, float] = {}
+            first_idx: dict[SportKind, int] = {}
+            for i_w, row in enumerate(active):
+                k = row[2]
+                if k not in (SportKind.STATIONARY_REST, SportKind.UNKNOWN):
+                    counts[k] = counts.get(k, 0) + 1
+                    conf_sums[k] = conf_sums.get(k, 0.0) + row[3]
+                    if k not in first_idx:
+                        first_idx[k] = i_w
+            dom = (
+                max(counts, key=lambda k: (counts[k], round(conf_sums[k], 6), -first_idx[k], k.value))
+                if counts
+                else SportKind.UNKNOWN
+            )
             if dom != SportKind.UNKNOWN:
                 confs = [row[3] for row in active]
                 provs = [row[4] for row in active]
@@ -530,51 +579,53 @@ def detect_continuous_workouts(
                 )
                 mean_hr_val = round(statistics.fmean(row[5] for row in active), 1)
                 base_used = statistics.fmean(row[10] for row in active)
-                refined_start, refined_end = _refine_boundaries(active[0][0], active[-1][1], base_used)
-                ref_dur = refined_end - refined_start + 1
-                span_samples = ordered[pos_map.get(refined_start, 0) : pos_map.get(refined_end, len(ordered) - 1) + 1]
-                step_delta_val = _provenance_step_delta(span_samples)
-                spm = step_delta_val / max(1.0, ref_dur / 60.0)
-                has_imu = any(p != MotionSourceProvenance.V18_ONLY for p in provs)
-                active_frac = len(kinds) / max(1, len(active))
-                min_frac = 0.40 if dom == SportKind.STRENGTH_TRAINING else 0.60
-                net_active_s = max(0, ref_dur - bridged_pause_seconds)
-                low_drive_brief = (mean_hr_val - base_used) < 28.0 and step_delta_val < 80 and net_active_s < 300
-                low_hr_non_locomotor = (not has_imu) and mean_hr_val < 96.5 and step_delta_val < 120
-                low_strain_low_power = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_hr_val < 103.0 and statistics.fmean(row[6] for row in active) < 0.135
-                mean_dyn_acc = statistics.fmean(row[6] for row in active)
-                mean_conf = statistics.fmean(confs)
-                low_dyn_non_step = (not has_imu) and mean_dyn_acc < 0.115 and step_delta_val < 20 and mean_hr_val < 118.0
-                low_hr_low_conf_brief = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_conf < 0.62 and step_delta_val < 20 and mean_hr_val < 105.0
-                brief_household = (not has_imu) and net_active_s < 270 and (mean_hr_val - base_used) < 36.0
-                excess_pause_non_imu = (not has_imu) and bridged_pause_seconds > 0.30 * max(1, ref_dur)
-                confirm_u = max(refined_start, causal_confirm_u if causal_confirm_u is not None else active[0][1])
-                if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not low_strain_low_power and not low_dyn_non_step and not low_hr_low_conf_brief and not brief_household and not excess_pause_non_imu:
-                    final_sport = dom
-                    if dom == SportKind.STRENGTH_TRAINING and (mean_hr_val - base_used) >= 35.0 and mean_hr_val >= 140.0 and spm >= 30.0 and mean_dyn_acc >= 0.16:
-                        final_sport = SportKind.MIXED_HIIT
-                    sessions.append(
-                        ContinuousWorkoutSession(
-                            start_unix=refined_start,
-                            end_unix=refined_end,
-                            sport=final_sport,
-                            confidence=round(statistics.fmean(confs), 3),
-                            provenance=prov,
-                            mean_hr_bpm=mean_hr_val,
-                            mean_dyn_accel_g=round(statistics.fmean(row[6] for row in active), 4),
-                            step_delta=step_delta_val,
-                            paused_seconds=bridged_pause_seconds,
-                            orientation_changes=sum(row[8] for row in active),
-                            spectral_consistency_cpm=(
-                                round(statistics.median(c), 1)
-                                if (c := [row[9] for row in active if row[9] is not None])
-                                else None
-                            ),
-                            confirmed_unix=confirm_u,
-                            detection_latency_s=max(0, confirm_u - refined_start),
+                bounds = _refine_boundaries(active[0][0], active[-1][1], base_used, active[0][12])
+                if bounds is not None:
+                    refined_start, refined_end = bounds
+                    ref_dur = refined_end - refined_start + 1
+                    span_samples = ordered[pos_map.get(refined_start, 0) : pos_map.get(refined_end, len(ordered) - 1) + 1]
+                    step_delta_val = _provenance_step_delta(span_samples)
+                    spm = step_delta_val / max(1.0, ref_dur / 60.0)
+                    has_imu = any(p != MotionSourceProvenance.V18_ONLY for p in provs)
+                    active_frac = sum(counts.values()) / max(1, len(active))
+                    min_frac = 0.40 if dom == SportKind.STRENGTH_TRAINING else 0.60
+                    net_active_s = max(0, ref_dur - bridged_pause_seconds)
+                    low_drive_brief = (mean_hr_val - base_used) < 28.0 and step_delta_val < 80 and net_active_s < 300
+                    low_hr_non_locomotor = (not has_imu) and mean_hr_val < 96.5 and step_delta_val < 120
+                    low_strain_low_power = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_hr_val < 103.0 and statistics.fmean(row[6] for row in active) < 0.135
+                    mean_dyn_acc = statistics.fmean(row[6] for row in active)
+                    mean_conf = statistics.fmean(confs)
+                    low_dyn_non_step = (not has_imu) and mean_dyn_acc < 0.115 and step_delta_val < 20 and mean_hr_val < 118.0
+                    low_hr_low_conf_brief = (not has_imu) and dom == SportKind.STRENGTH_TRAINING and mean_conf < 0.62 and step_delta_val < 20 and mean_hr_val < 105.0
+                    brief_household = (not has_imu) and net_active_s < 270 and (mean_hr_val - base_used) < 36.0
+                    excess_pause_non_imu = (not has_imu) and bridged_pause_seconds > 0.30 * max(1, ref_dur)
+                    confirm_u = max(refined_start, causal_confirm_u if causal_confirm_u is not None else active[0][1])
+                    if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not low_strain_low_power and not low_dyn_non_step and not low_hr_low_conf_brief and not brief_household and not excess_pause_non_imu:
+                        final_sport = dom
+                        if dom == SportKind.STRENGTH_TRAINING and (mean_hr_val - base_used) >= 35.0 and mean_hr_val >= 140.0 and spm >= 30.0 and mean_dyn_acc >= 0.16:
+                            final_sport = SportKind.MIXED_HIIT
+                        sessions.append(
+                            ContinuousWorkoutSession(
+                                start_unix=refined_start,
+                                end_unix=refined_end,
+                                sport=final_sport,
+                                confidence=round(statistics.fmean(confs), 3),
+                                provenance=prov,
+                                mean_hr_bpm=mean_hr_val,
+                                mean_dyn_accel_g=round(statistics.fmean(row[6] for row in active), 4),
+                                step_delta=step_delta_val,
+                                paused_seconds=bridged_pause_seconds,
+                                orientation_changes=sum(row[8] for row in active),
+                                spectral_consistency_cpm=(
+                                    round(statistics.median(c), 1)
+                                    if (c := [row[9] for row in active if row[9] is not None])
+                                    else None
+                                ),
+                                confirmed_unix=confirm_u,
+                                detection_latency_s=max(0, confirm_u - refined_start),
+                            )
                         )
-                    )
-                    last_emitted_end = refined_end
+                        last_emitted_end = refined_end
         active = []
         paused = []
         pending_shift = []
@@ -583,7 +634,13 @@ def detect_continuous_workouts(
 
     onset_buf: list[tuple] = []
     onset_miss = 0
+    prev_seg_id: int | None = None
     for row in windows:
+        if prev_seg_id is not None and row[11] != prev_seg_id:
+            _flush()
+            onset_buf = []
+            onset_miss = 0
+        prev_seg_id = row[11]
         kind = row[2]
         is_rest_or_unknown = kind in (SportKind.STATIONARY_REST, SportKind.UNKNOWN)
         if not active:
