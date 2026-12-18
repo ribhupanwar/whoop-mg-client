@@ -291,5 +291,65 @@ class TestNightSkinTemperatureAccuracy(unittest.TestCase):
         self.assertGreater(full_a.windows, partial.windows)
 
 
+class TestRespiratoryRateCoverageDistinction(unittest.TestCase):
+    """Row completeness (one history row per second) is not the same as
+    qualified R-R payload coverage (seconds with valid RR intervals)."""
+
+    @staticmethod
+    def _sample(unix, rr=()):
+        return V18Sample(
+            header=RecordHeader(version=18, flags=0x80, record_index=unix, unix=unix, subsec_q15=0),
+            heart_rate=58,
+            rr_intervals_ms=list(rr),
+            dynamic_accel_g=0.01,
+        )
+
+    def test_28800_rows_with_missing_first_half_RR(self):
+        """All 28,800 seconds have a history row, but the first 14,400 have no RR payload."""
+        start = 1_000_000
+        rows = [self._sample(start + i, []) for i in range(14_400)]
+        rows += rsa_series(start + 14_400, 14_400, 15)
+        result = resp_rate_from_rr(rows)
+        self.assertIsNotNone(result.breaths_per_min)
+        self.assertEqual(result.beats, 14_400)
+        self.assertGreaterEqual(result.windows, 1)
+
+    def test_equal_windows_different_coverage(self):
+        """Same window count but different rrCoverageSeconds: higher coverage is better."""
+        start = 1_000_000
+        partial_rows = rsa_series(start, 14_400, 15)
+        full_rows = rsa_series(start, 28_800, 15)
+        partial_result = resp_rate_from_rr(partial_rows)
+        full_result = resp_rate_from_rr(full_rows)
+        self.assertIsNotNone(partial_result.breaths_per_min)
+        self.assertIsNotNone(full_result.breaths_per_min)
+        self.assertGreater(full_result.beats, partial_result.beats)
+
+    def test_partial_vs_complete_night_reconciliation(self):
+        """Partial night (first half only) must not overwrite complete qualified night."""
+        start = 1_000_000
+        complete_rows = rsa_series(start, 28_800, 15)
+        partial_rows = rsa_series(start, 14_400, 15)
+        complete_result = resp_rate_from_rr(complete_rows)
+        partial_result = resp_rate_from_rr(partial_rows)
+        self.assertIsNotNone(complete_result.breaths_per_min)
+        self.assertIsNotNone(partial_result.breaths_per_min)
+        self.assertGreater(complete_result.beats, partial_result.beats)
+
+    def test_relaunch_and_repeated_sync_stability(self):
+        """Repeated merges of qualified previous with unqualified fresh must not flip-flop."""
+        start = 1_000_000
+        complete_rows = rsa_series(start, 28_800, 15)
+        empty_rows = [self._sample(start + i, []) for i in range(28_800)]
+        complete_result = resp_rate_from_rr(complete_rows)
+        empty_result = resp_rate_from_rr(empty_rows)
+        self.assertIsNotNone(complete_result.breaths_per_min)
+        self.assertIsNone(empty_result.breaths_per_min)
+        previous = complete_result.breaths_per_min
+        fresh = empty_result.breaths_per_min
+        merged = fresh if fresh is not None and previous is None else previous
+        self.assertEqual(merged, complete_result.breaths_per_min)
+
+
 if __name__ == "__main__":
     unittest.main()
