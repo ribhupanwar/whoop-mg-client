@@ -586,6 +586,30 @@ enum GymExerciseIntelligence {
         return feats
     }
 
+    /// Split `vecs` into at most `k` contiguous, evenly sized groups.
+    ///
+    /// Deriving a stride as `vecs.count / k` over-produces groups whenever the sample
+    /// count is not an exact multiple of `k` (9 samples with `k=4` yields 5 centroids),
+    /// so per-class centroid cardinality silently exceeded the `kPerClass` contract.
+    /// Partitioning into exactly `min(vecs.count, k)` groups bounds cardinality and is
+    /// identical to the previous stride whenever `vecs.count` is a multiple of `k`.
+    private static func balancedPartitions<T>(_ vecs: [T], k: Int) -> [[T]] {
+        let n = vecs.count
+        let m = min(n, max(1, k))
+        guard m > 0 else { return [] }
+        let base = n / m
+        let rem = n % m
+        var parts: [[T]] = []
+        var start = 0
+        for i in 0..<m {
+            let size = base + (i < rem ? 1 : 0)
+            if size <= 0 { continue }
+            parts.append(Array(vecs[start..<min(n, start + size)]))
+            start += size
+        }
+        return parts
+    }
+
     static func fitCanonicalMultiCentroid(
         samplesByLabel: [String: [[Double]]],
         kPerClass: Int = 4
@@ -600,16 +624,12 @@ enum GymExerciseIntelligence {
         for cls in samplesByLabel.keys.sorted() {
             guard let vecs = samplesByLabel[cls], !vecs.isEmpty else { continue }
             let zn = vecs.map { v in l2Normalize((0..<d).map { (v[$0] - mu[$0]) / sd[$0] }) }
-            let step = max(1, zn.count / max(1, kPerClass))
             var subs: [[Double]] = []
-            var idx = 0
-            while idx < zn.count {
-                let grp = Array(zn[idx..<min(zn.count, idx + step)])
+            for grp in balancedPartitions(zn, k: kPerClass) {
                 if !grp.isEmpty {
                     let meanVec = (0..<d).map { j in Stats.mean(grp.map { $0[j] }) }
                     subs.append(l2Normalize(meanVec))
                 }
-                idx += step
             }
             if !subs.isEmpty { centroids[cls] = subs }
         }
@@ -1039,15 +1059,11 @@ enum GymExerciseIntelligence {
         for cls in wBy.keys.sorted() {
             guard let ws = wBy[cls], !ws.isEmpty else { continue }
             let embs = ws.map { v in l2Normalize((0..<d).map { v[$0] - wg[$0] }) }
-            let step = max(1, embs.count / max(1, kPerClass))
             var subs: [[Double]] = []
-            var idx = 0
-            while idx < embs.count {
-                let grp = Array(embs[idx..<min(embs.count, idx + step)])
+            for grp in balancedPartitions(embs, k: kPerClass) {
                 if !grp.isEmpty {
                     subs.append(l2Normalize((0..<d).map { j in Stats.mean(grp.map { $0[j] }) }))
                 }
-                idx += step
             }
             if !subs.isEmpty { centroids[cls] = subs }
         }

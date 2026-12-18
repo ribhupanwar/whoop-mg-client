@@ -117,6 +117,30 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         spm = _provenance_step_rate_spm(rows)
         self.assertAlmostEqual(spm, 60.0, delta=1.0)
 
+    def test_onset_backscan_counts_missing_seconds_without_losing_brief_pause(self):
+        t = 10_000
+
+        def row(unix, active=False):
+            steps = min(358, max(0, unix - t) * 2)
+            return _v18(unix, hr=120 if active else 62, dyn=0.14 if active else 0.01,
+                        steps=steps, gait=1 if active else 0)
+
+        bout_and_tail = [row(u, True) for u in range(t, t + 180)] + [
+            row(u) for u in range(t + 180, t + 360)
+        ]
+        prefix = [row(u) for u in range(t - 54, t - 40)] + [row(t - 40, True)]
+        for name, prelude, start, confirmation in (
+            ("missing", prefix, t, t + 74),
+            ("quiet", prefix + [row(u) for u in range(t - 39, t)], t, t + 65),
+            ("short pause", [row(t - 5, True)] + [row(u) for u in range(t - 4, t)], t - 5, t + 69),
+        ):
+            with self.subTest(name=name):
+                result = detect_continuous_workouts(prelude + bout_and_tail)
+                self.assertEqual(len(result), 1)
+                self.assertEqual((result[0].start_unix, result[0].end_unix,
+                                  result[0].confirmed_unix, result[0].sport),
+                                 (start, t + 179, confirmation, SportKind.WALKING))
+
     def test_daily_micro_burst_rejected_and_pause_resume_preserved(self):
         # 60s daily burst surrounded by rest must yield 0 sessions
         burst = [_v18(t, hr=62, dyn=0.01) for t in range(120)] + [
@@ -461,6 +485,38 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             for t in range(420)
         ]
         self.assertEqual(detect_continuous_workouts(sed_stream, resting_hr=62.0), [])
+
+    def test_fisher_centroid_cardinality_determinism_and_parity(self):
+        # Cardinality contract: per-class centroids must be exactly min(n, k_per_class).
+        # The legacy stride (n // k) over-produced groups for ragged counts (e.g. n=9, k=4 -> 5).
+        import random
+
+        rng = random.Random(11)
+        for n in (1, 2, 3, 4, 5, 6, 7, 9, 11, 25):
+            samples = {
+                "class_a": [[rng.random() for _ in range(8)] for _ in range(n)],
+                "class_b": [[rng.random() for _ in range(8)] for _ in range(n)],
+            }
+            _, _, _, _, fisher_cents = fit_fisher_centered_multi_centroid(samples, k_per_class=4)
+            _, _, canon_cents = fit_canonical_multi_centroid(samples, k_per_class=4)
+            for cents in (fisher_cents, canon_cents):
+                self.assertEqual(sorted(cents.keys()), ["class_a", "class_b"])
+                for cls, subs in cents.items():
+                    self.assertEqual(len(subs), min(n, 4), f"n={n} cls={cls}")
+            # Determinism across repeated fits
+            again = fit_fisher_centered_multi_centroid(samples, k_per_class=4)
+            self.assertEqual(again[4], fisher_cents)
+        # Production parity: n == k_per_class must match the exact-stride grouping
+        n = 4
+        samples = {
+            "class_a": [[rng.random() for _ in range(8)] for _ in range(n)],
+            "class_b": [[rng.random() for _ in range(8)] for _ in range(n)],
+        }
+        _, _, canon_cents = fit_canonical_multi_centroid(samples, k_per_class=4)
+        for cls, subs in canon_cents.items():
+            self.assertEqual(len(subs), 4)
+            for vec in subs:
+                self.assertAlmostEqual(sum(x * x for x in vec) ** 0.5, 1.0, places=9)
 
     def test_fisher_centered_65d_fast_14s_reps_and_observed_vs_alternating_counts(self):
         # Fisher-centered centroid handles dead zero-variance axes (accel-only) & removes hubness cleanly

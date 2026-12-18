@@ -592,6 +592,9 @@ enum ContinuousActivityIntelligence {
             var cursor = iStart - 1
             let anchorS = iStart
             while cursor >= minI && (ordered[anchorS].unix - ordered[cursor].unix) <= 45 {
+                // Missing seconds are not evidence that the active bout continued.
+                gap += ordered[cursor + 1].unix - ordered[cursor].unix - 1
+                if gap > 8 { break }
                 if isActiveSec(cursor) { iStart = cursor; gap = 0 }
                 else { gap += 1; if gap > 8 { break } }
                 cursor -= 1
