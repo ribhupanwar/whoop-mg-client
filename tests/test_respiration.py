@@ -275,6 +275,21 @@ class TestNightSkinTemperatureAccuracy(unittest.TestCase):
         self.assertIsNone(celsius)
         self.assertEqual(seconds, 3_600)
 
+    def test_deterministic_immutable_replay_of_frozen_respiration(self):
+        f = 2.0 * math.pi * (16.5 / 60.0)
+        night_rows = [
+            sample(i, [int(round(1000 + 75 * math.sin(f * i)))])
+            for i in range(900)
+        ]
+        # Partial early slice vs full immutable archive replay must produce identical
+        # results when replayed deterministically and strictly more windows when full.
+        partial = resp_rate_from_rr(night_rows[:300])
+        full_a = resp_rate_from_rr(night_rows)
+        full_b = resp_rate_from_rr(list(night_rows))
+        self.assertEqual(full_a, full_b)
+        self.assertIsNotNone(full_a.breaths_per_min)
+        self.assertGreater(full_a.windows, partial.windows)
+
 
 if __name__ == "__main__":
     unittest.main()
