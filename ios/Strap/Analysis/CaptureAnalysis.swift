@@ -760,7 +760,7 @@ enum DailyAnalysis {
             // Fill rejected or invalid results; keep stronger same-night evidence
             // when only part of the raw archive was available for this pass.
             useFreshRespiratory = !qualifiedRespiratory(previous)
-                || (replacesSleep && (fresh.respiratoryWindows ?? 0) >= (previous.respiratoryWindows ?? 0))
+                || (fresh.respiratoryWindows ?? 0) > (previous.respiratoryWindows ?? 0)
         } else if qualifiedRespiratory(previous) {
             // Replacing the sleep metadata alone is not proof of complete RR coverage.
             useFreshRespiratory = false
