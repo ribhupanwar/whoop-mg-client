@@ -207,4 +207,100 @@ extension PersistenceDiagnosticsTests {
         XCTAssertNotNil(try Archive(url: diagnostic, accessMode: .read)[path])
         XCTAssertNil(try Archive(url: backup, accessMode: .read)[path])
     }
+
+    func testBandMetricsSQLiteAndSkipCountersIncludedInDiagnosticsWithoutBreakingBackup() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("DiagMetrics-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Missing strap-band-metrics-v1.sqlite must be explicitly recorded in manifest.missing.
+        let emptySkip = PersistenceDiagnostics.SkipAndAvailabilitySummary(
+            generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            anonymized: true,
+            bandMetricsDatabasePresent: false,
+            incompleteHistory: true,
+            incompleteHistoryReason: "BLE drain interrupted offline",
+            missingRawIMUStage: "no_start_requested",
+            totalDataNotifications: 42,
+            totalDataReassemblyDrops: 3,
+            rejectedByReason: ["type40_invalid": 2],
+            unavailableReasons: ["respiration": "Too few windows", "bleLink": "offline"]
+        )
+        let noMetricsZip = try PersistenceDiagnostics.write(
+            support: root,
+            documents: root,
+            preferenceSource: { .defaults(excluding: PersistenceDiagnostics.anonymizedExclusions) },
+            fullBackup: false,
+            skipSummary: emptySkip
+        )
+        defer { try? fm.removeItem(at: noMetricsZip) }
+        let noMetricsArchive = try Archive(url: noMetricsZip, accessMode: .read)
+        let noMetricsManifestData = try extractEntryData(noMetricsArchive["manifest.json"], archive: noMetricsArchive)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let noMetricsManifest = try decoder.decode(PersistenceDiagnostics.Manifest.self, from: noMetricsManifestData)
+        XCTAssertTrue(noMetricsManifest.missing.contains(BandMetricsStorage.filename))
+        XCTAssertNil(noMetricsArchive["band-metrics.sqlite"])
+        let ctxData = try extractEntryData(noMetricsArchive["diagnostics-context.json"], archive: noMetricsArchive)
+        let ctx = try decoder.decode(PersistenceDiagnostics.SkipAndAvailabilitySummary.self, from: ctxData)
+        XCTAssertFalse(ctx.bandMetricsDatabasePresent)
+        XCTAssertTrue(ctx.incompleteHistory)
+        XCTAssertEqual(ctx.rejectedByReason["type40_invalid"], 2)
+        XCTAssertEqual(ctx.totalDataReassemblyDrops, 3)
+
+        // 2. When strap-band-metrics-v1.sqlite exists, diagnostics archive snapshots it safely
+        //    while fullBackup omits diagnostics-only files so strict restore preflight succeeds.
+        try BandMetricsStorage.save(key: BandMetricsStorage.daysKey, data: Data("[]".utf8), support: root)
+        let suite = "DiagPrivacy-" + UUID().uuidString
+        let testDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { testDefaults.removePersistentDomain(forName: suite) }
+        testDefaults.set("SECRET-BAND-UUID", forKey: DeviceIdentityEvidence.preferredBandIDKey)
+        testDefaults.set("Owner Secret Strap", forKey: "strap.band.preferred.name.v1")
+        testDefaults.set("SN-999999", forKey: "strap.band.cached_serial_number")
+        let withMetricsZip = try PersistenceDiagnostics.write(
+            support: root,
+            documents: root,
+            preferenceSource: { .defaults(testDefaults, excluding: PersistenceDiagnostics.anonymizedExclusions) },
+            fullBackup: false,
+            defaults: testDefaults,
+            skipSummary: emptySkip
+        )
+        defer { try? fm.removeItem(at: withMetricsZip) }
+        let withMetricsArchive = try Archive(url: withMetricsZip, accessMode: .read)
+        XCTAssertNotNil(withMetricsArchive["band-metrics.sqlite"])
+        XCTAssertNotNil(withMetricsArchive["diagnostics-context.json"])
+        let withMetricsManifest = try decoder.decode(
+            PersistenceDiagnostics.Manifest.self,
+            from: try extractEntryData(withMetricsArchive["manifest.json"], archive: withMetricsArchive)
+        )
+        XCTAssertNil(withMetricsManifest.deviceIdentity)
+
+        let plistData = try extractEntryData(withMetricsArchive["persisted-records.plist"], archive: withMetricsArchive)
+        let plistText = String(decoding: plistData, as: UTF8.self)
+        XCTAssertFalse(plistText.contains("SECRET-BAND-UUID"))
+        XCTAssertFalse(plistText.contains("Owner Secret Strap"))
+        XCTAssertFalse(plistText.contains("SN-999999"))
+        XCTAssertTrue(PersistenceDiagnostics.anonymizedExclusions.contains("strap.band.preferred.name.v1"))
+
+        let backupZip = try PersistenceDiagnostics.write(
+            support: root,
+            documents: root,
+            preferences: [BandMetricsStorage.daysKey: Data("[]".utf8)],
+            fullBackup: true
+        )
+        defer { try? fm.removeItem(at: backupZip) }
+        let backupArchive = try Archive(url: backupZip, accessMode: .read)
+        XCTAssertNil(backupArchive["band-metrics.sqlite"])
+        XCTAssertNil(backupArchive["diagnostics-context.json"])
+        let preview = try StrapBackup.inspect(backupZip)
+        StrapBackup.discard(preview)
+    }
+
+    private func extractEntryData(_ entry: Entry?, archive: Archive) throws -> Data {
+        let entry = try XCTUnwrap(entry)
+        var data = Data()
+        _ = try archive.extract(entry) { data.append($0) }
+        return data
+    }
 }
