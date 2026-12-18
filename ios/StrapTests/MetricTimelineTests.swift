@@ -69,6 +69,7 @@ final class MetricTimelineTests: XCTestCase {
         var fresh = day(10, hrvMS: 50)
         fresh.sleepPerformancePct = 77
         fresh.respiratoryRate = 16
+        fresh.respiratoryWindows = 3
         let history = timeline([day(9), stale])
         let presentation = LatestNightDisplay(dateKey: stale.dateKey, pending: false,
             recoveryScore: 71, sleepPerformance: 77, day: fresh)
@@ -180,9 +181,11 @@ final class MetricTimelineTests: XCTestCase {
             let chart = try XCTUnwrap(publication.applying(to: timeline([day(9), stale])).last)
             XCTAssertEqual(chart.value(.hrv), snapshot.hrv)
             XCTAssertEqual(chart.value(.rhr), snapshot.rhr)
+            XCTAssertEqual(chart.value(.respiration), snapshot.respiration)
             let monitor = HealthMonitor.make(days: [fresh], session: session, calendar: calendar, dailyVitals: snapshot)
             XCTAssertEqual(monitor[.hrv].value, snapshot.hrv)
             XCTAssertEqual(monitor[.rhr].value, snapshot.rhr)
+            XCTAssertEqual(monitor[.respiration].value, snapshot.respiration)
         }
 
         let rolledOver = DailyMetricPublication.make(days: [exact], summary: summary, immediateDay: nil,
