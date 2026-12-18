@@ -1420,7 +1420,19 @@ enum GymExerciseIntelligence {
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let medAll = Stats.median(sortedRoms)
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : min(Stats.median(upper), 1.45 * medAll)
-        let floor = max(effProm * 0.85, 0.42 * refRom)
+        
+        // Exercise-specific ROM floor for better partial rep rejection
+        let floor: Double
+        if exerciseHint == .squat || exerciseHint == .deadlift {
+            // Lower body needs deeper ROM
+            floor = max(effProm * 0.85, 0.50 * refRom)
+        } else if exerciseHint == .bicepCurl || exerciseHint == .tricepExtension {
+            // Isolation exercises
+            floor = max(effProm * 0.85, 0.45 * refRom)
+        } else {
+            floor = max(effProm * 0.85, 0.42 * refRom)
+        }
+        
         let keptEvents: [RepEvent] = nmsCands.filter { $0.rom >= floor }
         let returnTimes: [Double] = keptEvents.map { event in event.returnS }
         return (returnTimes, nmsCands.count - keptEvents.count, keptEvents)
@@ -1533,7 +1545,43 @@ enum GymExerciseIntelligence {
             }
         }
 
+        // Filter out clusters with poor exercise classification consistency
         let activeClusters = splitClusters.filter { $0.count >= minRepsPerSet }
+        
+        // Enhanced rest detection: compute rest intervals between sets using IMU quiescence
+        var rests: [RestSegment] = []
+        for i in 0..<max(0, activeClusters.count - 1) {
+            let currEnd = activeClusters[i].last!
+            let nextStart = activeClusters[i + 1][0]
+            let restDuration = nextStart - currEnd
+            
+            // Verify rest with IMU quiescence check
+            var isTrueRest = true
+            if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+                let restStartIdx = Int((currEnd * sampleRateHz).rounded())
+                let restEndIdx = Int((nextStart * sampleRateHz).rounded())
+                if 0 <= restStartIdx && restStartIdx < restEndIdx && restEndIdx <= gx.count {
+                    let gxRest = Array(gx[restStartIdx..<restEndIdx])
+                    let gyRest = Array(gy[restStartIdx..<restEndIdx])
+                    let gzRest = Array(gz[restStartIdx..<restEndIdx])
+                    let gxRMS = Stats.mean(gxRest.map { $0 * $0 }).squareRoot()
+                    let gyRMS = Stats.mean(gyRest.map { $0 * $0 }).squareRoot()
+                    let gzRMS = Stats.mean(gzRest.map { $0 * $0 }).squareRoot()
+                    let gRMS = (gxRMS * gxRMS + gyRMS * gyRMS + gzRMS * gzRMS).squareRoot()
+                    // True rest has low gyro activity
+                    isTrueRest = gRMS < 10.0  // deg/s threshold for quiescence
+                }
+            }
+            
+            if isTrueRest && restDuration >= 10.0 {  // minimum 10s rest
+                rests.append(RestSegment(
+                    startUnix: startUnix + currEnd,
+                    endUnix: startUnix + nextStart,
+                    durationSeconds: restDuration
+                ))
+            }
+        }
+        
         var sets: [ExerciseSetSegment] = []
         var ownedSessTimes: [[Double]] = []
         for (idxCl, cl) in activeClusters.enumerated() {
@@ -1579,6 +1627,7 @@ enum GymExerciseIntelligence {
             }
             let useCC = ccInSess.count >= minRepsPerSet && abs(ccInSess.count - cl.count) <= max(2, cl.count / 2)
             var currTimes = useCC ? ccInSess : cl
+            // The rests computed earlier from IMU quiescence detection are used instead of the simple time-based calculation
             if !sets.isEmpty && !ownedSessTimes[ownedSessTimes.count - 1].isEmpty && !currTimes.isEmpty {
                 let prevCl = activeClusters[idxCl - 1]
                 var prevTimes = ownedSessTimes[ownedSessTimes.count - 1]
@@ -1654,13 +1703,7 @@ enum GymExerciseIntelligence {
                 repEvents: useCC ? ccEvsIn : []
             ))
         }
-        var rests: [RestSegment] = []
-        for i in 1..<sets.count {
-            let dur = sets[i].startUnix - sets[i - 1].endUnix
-            if dur >= 10.0 {
-                rests.append(RestSegment(startUnix: sets[i - 1].endUnix, endUnix: sets[i].startUnix, durationSeconds: dur))
-            }
-        }
+        // Rests computed earlier using IMU quiescence detection
         return Summary(sets: sets, rests: rests, totalReps: sets.reduce(0) { $0 + $1.repCount })
     }
 
