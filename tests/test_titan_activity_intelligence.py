@@ -1,0 +1,242 @@
+"""Regression and Python/Swift parity tests for STRAP TITAN Activity Intelligence."""
+
+import math
+import unittest
+
+from whoop.titan_activity_intelligence import (
+    EXPORT_ACTIVITY_TAXONOMY,
+    LifecycleState,
+    OrientationMode,
+    SPORT_TO_FAMILY,
+    TitanActivityFamily,
+    TitanFeatureVector,
+    TitanPrototype,
+    TitanPrototypeBundle,
+    TitanPersonalizationOverlay,
+    TitanSportSublabel,
+    TitanMultisportStateMachine,
+    TitanUnknownDiscoveryTracker,
+    calibrate_titan_classifier,
+    extract_titan_cardio_features,
+    extract_titan_gym_features,
+    fit_titan_classifier,
+    score_titan_classifier,
+)
+
+
+def _synth_imu(
+    *,
+    gx_mean: float,
+    gy_mean: float,
+    gz_mean: float,
+    amp_x: float,
+    amp_y: float,
+    amp_z: float,
+    gyro_amp: float,
+    freq_hz: float = 0.45,
+    hz: float = 50.0,
+    n: int = 200,
+    phase: float = 0.0,
+):
+    ax, ay, az, gx, gy, gz = [], [], [], [], [], []
+    for i in range(n):
+        t = i / hz
+        s = math.sin(2.0 * math.pi * freq_hz * t + phase)
+        c = math.cos(2.0 * math.pi * freq_hz * t + phase)
+        ax.append(gx_mean + amp_x * s)
+        ay.append(gy_mean + amp_y * s)
+        az.append(gz_mean + amp_z * s)
+        gx.append(gyro_amp * c)
+        gy.append(0.35 * gyro_amp * s)
+        gz.append(0.20 * gyro_amp * c)
+    return ax, ay, az, gx, gy, gz
+
+
+class TestTitanActivityIntelligence(unittest.TestCase):
+    @staticmethod
+    def _schema_fixture(x, size=1):
+        return TitanFeatureVector([x] * size, (0.0, 0.0, 1.0), size == 37,
+                                  OrientationMode.WRIST_STANDARD)
+
+    def test_calibrated_mode_abstains_on_uncalibrated_winner(self):
+        v = self._schema_fixture
+        model = TitanPrototypeBundle([0.0], [1.0], [1.0], [0.0], {
+            "A": [TitanPrototype([-1.0], [-1.0], (0.0, 0.0, 1.0))],
+            "B": [TitanPrototype([1.0], [1.0], (0.0, 0.0, 1.0))],
+        }, 0.08, 0.0, 1)
+        for n in (0, 2, 3):
+            with self.subTest(n=n):
+                rows = [("A", v(x)) for x in (-1.0, -1.1, -0.9)]
+                rows += [("B", v(x)) for x in (1.0, 1.1, 0.9)[:n]]
+                bundle = calibrate_titan_classifier(model, rows, ood_rows=[v(8.0)])
+                pred = score_titan_classifier(v(8.0), bundle)
+                self.assertEqual(pred.top_label, "B")
+                self.assertIsNone(pred.accepted_label)
+                self.assertEqual(pred.rejected_reason, "uncalibrated_class" if n < 3 else "low_similarity")
+                self.assertEqual(score_titan_classifier(v(8.0), bundle,
+                                                        use_calibrated_limits=False).accepted_label, "B")
+
+    def test_mixed_sensor_shapes_reject_in_both_orders(self):
+        v = self._schema_fixture
+        for a, b in ((29, 37), (37, 29)):
+            with self.subTest(a=a, b=b):
+                self.assertFalse(fit_titan_classifier({"A": [v(-1.0, a)], "B": [v(1.0, b)]}).prototypes)
+                fit = fit_titan_classifier({"A": [v(-1.0, a)], "B": [v(1.0, a)]})
+                pred = score_titan_classifier(v(1.0, b), fit, use_calibrated_limits=False)
+                self.assertIsNone(pred.accepted_label)
+                self.assertEqual(pred.rejected_reason, "feature_schema_mismatch")
+
+    def test_taxonomy_mapping_and_family_hierarchy(self):
+        self.assertEqual(SPORT_TO_FAMILY[TitanSportSublabel.ELLIPTICAL], TitanActivityFamily.CYCLIC_CARDIO)
+        self.assertEqual(SPORT_TO_FAMILY[TitanSportSublabel.RUNNING], TitanActivityFamily.LOCOMOTION)
+        self.assertEqual(SPORT_TO_FAMILY[TitanSportSublabel.STRENGTH_TRAINING], TitanActivityFamily.STRENGTH_TRAINING)
+        self.assertEqual(SPORT_TO_FAMILY[TitanSportSublabel.UNKNOWN], TitanActivityFamily.UNKNOWN)
+        self.assertEqual(EXPORT_ACTIVITY_TAXONOMY["spin"], TitanSportSublabel.INDOOR_CYCLING)
+        self.assertEqual(EXPORT_ACTIVITY_TAXONOMY["strength trainer"], TitanSportSublabel.STRENGTH_TRAINING)
+
+    def test_gym_feature_dimensions_and_finite_golden_contract(self):
+        ax, ay, az, gx, gy, gz = _synth_imu(
+            gx_mean=-0.94, gy_mean=0.29, gz_mean=0.10, amp_x=0.32, amp_y=0.06, amp_z=0.04, gyro_amp=26.0
+        )
+        fv6 = extract_titan_gym_features(ax, ay, az, gx, gy, gz, sample_rate_hz=50.0)
+        fv3 = extract_titan_gym_features(ax, ay, az, sample_rate_hz=50.0)
+        self.assertEqual(len(fv6.features), 37)
+        self.assertEqual(len(fv3.features), 29)
+        self.assertTrue(fv6.has_gyro)
+        self.assertFalse(fv3.has_gyro)
+        self.assertTrue(all(math.isfinite(x) for x in fv6.features))
+        self.assertTrue(all(math.isfinite(x) for x in fv3.features))
+        # Accel-only prefix matches 6-axis prefix identically when orientation mode matches
+        self.assertEqual(fv6.features[:29], fv3.features)
+        # Golden parity pins shared with Swift XCTest TitanActivityIntelligenceTests
+        for got, exp in zip(fv6.features[:4], [0.9515860434, -0.9432469746, 0.3131126491, 0.1106599016]):
+            self.assertAlmostEqual(got, exp, places=8)
+        for got, exp in zip(fv6.features[-4:], [0.9776319653, 0.9284826489, 0.3216158726, 0.1856965298]):
+            self.assertAlmostEqual(got, exp, places=8)
+
+    def test_mount_invariant_sign_and_axis_flip_invariance(self):
+        ax, ay, az, gx, gy, gz = _synth_imu(
+            gx_mean=0.82, gy_mean=-0.48, gz_mean=-0.10, amp_x=0.24, amp_y=0.22, amp_z=0.08, gyro_amp=65.0
+        )
+        fv_orig = extract_titan_gym_features(
+            ax, ay, az, gx, gy, gz, sample_rate_hz=50.0, orientation_mode=OrientationMode.MOUNT_INVARIANT
+        )
+        fv_flip = extract_titan_gym_features(
+            [-v for v in ax], [-v for v in ay], az, [-v for v in gx], [-v for v in gy], gz,
+            sample_rate_hz=50.0, orientation_mode=OrientationMode.MOUNT_INVARIANT,
+        )
+        for a, b in zip(fv_orig.features, fv_flip.features):
+            self.assertAlmostEqual(a, b, places=6)
+
+    def test_kmedoids_cardinality_strictly_bounded(self):
+        samples = []
+        for idx in range(11):
+            ax, ay, az, gx, gy, gz = _synth_imu(
+                gx_mean=-0.9 + 0.01 * idx, gy_mean=0.25, gz_mean=0.1,
+                amp_x=0.25 + 0.01 * idx, amp_y=0.05, amp_z=0.04, gyro_amp=25.0 + idx, freq_hz=0.40 + 0.01 * idx
+            )
+            samples.append(extract_titan_gym_features(ax, ay, az, gx, gy, gz, sample_rate_hz=50.0))
+        for k_cap in (1, 3, 4, 8):
+            bundle = fit_titan_classifier({"shoulder_press": samples}, k_per_class=k_cap)
+            self.assertEqual(len(bundle.prototypes["shoulder_press"]), k_cap)
+            self.assertLessEqual(len(bundle.prototypes["shoulder_press"]), k_cap)
+        bundle_small = fit_titan_classifier({"shoulder_press": samples[:3]}, k_per_class=8)
+        self.assertEqual(len(bundle_small.prototypes["shoulder_press"]), 3)
+
+    def test_gym_classification_calibration_ood_and_reversible_personalization(self):
+        specs = {
+            "shoulder_press": (-0.94, 0.29, 0.10, 0.30, 0.06, 0.04, 24.0),
+            "squat": (0.15, -0.08, 0.96, 0.08, 0.04, 0.36, 35.0),
+            "bicep_curl": (0.62, -0.43, 0.06, 0.38, 0.22, 0.12, 125.0),
+        }
+        train = {}
+        cal = []
+        for cls, (mx, my, mz, axa, aya, aza, ga) in specs.items():
+            train[cls] = []
+            for k in range(5):
+                args = _synth_imu(
+                    gx_mean=mx, gy_mean=my, gz_mean=mz,
+                    amp_x=axa * (0.9 + 0.05 * k), amp_y=aya, amp_z=aza,
+                    gyro_amp=ga * (0.9 + 0.04 * k), freq_hz=0.38 + 0.03 * k,
+                )
+                fv = extract_titan_gym_features(*args, sample_rate_hz=50.0)
+                if k < 2:
+                    cal.append((cls, fv))
+                else:
+                    train[cls].append(fv)
+                if k == 0:
+                    cal.append((cls, fv))  # >=3 cal samples per class
+
+        # OOD extreme jumping spike
+        ax_o, ay_o, az_o, gx_o, gy_o, gz_o = _synth_imu(
+            gx_mean=0.0, gy_mean=0.0, gz_mean=1.0, amp_x=2.2, amp_y=1.9, amp_z=2.4, gyro_amp=340.0, freq_hz=2.1
+        )
+        ood_fv = extract_titan_gym_features(ax_o, ay_o, az_o, gx_o, gy_o, gz_o, sample_rate_hz=50.0)
+
+        bundle = calibrate_titan_classifier(
+            fit_titan_classifier(train, k_per_class=4, dist_lambda=0.08, gamma_posture=0.45, top_k=3),
+            cal,
+            ood_rows=[ood_fv],
+        )
+        for cls, (mx, my, mz, axa, aya, aza, ga) in specs.items():
+            test_fv = extract_titan_gym_features(
+                *_synth_imu(gx_mean=mx, gy_mean=my, gz_mean=mz, amp_x=axa, amp_y=aya, amp_z=aza, gyro_amp=ga, freq_hz=0.46),
+                sample_rate_hz=50.0,
+            )
+            pred = score_titan_classifier(test_fv, bundle)
+            self.assertEqual(pred.accepted_label, cls)
+        ood_pred = score_titan_classifier(ood_fv, bundle)
+        self.assertIsNone(ood_pred.accepted_label)
+
+        overlay = TitanPersonalizationOverlay(bundle, max_per_class=2)
+        self.assertFalse(overlay.record_confirmed_example("squat", cal[0][1], user_confirmed=False))
+        self.assertEqual(overlay.total_exemplars(), 0)
+        for idx in range(4):
+            self.assertTrue(overlay.record_confirmed_example("squat", cal[1][1], user_confirmed=True))
+        self.assertEqual(overlay.total_exemplars(), 2)
+        overlay.reset_personalization()
+        self.assertEqual(overlay.total_exemplars(), 0)
+
+    def test_cardio_feature_contract_and_unknown_discovery(self):
+        ax, ay, az, gx, gy, gz = _synth_imu(
+            gx_mean=0.2, gy_mean=0.9, gz_mean=0.3, amp_x=0.12, amp_y=0.28, amp_z=0.10, gyro_amp=45.0,
+            freq_hz=1.4, hz=10.0, n=100,
+        )
+        fv = extract_titan_cardio_features(ax, ay, az, gx, gy, gz, sample_rate_hz=10.0)
+        self.assertEqual(len(fv.features), 43)
+        self.assertTrue(all(math.isfinite(v) for v in fv.features))
+
+        tracker = TitanUnknownDiscoveryTracker(similarity_threshold=0.90, max_clusters=4)
+        self.assertIsNone(tracker.observe_unknown_bout(fv, duration_s=120, seen_unix=1000))
+        c1 = tracker.observe_unknown_bout(fv, duration_s=240, seen_unix=2000)
+        c2 = tracker.observe_unknown_bout(fv, duration_s=240, seen_unix=2600)
+        self.assertIsNotNone(c1)
+        self.assertEqual(c1.cluster_id, c2.cluster_id)
+        self.assertEqual(c2.count, 2)
+
+    def test_multisport_state_machine_gap_isolation_and_alternating_transition_stability(self):
+        fsm = TitanMultisportStateMachine(confirm_active_s=60, pause_grace_s=60, max_gap_s=90, transition_confirm_s=60)
+        # 1) Alternating elliptical/rowing labels during steady active bout must NOT force premature transition splits!
+        t = 1000
+        for step_idx in range(10):
+            sp = TitanSportSublabel.ELLIPTICAL if step_idx < 4 else (
+                TitanSportSublabel.ROWING if step_idx % 2 == 0 else TitanSportSublabel.ELLIPTICAL
+            )
+            fsm.step(window_start_unix=t, window_end_unix=t + 29, active=True, sport=sp, confidence=0.90)
+            t += 30
+        # 2) Long 180s gap must split bout cleanly instead of bridging across missing telemetry
+        t += 180
+        for _ in range(4):
+            fsm.step(window_start_unix=t, window_end_unix=t + 29, active=True, sport=TitanSportSublabel.RUNNING, confidence=0.95)
+            t += 30
+        segs = fsm.finalize()
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0].sport, TitanSportSublabel.ELLIPTICAL)
+        self.assertEqual(segs[0].end_unix, 1299)
+        self.assertEqual(segs[1].sport, TitanSportSublabel.RUNNING)
+        self.assertEqual(segs[1].start_unix, 1480)
+        self.assertEqual(fsm.state, LifecycleState.ENDED_WORKOUT)
+
+
+if __name__ == "__main__":
+    unittest.main()
