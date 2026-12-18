@@ -40,7 +40,7 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         try chunks(Gen5Frame.build(valid), into: &content) // duplicate
         try chunks(Gen5Frame.build(record(22)), into: &content)
         try chunks(Gen5Frame.build(record(24)), into: &content) // opaque supported envelope
-        try chunks(Gen5Frame.build(record(23)), into: &content) // unknown envelope
+        try chunks(Gen5Frame.build(record(23)), into: &content) // unknown revision, valid envelope
         try chunks(Gen5Frame.build(record(26, index: 2, invalidSubsecond: true)), into: &content)
         var corrupt = Gen5Frame.build(record(26, index: 3))
         corrupt[corrupt.count - 1] ^= 1
@@ -59,11 +59,13 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertEqual(result.invalidEnvelopes, 1)
         XCTAssertEqual(result.unverifiedResearchMirrors, 1)
         XCTAssertGreaterThan(result.reassemblyBadFrames, 0)
-        XCTAssertEqual(result.insertedCount, 3)
+        XCTAssertEqual(result.observedByRevision[23], 1)
+        XCTAssertEqual(result.insertedByRevision[23], 1)
+        XCTAssertNil(result.structurallyDecodedByRevision[23])
+        XCTAssertEqual(result.insertedCount, 4)
         let source = RevisionEvidenceReplay.sourceKey(for: file)
         XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: source, revision: 26), 100)
-        XCTAssertNil(try db.revisionEvidenceLatest(source: source, revision: 26), "Research replay must not enter production evidence")
-        XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
+        XCTAssertNil(try db.revisionEvidenceLatest(source: source, revision: 26), "Research replay must not enter production evidence")        XCTAssertTrue(try db.samples(from: 0, through: 1000).isEmpty)
         XCTAssertNil(try db.metadata("last_history_chunk"))
         XCTAssertNil(try db.metadata("raw-replay-v1:capture.jsonl"))
 
@@ -100,8 +102,7 @@ final class RevisionEvidenceReplayTests: XCTestCase {
         XCTAssertEqual(try RevisionEvidenceReplay.replay(directory: a, database: db).unchangedFiles, 1)
         XCTAssertEqual(try RevisionEvidenceReplay.replay(directory: b, database: db).unchangedFiles, 1)
         XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: RevisionEvidenceReplay.sourceKey(for: first), revision: 26), 100)
-        XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: RevisionEvidenceReplay.sourceKey(for: second), revision: 26), 100)
-    }
+        XCTAssertEqual(try db.researchRevisionEvidenceLatest(source: RevisionEvidenceReplay.sourceKey(for: second), revision: 26), 100)    }
 
     func testSupplementalRoutesCRCArchiveAndIdempotentClosedFileIndex() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

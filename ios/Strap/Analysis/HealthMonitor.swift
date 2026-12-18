@@ -12,6 +12,7 @@ struct HealthReading {
     var nightlyTemperatureCandidate: Double? = nil
     // Research-only candidate; deliberately excluded from measured vital counts.
     var nightlyOxygenCandidate: Double? = nil
+    var nightlyOxygenBurstSummary: DayMetrics.OxygenBurstSummary? = nil
     var unavailableReason: String? = nil
     var verifiedWithinRange: Bool { status == .withinRange }
     var statusText: String {
@@ -448,9 +449,11 @@ enum HealthMonitor {
                 // Expose only the saved same-night candidate, separately from
                 // the unavailable measured value. Never classify its range.
                 let oxyBlocker = oxygenAssessment?.blocker
-                return HealthReading(vital: vital, value: nil, status: value == nil ? .unavailable : .candidate,
+                let bursts = current?.oxygenBurstSummary
+                return HealthReading(vital: vital, value: nil, status: value == nil && bursts?.displayEstimate == nil ? .unavailable : .candidate,
                                      baselineDays: values.count, reference: nil,
-                                     nightlyOxygenCandidate: value, unavailableReason: oxyBlocker)
+                                     nightlyOxygenCandidate: value, unavailableReason: oxyBlocker,
+                                     nightlyOxygenBurstSummary: bursts)
             }
             if vital == .temperature {
                 let delta = value.flatMap { reading in center.map { reading - $0 } }

@@ -278,7 +278,22 @@ struct RawByteEvidence: Equatable, Codable {
             layouts[key] = Layout(offsets: available)
         }
         layouts[key]?.observe(inner)
-    }
+/// Opt-in foreground sampling. This budget is an engineering guard, not
+/// a claim that the firmware supports continuous recording or calibrated vitals.
+enum AutomaticRawCollectionPolicy {
+    static let duration: TimeInterval = 15
+    static let minimumInterval: TimeInterval = 6 * 60 * 60
+    static let minimumBatteryPercent = 30
+    static let maximumBatteryAge: TimeInterval = 30 * 60
+
+    static func allows(now: Date, lastAttempt: Date?, eligible: Bool,
+                       batteryPercent: Int?, batteryObservedAt: Date?) -> Bool {
+        guard eligible, let batteryPercent,
+              (minimumBatteryPercent...100).contains(batteryPercent),
+              let batteryObservedAt else { return false }
+        let age = now.timeIntervalSince(batteryObservedAt)
+        guard age >= 0, age <= maximumBatteryAge else { return false }
+        return lastAttempt.map { now.timeIntervalSince($0) >= minimumInterval } ?? true    }
 }
 
 /// Passive per-layer telemetry diagnostics tracking BLE notification -> reassembly/CRC ->
@@ -614,15 +629,15 @@ struct RawPipelineDiagnostics: Equatable, Codable {
     }
 
     private var liveIMUDecoded: Int {
+        // Type 52 is historical IMU, not proof the live producer started.
+        // Preserve its lifetime archive counters and general coverage report.
         decodedByRoute["type43_imu", default: 0] + decodedByRoute["type51_raw", default: 0]
-            + decodedByRoute["type52_raw", default: 0]
     }
 
     private var liveIMUParsed: Int {
         parsedPacketTypeCounts["0x33", default: 0] + parsedPacketTypeCounts["0x34", default: 0]
             + decodedByRoute["type43_imu", default: 0]
-            + rejectedByRoute["type43_imu_malformed", default: 0]
-    }
+            + rejectedByRoute["type43_imu_malformed", default: 0]    }
 
     mutating func recordProducerSend(opcode: UInt8, sequence: UInt8) {
         if producerAttempt == nil { recordIMUStartRequested() }
@@ -642,8 +657,8 @@ struct RawPipelineDiagnostics: Equatable, Codable {
         rawIMUStartAcknowledged = attempt.startResult == 1 && attempt.enableResult == 1
     }
 
-    /// Independent of the lifetime aggregate. Prior historical V21 frames
-    /// and unrelated stop acknowledgements cannot satisfy a new attempt.
+    /// Independent of the lifetime aggregate. Historical V21/Type 52 frames
+    /// and unrelated stop acknowledgements cannot satisfy a live attempt.
     var producerDiagnosis: String {
         guard let attempt = producerAttempt else { return "not_requested" }
         if liveIMUDecoded > attempt.decodedBefore { return "live_imu_observed" }

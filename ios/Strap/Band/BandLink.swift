@@ -1583,7 +1583,22 @@ final class BandLink: NSObject, ObservableObject {
             throw CancellationError()
         }
         return urls
-    }
+
+    /// Read the committed supplemental archive off the UI/sync path.
+    /// Cancellation propagates to the bounded streaming scan. No writes,
+    /// BLE commands or changes to the published sleep/activity scores.
+    func recordedSensorEvidence(startUnix: Int, endUnix: Int) async throws -> ArchivedSensorResearch.WindowReport {
+        let databaseURL = archiveWriter.databaseURL
+        let task = Task.detached(priority: .utility) {
+            let database = try HistoryDatabase(url: databaseURL, readOnly: true)
+            return try ArchivedSensorResearch.runWindow(database: database,
+                startUnix: startUnix, endUnix: endUnix,
+                shouldContinue: { !Task.isCancelled })
+        }
+        return try await withTaskCancellationHandler(operation: {
+            try await task.value
+        }, onCancel: { task.cancel() })
+    }    }
 
     func exportActivityDecisions() async throws -> URL {
         guard let end = retainedHistoricalSamples.last?.unix else {
@@ -1604,6 +1619,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         let zone = TimeZone.current.identifier
         let revision = Bundle.main.object(forInfoDictionaryKey: "StrapBuildRevision") as? String
+        let databaseURL = archiveWriter.databaseURL
         return try await Task.detached(priority: .utility) {
             struct Report: Encodable {
                 let source = "Replay of the last 24 hours of retained V18 history with up to 15 minutes of baseline context"
@@ -1616,16 +1632,28 @@ final class BandLink: NSObject, ObservableObject {
                 let inputSamples: Int
                 let decisions: [ActivityDecision]
                 let detected: [ActivitySession]
-                let note = "Detector replay only. Existing stored activities, edits, and deletions are not modified."
+                let recordedSensorEvidence: ArchivedSensorResearch.WindowReport?
+                let note = "Detector replay only. Supplemental evidence is scoped to the report window and does not modify existing stored activities, edits, deletions, or scores."
             }
             var decisions: [ActivityDecision] = []
             let detected = ActivityDetect.detect(rows, sleepPeriods: sleep, restingHR: restingHR, maxHR: maxHR) {
                 if $0.endUnix >= start { decisions.append($0) }
             }
+            // A supplemental archive failure must not block the established
+            // activity diagnostic export. No candidate is a measured vital.
+            let sensorEvidence: ArchivedSensorResearch.WindowReport?
+            do {
+                let db = try HistoryDatabase(url: databaseURL, readOnly: true)
+                sensorEvidence = try ArchivedSensorResearch.runWindow(database: db,
+                    startUnix: start, endUnix: end + 1, shouldContinue: { !Task.isCancelled })
+            } catch {
+                sensorEvidence = nil
+            }
             let report = Report(build: revision, timezone: zone, windowStartUnix: start,
                                 firstUnix: rows.first?.unix, lastUnix: rows.last?.unix,
                                 inputSamples: rows.count, decisions: decisions,
-                                detected: detected.filter { $0.endUnix >= start })
+                                detected: detected.filter { $0.endUnix >= start },
+                                recordedSensorEvidence: sensorEvidence)
             let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("activity-diagnostics", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -4296,6 +4324,7 @@ final class BandLink: NSObject, ObservableObject {
                     skinTemperatureSource: old.skinTemperatureSource,
                     oxygenCandidatePct: old.qualifiedOxygenCandidate,
                     oxygenCandidateRecipe: old.qualifiedOxygenCandidate == nil ? nil : old.oxygenCandidateRecipe,
+                    oxygenBurstSummary: old.oxygenBurstSummary,
                     zoneCoverageStartUnix: old.zoneCoverageStartUnix,
                     zoneCoverageEndUnix: old.zoneCoverageEndUnix
                 )
@@ -5320,6 +5349,7 @@ final class BandLink: NSObject, ObservableObject {
                 "reason": reason,
                 "label": rawIMUCaptureLabel,
                 "missing_stage": pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue,
+                "live_producer_result": pendingPipelineDiagnostics.producerDiagnosis,
             ])
             let sourceForCheckpoint = rawCaptureSource
             writer.close { [weak self] url, size, modified in
@@ -5342,7 +5372,8 @@ final class BandLink: NSObject, ObservableObject {
         }
         if wasActive {
             let stage = pendingPipelineDiagnostics.diagnoseRawIMUPipeline().rawValue
-            rawIMUCaptureStatus = "Stopped (\(reason)) · stage: \(stage)"
+            let producer = pendingPipelineDiagnostics.producerDiagnosis
+            rawIMUCaptureStatus = "Stopped (\(reason)) · live producer: \(producer) · session coverage: \(stage)"
             publishPipelineDiagnostics(force: true)
         }
         reconcileIMUProducer()
@@ -8369,6 +8400,14 @@ final class BandLink: NSObject, ObservableObject {
                     packetType: type,
                     receivedAtUnix: Int(Date().timeIntervalSince1970)
                 )
+                // #525: also record decoded layout with historical timestamp context.
+                pendingPipelineDiagnostics.recordDecoded(
+                    type == BandPacket.realtimeImuStream ? "type51_raw" : "type52_raw",
+                    // Historical delivery may occur hours after collection.
+                    // Legacy layouts do not establish a measurement clock.
+                    rawIMUUnix: raw.revisionOne.map { Int($0.timestampSeconds.rounded(.down)) }
+                )
+                )
             } else {
                 pendingPipelineDiagnostics.recordRejected(
                     type == BandPacket.realtimeImuStream ? "type51_invalid" : "type52_invalid"
@@ -8812,7 +8851,13 @@ final class BandLink: NSObject, ObservableObject {
                 if cmdResult.isSuccess && rawIMUCaptureActive {
                     rawIMUCaptureStatus = "Band ACKed IMU command — awaiting actual 0x2B/0x33/0x34 frames..."
                 }
-            }
+            // #525: producer response tracking (separate from command response handling).
+            pendingPipelineDiagnostics.recordProducerResponse(cmdResult)
+            if rawIMUCaptureActive && pendingPipelineDiagnostics.rawIMUStartAcknowledged {
+                rawIMUCaptureStatus = pendingPipelineDiagnostics.producerDiagnosis == "live_imu_observed"
+                    ? "Live IMU received."
+                    : "Band ACKed both raw producer commands � awaiting actual realtime IMU (0x2B/0x33) frames..."
+            }            }
             if !cmdResult.isSuccess {
                 commandFailureCount += 1
                 if (cmdResult.commandOpcode == BandCommand.setIMUStream.rawValue ||

@@ -7,6 +7,8 @@ struct Gen5V20Record: Equatable {
         let selector: UInt8
         let range: UInt32
         let offset: Int16
+        /// Signed detector offset setting, 10 nA per raw LSB.
+        var offsetNanoamps: Int { Int(offset) * 10 }
         // Nil preserves the position of a malformed signed 20-bit container.
         let samples: [Int32?]
 
@@ -29,9 +31,17 @@ struct Gen5V20Record: Equatable {
         let detectorB: Detector
         /// Leading channel flags, not the next channel's first byte.
         let flags: UInt8
+        /// #525: reserved byte; LED drive words describe shared illumination.
+        let reserved: UInt8 = 0
 
         /// Zero emitter drive; preserve raw ambient/dark samples.
         var isDarkBlock: Bool { driveA == 0 && driveB == 0 }
+        /// The LED drive words describe the shared illumination, not the detector paths.
+        /// A zero-drive block is a dark/background reference, not an independent pulse vote.
+        var hasActiveIllumination: Bool { driveA > 0 || driveB > 0 }
+        /// Descriptor current units reported by OpenStrap; not physiological calibration.
+        var driveAMicroamps: Int { Int(driveA) * 10 }
+        var driveBMicroamps: Int { Int(driveB) * 10 }
     }
 
     static let version = 20
@@ -287,7 +297,8 @@ struct V20MultiChannelPulseEvidence: Equatable {
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
                 let samples = detector.samples.compactMap { $0 }
-                guard samples.count == Self.rate, detector.samples.count == Self.rate,
+                guard block.hasActiveIllumination,
+                      samples.count == Self.rate, detector.samples.count == Self.rate,
                       detector.saturatedSampleCount == 0, !detector.isFlatline else {
                     slots[slotIndex] = nil; continue
                 }
