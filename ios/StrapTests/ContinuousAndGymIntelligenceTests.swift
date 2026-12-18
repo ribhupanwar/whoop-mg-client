@@ -83,9 +83,21 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
                     XCTAssertEqual(subs.count, min(n, 4))
                 }
             }
-            // Determinism across repeated fits
+            // Determinism across repeated fits (tolerant: Swift Dictionary iteration
+            // order is not stable across calls, so summation order can vary by ULPs)
             let again = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samplesByLabel: samples, kPerClass: 4)
-            XCTAssertEqual(again.centroids, fisher.centroids)
+            XCTAssertEqual(again.centroids.keys.sorted(), fisher.centroids.keys.sorted())
+            for key in fisher.centroids.keys {
+                let a = again.centroids[key]!
+                let b = fisher.centroids[key]!
+                XCTAssertEqual(a.count, b.count)
+                for (va, vb) in zip(a, b) {
+                    XCTAssertEqual(va.count, vb.count)
+                    for i in 0..<va.count {
+                        XCTAssertEqual(va[i], vb[i], accuracy: 1e-9)
+                    }
+                }
+            }
         }
         // Production parity: n == kPerClass yields exactly k L2-normalized centroids per class
         let samples: [String: [[Double]]] = [
