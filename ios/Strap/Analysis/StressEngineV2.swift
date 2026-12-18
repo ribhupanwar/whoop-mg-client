@@ -178,7 +178,30 @@ enum StressEngineV2 {
     static let minLnRMSSDScale: Double = 0.15
     static let minHRScale: Double = 4.0
 
+    static func calibrationDefaultsKey(deviceID: String? = nil) -> String {
+        guard let trimmed = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return calibrationKey
+        }
+        return "\(calibrationKey).device.\(trimmed)"
+    }
+
     // MARK: - Entry point: build from historical samples
+
+    /// The archive belongs to the person, not to the currently paired strap.
+    /// Use the verified device only to admit retained live records, never to
+    /// choose a calibration namespace for shared V18 or daily aggregates.
+    static func buildPersonalArchive(
+        samples: [V18Sample], liveRecords: [LiveRRRecord] = [],
+        sleepWindows: [(start: Int, end: Int)] = [],
+        workoutWindows: [(start: Int, end: Int)] = [], priorDays: [DayMetrics] = [],
+        nowUnix: Int, calendar: Calendar = .current, liveEvidenceDeviceID: String?
+    ) -> Result {
+        build(samples: samples, liveRecords: liveEvidenceDeviceID == nil ? [] : liveRecords,
+              sleepWindows: sleepWindows, workoutWindows: workoutWindows,
+              priorDays: priorDays, nowUnix: nowUnix, calendar: calendar,
+              reuseCalibration: true, deviceID: liveEvidenceDeviceID, personalArchiveCalibration: true)
+    }
 
     /// Build a V2 stress result from a captured sample window plus live RR
     /// evidence. `sleepWindows` and `workoutWindows` are [start, end] inclusive
@@ -192,20 +215,32 @@ enum StressEngineV2 {
         priorDays: [DayMetrics] = [],
         nowUnix: Int = Int(Date().timeIntervalSince1970),
         calendar: Calendar = .current,
-        reuseCalibration: Bool = false
+        reuseCalibration: Bool = false,
+        deviceID: String? = nil,
+        personalArchiveCalibration: Bool = false
     ) -> Result {
-        let calibration = reuseCalibration ? loadCalibration() : nil
+        let calibrationDeviceID = personalArchiveCalibration ? nil : deviceID
+        let calibration = reuseCalibration ? loadCalibration(deviceID: calibrationDeviceID) : nil
         // 1. Deduplicate samples by second, preferring richer RR payloads.
         let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
-        guard !ordered.isEmpty else {
-            return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix, calibration: calibration)
-        }
-
-        // 2. Ingest live RR records into source-separated minute buckets.
+        // 2. Scope retained live evidence to the worn device recorded at receipt.
+        let deviceToken = LiveRRRecord.stressDeviceToken(deviceID)
+        let wearableHistoryMinutes = Set(ordered.lazy.filter(\.wearing).map {
+            $0.unix / scoringCadenceSeconds * scoringCadenceSeconds
+        })
         var liveByMinute: [Int: [LiveRRRecord]] = [:]
         for record in liveRecords where record.sample.unix <= nowUnix {
             let minute = record.sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
+            if let deviceToken {
+                guard record.stressEligibleDeviceToken == deviceToken, record.receivedAtUnix != nil else { continue }
+            } else {
+                // Unscoped analysis can only use legacy live beats with separate worn history.
+                guard record.stressEligibleDeviceToken == nil, wearableHistoryMinutes.contains(minute) else { continue }
+            }
             liveByMinute[minute, default: []].append(record)
+        }
+        guard !ordered.isEmpty || !liveByMinute.isEmpty else {
+            return emptyResult(reason: "no retained sensor history", nowUnix: nowUnix, calibration: calibration)
         }
 
         // 3. Build per-minute evidence from historical samples.
@@ -269,7 +304,7 @@ enum StressEngineV2 {
             rrCoverage: evidence.contains { !$0.rrIntervalsMS.isEmpty },
             motionEligibility: evidence.contains { $0.dynamicAccelG != nil },
             wristContact: evidence.contains { $0.wearing },
-            historicalSync: true,
+            historicalSync: !ordered.isEmpty,
             cachePublished: true,
             staleTimestamps: live != nil,
             liveRRConsumer: liveRecords.contains { $0.source == StressSource.type40.rawValue || $0.source == StressSource.standard2A37.rawValue },
@@ -285,7 +320,8 @@ enum StressEngineV2 {
         let savedReferenceIsValid = calibration?.reference.map { validReference($0, nowUnix: nowUnix) } == true
         if reuseCalibration, let freshReference, validReference(freshReference, nowUnix: nowUnix),
            !savedReferenceIsValid || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
-            persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays)
+            persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays,
+                               deviceID: calibrationDeviceID)
         }
 
         return Result(
@@ -303,6 +339,35 @@ enum StressEngineV2 {
         )
     }
 
+    /// Retain the newest eligible rows, not the oldest unfiltered prefix. Match
+    /// the existing scoring gates; no live record can establish a calibration.
+    static func retainedLiveRRForAnalysis(database: HistoryDatabase, samples: [V18Sample],
+                                          from start: Int, through end: Int, deviceID: String?,
+                                          limit: Int = 50_000,
+                                          shouldContinue: () -> Bool) throws -> [LiveRRRecord] {
+        guard shouldContinue() else { return [] }
+        let deviceToken = LiveRRRecord.stressDeviceToken(deviceID)
+        let wornHistoryMinutes: Set<Int> = deviceToken == nil
+            ? Set(HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= end }).values.lazy
+                .filter(\.wearing).map { $0.unix / scoringCadenceSeconds * scoringCadenceSeconds }) : []
+        return try database.newestEligibleLiveRR(from: start, through: end, limit: limit,
+                                                shouldContinue: shouldContinue) { row in
+            let sample = row.sample
+            guard sample.unix >= start, sample.unix <= end,
+                  let source = StressSource(rawValue: row.source),
+                  source == .type40 || source == .standard2A37,
+                  (35...220).contains(sample.heartRate),
+                  sample.rrIntervalsMS.contains(where: {
+                      (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains($0)
+                  }) else { return false }
+            if let deviceToken {
+                return row.stressEligibleDeviceToken == deviceToken && row.receivedAtUnix != nil
+            }
+            let minute = sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
+            return row.stressEligibleDeviceToken == nil && wornHistoryMinutes.contains(minute)
+        }
+    }
+
     /// Only reuse a real, recent personal calibration, never a default zero.
     static func validReference(_ r: QuietAwakeReference, nowUnix: Int) -> Bool {
         r.calibrationDays >= minCalibrationDays
@@ -313,19 +378,44 @@ enum StressEngineV2 {
             && r.lnRMSSDMedian.isFinite && r.lnRMSSDMAD.isFinite && r.lnRMSSDMAD >= 0
     }
 
+    /// Explicit same-person calibration for verified connection-local RR.
+    /// This path never reads or writes a device-scoped calibration key.
+    static func personalArchiveReferenceForVerifiedLive(
+        personalReference: QuietAwakeReference?, personalModelVersion: Int?,
+        nowUnix: Int, verifiedDeviceID: String
+    ) -> QuietAwakeReference? {
+        guard LiveRRRecord.stressDeviceToken(verifiedDeviceID) != nil else { return nil }
+        return referenceForLive(summaryReference: personalReference,
+            summaryModelVersion: personalModelVersion, priorDays: [],
+            nowUnix: nowUnix, deviceID: nil)
+    }
+
     /// Recover current-model normalization from genuine completed-day quiet-awake
     /// aggregates when history offload or upgrade reconciliation is still pending.
     /// The existing daily-reference builder applies the same date and value gates
     /// as the bounded history path. Never feed a model-1 reference to model-2 scoring.
+    /// A verified live device can use only its own in-memory result or its
+    /// scoped persisted calibration. Prior daily aggregates lack a device key.
+    static func referenceForVerifiedDeviceLive(summaryReference: QuietAwakeReference?,
+                                               summaryModelVersion: Int?, summaryDeviceID: String?,
+                                               nowUnix: Int, verifiedDeviceID: String) -> QuietAwakeReference? {
+        guard LiveRRRecord.stressDeviceToken(verifiedDeviceID) != nil else { return nil }
+        let sameDevice = summaryDeviceID == verifiedDeviceID
+        return referenceForLive(summaryReference: sameDevice ? summaryReference : nil,
+                                summaryModelVersion: sameDevice ? summaryModelVersion : nil,
+                                priorDays: [], nowUnix: nowUnix, deviceID: verifiedDeviceID)
+    }
+
     static func referenceForLive(summaryReference: QuietAwakeReference?,
                                  summaryModelVersion: Int?, priorDays: [DayMetrics],
                                  nowUnix: Int, calendar: Calendar = .current,
-                                 reuseCalibration: Bool = true) -> QuietAwakeReference? {
+                                 reuseCalibration: Bool = true,
+                                 deviceID: String? = nil) -> QuietAwakeReference? {
         if summaryModelVersion == modelVersion, let summaryReference,
            validReference(summaryReference, nowUnix: nowUnix) {
             return summaryReference
         }
-        if reuseCalibration, let saved = loadCalibration()?.reference,
+        if reuseCalibration, let saved = loadCalibration(deviceID: deviceID)?.reference,
            validReference(saved, nowUnix: nowUnix) {
             return saved
         }
@@ -407,11 +497,11 @@ enum StressEngineV2 {
 
             // Canonical HR: median across valid wearing seconds in this minute (not a single-second fluke).
             let validHRs = samples.filter(\.wearing).map(\.heartRate).filter { (25...230).contains($0) }.map(Double.init)
-            let hr: Int? = validHRs.isEmpty ? nil : Int(Stats.median(validHRs).rounded())
+            var hr: Int? = validHRs.isEmpty ? nil : Int(Stats.median(validHRs).rounded())
             // Canonical motion: mean genuinely measured acceleration across wearing seconds; nil = unknown.
             let validMotions = samples.filter(\.wearing).compactMap(\.dynamicAccelG).filter { $0.isFinite && $0 >= 0 }
             let motion: Double? = validMotions.isEmpty ? nil : Stats.mean(validMotions)
-            let wearing = samples.contains { $0.wearing }
+            var wearing = samples.contains { $0.wearing }
 
             // Keep sources and receipt timestamps separate. Choose one record per
             // transport/second, preserving rejected beat slots for gap-aware HRV.
@@ -446,6 +536,17 @@ enum StressEngineV2 {
                 source = chosen.source
                 selectedLive = chosen.samples
                 observedRRSeconds = chosen.samples.count
+                // For a live-only minute, the builder already required a matching
+                // worn-device token. Motion still has not been measured.
+                if samples.isEmpty {
+                    let liveHRs = chosen.samples.map(\.heartRate).filter { (35...220).contains($0) }.map(Double.init)
+                    if !liveHRs.isEmpty {
+                        wearing = true
+                        if hr == nil {
+                            hr = Int(Stats.median(liveHRs).rounded())
+                        }
+                    }
+                }
             } else if !historicalRR.isEmpty {
                 rrIntervals = historicalRR
                 source = .historical
@@ -962,20 +1063,20 @@ enum StressEngineV2 {
 
     // MARK: - Calibration persistence
 
-    private static func loadCalibration() -> CalibrationRecord? {
-        guard let data = UserDefaults.standard.data(forKey: calibrationKey),
+    private static func loadCalibration(deviceID: String? = nil) -> CalibrationRecord? {
+        guard let data = UserDefaults.standard.data(forKey: calibrationDefaultsKey(deviceID: deviceID)),
               let record = try? JSONDecoder().decode(CalibrationRecord.self, from: data) else { return nil }
         return record
     }
 
-    private static func persistCalibration(reference: QuietAwakeReference, eligibleDays: Int) {
+    private static func persistCalibration(reference: QuietAwakeReference, eligibleDays: Int, deviceID: String? = nil) {
         let record = CalibrationRecord(
             reference: reference,
             lastCalibratedUnix: Int(Date().timeIntervalSince1970),
             eligibleDays: eligibleDays
         )
         if let data = try? JSONEncoder().encode(record) {
-            UserDefaults.standard.set(data, forKey: calibrationKey)
+            UserDefaults.standard.set(data, forKey: calibrationDefaultsKey(deviceID: deviceID))
         }
     }
 }
@@ -999,27 +1100,41 @@ extension Calendar {
 /// without losing the raw archive. A model-version bump naturally isolates
 /// minutes scored under a different engine.
 enum StressStore {
+    /// Replay only explicitly personal rows, never the all-device admin view.
+    static func replayPersonalArchive(database: HistoryDatabase, from start: Int, through end: Int)
+        -> [StressEngineV2.StressMinute] {
+        (try? database.personalStressMinutes(modelVersion: StressEngineV2.modelVersion,
+                                             from: start, through: end)) ?? []
+    }
+
+    static func persistPersonalArchive(_ result: StressEngineV2.Result, to database: HistoryDatabase) throws -> Int {
+        try database.commitStressMinutes(result.minutes, modelVersion: StressEngineV2.modelVersion)
+    }
+
     /// Replay durable minutes for a model version within an inclusive range.
     static func replay(database: HistoryDatabase,
                        modelVersion: Int = StressEngineV2.modelVersion,
+                       deviceID: String? = nil,
                        from start: Int, through end: Int) -> [StressEngineV2.StressMinute] {
-        (try? database.stressMinutes(modelVersion: modelVersion, from: start, through: end)) ?? []
+        (try? database.stressMinutes(modelVersion: modelVersion, from: start, through: end, deviceID: deviceID)) ?? []
     }
 
     /// The most recent durable minute at or before `unix`, bridging live and
     /// historical views without a recompute. Nil when nothing is persisted yet.
     static func latest(database: HistoryDatabase,
                        modelVersion: Int = StressEngineV2.modelVersion,
+                       deviceID: String? = nil,
                        atOrBefore unix: Int) -> StressEngineV2.StressMinute? {
-        try? database.latestStressMinute(modelVersion: modelVersion, atOrBefore: unix)
+        try? database.latestStressMinute(modelVersion: modelVersion, atOrBefore: unix, deviceID: deviceID)
     }
 
     /// Persist freshly scored minutes idempotently. Returns the inserted count.
     @discardableResult
     static func persist(_ minutes: [StressEngineV2.StressMinute],
                         to database: HistoryDatabase,
-                        modelVersion: Int = StressEngineV2.modelVersion) -> Int {
-        (try? database.commitStressMinutes(minutes, modelVersion: modelVersion)) ?? 0
+                        modelVersion: Int = StressEngineV2.modelVersion,
+                        deviceID: String? = nil) -> Int {
+        (try? database.commitStressMinutes(minutes, modelVersion: modelVersion, deviceID: deviceID)) ?? 0
     }
 }
 

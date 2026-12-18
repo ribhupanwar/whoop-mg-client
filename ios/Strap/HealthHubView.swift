@@ -243,6 +243,7 @@ struct HealthHubView: View {
     private var stressDisplay: StressMonitorPresentation {
         StressMonitorPresentation(
             v2: store.band.stressEngineV2,
+            persistedMinutes: store.band.persistedStressMinutes,
             legacy: store.band.stress,
             legacySeries: store.band.summary?.stressSeries ?? [],
             now: Date(),

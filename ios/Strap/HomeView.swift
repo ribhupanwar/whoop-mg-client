@@ -817,6 +817,7 @@ struct HomeView: View {
         }
 
         let stress = StressMonitorPresentation(v2: store.band.stressEngineV2,
+            persistedMinutes: store.band.persistedStressMinutes,
             legacy: store.band.stress, legacySeries: store.band.summary?.stressSeries ?? [],
             now: now, provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
         let stressColor: Color

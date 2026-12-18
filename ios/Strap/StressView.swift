@@ -13,11 +13,20 @@ struct StressMonitorPresentation {
     let reason: String?
     let isProvisionalLive: Bool
 
-    init(v2: StressEngineV2.Result?, legacy: StressResult, legacySeries: [StressPoint],
+    init(v2: StressEngineV2.Result?,
+         persistedMinutes: [StressEngineV2.StressMinute] = [],
+         legacy: StressResult, legacySeries: [StressPoint],
          now: Date, calendar: Calendar = .current,
          provisionalLive: StressEngineV2.StressMinute? = nil) {
         let stamp = Int(now.timeIntervalSince1970)
-        let valid = (v2?.minutes ?? []).filter {
+        var mergedByUnix: [Int: StressEngineV2.StressMinute] = [:]
+        for minute in persistedMinutes {
+            mergedByUnix[minute.unix] = minute
+        }
+        for minute in v2?.minutes ?? [] {
+            mergedByUnix[minute.unix] = minute
+        }
+        let valid = mergedByUnix.values.filter {
             $0.method != .unavailable && $0.confidence != .none
                 && $0.index.isFinite && (0...3).contains($0.index) && $0.unix <= stamp
         }.sorted { $0.unix < $1.unix }
@@ -30,6 +39,9 @@ struct StressMonitorPresentation {
                   (0...StressEngineV2.freshnessSeconds).contains(stamp - minute.unix)
             else { return nil }
             return minute
+        } ?? valid.last.flatMap { minute -> StressEngineV2.StressMinute? in
+            guard (0...StressEngineV2.freshnessSeconds).contains(stamp - minute.unix) else { return nil }
+            return minute
         }
         let live = provisionalLive.flatMap { point -> StressEngineV2.StressMinute? in
             guard point.method != .unavailable, point.confidence == .low,
@@ -41,11 +53,20 @@ struct StressMonitorPresentation {
             fresh.map { $0.unix > point.unix } == true ? nil : point
         }
         isProvisionalLive = selectedLive != nil
+        let recentPersisted: StressEngineV2.StressMinute?
+        if today.isEmpty, fresh == nil, selectedLive == nil,
+           let lastValid = valid.last,
+           (0...86_400).contains(stamp - lastValid.unix),
+           (v2 != nil ? (v2?.reference != nil || !persistedMinutes.isEmpty) : !persistedMinutes.isEmpty) {
+            recentPersisted = lastValid
+        } else {
+            recentPersisted = nil
+        }
         // Use one engine for the entire awake presentation, not a V1 gauge
         // beside a V2 graph. A stale V2 estimate remains explicitly historical.
-        usesV2 = selectedLive != nil || fresh != nil || !today.isEmpty
+        usesV2 = selectedLive != nil || fresh != nil || !today.isEmpty || recentPersisted != nil
         if usesV2 {
-            let point = selectedLive ?? fresh ?? today.last
+            let point = selectedLive ?? fresh ?? today.last ?? recentPersisted
             series = today.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.unclampedScore) }
             index = point?.index
             isRecent = selectedLive != nil || fresh != nil
@@ -95,7 +116,9 @@ struct StressView: View {
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 30)) { context in
             let v2 = store.band.stressEngineV2
-            let display = StressMonitorPresentation(v2: v2, legacy: store.band.stress,
+            let display = StressMonitorPresentation(v2: v2,
+                persistedMinutes: store.band.persistedStressMinutes,
+                legacy: store.band.stress,
                 legacySeries: store.band.summary?.stressSeries ?? [], now: context.date,
                 provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
             Screen {
@@ -383,17 +406,27 @@ struct StressView: View {
         Panel {
             DisclosureGroup("Signal diagnostics") {
                 VStack(alignment: .leading, spacing: 8) {
-                    let result = store.band.stress
-                    let baseline = result.diagnostics?.baselineDays ?? 0
-                    Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
-                        .font(StrapTypography.body(12))
-                    Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
-                        .font(StrapTypography.body(12))
+                    let v2 = store.band.stressEngineV2
+                    if let v2Diag = v2?.diagnostics {
+                        let refDays = v2?.reference?.calibrationDays ?? v2Diag.eligibleCalibrationDays
+                        Text("V2 awake calibration: \(refDays) / \(StressEngineV2.minCalibrationDays) minimum days")
+                            .font(StrapTypography.body(12))
+                        Text("V2 scored minutes: \(v2Diag.totalMinutes - v2Diag.rejectedMinutes) · persisted: \(store.band.persistedStressMinutes.count)")
+                            .font(StrapTypography.body(12))
+                        if let reason = v2?.reason { Hint(reason) }
+                    } else {
+                        let result = store.band.stress
+                        let baseline = result.diagnostics?.baselineDays ?? 0
+                        Text("Awake baseline: \(baseline) / \(Recovery.minBaselineDays) minimum days")
+                            .font(StrapTypography.body(12))
+                        Text("Historical scored windows: \(store.band.summary?.stressSeries?.count ?? 0)")
+                            .font(StrapTypography.body(12))
+                        if let reason = result.reason { Hint(reason) }
+                    }
                     if let sync = store.band.lastHistorySyncAt {
                         Hint("Last history sync: " + sync.formatted(date: .abbreviated, time: .shortened))
                     }
                     Hint(store.band.liveRRQualityDiagnostic)
-                    if let reason = result.reason { Hint(reason) }
                     Button("Refresh band history") { store.band.retryHistorySync() }
                         .disabled(!store.band.isConnected || store.band.isAnalyzingHistory)
                 }
