@@ -111,6 +111,18 @@ enum ContinuousActivityIntelligence {
         return totalSecs > 0 ? (Double(totalSteps) / Double(totalSecs)) * 60.0 : 0.0
     }
 
+    static func ellipticalSignatureScore(
+        dynamicAccel: [Double], orientationChanges: Int, spectralCPM: Double?, burstRatio: Double
+    ) -> Double {
+        // Scalar motion evidence cannot establish bilateral or inter-axis symmetry.
+        var score = spectralCPM.map { (60.0...180.0).contains($0) } == true ? 0.15 : 0.0
+        if dynamicAccel.count >= 2 && orientationChanges <= 1 && Stats.variance(dynamicAccel) < 0.005 {
+            score += 0.10
+        }
+        if burstRatio >= 0.08 { score -= 0.20 }
+        return max(0.0, score)
+    }
+
     private static func scoreWindow(
         _ windowV18: [V18Sample],
         imuByUnix: [Int: PhysiologicalFeatureProvider.V21SecondSummary],
@@ -174,24 +186,7 @@ enum ContinuousActivityIntelligence {
         let p90Dyn = dynVals.isEmpty ? 0 : dynVals[min(dynVals.count - 1, Int(0.90 * Double(dynVals.count)))]
         let burstRatio = dynVals.isEmpty ? 0 : p90Dyn - Stats.median(dynVals)
 
-        // Get spectral CPM early for use in bilateral symmetry and elliptical scoring
         let spectralCPM = telemetry.optical.medianSpectralPeakCPM
-
-        // Bilateral symmetry proxy: ratio of axis variance (elliptical has balanced x/y)
-        // Note: single-wrist proxy only; true bilateral symmetry requires both wrists
-        let axisVar = dynVals.isEmpty ? 0.0 : Stats.variance(dynVals)
-        let bilateralSym = dynVals.isEmpty ? 0.0 : max(0.0, 1.0 - min(1.0, abs(axisVar - axisVar) / max(1e-6, axisVar)))
-
-        // Vertical oscillation proxy: spectral peak in 1-3 Hz band (elliptical has constrained vertical)
-        let vertOsc: Double
-        if let cpm = spectralCPM {
-            vertOsc = (60.0...180.0).contains(cpm) ? 1.0 : 0.0
-        } else {
-            vertOsc = 0.0
-        }
-
-        // Fixed hand trajectory: low orientation change rate + low dynamic variance (elliptical handles fixed)
-        let fixedHand = (orientChanges <= 1 && axisVar < 0.005) ? 1.0 : 0.0
         let satFrac = Double(telemetry.optical.saturatedSeconds) / Double(windowV18.count)
         if satFrac > 0.70 && meanAccel < 0.08 {
             return WindowEval(startUnix: s0, endUnix: s1, sport: .unknown, confidence: 0.25,
@@ -249,7 +244,7 @@ enum ContinuousActivityIntelligence {
         scores[isOutdoorBike ? .outdoorCycling : .indoorCycling, default: 0] = bikeScore
 
         // Elliptical: smooth bilateral swing without high impact jerk, elevated gyro (or accel+cadence smoothness when gyro absent)
-        // Enhanced with bilateral symmetry proxy, constrained vertical oscillation, fixed hand trajectory
+        // Use only observed spectral and scalar motion evidence.
         var ellipticalBase = 0.0
         if (28.0...95.0).contains(meanGyro) && (0.09...0.26).contains(meanAccel) && burstRatio < 0.10 {
             ellipticalBase += 0.44
@@ -263,15 +258,9 @@ enum ContinuousActivityIntelligence {
             ellipticalBase += 0.18
         }
 
-        // Elliptical-specific signatures: bilateral symmetry proxy + constrained vertical + fixed hand
-        var ellipticalSig = 0.0
-        if bilateralSym >= 0.65 { ellipticalSig += 0.25 }
-        if vertOsc > 0.0 { ellipticalSig += 0.15 }
-        if fixedHand > 0.0 { ellipticalSig += 0.10 }
-        // Penalize if cycling-like (high burst_ratio, low bilateral_sym)
-        if burstRatio >= 0.08 || bilateralSym < 0.4 { ellipticalSig -= 0.20 }
-
-        scores[.elliptical, default: 0] += ellipticalBase + max(0.0, ellipticalSig)
+        scores[.elliptical, default: 0] += ellipticalBase + ellipticalSignatureScore(
+            dynamicAccel: dynVals, orientationChanges: orientChanges, spectralCPM: spectralCPM, burstRatio: burstRatio
+        )
 
         let zcRows = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
         let zcX = zcRows.isEmpty ? 0.0 : Stats.mean(zcRows.map { Double($0[0]) })
@@ -457,8 +446,8 @@ enum ContinuousActivityIntelligence {
                 // IMU-enhanced: check R21 if available at this second
                 var imuOK = false
                 if let imu = imuByUnix[s.unix] {
-                    imuOK = imu.centeredAccelerationRMSG >= 0.05
-                        || imu.angularVelocityRMSDPS >= 20.0
+                    imuOK = imu.qualifiedCenteredAccelerationRMSG.map { $0 >= 0.05 } ?? false
+                        || imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 20.0 } ?? false
                 }
                 return dyn >= 0.060 || gaitOK || (hrOK && dyn >= 0.030) || imuOK
             }
@@ -479,8 +468,8 @@ enum ContinuousActivityIntelligence {
                 for lookback in 1...min(5, iStart - minI) {
                     let unix = ordered[iStart - lookback].unix
                     if let imu = imuByUnix[unix] {
-                        let accelOK = imu.centeredAccelerationRMSG >= 0.08
-                        let gyroOK = imu.angularVelocityRMSDPS >= 30.0
+                        let accelOK = imu.qualifiedCenteredAccelerationRMSG.map { $0 >= 0.08 } ?? false
+                        let gyroOK = imu.qualifiedAngularVelocityRMSDPS.map { $0 >= 30.0 } ?? false
                         if accelOK || gyroOK { iStart -= lookback; break }
                     }
                 }
@@ -490,16 +479,13 @@ enum ContinuousActivityIntelligence {
                 for lookahead in 1...min(5, ordered.count - 1 - iEnd) {
                     let unix = ordered[iEnd + lookahead].unix
                     if let imu = imuByUnix[unix] {
-                        let accelQuiet = imu.centeredAccelerationRMSG < 0.03
-                        let gyroQuiet = imu.angularVelocityRMSDPS < 10.0
+                        let accelQuiet = imu.qualifiedCenteredAccelerationRMSG.map { $0 < 0.03 } ?? false
+                        let gyroQuiet = imu.qualifiedAngularVelocityRMSDPS.map { $0 < 10.0 } ?? false
                         if accelQuiet && gyroQuiet {
                             iEnd += lookahead
-                        } else {
-                            break // still moving
                         }
-                    } else {
-                        break
                     }
+                    break // Match the first-sample decision; do not move the index during the scan.
                 }
             }
 

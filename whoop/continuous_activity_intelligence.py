@@ -121,6 +121,21 @@ def _provenance_step_rate_spm(samples: Sequence[V18Sample]) -> float:
     return (total_steps / max(1, total_secs)) * 60.0 if total_secs > 0 else 0.0
 
 
+def _elliptical_signature_score(
+    dynamic_accel: Sequence[float],
+    orientation_changes: int,
+    spectral_cpm: float | None,
+    burst_ratio: float,
+) -> float:
+    """Use observed scalar motion evidence; single-axis input cannot measure symmetry."""
+    score = 0.15 if spectral_cpm is not None and 60.0 <= spectral_cpm <= 180.0 else 0.0
+    if len(dynamic_accel) >= 2 and orientation_changes <= 1 and statistics.pvariance(dynamic_accel) < 0.005:
+        score += 0.10
+    if burst_ratio >= 0.08:
+        score -= 0.20
+    return max(0.0, score)
+
+
 def _score_window(
     window_v18: Sequence[V18Sample],
     r21_by_unix: dict[int, R21SecondSummary],
@@ -169,25 +184,6 @@ def _score_window(
 
     cpms = [s.spectral_peak_cpm for s in window_v18 if s.spectral_peak_cpm is not None and s.spectral_peak_cpm > 0]
     spectral_cpm = statistics.median(cpms) if cpms else None
-
-    # Bilateral symmetry proxy: ratio of axis variance (elliptical has balanced x/y)
-    axis_vars = []
-    for attr in ('dynamic_accel_g',):
-        vals = [getattr(s, attr) for s in window_v18 if getattr(s, attr) is not None and math.isfinite(getattr(s, attr))]
-        if vals:
-            m = statistics.fmean(vals)
-            axis_vars.append(statistics.fmean((v - m) ** 2 for v in vals))
-    bilateral_sym = 1.0 - min(1.0, abs(axis_vars[0] - (axis_vars[1] if len(axis_vars) > 1 else 0)) / max(1e-6, max(axis_vars))) if axis_vars else 0.0
-
-    # Vertical oscillation proxy: spectral peak in 1-3 Hz band (elliptical has constrained vertical)
-    vert_osc = 0.0
-    if spectral_cpm is not None:
-        vert_osc = 1.0 if 60.0 <= spectral_cpm <= 180.0 else 0.0
-
-    # Fixed hand trajectory: low orientation change rate + low gyro variance (elliptical handles fixed)
-    gyro_vals = [s.dynamic_accel_g for s in window_v18]  # proxy - gyro not in V18, use R22/gyro when available
-    gyro_var = statistics.variance(gyro_vals) if len(gyro_vals) > 1 else 0.0
-    fixed_hand = 1.0 if (orient_changes <= 1 and gyro_var < 0.005) else 0.0
 
     # Optical saturation / severe motion contamination check prevents overconfident sport guessing on bad data
     sat_frac = sum(1 for s in window_v18 if s.optical_saturated is True) / len(window_v18)
@@ -265,7 +261,7 @@ def _score_window(
     scores[SportKind.OUTDOOR_CYCLING if is_outdoor_bike else SportKind.INDOOR_CYCLING] = bike_score
 
     # Elliptical: smooth bilateral swing without high impact jerk, elevated gyro (or accel+cadence smoothness when gyro absent)
-    # Enhanced with bilateral symmetry, constrained vertical oscillation, fixed hand trajectory
+    # Use only observed spectral and scalar motion evidence.
     elliptical_base = 0.0
     if 28.0 <= mean_gyro <= 95.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10:
         elliptical_base += 0.44
@@ -276,19 +272,9 @@ def _score_window(
     if spectral_cpm is not None and 95.0 <= spectral_cpm <= 150.0 and run_frac < 0.10:
         elliptical_base += 0.18
 
-    # Elliptical-specific signatures: bilateral symmetry + constrained vertical + fixed hand
-    elliptical_sig = 0.0
-    if bilateral_sym >= 0.65:
-        elliptical_sig += 0.25
-    if vert_osc > 0.0:
-        elliptical_sig += 0.15
-    if fixed_hand > 0.0:
-        elliptical_sig += 0.10
-    # Penalize if cycling-like (high burst_ratio, low bilateral_sym)
-    if burst_ratio >= 0.08 or bilateral_sym < 0.4:
-        elliptical_sig -= 0.20
-
-    scores[SportKind.ELLIPTICAL] += elliptical_base + max(0.0, elliptical_sig)
+    scores[SportKind.ELLIPTICAL] += elliptical_base + _elliptical_signature_score(
+        dyn_vals, orient_changes, spectral_cpm, burst_ratio,
+    )
 
     # Rowing: rhythmic low-frequency stroke (~18..40 spm -> continuous cyclic gyro, or zc/spectral stroke when gyro absent)
     # Enhanced with drive/recovery duty cycle estimation from R21 IMU

@@ -1415,7 +1415,7 @@ enum GymExerciseIntelligence {
                 nmsCands.append(ev)
             }
         }
-        guard nmsCands.count > 2 else { return (nmsCands.map(\.returnS), 0, nmsCands) }
+        guard nmsCands.count > 2 else { return (nmsCands.map { $0.returnS }, 0, nmsCands) }
         let sortedRoms = nmsCands.map(\.rom).sorted()
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let medAll = Stats.median(sortedRoms)
