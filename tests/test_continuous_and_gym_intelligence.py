@@ -1169,6 +1169,68 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             + detect_continuous_workouts(sub_seg, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_seg], max_pause_s=10),
         )
 
+    def test_batch8_9_rowing_stroke_rate_elliptical_symmetry_running_and_gym_rest_quiescence(self) -> None:
+        # 1. Fixed rowing stroke rate (~30 SPM = ~1 zero-crossing/s over 30s R21 window -> 30.0 SPM, not 900.0)
+        row_v18 = [_v18(50_000 + t, hr=136, dyn=0.16, steps=2, gait=0, gx=0.8, gy=0.1, gz=0.5) for t in range(180)]
+        row_r21 = [
+            R21SecondSummary(
+                unix=50_000 + t,
+                accel_rms_g=0.22 if t % 2 == 0 else 0.12,
+                gyro_rms_dps=55.0,
+            )
+            for t in range(180)
+        ]
+        row_sessions = detect_continuous_workouts(row_v18, row_r21, resting_hr=60.0)
+        self.assertEqual(len(row_sessions), 1)
+        self.assertEqual(row_sessions[0].sport, SportKind.ROWING)
+
+        # 2. Normal running with high gyro + high steps must not trigger false unknown conflict at low HR lift
+        run_low_hr = [
+            _v18(51_000 + t, hr=70, dyn=0.32, steps=t * 3, gait=2, gx=0.2, gy=0.9, gz=0.3)
+            for t in range(150)
+        ]
+        run_r21 = [R21SecondSummary(unix=51_000 + t, accel_rms_g=0.32, gyro_rms_dps=95.0) for t in range(150)]
+        run_sessions = detect_continuous_workouts(run_low_hr, run_r21, resting_hr=62.0)
+        self.assertEqual(len(run_sessions), 1)
+        self.assertEqual(run_sessions[0].sport, SportKind.RUNNING)
+
+        # 3. Elliptical with R21 multi-plane gravity oscillation outscores fixed-grip indoor cycling fallback
+        ellip_v18 = [
+            _v18(
+                52_000 + t,
+                hr=126,
+                dyn=0.14,
+                steps=t * 2,
+                gait=0,
+                gx=0.5 * math.sin(t * 1.4),
+                gy=0.5 * math.cos(t * 1.4),
+                gz=0.7 + 0.25 * math.sin(t * 1.4),
+                spectral_bin=148,
+            )
+            for t in range(150)
+        ]
+        ellip_r21 = [R21SecondSummary(unix=52_000 + t, accel_rms_g=0.15, gyro_rms_dps=48.0) for t in range(150)]
+        ellip_sessions = detect_continuous_workouts(ellip_v18, ellip_r21, resting_hr=62.0)
+        self.assertEqual(len(ellip_sessions), 1)
+        self.assertEqual(ellip_sessions[0].sport, SportKind.ELLIPTICAL)
+
+        # 4. Gym post-sets quiescence check preserves rests without overlapping set start boundaries
+        set_ax, set_ay, set_az, set_gx, set_gy, set_gz = _synth_gym_wave(14.0, 50.0, 0.4, 0.20, 0.92, 0.20, 0.04, 0.35, 0.10, 8.0)
+        rest_quiet = _synth_gym_wave(14.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.004, 0.004, 0.004, 1.0)
+        summary = analyze_gym_session(
+            set_ax + rest_quiet[0] + set_ax,
+            set_ay + rest_quiet[1] + set_ay,
+            set_az + rest_quiet[2] + set_az,
+            set_gx + rest_quiet[3] + set_gx,
+            set_gy + rest_quiet[4] + set_gy,
+            set_gz + rest_quiet[5] + set_gz,
+            sample_rate_hz=50.0,
+        )
+        self.assertEqual(len(summary.sets), 2)
+        self.assertEqual(len(summary.rests), 1)
+        self.assertAlmostEqual(summary.rests[0].start_unix, summary.sets[0].end_unix, places=2)
+        self.assertAlmostEqual(summary.rests[0].end_unix, summary.sets[1].start_unix, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
