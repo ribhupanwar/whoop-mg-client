@@ -1075,9 +1075,9 @@ struct HealthView: View {
             let oxygenEstimate = demo ? nil : monitor[.oxygen].roundedOxygenCandidateDisplayText
             MetricTile(
                 label: "SpO₂ (unvalidated)",
-                value: oxygenEstimate ?? "—",
+                value: "—",
                 unit: nil,
-                chip: demo ? "candidate telemetry only · sample" : (oxygenEstimate != nil ? "band estimate · unverified" : spo2Chip),
+                chip: demo ? "candidate telemetry only · sample" : (oxygenEstimate.map { "band estimate \($0) · unverified" } ?? spo2Chip),
                 chipGood: false
             )
             let skinTempText = demo ? "33.4" : temperatureValue(monitor[.temperature])
