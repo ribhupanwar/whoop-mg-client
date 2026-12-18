@@ -9,6 +9,9 @@ from whoop.titan_activity_intelligence import (
     OrientationMode,
     SPORT_TO_FAMILY,
     TitanActivityFamily,
+    TitanFeatureVector,
+    TitanPrototype,
+    TitanPrototypeBundle,
     TitanPersonalizationOverlay,
     TitanSportSublabel,
     TitanMultisportStateMachine,
@@ -50,6 +53,39 @@ def _synth_imu(
 
 
 class TestTitanActivityIntelligence(unittest.TestCase):
+    @staticmethod
+    def _schema_fixture(x, size=1):
+        return TitanFeatureVector([x] * size, (0.0, 0.0, 1.0), size == 37,
+                                  OrientationMode.WRIST_STANDARD)
+
+    def test_calibrated_mode_abstains_on_uncalibrated_winner(self):
+        v = self._schema_fixture
+        model = TitanPrototypeBundle([0.0], [1.0], [1.0], [0.0], {
+            "A": [TitanPrototype([-1.0], [-1.0], (0.0, 0.0, 1.0))],
+            "B": [TitanPrototype([1.0], [1.0], (0.0, 0.0, 1.0))],
+        }, 0.08, 0.0, 1)
+        for n in (0, 2, 3):
+            with self.subTest(n=n):
+                rows = [("A", v(x)) for x in (-1.0, -1.1, -0.9)]
+                rows += [("B", v(x)) for x in (1.0, 1.1, 0.9)[:n]]
+                bundle = calibrate_titan_classifier(model, rows, ood_rows=[v(8.0)])
+                pred = score_titan_classifier(v(8.0), bundle)
+                self.assertEqual(pred.top_label, "B")
+                self.assertIsNone(pred.accepted_label)
+                self.assertEqual(pred.rejected_reason, "uncalibrated_class" if n < 3 else "low_similarity")
+                self.assertEqual(score_titan_classifier(v(8.0), bundle,
+                                                        use_calibrated_limits=False).accepted_label, "B")
+
+    def test_mixed_sensor_shapes_reject_in_both_orders(self):
+        v = self._schema_fixture
+        for a, b in ((29, 37), (37, 29)):
+            with self.subTest(a=a, b=b):
+                self.assertFalse(fit_titan_classifier({"A": [v(-1.0, a)], "B": [v(1.0, b)]}).prototypes)
+                fit = fit_titan_classifier({"A": [v(-1.0, a)], "B": [v(1.0, a)]})
+                pred = score_titan_classifier(v(1.0, b), fit, use_calibrated_limits=False)
+                self.assertIsNone(pred.accepted_label)
+                self.assertEqual(pred.rejected_reason, "feature_schema_mismatch")
+
     def test_taxonomy_mapping_and_family_hierarchy(self):
         self.assertEqual(SPORT_TO_FAMILY[TitanSportSublabel.ELLIPTICAL], TitanActivityFamily.CYCLIC_CARDIO)
         self.assertEqual(SPORT_TO_FAMILY[TitanSportSublabel.RUNNING], TitanActivityFamily.LOCOMOTION)

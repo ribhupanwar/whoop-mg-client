@@ -559,6 +559,9 @@ def fit_titan_classifier(
     if not all_fv:
         return TitanPrototypeBundle([], [], [], [], {}, dist_lambda, gamma_posture, top_k, {})
     d = len(all_fv[0].features)
+    schema = (d, all_fv[0].has_gyro, all_fv[0].orientation_mode)
+    if d == 0 or any((len(fv.features), fv.has_gyro, fv.orientation_mode) != schema for fv in all_fv):
+        return TitanPrototypeBundle([], [], [], [], {}, dist_lambda, gamma_posture, top_k, {})
     mu = [statistics.fmean(fv.features[i] for fv in all_fv) for i in range(d)]
     sd = [max(1e-6, math.sqrt(statistics.fmean((fv.features[i] - mu[i]) ** 2 for fv in all_fv))) for i in range(d)]
     z_by = {
@@ -616,8 +619,10 @@ def score_titan_classifier(
 ) -> TitanPrediction:
     """Score a sample against TITAN class prototypes (plus optional reversible personalization overlay)."""
     d = len(bundle.mu)
-    if d == 0 or not bundle.prototypes or len(sample.features) < d:
+    if d == 0 or not bundle.prototypes:
         return TitanPrediction(None, "unknown", 0.0, 0.0, 0.0, 0.0, "empty_model")
+    if len(sample.features) != d:
+        return TitanPrediction(None, "unknown", 0.0, 0.0, 0.0, 0.0, "feature_schema_mismatch")
     w = [((sample.features[i] - bundle.mu[i]) / max(1e-6, bundle.sd[i])) * bundle.fw[i] for i in range(d)]
     e = _l2_normalize([w[i] - bundle.w_global[i] for i in range(d)])
     eg = sample.posture_eg
@@ -655,7 +660,9 @@ def score_titan_classifier(
         min_sc, min_mar, max_z = fallback_min_score, fallback_min_margin, fallback_max_z_rms
 
     reason: str | None = None
-    if top_sc < min_sc:
+    if use_calibrated_limits and (lim is None or lim.n_cal < 3):
+        reason = "uncalibrated_class"
+    elif top_sc < min_sc:
         reason = "low_similarity"
     elif margin < min_mar:
         reason = "low_margin"
@@ -692,8 +699,9 @@ def calibrate_titan_classifier(
             correct[label].append((pred.score, pred.margin, pred.z_rms))
 
     ood_max_score = -10.0
-    if ood_rows:
-        ood_scores = [score_titan_classifier(fv, bundle, use_calibrated_limits=False).score for fv in ood_rows]
+    valid_ood_rows = (fv for fv in ood_rows if len(fv.features) == len(bundle.mu))
+    ood_scores = [score_titan_classifier(fv, bundle, use_calibrated_limits=False).score for fv in valid_ood_rows]
+    if ood_scores:
         ood_max_score = max(ood_scores)
 
     def _q(vals: list[float], q: float) -> float:
@@ -735,7 +743,7 @@ class TitanPersonalizationOverlay:
         if not user_confirmed or not label or label == "unknown":
             return False
         d = len(self._bundle.mu)
-        if d == 0 or len(sample.features) < d:
+        if d == 0 or len(sample.features) != d:
             return False
         w = [
             ((sample.features[i] - self._bundle.mu[i]) / max(1e-6, self._bundle.sd[i])) * self._bundle.fw[i]

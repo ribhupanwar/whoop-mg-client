@@ -2,6 +2,53 @@ import XCTest
 @testable import Strap
 
 final class TitanActivityIntelligenceTests: XCTestCase {
+    private func schemaFixture(_ x: Double, size: Int = 1) -> TitanFeatureVector {
+        TitanFeatureVector(features: Array(repeating: x, count: size), postureEg: (0, 0, 1),
+                           hasGyro: size == 37, orientationMode: .wristStandard)
+    }
+
+    func testCalibratedModeAbstainsOnUncalibratedWinner() {
+        let model = TitanPrototypeBundle(mu: [0], sd: [1], fw: [1], wGlobal: [0], prototypes: [
+            "A": [TitanPrototype(unitEmb: [-1], weightedZ: [-1], postureEg: (0, 0, 1))],
+            "B": [TitanPrototype(unitEmb: [1], weightedZ: [1], postureEg: (0, 0, 1))]
+        ], distLambda: 0.08, gammaPosture: 0, topK: 1, limits: [:])
+        for n in [0, 2, 3] {
+            let rows = [-1.0, -1.1, -0.9].map { ("A", schemaFixture($0)) }
+                + [1.0, 1.1, 0.9].prefix(n).map { ("B", schemaFixture($0)) }
+            let negative = schemaFixture(8)
+            let bundle = TitanActivityIntelligence.calibrateClassifier(
+                bundle: model, calibrationRows: rows, oodRows: [negative]
+            )
+            let pred = TitanActivityIntelligence.scoreClassifier(sample: negative, bundle: bundle)
+            XCTAssertEqual(pred.topLabel, "B")
+            XCTAssertNil(pred.acceptedLabel)
+            XCTAssertEqual(pred.rejectedReason, n < 3 ? "uncalibrated_class" : "low_similarity")
+            let forced = TitanActivityIntelligence.scoreClassifier(
+                sample: negative, bundle: bundle, useCalibratedLimits: false
+            )
+            XCTAssertEqual(forced.acceptedLabel, "B")
+        }
+    }
+
+    func testMixedSensorShapesRejectInBothOrders() {
+        for (a, b) in [(29, 37), (37, 29)] {
+            let shortOrLong = schemaFixture(-1, size: a)
+            let incompatible = schemaFixture(1, size: b)
+            let mixed = TitanActivityIntelligence.fitClassifier(
+                samplesByLabel: ["A": [shortOrLong], "B": [incompatible]]
+            )
+            XCTAssertTrue(mixed.prototypes.isEmpty)
+            let fit = TitanActivityIntelligence.fitClassifier(
+                samplesByLabel: ["A": [shortOrLong], "B": [schemaFixture(1, size: a)]]
+            )
+            let pred = TitanActivityIntelligence.scoreClassifier(
+                sample: incompatible, bundle: fit, useCalibratedLimits: false
+            )
+            XCTAssertNil(pred.acceptedLabel)
+            XCTAssertEqual(pred.rejectedReason, "feature_schema_mismatch")
+        }
+    }
+
     private func synthIMU(
         gxMean: Double, gyMean: Double, gzMean: Double,
         ampX: Double, ampY: Double, ampZ: Double, gyroAmp: Double,

@@ -638,7 +638,11 @@ enum TitanActivityIntelligence {
         var nonEmpty: [String: [TitanFeatureVector]] = [:]
         for (c, vs) in samplesByLabel where !vs.isEmpty { nonEmpty[c] = vs }
         let allFv = nonEmpty.values.flatMap { $0 }
-        guard let first = allFv.first, !first.features.isEmpty else {
+        guard let first = allFv.first, !first.features.isEmpty,
+              allFv.allSatisfy({
+                  $0.features.count == first.features.count && $0.hasGyro == first.hasGyro
+                      && $0.orientationMode == first.orientationMode
+              }) else {
             return TitanPrototypeBundle(mu: [], sd: [], fw: [], wGlobal: [], prototypes: [:],
                                         distLambda: distLambda, gammaPosture: gammaPosture, topK: topK, limits: [:])
         }
@@ -697,9 +701,13 @@ enum TitanActivityIntelligence {
         fallbackMaxZRms: Double = 1e6
     ) -> TitanPrediction {
         let d = bundle.mu.count
-        guard d > 0, !bundle.prototypes.isEmpty, sample.features.count >= d else {
+        guard d > 0, !bundle.prototypes.isEmpty else {
             return TitanPrediction(acceptedLabel: nil, topLabel: "unknown", score: 0.0, margin: 0.0,
                                    probability: 0.0, zRms: 0.0, rejectedReason: "empty_model")
+        }
+        guard sample.features.count == d else {
+            return TitanPrediction(acceptedLabel: nil, topLabel: "unknown", score: 0.0, margin: 0.0,
+                                   probability: 0.0, zRms: 0.0, rejectedReason: "feature_schema_mismatch")
         }
         let w = (0..<d).map { ((sample.features[$0] - bundle.mu[$0]) / max(1e-6, bundle.sd[$0])) * bundle.fw[$0] }
         let e = l2Normalize((0..<d).map { w[$0] - bundle.wGlobal[$0] })
@@ -739,7 +747,8 @@ enum TitanActivityIntelligence {
         }()
 
         var reason: String? = nil
-        if topSc < minSc { reason = "low_similarity" }
+        if useCalibratedLimits && (lim?.nCal ?? 0) < 3 { reason = "uncalibrated_class" }
+        else if topSc < minSc { reason = "low_similarity" }
         else if margin < minMar { reason = "low_margin" }
         else if topZ > maxZ { reason = "ood_z_radius" }
 
@@ -770,7 +779,8 @@ enum TitanActivityIntelligence {
                 correct[label]?.append((pred.score, pred.margin, pred.zRms))
             }
         }
-        let oodMaxScore = oodRows.map { scoreClassifier(sample: $0, bundle: bundle, useCalibratedLimits: false).score }.max() ?? -10.0
+        let oodMaxScore = oodRows.filter { $0.features.count == bundle.mu.count }
+            .map { scoreClassifier(sample: $0, bundle: bundle, useCalibratedLimits: false).score }.max() ?? -10.0
 
         func quant(_ vals: [Double], _ q: Double) -> Double {
             let s = vals.sorted()
@@ -807,7 +817,7 @@ final class TitanPersonalizationOverlay {
     func recordConfirmedExample(label: String, sample: TitanFeatureVector, userConfirmed: Bool) -> Bool {
         guard userConfirmed, !label.isEmpty, label != "unknown" else { return false }
         let d = bundle.mu.count
-        guard d > 0, sample.features.count >= d else { return false }
+        guard d > 0, sample.features.count == d else { return false }
         let w = (0..<d).map { ((sample.features[$0] - bundle.mu[$0]) / max(1e-6, bundle.sd[$0])) * bundle.fw[$0] }
         let ue = TitanActivityIntelligence.l2Normalize((0..<d).map { w[$0] - bundle.wGlobal[$0] })
         let proto = TitanPrototype(unitEmb: ue, weightedZ: w, postureEg: sample.postureEg)
