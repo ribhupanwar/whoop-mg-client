@@ -1,7 +1,7 @@
 # STRAP Continuous Activity Continuity Improvements (CP84–CP96 & CP105)
 
-**Date:** 2026-12-17  
-**Base Commit:** `9a36571b` (`origin/main`)  
+**Date:** 2026-12-17\
+**Base Commit:** `9a36571b` (`origin/main`)\
 **Scope:** Implementation and verification of evidence-backed CP84–CP96 continuity improvements from PR #663 (`525892b4`, `docs/research/STRAP_ACTIVITY_CONTINUITY_CP84_87_20261217.md`) plus the **CP105** post-gap window grid reset fix.
 
 ---

@@ -48,7 +48,7 @@ jobs:
       - run: python -m tools.test_research_activity_failure_funnel -v
 
   activity-temporal-full-replay:
-    if: ${{ github.event_name == 'pull_request' && github.head_ref == 'fix/activity-confirmed-sleep-boundary-20261214' }}
+    if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'fix/activity-confirmed-sleep-boundary-20261214' || github.head_ref == 'fix/xcode26-gym-typecheck-and-phase251-notes-20261217') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
