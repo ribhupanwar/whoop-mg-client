@@ -33,9 +33,63 @@ enum ContinuousActivityIntelligence {
         let spectralConsistencyCPM: Double?
         var confirmedUnix: Int? = nil
         var detectionLatencyS: Int = 0
+        var stepDelta: Int = 0
 
         var id: Int { startUnix }
         var durationS: Int { max(0, endUnix - startUnix + 1) }
+
+        init(
+            startUnix: Int,
+            endUnix: Int,
+            sport: SportKind,
+            confidence: Double,
+            provenance: FirmwareMotionTelemetry.MotionSourceProvenance,
+            meanHRBPM: Double?,
+            meanDynAccelG: Double,
+            pausedSeconds: Int,
+            orientationChanges: Int,
+            spectralConsistencyCPM: Double?,
+            confirmedUnix: Int? = nil,
+            detectionLatencyS: Int = 0,
+            stepDelta: Int = 0
+        ) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+            self.sport = sport
+            self.confidence = confidence
+            self.provenance = provenance
+            self.meanHRBPM = meanHRBPM
+            self.meanDynAccelG = meanDynAccelG
+            self.pausedSeconds = pausedSeconds
+            self.orientationChanges = orientationChanges
+            self.spectralConsistencyCPM = spectralConsistencyCPM
+            self.confirmedUnix = confirmedUnix
+            self.detectionLatencyS = detectionLatencyS
+            self.stepDelta = stepDelta
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case startUnix, endUnix, sport, confidence, provenance, meanHRBPM
+            case meanDynAccelG, pausedSeconds, orientationChanges, spectralConsistencyCPM
+            case confirmedUnix, detectionLatencyS, stepDelta
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            startUnix = try c.decode(Int.self, forKey: .startUnix)
+            endUnix = try c.decode(Int.self, forKey: .endUnix)
+            sport = try c.decode(SportKind.self, forKey: .sport)
+            confidence = try c.decode(Double.self, forKey: .confidence)
+            provenance = try c.decode(FirmwareMotionTelemetry.MotionSourceProvenance.self, forKey: .provenance)
+            meanHRBPM = try c.decodeIfPresent(Double.self, forKey: .meanHRBPM)
+            meanDynAccelG = try c.decode(Double.self, forKey: .meanDynAccelG)
+            pausedSeconds = try c.decode(Int.self, forKey: .pausedSeconds)
+            orientationChanges = try c.decode(Int.self, forKey: .orientationChanges)
+            spectralConsistencyCPM = try c.decodeIfPresent(Double.self, forKey: .spectralConsistencyCPM)
+            confirmedUnix = try c.decodeIfPresent(Int.self, forKey: .confirmedUnix)
+            detectionLatencyS = try c.decodeIfPresent(Int.self, forKey: .detectionLatencyS) ?? 0
+            stepDelta = try c.decodeIfPresent(Int.self, forKey: .stepDelta) ?? 0
+        }
     }
 
     private struct WindowEval {
@@ -708,7 +762,8 @@ enum ContinuousActivityIntelligence {
                 orientationChanges: active.reduce(0) { $0 + $1.eval.orientationChanges },
                 spectralConsistencyCPM: cpms.isEmpty ? nil : Stats.median(cpms),
                 confirmedUnix: confirmU,
-                detectionLatencyS: max(0, confirmU - refStart)
+                detectionLatencyS: max(0, confirmU - refStart),
+                stepDelta: max(0, stepDeltaVal)
             ))
             lastEmittedEnd = refEnd
         }

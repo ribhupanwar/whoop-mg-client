@@ -930,4 +930,39 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(rest.startUnix, firstSet.endUnix, accuracy: 0.02)
         XCTAssertEqual(rest.endUnix, nextSet.startUnix, accuracy: 0.02)
     }
+
+    func testContinuousSessionStepDeltaPropagatesAndLegacyJSONDefaultsToZero() throws {
+        // Legacy persisted JSON without stepDelta must still decode cleanly.
+        let legacyJSON = """
+        {
+          "startUnix": 1770000000,
+          "endUnix": 1770000300,
+          "sport": "walking",
+          "confidence": 0.91,
+          "provenance": "r21_primary_100hz",
+          "meanHRBPM": 115.0,
+          "meanDynAccelG": 0.14,
+          "pausedSeconds": 0,
+          "orientationChanges": 2
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(ContinuousActivityIntelligence.ContinuousSession.self, from: legacyJSON)
+        XCTAssertEqual(decoded.stepDelta, 0)
+
+        // Real continuous walk detection computes and propagates non-zero steps to ActivitySession.
+        let start = 1_770_100_000
+        let walkSamples = (0..<180).map { i in
+            sample(start + i, hr: 118, dyn: 0.15, steps: i * 2, gait: 1, spectralBin: 123)
+        }
+        let detected = ContinuousActivityIntelligence.detect(samples: walkSamples)
+        let first = try XCTUnwrap(detected.first)
+        XCTAssertGreaterThan(first.stepDelta, 0)
+        let projected = try XCTUnwrap(AppStore.userFacingActivitySession(from: first))
+        XCTAssertEqual(projected.steps, first.stepDelta)
+
+        // DailyStepLedger minimum reconciliation matches across Home and HealthView paths.
+        XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: 900, ledger: 1240), 1240)
+        XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: nil, ledger: 320), 320)
+        XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: 500, ledger: nil), 500)
+    }
 }

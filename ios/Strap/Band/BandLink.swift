@@ -8042,8 +8042,8 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            // The existing exact-night archive coverage proof is metric
-            // independent: reuse it without another database read.
+            // This proves timestamp rows only. mergeDay checks actual RR
+            // payload completeness separately before granting authority.
             let exactNightCoverage = daysWithCompleteOxygenCoverage.contains(day.dateKey)
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
@@ -8541,6 +8541,17 @@ final class BandLink: NSObject, ObservableObject {
                 queuePendingRevisionFrame(inner, source: revisionSource)
                 burstUniqueValidatedCount += 1
                 pendingPipelineDiagnostics.recordDecoded("v\(inner[1])")
+                return
+            }
+            if revisionIsVerified, inner[1] == 24 {
+                guard let revisionSource = activeRevisionDeviceID else {
+                    historyPersistenceStalled = true
+                    pendingPipelineDiagnostics.recordRejected("v24_source_unresolved")
+                    return
+                }
+                queuePendingRevisionFrame(inner, source: revisionSource)
+                burstUniqueValidatedCount += 1
+                pendingPipelineDiagnostics.recordDecoded("v24")
                 return
             }
             // OpenStrap: v26, v21, v20, and v22 are optical waveform, IMU, or
