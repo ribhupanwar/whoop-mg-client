@@ -1047,4 +1047,41 @@ extension ByteUtilizationRegressionTests {
         }
         wait(for: [callback], timeout: 5)
     }
+
+    func testLive0x2FRev24FrameMatchesDatabasePolicyWithoutQuarantine() throws {
+        let dir = try makeDir("Rev24")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(
+            restoreIdentifier: nil,
+            captureDirectory: captures,
+            archiveURL: dir.appendingPathComponent("history.json")
+        )
+        band.setPreferredBandIDForTesting("BAND-REV24")
+
+        var validRev24 = [UInt8](repeating: 0, count: 24)
+        validRev24[0] = 0x2F
+        validRev24[1] = 24
+        validRev24[2] = 0x80
+        writeLE32(1, into: &validRev24, offset: 3)
+        writeLE32(1_800_000_000, into: &validRev24, offset: 7)
+        XCTAssertTrue(HistoryDatabase.validateRevisionFrame(validRev24).isValid)
+
+        band.feedDataInnerForTesting(validRev24)
+        XCTAssertEqual(band.unknownRecordCountForContract, 0)
+        XCTAssertFalse(band.ingestQuarantined)
+        band.flushLivePendingRevisionsForTesting()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts[24] == 1 })
+
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: "BAND-REV24")[24], 1)
+
+        // Malformed rev-24 frame (epoch == 0) must still be rejected.
+        var badRev24 = validRev24
+        writeLE32(0, into: &badRev24, offset: 7)
+        XCTAssertFalse(HistoryDatabase.validateRevisionFrame(badRev24).isValid)
+        band.feedDataInnerForTesting(badRev24)
+        XCTAssertEqual(band.unknownRecordCountForContract, 1)
+    }
 }

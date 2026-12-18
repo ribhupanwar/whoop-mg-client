@@ -1066,23 +1066,25 @@ struct HealthView: View {
             )
             MetricTile(
                 label: "Respiratory rate",
-                value: demo ? String(format: "%.0f", SampleData.respRate)
-                             : ActivityFormat.whole(summary?.respiration.breathsPerMinute) ?? "—",
-                unit: (demo || summary?.respiration.available == true) ? "br/min" : nil,
+                value: demo ? String(format: "%.1f", SampleData.respRate)
+                             : monitor[.respiration].monitorValueText ?? "—",
+                unit: (demo || monitor[.respiration].monitorValueText != nil) ? "br/min" : nil,
                 chip: demo ? "RSA estimate · sample" : respirationChip,
                 chipGood: false
             )
+            let oxygenEstimate = demo ? nil : monitor[.oxygen].roundedOxygenCandidateDisplayText
             MetricTile(
                 label: "SpO₂ (unvalidated)",
-                value: "—",
+                value: oxygenEstimate ?? "—",
                 unit: nil,
-                chip: demo ? "candidate telemetry only · sample" : spo2Chip,
+                chip: demo ? "candidate telemetry only · sample" : (oxygenEstimate != nil ? "band estimate · unverified" : spo2Chip),
                 chipGood: false
             )
+            let skinTempText = demo ? "33.4" : temperatureValue(monitor[.temperature])
             MetricTile(
                 label: "Band skin temperature",
-                value: demo ? "33.4" : ActivityFormat.whole(summary?.skinTempMean) ?? "—",
-                unit: (demo || summary?.skinTempMean != nil) ? "°C" : nil,
+                value: skinTempText,
+                unit: (demo || skinTempText != "—") ? "°C" : nil,
                 chip: demo ? "absolute · sample" : skinChip,
                 chipGood: false
             )
@@ -1218,12 +1220,12 @@ struct HealthView: View {
     }
 
     private var stepsText: String {
-        let calendar = Calendar.current
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.dateFormat = "yyyy-MM-dd"
-        let today = formatter.string(from: Date())
-        guard let steps = store.band.days.first(where: { $0.dateKey == today })?.steps else {
+        let today = JournalStore.dayKey(for: Date())
+        let archived = store.band.days.first(where: { $0.dateKey == today })?.steps
+        guard let steps = DailyStepLedger.bestRecordedMinimum(
+            archive: archived,
+            ledger: store.band.recordedTodayFromLedger
+        ) else {
             return "—"
         }
         return steps.formatted()

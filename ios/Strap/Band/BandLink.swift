@@ -8543,6 +8543,17 @@ final class BandLink: NSObject, ObservableObject {
                 pendingPipelineDiagnostics.recordDecoded("v\(inner[1])")
                 return
             }
+            if revisionIsVerified, inner[1] == 24 {
+                guard let revisionSource = activeRevisionDeviceID else {
+                    historyPersistenceStalled = true
+                    pendingPipelineDiagnostics.recordRejected("v24_source_unresolved")
+                    return
+                }
+                queuePendingRevisionFrame(inner, source: revisionSource)
+                burstUniqueValidatedCount += 1
+                pendingPipelineDiagnostics.recordDecoded("v24")
+                return
+            }
             // OpenStrap: v26, v21, v20, and v22 are optical waveform, IMU, or
             // research telemetry records, NOT 1 Hz RR/HR biometric summaries.
             // Recognize them without inventing heartbeats or marking frames undecodable.
