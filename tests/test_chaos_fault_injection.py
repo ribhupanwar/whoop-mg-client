@@ -1170,56 +1170,40 @@ class TestUnsafeHardwareAckPrevention(TestCase):
     """Unsafe hardware acknowledgments must be prevented."""
     
     def test_ack_only_after_durable_persistence(self):
-        """ACK must only be sent after data is durably persisted."""
-        
+        """Exercise synthetic ACK ordering, not the native hardware path."""
+
         @dataclass
         class AckState:
             persisted: bool = False
             ack_sent: bool = False
             persist_error: Optional[Exception] = None
-        
-        state = AckState()
-        
-        def persist_data(data: bytes) -> bool:
-            """Simulate persistence (may fail)."""
-            try:
-                # Simulate write to SQLite with WAL
-                time.sleep(0.001)
-                state.persisted = True
-                return True
-            except Exception as e:
-                state.persist_error = e
+
+        def persist(state: AckState, *, fail: bool) -> bool:
+            if fail:
+                state.persist_error = IOError("Disk full")
                 return False
-        
-        def send_ack():
-            """Send ACK to hardware."""
+            state.persisted = True
+            return True
+
+        def send_ack(state: AckState) -> None:
+            self.assertTrue(state.persisted, "synthetic ACK before durable persistence")
             state.ack_sent = True
-        
-        # Correct sequence: persist then ack
-        data = b"history_chunk_1"
-        if persist_data(data):
-            send_ack()
-        
-        self.assertTrue(state.persisted)
-        self.assertTrue(state.ack_sent)
-        
-        # Reset for failure case
-        state2 = AckState()
-        
-        def persist_data_fail(data: bytes) -> bool:
-            state2.persist_error = IOError("Disk full")
-            return False
-        
-        if persist_data_fail(data):
-            send_ack()
-        else:
-            # ACK must NOT be sent on persistence failure
-            pass
-        
-        self.assertFalse(state2.persisted)
-        self.assertFalse(state2.ack_sent)
-        self.assertIsNotNone(state2.persist_error)
-    
+
+        def receive(state: AckState, *, fail: bool) -> None:
+            if persist(state, fail=fail):
+                send_ack(state)
+
+        success = AckState()
+        receive(success, fail=False)
+        self.assertTrue(success.persisted)
+        self.assertTrue(success.ack_sent)
+
+        failed = AckState()
+        receive(failed, fail=True)
+        self.assertFalse(failed.persisted)
+        self.assertFalse(failed.ack_sent)
+        self.assertIsNotNone(failed.persist_error)
+
     def test_nack_on_corrupted_frame(self):
         """Corrupted frame must trigger NACK, not ACK."""
         
