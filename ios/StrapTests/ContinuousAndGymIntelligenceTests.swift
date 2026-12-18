@@ -62,6 +62,15 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         return (ax, ay, az, gx, gy, gz)
     }
 
+    func testEllipticalSignatureRequiresObservedMotionEvidence() {
+        let values = Array(repeating: [0.10, 0.12], count: 15).flatMap { $0 }
+        let score = ContinuousActivityIntelligence.ellipticalSignatureScore
+        XCTAssertEqual(score(values, 0, 110, 0.01), 0.25, accuracy: 1e-12)
+        XCTAssertEqual(score([], 0, 110, 0), 0.15, accuracy: 1e-12)
+        XCTAssertEqual(score([], 0, nil, 0), 0, accuracy: 1e-12)
+        XCTAssertEqual(score(values, 0, 110, 0.08), 0.05, accuracy: 1e-12)
+    }
+
     func testProvenanceIsolatedStepRateIgnoresOverrideReset() {
         var rows: [V18Sample] = (0..<10).map { sample($0, steps: 500 + $0, swOverride: 0) }
         rows.append(contentsOf: (0..<10).map { sample(10 + $0, steps: 5 + $0, swOverride: 0x10) })
@@ -714,6 +723,32 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             let bRes = ContinuousActivityIntelligence.detect(samples: bRows, imuByUnix: mkIMU(bRows, switchAt: 180))
             XCTAssertEqual(bRes.count, 2)
             if bRes.count == 2 { XCTAssertLessThan(bRes[0].endUnix, bRes[1].startUnix) }
+        }
+    }
+
+    func testR21BoundaryUsesFifthElapsedSecondWithoutCrossingGap() {
+        let start = 100_000
+        let active = (0..<120).map { sample(start + $0, hr: 110, dyn: 0.10, spectralBin: 123) }
+        func imuRow(_ unix: Int, quiet: Bool) -> PhysiologicalFeatureProvider.V21SecondSummary {
+            PhysiologicalFeatureProvider.V21SecondSummary(
+                unix: unix,
+                centeredAccelerationRMSG: quiet ? 0.01 : 0.10,
+                angularVelocityRMSDPS: quiet ? 2.0 : 20.0,
+                magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                accelSampleCount: 100, gyroSampleCount: 100,
+                gyroRailSampleCount: 0, accelRailSampleCount: 0
+            )
+        }
+        let activeIMU = Dictionary(uniqueKeysWithValues: active.map { ($0.unix, imuRow($0.unix, quiet: false)) })
+        for (gap, expectedEnd) in [(0, 124), (50, 119), (300, 119)] {
+            let quiet = (120..<125).map { sample(start + gap + $0, spectralBin: 123) }
+            let fifthUnix = start + gap + 124
+            var imu = activeIMU
+            imu[fifthUnix] = imuRow(fifthUnix, quiet: true)
+            let workouts = ContinuousActivityIntelligence.detect(samples: active + quiet, imuByUnix: imu)
+            XCTAssertEqual(workouts.map(\.startUnix), [start], "gap=\(gap)")
+            XCTAssertEqual(workouts.map(\.endUnix), [start + expectedEnd], "gap=\(gap)")
         }
     }
 

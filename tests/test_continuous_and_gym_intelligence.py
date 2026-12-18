@@ -9,7 +9,9 @@ from whoop.continuous_activity_intelligence import (
     MotionSourceProvenance,
     R21SecondSummary,
     SportKind,
+    _elliptical_signature_score,
     _provenance_step_rate_spm,
+    _score_window,
     detect_continuous_workouts,
 )
 from whoop.gym_exercise_intelligence import (
@@ -95,6 +97,17 @@ def _synth_gym_wave(seconds: float, hz: float, rep_hz: float, gx_dc: float, gy_d
 
 
 class TestContinuousAndGymIntelligence(unittest.TestCase):
+    def test_elliptical_signature_requires_observed_motion_evidence(self):
+        case = [0.10, 0.12] * 15
+        self.assertAlmostEqual(_elliptical_signature_score(case, 0, 110, 0.01), 0.25)
+        self.assertAlmostEqual(_elliptical_signature_score([], 0, 110, 0.0), 0.15)
+        self.assertEqual(_elliptical_signature_score([], 0, None, 0.0), 0.0)
+        self.assertAlmostEqual(_elliptical_signature_score(case, 0, 110, 0.08), 0.05)
+        for values in ([None] * 30, [None, 0.10, 0.12] * 10):
+            rows = [_v18(i, dyn=value) for i, value in enumerate(values)]
+            result = _score_window(rows, {}, {}, 62.0)
+            self.assertTrue(math.isfinite(result[1]))
+
     def test_step_provenance_switch_does_not_fabricate_step_rate(self):
         rows = [
             _v18(t, steps=500 + t, sw_override=0) for t in range(10)
@@ -1096,6 +1109,16 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(len(tie_a), 1)
         self.assertEqual(tie_a, tie_b)
         self.assertEqual(tie_a[0].sport, SportKind.INDOOR_CYCLING)
+
+    def test_r21_boundary_uses_fifth_elapsed_second_without_crossing_gap(self) -> None:
+        start = 100_000
+        active = [_v18(start + i, hr=110, dyn=0.10, steps=0, gait=0, spectral_bin=123) for i in range(120)]
+        imu = [R21SecondSummary(row.unix, 0.10, 20.0) for row in active]
+        for gap, expected_end in ((0, 124), (50, 119), (300, 119)):
+            quiet = [_v18(start + gap + i, hr=62, dyn=0.01, steps=0, gait=0, spectral_bin=123) for i in range(120, 125)]
+            quiet_imu = R21SecondSummary(quiet[-1].unix, 0.01, 2.0)
+            workouts = detect_continuous_workouts(active + quiet, imu + [quiet_imu])
+            self.assertEqual([(w.start_unix - start, w.end_unix - start) for w in workouts], [(0, expected_end)])
 
     def test_cp105_post_gap_grid_reset_all_offsets_durations_and_consecutive_gaps(self) -> None:
         def _row(t: int, hr: int = 110, dyn: float = 0.10) -> V18Sample:
