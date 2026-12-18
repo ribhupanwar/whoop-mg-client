@@ -879,9 +879,21 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         // 3. Gym post-sets rest quiescence matches finalized set boundaries cleanly
         let squat = synthGymWave(seconds: 14.0, hz: 50.0, repHz: 0.4, gxDC: 0.20, gyDC: 0.92, gzDC: 0.20, axAmp: 0.04, ayAmp: 0.35, azAmp: 0.10, gyroAmpDPS: 8.0)
         let quiet = synthGymWave(seconds: 14.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.004, ayAmp: 0.004, azAmp: 0.004, gyroAmpDPS: 1.0)
+        func workoutAxis(_ active: [Double], _ rest: [Double]) -> [Double] {
+            var axis = active
+            axis.append(contentsOf: rest)
+            axis.append(contentsOf: active)
+            return axis
+        }
+        let ax = workoutAxis(squat.ax, quiet.ax)
+        let ay = workoutAxis(squat.ay, quiet.ay)
+        let az = workoutAxis(squat.az, quiet.az)
+        let gx = workoutAxis(squat.gx, quiet.gx)
+        let gy = workoutAxis(squat.gy, quiet.gy)
+        let gz = workoutAxis(squat.gz, quiet.gz)
         let summary = GymExerciseIntelligence.analyzeGymSession(
-            ax: squat.ax + quiet.ax + squat.ax, ay: squat.ay + quiet.ay + squat.ay, az: squat.az + quiet.az + squat.az,
-            gxDPS: squat.gx + quiet.gx + squat.gx, gyDPS: squat.gy + quiet.gy + squat.gy, gzDPS: squat.gz + quiet.gz + squat.gz,
+            ax: ax, ay: ay, az: az,
+            gxDPS: gx, gyDPS: gy, gzDPS: gz,
             sampleRateHz: 50.0
         )
         XCTAssertEqual(summary.sets.count, 2)
