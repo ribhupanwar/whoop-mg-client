@@ -68,6 +68,59 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         )
     }
 
+    func testGymR21RunsKeepPacketTimesAndBreakAtGapsAndWarmup() {
+        let base: UInt32 = 1_796_000_000
+        func frame(_ sec: UInt32, _ seq: UInt32) -> [UInt8] {
+            var bytes = makeV21Frame(unix: base + sec, seq: seq)
+            writeLE16(8_192, into: &bytes, offset: 11)
+            return bytes
+        }
+        let first = frame(0, 10)
+        var transportCopy = first
+        transportCopy[0] = 0x2B
+        var warmup = frame(2, 12)
+        writeLE16(0, into: &warmup, offset: 622)
+        var conflict = frame(6, 16)
+        conflict[20] ^= 1
+        let frames = [frame(7, 17), first, transportCopy, frame(1, 11), warmup,
+                      frame(5, 15), frame(6, 16), conflict]
+        var counts: [Int] = []
+        var starts: [Double] = []
+        var spans: [Range<Int64>] = []
+        PhysiologicalFeatureProvider.forEachGymR21Window(frames) {
+            counts.append($0.blocks.count)
+            starts.append($0.startUnix - Double(base))
+            spans.append($0.coverage)
+        }
+        XCTAssertEqual(counts, [2, 1, 1])
+        XCTAssertEqual(starts, [0.25, 5.25, 7.25])
+        let covered = PhysiologicalFeatureProvider.coalescedGymCoverage(spans)
+        XCTAssertEqual(covered.count, 3, "Missing packet time is not observed rest")
+    }
+
+    func testGymR21BoundedOverlapDoesNotHideConflictAtWindowEdge() {
+        let base: UInt32 = 1_796_000_000
+        let frames: [[UInt8]] = (0..<600).map {
+            makeV21Frame(unix: base + UInt32($0), seq: UInt32($0))
+        }
+        var baseline: [Int] = []
+        PhysiologicalFeatureProvider.forEachGymR21Window(frames) { baseline.append($0.blocks.count) }
+        XCTAssertEqual(baseline, [300, 300, 120])
+
+        var disputed = frames[299]
+        disputed[20] ^= 1
+        var counts: [Int] = []
+        var spans: [Range<Int64>] = []
+        // Place the conflicting copy far from the first occurrence in input order.
+        PhysiologicalFeatureProvider.forEachGymR21Window([disputed] + Array(frames.reversed())) {
+            counts.append($0.blocks.count)
+            spans.append($0.coverage)
+        }
+        XCTAssertEqual(counts, [299, 300])
+        XCTAssertEqual(PhysiologicalFeatureProvider.coalescedGymCoverage(spans).count, 2)
+        XCTAssertEqual(spans[1].lowerBound - spans[0].upperBound, 32_768)
+    }
+
     // MARK: - Phase 2: Full-night V21 IMU Persistence & Hydration
 
     func testV21IMUSummariesPersistAtomicallyAndHydrateBeyond300FrameTail() throws {
