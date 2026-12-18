@@ -639,6 +639,13 @@ enum DailyAnalysis {
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
             // Persist value, evidence count and rejection reason for the same canonical night.
             let respiratory = longest.map { _ in Respiration.estimate(primaryRows) }
+            // Metric-specific R-R coverage: unique seconds carrying a valid R-R payload,
+            // matching Respiration's beat bounds rather than merely timestamp row presence.
+            let rrCoverageSeconds = Set(primaryRows.filter { row in
+                !row.rrIntervalsMS.isEmpty
+                    && row.rrIntervalsMS.count <= 4
+                    && row.rrIntervalsMS.allSatisfy { (320...1800).contains($0) }
+            }.map(\.unix)).count
             let temperature = NightTemperature.measure(primaryRows, session: longest)
             let oxygenCandidate = longest?.isComplete == true
                 ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
@@ -693,6 +700,7 @@ enum DailyAnalysis {
                     restingHRWindowSeconds: resting == nil ? nil : 300,
                     respiratoryWindows: respiratory?.windows,
                     respiratoryReason: respiratory?.reason,
+                    rrCoverageSeconds: rrCoverageSeconds,
                     skinTemperatureC: temperature.celsius,
                     skinTemperatureSeconds: temperature.seconds,
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
@@ -754,13 +762,23 @@ enum DailyAnalysis {
             // Changed sleep bounds require new evidence, never another night's rate.
             useFreshRespiratory = replacesSleep
         } else if respiratoryCoverageIsComplete {
-            // A committed full-night recomputation is authoritative, including rejection.
-            useFreshRespiratory = true
+            // A committed full-night recomputation is authoritative, including rejection,
+            // unless fresh explicitly proves zero R-R payload coverage on a row-complete archive.
+            if fresh.qualifiedRespiratoryRate != nil {
+                useFreshRespiratory = true
+            } else if fresh.rrCoverageSeconds == 0 && qualifiedRespiratory(previous) {
+                useFreshRespiratory = false
+            } else {
+                useFreshRespiratory = true
+            }
         } else if qualifiedRespiratory(fresh) {
             // Fill rejected or invalid results; keep stronger same-night evidence
             // when only part of the raw archive was available for this pass.
+            let freshWindows = fresh.respiratoryWindows ?? 0
+            let prevWindows = previous.respiratoryWindows ?? 0
             useFreshRespiratory = !qualifiedRespiratory(previous)
-                || (fresh.respiratoryWindows ?? 0) > (previous.respiratoryWindows ?? 0)
+                || freshWindows > prevWindows
+                || (freshWindows == prevWindows && (fresh.rrCoverageSeconds ?? 0) > (previous.rrCoverageSeconds ?? 0))
         } else if qualifiedRespiratory(previous) {
             // Replacing the sleep metadata alone is not proof of complete RR coverage.
             useFreshRespiratory = false
@@ -869,6 +887,7 @@ enum DailyAnalysis {
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
                 respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
                 respiratoryReason: useFreshRespiratory ? fresh.respiratoryReason : previous.respiratoryReason,
+                rrCoverageSeconds: useFreshRespiratory ? fresh.rrCoverageSeconds : previous.rrCoverageSeconds,
                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,

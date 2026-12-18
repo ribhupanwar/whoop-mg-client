@@ -424,12 +424,22 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     /// Exact-night estimator explanation when respiratory rate is unavailable.
     /// Optional for legacy snapshots.
     var respiratoryReason: String? = nil
+    /// Unique seconds within the canonical night carrying a valid R-R payload.
+    /// Optional on legacy persisted snapshots (`nil` = unmeasured); distinct from row completeness.
+    var rrCoverageSeconds: Int? = nil
 
     var qualifiedRespiratoryRate: Double? {
         guard respiratoryReason == nil, (respiratoryWindows ?? 0) > 0,
               let respiratoryRate, respiratoryRate.isFinite,
               (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains(respiratoryRate) else { return nil }
         return respiratoryRate
+    }
+
+    /// True when valid R-R payload coverage spans the canonical night.
+    /// Separate from row-level archive completeness.
+    var rrCoverageComplete: Bool {
+        guard let start = sleepStartUnix, let end = sleepEndUnix, end > start else { return false }
+        return (rrCoverageSeconds ?? 0) >= (end - start)
     }
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
@@ -466,6 +476,7 @@ struct DayMetrics: Identifiable, Equatable, Codable {
             restingHRWindowSeconds: restingHRWindowSeconds,
             respiratoryWindows: respiratoryWindows,
             respiratoryReason: respiratoryReason,
+            rrCoverageSeconds: rrCoverageSeconds,
             skinTemperatureC: skinTemperatureC,
             skinTemperatureSeconds: skinTemperatureSeconds,
             skinTemperatureSource: skinTemperatureSource,
