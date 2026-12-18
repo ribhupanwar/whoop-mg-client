@@ -8042,19 +8042,14 @@ final class BandLink: NSObject, ObservableObject {
                 previousIsEdited: isPrevEdited,
                 upgradeReconcile: upgradeReconcile
             )
-            // Require both timestamp row coverage and substantial R-R payload coverage (>=75%,
-            // accounting for sub-60 bpm sinus beats that naturally skip ~10% of 1 Hz ticks).
+            // This proves timestamp rows only. mergeDay checks actual RR
+            // payload completeness separately before granting authority.
             let exactNightCoverage = daysWithCompleteOxygenCoverage.contains(day.dateKey)
-            let rrNightComplete: Bool = {
-                guard let cov = day.rrCoverageSeconds else { return true }
-                guard let start = day.sleepStartUnix, let end = day.sleepEndUnix, end > start else { return false }
-                return cov * 4 >= (end - start) * 3
-            }()
             map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
                 oxygenCoverageIsComplete: exactNightCoverage,
                 temperatureCoverageIsComplete: exactNightCoverage,
-                respiratoryCoverageIsComplete: exactNightCoverage && rrNightComplete,
+                respiratoryCoverageIsComplete: exactNightCoverage,
                 canonicalStrainIsAuthoritative: canonicalStrainDays.contains(day.dateKey))
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }

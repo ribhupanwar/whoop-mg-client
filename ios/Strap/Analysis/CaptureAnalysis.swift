@@ -761,24 +761,29 @@ enum DailyAnalysis {
         if !sameSession {
             // Changed sleep bounds require new evidence, never another night's rate.
             useFreshRespiratory = replacesSleep
+        } else if respiratoryCoverageIsComplete && fresh.rrCoverageComplete {
+            // Both the timestamp rows and the underlying RR payload span the
+            // exact saved night. An estimator rejection can now be authoritative.
+            useFreshRespiratory = true
         } else if respiratoryCoverageIsComplete {
-            // A committed full-night recomputation is authoritative, including rejection,
-            // unless fresh explicitly proves zero R-R payload coverage on a row-complete archive.
-            if fresh.qualifiedRespiratoryRate != nil {
-                useFreshRespiratory = true
-            } else if fresh.rrCoverageSeconds == 0 && qualifiedRespiratory(previous) {
-                useFreshRespiratory = false
-            } else {
-                useFreshRespiratory = true
-            }
+            // Timestamp rows alone do not establish complete RR evidence.
+            useFreshRespiratory = !qualifiedRespiratory(previous)
         } else if qualifiedRespiratory(fresh) {
-            // Fill rejected or invalid results; keep stronger same-night evidence
-            // when only part of the raw archive was available for this pass.
             let freshWindows = fresh.respiratoryWindows ?? 0
             let prevWindows = previous.respiratoryWindows ?? 0
-            useFreshRespiratory = !qualifiedRespiratory(previous)
-                || freshWindows > prevWindows
-                || (freshWindows == prevWindows && (fresh.rrCoverageSeconds ?? 0) > (previous.rrCoverageSeconds ?? 0))
+            let strongerEvidence: Bool
+            switch (fresh.rrCoverageSeconds, previous.rrCoverageSeconds) {
+            case let (freshSeconds?, previousSeconds?):
+                strongerEvidence = freshSeconds >= previousSeconds
+                    && (freshWindows > prevWindows
+                        || (freshWindows == prevWindows && freshSeconds > previousSeconds))
+            case (nil, _?):
+                strongerEvidence = false
+            default:
+                // A legacy saved row has no measured RR coverage to compare.
+                strongerEvidence = freshWindows > prevWindows
+            }
+            useFreshRespiratory = !qualifiedRespiratory(previous) || strongerEvidence
         } else if qualifiedRespiratory(previous) {
             // Replacing the sleep metadata alone is not proof of complete RR coverage.
             useFreshRespiratory = false

@@ -135,10 +135,14 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         let weaker = try day(night, rpm: 17.2, windows: 3)
         let kept = DailyAnalysis.mergeDay(previous: saved, fresh: weaker, replacesSleep: true)
         XCTAssertEqual(kept.respiratoryRate, 18.6)
-        let authoritative = DailyAnalysis.mergeDay(previous: saved, fresh: weaker,
+        var fullWeak = weaker
+        fullWeak.rrCoverageSeconds = night.endUnix - night.startUnix
+        let authoritative = DailyAnalysis.mergeDay(previous: saved, fresh: fullWeak,
             replacesSleep: true, respiratoryCoverageIsComplete: true)
         XCTAssertEqual(authoritative.respiratoryRate, 17.2)
-        let completeRejection = DailyAnalysis.mergeDay(previous: saved, fresh: rejected,
+        var fullRejection = rejected
+        fullRejection.rrCoverageSeconds = night.endUnix - night.startUnix
+        let completeRejection = DailyAnalysis.mergeDay(previous: saved, fresh: fullRejection,
             replacesSleep: true, respiratoryCoverageIsComplete: true)
         XCTAssertNil(completeRejection.respiratoryRate)
         XCTAssertEqual(completeRejection.respiratoryReason, rejected.respiratoryReason)
@@ -323,7 +327,9 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
             respiratoryCoverageIsComplete: false)
         XCTAssertEqual(upgraded.respiratoryRate, 18.5)
         XCTAssertEqual(upgraded.respiratoryWindows, 15)
-        let authoritative = DailyAnalysis.mergeDay(previous: settled, fresh: incompleteEqual, replacesSleep: true,
+        var fullEqual = incompleteEqual
+        fullEqual.rrCoverageSeconds = night.endUnix - night.startUnix
+        let authoritative = DailyAnalysis.mergeDay(previous: settled, fresh: fullEqual, replacesSleep: true,
             respiratoryCoverageIsComplete: true)
         XCTAssertEqual(authoritative.respiratoryRate, 19.2)
 
@@ -350,6 +356,36 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
             immediateDay: settled, reconciling: false, archiveRevision: 3, recovery: 75, sleepPerformance: 85,
             now: wakeDate)
         XCTAssertEqual(settledPub.byDate[key]?.respiration, 16.9)
+    }
+
+    func testRowCompleteArchiveWithEightyPercentRRDoesNotOverwriteQualifiedRate() throws {
+        let night = session()
+        let saved = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        let rejected = try day(night, reason: "No qualifying RR windows",
+                               rpm: nil, windows: 0, rrCoverageSeconds: 23_040)
+        let qualifiedButPartial = try day(night, rpm: 19.2, windows: 241, rrCoverageSeconds: 23_040)
+        let missingEvidence = try day(night, rpm: 19.2, windows: 241)
+        for fresh in [rejected, qualifiedButPartial, missingEvidence] {
+            for rowComplete in [false, true] {
+                for replacesSleep in [false, true] {
+                    let merged = DailyAnalysis.mergeDay(previous: saved, fresh: fresh,
+                        replacesSleep: replacesSleep, respiratoryCoverageIsComplete: rowComplete)
+                    XCTAssertEqual(merged.respiratoryRate, 15.0)
+                    XCTAssertEqual(merged.respiratoryWindows, 240)
+                    XCTAssertEqual(merged.rrCoverageSeconds, 28_800)
+                    XCTAssertNil(merged.respiratoryReason)
+                }
+            }
+        }
+        let corrected = try day(night, reason: "Corrected bounds lack usable RR",
+                                rpm: nil, windows: 0, rrCoverageSeconds: 23_040, offset: 60)
+        let replaced = DailyAnalysis.mergeDay(previous: saved, fresh: corrected,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(replaced.sleepStartUnix, corrected.sleepStartUnix)
+        XCTAssertNil(replaced.respiratoryRate)
+        XCTAssertEqual(replaced.respiratoryWindows, 0)
+        XCTAssertEqual(replaced.rrCoverageSeconds, 23_040)
+        XCTAssertEqual(replaced.respiratoryReason, corrected.respiratoryReason)
     }
 
     func testFullRowCoverageWithoutRRCoverageDoesNotOverwriteQualifiedRate() throws {
@@ -426,6 +462,8 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         let night = session()
         let full = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
         XCTAssertTrue(full.rrCoverageComplete)
+        let missingLastSecond = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_799)
+        XCTAssertFalse(missingLastSecond.rrCoverageComplete)
         let partial = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 14_400)
         XCTAssertFalse(partial.rrCoverageComplete)
         let empty = try day(night, rpm: 15.0, windows: 0, rrCoverageSeconds: 0)

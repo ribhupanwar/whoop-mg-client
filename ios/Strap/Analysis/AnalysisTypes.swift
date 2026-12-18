@@ -438,8 +438,10 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     /// True when valid R-R payload coverage spans the canonical night.
     /// Separate from row-level archive completeness.
     var rrCoverageComplete: Bool {
-        guard let start = sleepStartUnix, let end = sleepEndUnix, end > start else { return false }
-        return (rrCoverageSeconds ?? 0) >= (end - start)
+        guard let start = sleepStartUnix, let end = sleepEndUnix, end >= start,
+              let rrCoverageSeconds else { return false }
+        // DayMetrics stores the final second inclusively.
+        return rrCoverageSeconds == end - start + 1
     }
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
