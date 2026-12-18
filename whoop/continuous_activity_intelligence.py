@@ -121,6 +121,21 @@ def _provenance_step_rate_spm(samples: Sequence[V18Sample]) -> float:
     return (total_steps / max(1, total_secs)) * 60.0 if total_secs > 0 else 0.0
 
 
+def _elliptical_signature_score(
+    dynamic_accel: Sequence[float],
+    orientation_changes: int,
+    spectral_cpm: float | None,
+    burst_ratio: float,
+) -> float:
+    """Use observed scalar motion evidence; single-axis input cannot measure symmetry."""
+    score = 0.15 if spectral_cpm is not None and 60.0 <= spectral_cpm <= 180.0 else 0.0
+    if len(dynamic_accel) >= 2 and orientation_changes <= 1 and statistics.pvariance(dynamic_accel) < 0.005:
+        score += 0.10
+    if burst_ratio >= 0.08:
+        score -= 0.20
+    return max(0.0, score)
+
+
 def _score_window(
     window_v18: Sequence[V18Sample],
     r21_by_unix: dict[int, R21SecondSummary],
@@ -191,6 +206,29 @@ def _score_window(
     if hr_lift < 10.0 and burst_ratio > 0.35 and orient_changes == 0 and step_spm < 5.0 and mean_gyro < 10.0:
         return SportKind.UNKNOWN, 0.30, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
 
+    # Enhanced unknown rejection: reject windows with conflicting sport signatures
+    # Compute signature consistency score
+    sig_conflicts = 0
+    if run_frac >= 0.2 and walk_frac >= 0.2:
+        sig_conflicts += 1
+    if mean_gyro >= 30.0 and step_spm >= 80.0:  # high gyro + high steps = ambiguous
+        sig_conflicts += 1
+    if burst_ratio >= 0.15 and step_spm < 15.0 and mean_gyro < 10.0:  # bursty but no gyro/steps
+        sig_conflicts += 1
+    if spectral_cpm is not None:
+        if spectral_cpm < 30.0 and step_spm >= 100.0:  # low spectral but high steps
+            sig_conflicts += 1
+        if spectral_cpm > 120.0 and mean_gyro < 15.0 and step_spm < 20.0:  # high spectral but no motion
+            sig_conflicts += 1
+
+    if sig_conflicts >= 2 and hr_lift < 15.0:
+        return SportKind.UNKNOWN, 0.25, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
+    # Reject low-information windows (insufficient sensor diversity)
+    has_imu = prov != MotionSourceProvenance.V18_ONLY
+    if not has_imu and hr_lift < 20.0 and step_spm < 30.0 and mean_accel < 0.08:
+        return SportKind.UNKNOWN, 0.20, prov, mean_hr, mean_accel, orient_changes, spectral_cpm
+
     scores: dict[SportKind, float] = {k: 0.0 for k in SportKind}
 
     # Walking (requires real HR lift or corroborated gait+steps)
@@ -223,39 +261,97 @@ def _score_window(
     scores[SportKind.OUTDOOR_CYCLING if is_outdoor_bike else SportKind.INDOOR_CYCLING] = bike_score
 
     # Elliptical: smooth bilateral swing without high impact jerk, elevated gyro (or accel+cadence smoothness when gyro absent)
+    # Use only observed spectral and scalar motion evidence.
+    elliptical_base = 0.0
     if 28.0 <= mean_gyro <= 95.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10:
-        scores[SportKind.ELLIPTICAL] += 0.44
+        elliptical_base += 0.44
     elif mean_gyro == 0.0 and 0.09 <= mean_accel <= 0.26 and burst_ratio < 0.10 and 85.0 <= step_spm <= 145.0 and walk_frac < 0.40 and run_frac < 0.10:
-        scores[SportKind.ELLIPTICAL] += 0.24
+        elliptical_base += 0.24
     if 85.0 <= step_spm <= 145.0 and run_frac < 0.10 and walk_frac < 0.40:
-        scores[SportKind.ELLIPTICAL] += 0.36
+        elliptical_base += 0.36
     if spectral_cpm is not None and 95.0 <= spectral_cpm <= 150.0 and run_frac < 0.10:
-        scores[SportKind.ELLIPTICAL] += 0.18
+        elliptical_base += 0.18
+
+    scores[SportKind.ELLIPTICAL] += elliptical_base + _elliptical_signature_score(
+        dyn_vals, orient_changes, spectral_cpm, burst_ratio,
+    )
 
     # Rowing: rhythmic low-frequency stroke (~18..40 spm -> continuous cyclic gyro, or zc/spectral stroke when gyro absent)
+    # Enhanced with drive/recovery duty cycle estimation from R21 IMU
+    rowing_base = 0.0
     if step_spm < 12.0 and mean_gyro >= 42.0 and 0.09 <= mean_accel <= 0.32 and burst_ratio < 0.08:
-        scores[SportKind.ROWING] += 0.48
+        rowing_base += 0.48
     elif mean_gyro == 0.0 and step_spm < 12.0 and 0.09 <= mean_accel <= 0.32 and burst_ratio < 0.08 and orient_changes <= 2 and (zc_x > zc_z or (spectral_cpm is not None and 18.0 <= spectral_cpm <= 46.0)):
-        scores[SportKind.ROWING] += 0.36
+        rowing_base += 0.36
     if orient_changes <= 2 and burst_ratio < 0.08 and (zc_x > zc_z or (spectral_cpm is not None and 18.0 <= spectral_cpm <= 46.0)):
-        scores[SportKind.ROWING] += 0.38
+        rowing_base += 0.38
     if hr_lift >= 18.0 and step_spm < 12.0 and burst_ratio < 0.08:
-        scores[SportKind.ROWING] += 0.16
+        rowing_base += 0.16
+
+    # Rowing-specific: drive/recovery phase detection from acceleration profile
+    rowing_sig = 0.0
+    if r21_rows:
+        # Estimate stroke rate from accel zero-crossings (drive phase = high accel, recovery = low accel)
+        accel_series = [r.accel_rms_g for r in r21_rows]
+        if len(accel_series) >= 20:
+            # Zero-crossing rate on detrended accel gives stroke frequency
+            mean_a = statistics.fmean(accel_series)
+            detrended = [a - mean_a for a in accel_series]
+            zc = sum(1 for i in range(1, len(detrended)) if detrended[i-1] * detrended[i] <= 0)
+            stroke_rate_cpm = (zc / 2.0) * (60.0 / len(accel_series)) * len(window_v18)  # scale to per-minute
+            if 18.0 <= stroke_rate_cpm <= 40.0:
+                rowing_sig += 0.30
+            # Drive/recovery asymmetry: drive has higher accel than recovery
+            pos_peaks = [a for a in detrended if a > 0.5 * max(detrended)] if detrended else []
+            neg_peaks = [a for a in detrended if a < 0.5 * min(detrended)] if detrended else []
+            if pos_peaks and neg_peaks:
+                drive_recovery_ratio = statistics.fmean(pos_peaks) / max(1e-6, abs(statistics.fmean(neg_peaks)))
+                if 1.5 <= drive_recovery_ratio <= 5.0:  # drive > recovery
+                    rowing_sig += 0.20
+
+    scores[SportKind.ROWING] += rowing_base + rowing_sig
 
     # Strength training / vigorous mixed other movement: intermittent bursts, orient shifts, or sustained vigorous accel/HR
+    # Enhanced with IMU-only strength onset: impulsive crest-factor + sparse chaotic bursts + gravity posture stability
     non_smooth = orient_changes >= 1 or burst_ratio >= 0.06
+    strength_base = 0.0
     if (step_spm < 42.0 and (
         (mean_accel >= 0.11 and (hr_lift >= 8.0 or orient_changes >= 2 or burst_ratio >= 0.08))
         or (mean_accel >= 0.062 and hr_lift >= 11.0 and (non_smooth or p90_dyn >= 0.075))
         or (mean_gyro >= 18.0 and (orient_changes >= 2 or burst_ratio >= 0.08))
     )) or (step_spm < 68.0 and walk_frac < 0.45 and mean_accel >= 0.14 and non_smooth and hr_lift >= 7.0):
-        scores[SportKind.STRENGTH_TRAINING] += 0.56
+        strength_base += 0.56
     if mean_gyro >= 18.0 and step_spm < 35.0 and walk_frac < 0.25 and (orient_changes >= 1 or burst_ratio >= 0.08):
-        scores[SportKind.STRENGTH_TRAINING] += 0.28
+        strength_base += 0.28
     if p90_dyn >= 0.070 and hr_lift >= 10.0 and step_spm < 68.0 and walk_frac < 0.45:
-        scores[SportKind.STRENGTH_TRAINING] += 0.22
+        strength_base += 0.22
     if mean_accel >= 0.062 and hr_lift >= 22.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
-        scores[SportKind.STRENGTH_TRAINING] += 0.24
+        strength_base += 0.24
+
+    # Strength-specific IMU onset signatures (works even without HR elevation)
+    strength_sig = 0.0
+    if r21_rows:
+        # Crest factor: impulsive bursts have high peak/RMS ratio
+        accel_series = [r.accel_rms_g for r in r21_rows]
+        if len(accel_series) >= 10:
+            rms = math.sqrt(statistics.fmean(a * a for a in accel_series))
+            peak = max(accel_series)
+            crest = peak / max(1e-6, rms)
+            if crest >= 2.5:  # impulsive
+                strength_sig += 0.20
+            # Sparse chaotic bursts: high kurtosis (heavy tails)
+            mean_a = statistics.fmean(accel_series)
+            centered = [a - mean_a for a in accel_series]
+            m4 = statistics.fmean(c ** 4 for c in centered)
+            m2 = statistics.fmean(c ** 2 for c in centered)
+            kurt = m4 / max(1e-12, m2 * m2) - 3.0
+            if kurt >= 1.5:  # leptokurtic = sparse bursts
+                strength_sig += 0.15
+            # Gravity posture stability: low orientation variance during bursts
+            if orient_changes <= 2 and mean_accel >= 0.08:
+                strength_sig += 0.10
+
+    scores[SportKind.STRENGTH_TRAINING] += strength_base + strength_sig
 
     # High-intensity mixed conditioning / HIIT (only activates at >=140 bpm + >=35 bpm HR lift to preserve strength margin)
     if hr_lift >= 35.0 and mean_hr >= 140.0 and mean_accel >= 0.18 and burst_ratio >= 0.08 and orient_changes >= 2 and run_frac < 0.20:
@@ -358,12 +454,21 @@ def detect_continuous_workouts(
         i_start = max(min_i, pos_map.get(raw_start, 0))
         i_end = pos_map.get(raw_end, len(ordered) - 1)
 
+        # Use R21 IMU for precise boundaries when available
+        has_r21_start = raw_start in r21_map
+        has_r21_end = raw_end in r21_map
+
         def _is_active_sec(idx_s: int) -> bool:
             s = ordered[idx_s]
             dyn = s.dynamic_accel_g if (s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g)) else 0.0
             hr_ok = 35 <= s.heart_rate <= 220 and (s.heart_rate - bhr) >= 14.0
             gait_ok = s.activity_class in (1, 2)
-            return dyn >= 0.060 or gait_ok or (hr_ok and dyn >= 0.030)
+            # IMU-enhanced: check R21 if available at this second
+            imu_ok = False
+            if s.unix in r21_map:
+                r21 = r21_map[s.unix]
+                imu_ok = r21.accel_rms_g >= 0.05 or r21.gyro_rms_dps >= 20.0
+            return dyn >= 0.060 or gait_ok or (hr_ok and dyn >= 0.030) or imu_ok
 
         while i_start < i_end and not _is_active_sec(i_start):
             i_start += 1
@@ -381,6 +486,26 @@ def detect_continuous_workouts(
                 if gap > 8:
                     break
             cursor -= 1
+
+        # Secondary pass: use IMU to detect precise movement onset/offset within ±5s
+        if has_r21_start and i_start > min_i:
+            for lookback in range(1, min(5, i_start - min_i + 1)):
+                if ordered[i_start - lookback].unix in r21_map:
+                    r21 = r21_map[ordered[i_start - lookback].unix]
+                    if r21.accel_rms_g >= 0.08 or r21.gyro_rms_dps >= 30.0:
+                        i_start -= lookback
+                        break
+
+        if has_r21_end and i_end < len(ordered) - 1:
+            for lookahead in range(1, min(5, len(ordered) - i_end)):
+                if ordered[i_end + lookahead].unix in r21_map:
+                    r21 = r21_map[ordered[i_end + lookahead].unix]
+                    if r21.accel_rms_g < 0.03 and r21.gyro_rms_dps < 10.0:
+                        i_end += lookahead
+                        break
+                    else:
+                        break  # still moving
+
         return ordered[i_start].unix, ordered[i_end].unix
 
     def _flush() -> None:

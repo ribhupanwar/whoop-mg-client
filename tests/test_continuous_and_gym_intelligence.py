@@ -9,7 +9,9 @@ from whoop.continuous_activity_intelligence import (
     MotionSourceProvenance,
     R21SecondSummary,
     SportKind,
+    _elliptical_signature_score,
     _provenance_step_rate_spm,
+    _score_window,
     detect_continuous_workouts,
 )
 from whoop.gym_exercise_intelligence import (
@@ -95,6 +97,17 @@ def _synth_gym_wave(seconds: float, hz: float, rep_hz: float, gx_dc: float, gy_d
 
 
 class TestContinuousAndGymIntelligence(unittest.TestCase):
+    def test_elliptical_signature_requires_observed_motion_evidence(self):
+        case = [0.10, 0.12] * 15
+        self.assertAlmostEqual(_elliptical_signature_score(case, 0, 110, 0.01), 0.25)
+        self.assertAlmostEqual(_elliptical_signature_score([], 0, 110, 0.0), 0.15)
+        self.assertEqual(_elliptical_signature_score([], 0, None, 0.0), 0.0)
+        self.assertAlmostEqual(_elliptical_signature_score(case, 0, 110, 0.08), 0.05)
+        for values in ([None] * 30, [None, 0.10, 0.12] * 10):
+            rows = [_v18(i, dyn=value) for i, value in enumerate(values)]
+            result = _score_window(rows, {}, {}, 62.0)
+            self.assertTrue(math.isfinite(result[1]))
+
     def test_step_provenance_switch_does_not_fabricate_step_rate(self):
         rows = [
             _v18(t, steps=500 + t, sw_override=0) for t in range(10)
