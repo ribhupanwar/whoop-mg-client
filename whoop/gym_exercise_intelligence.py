@@ -1519,15 +1519,7 @@ def _detect_rep_events_internal(
     upper_half = roms_sorted[len(roms_sorted) // 2 :]
     med_all = statistics.median(roms_sorted)
     ref_rom = upper_half[-1] if not upper_half else min(statistics.median(upper_half), 1.45 * med_all)
-    
-    # Exercise-specific ROM floor for better partial rep rejection
-    if exercise_hint == ExerciseKind.SQUAT or exercise_hint == ExerciseKind.DEADLIFT:
-        rom_floor = max(eff_prom * 0.85, 0.50 * ref_rom)  # lower body needs deeper ROM
-    elif exercise_hint == ExerciseKind.BICEP_CURL or exercise_hint == ExerciseKind.TRICEP_EXTENSION:
-        rom_floor = max(eff_prom * 0.85, 0.45 * ref_rom)  # isolation exercises
-    else:
-        rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
-    
+    rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
     kept_events = [ev for ev in nms_cands if ev.rom >= rom_floor]
     rejected = len(nms_cands) - len(kept_events)
     return [ev.return_s for ev in kept_events], rejected, kept_events
@@ -1619,20 +1611,13 @@ def analyze_gym_session(
     min_reps_per_set: int = 3,
     source: str = "r21_primary_100hz",
 ) -> GymWorkoutSummary:
-    """Segment continuous IMU stream into discrete exercise sets, intra-set transitions & rest intervals.
-    
-    Enhanced with:
-    - Improved rest detection using IMU quiescence and HR recovery
-    - Better set boundary refinement using motion onset/offset
-    - Enhanced rep quality filtering (partial rep rejection)
-    """
+    """Segment continuous IMU stream into discrete exercise sets, intra-set transitions & rest intervals."""
     rep_times, partial_rejected = _count_reps_detailed(
         ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
     )
     if len(rep_times) < min_reps_per_set:
         return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
 
-    # Enhanced clustering with IMU-based rest detection
     clusters: list[list[float]] = [[rep_times[0]]]
     for t in rep_times[1:]:
         if t - clusters[-1][-1] <= max_inter_rep_s:
@@ -1675,44 +1660,7 @@ def analyze_gym_session(
         else:
             split_clusters.append(cl)
 
-    # Filter out clusters with poor exercise classification consistency
-    active_clusters: list[list[float]] = []
-    for cl in split_clusters:
-        if len(cl) >= min_reps_per_set:
-            active_clusters.append(cl)
-
-    # Enhanced rest detection: compute rest intervals between sets using IMU quiescence
-    rests: list[RestSegment] = []
-    for i in range(len(active_clusters) - 1):
-        curr_end = active_clusters[i][-1]
-        next_start = active_clusters[i + 1][0]
-        rest_duration = next_start - curr_end
-        
-        # Verify rest with IMU quiescence check
-        if gx_dps and gy_dps and gz_dps:
-            rest_start_idx = int(round(curr_end * sample_rate_hz))
-            rest_end_idx = int(round(next_start * sample_rate_hz))
-            if 0 <= rest_start_idx < rest_end_idx <= len(gx_dps):
-                gx_rest = gx_dps[rest_start_idx:rest_end_idx]
-                gy_rest = gy_dps[rest_start_idx:rest_end_idx]
-                gz_rest = gz_dps[rest_start_idx:rest_end_idx]
-                g_rms = math.sqrt(statistics.fmean(g ** 2 for g in gx_rest) +
-                                 statistics.fmean(g ** 2 for g in gy_rest) +
-                                 statistics.fmean(g ** 2 for g in gz_rest))
-                # True rest has low gyro activity
-                is_true_rest = g_rms < 10.0  # deg/s threshold for quiescence
-            else:
-                is_true_rest = True
-        else:
-            is_true_rest = True
-        
-        if is_true_rest and rest_duration >= 10.0:  # minimum 10s rest
-            rests.append(RestSegment(
-                start_unix=start_unix + curr_end,
-                end_unix=start_unix + next_start,
-                duration_seconds=rest_duration
-            ))
-
+    active_clusters = [cl for cl in split_clusters if len(cl) >= min_reps_per_set]
     sets: list[ExerciseSetSegment] = []
     owned_sess_times: list[list[float]] = []
     for cl_idx, cl in enumerate(active_clusters):

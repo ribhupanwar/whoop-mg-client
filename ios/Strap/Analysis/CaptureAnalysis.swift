@@ -641,9 +641,9 @@ enum DailyAnalysis {
             let respiratory = longest.map { _ in Respiration.estimate(primaryRows) }
             // Metric-specific R-R coverage: count seconds carrying a valid R-R payload,
             // not merely timestamp rows. Separate from row-level archive completeness.
-            let rrCoverageSeconds = primaryRows.filter { row in
+            let rrCoverageSeconds = Set(primaryRows.lazy.filter { row in
                 !row.rrIntervalsMS.isEmpty && row.rrIntervalsMS.allSatisfy { (320...1800).contains($0) }
-            }.count
+            }.map(\.unix)).count
             let temperature = NightTemperature.measure(primaryRows, session: longest)
             let oxygenCandidate = longest?.isComplete == true
                 ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
@@ -759,16 +759,29 @@ enum DailyAnalysis {
         if !sameSession {
             // Changed sleep bounds require new evidence, never another night's rate.
             useFreshRespiratory = replacesSleep
+        } else if respiratoryCoverageIsComplete && fresh.rrCoverageComplete {
+            // Only both row and RR payload completeness make the exact-night
+            // recomputation authoritative, including an estimator rejection.
+            useFreshRespiratory = true
         } else if respiratoryCoverageIsComplete {
-            // A committed full-night recomputation is authoritative, including rejection.
-            // Never replace a qualified previous rate with an unqualified fresh result:
-            // row-complete archive coverage does not imply valid R-R payload coverage.
-            useFreshRespiratory = fresh.qualifiedRespiratoryRate != nil || !qualifiedRespiratory(previous)
-        } else if qualifiedRespiratory(fresh) {
-            // Fill rejected or invalid results; keep stronger same-night evidence
-            // when only part of the raw archive was available for this pass.
+            // A row-complete archive with partial or unknown RR payloads cannot
+            // displace a qualified saved rate, even if this pass found a rate.
             useFreshRespiratory = !qualifiedRespiratory(previous)
-                || (fresh.respiratoryWindows ?? 0) > (previous.respiratoryWindows ?? 0)
+        } else if qualifiedRespiratory(fresh) {
+            let freshWindows = fresh.respiratoryWindows ?? 0
+            let previousWindows = previous.respiratoryWindows ?? 0
+            let strongerEvidence: Bool
+            switch (fresh.rrCoverageSeconds, previous.rrCoverageSeconds) {
+            case let (new?, old?):
+                strongerEvidence = new >= old
+                    && (freshWindows > previousWindows || (freshWindows == previousWindows && new > old))
+            case (nil, _?):
+                strongerEvidence = false
+            default:
+                // A saved legacy snapshot may not have any RR seconds recorded.
+                strongerEvidence = freshWindows > previousWindows
+            }
+            useFreshRespiratory = !qualifiedRespiratory(previous) || strongerEvidence
         } else if qualifiedRespiratory(previous) {
             // Replacing the sleep metadata alone is not proof of complete RR coverage.
             useFreshRespiratory = false
@@ -877,6 +890,7 @@ enum DailyAnalysis {
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
                 respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
                 respiratoryReason: useFreshRespiratory ? fresh.respiratoryReason : previous.respiratoryReason,
+                rrCoverageSeconds: useFreshRespiratory ? fresh.rrCoverageSeconds : previous.rrCoverageSeconds,
                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,

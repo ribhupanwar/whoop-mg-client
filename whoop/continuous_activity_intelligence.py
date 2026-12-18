@@ -127,119 +127,13 @@ def _elliptical_signature_score(
     orientation_changes: int,
     spectral_cpm: float | None,
     burst_ratio: float,
-    r21_rows: Sequence[R21SecondSummary] | None = None,
 ) -> float:
-    """Enhanced elliptical signature using R21 IMU when available.
-    Single-wrist bilateral symmetry is a proxy; true bilateral requires both wrists.
-    """
+    """Use observed scalar motion evidence; single-axis input cannot measure symmetry."""
     score = 0.15 if spectral_cpm is not None and 60.0 <= spectral_cpm <= 180.0 else 0.0
     if len(dynamic_accel) >= 2 and orientation_changes <= 1 and statistics.pvariance(dynamic_accel) < 0.005:
         score += 0.10
     if burst_ratio >= 0.08:
         score -= 0.20
-
-    # R21 IMU enhanced signatures (when available with detailed per-axis data)
-    if r21_rows and len(r21_rows) >= 10:
-        # Check if detailed per-axis data is available (V21SecondSummary from PhysiologicalFeatureProvider)
-        has_detailed = all(hasattr(r, 'accel_x_g') and hasattr(r, 'accel_y_g') and hasattr(r, 'accel_z_g') for r in r21_rows[:5])
-        
-        if has_detailed:
-            # Bilateral symmetry proxy: ratio of vertical/horizontal acceleration variance
-            # Elliptical has more balanced vertical/horizontal motion
-            accel_z = [r.accel_z_g for r in r21_rows if r.accel_z_g is not None]
-            accel_xy = []
-            for r in r21_rows:
-                if r.accel_x_g is not None and r.accel_y_g is not None:
-                    accel_xy.append(math.sqrt(r.accel_x_g ** 2 + r.accel_y_g ** 2))
-            if accel_z and accel_xy:
-                var_z = statistics.pvariance(accel_z) if len(accel_z) >= 2 else 0.0
-                var_xy = statistics.pvariance(accel_xy) if len(accel_xy) >= 2 else 0.0
-                if var_z > 0 and var_xy > 0:
-                    # Elliptical: vertical and horizontal variance more balanced
-                    symmetry = 1.0 - abs(var_z - var_xy) / max(var_z, var_xy)
-                    if symmetry >= 0.5:
-                        score += 0.15
-            # Fixed hand trajectory: low gyro variance + consistent orientation
-            gyro_vals = [r.gyro_rms_dps for r in r21_rows if r.gyro_rms_dps is not None]
-            if len(gyro_vals) >= 5:
-                gyro_var = statistics.pvariance(gyro_vals)
-                if gyro_var < 50.0:  # low gyro variance = fixed handlebars
-                    score += 0.10
-            # Vertical oscillation constraint: spectral peak in 1-3 Hz band
-            if spectral_cpm is not None and 60.0 <= spectral_cpm <= 180.0:
-                score += 0.10
-        else:
-            # Fallback: use RMS gyro variance as proxy for fixed handlebars
-            gyro_vals = [r.gyro_rms_dps for r in r21_rows if r.gyro_rms_dps is not None]
-            if len(gyro_vals) >= 5:
-                gyro_var = statistics.pvariance(gyro_vals)
-                if gyro_var < 100.0:  # low gyro RMS variance = fixed handlebars
-                    score += 0.05
-            if spectral_cpm is not None and 60.0 <= spectral_cpm <= 180.0:
-                score += 0.05
-
-    return max(0.0, score)
-
-
-def _rowing_signature_score(
-    r21_rows: Sequence[R21SecondSummary] | None,
-    spectral_cpm: float | None,
-    zc_x: float,
-    zc_z: float,
-) -> float:
-    """Enhanced rowing signature with drive/recovery asymmetry and elliptical margin.
-    Rowing has distinct drive (high accel) / recovery (low accel) phases.
-    """
-    score = 0.0
-    if not r21_rows or len(r21_rows) < 20:
-        # Fallback to V22 tag6 zero-crossings when R21 not available
-        if spectral_cpm is not None and 18.0 <= spectral_cpm <= 46.0:
-            score += 0.15
-        if zc_x > zc_z:
-            score += 0.10
-        return score
-
-    # Estimate stroke rate from accel zero-crossings (drive phase = high accel, recovery = low accel)
-    accel_series = [r.accel_rms_g for r in r21_rows if r.accel_rms_g is not None]
-    if len(accel_series) < 20:
-        return score
-
-    # Zero-crossing rate on detrended accel gives stroke frequency
-    mean_a = statistics.fmean(accel_series)
-    detrended = [a - mean_a for a in accel_series]
-    zc = sum(1 for i in range(1, len(detrended)) if detrended[i-1] * detrended[i] <= 0)
-    # Scale to strokes per minute (2 zero-crossings per stroke)
-    stroke_rate_cpm = (zc / 2.0) * (60.0 / len(accel_series)) * (30.0 / max(1, len(accel_series) / 30.0))
-    if 18.0 <= stroke_rate_cpm <= 40.0:
-        score += 0.30
-
-    # Drive/recovery asymmetry: drive has higher accel than recovery
-    pos_peaks = [a for a in detrended if a > 0.5 * max(detrended)] if detrended else []
-    neg_peaks = [a for a in detrended if a < 0.5 * min(detrended)] if detrended else []
-    if pos_peaks and neg_peaks:
-        drive_recovery_ratio = statistics.fmean(pos_peaks) / max(1e-6, abs(statistics.fmean(neg_peaks)))
-        if 1.5 <= drive_recovery_ratio <= 5.0:  # drive > recovery
-            score += 0.25
-
-    # Check if detailed per-axis data is available
-    has_detailed = all(hasattr(r, 'accel_x_g') and hasattr(r, 'accel_y_g') and hasattr(r, 'accel_z_g') for r in r21_rows[:5])
-    
-    if has_detailed:
-        # Elliptical margin: penalize if bilateral symmetry high (elliptical-like)
-        # Rowing is unilateral/asymmetric; elliptical is bilateral/symmetric
-        accel_z = [r.accel_z_g for r in r21_rows if r.accel_z_g is not None]
-        accel_xy = []
-        for r in r21_rows:
-            if r.accel_x_g is not None and r.accel_y_g is not None:
-                accel_xy.append(math.sqrt(r.accel_x_g ** 2 + r.accel_y_g ** 2))
-        if accel_z and accel_xy:
-            var_z = statistics.pvariance(accel_z) if len(accel_z) >= 2 else 0.0
-            var_xy = statistics.pvariance(accel_xy) if len(accel_xy) >= 2 else 0.0
-            if var_z > 0 and var_xy > 0:
-                symmetry = 1.0 - abs(var_z - var_xy) / max(var_z, var_xy)
-                if symmetry >= 0.6:  # too symmetric = elliptical-like
-                    score -= 0.20
-
     return max(0.0, score)
 
 
@@ -355,47 +249,15 @@ def _score_window(
         scores[SportKind.RUNNING] += 0.24
 
     # Cycling: steady HR elevation + steady handlebars; split Indoor vs Outdoor by road roughness/yaw
-    # Enhanced with elliptical discrimination: cycling is unilateral, elliptical is bilateral
     bike_score = 0.0
     if hr_lift >= 20.0 and step_spm < 18.0 and burst_ratio < 0.08:
         bike_score += 0.40
     if 0.04 <= mean_accel <= 0.15 and burst_ratio < 0.08 and orient_changes <= 1 and step_spm < 25.0 and walk_frac < 0.30:
         bike_score += 0.34
     if (10.0 <= mean_gyro <= 42.0 and step_spm < 25.0 and walk_frac < 0.30) or (
-        spectral_cpm is not None and 60.0 <= spectral_cpm <= 105.0 and step_spm < 18.0 and burst_ratio < 0.08
+        spectral_cpm is not None and 60.0 <= spectral_cpm <= 115.0 and step_spm < 18.0 and burst_ratio < 0.08
     ):
         bike_score += 0.26
-
-    # Cycling vs Elliptical discrimination using R21 IMU when available
-    # Cycling: unilateral (one-sided) pedaling, elliptical: bilateral (both sides)
-    if r21_rows and len(r21_rows) >= 10:
-        # Check if detailed per-axis data is available
-        has_detailed = all(hasattr(r, 'accel_x_g') and hasattr(r, 'accel_y_g') and hasattr(r, 'accel_z_g') for r in r21_rows[:5])
-        
-        if has_detailed:
-            accel_z = [r.accel_z_g for r in r21_rows if r.accel_z_g is not None]
-            accel_xy = []
-            for r in r21_rows:
-                if r.accel_x_g is not None and r.accel_y_g is not None:
-                    accel_xy.append(math.sqrt(r.accel_x_g ** 2 + r.accel_y_g ** 2))
-            if accel_z and accel_xy:
-                var_z = statistics.pvariance(accel_z) if len(accel_z) >= 2 else 0.0
-                var_xy = statistics.pvariance(accel_xy) if len(accel_xy) >= 2 else 0.0
-                if var_z > 0 and var_xy > 0:
-                    symmetry = 1.0 - abs(var_z - var_xy) / max(var_z, var_xy)
-                    if symmetry < 0.5:  # unilateral = cycling-like
-                        bike_score += 0.15
-                    elif symmetry >= 0.6:  # too symmetric = elliptical-like, penalize cycling
-                        bike_score -= 0.15
-        else:
-            # Fallback: use RMS gyro variance as proxy for pedaling smoothness
-            gyro_vals = [r.gyro_rms_dps for r in r21_rows if r.gyro_rms_dps is not None]
-            if len(gyro_vals) >= 5:
-                gyro_var = statistics.pvariance(gyro_vals)
-                # Cycling has smoother, more consistent gyro than elliptical
-                if gyro_var < 50.0:
-                    bike_score += 0.10
-
     is_outdoor_bike = orient_changes >= 1 or burst_ratio >= 0.025 or mean_gyro >= 28.0
     scores[SportKind.OUTDOOR_CYCLING if is_outdoor_bike else SportKind.INDOOR_CYCLING] = bike_score
 
@@ -412,7 +274,7 @@ def _score_window(
         elliptical_base += 0.18
 
     scores[SportKind.ELLIPTICAL] += elliptical_base + _elliptical_signature_score(
-        dyn_vals, orient_changes, spectral_cpm, burst_ratio, r21_rows,
+        dyn_vals, orient_changes, spectral_cpm, burst_ratio,
     )
 
     # Rowing: rhythmic low-frequency stroke (~18..40 spm -> continuous cyclic gyro, or zc/spectral stroke when gyro absent)
@@ -427,8 +289,26 @@ def _score_window(
     if hr_lift >= 18.0 and step_spm < 12.0 and burst_ratio < 0.08:
         rowing_base += 0.16
 
-    # Rowing-specific: enhanced signature with drive/recovery and elliptical margin
-    rowing_sig = _rowing_signature_score(r21_rows, spectral_cpm, zc_x, zc_z)
+    # Rowing-specific: drive/recovery phase detection from acceleration profile
+    rowing_sig = 0.0
+    if r21_rows:
+        # Estimate stroke rate from accel zero-crossings (drive phase = high accel, recovery = low accel)
+        accel_series = [r.accel_rms_g for r in r21_rows]
+        if len(accel_series) >= 20:
+            # Zero-crossing rate on detrended accel gives stroke frequency
+            mean_a = statistics.fmean(accel_series)
+            detrended = [a - mean_a for a in accel_series]
+            zc = sum(1 for i in range(1, len(detrended)) if detrended[i-1] * detrended[i] <= 0)
+            stroke_rate_cpm = (zc / 2.0) * (60.0 / len(accel_series)) * len(window_v18)  # scale to per-minute
+            if 18.0 <= stroke_rate_cpm <= 40.0:
+                rowing_sig += 0.30
+            # Drive/recovery asymmetry: drive has higher accel than recovery
+            pos_peaks = [a for a in detrended if a > 0.5 * max(detrended)] if detrended else []
+            neg_peaks = [a for a in detrended if a < 0.5 * min(detrended)] if detrended else []
+            if pos_peaks and neg_peaks:
+                drive_recovery_ratio = statistics.fmean(pos_peaks) / max(1e-6, abs(statistics.fmean(neg_peaks)))
+                if 1.5 <= drive_recovery_ratio <= 5.0:  # drive > recovery
+                    rowing_sig += 0.20
 
     scores[SportKind.ROWING] += rowing_base + rowing_sig
 

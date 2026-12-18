@@ -425,8 +425,8 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     /// Optional for legacy snapshots.
     var respiratoryReason: String? = nil
     /// Seconds within the canonical night that carried a valid R-R payload.
-    /// Distinct from row completeness: a row can exist without an RR payload.
-    var rrCoverageSeconds: Int = 0
+    /// Nil for legacy snapshots. A timestamp row alone is not RR evidence.
+    var rrCoverageSeconds: Int? = nil
 
     var qualifiedRespiratoryRate: Double? {
         guard respiratoryReason == nil, (respiratoryWindows ?? 0) > 0,
@@ -438,8 +438,10 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     /// True when valid R-R payload coverage spans the full canonical night.
     /// Separate from row-level completeness: counts seconds with actual RR evidence.
     var rrCoverageComplete: Bool {
-        guard let start = sleepStartUnix, let end = sleepEndUnix, end > start else { return false }
-        return rrCoverageSeconds >= (end - start)
+        guard let start = sleepStartUnix, let end = sleepEndUnix, end >= start,
+              let rrCoverageSeconds else { return false }
+        // DayMetrics stores the last observed second, not the exclusive end.
+        return rrCoverageSeconds == end - start + 1
     }
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
