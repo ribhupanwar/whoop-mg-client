@@ -716,7 +716,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         }
     }
 
-    func testCP105PostGapGridResetAllOffsetsDurationsAndConsecutiveGaps() {
+    func testCP105PostGapGridResetAllOffsetsDurationsAndConsecutiveGaps() throws {
         func mkRow(_ t: Int, hr: Int = 110, dyn: Double = 0.10) -> V18Sample {
             sample(100_000 + t, hr: hr, dyn: dyn, steps: 0, gait: 0, spectralBin: 123)
         }
@@ -758,7 +758,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
                         XCTAssertEqual(c.endUnix, iso.endUnix)
                         XCTAssertEqual(c.sport, iso.sport)
                         XCTAssertEqual(c.confidence, iso.confidence, accuracy: 1e-9)
-                        XCTAssertEqual(c.meanHRBPM, iso.meanHRBPM, accuracy: 1e-9)
+                        XCTAssertEqual(try XCTUnwrap(c.meanHRBPM), try XCTUnwrap(iso.meanHRBPM), accuracy: 1e-9)
                         XCTAssertEqual(c.meanDynAccelG, iso.meanDynAccelG, accuracy: 1e-9)
                         XCTAssertEqual(c.pausedSeconds, iso.pausedSeconds)
                         XCTAssertEqual(c.confirmedUnix, iso.confirmedUnix)
