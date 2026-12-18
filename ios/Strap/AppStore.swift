@@ -387,7 +387,7 @@ final class AppStore: ObservableObject {
         let updatedAtUnix: Double
     }
 
-    private static func continuousProvenanceRank(_ provenance: ContinuousActivityIntelligence.MotionSourceProvenance) -> Int {
+    private static func continuousProvenanceRank(_ provenance: FirmwareMotionTelemetry.MotionSourceProvenance) -> Int {
         switch provenance {
         case .r21Primary: return 3
         case .r22Tag6Fallback: return 2
@@ -478,28 +478,37 @@ final class AppStore: ObservableObject {
             return best.kind
         }
 
-        // Deterministic fallback over legacy v1 overrides without arbitrary Dictionary order or cross-session leakage.
+        // A valid v2 record already had its identity and interval evaluated above.
+        // Its retained v1 mirror is not independent evidence for a different session.
+        let v2BackedStarts: Set<Int> = Set(recordsV2.compactMap { record -> Int? in
+            guard ActivityKind(rawValue: record.kindRaw) != nil,
+                  record.endUnix >= record.startUnix else { return nil }
+            return record.startUnix
+        })
+        // Deterministic fallback over genuinely legacy v1 overrides.
         let map = (defaults.dictionary(forKey: Self.detectedLabelOverrideKey) as? [String: String]) ?? [:]
-        if let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
+        if !v2BackedStarts.contains(session.startUnix),
+           let exact = map["band-\(session.startUnix)"].flatMap(ActivityKind.init(rawValue:)) {
             return exact
         }
         let knownOtherStarts = Set(
             activities.detectedActivities()
                 .filter { !ActivityStore.overlaps($0, session) }
-                .map(\.startUnix)
+                .map { $0.startUnix }
         )
         var legacyCands: [(ts: Int, dist: Int, kind: ActivityKind)] = []
         for (key, value) in map where key.hasPrefix("band-") {
             guard let ts = Int(key.dropFirst("band-".count)),
                   abs(ts - session.startUnix) <= 60,
                   !knownOtherStarts.contains(ts),
+                  !v2BackedStarts.contains(ts),
                   ts <= session.endUnix,
                   let kind = ActivityKind(rawValue: value) else {
                 continue
             }
             legacyCands.append((ts, abs(ts - session.startUnix), kind))
         }
-        guard let minDist = legacyCands.map(\.dist).min() else { return nil }
+        guard let minDist = legacyCands.map({ $0.dist }).min() else { return nil }
         let nearest = legacyCands.filter { $0.dist == minDist }
         let distinctKinds = Set(nearest.map { $0.kind.rawValue })
         return distinctKinds.count == 1 ? nearest.first?.kind : nil

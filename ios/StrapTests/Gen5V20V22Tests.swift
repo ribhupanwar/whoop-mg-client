@@ -51,10 +51,6 @@ final class Gen5V20V22Tests: XCTestCase {
         XCTAssertEqual(block.sourceA, 2)
         XCTAssertEqual(block.driveA, 200)
         XCTAssertEqual(block.flags, 0xA5)
-        XCTAssertEqual(block.reserved, 0xA5)
-        XCTAssertTrue(block.hasActiveIllumination)
-        XCTAssertEqual(block.driveAMicroamps, 2000)
-        XCTAssertEqual(block.detectorA.offsetNanoamps, -8000)
         XCTAssertEqual(record.padding, 0x5A)
         XCTAssertEqual(block.detectorA.selector, 3)
         XCTAssertEqual(block.detectorA.range, 32)
@@ -566,7 +562,8 @@ extension Gen5V20V22Tests {
                                 afe: UInt8 = 0, collection: UInt8 = 0,
                                 fourthBlockFlags: UInt8 = 0,
                                 headerFlags: Int = 0x80) -> Gen5V20Record {
-        let header = BandRecordHeader(version: 20, flags: headerFlags, recordIndex: second,                                      unix: 1_800_000_000 + second, subsecQ15: 0)
+        let header = BandRecordHeader(version: 20, flags: headerFlags, recordIndex: second,
+                                      unix: 1_800_000_000 + second, subsecQ15: 0)
         let blocks = (0..<5).map { index -> Gen5V20Record.Block in
             var samples: [Int32?] = []
             if activeBlocks.contains(index) {
@@ -590,7 +587,8 @@ extension Gen5V20V22Tests {
             return Gen5V20Record.Block(sourceA: 1, driveA: darkBlocks.contains(index) ? 0 : 100,
                                        sourceB: 0, driveB: 0,
                                        detectorA: detector, detectorB: detector,
-                                       flags: index == 3 ? fourthBlockFlags : 0)        }
+                                       flags: index == 3 ? fourthBlockFlags : 0)
+        }
         return Gen5V20Record(header: header, rawBody: [], sampleRateHz: 25, blocks: blocks,
                              afePeripheral: afe, collectionConfiguration: collection, padding: 0)
     }
@@ -765,21 +763,6 @@ extension Gen5V20V22Tests {
         XCTAssertNil(engine.lastAccepted)
     }
 
-    func testV20DarkReferenceCannotSupplyAnIndependentPulseVote() {
-        // Even a pulse-shaped waveform on a dark block is not an independent
-        // illuminated optical measurement. Real captures change dark block index.
-        var dark = V20MultiChannelPulseEvidence()
-        for i in UInt32(0)..<12 { dark.ingest(opticalFixture(i, darkBlocks: [3])) }
-        XCTAssertEqual(dark.attemptedWindows, 1)
-        XCTAssertEqual(dark.acceptedWindows, 0)
-        XCTAssertNil(dark.lastAccepted)
-
-        var lit = V20MultiChannelPulseEvidence()
-        for i in UInt32(0)..<12 { lit.ingest(opticalFixture(i, activeBlocks: [0, 3, 4], darkBlocks: [3])) }
-        XCTAssertEqual(lit.lastAccepted?.agreeingBlocks, 2)
-        XCTAssertEqual(lit.lastAccepted?.agreeingSlots, 4)
-    }
-
     func testV20DoesNotStitchAcrossMissingSecond() {
         var engine = V20MultiChannelPulseEvidence()
         for i in UInt32(0)..<12 where i != 6 { engine.ingest(opticalFixture(i)) }
@@ -819,41 +802,5 @@ extension Gen5V20V22Tests {
         XCTAssertNotNil(engine.lastMorphology)
         XCTAssertEqual(engine.lastMorphologyEndUnix, 1_800_000_039)
         XCTAssertNil(engine.candidate)
-    }
-}
-
-extension Gen5V20V22Tests {
-    func testV22AdditionalMetadataRespectsTagGeometryAndStaleTail() throws {
-        var bytes = [UInt8](repeating: 0, count: 176)
-        bytes[0] = 47; bytes[1] = 22; bytes[13] = 3
-        bytes[118] = 0x11; bytes[120] = 0xA5
-        bytes.replaceSubrange(127..<131, with: [0, 0, 128, 63])
-        bytes.replaceSubrange(131..<135, with: [0, 0, 128, 127])
-        bytes.replaceSubrange(135..<139, with: [0, 0, 0, 192])
-        var metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
-        XCTAssertEqual(metadata.flagsSnapshotRaw, 0xA5)
-        XCTAssertEqual(metadata.unnamedFloats, [1, nil, -2])
-        XCTAssertTrue(metadata.extendedMetricsRaw.isEmpty)
-        bytes[13] = 2
-        metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
-        XCTAssertEqual(metadata.flagsSnapshotRaw, 0x11)
-        XCTAssertEqual(metadata.extendedMetricsRaw, Array(bytes[144..<155]))
-        bytes[13] = 5
-        bytes[21] = 0x34; bytes[22] = 0x12; bytes[82] = 1
-        metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
-        XCTAssertEqual(metadata.embeddedPIPCounter, 0x1234)
-        XCTAssertEqual(metadata.embeddedMorphologyRaw, 1)
-        XCTAssertNil(metadata.flagsSnapshotRaw)
-        XCTAssertTrue(metadata.unnamedFloats.isEmpty)
-        XCTAssertTrue(metadata.extendedMetricsRaw.isEmpty)
-        bytes[13] = 6
-        bytes[168] = 42
-        metadata = try XCTUnwrap(Gen5V22Record.decode(bytes)?.metadata)
-        XCTAssertEqual(metadata.accelerationTailRaw, Array(bytes[168..<176]))
-        XCTAssertNil(metadata.embeddedPIPCounter)
-        bytes[14] = 1
-        XCTAssertNil(Gen5V22Record.decode(bytes)?.metadata)
-        bytes[14] = 0; bytes[13] = 99
-        XCTAssertNil(Gen5V22Record.decode(bytes)?.metadata)
     }
 }

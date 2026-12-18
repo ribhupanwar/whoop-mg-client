@@ -41,7 +41,6 @@ struct WhoopImportedDay: Equatable {
             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
             skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.qualifiedOxygenCandidate,
             oxygenCandidateRecipe: local.qualifiedOxygenCandidate == nil ? nil : local.oxygenCandidateRecipe,
-            oxygenBurstSummary: local.oxygenBurstSummary,
             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)
     }
 

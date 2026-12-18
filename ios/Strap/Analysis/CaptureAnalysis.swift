@@ -535,8 +535,6 @@ enum DailyAnalysis {
                 // 7: 120s wall-clock linear-detrend Hann-Goertzel RSA with quiet-sleep quantile.
                 var respirationRecipe: Int = DailyAnalysis.respirationRecipe
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
-                // #525 exact-night burst evidence recipe (separate from per-second candidate).
-                var oxygenBurstRecipe: Int = 1
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
                 // Preserve the established reliable-night / quiet-awake Strain anchor gate.
@@ -642,13 +640,8 @@ enum DailyAnalysis {
             // Persist value, evidence count and rejection reason for the same canonical night.
             let respiratory = longest.map { _ in Respiration.estimate(primaryRows) }
             let temperature = NightTemperature.measure(primaryRows, session: longest)
-            // HEAD: per-second oxygen candidate via OxygenHighSignalEvidence.
             let oxygenCandidate = longest?.isComplete == true
                 ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
-            // #525: exact-night burst summary via OxygenWindowEvidence.
-            let oxygenBurstSummary = longest.map { _ in
-                OxygenWindowEvidence.calculate(primaryRows).nightlySummary
-            }
             // Training load needs a measured resting reference, not sleep stages
             // or R-R intervals. A verified five-minute daytime rest can supply it.
             let overlappingPeriods = periods.filter { $0.startUnix <= last && $0.endUnix >= first }
@@ -705,7 +698,6 @@ enum DailyAnalysis {
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
                     oxygenCandidatePct: oxygenCandidate,
                     oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
-                    oxygenBurstSummary: oxygenBurstSummary,
                     zoneCoverageStartUnix: zoneSeconds == nil ? nil : zoneSamples.first?.unix,
                     zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 }
                 )
@@ -852,8 +844,7 @@ enum DailyAnalysis {
             }
         }
         let useFreshZones = fresh.zoneSeconds != nil && (freshPreservesDaytimeCoverage || previous.zoneSeconds == nil)
-        // #525: burst-evidence fill gate, separate from per-second candidate.
-        let useFreshOxygenBursts = replacesSleep || (legacyFillAllowed && previous.oxygenBurstSummary == nil)        var merged = DayMetrics(
+        var merged = DayMetrics(
                 dateKey: fresh.dateKey,
                 state: replacesSleep || fresh.state == "sleep" ? fresh.state : previous.state,
                 restingHR: replacesSleep ? fresh.restingHR : previous.restingHR,
@@ -883,7 +874,6 @@ enum DailyAnalysis {
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
                 oxygenCandidatePct: oxygenCandidate?.pct,
                 oxygenCandidateRecipe: oxygenCandidate?.recipe,
-                oxygenBurstSummary: useFreshOxygenBursts ? fresh.oxygenBurstSummary : previous.oxygenBurstSummary,
                 zoneCoverageStartUnix: canonicalStrainIsAuthoritative
                     ? (fresh.zoneCoverageStartUnix ?? previous.zoneCoverageStartUnix)
                     : (useFreshZones ? fresh.zoneCoverageStartUnix : previous.zoneCoverageStartUnix),

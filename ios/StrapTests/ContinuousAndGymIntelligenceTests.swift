@@ -495,8 +495,8 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             curStart = Int(page[0].startUnix.rounded())
             curEx = page[0].exercise
         }
-        XCTAssertEqual(pagedKeys.map(\.0), [100, 100, 90])
-        XCTAssertEqual(pagedKeys.map(\.1), [.squat, .benchPress, .bicepCurl])
+        XCTAssertEqual(pagedKeys.map { $0.0 }, [100, 100, 90])
+        XCTAssertEqual(pagedKeys.map { $0.1 }, [.squat, .benchPress, .bicepCurl])
 
         // Higher-confidence downward correction replaces inflated count
         let benchDown = GymExerciseIntelligence.ExerciseSetSegment(startUnix: 0, endUnix: 2, exercise: .benchPress, repCount: 3, confidence: 0.99, source: "r21_primary_100hz")
@@ -609,6 +609,13 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         defaults.set(["band-160": "run", "band-100": "walk"], forKey: AppStore.detectedLabelOverrideKey)
         XCTAssertNil(store.userCorrectedActivityKind(for: refinedAmbig))
 
+        // A unique unowned v1 timestamp still supports legacy boundary refinement.
+        defaults.set(["band-160": "run"], forKey: AppStore.detectedLabelOverrideKey)
+        XCTAssertEqual(store.userCorrectedActivityKind(for: refinedAmbig)?.rawValue, "run")
+
+        // Start the independent adjacency scenario without synthetic ambiguity keys.
+        // In particular band-160 lies inside adjB and could be its genuine legacy edit.
+        defaults.removeObject(forKey: AppStore.detectedLabelOverrideKey)
         // Adjacent non-overlapping session cannot steal another session's correction
         let adjA = ActivitySession(startUnix: 100, endUnix: 140, kind: "walk", steps: 100, meanHR: 112, walkTicks: 40, runTicks: 0)
         let adjB = ActivitySession(startUnix: 145, endUnix: 200, kind: "run", steps: 150, meanHR: 142, walkTicks: 0, runTicks: 55)
@@ -632,5 +639,28 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         // Relaunch retains corrections across sync
         let relaunched = AppStore(defaults: defaults)
         XCTAssertEqual(relaunched.userCorrectedActivityKind(for: mergedRow), .cycling)
+    }
+
+    func testCP37V2MirrorCannotLeakWhenOriginalSessionIsAbsent() {
+        let suite = "strap.cp37.mirror.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(defaults: defaults)
+        let original = ActivitySession(startUnix: 5000, endUnix: 5040, kind: "walk", steps: 100, meanHR: 112, walkTicks: 40, runTicks: 0)
+        let adjacent = ActivitySession(startUnix: 5045, endUnix: 5100, kind: "run", steps: 150, meanHR: 142, walkTicks: 0, runTicks: 55)
+        // The original activity row need not still be in the detector's persisted list.
+        store.setUserCorrectedActivity(original, kind: .cycling)
+        XCTAssertEqual(store.userCorrectedActivityKind(for: original), .cycling)
+        XCTAssertNil(store.userCorrectedActivityKind(for: adjacent))
+
+        var legacy = defaults.dictionary(forKey: AppStore.detectedLabelOverrideKey) as? [String: String] ?? [:]
+        XCTAssertEqual(legacy["band-5000"], "cycling")
+        // An unrelated legacy-only edit must remain readable.
+        legacy["band-5050"] = "run"
+        defaults.set(legacy, forKey: AppStore.detectedLabelOverrideKey)
+        XCTAssertEqual(store.userCorrectedActivityKind(for: adjacent)?.rawValue, "run")
+        let relaunched = AppStore(defaults: defaults)
+        XCTAssertEqual(relaunched.userCorrectedActivityKind(for: original), .cycling)
+        XCTAssertEqual(relaunched.userCorrectedActivityKind(for: adjacent)?.rawValue, "run")
     }
 }

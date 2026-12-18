@@ -428,24 +428,6 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var skinTemperatureSource: String? = nil
     var oxygenCandidatePct: Double? = nil
     var oxygenCandidateRecipe: String? = nil
-    /// #525: separate exact-night band burst estimate. Not a calibrated measurement.
-    struct OxygenBurstSummary: Codable, Equatable {
-        let medianOfWindowMedians: Double?
-        let observedWindows: Int
-        let qualifyingWindows: Int
-        let validSeconds: Int
-
-        /// Conservative presentation policy, not a validated medical cutoff.
-        /// At least two distinct bursts with >=5 eligible seconds per burst.
-        var displayEstimate: Double? {
-            guard qualifyingWindows >= 2, observedWindows >= qualifyingWindows,
-                  validSeconds / 5 >= qualifyingWindows,
-                  let value = medianOfWindowMedians, value.isFinite,
-                  (70...100).contains(value) else { return nil }
-            return value
-        }
-    }
-    var oxygenBurstSummary: OxygenBurstSummary? = nil
     var zoneCoverageStartUnix: Int? = nil
     var zoneCoverageEndUnix: Int? = nil
 
@@ -454,8 +436,7 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     func withStrain(
         _ newStrain: Double?,
         zoneCoverageStartUnix newCoverageStart: Int? = nil,
-        zoneCoverageEndUnix newCoverageEnd: Int? = nil,
-        oxygenBurst newOxygenBurst: OxygenBurstSummary? = nil
+        zoneCoverageEndUnix newCoverageEnd: Int? = nil
     ) -> DayMetrics {
         DayMetrics(
             dateKey: dateKey,
@@ -482,7 +463,6 @@ struct DayMetrics: Identifiable, Equatable, Codable {
             skinTemperatureSource: skinTemperatureSource,
             oxygenCandidatePct: oxygenCandidatePct,
             oxygenCandidateRecipe: oxygenCandidateRecipe,
-            oxygenBurstSummary: newOxygenBurst ?? oxygenBurstSummary,
             zoneCoverageStartUnix: newCoverageStart ?? zoneCoverageStartUnix,
             zoneCoverageEndUnix: newCoverageEnd ?? zoneCoverageEndUnix
         )

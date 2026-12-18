@@ -1,5 +1,4 @@
 import SwiftUI
-import Combine
 
 /// Sleep Analysis — every live value below comes from the last stored capture:
 /// the detector's sleep periods, the capture HR series and the recorded nights.
@@ -344,6 +343,9 @@ struct SleepAnalysisView: View {
     private var researchDetails: some View {
         VStack(alignment: .leading, spacing: 12) {
             experimentalScorePanel
+            if !sleepPending, let session {
+                RecordedSensorWindowPanel(band: store.band, startUnix: session.startUnix, endUnix: session.endUnix)
+            }
             if !sleepPending, let reference = store.whoopComparison, reference.validate(),
                let session, reference.nightIsAligned(endUnixExclusive: session.endUnix) {
                 SectionTitle("WHOOP reference · sleep")
@@ -352,10 +354,6 @@ struct SleepAnalysisView: View {
                     Text("Start difference " + String(format: "%+.1f min", (Double(session.startUnix) - start.timeIntervalSince1970) / 60))
                     Text("End difference " + String(format: "%+.1f min", (Double(session.endUnix) - end.timeIntervalSince1970) / 60))
                 }
-            }
-            if !sleepPending, let session {
-                RecordedSensorWindowPanel(band: store.band,
-                    startUnix: session.startUnix, endUnix: session.endUnix)
             }
             diagnosticDisclosures
         }
@@ -1645,8 +1643,6 @@ struct RecordedSensorWindowPanel: View {
                 failed = key
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AutomaticSensorArchive.didInsertEvidence)
-            .receive(on: DispatchQueue.main)) { _ in generation &+= 1 }
     }
 
     @ViewBuilder
@@ -1678,30 +1674,8 @@ struct RecordedSensorWindowPanel: View {
                 Hint("Acceleration variation: " + String(format: "%.4f g", motion.meanAccelerationVariationG)
                     + " · Mean angular speed: " + String(format: "%.2f°/s", motion.meanAngularSpeedDPS))
             }
-            if let motion = result.motionAlignment?.max(by: { $0.pairedSeconds < $1.pairedSeconds }),
-               motion.fullAccelerationSeconds > 0 {
-                let epochSeconds = motion.epochs.reduce(0) { $0 + $1.pairedSeconds }
-                Hint("V21/V18: \(motion.pairedSeconds)/\(motion.fullAccelerationSeconds) full acceleration blocks match the saved V18 record identity and usable wear evidence, from one capture source.")
-                Hint("\(motion.epochs.count) observed 30-second epoch bins · \(epochSeconds) contained paired blocks. Gyroscope coverage is reported separately.")
-                if let difference = motion.v18AbsoluteDifferenceG.mean {
-                    Hint("Mean absolute adjacent-motion difference: " + String(format: "%.4f g", difference)
-                        + " across \(motion.v18AbsoluteDifferenceG.count) matched blocks.")
-                }
-            }
             if archive.pulseCandidates > 0 || archive.respirationCandidates > 0 {
                 Hint("Optical research windows accepted: \(archive.pulseCandidates) pulse · \(archive.respirationCandidates) respiration. These are not calibrated vital signs.")
-            }
-            if let alignment = result.opticalAlignment {
-                let paired = alignment.reduce(0) { $0 + $1.pairedPulseWindows }
-                let agreeing = alignment.reduce(0) { $0 + $1.withinFiveBPM }
-                let copies = alignment.reduce(0) { $0 + $1.identicalPIPSeconds }
-                let totalPIP = alignment.reduce(0) { $0 + $1.embeddedPIPSeconds }
-                if paired > 0 {
-                    Hint("V20/V26: \(agreeing)/\(paired) exact same-capture pulse-window comparisons within 5 bpm. Shared optics, not independent validation.")
-                }
-                if totalPIP > 0 {
-                    Hint("V22/V26: \(copies)/\(totalPIP) embedded PIP seconds have a byte-identical twin in the same capture. Copies are not additional pulse evidence.")
-                }
             }
             Hint("Header-time packet counts may include repeated observations across captures. ECG and opaque revisions are retained separately. No score or sleep stage is changed.")
         }
