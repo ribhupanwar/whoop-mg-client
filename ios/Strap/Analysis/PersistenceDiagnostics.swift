@@ -392,6 +392,8 @@ enum PersistenceDiagnostics {
         // Stream preferences straight into the plist: one value in memory at a
         // time, plus compact inventory and identity evidence for later phases.
         let preferenceSource = try preferenceSource()
+        let anonymizedExport = preferenceSource.excluded.contains(DeviceIdentityEvidence.preferredBandIDKey)
+            || skipSummary?.anonymized == true
         let preferenceEvidence = try writePreferenceSnapshot(
             source: preferenceSource, support: support,
             to: folder.appendingPathComponent("persisted-records.plist"),
@@ -433,7 +435,7 @@ enum PersistenceDiagnostics {
                     files.append(observedRecord(url, relativePath: "source-inventory/" + url.lastPathComponent))
                 } else { missing.append(url.lastPathComponent) }
             }
-            if !fullBackup {
+            if !fullBackup && !anonymizedExport {
                 try copySQLiteOnlineBackup(metricsDatabaseURL, to: folder.appendingPathComponent("band-metrics.sqlite"),
                                            cancellation: cancellation) { _ in }
                 try record("band-metrics.sqlite")
@@ -498,7 +500,6 @@ enum PersistenceDiagnostics {
             }
         }
         if !fullBackup {
-            let anonymizedExport = preferenceSource.excluded.contains(DeviceIdentityEvidence.preferredBandIDKey)
             let resolvedSummary = skipSummary.map { existing in
                 SkipAndAvailabilitySummary(
                     generatedAt: existing.generatedAt,

@@ -13,8 +13,10 @@ struct DailyMetricPresentation: Equatable {
 
     var hrv: Double? { pending ? nil : day.flatMap(Self.qualifiedHRV) }
     var rhr: Double? { pending ? nil : day.flatMap(Self.qualifiedRHR) }
+    var respiration: Double? { pending ? nil : day?.qualifiedRespiratoryRate }
     var hrvStatus: Status { pending ? .pending : (hrv == nil ? .unavailable : .qualified) }
     var rhrStatus: Status { pending ? .pending : (rhr == nil ? .unavailable : .qualified) }
+    var respirationStatus: Status { pending ? .pending : (respiration == nil ? .unavailable : .qualified) }
 
     static func qualifiedHRV(_ day: DayMetrics) -> Double? {
         guard day.state == "sleep", day.hrvWindowSeconds >= 300, let ln = day.lnRMSSD else { return nil }
@@ -62,8 +64,18 @@ struct DailyMetricPublication {
 
         var latest: LatestNightDisplay?
         if let session = summary?.latestSleepSession, session.startUnix < session.endUnix {
-            let day = DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
+            var day = DailyAnalysis.recoveryDay(for: session, in: days, calendar: calendar)
                 ?? DailyAnalysis.recoveryDay(for: session, in: immediateDay.map { [$0] } ?? [], calendar: calendar)
+            if var matched = day,
+               matched.qualifiedRespiratoryRate == nil,
+               let immediateDay,
+               DailyAnalysis.recoveryDay(for: session, in: [immediateDay], calendar: calendar) != nil,
+               let rate = immediateDay.qualifiedRespiratoryRate {
+                matched.respiratoryRate = rate
+                matched.respiratoryWindows = immediateDay.respiratoryWindows
+                matched.respiratoryReason = immediateDay.respiratoryReason
+                day = matched
+            }
             let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
             let wakeCalendar = SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)
             let key = day?.dateKey ?? JournalStore.dayKey(for: wake, calendar: wakeCalendar)
@@ -115,7 +127,7 @@ struct DailyMetricPublication {
             var point = point
             if let snapshot = byDate[point.key] {
                 point.dailyVitals = snapshot
-            } else if point.recorded?.lnRMSSD != nil || point.recorded?.restingHR != nil {
+            } else if point.recorded?.lnRMSSD != nil || point.recorded?.restingHR != nil || point.recorded?.respiratoryRate != nil {
                 // Preserve the separately labelled import feature for historical gaps
                 // without publishing unqualified local biometrics.
                 point.dailyVitals = DailyMetricPresentation(dateKey: point.key, sleepSessionID: nil,

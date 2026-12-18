@@ -249,9 +249,11 @@ extension PersistenceDiagnosticsTests {
         XCTAssertEqual(ctx.rejectedByReason["type40_invalid"], 2)
         XCTAssertEqual(ctx.totalDataReassemblyDrops, 3)
 
-        // 2. When strap-band-metrics-v1.sqlite exists, diagnostics archive snapshots it safely
-        //    while fullBackup omits diagnostics-only files so strict restore preflight succeeds.
-        try BandMetricsStorage.save(key: BandMetricsStorage.daysKey, data: Data("[]".utf8), support: root)
+        // 2. Write a valid persisted snapshot through the app's storage API.
+        try BandMetricsStorage.save(
+            SavedBandMetrics(days: [], summary: nil, sleepAnalysis: nil, estimatedSleepPerformance: nil),
+            support: root, removeLegacy: false
+        )
         let suite = "DiagPrivacy-" + UUID().uuidString
         let testDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { testDefaults.removePersistentDomain(forName: suite) }
@@ -268,7 +270,7 @@ extension PersistenceDiagnosticsTests {
         )
         defer { try? fm.removeItem(at: withMetricsZip) }
         let withMetricsArchive = try Archive(url: withMetricsZip, accessMode: .read)
-        XCTAssertNotNil(withMetricsArchive["band-metrics.sqlite"])
+        XCTAssertNil(withMetricsArchive["band-metrics.sqlite"])
         XCTAssertNotNil(withMetricsArchive["diagnostics-context.json"])
         let withMetricsManifest = try decoder.decode(
             PersistenceDiagnostics.Manifest.self,
@@ -282,6 +284,20 @@ extension PersistenceDiagnosticsTests {
         XCTAssertFalse(plistText.contains("Owner Secret Strap"))
         XCTAssertFalse(plistText.contains("SN-999999"))
         XCTAssertTrue(PersistenceDiagnostics.anonymizedExclusions.contains("strap.band.preferred.name.v1"))
+        let anonymizedContext = try decoder.decode(
+            PersistenceDiagnostics.SkipAndAvailabilitySummary.self,
+            from: try extractEntryData(withMetricsArchive["diagnostics-context.json"], archive: withMetricsArchive)
+        )
+        XCTAssertTrue(anonymizedContext.anonymized)
+        XCTAssertTrue(anonymizedContext.bandMetricsDatabasePresent)
+
+        // The raw SQLite snapshot remains available for a diagnostics export
+        // without anonymization, but is never added to the full backup format.
+        let rawZip = try PersistenceDiagnostics.write(
+            support: root, documents: root, preferences: [:], destinationDirectory: root
+        )
+        defer { try? fm.removeItem(at: rawZip) }
+        XCTAssertNotNil(try Archive(url: rawZip, accessMode: .read)["band-metrics.sqlite"])
 
         let backupZip = try PersistenceDiagnostics.write(
             support: root,
