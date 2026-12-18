@@ -75,8 +75,8 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
                 "class_a": (0..<n).map { _ in (0..<8).map { _ in rnd() } },
                 "class_b": (0..<n).map { _ in (0..<8).map { _ in rnd() } },
             ]
-            let fisher = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samples, kPerClass: 4)
-            let canon = GymExerciseIntelligence.fitCanonicalMultiCentroid(samples, kPerClass: 4)
+            let fisher = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samplesByLabel: samples, kPerClass: 4)
+            let canon = GymExerciseIntelligence.fitCanonicalMultiCentroid(samplesByLabel: samples, kPerClass: 4)
             for cents in [fisher.centroids, canon.centroids] {
                 XCTAssertEqual(cents.keys.sorted(), ["class_a", "class_b"])
                 for (_, subs) in cents {
@@ -84,7 +84,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
                 }
             }
             // Determinism across repeated fits
-            let again = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samples, kPerClass: 4)
+            let again = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samplesByLabel: samples, kPerClass: 4)
             XCTAssertEqual(again.centroids, fisher.centroids)
         }
         // Production parity: n == kPerClass yields exactly k L2-normalized centroids per class
@@ -92,7 +92,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
             "class_a": (0..<4).map { _ in (0..<8).map { _ in rnd() } },
             "class_b": (0..<4).map { _ in (0..<8).map { _ in rnd() } },
         ]
-        let canon = GymExerciseIntelligence.fitCanonicalMultiCentroid(samples, kPerClass: 4)
+        let canon = GymExerciseIntelligence.fitCanonicalMultiCentroid(samplesByLabel: samples, kPerClass: 4)
         for (_, subs) in canon.centroids {
             XCTAssertEqual(subs.count, 4)
             for vec in subs {
@@ -946,9 +946,15 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         // 3. Gym post-sets rest quiescence matches finalized set boundaries cleanly
         let squat = synthGymWave(seconds: 14.0, hz: 50.0, repHz: 0.4, gxDC: 0.20, gyDC: 0.92, gzDC: 0.20, axAmp: 0.04, ayAmp: 0.35, azAmp: 0.10, gyroAmpDPS: 8.0)
         let quiet = synthGymWave(seconds: 14.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.004, ayAmp: 0.004, azAmp: 0.004, gyroAmpDPS: 1.0)
+        let axSum = squat.ax + quiet.ax + squat.ax
+        let aySum = squat.ay + quiet.ay + squat.ay
+        let azSum = squat.az + quiet.az + squat.az
+        let gxSum = squat.gx + quiet.gx + squat.gx
+        let gySum = squat.gy + quiet.gy + squat.gy
+        let gzSum = squat.gz + quiet.gz + squat.gz
         let summary = GymExerciseIntelligence.analyzeGymSession(
-            ax: squat.ax + quiet.ax + squat.ax, ay: squat.ay + quiet.ay + squat.ay, az: squat.az + quiet.az + squat.az,
-            gxDPS: squat.gx + quiet.gx + squat.gx, gyDPS: squat.gy + quiet.gy + squat.gy, gzDPS: squat.gz + quiet.gz + squat.gz,
+            ax: axSum, ay: aySum, az: azSum,
+            gxDPS: gxSum, gyDPS: gySum, gzDPS: gzSum,
             sampleRateHz: 50.0
         )
         XCTAssertEqual(summary.sets.count, 2)
