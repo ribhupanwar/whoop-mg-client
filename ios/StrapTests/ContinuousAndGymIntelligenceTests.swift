@@ -841,6 +841,32 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(subCombined.map(\.sport), subExpected.map(\.sport))
     }
 
+    func testRowingStrokeRateDoesNotCountFlatSamplesOrGaps() {
+        func score(_ values: [Double], stride: Int = 1) -> Double {
+            let rows: [PhysiologicalFeatureProvider.V21SecondSummary] = values.enumerated().map { pair in
+                PhysiologicalFeatureProvider.V21SecondSummary(
+                    unix: 90_000 + pair.offset * stride,
+                    centeredAccelerationRMSG: pair.element, angularVelocityRMSDPS: 55.0,
+                    magnitudeVariationG: nil, adjacentChangeRMSG: nil,
+                    meanGravityXG: nil, meanGravityYG: nil, meanGravityZG: nil,
+                    accelSampleCount: 100, gyroSampleCount: 100,
+                    gyroRailSampleCount: 0, accelRailSampleCount: 0
+                )
+            }
+            return ContinuousActivityIntelligence.rowingSignatureScore(
+                r21Rows: rows, spectralCPM: nil, zcX: 0, zcZ: 0, stepSPM: 0
+            )
+        }
+
+        let flat = Array(repeating: 0.25, count: 30)
+        let plateau = Array(repeating: [0.125, 0.25, 0.375, 0.25], count: 8).flatMap { $0 }
+        let alternating = Array(repeating: [0.125, 0.375], count: 15).flatMap { $0 }
+        XCTAssertEqual(score(flat), 0.0)
+        XCTAssertEqual(score(plateau), 0.0)
+        XCTAssertEqual(score(alternating, stride: 2), 0.0)
+        XCTAssertEqual(score(alternating), 0.30, accuracy: 0.000001)
+    }
+
     func testBatch89RowingStrokeRateEllipticalSymmetryRunningAndGymRestQuiescence() throws {
         // 1. Fixed rowing stroke rate (~30 SPM across 30s R21 window)
         let rowV18 = (0..<180).map { t in

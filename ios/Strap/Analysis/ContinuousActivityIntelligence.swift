@@ -192,14 +192,28 @@ enum ContinuousActivityIntelligence {
             if zcX > zcZ { score += 0.10 }
             return max(0.0, score)
         }
-        let accelSeries = r21Rows.map(\.centeredAccelerationRMSG)
+        let qualified: [(unix: Int, accel: Double)] = r21Rows.compactMap { row in
+            guard let accel = row.qualifiedCenteredAccelerationRMSG else { return nil }
+            return (unix: row.unix, accel: accel)
+        }
+        guard qualified.count >= 20 else { return 0.0 }
+        let accelSeries = qualified.map { $0.accel }
+        guard accelSeries.min() != accelSeries.max() else { return 0.0 }
         let meanA = Stats.mean(accelSeries)
         let detrended = accelSeries.map { $0 - meanA }
         var zc = 0
-        for i in 1..<detrended.count {
-            if detrended[i - 1] * detrended[i] <= 0 { zc += 1 }
+        var previousSign = 0
+        var previousUnix: Int?
+        for (sample, value) in zip(qualified, detrended) {
+            if let previousUnix, sample.unix != previousUnix + 1 { previousSign = 0 }
+            previousUnix = sample.unix
+            // Mean-only samples don't add a crossing, and gaps reset continuity.
+            if value == 0 { continue }
+            let sign = value > 0 ? 1 : -1
+            if previousSign != 0 && previousSign != sign { zc += 1 }
+            previousSign = sign
         }
-        let durationS = max(1, (r21Rows.last?.unix ?? 0) - (r21Rows.first?.unix ?? 0) + 1)
+        let durationS = max(1, (qualified.last?.unix ?? 0) - (qualified.first?.unix ?? 0) + 1)
         let strokeRateCPM = (Double(zc) / 2.0) * (60.0 / Double(durationS))
         if (18.0...40.0).contains(strokeRateCPM) { score += 0.30 }
         let maxD = detrended.max() ?? 0.0
