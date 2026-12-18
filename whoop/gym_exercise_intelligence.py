@@ -1073,7 +1073,9 @@ def fit_fisher_centered_multi_centroid(
     prior_wvar: float | None = None,
 ) -> tuple[list[float], list[float], list[float], list[float], dict[str, list[list[float]]]]:
     """Train Bayesian-shrunk Fisher-weighted, global-mean-centered L2 multi-centroids strictly from train data."""
-    all_vecs = [list(v) for vecs in samples_by_label.values() for v in vecs]
+    # Use the same canonical class order as Swift for floating-point reductions.
+    ordered_samples = [(c, samples_by_label[c]) for c in sorted(samples_by_label) if samples_by_label[c]]
+    all_vecs = [list(v) for _, vecs in ordered_samples for v in vecs]
     if not all_vecs:
         return [0.0] * 65, [1.0] * 65, [1.0] * 65, [0.0] * 65, {}
     d = len(all_vecs[0])
@@ -1081,8 +1083,7 @@ def fit_fisher_centered_multi_centroid(
     sd = [max(1e-6, math.sqrt(statistics.fmean((v[i] - mu[i]) ** 2 for v in all_vecs))) for i in range(d)]
     z_by: dict[str, list[list[float]]] = {
         c: [[(v[i] - mu[i]) / sd[i] for i in range(d)] for v in vs]
-        for c, vs in samples_by_label.items()
-        if vs
+        for c, vs in ordered_samples
     }
     c_means = {c: [statistics.fmean(v[i] for v in zs) for i in range(d)] for c, zs in z_by.items()}
     g_mean = [statistics.fmean(v[i] for zs in z_by.values() for v in zs) for i in range(d)]

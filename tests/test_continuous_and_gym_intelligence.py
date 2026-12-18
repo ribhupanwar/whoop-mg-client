@@ -498,15 +498,16 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
                 "class_a": [[rng.random() for _ in range(8)] for _ in range(n)],
                 "class_b": [[rng.random() for _ in range(8)] for _ in range(n)],
             }
-            _, _, _, _, fisher_cents = fit_fisher_centered_multi_centroid(samples, k_per_class=4)
+            fisher = fit_fisher_centered_multi_centroid(samples, k_per_class=4)
+            fisher_cents = fisher[4]
             _, _, canon_cents = fit_canonical_multi_centroid(samples, k_per_class=4)
             for cents in (fisher_cents, canon_cents):
                 self.assertEqual(sorted(cents.keys()), ["class_a", "class_b"])
                 for cls, subs in cents.items():
                     self.assertEqual(len(subs), min(n, 4), f"n={n} cls={cls}")
-            # Determinism across repeated fits
-            again = fit_fisher_centered_multi_centroid(samples, k_per_class=4)
-            self.assertEqual(again[4], fisher_cents)
+            # Every fitted value must remain exact across input class insertion orders.
+            reverse_order = dict(reversed(tuple(samples.items())))
+            self.assertEqual(fit_fisher_centered_multi_centroid(reverse_order, k_per_class=4), fisher)
         # Production parity: n == k_per_class must match the exact-stride grouping
         n = 4
         samples = {

@@ -1024,7 +1024,9 @@ enum GymExerciseIntelligence {
         capW: Double = 2.2,
         priorWVar: Double? = nil
     ) -> (mu: [Double], sd: [Double], fw: [Double], wg: [Double], centroids: [String: [[Double]]]) {
-        let allVecs = samplesByLabel.values.flatMap { $0 }
+        // Keep floating-point reductions independent of Dictionary iteration order.
+        let classOrder = samplesByLabel.keys.sorted().filter { !(samplesByLabel[$0]?.isEmpty ?? true) }
+        let allVecs = classOrder.flatMap { samplesByLabel[$0] ?? [] }
         guard let d = allVecs.first?.count, d > 0 else {
             let z = [Double](repeating: 0.0, count: 65)
             let o = [Double](repeating: 1.0, count: 65)
@@ -1033,11 +1035,12 @@ enum GymExerciseIntelligence {
         let mu = (0..<d).map { i in Stats.mean(allVecs.map { $0[i] }) }
         let sd = (0..<d).map { i in max(1e-6, Stats.mean(allVecs.map { ($0[i] - mu[i]) * ($0[i] - mu[i]) }).squareRoot()) }
         var zBy: [String: [[Double]]] = [:]
-        for (cls, vecs) in samplesByLabel where !vecs.isEmpty {
+        for cls in classOrder {
+            guard let vecs = samplesByLabel[cls] else { continue }
             zBy[cls] = vecs.map { v in (0..<d).map { (v[$0] - mu[$0]) / sd[$0] } }
         }
         let cMeans = zBy.mapValues { zs in (0..<d).map { i in Stats.mean(zs.map { $0[i] }) } }
-        let zAll = zBy.values.flatMap { $0 }
+        let zAll = classOrder.flatMap { zBy[$0] ?? [] }
         let gMean = (0..<d).map { i in Stats.mean(zAll.map { $0[i] }) }
         let nTot = Double(max(1, allVecs.count))
         let effPrior = priorWVar ?? max(0.20, min(1.0, 24.0 / nTot))
@@ -1045,7 +1048,8 @@ enum GymExerciseIntelligence {
         for i in 0..<d {
             if sd[i] <= 1e-5 { fw.append(0.0); continue }
             var bVar = 0.0, wVar = 0.0
-            for (c, zs) in zBy {
+            for c in classOrder {
+                guard let zs = zBy[c] else { continue }
                 let cm = cMeans[c]![i]
                 bVar += Double(zs.count) * (cm - gMean[i]) * (cm - gMean[i])
                 for z in zs { wVar += (z[i] - cm) * (z[i] - cm) }
@@ -1053,10 +1057,10 @@ enum GymExerciseIntelligence {
             fw.append(min(capW, max(floorW, ((bVar / nTot) / ((wVar / nTot) + effPrior)).squareRoot())))
         }
         let wBy = zBy.mapValues { zs in zs.map { z in (0..<d).map { z[$0] * fw[$0] } } }
-        let wAll = wBy.values.flatMap { $0 }
+        let wAll = classOrder.flatMap { wBy[$0] ?? [] }
         let wg = (0..<d).map { i in Stats.mean(wAll.map { $0[i] }) }
         var centroids: [String: [[Double]]] = [:]
-        for cls in wBy.keys.sorted() {
+        for cls in classOrder {
             guard let ws = wBy[cls], !ws.isEmpty else { continue }
             let embs = ws.map { v in l2Normalize((0..<d).map { v[$0] - wg[$0] }) }
             var subs: [[Double]] = []
