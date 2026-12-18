@@ -201,14 +201,34 @@ def _rowing_signature_score(
             score += 0.10
         return max(0.0, score)
 
-    accel_series = [r.accel_rms_g for r in r21_rows if r.accel_rms_g is not None]
-    if len(accel_series) < 20:
+    qualified = [
+        (r.unix, r.accel_rms_g)
+        for r in r21_rows
+        if r.accel_rms_g is not None and math.isfinite(r.accel_rms_g) and r.accel_rms_g >= 0
+    ]
+    if len(qualified) < 20:
+        return 0.0
+    accel_series = [a for _, a in qualified]
+    if min(accel_series) == max(accel_series):
         return 0.0
 
     mean_a = statistics.fmean(accel_series)
     detrended = [a - mean_a for a in accel_series]
-    zc = sum(1 for i in range(1, len(detrended)) if detrended[i - 1] * detrended[i] <= 0)
-    duration_s = max(1, r21_rows[-1].unix - r21_rows[0].unix + 1)
+    # A plateau at the mean contributes no crossing by itself; an absent
+    # second breaks continuity instead of connecting unrelated strokes.
+    zc = previous_sign = 0
+    previous_unix: int | None = None
+    for (unix, _), value in zip(qualified, detrended):
+        if previous_unix is not None and unix != previous_unix + 1:
+            previous_sign = 0
+        previous_unix = unix
+        if value == 0:
+            continue
+        sign = 1 if value > 0 else -1
+        if previous_sign and previous_sign != sign:
+            zc += 1
+        previous_sign = sign
+    duration_s = max(1, qualified[-1][0] - qualified[0][0] + 1)
     stroke_rate_cpm = (zc / 2.0) * (60.0 / duration_s)
     if 18.0 <= stroke_rate_cpm <= 40.0:
         score += 0.30

@@ -178,7 +178,9 @@ final class AppStore: ObservableObject {
             band.$assessmentIdentity.map { _ in () }.eraseToAnyPublisher(),
             band.$oxygenPipelineAssessment.map { _ in () }.eraseToAnyPublisher(),
             band.$respiratoryEvidenceSummary.map { _ in () }.eraseToAnyPublisher(),
-            $settings.map { $0.sleepNeedHours }.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
+            band.$persistedStressMinutes.map { _ in () }.eraseToAnyPublisher(),
+            band.$liveStressEstimate.map { _ in () }.eraseToAnyPublisher(),
+            $settings.map { _ in () }.eraseToAnyPublisher()
         ]
         monitorCancellable = Publishers.MergeMany(metricChanges)
             .sink { [weak self] in self?.scheduleDailyMetricPublication() }
@@ -351,11 +353,19 @@ final class AppStore: ObservableObject {
         let sleep = currentNightValue(.sleepPerformance, on: now)
         let strain = currentLocalStrain(on: now)
         let battery = band.batteryPresentation(at: now)
-        let stress = band.stress
-        let observed = stress.diagnostics?.lastUpdateUnix.map { Date(timeIntervalSince1970: Double($0)) }
+        let stressDisplay = StressMonitorPresentation(
+            v2: band.stressEngineV2,
+            persistedMinutes: band.persistedStressMinutes,
+            legacy: band.stress,
+            legacySeries: band.summary?.stressSeries ?? [],
+            now: now,
+            provisionalLive: band.liveStressConnected ? band.liveStressEstimate : nil
+        )
+        let recentStress = stressDisplay.isRecent ? valid(stressDisplay.index, range: 0...3) : nil
+        let observed = stressDisplay.isRecent ? stressDisplay.lastUnix.map { Date(timeIntervalSince1970: Double($0)) } : nil
         let snapshot = HealthWidgetSnapshot(dayKey: key, recovery: recovery, sleep: sleep,
                                             strain: strain, battery: battery.percent, savedAt: now,
-                                            stress: valid(stress.index, range: 0...3), stressObservedAt: observed,
+                                            stress: recentStress, stressObservedAt: observed,
                                             batteryObservedAt: battery.observedAt,
                                             hrv: vitals?.hrv, rhr: vitals?.rhr)
         let unchanged = lastSavedHealthWidgetSnapshot.map { prev in
@@ -410,7 +420,7 @@ final class AppStore: ObservableObject {
             startUnix: session.startUnix,
             endUnix: session.endUnix,
             kind: userKind,
-            steps: 0,
+            steps: max(0, session.stepDelta),
             meanHR: session.meanHRBPM,
             walkTicks: session.sport == .walking ? session.durationS : 0,
             runTicks: session.sport == .running ? session.durationS : 0,
@@ -539,6 +549,9 @@ final class AppStore: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.detectedGeneration == generation else { return }
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
+                if !eligible.isEmpty, self.settings.healthKitEnabled, self.health.state.isOn {
+                    Task { [weak self] in await self?.health.export(merged) }
+                }
             }
         }
     }

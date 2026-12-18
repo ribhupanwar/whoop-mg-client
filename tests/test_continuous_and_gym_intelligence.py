@@ -11,6 +11,7 @@ from whoop.continuous_activity_intelligence import (
     SportKind,
     _elliptical_signature_score,
     _provenance_step_rate_spm,
+    _rowing_signature_score,
     _score_window,
     detect_continuous_workouts,
 )
@@ -1224,6 +1225,17 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             detect_continuous_workouts(sub_p0, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_p0], max_pause_s=10)
             + detect_continuous_workouts(sub_seg, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_seg], max_pause_s=10),
         )
+
+    def test_rowing_stroke_rate_does_not_count_flat_samples_or_gaps(self) -> None:
+        def score(values: list[float], stride: int = 1) -> float:
+            rows = [R21SecondSummary(unix=90_000 + i * stride, accel_rms_g=value, gyro_rms_dps=55.0)
+                    for i, value in enumerate(values)]
+            return _rowing_signature_score(rows, None, 0, 0, 0)
+
+        self.assertEqual(score([0.25] * 30), 0.0)
+        self.assertEqual(score([0.125, 0.25, 0.375, 0.25] * 8), 0.0)
+        self.assertEqual(score([0.125, 0.375] * 15, stride=2), 0.0)
+        self.assertAlmostEqual(score([0.125, 0.375] * 15), 0.30)
 
     def test_batch8_9_rowing_stroke_rate_elliptical_symmetry_running_and_gym_rest_quiescence(self) -> None:
         # 1. Fixed rowing stroke rate (~30 SPM = ~1 zero-crossing/s over 30s R21 window -> 30.0 SPM, not 900.0)
