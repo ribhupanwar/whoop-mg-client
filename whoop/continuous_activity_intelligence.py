@@ -608,6 +608,10 @@ def detect_continuous_workouts(
         cursor = i_start - 1
         anchor_s = i_start
         while cursor >= min_i and (ordered[anchor_s].unix - ordered[cursor].unix) <= 45:
+            # Missing seconds are not evidence that the active bout continued.
+            gap += ordered[cursor + 1].unix - ordered[cursor].unix - 1
+            if gap > 8:
+                break
             if _is_active_sec(cursor):
                 i_start = cursor
                 gap = 0

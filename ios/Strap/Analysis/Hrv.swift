@@ -174,6 +174,25 @@ enum Hrv {
         }
     }
 
+    /// Research-only comparison for decoded invalid-slot provenance. Never used
+    /// by production scoring or daily publication. Use the same retransmission
+    /// selection, continuity rules and range gates as the pinned estimator.
+    static func shadowInvalidSlotBoundaryHRV(_ samples: [V18Sample]) -> HrvResult {
+        let rrRange = V18Decoder.minRRMS...V18Decoder.maxRRMS
+        var uniqueBySecond: [Int: V18Sample] = [:]
+        for sample in samples {
+            if let previous = uniqueBySecond[sample.unix],
+               !preferRetransmittedRR(sample.rrIntervalsMS, over: previous.rrIntervalsMS, rrRange: rrRange) {
+                continue
+            }
+            uniqueBySecond[sample.unix] = sample
+        }
+        let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
+        return evaluateRuns(contiguousRuns(ordered)) { sample in
+            sample.rrWithInvalidBoundaries.map { rrRange.contains($0) ? $0 : 0 }
+        }
+    }
+
     /// Compute RMSSD for live streaming samples across consecutive beats inside
     /// contiguous records. Never bridge missing timestamps or disconnect gaps:
     /// doing so creates artificial successive-NN deltas and inflates live HRV.

@@ -592,12 +592,26 @@ enum PhysiologicalFeatureProvider {
 
     // Group already-preserved R21 payloads for the gym shadow scorer only.
     // A gap or disputed second is never converted to quiet time or an adjacent sample.
+    struct GymR21Support {
+        let runStartTick: Int64
+        let coverage: Range<Int64>
+
+        func sharesSamples(with other: Self) -> Bool {
+            runStartTick == other.runStartTick && coverage.overlaps(other.coverage)
+        }
+    }
+
     struct GymR21Run {
+        let runStartTick: Int64
         let startTick: Int64
         let blocks: [Gen5IMUBuffer]
 
         var coverage: Range<Int64> {
             startTick..<(startTick + Int64(blocks.count) * 32_768)
+        }
+
+        var support: GymR21Support {
+            GymR21Support(runStartTick: runStartTick, coverage: coverage)
         }
 
         var startUnix: Double { Double(startTick) / 32_768 }
@@ -624,12 +638,13 @@ enum PhysiologicalFeatureProvider {
         var window: [Gen5IMUBuffer] = []
         window.reserveCapacity(capacity)
         var startTick: Int64 = 0
+        var runStartTick: Int64 = 0
         var lastTick: Int64?
         var lastIndex: UInt32?
         var unseenBlocks = 0
         func finishRun() {
             if unseenBlocks > 0 {
-                consume(GymR21Run(startTick: startTick, blocks: window))
+                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window))
             }
             window.removeAll(keepingCapacity: true)
             lastTick = nil
@@ -665,13 +680,16 @@ enum PhysiologicalFeatureProvider {
                tick != prev + 32_768 || imu.recordIndex != (seq &+ 1) {
                 finishRun()
             }
-            if window.isEmpty { startTick = tick }
+            if window.isEmpty {
+                runStartTick = tick
+                startTick = tick
+            }
             window.append(imu)
             unseenBlocks += 1
             lastTick = tick
             lastIndex = imu.recordIndex
             if window.count == capacity {
-                consume(GymR21Run(startTick: startTick, blocks: window))
+                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window))
                 window = Array(window.suffix(overlap))
                 startTick = tick - Int64(overlap - 1) * 32_768
                 unseenBlocks = 0
@@ -680,16 +698,26 @@ enum PhysiologicalFeatureProvider {
         finishRun()
     }
 
-    static func coalescedGymCoverage(_ ranges: [Range<Int64>]) -> [Range<Int64>] {
-        var result: [Range<Int64>] = []
-        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
-            if let last = result.last, range.lowerBound <= last.upperBound {
-                result[result.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
-            } else {
-                result.append(range)
-            }
+    // Even adjacent or overlapping tick ranges cannot prove continuity if
+    // the packet sequence or subsecond phase caused a run boundary.
+    static func recordGymCoverage(_ support: GymR21Support, in observed: inout [Int64: Range<Int64>]) {
+        if let existing = observed[support.runStartTick] {
+            let lower = min(existing.lowerBound, support.coverage.lowerBound)
+            let upper = max(existing.upperBound, support.coverage.upperBound)
+            observed[support.runStartTick] = lower..<upper
+        } else {
+            observed[support.runStartTick] = support.coverage
         }
-        return result
+    }
+
+    static func isObservedGymRest(
+        start: Double, end: Double, priorRun: Int64, nextRun: Int64,
+        observed: [Int64: Range<Int64>]
+    ) -> Bool {
+        guard priorRun == nextRun, end - start >= 10.0, let coverage = observed[priorRun] else {
+            return false
+        }
+        return Double(coverage.lowerBound) / 32_768 <= start && end <= Double(coverage.upperBound) / 32_768
     }
 
     struct Snapshot: Equatable {
@@ -1298,11 +1326,12 @@ enum PhysiologicalFeatureProvider {
             // decoded window and overlap only inside verified contiguous runs.
             var gymSummary: GymExerciseIntelligence.Summary? = nil
             if !deepFrames.isEmpty {
-                var mergedSets: [(set: GymExerciseIntelligence.ExerciseSetSegment, coverage: Range<Int64>)] = []
-                var observedRanges: [Range<Int64>] = []
+                var mergedSets: [(set: GymExerciseIntelligence.ExerciseSetSegment, support: GymR21Support)] = []
+                var observedRanges: [Int64: Range<Int64>] = [:]
                 PhysiologicalFeatureProvider.forEachGymR21Window(deepFrames) { run in
                     autoreleasepool {
-                        observedRanges.append(run.coverage)
+                        let support = run.support
+                        PhysiologicalFeatureProvider.recordGymCoverage(support, in: &observedRanges)
                         guard run.blocks.count >= 2 else { return }
                         let cap = run.blocks.count * 100
                         var ax: [Double] = []; ax.reserveCapacity(cap)
@@ -1327,34 +1356,35 @@ enum PhysiologicalFeatureProvider {
                         )
                         for cand in chunkSummary.sets {
                             if let existingIdx = mergedSets.firstIndex(where: {
-                                $0.coverage.overlaps(run.coverage)
+                                $0.support.sharesSamples(with: support)
                                     && (abs($0.set.startUnix - cand.startUnix) <= 2.5
                                         || ($0.set.endUnix >= cand.startUnix - 1.0
                                             && cand.endUnix >= $0.set.startUnix - 1.0))
                             }) {
                                 if cand.repCount > mergedSets[existingIdx].set.repCount {
-                                    mergedSets[existingIdx] = (cand, run.coverage)
+                                    mergedSets[existingIdx] = (cand, support)
                                 }
                             } else {
-                                mergedSets.append((cand, run.coverage))
+                                mergedSets.append((cand, support))
                             }
                         }
                     }
                 }
                 if !mergedSets.isEmpty {
-                    let sets = mergedSets.map { $0.set }.sorted { $0.startUnix < $1.startUnix }
-                    let coverage = PhysiologicalFeatureProvider.coalescedGymCoverage(observedRanges)
+                    let ordered = mergedSets.sorted { $0.set.startUnix < $1.set.startUnix }
+                    let sets = ordered.map { $0.set }
                     var mergedRests: [GymExerciseIntelligence.RestSegment] = []
-                    for i in 1..<sets.count {
-                        let start = sets[i - 1].endUnix
-                        let end = sets[i].startUnix
-                        let duration = end - start
-                        // Missing time is unknown, not gym rest.
-                        if duration >= 10.0 && coverage.contains(where: {
-                            Double($0.lowerBound) / 32_768 <= start
-                                && end <= Double($0.upperBound) / 32_768
-                        }) {
-                            mergedRests.append(.init(startUnix: start, endUnix: end, durationSeconds: duration))
+                    for i in 1..<ordered.count {
+                        let prior = ordered[i - 1]
+                        let next = ordered[i]
+                        let start = prior.set.endUnix
+                        let end = next.set.startUnix
+                        // Missing or disputed continuity is unknown, not gym rest.
+                        if PhysiologicalFeatureProvider.isObservedGymRest(
+                            start: start, end: end, priorRun: prior.support.runStartTick,
+                            nextRun: next.support.runStartTick, observed: observedRanges
+                        ) {
+                            mergedRests.append(.init(startUnix: start, endUnix: end, durationSeconds: end - start))
                         }
                     }
                     gymSummary = GymExerciseIntelligence.Summary(
