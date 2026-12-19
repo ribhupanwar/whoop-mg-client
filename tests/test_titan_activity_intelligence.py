@@ -264,6 +264,84 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         self.assertEqual(segs[1].start_unix, 1480)
         self.assertEqual(fsm.state, LifecycleState.ENDED_WORKOUT)
 
+    def test_multisport_24h_incremental_lifecycle_fixture(self):
+        """Deterministic full-day replay: rest -> confirm -> pause/resume -> stable sport
+        shift split -> telemetry gap isolation -> unknown discovery -> grace-exceeded end.
+        Pins the exact state trajectory and segment boundaries; double replay must match."""
+
+        def build():
+            fsm = TitanMultisportStateMachine(
+                confirm_active_s=60, pause_grace_s=60, max_gap_s=90, transition_confirm_s=60
+            )
+            t = 0
+            states = []
+
+            def run(n, sport, conf, active=True, dur=30):
+                nonlocal t
+                for _ in range(n):
+                    states.append(fsm.step(
+                        window_start_unix=t, window_end_unix=t + dur - 1,
+                        active=active, sport=sport, confidence=conf,
+                    ))
+                    t += dur
+
+            # Night: stationary rest
+            run(4, TitanSportSublabel.STATIONARY_REST, 0.90, active=False)
+            # Morning run: short window -> ordinary, then candidate, then confirmed
+            run(1, TitanSportSublabel.RUNNING, 0.95, dur=10)
+            run(1, TitanSportSublabel.RUNNING, 0.95)
+            run(1, TitanSportSublabel.RUNNING, 0.95)
+            run(1, TitanSportSublabel.RUNNING, 0.95)
+            # Pause within grace, then resume
+            run(2, TitanSportSublabel.RUNNING, 0.95, active=False)
+            run(1, TitanSportSublabel.RUNNING, 0.95)
+            run(1, TitanSportSublabel.RUNNING, 0.95)
+            # Stable shift to elliptical -> split once transition_confirm_s elapses
+            run(1, TitanSportSublabel.ELLIPTICAL, 0.90)
+            run(1, TitanSportSublabel.ELLIPTICAL, 0.90)
+            # 200s telemetry gap, then evening: unknown discovery, then run, then end
+            t += 200
+            run(2, TitanSportSublabel.UNKNOWN, 0.20)
+            run(1, TitanSportSublabel.RUNNING, 0.90)
+            run(1, TitanSportSublabel.RUNNING, 0.90)
+            run(3, TitanSportSublabel.RUNNING, 0.90, active=False)
+            return fsm, states
+
+        fsm, states = build()
+        # Exact state trajectory contract for the full day
+        self.assertEqual(states, [
+            LifecycleState.STATIONARY_REST, LifecycleState.STATIONARY_REST,
+            LifecycleState.STATIONARY_REST, LifecycleState.STATIONARY_REST,
+            LifecycleState.ORDINARY_MOVEMENT,
+            LifecycleState.CANDIDATE_WORKOUT,
+            LifecycleState.CONFIRMED_WORKOUT, LifecycleState.CONFIRMED_WORKOUT,
+            LifecycleState.TEMPORARY_PAUSE, LifecycleState.TEMPORARY_PAUSE,
+            LifecycleState.RESUMED_WORKOUT,
+            LifecycleState.CONFIRMED_WORKOUT,
+            LifecycleState.TRANSITION_PENDING,
+            LifecycleState.CONFIRMED_WORKOUT,
+            LifecycleState.UNKNOWN_MOVEMENT, LifecycleState.UNKNOWN_MOVEMENT,
+            LifecycleState.CONFIRMED_WORKOUT, LifecycleState.CONFIRMED_WORKOUT,
+            LifecycleState.TEMPORARY_PAUSE, LifecycleState.TEMPORARY_PAUSE,
+            LifecycleState.ENDED_WORKOUT,
+        ])
+        segs = fsm.finalize()
+        self.assertEqual(fsm.state, LifecycleState.ENDED_WORKOUT)
+        self.assertEqual(
+            [(s.sport, s.start_unix, s.end_unix, s.confirmed_unix) for s in segs],
+            [
+                (TitanSportSublabel.RUNNING, 120, 339, 189),
+                (TitanSportSublabel.ELLIPTICAL, 340, 399, 399),
+                (TitanSportSublabel.RUNNING, 600, 719, 689),
+            ],
+        )
+        self.assertEqual(segs[0].family, TitanActivityFamily.LOCOMOTION)
+        self.assertEqual(segs[1].family, TitanActivityFamily.CYCLIC_CARDIO)
+        self.assertEqual(segs[2].family, TitanActivityFamily.LOCOMOTION)
+        # Determinism: identical replay yields identical segments
+        fsm2, _ = build()
+        self.assertEqual(fsm2.finalize(), segs)
+
 
 if __name__ == "__main__":
     unittest.main()
