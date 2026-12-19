@@ -27,5 +27,16 @@ class TestMtuReport(unittest.TestCase):
         self.assertEqual(report["initial_mtu"], ATT_DEFAULT_MTU)
 
 
+    def test_winrt_missing_session_reports_unknown_negotiated_mtu(self):
+        class WinRTDisconnectedClient:
+            @property
+            def mtu_size(self):
+                raise AssertionError("GATT session unavailable")
+
+        report = mtu_report(WinRTDisconnectedClient())
+        self.assertIsNone(report["negotiated_mtu"])
+        self.assertEqual(report["initial_mtu"], ATT_DEFAULT_MTU)
+
+
 if __name__ == "__main__":
     unittest.main()
