@@ -227,6 +227,11 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         fv = extract_titan_cardio_features(ax, ay, az, gx, gy, gz, sample_rate_hz=10.0)
         self.assertEqual(len(fv.features), 43)
         self.assertTrue(all(math.isfinite(v) for v in fv.features))
+        # Golden parity pins shared with Swift XCTest TitanActivityIntelligenceTests
+        for got, exp in zip(fv.features[:4], [0.9282791216, 0.3094263739, 0.2062842493, 0.6777979675]):
+            self.assertAlmostEqual(got, exp, places=8)
+        for got, exp in zip(fv.features[-4:], [-0.7532246809, 0.0428520372, -0.5546147889, -0.6339950374]):
+            self.assertAlmostEqual(got, exp, places=8)
 
         tracker = TitanUnknownDiscoveryTracker(similarity_threshold=0.90, max_clusters=4)
         self.assertIsNone(tracker.observe_unknown_bout(fv, duration_s=120, seen_unix=1000))
