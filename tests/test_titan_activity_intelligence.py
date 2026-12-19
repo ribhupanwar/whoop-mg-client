@@ -143,6 +143,28 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         bundle_small = fit_titan_classifier({"shoulder_press": samples[:3]}, k_per_class=8)
         self.assertEqual(len(bundle_small.prototypes["shoulder_press"]), 3)
 
+    def test_fitter_edge_cases_empty_invalid_k_and_determinism(self):
+        v = self._schema_fixture
+        # Empty inputs yield an empty bundle; scoring against it rejects as empty_model
+        empty = fit_titan_classifier({})
+        self.assertFalse(empty.prototypes)
+        self.assertEqual(score_titan_classifier(v(1.0), empty).rejected_reason, "empty_model")
+        self.assertFalse(fit_titan_classifier({"A": []}).prototypes)
+        # Invalid k (zero/negative) clamps to exactly one prototype per class
+        samples = [v(-1.0 + 0.1 * i, 37) for i in range(5)]
+        for k in (0, -3):
+            with self.subTest(k=k):
+                bundle = fit_titan_classifier({"A": samples}, k_per_class=k)
+                self.assertEqual(len(bundle.prototypes["A"]), 1)
+        # Single-sample class stays bounded at one prototype
+        one = fit_titan_classifier({"A": samples[:1]}, k_per_class=4)
+        self.assertEqual(len(one.prototypes["A"]), 1)
+        # Determinism: repeated fits on identical input produce identical bundles
+        self.assertEqual(
+            fit_titan_classifier({"A": samples}, k_per_class=3),
+            fit_titan_classifier({"A": samples}, k_per_class=3),
+        )
+
     def test_gym_classification_calibration_ood_and_reversible_personalization(self):
         specs = {
             "shoulder_press": (-0.94, 0.29, 0.10, 0.30, 0.06, 0.04, 24.0),
@@ -205,6 +227,11 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         fv = extract_titan_cardio_features(ax, ay, az, gx, gy, gz, sample_rate_hz=10.0)
         self.assertEqual(len(fv.features), 43)
         self.assertTrue(all(math.isfinite(v) for v in fv.features))
+        # Golden parity pins shared with Swift XCTest TitanActivityIntelligenceTests
+        for got, exp in zip(fv.features[:4], [0.9282791216, 0.3094263739, 0.2062842493, 0.6777979675]):
+            self.assertAlmostEqual(got, exp, places=8)
+        for got, exp in zip(fv.features[-4:], [-0.7532246809, 0.0428520372, -0.5546147889, -0.6339950374]):
+            self.assertAlmostEqual(got, exp, places=8)
 
         tracker = TitanUnknownDiscoveryTracker(similarity_threshold=0.90, max_clusters=4)
         self.assertIsNone(tracker.observe_unknown_bout(fv, duration_s=120, seen_unix=1000))
