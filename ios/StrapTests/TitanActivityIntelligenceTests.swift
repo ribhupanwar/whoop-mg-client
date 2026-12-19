@@ -86,12 +86,20 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(fv3.features.count, 29)
         XCTAssertEqual(Array(fv6.features.prefix(29)), fv3.features)
 
-        let expectedGymHead = [0.9515860434, -0.9432469746, 0.3131126491, 0.1106599016]
-        let expectedGymTail = [0.9776319653, 0.9284826489, 0.3216158726, 0.1856965298]
-        for (got, exp) in zip(fv6.features.prefix(4), expectedGymHead) {
-            XCTAssertEqual(got, exp, accuracy: 1e-8)
-        }
-        for (got, exp) in zip(fv6.features.suffix(4), expectedGymTail) {
+        // Complete 37-D golden vector (every dimension), shared verbatim with Python
+        // tests/test_titan_activity_intelligence.py GOLDEN_GYM_37.
+        let expectedGym37: [Double] = [
+            0.9515860434, -0.9432469746, 0.3131126491, 0.1106599016, 0.9755372174,
+            0.1829132283, 0.1219421522, 0.8494059769, 0.5277399800, 1.0000000000,
+            0.8494059769, 0.2042527470, 0.1760371051, 0.1994920783, 0.0578965032,
+            0.1272248741, -1.3980656222, 0.1062500000, 0.1978416064, 0.3725785980,
+            0.7284997276, 0.4283300969, 0.5484000673, 0.0181596420, 0.0051101938,
+            0.3469396009, -0.4954080304, -0.3719994706, 0.2551318183, 1.0953837043,
+            0.8783135073, 0.8650757649, 0.9078556503, 0.9776319653, 0.9284826489,
+            0.3216158726, 0.1856965298,
+        ]
+        XCTAssertEqual(fv6.features.count, expectedGym37.count)
+        for (got, exp) in zip(fv6.features, expectedGym37) {
             XCTAssertEqual(got, exp, accuracy: 1e-8)
         }
 
@@ -106,12 +114,21 @@ final class TitanActivityIntelligenceTests: XCTestCase {
             sampleRateHz: 10.0
         )
         XCTAssertEqual(fvc.features.count, 43)
-        let expectedCardioHead = [0.9282791216, 0.3094263739, 0.2062842493, 0.6777979675]
-        let expectedCardioTail = [-0.7532246809, 0.0428520372, -0.5546147889, -0.6339950374]
-        for (got, exp) in zip(fvc.features.prefix(4), expectedCardioHead) {
-            XCTAssertEqual(got, exp, accuracy: 1e-8)
-        }
-        for (got, exp) in zip(fvc.features.suffix(4), expectedCardioTail) {
+        // Complete 43-D golden vector (every dimension), shared verbatim with Python
+        // tests/test_titan_activity_intelligence.py GOLDEN_CARDIO_43.
+        let expectedCardio43: [Double] = [
+            0.9282791216, 0.3094263739, 0.2062842493, 0.6777979675, 0.6782510930,
+            0.2043404200, 0.2014486594, 0.0391439150, 0.9843758316, 0.1424321019,
+            1.2913279183, 3.5641064244, 2.6675696637, 0.3907240637, 2.8400007422,
+            1.3376274937, 0.4809550695, 0.4932044112, 0.0000000000, 0.0258405193,
+            0.1083577159, 0.1064676428, 0.4768233438, 0.3083512975, 0.0618351265,
+            0.0498437817, 0.0740130941, 0.8143079977, -0.8460320666, -0.3014339684,
+            0.6763142034, -0.3821711569, 0.2393457718, 0.4630509094, -0.7140016954,
+            0.0267104653, -0.5310495732, -0.6048045621, 0.5083953745, -0.7532246809,
+            0.0428520372, -0.5546147889, -0.6339950374,
+        ]
+        XCTAssertEqual(fvc.features.count, expectedCardio43.count)
+        for (got, exp) in zip(fvc.features, expectedCardio43) {
             XCTAssertEqual(got, exp, accuracy: 1e-8)
         }
     }

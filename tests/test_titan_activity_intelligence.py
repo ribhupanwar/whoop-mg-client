@@ -52,6 +52,32 @@ def _synth_imu(
     return ax, ay, az, gx, gy, gz
 
 
+# Complete golden feature vectors shared verbatim with Swift XCTest
+# TitanActivityIntelligenceTests (expectedGym37 / expectedCardio43). Pinning every
+# dimension - not just head/tail - catches Python/Swift parity drift in any feature.
+GOLDEN_GYM_37 = [
+    0.9515860434, -0.9432469746, 0.3131126491, 0.1106599016, 0.9755372174,
+    0.1829132283, 0.1219421522, 0.8494059769, 0.5277399800, 1.0000000000,
+    0.8494059769, 0.2042527470, 0.1760371051, 0.1994920783, 0.0578965032,
+    0.1272248741, -1.3980656222, 0.1062500000, 0.1978416064, 0.3725785980,
+    0.7284997276, 0.4283300969, 0.5484000673, 0.0181596420, 0.0051101938,
+    0.3469396009, -0.4954080304, -0.3719994706, 0.2551318183, 1.0953837043,
+    0.8783135073, 0.8650757649, 0.9078556503, 0.9776319653, 0.9284826489,
+    0.3216158726, 0.1856965298,
+]
+GOLDEN_CARDIO_43 = [
+    0.9282791216, 0.3094263739, 0.2062842493, 0.6777979675, 0.6782510930,
+    0.2043404200, 0.2014486594, 0.0391439150, 0.9843758316, 0.1424321019,
+    1.2913279183, 3.5641064244, 2.6675696637, 0.3907240637, 2.8400007422,
+    1.3376274937, 0.4809550695, 0.4932044112, 0.0000000000, 0.0258405193,
+    0.1083577159, 0.1064676428, 0.4768233438, 0.3083512975, 0.0618351265,
+    0.0498437817, 0.0740130941, 0.8143079977, -0.8460320666, -0.3014339684,
+    0.6763142034, -0.3821711569, 0.2393457718, 0.4630509094, -0.7140016954,
+    0.0267104653, -0.5310495732, -0.6048045621, 0.5083953745, -0.7532246809,
+    0.0428520372, -0.5546147889, -0.6339950374,
+]
+
+
 class TestTitanActivityIntelligence(unittest.TestCase):
     @staticmethod
     def _schema_fixture(x, size=1):
@@ -109,9 +135,9 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         # Accel-only prefix matches 6-axis prefix identically when orientation mode matches
         self.assertEqual(fv6.features[:29], fv3.features)
         # Golden parity pins shared with Swift XCTest TitanActivityIntelligenceTests
-        for got, exp in zip(fv6.features[:4], [0.9515860434, -0.9432469746, 0.3131126491, 0.1106599016]):
-            self.assertAlmostEqual(got, exp, places=8)
-        for got, exp in zip(fv6.features[-4:], [0.9776319653, 0.9284826489, 0.3216158726, 0.1856965298]):
+        # Complete 37-D vector (every dimension), not just head/tail.
+        self.assertEqual(len(fv6.features), len(GOLDEN_GYM_37))
+        for got, exp in zip(fv6.features, GOLDEN_GYM_37):
             self.assertAlmostEqual(got, exp, places=8)
 
     def test_mount_invariant_sign_and_axis_flip_invariance(self):
@@ -228,9 +254,9 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         self.assertEqual(len(fv.features), 43)
         self.assertTrue(all(math.isfinite(v) for v in fv.features))
         # Golden parity pins shared with Swift XCTest TitanActivityIntelligenceTests
-        for got, exp in zip(fv.features[:4], [0.9282791216, 0.3094263739, 0.2062842493, 0.6777979675]):
-            self.assertAlmostEqual(got, exp, places=8)
-        for got, exp in zip(fv.features[-4:], [-0.7532246809, 0.0428520372, -0.5546147889, -0.6339950374]):
+        # Complete 43-D vector (every dimension), not just head/tail.
+        self.assertEqual(len(fv.features), len(GOLDEN_CARDIO_43))
+        for got, exp in zip(fv.features, GOLDEN_CARDIO_43):
             self.assertAlmostEqual(got, exp, places=8)
 
         tracker = TitanUnknownDiscoveryTracker(similarity_threshold=0.90, max_clusters=4)
