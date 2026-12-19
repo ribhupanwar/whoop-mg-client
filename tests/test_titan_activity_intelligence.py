@@ -143,6 +143,28 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         bundle_small = fit_titan_classifier({"shoulder_press": samples[:3]}, k_per_class=8)
         self.assertEqual(len(bundle_small.prototypes["shoulder_press"]), 3)
 
+    def test_fitter_edge_cases_empty_invalid_k_and_determinism(self):
+        v = self._schema_fixture
+        # Empty inputs yield an empty bundle; scoring against it rejects as empty_model
+        empty = fit_titan_classifier({})
+        self.assertFalse(empty.prototypes)
+        self.assertEqual(score_titan_classifier(v(1.0), empty).rejected_reason, "empty_model")
+        self.assertFalse(fit_titan_classifier({"A": []}).prototypes)
+        # Invalid k (zero/negative) clamps to exactly one prototype per class
+        samples = [v(-1.0 + 0.1 * i, 37) for i in range(5)]
+        for k in (0, -3):
+            with self.subTest(k=k):
+                bundle = fit_titan_classifier({"A": samples}, k_per_class=k)
+                self.assertEqual(len(bundle.prototypes["A"]), 1)
+        # Single-sample class stays bounded at one prototype
+        one = fit_titan_classifier({"A": samples[:1]}, k_per_class=4)
+        self.assertEqual(len(one.prototypes["A"]), 1)
+        # Determinism: repeated fits on identical input produce identical bundles
+        self.assertEqual(
+            fit_titan_classifier({"A": samples}, k_per_class=3),
+            fit_titan_classifier({"A": samples}, k_per_class=3),
+        )
+
     def test_gym_classification_calibration_ood_and_reversible_personalization(self):
         specs = {
             "shoulder_press": (-0.94, 0.29, 0.10, 0.30, 0.06, 0.04, 24.0),
