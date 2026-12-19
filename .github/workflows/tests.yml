@@ -46,6 +46,7 @@ jobs:
       - run: python -m tools.test_research_activity_validation_v360 -v
       - run: python -m tools.research_activity_temporal_repair_v343 -v
       - run: python -m tools.test_research_activity_failure_funnel -v
+      - run: python -m tools.test_walking_stairs_shadow -v
 
   activity-temporal-full-replay:
     if: ${{ github.event_name == 'pull_request' && (github.head_ref == 'fix/activity-confirmed-sleep-boundary-20261214' || github.head_ref == 'fix/xcode26-gym-typecheck-and-phase251-notes-20261217') }}
