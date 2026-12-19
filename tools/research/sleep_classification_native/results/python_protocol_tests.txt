@@ -1,0 +1,1029 @@
+test_evaluate_metric_ab_reports_mae_rmse_bias_and_improvement (tests.test_accuracy_lab.TestLongitudinalAB.test_evaluate_metric_ab_reports_mae_rmse_bias_and_improvement) ... ok
+test_render_markdown_and_html (tests.test_accuracy_lab.TestReportGenerator.test_render_markdown_and_html) ... ok
+test_close_agreement (tests.test_accuracy_lab.TestRootCauseClassifier.test_close_agreement) ... ok
+test_hrv_sws_isolation (tests.test_accuracy_lab.TestRootCauseClassifier.test_hrv_sws_isolation) ... ok
+test_missing_sensor_packets (tests.test_accuracy_lab.TestRootCauseClassifier.test_missing_sensor_packets) ... ok
+test_rhr_5min_dip (tests.test_accuracy_lab.TestRootCauseClassifier.test_rhr_5min_dip) ... ok
+test_strain_formula (tests.test_accuracy_lab.TestRootCauseClassifier.test_strain_formula) ... ok
+test_empty_samples (tests.test_accuracy_lab.TestSensorQualityMonitor.test_empty_samples) ... ok
+test_nominal_continuous_samples (tests.test_accuracy_lab.TestSensorQualityMonitor.test_nominal_continuous_samples) ... ok
+test_packet_loss_pending_sync (tests.test_accuracy_lab.TestSensorQualityMonitor.test_packet_loss_pending_sync) ... ok
+test_rr_validity_filtering (tests.test_accuracy_lab.TestSensorQualityMonitor.test_rr_validity_filtering) ... ok
+test_compare_cycle_metrics (tests.test_accuracy_lab.TestWhoopStrapComparator.test_compare_cycle_metrics) ... ok
+test_load_whoop_cycles (tests.test_accuracy_lab.TestWhoopStrapComparator.test_load_whoop_cycles) ... ok
+test_load_whoop_sleeps (tests.test_accuracy_lab.TestWhoopStrapComparator.test_load_whoop_sleeps) ... ok
+test_parse_timestamp (tests.test_accuracy_lab.TestWhoopStrapComparator.test_parse_timestamp) ... ok
+test_arm_motion_while_still_is_not_a_session (tests.test_activity.TestDetectActivities.test_arm_motion_while_still_is_not_a_session) ... ok
+test_brief_stop_inside_a_session_is_closed (tests.test_activity.TestDetectActivities.test_brief_stop_inside_a_session_is_closed) ... ok
+test_candidate_diagnostics_separates_daily_movement (tests.test_activity.TestDetectActivities.test_candidate_diagnostics_separates_daily_movement) ... ok
+test_casual_stepping_without_gait_does_not_become_workout (tests.test_activity.TestDetectActivities.test_casual_stepping_without_gait_does_not_become_workout) ... ok
+test_casual_walk_with_steps_does_not_become_workout (tests.test_activity.TestDetectActivities.test_casual_walk_with_steps_does_not_become_workout) ... ok
+test_casual_walking_around_house_does_not_create_workout (tests.test_activity.TestDetectActivities.test_casual_walking_around_house_does_not_create_workout) ... ok
+test_disjoint_hr_and_motion_are_not_workout_evidence (tests.test_activity.TestDetectActivities.test_disjoint_hr_and_motion_are_not_workout_evidence) ... ok
+test_elevated_hr_without_gait_is_a_workout (tests.test_activity.TestDetectActivities.test_elevated_hr_without_gait_is_a_workout) ... ok
+test_four_minute_burst_is_not_a_session (tests.test_activity.TestDetectActivities.test_four_minute_burst_is_not_a_session) ... ok
+test_gait_works_without_a_hr_baseline (tests.test_activity.TestDetectActivities.test_gait_works_without_a_hr_baseline) ... ok
+test_gym_and_stationary_cardio_is_confirmed_workout (tests.test_activity.TestDetectActivities.test_gym_and_stationary_cardio_is_confirmed_workout) ... ok
+test_measured_run_survives_missing_acceleration (tests.test_activity.TestDetectActivities.test_measured_run_survives_missing_acceleration) ... ok
+test_no_step_data_and_no_gait_is_unclassified_cardio (tests.test_activity.TestDetectActivities.test_no_step_data_and_no_gait_is_unclassified_cardio) ... ok
+test_off_wrist_seconds_are_ignored (tests.test_activity.TestDetectActivities.test_off_wrist_seconds_are_ignored) ... ok
+test_office_walking_throughout_day_does_not_create_workout (tests.test_activity.TestDetectActivities.test_office_walking_throughout_day_does_not_create_workout) ... ok
+test_resting_cadence_byte_does_not_create_a_session (tests.test_activity.TestDetectActivities.test_resting_cadence_byte_does_not_create_a_session) ... ok
+test_run_is_detected_and_labelled_from_gait (tests.test_activity.TestDetectActivities.test_run_is_detected_and_labelled_from_gait) ... ok
+test_running_is_confirmed_run_workout (tests.test_activity.TestDetectActivities.test_running_is_confirmed_run_workout) ... ok
+test_shopping_and_errands_with_pauses_does_not_create_workout (tests.test_activity.TestDetectActivities.test_shopping_and_errands_with_pauses_does_not_create_workout) ... ok
+test_short_brisk_walk_does_not_autosave_workout (tests.test_activity.TestDetectActivities.test_short_brisk_walk_does_not_autosave_workout) ... ok
+test_sparse_concurrent_evidence_cannot_chain_into_workout (tests.test_activity.TestDetectActivities.test_sparse_concurrent_evidence_cannot_chain_into_workout) ... ok
+test_sustained_brisk_walking_with_elevated_hr_is_workout (tests.test_activity.TestDetectActivities.test_sustained_brisk_walking_with_elevated_hr_is_workout) ... ok
+test_ten_minute_comparison_mode (tests.test_activity.TestDetectActivities.test_ten_minute_comparison_mode) ... ok
+test_unverified_gait_cannot_label_run_without_step_data (tests.test_activity.TestDetectActivities.test_unverified_gait_cannot_label_run_without_step_data) ... ok
+test_aligned_independent_agreement (tests.test_adaptive_fusion.AdaptiveFusionTests.test_aligned_independent_agreement) ... ok
+test_bad_provenance_window_and_quality (tests.test_adaptive_fusion.AdaptiveFusionTests.test_bad_provenance_window_and_quality) ... ok
+test_disagreement_never_averages (tests.test_adaptive_fusion.AdaptiveFusionTests.test_disagreement_never_averages) ... ok
+test_future_reference_cannot_change_offset (tests.test_adaptive_fusion.AdaptiveFusionTests.test_future_reference_cannot_change_offset) ... ok
+test_heldout_bounded_calibration (tests.test_adaptive_fusion.AdaptiveFusionTests.test_heldout_bounded_calibration) ... ok
+test_large_offset_rejected (tests.test_adaptive_fusion.AdaptiveFusionTests.test_large_offset_rejected) ... ok
+test_no_promotion_on_missing_coverage (tests.test_adaptive_fusion.AdaptiveFusionTests.test_no_promotion_on_missing_coverage) ... ok
+test_reference_and_scope_guards (tests.test_adaptive_fusion.AdaptiveFusionTests.test_reference_and_scope_guards) ... ok
+test_same_lineage_or_duplicate_does_not_vote (tests.test_adaptive_fusion.AdaptiveFusionTests.test_same_lineage_or_duplicate_does_not_vote) ... ok
+test_cloud_privacy_consent_isolation (tests.test_ai_coach.TestCoachBiometricSnapshot.test_cloud_privacy_consent_isolation)
+When shareHealthWithCloud is False, context must be None/empty. ... ok
+test_search_query_biometric_sanitization (tests.test_ai_coach.TestCoachBiometricSnapshot.test_search_query_biometric_sanitization)
+Web search queries must strictly exclude health vitals and numbers. ... ok
+test_snapshot_includes_today_yesterday_and_baseline (tests.test_ai_coach.TestCoachBiometricSnapshot.test_snapshot_includes_today_yesterday_and_baseline) ... ok
+test_structured_multiturn_messages (tests.test_ai_coach.TestCoachBiometricSnapshot.test_structured_multiturn_messages)
+Verifies messages payload builds proper role-based turns without echoing. ... ok
+test_waiting_message_rotation (tests.test_ai_coach.TestCoachBiometricSnapshot.test_waiting_message_rotation)
+Verifies WHOOP-verified waiting statuses cycle properly. ... ok
+test_activity_duplicate_suppression (tests.test_algorithm_parity_5802.TestWHOOP5802AlgorithmParity.test_activity_duplicate_suppression)
+Auto-detected activities overlapping >= 50% are suppressed. ... ok
+test_duplicate_overlap_exact_half_inclusive (tests.test_algorithm_parity_5802.TestWHOOP5802AlgorithmParity.test_duplicate_overlap_exact_half_inclusive) ... ok
+test_single_second_duplicate_and_disjoint (tests.test_algorithm_parity_5802.TestWHOOP5802AlgorithmParity.test_single_second_duplicate_and_disjoint) ... ok
+test_sleep_window_ceiling_twelve_hours (tests.test_algorithm_parity_5802.TestWHOOP5802AlgorithmParity.test_sleep_window_ceiling_twelve_hours)
+WHOOP 5.80.2 SleepWindow.swift TWELVE_HOUR limit rejects runs > 12 hours. ... ok
+test_sws_resting_hrv_fallback_to_quiet_when_insufficient_deep (tests.test_algorithm_parity_5802.TestWHOOP5802AlgorithmParity.test_sws_resting_hrv_fallback_to_quiet_when_insufficient_deep)
+When deep sleep has < 20 NN beats, sws_resting_hrv safely falls back to quiet window. ... ok
+test_sws_resting_hrv_preferred_when_sufficient_data (tests.test_algorithm_parity_5802.TestWHOOP5802AlgorithmParity.test_sws_resting_hrv_preferred_when_sufficient_data)
+When SWS deep epochs contain >= 20 NN beats, sws_resting_hrv returns SWS RMSSD. ... ok
+test_get_reserve_with_heart_rate (tests.test_algorithm_parity_5802.TestWhoop5802KarvonenParity.test_get_reserve_with_heart_rate) ... ok
+test_live_strain_accumulation_parity (tests.test_algorithm_parity_5802.TestWhoop5802KarvonenParity.test_live_strain_accumulation_parity) ... ok
+test_aligns_on_shared_timestamps_only (tests.test_benchmark_research_candidates.AlignTests.test_aligns_on_shared_timestamps_only) ... ok
+test_missing_reference_value_counted (tests.test_benchmark_research_candidates.AlignTests.test_missing_reference_value_counted) ... ok
+test_non_finite_dropped_not_zeroed (tests.test_benchmark_research_candidates.AlignTests.test_non_finite_dropped_not_zeroed) ... ok
+test_benchmark_series_scores_each_candidate (tests.test_benchmark_research_candidates.BenchmarkTests.test_benchmark_series_scores_each_candidate) ... ok
+test_constant_series_correlation_is_none_not_zero (tests.test_benchmark_research_candidates.BenchmarkTests.test_constant_series_correlation_is_none_not_zero) ... ok
+test_coverage_reflects_missing_candidate (tests.test_benchmark_research_candidates.BenchmarkTests.test_coverage_reflects_missing_candidate) ... ok
+test_held_out_split_present_with_enough_rows (tests.test_benchmark_research_candidates.BenchmarkTests.test_held_out_split_present_with_enough_rows) ... ok
+test_no_reference_is_not_established (tests.test_benchmark_research_candidates.BenchmarkTests.test_no_reference_is_not_established) ... ok
+test_perfect_candidate_has_zero_mae_and_unit_correlation (tests.test_benchmark_research_candidates.BenchmarkTests.test_perfect_candidate_has_zero_mae_and_unit_correlation) ... ok
+test_day_strain_divergence_row (tests.test_benchmark_research_candidates.ComparisonTests.test_day_strain_divergence_row) ... ok
+test_recovery_divergence_row (tests.test_benchmark_research_candidates.ComparisonTests.test_recovery_divergence_row) ... ok
+test_sleep_performance_divergence_row (tests.test_benchmark_research_candidates.ComparisonTests.test_sleep_performance_divergence_row) ... ok
+test_chronological_split_is_prefix_suffix (tests.test_benchmark_research_candidates.HoldoutTests.test_chronological_split_is_prefix_suffix) ... ok
+test_generalization_gap_zero_on_perfect_fit (tests.test_benchmark_research_candidates.HoldoutTests.test_generalization_gap_zero_on_perfect_fit) ... ok
+test_too_few_pairs_returns_none (tests.test_benchmark_research_candidates.HoldoutTests.test_too_few_pairs_returns_none) ... ok
+test_common_evidence_and_causal_gate (tests.test_benchmark_stress_reference.StressReferenceTests.test_common_evidence_and_causal_gate) ... ok
+test_no_interpolation_or_unmatched_comparison (tests.test_benchmark_stress_reference.StressReferenceTests.test_no_interpolation_or_unmatched_comparison) ... ok
+test_projected_resolution_and_offset (tests.test_benchmark_stress_reference.StressReferenceTests.test_projected_resolution_and_offset) ... ok
+test_bond_conflict_does_not_override_gen5 (tests.test_binary_evidence_5810.StaticBinaryEvidenceTests.test_bond_conflict_does_not_override_gen5) ... ok
+test_bridge_distinguishes_pack_attachment_and_charging (tests.test_binary_evidence_5810.StaticBinaryEvidenceTests.test_bridge_distinguishes_pack_attachment_and_charging) ... ok
+test_event_and_command_namespaces_are_separate (tests.test_binary_evidence_5810.StaticBinaryEvidenceTests.test_event_and_command_namespaces_are_separate) ... ok
+test_inventory_counts_and_offsets (tests.test_binary_evidence_5810.StaticBinaryEvidenceTests.test_inventory_counts_and_offsets) ... ok
+test_no_inferred_wear_or_charging (tests.test_binary_evidence_5810.StaticBinaryEvidenceTests.test_no_inferred_wear_or_charging) ... ok
+test_bounded_seen_timestamps_evicts_oldest (tests.test_ble_replay.TestBlePacketReplay.test_bounded_seen_timestamps_evicts_oldest)
+Fault condition: _seen_timestamps must not grow unbounded during long replay. ... ok
+test_clean_frame_reassembly_and_v18_decode (tests.test_ble_replay.TestBlePacketReplay.test_clean_frame_reassembly_and_v18_decode) ... ok
+test_corrupted_chunk_impairment (tests.test_ble_replay.TestBlePacketReplay.test_corrupted_chunk_impairment) ... ok
+test_dropped_chunk_recovery (tests.test_ble_replay.TestBlePacketReplay.test_dropped_chunk_recovery) ... ok
+test_duplicate_history_packets_are_suppressed (tests.test_ble_replay.TestBlePacketReplay.test_duplicate_history_packets_are_suppressed)
+Fault condition: duplicate history packets must not yield duplicate records. ... ok
+test_hex_log_parsing (tests.test_ble_replay.TestBlePacketReplay.test_hex_log_parsing) ... ok
+test_mixed_record_types_at_same_timestamp_are_not_duplicates (tests.test_ble_replay.TestBlePacketReplay.test_mixed_record_types_at_same_timestamp_are_not_duplicates) ... ok
+test_reconnect_resets_state_and_decodes_subsequent_frames (tests.test_ble_replay.TestBlePacketReplay.test_reconnect_resets_state_and_decodes_subsequent_frames)
+Fault condition: periodic reconnect must reset reassembler without losing subsequent frames. ... ok
+test_rejected_history_record_does_not_abort_replay (tests.test_ble_replay.TestBlePacketReplay.test_rejected_history_record_does_not_abort_replay) ... ok
+test_reordered_chunks_still_reassemble (tests.test_ble_replay.TestBlePacketReplay.test_reordered_chunks_still_reassemble)
+Fault condition: out-of-order chunk delivery must not produce false records. ... ok
+test_v26_and_v21_replay (tests.test_ble_replay.TestBlePacketReplay.test_v26_and_v21_replay) ... ok
+test_identical_legacy_rows_are_not_global_duplicates (tests.test_capture_reader.CaptureReaderIntegrityTests.test_identical_legacy_rows_are_not_global_duplicates) ... ok
+test_identical_notifications_and_nested_mirrors (tests.test_capture_reader.CaptureReaderIntegrityTests.test_identical_notifications_and_nested_mirrors) ... ok
+test_independent_channels_and_partial_chunk (tests.test_capture_reader.CaptureReaderIntegrityTests.test_independent_channels_and_partial_chunk) ... ok
+test_malformed_and_non_protocol_rows (tests.test_capture_reader.CaptureReaderIntegrityTests.test_malformed_and_non_protocol_rows) ... ok
+test_multiple_identical_frames_in_one_notification (tests.test_capture_reader.CaptureReaderIntegrityTests.test_multiple_identical_frames_in_one_notification) ... ok
+test_active_offload_postpones_set_clock_even_with_low_drift (tests.test_clock_drift.TestClockDriftDetector.test_active_offload_postpones_set_clock_even_with_low_drift) ... ok
+test_anomalous_clock_drift_exceeding_300s (tests.test_clock_drift.TestClockDriftDetector.test_anomalous_clock_drift_exceeding_300s) ... ok
+test_negative_drift_exceeding_bounds (tests.test_clock_drift.TestClockDriftDetector.test_negative_drift_exceeding_bounds) ... ok
+test_normal_crystal_drift_within_bounds (tests.test_clock_drift.TestClockDriftDetector.test_normal_crystal_drift_within_bounds) ... ok
+test_reset_clears_observation (tests.test_clock_drift.TestClockDriftDetector.test_reset_clears_observation) ... ok
+test_exact_and_shifted_boundaries (tests.test_compare_sleep_epochs.SleepEpochComparisonTests.test_exact_and_shifted_boundaries) ... ok
+test_misaligned_grid_rejected (tests.test_compare_sleep_epochs.SleepEpochComparisonTests.test_misaligned_grid_rejected) ... ok
+test_unknowns_are_not_wake (tests.test_compare_sleep_epochs.SleepEpochComparisonTests.test_unknowns_are_not_wake) ... ok
+test_flush_emits_unterminated_tail (tests.test_console.TestConsoleStream.test_flush_emits_unterminated_tail) ... ok
+test_line_split_at_every_point (tests.test_console.TestConsoleStream.test_line_split_at_every_point) ... ok
+test_line_unix_is_the_fragment_where_the_line_started (tests.test_console.TestConsoleStream.test_line_unix_is_the_fragment_where_the_line_started) ... ok
+test_module_extraction (tests.test_console.TestConsoleStream.test_module_extraction) ... ok
+test_multiple_lines_in_one_fragment (tests.test_console.TestConsoleStream.test_multiple_lines_in_one_fragment) ... ok
+test_non_console_packet_ignored (tests.test_console.TestConsoleStream.test_non_console_packet_ignored) ... ok
+test_real_fragment_prefix_and_terminator (tests.test_console.TestConsoleStream.test_real_fragment_prefix_and_terminator) ... ok
+test_seq_wrap_must_not_reorder_fragments (tests.test_console.TestConsoleStream.test_seq_wrap_must_not_reorder_fragments) ... ok
+test_short_inner_ignored (tests.test_console.TestConsoleStream.test_short_inner_ignored) ... ok
+test_body_transition (tests.test_console.TestWearDetect.test_body_transition) ... ok
+test_body_transition_reverse (tests.test_console.TestWearDetect.test_body_transition_reverse) ... ok
+test_no_transition_returns_none (tests.test_console.TestWearDetect.test_no_transition_returns_none) ... ok
+test_real_line_fields (tests.test_console.TestWearDetect.test_real_line_fields) ... ok
+test_unrelated_line_rejected (tests.test_console.TestWearDetect.test_unrelated_line_rejected) ... ok
+test_wear_line_without_transition_rejected (tests.test_console.TestWearDetect.test_wear_line_without_transition_rejected) ... ok
+test_crc_gate_stands_down_after_three_consecutive_failures (tests.test_data_range.TestDataRangeCrcGate.test_crc_gate_stands_down_after_three_consecutive_failures) ... ok
+test_matching_crc_is_valid_and_active (tests.test_data_range.TestDataRangeCrcGate.test_matching_crc_is_valid_and_active) ... ok
+test_matching_crc_resets_failure_count (tests.test_data_range.TestDataRangeCrcGate.test_matching_crc_resets_failure_count) ... ok
+test_mismatched_crc_fails_before_threshold (tests.test_data_range.TestDataRangeCrcGate.test_mismatched_crc_fails_before_threshold) ... ok
+test_decode_valid_payload (tests.test_data_range.TestDataRangeResponse.test_decode_valid_payload) ... ok
+test_pages_behind_ring_wrap (tests.test_data_range.TestDataRangeResponse.test_pages_behind_ring_wrap) ... ok
+test_sentinel_newest_returns_none_for_unix (tests.test_data_range.TestDataRangeResponse.test_sentinel_newest_returns_none_for_unix) ... ok
+test_truncated_payload_returns_none (tests.test_data_range.TestDataRangeResponse.test_truncated_payload_returns_none) ... ok
+test_broadcast_hr_command_disable (tests.test_device_control.TestDeviceControlCommands.test_broadcast_hr_command_disable) ... ok
+test_broadcast_hr_command_enable (tests.test_device_control.TestDeviceControlCommands.test_broadcast_hr_command_enable) ... ok
+test_destructive_and_unverified_commands_rejected (tests.test_device_control.TestDeviceControlCommands.test_destructive_and_unverified_commands_rejected) ... ok
+test_hardware_events_constants (tests.test_device_control.TestDeviceControlCommands.test_hardware_events_constants) ... ok
+test_whoop_5802_model_identifiers (tests.test_device_control.TestDeviceControlCommands.test_whoop_5802_model_identifiers) ... ok
+test_fallback_dating_engaged_after_three_rtc_failures (tests.test_fallback_dating.TestDataRangeFallbackDater.test_fallback_dating_engaged_after_three_rtc_failures) ... ok
+test_invalid_range_span_rejected (tests.test_fallback_dating.TestDataRangeFallbackDater.test_invalid_range_span_rejected) ... ok
+test_plausible_timestamp_never_modified (tests.test_fallback_dating.TestDataRangeFallbackDater.test_plausible_timestamp_never_modified) ... ok
+test_rtc_synchronization_disables_fallback_dating (tests.test_fallback_dating.TestDataRangeFallbackDater.test_rtc_synchronization_disables_fallback_dating) ... ok
+test_unanchored_timestamp_dropped_when_disabled (tests.test_fallback_dating.TestDataRangeFallbackDater.test_unanchored_timestamp_dropped_when_disabled) ... ok
+test_crc16_modbus_known_vector (tests.test_framing.TestChecksums.test_crc16_modbus_known_vector) ... ok
+test_crc32_matches_zlib (tests.test_framing.TestChecksums.test_crc32_matches_zlib) ... ok
+test_crc8_known_vector (tests.test_framing.TestChecksums.test_crc8_known_vector) ... ok
+test_command_layout (tests.test_framing.TestCommandSafety.test_command_layout) ... ok
+test_destructive_command_refused (tests.test_framing.TestCommandSafety.test_destructive_command_refused) ... ok
+test_corrupt_header_is_rejected (tests.test_framing.TestFraming.test_corrupt_header_is_rejected) ... ok
+test_corrupt_payload_is_rejected (tests.test_framing.TestFraming.test_corrupt_payload_is_rejected) ... ok
+test_gen5_client_hello_matches_hardware_vector (tests.test_framing.TestFraming.test_gen5_client_hello_matches_hardware_vector) ... ok
+test_gen5_header_layout (tests.test_framing.TestFraming.test_gen5_header_layout) ... ok
+test_inbound_marker_is_not_rejected (tests.test_framing.TestFraming.test_inbound_marker_is_not_rejected) ... ok
+test_padding_rounds_to_multiple_of_four (tests.test_framing.TestFraming.test_padding_rounds_to_multiple_of_four) ... ok
+test_roundtrip_both_generations (tests.test_framing.TestFraming.test_roundtrip_both_generations) ... ok
+test_bad_header_does_not_hold_following_good_frame (tests.test_framing.TestReassembler.test_bad_header_does_not_hold_following_good_frame) ... ok
+test_byte_at_a_time_delivery (tests.test_framing.TestReassembler.test_byte_at_a_time_delivery) ... ok
+test_corrupt_length_does_not_stall_next_frame (tests.test_framing.TestReassembler.test_corrupt_length_does_not_stall_next_frame) ... ok
+test_corrupt_payload_does_not_swallow_next_frame (tests.test_framing.TestReassembler.test_corrupt_payload_does_not_swallow_next_frame) ... ok
+test_dropped_fragment_does_not_consume_next_frame (tests.test_framing.TestReassembler.test_dropped_fragment_does_not_consume_next_frame) ... ok
+test_leading_garbage_is_discarded (tests.test_framing.TestReassembler.test_leading_garbage_is_discarded) ... ok
+test_multiple_frames_in_one_chunk (tests.test_framing.TestReassembler.test_multiple_frames_in_one_chunk) ... ok
+test_sof_bytes_inside_payload_do_not_resync (tests.test_framing.TestReassembler.test_sof_bytes_inside_payload_do_not_resync) ... ok
+test_truncated_frame_stays_pending (tests.test_framing.TestReassembler.test_truncated_frame_stays_pending) ... ok
+test_katch_mcardle_bmr (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_katch_mcardle_bmr)
+Katch-McArdle BMR = 370 + 21.6 * LBM. ... ok
+test_morning_lie_in_exclusion (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_morning_lie_in_exclusion)
+Short morning doze (< 0.5x main sleep duration after 06:00) is excluded to preserve wake onset. ... ok
+test_native_resp_rate_rpm_never_reads_dynamic_accel_byte35 (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_native_resp_rate_rpm_never_reads_dynamic_accel_byte35)
+Byte 35 is byte 2 of f32 dynamic_accel_g (inner[33:37]) and must stay None. ... ok
+test_strain_additional_sleep_hours (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_strain_additional_sleep_hours)
+Strain-dependent sleep need adds up to 45 min (0.75h) at day strain 21.0. ... ok
+test_telemetry_discontinuity_splits_night (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_telemetry_discontinuity_splits_night)
+Unobserved telemetry gap > 15 minutes splits the night regardless of nocturnal window. ... ok
+test_waso_backward_merge_up_to_120_min (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_waso_backward_merge_up_to_120_min)
+Qualified nocturnal sleep separated by a 90-min WASO gap merges when supported by on-wrist telemetry. ... ok
+test_waso_gap_exceeding_120_min_does_not_merge (tests.test_geniemax_accuracy_integration.TestGenieMaxAccuracyIntegration.test_waso_gap_exceeding_120_min_does_not_merge)
+Awakening gap exceeding 120 minutes (e.g. 130 minutes) does not merge. ... ok
+test_all_axes_rail_counted_once_per_sample (tests.test_gyro_startup_rail.TestGyroStartupRail.test_all_axes_rail_counted_once_per_sample) ... ok
+test_no_rail_no_count (tests.test_gyro_startup_rail.TestGyroStartupRail.test_no_rail_no_count) ... ok
+test_positive_rail_not_counted (tests.test_gyro_startup_rail.TestGyroStartupRail.test_positive_rail_not_counted) ... ok
+test_single_axis_rail_counted (tests.test_gyro_startup_rail.TestGyroStartupRail.test_single_axis_rail_counted) ... ok
+test_from_daily (tests.test_health.TestBaseline.test_from_daily) ... ok
+test_too_few_days (tests.test_health.TestBaseline.test_too_few_days) ... ok
+test_at_baseline_with_full_sleep (tests.test_health.TestRecovery.test_at_baseline_with_full_sleep) ... ok
+test_high_hrv_low_rhr_scores_higher (tests.test_health.TestRecovery.test_high_hrv_low_rhr_scores_higher) ... ok
+test_missing_hrv_or_rhr_gives_no_score (tests.test_health.TestRecovery.test_missing_hrv_or_rhr_gives_no_score) ... ok
+test_missing_sleep_renormalises (tests.test_health.TestRecovery.test_missing_sleep_renormalises) ... ok
+test_no_baseline_gives_no_score (tests.test_health.TestRecovery.test_no_baseline_gives_no_score) ... ok
+test_recovery_level_canonical_boundaries (tests.test_health.TestRecovery.test_recovery_level_canonical_boundaries) ... ok
+test_respiratory_rate_illness_penalty (tests.test_health.TestRecovery.test_respiratory_rate_illness_penalty) ... ok
+test_score_stays_in_range (tests.test_health.TestRecovery.test_score_stays_in_range) ... ok
+test_short_baseline_gives_no_score (tests.test_health.TestRecovery.test_short_baseline_gives_no_score) ... ok
+test_sleep_is_capped_at_need (tests.test_health.TestRecovery.test_sleep_is_capped_at_need) ... ok
+test_sleep_performance_incorporating_sleep_debt (tests.test_health.TestRecovery.test_sleep_performance_incorporating_sleep_debt) ... ok
+test_vo2max_source_enumeration (tests.test_health.TestRecovery.test_vo2max_source_enumeration) ... ok
+test_zero_sd_is_neutral_not_a_crash (tests.test_health.TestRecovery.test_zero_sd_is_neutral_not_a_crash) ... ok
+test_bedtime_is_wake_minus_time_in_bed (tests.test_health.TestSleepCoach.test_bedtime_is_wake_minus_time_in_bed) ... ok
+test_clock_label_wraps_both_ways (tests.test_health.TestSleepCoach.test_clock_label_wraps_both_ways) ... ok
+test_debt_accumulates_short_nights (tests.test_health.TestSleepCoach.test_debt_accumulates_short_nights) ... ok
+test_debt_addition_is_capped (tests.test_health.TestSleepCoach.test_debt_addition_is_capped) ... ok
+test_debt_only_looks_at_recent_window (tests.test_health.TestSleepCoach.test_debt_only_looks_at_recent_window) ... ok
+test_invalid_inputs_raise (tests.test_health.TestSleepCoach.test_invalid_inputs_raise) ... ok
+test_long_night_repays_debt (tests.test_health.TestSleepCoach.test_long_night_repays_debt) ... ok
+test_no_nights_means_unknown_debt_not_zero (tests.test_health.TestSleepCoach.test_no_nights_means_unknown_debt_not_zero) ... ok
+test_no_wake_time_gives_no_bedtime (tests.test_health.TestSleepCoach.test_no_wake_time_gives_no_bedtime) ... ok
+test_surplus_sleep_banks_no_credit (tests.test_health.TestSleepCoach.test_surplus_sleep_banks_no_credit) ... ok
+test_tomorrow_hard_adds_allowance (tests.test_health.TestSleepCoach.test_tomorrow_hard_adds_allowance) ... ok
+test_wake_time_gives_no_reason (tests.test_health.TestSleepCoach.test_wake_time_gives_no_reason) ... ok
+test_awake_in_bed_60_min_without_hr_drop_is_not_sleep (tests.test_health.TestSleepDetection.test_awake_in_bed_60_min_without_hr_drop_is_not_sleep)
+Awake in bed for 60 min WITHOUT HR drop should NOT be sleep. ... ok
+test_bathroom_break_10_min_merges (tests.test_health.TestSleepDetection.test_bathroom_break_10_min_merges)
+10-minute bathroom break should merge into single sleep session. ... ok
+test_bathroom_break_2_min_merges (tests.test_health.TestSleepDetection.test_bathroom_break_2_min_merges)
+2-minute bathroom break should merge into single sleep session. ... ok
+test_bathroom_break_30_min_splits (tests.test_health.TestSleepDetection.test_bathroom_break_30_min_splits)
+30-minute bathroom break should NOT merge (exceeds 30 min threshold). ... ok
+test_bathroom_break_5_min_merges (tests.test_health.TestSleepDetection.test_bathroom_break_5_min_merges)
+5-minute bathroom break should merge into single sleep session. ... ok
+test_bathroom_break_merges_with_local_timezone (tests.test_health.TestSleepDetection.test_bathroom_break_merges_with_local_timezone)
+Reproduces the real IST capture: a short nocturnal bathroom break merges in local time. ... ok
+test_brief_movement_is_closed_into_one_period (tests.test_health.TestSleepDetection.test_brief_movement_is_closed_into_one_period) ... ok
+test_deep_stillness_without_hr_drop_is_not_sleep (tests.test_health.TestSleepDetection.test_deep_stillness_without_hr_drop_is_not_sleep) ... ok
+test_empty (tests.test_health.TestSleepDetection.test_empty) ... ok
+test_hr_surge_preserves_corroborated_quiet_sleep (tests.test_health.TestSleepDetection.test_hr_surge_preserves_corroborated_quiet_sleep) ... ok
+test_is_nocturnal_period_uses_local_time (tests.test_health.TestSleepDetection.test_is_nocturnal_period_uses_local_time)
+Nocturnality must be read in the wearer's local time, not UTC. ... ok
+test_long_corroborated_hr_rise_retains_qualifying_sleep (tests.test_health.TestSleepDetection.test_long_corroborated_hr_rise_retains_qualifying_sleep) ... ok
+test_long_movement_splits_and_fragments_are_too_short (tests.test_health.TestSleepDetection.test_long_movement_splits_and_fragments_are_too_short) ... ok
+test_manual_sleep_correction_recalculates_downstream (tests.test_health.TestSleepDetection.test_manual_sleep_correction_recalculates_downstream)
+Manual sleep correction should trigger downstream metric recalculation. ... ok
+test_missing_accel_is_not_quiet (tests.test_health.TestSleepDetection.test_missing_accel_is_not_quiet) ... ok
+test_no_active_seconds_means_no_reference (tests.test_health.TestSleepDetection.test_no_active_seconds_means_no_reference) ... ok
+test_quiet_period_with_hr_drop_is_sleep (tests.test_health.TestSleepDetection.test_quiet_period_with_hr_drop_is_sleep) ... ok
+test_rtc_corruption_25_hour_timestamps_isolated (tests.test_health.TestSleepDetection.test_rtc_corruption_25_hour_timestamps_isolated)
+RTC corruption with 25-hour jump should be isolated, not bridge HRV. ... ok
+test_short_quiet_period_is_not_sleep (tests.test_health.TestSleepDetection.test_short_quiet_period_is_not_sleep) ... ok
+test_sitting_still_without_hr_drop_is_not_sleep (tests.test_health.TestSleepDetection.test_sitting_still_without_hr_drop_is_not_sleep) ... ok
+test_sustained_three_minute_hr_elevation_trims_awake_in_bed_prefix_and_ignores_one_minute_surge (tests.test_health.TestSleepDetection.test_sustained_three_minute_hr_elevation_trims_awake_in_bed_prefix_and_ignores_one_minute_surge) ... ok
+test_total_sleep_sums_periods (tests.test_health.TestSleepDetection.test_total_sleep_sums_periods) ... ok
+test_mean_of_in_band_candidates (tests.test_health.TestSpo2CandidateSummary.test_mean_of_in_band_candidates) ... ok
+test_no_in_band_candidate_produces_no_value (tests.test_health.TestSpo2CandidateSummary.test_no_in_band_candidate_produces_no_value) ... ok
+test_labels (tests.test_health.TestStrain.test_labels) ... ok
+test_monotonic_and_bounded (tests.test_health.TestStrain.test_monotonic_and_bounded) ... ok
+test_negative_rejected (tests.test_health.TestStrain.test_negative_rejected) ... ok
+test_none_is_absent (tests.test_health.TestStrain.test_none_is_absent) ... ok
+test_scale_constant (tests.test_health.TestStrain.test_scale_constant) ... ok
+test_zero_trimp_is_zero (tests.test_health.TestStrain.test_zero_trimp_is_zero) ... ok
+test_above_the_norm_is_not_negative_stress (tests.test_health.TestStress.test_above_the_norm_is_not_negative_stress) ... ok
+test_at_the_norm_is_zero (tests.test_health.TestStress.test_at_the_norm_is_zero) ... ok
+test_band_boundaries (tests.test_health.TestStress.test_band_boundaries) ... ok
+test_far_below_the_norm_is_clipped (tests.test_health.TestStress.test_far_below_the_norm_is_clipped) ... ok
+test_index_counts_standard_deviations_below_the_norm (tests.test_health.TestStress.test_index_counts_standard_deviations_below_the_norm) ... ok
+test_index_stays_in_range (tests.test_health.TestStress.test_index_stays_in_range) ... ok
+test_missing_hrv_gives_no_index (tests.test_health.TestStress.test_missing_hrv_gives_no_index) ... ok
+test_monotonic_as_hrv_falls (tests.test_health.TestStress.test_monotonic_as_hrv_falls) ... ok
+test_no_baseline_gives_no_index (tests.test_health.TestStress.test_no_baseline_gives_no_index) ... ok
+test_seven_days_is_enough (tests.test_health.TestStress.test_seven_days_is_enough) ... ok
+test_short_baseline_gives_no_index (tests.test_health.TestStress.test_short_baseline_gives_no_index) ... ok
+test_zero_sd_gives_no_index_rather_than_dividing_by_zero (tests.test_health.TestStress.test_zero_sd_gives_no_index_rather_than_dividing_by_zero) ... ok
+test_health_monitor_never_renders_unverified_oxygen_as_percentage (tests.test_health_spo2_display_contract.TestHealthSpo2DisplayContract.test_health_monitor_never_renders_unverified_oxygen_as_percentage) ... ok
+test_different_device_seconds_can_collide_in_wall_time (tests.test_history_clock_mapping.HistoryClockMappingTests.test_different_device_seconds_can_collide_in_wall_time) ... ok
+test_identical_replay_does_not_count_as_index_disagreement (tests.test_history_clock_mapping.HistoryClockMappingTests.test_identical_replay_does_not_count_as_index_disagreement) ... ok
+test_repeated_record_index_is_not_global_identity (tests.test_history_clock_mapping.HistoryClockMappingTests.test_repeated_record_index_is_not_global_identity) ... ok
+test_same_device_record_different_wall_times_across_offloads (tests.test_history_clock_mapping.HistoryClockMappingTests.test_same_device_record_different_wall_times_across_offloads) ... ok
+test_wrong_session_anchor_is_rejected (tests.test_history_clock_mapping.HistoryClockMappingTests.test_wrong_session_anchor_is_rejected) ... ok
+test_percent_sign_uses_shared_numeric_weight_and_scale (tests.test_home_ring_geometry.HomeRingGeometryGuardTests.test_percent_sign_uses_shared_numeric_weight_and_scale) ... ok
+test_primary_score_ring_stroke_and_center_font (tests.test_home_ring_geometry.HomeRingGeometryGuardTests.test_primary_score_ring_stroke_and_center_font) ... ok
+test_ring_row_uses_shared_spacing (tests.test_home_ring_geometry.HomeRingGeometryGuardTests.test_ring_row_uses_shared_spacing) ... ok
+test_centered_filter_preserves_normal_beats_after_ectopic_pair (tests.test_hrv_research.TestHrvResearchInvariants.test_centered_filter_preserves_normal_beats_after_ectopic_pair) ... ok
+test_never_bridges_disconnected_runs (tests.test_hrv_research.TestHrvResearchInvariants.test_never_bridges_disconnected_runs) ... ok
+test_one_second_motion_spike_splits_longest_run (tests.test_hrv_research.TestHrvWindowSelectionSensitivity.test_one_second_motion_spike_splits_longest_run) ... ok
+test_single_second_duration_tiebreak_causes_discontinuous_jump (tests.test_hrv_research.TestHrvWindowSelectionSensitivity.test_single_second_duration_tiebreak_causes_discontinuous_jump) ... ok
+test_stage_boundary_shift_sensitivity (tests.test_hrv_research.TestHrvWindowSelectionSensitivity.test_stage_boundary_shift_sensitivity) ... ok
+test_clipped_to_unit_interval (tests.test_metrics.TestHeartRateReserve.test_clipped_to_unit_interval) ... ok
+test_invalid_range_rejected (tests.test_metrics.TestHeartRateReserve.test_invalid_range_rejected) ... ok
+test_karvonen (tests.test_metrics.TestHeartRateReserve.test_karvonen) ... ok
+test_tanaka (tests.test_metrics.TestHeartRateReserve.test_tanaka) ... ok
+test_tanaka_rejects_nonpositive_age (tests.test_metrics.TestHeartRateReserve.test_tanaka_rejects_nonpositive_age) ... ok
+test_hrv_empty_is_absent_not_zero (tests.test_metrics.TestHrvKnownValues.test_hrv_empty_is_absent_not_zero) ... ok
+test_hrv_from_samples (tests.test_metrics.TestHrvKnownValues.test_hrv_from_samples) ... ok
+test_hrv_result_counts_and_ln (tests.test_metrics.TestHrvKnownValues.test_hrv_result_counts_and_ln) ... ok
+test_pnn50_known_vector (tests.test_metrics.TestHrvKnownValues.test_pnn50_known_vector) ... ok
+test_pnn50_none_when_flat (tests.test_metrics.TestHrvKnownValues.test_pnn50_none_when_flat) ... ok
+test_rmssd_constant_is_zero (tests.test_metrics.TestHrvKnownValues.test_rmssd_constant_is_zero) ... ok
+test_rmssd_known_vector (tests.test_metrics.TestHrvKnownValues.test_rmssd_known_vector) ... ok
+test_rmssd_needs_two_beats (tests.test_metrics.TestHrvKnownValues.test_rmssd_needs_two_beats) ... ok
+test_sdnn_known_vector (tests.test_metrics.TestHrvKnownValues.test_sdnn_known_vector) ... ok
+test_clean_series_passes_through (tests.test_metrics.TestNnFiltering.test_clean_series_passes_through) ... ok
+test_ectopic_pair_rejected_but_recovery_beat_kept (tests.test_metrics.TestNnFiltering.test_ectopic_pair_rejected_but_recovery_beat_kept) ... ok
+test_empty (tests.test_metrics.TestNnFiltering.test_empty) ... ok
+test_leading_artefact_must_not_become_the_reference (tests.test_metrics.TestNnFiltering.test_leading_artefact_must_not_become_the_reference) ... ok
+test_out_of_range_rejected (tests.test_metrics.TestNnFiltering.test_out_of_range_rejected) ... ok
+test_reference_recovers_after_a_long_artefact_burst (tests.test_metrics.TestNnFiltering.test_reference_recovers_after_a_long_artefact_burst) ... ok
+test_seed_candidate_survives_a_sensor_dropout (tests.test_metrics.TestNnFiltering.test_seed_candidate_survives_a_sensor_dropout) ... ok
+test_two_beats_are_needed_to_seed (tests.test_metrics.TestNnFiltering.test_two_beats_are_needed_to_seed) ... ok
+test_extended_diagnostics_includes_acf1_and_coverage (tests.test_metrics.TestObservationOnlyDiagnostics.test_extended_diagnostics_includes_acf1_and_coverage) ... ok
+test_extended_diagnostics_with_sws_epochs (tests.test_metrics.TestObservationOnlyDiagnostics.test_extended_diagnostics_with_sws_epochs) ... ok
+test_median_of_windowed_rmssd_basic (tests.test_metrics.TestObservationOnlyDiagnostics.test_median_of_windowed_rmssd_basic) ... ok
+test_median_of_windowed_rmssd_insufficient_data (tests.test_metrics.TestObservationOnlyDiagnostics.test_median_of_windowed_rmssd_insufficient_data) ... ok
+test_median_of_windowed_rmssd_mismatched_lengths (tests.test_metrics.TestObservationOnlyDiagnostics.test_median_of_windowed_rmssd_mismatched_lengths) ... ok
+test_nn_diff_acf1_alternating_pattern_strong_negative (tests.test_metrics.TestObservationOnlyDiagnostics.test_nn_diff_acf1_alternating_pattern_strong_negative) ... ok
+test_nn_diff_acf1_constant_series_returns_none (tests.test_metrics.TestObservationOnlyDiagnostics.test_nn_diff_acf1_constant_series_returns_none) ... ok
+test_nn_diff_acf1_insufficient_pairs_returns_none (tests.test_metrics.TestObservationOnlyDiagnostics.test_nn_diff_acf1_insufficient_pairs_returns_none) ... ok
+test_nn_diff_acf1_smooth_tachogram_positive_acf1 (tests.test_metrics.TestObservationOnlyDiagnostics.test_nn_diff_acf1_smooth_tachogram_positive_acf1) ... ok
+test_nn_diff_acf1_white_noise_below_floor (tests.test_metrics.TestObservationOnlyDiagnostics.test_nn_diff_acf1_white_noise_below_floor) ... ok
+test_rr_coverage_duplicate_beats_over_counted (tests.test_metrics.TestObservationOnlyDiagnostics.test_rr_coverage_duplicate_beats_over_counted) ... ok
+test_rr_coverage_insufficient_span_returns_none (tests.test_metrics.TestObservationOnlyDiagnostics.test_rr_coverage_insufficient_span_returns_none) ... ok
+test_rr_coverage_mismatched_lengths_returns_none (tests.test_metrics.TestObservationOnlyDiagnostics.test_rr_coverage_mismatched_lengths_returns_none) ... ok
+test_rr_coverage_normal_stream (tests.test_metrics.TestObservationOnlyDiagnostics.test_rr_coverage_normal_stream) ... ok
+test_flat_quiet_window (tests.test_metrics.TestRestingHeartRate.test_flat_quiet_window) ... ok
+test_gap_breaks_the_window (tests.test_metrics.TestRestingHeartRate.test_gap_breaks_the_window) ... ok
+test_lowest_window_is_chosen (tests.test_metrics.TestRestingHeartRate.test_lowest_window_is_chosen) ... ok
+test_missing_accel_is_not_assumed_quiet (tests.test_metrics.TestRestingHeartRate.test_missing_accel_is_not_assumed_quiet) ... ok
+test_motion_excludes_seconds (tests.test_metrics.TestRestingHeartRate.test_motion_excludes_seconds) ... ok
+test_off_wrist_excluded (tests.test_metrics.TestRestingHeartRate.test_off_wrist_excluded) ... ok
+test_out_of_range_hr_rejected (tests.test_metrics.TestRestingHeartRate.test_out_of_range_hr_rejected) ... ok
+test_short_window_is_absent (tests.test_metrics.TestRestingHeartRate.test_short_window_is_absent) ... ok
+test_single_artefact_beat_does_not_set_rhr (tests.test_metrics.TestRestingHeartRate.test_single_artefact_beat_does_not_set_rhr) ... ok
+test_a_gap_splits_the_run (tests.test_metrics.TestRestingHrv.test_a_gap_splits_the_run) ... ok
+test_absent_without_a_long_enough_quiet_run (tests.test_metrics.TestRestingHrv.test_absent_without_a_long_enough_quiet_run) ... ok
+test_longest_run_wins_over_an_earlier_short_one (tests.test_metrics.TestRestingHrv.test_longest_run_wins_over_an_earlier_short_one) ... ok
+test_missing_accel_is_not_assumed_quiet (tests.test_metrics.TestRestingHrv.test_missing_accel_is_not_assumed_quiet) ... ok
+test_motion_seconds_are_excluded (tests.test_metrics.TestRestingHrv.test_motion_seconds_are_excluded) ... ok
+test_pooling_the_whole_capture_would_inflate_rmssd (tests.test_metrics.TestRestingHrv.test_pooling_the_whole_capture_would_inflate_rmssd) ... ok
+test_sws_resting_hrv_falls_back_when_no_sws (tests.test_metrics.TestRestingHrv.test_sws_resting_hrv_falls_back_when_no_sws) ... ok
+test_sws_resting_hrv_selects_sws_when_available (tests.test_metrics.TestRestingHrv.test_sws_resting_hrv_selects_sws_when_available) ... ok
+test_female_coefficients_differ (tests.test_metrics.TestTrimp.test_female_coefficients_differ) ... ok
+test_invalid_hr_range_rejected (tests.test_metrics.TestTrimp.test_invalid_hr_range_rejected) ... ok
+test_invalid_sex_rejected (tests.test_metrics.TestTrimp.test_invalid_sex_rejected) ... ok
+test_known_constant_effort (tests.test_metrics.TestTrimp.test_known_constant_effort) ... ok
+test_off_wrist_seconds_do_not_contribute (tests.test_metrics.TestTrimp.test_off_wrist_seconds_do_not_contribute) ... ok
+test_resting_effort_is_near_zero (tests.test_metrics.TestTrimp.test_resting_effort_is_near_zero) ... ok
+test_averages_multiple_5min_windows_eliminating_longest_run_bias (tests.test_metrics.TestWindowedSleepHRV.test_averages_multiple_5min_windows_eliminating_longest_run_bias) ... ok
+test_empty_rr_record_breaks_successive_differences (tests.test_metrics.TestWindowedSleepHRV.test_empty_rr_record_breaks_successive_differences) ... ok
+test_fallback_does_not_dilute_aligned_overcount (tests.test_metrics.TestWindowedSleepHRV.test_fallback_does_not_dilute_aligned_overcount) ... ok
+test_fallback_short_tail_does_not_erase_prefix (tests.test_metrics.TestWindowedSleepHRV.test_fallback_short_tail_does_not_erase_prefix) ... ok
+test_rejects_excessively_sparse_5min_window (tests.test_metrics.TestWindowedSleepHRV.test_rejects_excessively_sparse_5min_window) ... ok
+test_rejects_overcounted_5min_window_without_losing_valid_windows (tests.test_metrics.TestWindowedSleepHRV.test_rejects_overcounted_5min_window_without_losing_valid_windows) ... ok
+test_windowed_fallback_rejects_impossible_beat_time (tests.test_metrics.TestWindowedSleepHRV.test_windowed_fallback_rejects_impossible_beat_time) ... ok
+test_initial_is_att_default (tests.test_mtu_report.TestMtuReport.test_initial_is_att_default) ... ok
+test_missing_mtu_is_none (tests.test_mtu_report.TestMtuReport.test_missing_mtu_is_none) ... ok
+test_negotiated_not_hardcoded (tests.test_mtu_report.TestMtuReport.test_negotiated_not_hardcoded) ... ok
+test_negotiated_read_from_client (tests.test_mtu_report.TestMtuReport.test_negotiated_read_from_client) ... ok
+test_duplicate (tests.test_nightly_weighting_research.NightlyWeightingTests.test_duplicate) ... ok
+test_held_out_reference_does_not_select_weights (tests.test_nightly_weighting_research.NightlyWeightingTests.test_held_out_reference_does_not_select_weights) ... ok
+test_missing_quality (tests.test_nightly_weighting_research.NightlyWeightingTests.test_missing_quality) ... ok
+test_weights (tests.test_nightly_weighting_research.NightlyWeightingTests.test_weights) ... ok
+test_r17_r16_and_dispatch (tests.test_packets.TestExtendedHistoricalDecoders.test_r17_r16_and_dispatch) ... ok
+test_v18_diagnostic_status_and_alt_hr_fields (tests.test_packets.TestExtendedHistoricalDecoders.test_v18_diagnostic_status_and_alt_hr_fields) ... ok
+test_v22_tagged_layouts_1_3_5_6_and_v9 (tests.test_packets.TestExtendedHistoricalDecoders.test_v22_tagged_layouts_1_3_5_6_and_v9) ... ok
+test_v26_firmware_32bit_sign_extension_and_corrupt_upper12_rejection (tests.test_packets.TestExtendedHistoricalDecoders.test_v26_firmware_32bit_sign_extension_and_corrupt_upper12_rejection) ... ok
+test_clock_and_battery_pack_command_responses (tests.test_packets.TestGen5HelloAndCommands.test_clock_and_battery_pack_command_responses) ... ok
+test_hello_boundary_invalid_battery_tenths (tests.test_packets.TestGen5HelloAndCommands.test_hello_boundary_invalid_battery_tenths) ... ok
+test_maverick_mg_vs_goose_discriminator (tests.test_packets.TestGen5HelloAndCommands.test_maverick_mg_vs_goose_discriminator) ... ok
+test_event_names_and_eid109_pack_info (tests.test_packets.TestHardwareEventsMetadataAndPuffin.test_event_names_and_eid109_pack_info) ... ok
+test_metadata_history_end (tests.test_packets.TestHardwareEventsMetadataAndPuffin.test_metadata_history_end) ... ok
+test_puffin_0x36_events (tests.test_packets.TestHardwareEventsMetadataAndPuffin.test_puffin_0x36_events) ... ok
+test_real_battery_level_eid3_and_condition_eid29 (tests.test_packets.TestHardwareEventsMetadataAndPuffin.test_real_battery_level_eid3_and_condition_eid29) ... ok
+test_real_capture_type40_with_two_rrs_and_wearing (tests.test_packets.TestType40LiveHR.test_real_capture_type40_with_two_rrs_and_wearing) ... ok
+test_type40_hr0_and_off_body_flag (tests.test_packets.TestType40LiveHR.test_type40_hr0_and_off_body_flag) ... ok
+test_type40_rejects_short_or_wrong_packet_type (tests.test_packets.TestType40LiveHR.test_type40_rejects_short_or_wrong_packet_type) ... ok
+test_both_documented_and_python_power_cycle_values_are_denied (tests.test_power_opcode_quarantine.PowerOpcodeQuarantineTests.test_both_documented_and_python_power_cycle_values_are_denied) ... ok
+test_destructive_commands_remain_denied (tests.test_power_opcode_quarantine.PowerOpcodeQuarantineTests.test_destructive_commands_remain_denied) ... ok
+test_known_hr_command_is_unaffected (tests.test_power_opcode_quarantine.PowerOpcodeQuarantineTests.test_known_hr_command_is_unaffected) ... ok
+test_corrupt_crc_counted_per_char (tests.test_production_reassembly.TestProductionPerCharacteristicReassembly.test_corrupt_crc_counted_per_char) ... ok
+test_interleaved_chars_do_not_shred (tests.test_production_reassembly.TestProductionPerCharacteristicReassembly.test_interleaved_chars_do_not_shred) ... ok
+test_memfault_channel_never_reassembled (tests.test_production_reassembly.TestProductionPerCharacteristicReassembly.test_memfault_channel_never_reassembled) ... ok
+test_24h_continuous_replay_simulation (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_24h_continuous_replay_simulation)
+24-hour continuous sensor replay processes at high throughput without telemetry corruption. ... ok
+test_activity_classification_and_sedentary_stress_rejection (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_activity_classification_and_sedentary_stress_rejection)
+Sedentary stress (high HR, motion < 0.03g) is strictly rejected as a workout; real activities score strain. ... ok
+test_concurrent_wal_ingestion_and_navigation (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_concurrent_wal_ingestion_and_navigation)
+Rapid concurrent UI reads during background BLE sync complete with 0 SQLITE_BUSY locking errors. ... ok
+test_interrupted_historical_syncs_simulation (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_interrupted_historical_syncs_simulation)
+100 interrupted historical backfill syncs maintain SQLite WAL transaction integrity without duplicates. ... ok
+test_reconnect_cycles_simulation (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_reconnect_cycles_simulation)
+100 simulated BLE reconnect cycles maintain bounded backoff and zero crashes. ... ok
+test_sleep_edit_persistence_and_recalculation (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_sleep_edit_persistence_and_recalculation)
+Manual sleep edits persist across simulated restarts and syncs, updating recovery deterministically. ... ok
+test_sleep_transitions_and_bathroom_breaks_simulation (tests.test_production_stability_hardening.TestProductionStabilityHardening.test_sleep_transitions_and_bathroom_breaks_simulation)
+Nocturnal awakenings <= 30 mins are merged into restorative sleep, while long daytime naps remain split. ... ok
+test_all_unknown_truth_does_not_imply_perfect_duration_agreement (tests.test_psg_evaluation.PSGEvaluationTests.test_all_unknown_truth_does_not_imply_perfect_duration_agreement) ... ok
+test_csv_validation_and_full_file_evaluation (tests.test_psg_evaluation.PSGEvaluationTests.test_csv_validation_and_full_file_evaluation) ... ok
+test_gap_cannot_make_sustained_onset_or_supply_its_duration (tests.test_psg_evaluation.PSGEvaluationTests.test_gap_cannot_make_sustained_onset_or_supply_its_duration) ... ok
+test_leakage_rejected_even_across_different_nights (tests.test_psg_evaluation.PSGEvaluationTests.test_leakage_rejected_even_across_different_nights) ... ok
+test_missing_before_onset_is_censored_not_zero_error (tests.test_psg_evaluation.PSGEvaluationTests.test_missing_before_onset_is_censored_not_zero_error) ... ok
+test_missing_predictions_do_not_disappear_from_truth_denominator (tests.test_psg_evaluation.PSGEvaluationTests.test_missing_predictions_do_not_disappear_from_truth_denominator) ... ok
+test_outer_folds_are_participant_disjoint_and_cover_each_test_subject_once (tests.test_psg_evaluation.PSGEvaluationTests.test_outer_folds_are_participant_disjoint_and_cover_each_test_subject_once) ... ok
+test_outside_predictions_and_overlapping_epochs_rejected (tests.test_psg_evaluation.PSGEvaluationTests.test_outside_predictions_and_overlapping_epochs_rejected) ... ok
+test_participant_bootstrap_deterministic_and_not_epoch_weighted (tests.test_psg_evaluation.PSGEvaluationTests.test_participant_bootstrap_deterministic_and_not_epoch_weighted) ... ok
+test_perfect_four_class_predictions_and_unknown_truth (tests.test_psg_evaluation.PSGEvaluationTests.test_perfect_four_class_predictions_and_unknown_truth) ... ok
+test_recording_starting_asleep_is_left_censored (tests.test_psg_evaluation.PSGEvaluationTests.test_recording_starting_asleep_is_left_censored) ... ok
+test_unknown_motion_does_not_become_quiet_wake (tests.test_psg_evaluation.PSGEvaluationTests.test_unknown_motion_does_not_become_quiet_wake) ... ok
+test_auxiliary_counters (tests.test_quarantine_ledger.TestIngestQuarantineLedger.test_auxiliary_counters) ... ok
+test_cap_engages_quarantine (tests.test_quarantine_ledger.TestIngestQuarantineLedger.test_cap_engages_quarantine) ... ok
+test_clean_pass_recovers_quarantine (tests.test_quarantine_ledger.TestIngestQuarantineLedger.test_clean_pass_recovers_quarantine) ... ok
+test_initial_state_healthy (tests.test_quarantine_ledger.TestIngestQuarantineLedger.test_initial_state_healthy) ... ok
+test_rms_successive_difference_flatline_is_zero (tests.test_r17_ecg_diagnostics.IndependentRmssdTests.test_rms_successive_difference_flatline_is_zero) ... ok
+test_rms_successive_difference_needs_two_samples (tests.test_r17_ecg_diagnostics.IndependentRmssdTests.test_rms_successive_difference_needs_two_samples) ... ok
+test_rmssd_of_rr_standard_definition (tests.test_r17_ecg_diagnostics.IndependentRmssdTests.test_rmssd_of_rr_standard_definition) ... ok
+test_shuffling_changes_successive_difference_negative_control (tests.test_r17_ecg_diagnostics.IndependentRmssdTests.test_shuffling_changes_successive_difference_negative_control) ... ok
+test_count_above_capacity_rejected (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_count_above_capacity_rejected) ... ok
+test_named_fields_read_at_verified_offsets (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_named_fields_read_at_verified_offsets) ... ok
+test_signed_samples_no_rescale (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_signed_samples_no_rescale) ... ok
+test_tail_preserved_byte_exact (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_tail_preserved_byte_exact) ... ok
+test_truncated_sample_block_rejected (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_truncated_sample_block_rejected) ... ok
+test_type47_is_stored_and_requires_allow (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_type47_is_stored_and_requires_allow) ... ok
+test_wrong_revision_rejected (tests.test_r17_ecg_diagnostics.R17LayoutTests.test_wrong_revision_rejected) ... ok
+test_candidate_matches_documented_two_times_rms_successive_difference (tests.test_r17_ecg_diagnostics.R17VariabilityTests.test_candidate_matches_documented_two_times_rms_successive_difference) ... ok
+test_candidate_mismatch_is_reported_not_forced (tests.test_r17_ecg_diagnostics.R17VariabilityTests.test_candidate_mismatch_is_reported_not_forced) ... ok
+test_partial_callback_window_abstains (tests.test_r17_ecg_diagnostics.R17VariabilityTests.test_partial_callback_window_abstains) ... ok
+test_sentinel_is_unavailable_not_zero (tests.test_r17_ecg_diagnostics.R17VariabilityTests.test_sentinel_is_unavailable_not_zero) ... ok
+test_unreadable_reasons_named_in_bit_order (tests.test_r17_ecg_diagnostics.R17VariabilityTests.test_unreadable_reasons_named_in_bit_order) ... ok
+test_all_zero_samples_are_not_usable (tests.test_r17_empty_signal_guard.R17EmptySignalTests.test_all_zero_samples_are_not_usable) ... ok
+test_invalid_progress_rejected (tests.test_r17_empty_signal_guard.R17EmptySignalTests.test_invalid_progress_rejected) ... ok
+test_nonzero_samples_only_candidate (tests.test_r17_empty_signal_guard.R17EmptySignalTests.test_nonzero_samples_only_candidate) ... ok
+test_real_capture_shape_zero_samples_is_not_ecg (tests.test_r17_empty_signal_guard.R17EmptySignalTests.test_real_capture_shape_zero_samples_is_not_ecg) ... ok
+test_fragmented_ble_reassembly_with_embedded_0xaa_matches (tests.test_r17_parity_suite.DifferentialParityTests.test_fragmented_ble_reassembly_with_embedded_0xaa_matches) ... ok
+test_standard_240b_frames_match_across_all_three_decoders (tests.test_r17_parity_suite.DifferentialParityTests.test_standard_240b_frames_match_across_all_three_decoders) ... ok
+test_direction_markers_both_pass_crc_and_decode (tests.test_r17_parity_suite.FirmwareVariationTests.test_direction_markers_both_pass_crc_and_decode) ... ok
+test_session_lifecycle_flags_terminal_abort_and_delayed_variability (tests.test_r17_parity_suite.FirmwareVariationTests.test_session_lifecycle_flags_terminal_abort_and_delayed_variability) ... ok
+test_unknown_enums_and_high_flag_bits_preserved_raw (tests.test_r17_parity_suite.FirmwareVariationTests.test_unknown_enums_and_high_flag_bits_preserved_raw) ... ok
+test_variable_length_and_extended_firmware_tail_preserved (tests.test_r17_parity_suite.FirmwareVariationTests.test_variable_length_and_extended_firmware_tail_preserved) ... ok
+test_rejects_bad_sof_and_short_frames (tests.test_r17_parity_suite.MalformedPacketTests.test_rejects_bad_sof_and_short_frames) ... ok
+test_rejects_corrupted_header_crc16_and_payload_crc32 (tests.test_r17_parity_suite.MalformedPacketTests.test_rejects_corrupted_header_crc16_and_payload_crc32) ... ok
+test_rejects_length_mismatch_trailing_bytes_and_unaligned_declared (tests.test_r17_parity_suite.MalformedPacketTests.test_rejects_length_mismatch_trailing_bytes_and_unaligned_declared) ... ok
+test_rejects_wrong_packet_type_revision_and_sample_count_bounds (tests.test_r17_parity_suite.MalformedPacketTests.test_rejects_wrong_packet_type_revision_and_sample_count_bounds) ... ok
+test_sentinel_0xffff_vs_zero_and_max_non_sentinel (tests.test_r17_parity_suite.VariabilityFieldInvestigationTests.test_sentinel_0xffff_vs_zero_and_max_non_sentinel) ... ok
+test_swift_half_away_from_zero_rounding_at_exact_half (tests.test_r17_parity_suite.VariabilityFieldInvestigationTests.test_swift_half_away_from_zero_rounding_at_exact_half) ... ok
+test_waveform_rms_diff_is_dimensionally_distinct_from_rr_rmssd (tests.test_r17_parity_suite.VariabilityFieldInvestigationTests.test_waveform_rms_diff_is_dimensionally_distinct_from_rr_rmssd) ... ok
+test_repro_d1_nonzero_alignment_bytes_at_inner_226_228 (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_repro_d1_nonzero_alignment_bytes_at_inner_226_228) ... expected failure
+test_repro_d2_compact_124_byte_r17_packet (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_repro_d2_compact_124_byte_r17_packet) ... expected failure
+test_repro_d3_type47_stored_requires_allow_stored (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_repro_d3_type47_stored_requires_allow_stored) ... expected failure
+test_repro_d4_header_sequence_and_timestamp_retained (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_repro_d4_header_sequence_and_timestamp_retained) ... ok
+test_repro_d5_framing_py_rejects_format_rev2_and_trailing_bytes (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_repro_d5_framing_py_rejects_format_rev2_and_trailing_bytes) ... ok
+test_repro_d6_variability_candidate_rounding_parity_at_half (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_repro_d6_variability_candidate_rounding_parity_at_half) ... expected failure
+test_verify_all_discrepancies_reports_all_six_known_divergences (tests.test_r17_parity_suite.VerifiedDiscrepancyRegressionTests.test_verify_all_discrepancies_reports_all_six_known_divergences) ... ok
+test_dedicated_imu_type51_52_layout_and_boundaries (tests.test_raw_pipeline_diagnostics.RawPipelineDiagnosticsTests.test_dedicated_imu_type51_52_layout_and_boundaries) ... ok
+test_missing_stage_classification_for_crc_drop_malformed_and_absent (tests.test_raw_pipeline_diagnostics.RawPipelineDiagnosticsTests.test_missing_stage_classification_for_crc_drop_malformed_and_absent) ... ok
+test_passive_audit_counts_all_layers_and_versions_18_20_21_22_26_and_51_52 (tests.test_raw_pipeline_diagnostics.RawPipelineDiagnosticsTests.test_passive_audit_counts_all_layers_and_versions_18_20_21_22_26_and_51_52) ... ok
+test_type51_52_full_frame_offset28_crc_raw_words_and_cross_type (tests.test_raw_pipeline_diagnostics.RawPipelineDiagnosticsTests.test_type51_52_full_frame_offset28_crc_raw_words_and_cross_type) ... ok
+test_verified_whoop5_raw_imu_command_sequences (tests.test_raw_pipeline_diagnostics.RawPipelineDiagnosticsTests.test_verified_whoop5_raw_imu_command_sequences) ... ok
+test_tick_key_rejects_invalid_subsecond (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_tick_key_rejects_invalid_subsecond) ... ok
+test_v20_v21_shared_strap_tick_and_distinct_sequence (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_v20_v21_shared_strap_tick_and_distinct_sequence) ... ok
+test_v21_accepts_independent_single_axis_counts (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_v21_accepts_independent_single_axis_counts) ... ok
+test_v21_partial_counts_not_assumed_complete (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_v21_partial_counts_not_assumed_complete) ... ok
+test_v21_rejects_empty_or_out_of_range_counts (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_v21_rejects_empty_or_out_of_range_counts) ... ok
+test_v26_clipped_delta_does_not_poison_later_samples (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_v26_clipped_delta_does_not_poison_later_samples) ... ok
+test_v26_large_valid_deltas_accumulate_without_wrap (tests.test_raw_stream_integrity.RawStreamIntegrityTests.test_v26_large_valid_deltas_accumulate_without_wrap) ... ok
+test_build_reboot_command (tests.test_reboot_command.TestRebootCommandAndEraseSafety.test_build_reboot_command)
+build_reboot_command builds a valid non-destructive command with empty payload. ... ok
+test_destructive_commands_contain_force_trim_and_power_cycle (tests.test_reboot_command.TestRebootCommandAndEraseSafety.test_destructive_commands_contain_force_trim_and_power_cycle)
+DESTRUCTIVE_COMMANDS quarantines FORCE_TRIM (0x19), POWER_CYCLE_STRAP (0x20), and FORGET_BONDS (0x0F). ... ok
+test_family_aware_response_offset (tests.test_reboot_command.TestRebootCommandAndEraseSafety.test_family_aware_response_offset)
+Verify the +4 offset shift between WHOOP 4.0 and WHOOP 5/MG. ... ok
+test_parse_inner_command_response (tests.test_reboot_command.TestRebootCommandAndEraseSafety.test_parse_inner_command_response)
+Inner packet parser correctly decodes opcode, sequence, result, and payload. ... ok
+test_real_mg_toggle_response_frame_decoding (tests.test_reboot_command.TestRebootCommandAndEraseSafety.test_real_mg_toggle_response_frame_decoding)
+Verify real WHOOP 5 MG response frames (from NOOP #891 hardware captures) ... ok
+test_reboot_strap_opcode (tests.test_reboot_command.TestRebootCommandAndEraseSafety.test_reboot_strap_opcode)
+Verify REBOOT_STRAP is command 29 (0x1D) and POWER_CYCLE_STRAP is 32 (0x20). ... ok
+test_flags_bit7_selects_ppg_rate (tests.test_records.TestHeader.test_flags_bit7_selects_ppg_rate) ... ok
+test_real_header (tests.test_records.TestHeader.test_real_header) ... ok
+test_rejects_non_historical (tests.test_records.TestHeader.test_rejects_non_historical) ... ok
+test_rejects_short (tests.test_records.TestHeader.test_rejects_short) ... ok
+test_absent_when_quality_byte_missing (tests.test_records.TestOpticalSourceDiagnostics.test_absent_when_quality_byte_missing) ... ok
+test_ir_source_bit_is_bit_four (tests.test_records.TestOpticalSourceDiagnostics.test_ir_source_bit_is_bit_four) ... ok
+test_real_record_counter_and_source (tests.test_records.TestOpticalSourceDiagnostics.test_real_record_counter_and_source) ... ok
+test_absent_values (tests.test_records.TestSpo2Candidate.test_absent_values) ... ok
+test_bit_seven_is_a_saturation_sentinel (tests.test_records.TestSpo2Candidate.test_bit_seven_is_a_saturation_sentinel) ... ok
+test_decode_v18_carries_the_candidate (tests.test_records.TestSpo2Candidate.test_decode_v18_carries_the_candidate) ... ok
+test_decode_v18_never_promotes_a_sentinel_to_a_value (tests.test_records.TestSpo2Candidate.test_decode_v18_never_promotes_a_sentinel_to_a_value) ... ok
+test_in_band_values_are_candidates (tests.test_records.TestSpo2Candidate.test_in_band_values_are_candidates) ... ok
+test_other_nonzero_values_are_diagnostic (tests.test_records.TestSpo2Candidate.test_other_nonzero_values_are_diagnostic) ... ok
+test_dispatch_via_decode_record (tests.test_records.TestV18.test_dispatch_via_decode_record) ... ok
+test_implausible_hr_zeroes_only_hr (tests.test_records.TestV18.test_implausible_hr_zeroes_only_hr) ... ok
+test_implausible_rr_is_dropped_not_the_record (tests.test_records.TestV18.test_implausible_rr_is_dropped_not_the_record) ... ok
+test_non_finite_signal_quality_dropped_only (tests.test_records.TestV18.test_non_finite_signal_quality_dropped_only) ... ok
+test_out_of_range_accel_dropped_only (tests.test_records.TestV18.test_out_of_range_accel_dropped_only) ... ok
+test_plausible_rr_is_accepted (tests.test_records.TestV18.test_plausible_rr_is_accepted) ... ok
+test_psnr_unavailable_does_not_reject_sample (tests.test_records.TestV18.test_psnr_unavailable_does_not_reject_sample) ... ok
+test_real_record_fields (tests.test_records.TestV18.test_real_record_fields) ... ok
+test_rr_count_above_four_is_ignored (tests.test_records.TestV18.test_rr_count_above_four_is_ignored) ... ok
+test_rr_count_up_to_four_is_accepted (tests.test_records.TestV18.test_rr_count_up_to_four_is_accepted) ... ok
+test_rr_nonzero_unused_bytes_preserve_declared_intervals (tests.test_records.TestV18.test_rr_nonzero_unused_bytes_preserve_declared_intervals) ... ok
+test_signal_quality_has_no_physical_clamp (tests.test_records.TestV18.test_signal_quality_has_no_physical_clamp) ... ok
+test_sleep_state_is_only_bits_four_and_five (tests.test_records.TestV18.test_sleep_state_is_only_bits_four_and_five) ... ok
+test_tabletop_stillness_and_cold_temp_rejected_as_off_wrist (tests.test_records.TestV18.test_tabletop_stillness_and_cold_temp_rejected_as_off_wrist) ... ok
+test_temperature_sentinels_and_measured_stillness (tests.test_records.TestV18.test_temperature_sentinels_and_measured_stillness) ... ok
+test_truncated_record_rejected (tests.test_records.TestV18.test_truncated_record_rejected) ... ok
+test_valid_rr_survives_when_byte_28_bit_7_is_unset (tests.test_records.TestV18.test_valid_rr_survives_when_byte_28_bit_7_is_unset) ... ok
+test_wrong_version_rejected (tests.test_records.TestV18.test_wrong_version_rejected) ... ok
+test_decode_v20_rejection (tests.test_records.TestV20.test_decode_v20_rejection) ... ok
+test_decode_v20_valid_buffer (tests.test_records.TestV20.test_decode_v20_valid_buffer) ... ok
+test_fifth_block_signed_adc_and_quality (tests.test_records.TestV20.test_fifth_block_signed_adc_and_quality) ... ok
+test_v20_block_count_exceeding_capacity_rejected (tests.test_records.TestV20.test_v20_block_count_exceeding_capacity_rejected) ... ok
+test_v20_drain_quality_aggregation (tests.test_records.TestV20.test_v20_drain_quality_aggregation) ... ok
+test_v20_zero_sample_rate_yields_none (tests.test_records.TestV20.test_v20_zero_sample_rate_yields_none) ... ok
+test_accel_only_or_gyro_only_block_decoded (tests.test_records.TestV21.test_accel_only_or_gyro_only_block_decoded) ... ok
+test_axis_blocks_and_scales (tests.test_records.TestV21.test_axis_blocks_and_scales) ... ok
+test_blocks_keep_their_own_declared_length (tests.test_records.TestV21.test_blocks_keep_their_own_declared_length) ... ok
+test_counts_and_timing (tests.test_records.TestV21.test_counts_and_timing) ... ok
+test_decode_v21_rejection_reasons_instrumented (tests.test_records.TestV21.test_decode_v21_rejection_reasons_instrumented) ... ok
+test_identified_by_shape_not_by_version (tests.test_records.TestV21.test_identified_by_shape_not_by_version) ... ok
+test_implausible_counts_rejected (tests.test_records.TestV21.test_implausible_counts_rejected) ... ok
+test_real_whoop5043_sanitized_type43_imu_fixture (tests.test_records.TestV21.test_real_whoop5043_sanitized_type43_imu_fixture) ... ok
+test_realtime_raw_type_is_accepted (tests.test_records.TestV21.test_realtime_raw_type_is_accepted) ... ok
+test_sample_index_moves_within_each_block (tests.test_records.TestV21.test_sample_index_moves_within_each_block) ... ok
+test_unverified_packet_type_rejected (tests.test_records.TestV21.test_unverified_packet_type_rejected) ... ok
+test_v21_is_not_mixed_into_the_per_second_stream (tests.test_records.TestV21.test_v21_is_not_mixed_into_the_per_second_stream) ... ok
+test_wrong_length_rejected (tests.test_records.TestV21.test_wrong_length_rejected) ... ok
+test_decode_v22_rejection (tests.test_records.TestV22.test_decode_v22_rejection) ... ok
+test_decode_v22_valid_telemetry (tests.test_records.TestV22.test_decode_v22_valid_telemetry) ... ok
+test_deltas_are_not_the_samples (tests.test_records.TestV26.test_deltas_are_not_the_samples) ... ok
+test_every_step_equals_the_stored_delta (tests.test_records.TestV26.test_every_step_equals_the_stored_delta) ... ok
+test_flag_clear_means_50_hz_and_half_a_second (tests.test_records.TestV26.test_flag_clear_means_50_hz_and_half_a_second) ... ok
+test_negative_anchor_is_sign_extended_from_20_bits (tests.test_records.TestV26.test_negative_anchor_is_sign_extended_from_20_bits) ... ok
+test_not_historical_rejected (tests.test_records.TestV26.test_not_historical_rejected) ... ok
+test_one_record_is_exactly_one_second_at_25_hz (tests.test_records.TestV26.test_one_record_is_exactly_one_second_at_25_hz) ... ok
+test_out_of_range_accel_dropped_only (tests.test_records.TestV26.test_out_of_range_accel_dropped_only) ... ok
+test_positive_anchor_below_the_sign_bit_is_unchanged (tests.test_records.TestV26.test_positive_anchor_below_the_sign_bit_is_unchanged) ... ok
+test_real_record_fields (tests.test_records.TestV26.test_real_record_fields) ... ok
+test_saturated_delta_truncates_the_poisoned_tail (tests.test_records.TestV26.test_saturated_delta_truncates_the_poisoned_tail) ... ok
+test_unsaturated_record_keeps_all_samples (tests.test_records.TestV26.test_unsaturated_record_keeps_all_samples) ... ok
+test_v26_is_not_mixed_into_the_per_second_stream (tests.test_records.TestV26.test_v26_is_not_mixed_into_the_per_second_stream) ... ok
+test_wrong_length_rejected (tests.test_records.TestV26.test_wrong_length_rejected) ... ok
+test_wrong_version_rejected (tests.test_records.TestV26.test_wrong_version_rejected) ... ok
+test_short_history_no_divergence (tests.test_recovery_parity_lab.BaselineInvestigationTests.test_short_history_no_divergence) ... ok
+test_unbounded_matches_from_daily (tests.test_recovery_parity_lab.BaselineInvestigationTests.test_unbounded_matches_from_daily) ... ok
+test_all_history_matches_from_daily (tests.test_recovery_parity_lab.BaselineWindowTests.test_all_history_matches_from_daily) ... ok
+test_horizons_differ_when_history_exceeds_window (tests.test_recovery_parity_lab.BaselineWindowTests.test_horizons_differ_when_history_exceeds_window) ... ok
+test_short_history_all_horizons_equal (tests.test_recovery_parity_lab.BaselineWindowTests.test_short_history_all_horizons_equal) ... ok
+test_windows_missing_without_session (tests.test_recovery_parity_lab.HrvWindowTests.test_windows_missing_without_session) ... ok
+test_windows_populated_from_session (tests.test_recovery_parity_lab.HrvWindowTests.test_windows_populated_from_session) ... ok
+test_hrv_window_candidates_are_shadow_names (tests.test_recovery_parity_lab.LabIdentityTests.test_hrv_window_candidates_are_shadow_names) ... ok
+test_version_and_horizons (tests.test_recovery_parity_lab.LabIdentityTests.test_version_and_horizons) ... ok
+test_weighted_candidate_missing_rr (tests.test_recovery_parity_lab.OvernightWeightedCandidateTests.test_weighted_candidate_missing_rr) ... ok
+test_weighted_candidate_wrapper (tests.test_recovery_parity_lab.OvernightWeightedCandidateTests.test_weighted_candidate_wrapper) ... ok
+test_headline_matches_direct_recovery_score (tests.test_recovery_parity_lab.ProductionParityTests.test_headline_matches_direct_recovery_score) ... ok
+test_missing_baseline_yields_no_score (tests.test_recovery_parity_lab.ProductionParityTests.test_missing_baseline_yields_no_score) ... ok
+test_respiratory_damping_preserved (tests.test_recovery_parity_lab.ProductionParityTests.test_respiratory_damping_preserved) ... ok
+test_attribution_missing_reference_is_none (tests.test_recovery_parity_lab.RecoveryErrorAttributionTests.test_attribution_missing_reference_is_none) ... ok
+test_attribution_uses_genuine_reference (tests.test_recovery_parity_lab.RecoveryErrorAttributionTests.test_attribution_uses_genuine_reference) ... ok
+test_mixed_coverage (tests.test_recovery_parity_lab.ReferenceHonestyTests.test_mixed_coverage) ... ok
+test_no_reference_not_established (tests.test_recovery_parity_lab.ReferenceHonestyTests.test_no_reference_not_established) ... ok
+test_reference_error_and_stats (tests.test_recovery_parity_lab.ReferenceHonestyTests.test_reference_error_and_stats) ... ok
+test_rr_quality_counts_from_samples (tests.test_recovery_parity_lab.RrQualityTests.test_rr_quality_counts_from_samples) ... ok
+test_rr_quality_none_without_samples (tests.test_recovery_parity_lab.RrQualityTests.test_rr_quality_none_without_samples) ... ok
+test_all_candidates_report_missing_as_none_not_zero (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_all_candidates_report_missing_as_none_not_zero) ... ok
+test_candidate_names_and_version (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_candidate_names_and_version) ... ok
+test_day_strain_basic (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_day_strain_basic) ... ok
+test_day_strain_capped_at_21 (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_day_strain_capped_at_21) ... ok
+test_day_strain_missing (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_day_strain_missing) ... ok
+test_recovery_basic (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_recovery_basic) ... ok
+test_recovery_missing (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_recovery_missing) ... ok
+test_recovery_monotone_in_hrv (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_recovery_monotone_in_hrv) ... ok
+test_recovery_uses_exp_not_pow_of_e_constant (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_recovery_uses_exp_not_pow_of_e_constant) ... ok
+test_sleep_performance_basic (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_sleep_performance_basic) ... ok
+test_sleep_performance_missing (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_sleep_performance_missing) ... ok
+test_sleep_performance_rejects_non_finite (tests.test_recovery_sleep_strain_research.RecoverySleepStrainResearchTests.test_sleep_performance_rejects_non_finite) ... ok
+test_analysis_snapshot_round_trips_on_sleep_rows (tests.test_report.TestBaselineStore.test_analysis_snapshot_round_trips_on_sleep_rows) ... ok
+test_awake_and_sleep_on_one_date_do_not_overwrite (tests.test_report.TestBaselineStore.test_awake_and_sleep_on_one_date_do_not_overwrite) ... ok
+test_awake_rows_carry_no_sleep_snapshot (tests.test_report.TestBaselineStore.test_awake_rows_carry_no_sleep_snapshot) ... ok
+test_days_are_stored_in_date_order (tests.test_report.TestBaselineStore.test_days_are_stored_in_date_order) ... ok
+test_missing_file_is_an_empty_history (tests.test_report.TestBaselineStore.test_missing_file_is_an_empty_history) ... ok
+test_one_day_is_not_a_baseline (tests.test_report.TestBaselineStore.test_one_day_is_not_a_baseline) ... ok
+test_record_day_counts_only_its_own_state (tests.test_report.TestBaselineStore.test_record_day_counts_only_its_own_state) ... ok
+test_recording_the_same_date_updates_instead_of_duplicating (tests.test_report.TestBaselineStore.test_recording_the_same_date_updates_instead_of_duplicating) ... ok
+test_seven_days_unlock_recovery (tests.test_report.TestBaselineStore.test_seven_days_unlock_recovery) ... ok
+test_sleep_baseline_uses_sleep_rows_only (tests.test_report.TestBaselineStore.test_sleep_baseline_uses_sleep_rows_only) ... ok
+test_sleep_days_alone_leave_stress_without_a_baseline (tests.test_report.TestBaselineStore.test_sleep_days_alone_leave_stress_without_a_baseline) ... ok
+test_sleep_history_empty_without_nights (tests.test_report.TestBaselineStore.test_sleep_history_empty_without_nights) ... ok
+test_sleep_history_is_date_ordered_and_sleep_only (tests.test_report.TestBaselineStore.test_sleep_history_is_date_ordered_and_sleep_only) ... ok
+test_sleep_hours_round_trip_on_sleep_rows_only (tests.test_report.TestBaselineStore.test_sleep_hours_round_trip_on_sleep_rows_only) ... ok
+test_sleep_nights_skip_rows_without_timestamps (tests.test_report.TestBaselineStore.test_sleep_nights_skip_rows_without_timestamps) ... ok
+test_sleep_start_end_round_trip_and_feed_consistency (tests.test_report.TestBaselineStore.test_sleep_start_end_round_trip_and_feed_consistency) ... ok
+test_stress_baseline_excludes_sleep_days (tests.test_report.TestBaselineStore.test_stress_baseline_excludes_sleep_days) ... ok
+test_two_days_produce_a_baseline_that_recovery_still_declines (tests.test_report.TestBaselineStore.test_two_days_produce_a_baseline_that_recovery_still_declines) ... ok
+test_unknown_state_is_rejected (tests.test_report.TestBaselineStore.test_unknown_state_is_rejected) ... ok
+test_coach_bedtime_follows_recorded_sleep_debt (tests.test_report.TestBuildReport.test_coach_bedtime_follows_recorded_sleep_debt) ... ok
+test_coach_debt_unknown_without_nights (tests.test_report.TestBuildReport.test_coach_debt_unknown_without_nights) ... ok
+test_coach_without_wake_time_has_no_bedtime (tests.test_report.TestBuildReport.test_coach_without_wake_time_has_no_bedtime) ... ok
+test_explicit_max_hr_overrides_age_estimate (tests.test_report.TestBuildReport.test_explicit_max_hr_overrides_age_estimate) ... ok
+test_hrv_absent_when_no_rr (tests.test_report.TestBuildReport.test_hrv_absent_when_no_rr) ... ok
+test_measured_rhr_wins_over_override (tests.test_report.TestBuildReport.test_measured_rhr_wins_over_override) ... ok
+test_no_quiet_window_and_no_override_leaves_strain_absent (tests.test_report.TestBuildReport.test_no_quiet_window_and_no_override_leaves_strain_absent) ... ok
+test_override_enables_strain_and_is_labelled_as_supplied (tests.test_report.TestBuildReport.test_override_enables_strain_and_is_labelled_as_supplied) ... ok
+test_recovery_unavailable_without_baseline (tests.test_report.TestBuildReport.test_recovery_unavailable_without_baseline) ... ok
+test_rest_capture_has_no_activities (tests.test_report.TestBuildReport.test_rest_capture_has_no_activities) ... ok
+test_run_session_is_auto_detected (tests.test_report.TestBuildReport.test_run_session_is_auto_detected) ... ok
+test_sleep_analysis_appears_only_with_sleep (tests.test_report.TestBuildReport.test_sleep_analysis_appears_only_with_sleep) ... ok
+test_sleep_analysis_uses_recorded_nights_for_consistency (tests.test_report.TestBuildReport.test_sleep_analysis_uses_recorded_nights_for_consistency) ... ok
+test_sleep_periods_are_reported (tests.test_report.TestBuildReport.test_sleep_periods_are_reported) ... ok
+test_stress_is_declined_on_a_sleep_capture (tests.test_report.TestBuildReport.test_stress_is_declined_on_a_sleep_capture) ... ok
+test_stress_scores_an_awake_quiet_capture (tests.test_report.TestBuildReport.test_stress_scores_an_awake_quiet_capture) ... ok
+test_stress_without_an_awake_baseline_is_unavailable (tests.test_report.TestBuildReport.test_stress_without_an_awake_baseline_is_unavailable) ... ok
+test_activity_table_only_when_sessions_exist (tests.test_report.TestRenderHtml.test_activity_table_only_when_sessions_exist) ... ok
+test_coach_card_shows_bedtime_only_with_a_wake_time (tests.test_report.TestRenderHtml.test_coach_card_shows_bedtime_only_with_a_wake_time) ... ok
+test_disclaimer_is_always_present (tests.test_report.TestRenderHtml.test_disclaimer_is_always_present) ... ok
+test_ring_colour_follows_band (tests.test_report.TestRenderHtml.test_ring_colour_follows_band) ... ok
+test_ring_offset_matches_score (tests.test_report.TestRenderHtml.test_ring_offset_matches_score) ... ok
+test_sleep_analysis_section_only_with_sleep (tests.test_report.TestRenderHtml.test_sleep_analysis_section_only_with_sleep) ... ok
+test_sleep_table_only_when_periods_exist (tests.test_report.TestRenderHtml.test_sleep_table_only_when_periods_exist) ... ok
+test_source_filename_is_escaped (tests.test_report.TestRenderHtml.test_source_filename_is_escaped) ... ok
+test_staging_limitation_is_stated (tests.test_report.TestRenderHtml.test_staging_limitation_is_stated) ... ok
+test_unavailable_ring_is_grey_and_empty (tests.test_report.TestRenderHtml.test_unavailable_ring_is_grey_and_empty) ... ok
+test_flat_rr_and_no_candidate_stay_absent (tests.test_report.TestRespAndSpo2InReport.test_flat_rr_and_no_candidate_stay_absent) ... ok
+test_report_carries_the_rsa_rate_and_spo2_candidate (tests.test_report.TestRespAndSpo2InReport.test_report_carries_the_rsa_rate_and_spo2_candidate) ... ok
+test_awake_days_are_excluded (tests.test_report.TestSleepTrends.test_awake_days_are_excluded) ... ok
+test_consistency_rolls_over_recorded_nights (tests.test_report.TestSleepTrends.test_consistency_rolls_over_recorded_nights) ... ok
+test_debt_round_trips_per_night (tests.test_report.TestSleepTrends.test_debt_round_trips_per_night) ... ok
+test_empty_history_has_no_trends (tests.test_report.TestSleepTrends.test_empty_history_has_no_trends) ... ok
+test_missing_components_stay_none (tests.test_report.TestSleepTrends.test_missing_components_stay_none) ... ok
+test_single_night_has_no_consistency_but_has_performance (tests.test_report.TestSleepTrends.test_single_night_has_no_consistency_but_has_performance) ... ok
+test_stress_component_joins_performance_when_present (tests.test_report.TestSleepTrends.test_stress_component_joins_performance_when_present) ... ok
+test_trends_are_date_ordered (tests.test_report.TestSleepTrends.test_trends_are_date_ordered) ... ok
+test_adaptive_flags_do_not_bridge_rejected_beat (tests.test_research_accuracy_v5.TestAccuracyV5.test_adaptive_flags_do_not_bridge_rejected_beat) ... ok
+test_common_nights_and_coverage (tests.test_research_accuracy_v5.TestAccuracyV5.test_common_nights_and_coverage) ... ok
+test_irregular_breathing (tests.test_research_accuracy_v5.TestAccuracyV5.test_irregular_breathing) ... ok
+test_nightly_coverage_and_provenance (tests.test_research_accuracy_v5.TestAccuracyV5.test_nightly_coverage_and_provenance) ... ok
+test_no_signal_and_discontinuous_window (tests.test_research_accuracy_v5.TestAccuracyV5.test_no_signal_and_discontinuous_window) ... ok
+test_reconstruction_rejects_clock_drift (tests.test_research_accuracy_v5.TestAccuracyV5.test_reconstruction_rejects_clock_drift) ... ok
+test_dedicated_imu_unequal_counts_and_raw_words (tests.test_research_byte_evidence.TestByteEvidence.test_dedicated_imu_unequal_counts_and_raw_words) ... ok
+test_format2_prefix_remains_unverified (tests.test_research_byte_evidence.TestByteEvidence.test_format2_prefix_remains_unverified) ... ok
+test_v18_keeps_raw_optical_fields_and_crc (tests.test_research_byte_evidence.TestByteEvidence.test_v18_keeps_raw_optical_fields_and_crc) ... ok
+test_v18_nonfinite_preserved_as_bits (tests.test_research_byte_evidence.TestByteEvidence.test_v18_nonfinite_preserved_as_bits) ... ok
+test_v22_metadata_and_stale_tail (tests.test_research_byte_evidence.TestByteEvidence.test_v22_metadata_and_stale_tail) ... ok
+test_v22_pattern_is_not_availability_verdict (tests.test_research_byte_evidence.TestByteEvidence.test_v22_pattern_is_not_availability_verdict) ... ok
+test_channel_at_21_not_12 (tests.test_research_noop_v26.NoopV26EvidenceTests.test_channel_at_21_not_12) ... ok
+test_rejects_invalid_channel (tests.test_research_noop_v26.NoopV26EvidenceTests.test_rejects_invalid_channel) ... ok
+test_rejects_wrong_layout (tests.test_research_noop_v26.NoopV26EvidenceTests.test_rejects_wrong_layout) ... ok
+test_requires_verified_crc (tests.test_research_noop_v26.NoopV26EvidenceTests.test_requires_verified_crc) ... ok
+test_duplicate_epoch_rejected (tests.test_research_overnight_weighting.OvernightWeightingTests.test_duplicate_epoch_rejected) ... ok
+test_empty (tests.test_research_overnight_weighting.OvernightWeightingTests.test_empty) ... ok
+test_late_deep_epoch_weighted_higher (tests.test_research_overnight_weighting.OvernightWeightingTests.test_late_deep_epoch_weighted_higher) ... ok
+test_missing_rr_does_not_create_hrv (tests.test_research_overnight_weighting.OvernightWeightingTests.test_missing_rr_does_not_create_hrv) ... ok
+test_wake_and_low_quality_excluded (tests.test_research_overnight_weighting.OvernightWeightingTests.test_wake_and_low_quality_excluded) ... ok
+test_conflicting_duplicate_excluded (tests.test_research_r16_replay.R16ReplayTests.test_conflicting_duplicate_excluded) ... ok
+test_crc_failure (tests.test_research_r16_replay.R16ReplayTests.test_crc_failure) ... ok
+test_match_and_duplicate (tests.test_research_r16_replay.R16ReplayTests.test_match_and_duplicate) ... ok
+test_payload_difference_and_unpaired (tests.test_research_r16_replay.R16ReplayTests.test_payload_difference_and_unpaired) ... ok
+test_bounds_and_label (tests.test_research_sleep_performance.SleepPerformanceResearchTests.test_bounds_and_label) ... ok
+test_consistency_effect (tests.test_research_sleep_performance.SleepPerformanceResearchTests.test_consistency_effect) ... ok
+test_consistency_zero_uses_upstream_missing_rule (tests.test_research_sleep_performance.SleepPerformanceResearchTests.test_consistency_zero_uses_upstream_missing_rule) ... ok
+test_near_full_sleep_need (tests.test_research_sleep_performance.SleepPerformanceResearchTests.test_near_full_sleep_need) ... ok
+test_paired_mae (tests.test_research_sleep_performance.SleepPerformanceResearchTests.test_paired_mae) ... ok
+test_rejects_invalid_inputs (tests.test_research_sleep_performance.SleepPerformanceResearchTests.test_rejects_invalid_inputs) ... ok
+test_confusion_counts (tests.test_research_stage_parity.StageParityTests.test_confusion_counts) ... ok
+test_invalid_alignment_rejected (tests.test_research_stage_parity.StageParityTests.test_invalid_alignment_rejected) ... ok
+test_missing_epochs_do_not_become_light (tests.test_research_stage_parity.StageParityTests.test_missing_epochs_do_not_become_light) ... ok
+test_no_overlap_is_not_zero_accuracy (tests.test_research_stage_parity.StageParityTests.test_no_overlap_is_not_zero_accuracy) ... ok
+test_perfect_four_class (tests.test_research_stage_parity.StageParityTests.test_perfect_four_class) ... ok
+test_complete_window_reports_candidate_not_whoop_hrv (tests.test_research_v18_rr_windows.FiveMinuteRRWindowTests.test_complete_window_reports_candidate_not_whoop_hrv) ... ok
+test_duplicate_second_not_double_counted (tests.test_research_v18_rr_windows.FiveMinuteRRWindowTests.test_duplicate_second_not_double_counted) ... ok
+test_missing_second_does_not_create_false_successive_pair (tests.test_research_v18_rr_windows.FiveMinuteRRWindowTests.test_missing_second_does_not_create_false_successive_pair) ... ok
+test_outlier_rr_is_filtered (tests.test_research_v18_rr_windows.FiveMinuteRRWindowTests.test_outlier_rr_is_filtered) ... ok
+test_short_window_has_no_candidate (tests.test_research_v18_rr_windows.FiveMinuteRRWindowTests.test_short_window_has_no_candidate) ... ok
+test_untrusted_padding_blocks_candidate (tests.test_research_v18_rr_windows.FiveMinuteRRWindowTests.test_untrusted_padding_blocks_candidate) ... ok
+test_candidate_is_frozen_dataclass (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_candidate_is_frozen_dataclass) ... ok
+test_candidate_requires_a_full_eight_second_window (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_candidate_requires_a_full_eight_second_window) ... ok
+test_discontinuity_resets_and_does_not_carry_a_stale_candidate (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_discontinuity_resets_and_does_not_carry_a_stale_candidate) ... ok
+test_fifty_hz_record_is_rejected (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_fifty_hz_record_is_rejected) ... ok
+test_non_morphology_record_resets_the_window (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_non_morphology_record_resets_the_window) ... ok
+test_out_of_order_record_is_ignored (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_out_of_order_record_is_ignored) ... ok
+test_out_of_range_code_is_rejected (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_out_of_range_code_is_rejected) ... ok
+test_real_fixture_decodes_and_is_ingested_without_error (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_real_fixture_decodes_and_is_ingested_without_error) ... ok
+test_recovers_a_clean_60_bpm_signal (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_recovers_a_clean_60_bpm_signal) ... ok
+test_recovers_a_clean_90_bpm_signal (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_recovers_a_clean_90_bpm_signal) ... ok
+test_saturated_record_is_rejected (tests.test_research_v26_pulse.V26PulseEvidenceTests.test_saturated_record_is_rejected) ... ok
+test_fusion_missing_and_duplicate_schedule (tests.test_research_v5_remaining.TestRemainingV5.test_fusion_missing_and_duplicate_schedule) ... ok
+test_fusion_requires_exact_interval_and_agreement (tests.test_research_v5_remaining.TestRemainingV5.test_fusion_requires_exact_interval_and_agreement) ... ok
+test_harnet_filter_attenuates_high_frequency (tests.test_research_v5_remaining.TestRemainingV5.test_harnet_filter_attenuates_high_frequency) ... ok
+test_harnet_rejects_gap_and_offwrist (tests.test_research_v5_remaining.TestRemainingV5.test_harnet_rejects_gap_and_offwrist) ... ok
+test_harnet_shape_and_axis_permutation (tests.test_research_v5_remaining.TestRemainingV5.test_harnet_shape_and_axis_permutation) ... ok
+test_holdout_gate_does_not_promote (tests.test_research_v5_remaining.TestRemainingV5.test_holdout_gate_does_not_promote) ... ok
+test_sleep_subject_split_allows_overlapping_clock (tests.test_research_v5_remaining.TestRemainingV5.test_sleep_subject_split_allows_overlapping_clock) ... ok
+test_gps_and_bridge_decay (tests.test_research_vo2max_shadow.VO2ShadowTests.test_gps_and_bridge_decay) ... ok
+test_invalid_anchor_and_chronology (tests.test_research_vo2max_shadow.VO2ShadowTests.test_invalid_anchor_and_chronology) ... ok
+test_lab_anchor (tests.test_research_vo2max_shadow.VO2ShadowTests.test_lab_anchor) ... ok
+test_missing_recoveries_and_missing_passive (tests.test_research_vo2max_shadow.VO2ShadowTests.test_missing_recoveries_and_missing_passive) ... ok
+test_stale_gps_without_prior_active_has_no_bridge (tests.test_research_vo2max_shadow.VO2ShadowTests.test_stale_gps_without_prior_active_has_no_bridge) ... ok
+test_a_dropout_splits_the_series_without_fabricating_a_breath (tests.test_respiration.TestRespRateFromRR.test_a_dropout_splits_the_series_without_fabricating_a_breath) ... ok
+test_compressed_beat_time_is_rejected (tests.test_respiration.TestRespRateFromRR.test_compressed_beat_time_is_rejected) ... ok
+test_dominant_out_of_band_peak_cannot_masquerade_as_in_band_respiration (tests.test_respiration.TestRespRateFromRR.test_dominant_out_of_band_peak_cannot_masquerade_as_in_band_respiration) ... ok
+test_flat_tachogram_returns_no_estimate (tests.test_respiration.TestRespRateFromRR.test_flat_tachogram_returns_no_estimate) ... ok
+test_motion_and_missing_rr_are_boundaries (tests.test_respiration.TestRespRateFromRR.test_motion_and_missing_rr_are_boundaries) ... ok
+test_out_of_band_breathing_is_rejected (tests.test_respiration.TestRespRateFromRR.test_out_of_band_breathing_is_rejected) ... ok
+test_recovers_a_synthetic_15_breath_signal (tests.test_respiration.TestRespRateFromRR.test_recovers_a_synthetic_15_breath_signal) ... ok
+test_replayed_invalid_padding_cannot_displace_valid_beats (tests.test_respiration.TestRespRateFromRR.test_replayed_invalid_padding_cannot_displace_valid_beats) ... ok
+test_respiration_rejects_overcounted_beat_time (tests.test_respiration.TestRespRateFromRR.test_respiration_rejects_overcounted_beat_time) ... ok
+test_short_unbroken_stretch_reports_stretch_diagnostics (tests.test_respiration.TestRespRateFromRR.test_short_unbroken_stretch_reports_stretch_diagnostics) ... ok
+test_slow_respiration_is_not_doubled (tests.test_respiration.TestRespRateFromRR.test_slow_respiration_is_not_doubled) ... ok
+test_sparse_accepted_peaks_do_not_represent_whole_night (tests.test_respiration.TestRespRateFromRR.test_sparse_accepted_peaks_do_not_represent_whole_night) ... ok
+test_spectral_rsa_recovers_rate_over_multiple_windows (tests.test_respiration.TestRespRateFromRR.test_spectral_rsa_recovers_rate_over_multiple_windows) ... ok
+test_too_few_beats_returns_a_reason (tests.test_respiration.TestRespRateFromRR.test_too_few_beats_returns_a_reason) ... ok
+test_better_quality_redelivery_replaces_bad_original (tests.test_rr_conflicting_history_deliveries.ConflictingHistoryDeliveryTests.test_better_quality_redelivery_replaces_bad_original) ... ok
+test_conflicting_values_same_second_do_not_double_beats (tests.test_rr_conflicting_history_deliveries.ConflictingHistoryDeliveryTests.test_conflicting_values_same_second_do_not_double_beats) ... ok
+test_nonoverlapping_delivery_adds_seconds_without_doubling (tests.test_rr_conflicting_history_deliveries.ConflictingHistoryDeliveryTests.test_nonoverlapping_delivery_adds_seconds_without_doubling) ... ok
+test_hardware_event_opcodes (tests.test_sensor_reliability.SensorReliabilityTests.test_hardware_event_opcodes) ... ok
+test_normal_worn_sample_is_wearing (tests.test_sensor_reliability.SensorReliabilityTests.test_normal_worn_sample_is_wearing) ... ok
+test_off_wrist_samples_do_not_contaminate_rmssd (tests.test_sensor_reliability.SensorReliabilityTests.test_off_wrist_samples_do_not_contaminate_rmssd) ... ok
+test_off_wrist_samples_do_not_contribute_to_strain (tests.test_sensor_reliability.SensorReliabilityTests.test_off_wrist_samples_do_not_contribute_to_strain) ... ok
+test_status_packet_soc_and_charging (tests.test_sensor_reliability.SensorReliabilityTests.test_status_packet_soc_and_charging) ... ok
+test_tabletop_stillness_and_cold_temp_rejected_as_off_wrist (tests.test_sensor_reliability.SensorReliabilityTests.test_tabletop_stillness_and_cold_temp_rejected_as_off_wrist) ... ok
+test_zero_hr_sample_is_off_wrist (tests.test_sensor_reliability.SensorReliabilityTests.test_zero_hr_sample_is_off_wrist) ... ok
+test_duplicate_and_out_of_order_deduplication (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_duplicate_and_out_of_order_deduplication)
+Verifies records arriving duplicated or out of order are cleanly deduped and ordered. ... ok
+test_framing_dropped_bytes_recovery (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_framing_dropped_bytes_recovery)
+Verifies reassembler drops garbage and resynchronizes on next valid SOF. ... ok
+test_framing_reassembly_byte_at_a_time (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_framing_reassembly_byte_at_a_time)
+Verifies FrameReassembler tolerates single-byte ATT fragmentation. ... ok
+test_hrv_detailed_diagnostics_provenance (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_hrv_detailed_diagnostics_provenance)
+Verifies detailed HRV diagnostics output structure and bounds. ... ok
+test_missing_record_index_gap_detection (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_missing_record_index_gap_detection)
+Verifies detection of gaps in sequential record indices. ... ok
+test_real_sensor_archive_provenance (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_real_sensor_archive_provenance)
+Verifies sensor truth provenance against the real 24,147-row capture if present. ... skipped 'Research sensor capture file not present in repository'
+test_retransmission_prefers_valid_rr_not_padding (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_retransmission_prefers_valid_rr_not_padding)
+Verifies deduplication prefers retransmissions with valid RR intervals over padding. ... ok
+test_rmssd_non_bridging_across_gap (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_rmssd_non_bridging_across_gap)
+Verifies RMSSD never bridges across recording gaps or missing seconds. ... ok
+test_rr_nonzero_unused_bytes_preserve_declared_intervals (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_rr_nonzero_unused_bytes_preserve_declared_intervals)
+Non-zero unused RR bytes must not erase a valid declared beat (issue #171). ... ok
+test_rr_out_of_range_dropped (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_rr_out_of_range_dropped)
+Verifies RR values outside 200..3000ms are dropped. ... ok
+test_rr_zero_padding_sets_padding_valid (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_rr_zero_padding_sets_padding_valid)
+Zero unused RR padding sets rr_padding_valid to True. ... ok
+test_rtc_rollover_discontinuity_isolation (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_rtc_rollover_discontinuity_isolation)
+Verifies hardware RTC rollover (subsec rolls over, unix jumps 2s) is isolated. ... ok
+test_v18_decoding_and_fields (tests.test_sensor_truth_provenance.SensorTruthAndDataIntegrityTests.test_v18_decoding_and_fields)
+Verifies exact bitfield extraction from V18 payload. ... ok
+test_duplicate_rejected (tests.test_sleep_ai_max.SleepAiMaxTests.test_duplicate_rejected) ... ok
+test_fit_and_held_out_comparison (tests.test_sleep_ai_max.SleepAiMaxTests.test_fit_and_held_out_comparison) ... ok
+test_missing_hr_abstains (tests.test_sleep_ai_max.SleepAiMaxTests.test_missing_hr_abstains) ... ok
+test_nonfinite_rejected (tests.test_sleep_ai_max.SleepAiMaxTests.test_nonfinite_rejected) ... ok
+test_warmup (tests.test_sleep_ai_max.SleepAiMaxTests.test_warmup) ... ok
+test_duplicate_and_gap (tests.test_sleep_ai_profile.EpochExportTests.test_duplicate_and_gap) ... ok
+test_reference_not_invented (tests.test_sleep_ai_profile.EpochExportTests.test_reference_not_invented) ... ok
+test_prior_only_and_warmup (tests.test_sleep_ai_profile.ProfileTests.test_prior_only_and_warmup) ... ok
+test_same_heldout_coverage (tests.test_sleep_ai_profile.ProfileTests.test_same_heldout_coverage) ... ok
+test_sparse_night_not_folded (tests.test_sleep_ai_profile.ProfileTests.test_sparse_night_not_folded) ... ok
+test_unqualified_temperature_and_profile_excluded (tests.test_sleep_ai_profile.ProfileTests.test_unqualified_temperature_and_profile_excluded) ... ok
+test_consistency_joins_the_composite_when_available (tests.test_sleep_analysis.TestAnalyzeSleep.test_consistency_joins_the_composite_when_available) ... ok
+test_efficiency_is_duration_weighted (tests.test_sleep_analysis.TestAnalyzeSleep.test_efficiency_is_duration_weighted) ... ok
+test_full_night_scores_full_on_available_components (tests.test_sleep_analysis.TestAnalyzeSleep.test_full_night_scores_full_on_available_components) ... ok
+test_hours_are_capped_at_need (tests.test_sleep_analysis.TestAnalyzeSleep.test_hours_are_capped_at_need) ... ok
+test_no_periods_is_an_error (tests.test_sleep_analysis.TestAnalyzeSleep.test_no_periods_is_an_error) ... ok
+test_short_night_lowers_the_composite (tests.test_sleep_analysis.TestAnalyzeSleep.test_short_night_lowers_the_composite) ... ok
+test_zero_need_is_an_error (tests.test_sleep_analysis.TestAnalyzeSleep.test_zero_need_is_an_error) ... ok
+test_midnight_wrap_is_not_a_deviation (tests.test_sleep_analysis.TestConsistency.test_midnight_wrap_is_not_a_deviation) ... ok
+test_one_late_night_breaks_the_pattern (tests.test_sleep_analysis.TestConsistency.test_one_late_night_breaks_the_pattern) ... ok
+test_one_night_is_not_a_pattern (tests.test_sleep_analysis.TestConsistency.test_one_night_is_not_a_pattern) ... ok
+test_regular_nights_score_full (tests.test_sleep_analysis.TestConsistency.test_regular_nights_score_full) ... ok
+test_zero_length_nights_are_dropped (tests.test_sleep_analysis.TestConsistency.test_zero_length_nights_are_dropped) ... ok
+test_calm_night_scores_low (tests.test_sleep_analysis.TestSleepStressSplit.test_calm_night_scores_low) ... ok
+test_middling_night_scores_medium (tests.test_sleep_analysis.TestSleepStressSplit.test_middling_night_scores_medium) ... ok
+test_no_rr_leaves_it_unavailable (tests.test_sleep_analysis.TestSleepStressSplit.test_no_rr_leaves_it_unavailable) ... ok
+test_six_days_is_not_enough (tests.test_sleep_analysis.TestSleepStressSplit.test_six_days_is_not_enough) ... ok
+test_suppressed_night_scores_high (tests.test_sleep_analysis.TestSleepStressSplit.test_suppressed_night_scores_high) ... ok
+test_windows_split_by_band (tests.test_sleep_analysis.TestSleepStressSplit.test_windows_split_by_band) ... ok
+test_without_a_sleep_baseline_it_is_unavailable (tests.test_sleep_analysis.TestSleepStressSplit.test_without_a_sleep_baseline_it_is_unavailable) ... ok
+test_missing_motion_and_replays_are_not_disturbances (tests.test_sleep_analysis.TestWakeEvents.test_missing_motion_and_replays_are_not_disturbances) ... ok
+test_missing_motion_does_not_supply_active_hr_reference (tests.test_sleep_analysis.TestWakeEvents.test_missing_motion_does_not_supply_active_hr_reference) ... ok
+test_movement_bursts_inside_a_period_are_counted (tests.test_sleep_analysis.TestWakeEvents.test_movement_bursts_inside_a_period_are_counted) ... ok
+test_still_night_has_no_wake_events (tests.test_sleep_analysis.TestWakeEvents.test_still_night_has_no_wake_events) ... ok
+test_late_archive_replay_is_idempotent (tests.test_sleep_bathroom_continuity.BathroomContinuityTests.test_late_archive_replay_is_idempotent) ... ok
+test_long_morning_lie_in_stays_separate (tests.test_sleep_bathroom_continuity.BathroomContinuityTests.test_long_morning_lie_in_stays_separate) ... ok
+test_quiet_wake_cannot_extend_night (tests.test_sleep_bathroom_continuity.BathroomContinuityTests.test_quiet_wake_cannot_extend_night) ... ok
+test_resumed_sleep_durations (tests.test_sleep_bathroom_continuity.BathroomContinuityTests.test_resumed_sleep_durations) ... ok
+test_unobserved_or_unsafe_interruption_does_not_extend_night (tests.test_sleep_bathroom_continuity.BathroomContinuityTests.test_unobserved_or_unsafe_interruption_does_not_extend_night) ... ok
+test_local_baseline_and_no_stage_inference (tests.test_sleep_cardio_shadow.ShadowTests.test_local_baseline_and_no_stage_inference) ... ok
+test_missing_and_conflicting_seconds (tests.test_sleep_cardio_shadow.ShadowTests.test_missing_and_conflicting_seconds) ... ok
+test_no_gravity_not_wake (tests.test_sleep_cardio_shadow.ShadowTests.test_no_gravity_not_wake) ... ok
+test_slow_posture_change (tests.test_sleep_cardio_shadow.ShadowTests.test_slow_posture_change) ... ok
+test_stillness_and_unknown_tail (tests.test_sleep_cardio_shadow.ShadowTests.test_stillness_and_unknown_tail) ... ok
+test_boundary_epochs_are_clipped_and_use_actual_duration (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_boundary_epochs_are_clipped_and_use_actual_duration) ... ok
+test_fully_observed_window_duration_remains_exact (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_fully_observed_window_duration_remains_exact) ... ok
+test_gravity_discontinuity_is_not_a_measured_jerk (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_gravity_discontinuity_is_not_a_measured_jerk) ... ok
+test_hmm_runs_do_not_cross_an_unclassified_epoch (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_hmm_runs_do_not_cross_an_unclassified_epoch) ... ok
+test_long_partial_night_retains_measured_hour_with_reason (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_long_partial_night_retains_measured_hour_with_reason) ... ok
+test_missing_boundaries_are_not_extended (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_missing_boundaries_are_not_extended) ... ok
+test_missing_middle_is_not_credited_to_either_stage (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_missing_middle_is_not_credited_to_either_stage) ... ok
+test_one_hr_per_epoch_is_not_full_coverage (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_one_hr_per_epoch_is_not_full_coverage) ... ok
+test_subthreshold_epoch_remains_unclassified_even_if_night_passes (tests.test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_subthreshold_epoch_remains_unclassified_even_if_night_passes) ... ok
+test_empty_reference_window_has_no_invented_metrics (tests.test_sleep_export_audit.SleepExportAuditTests.test_empty_reference_window_has_no_invented_metrics) ... ok
+test_ist_instant_and_naive_timestamp_rejection (tests.test_sleep_export_audit.SleepExportAuditTests.test_ist_instant_and_naive_timestamp_rejection) ... ok
+test_missing_prefix_and_second_stay_missing (tests.test_sleep_export_audit.SleepExportAuditTests.test_missing_prefix_and_second_stay_missing) ... ok
+test_missing_timezone_data_does_not_invent_other_or_historical_offsets (tests.test_sleep_export_audit.SleepExportAuditTests.test_missing_timezone_data_does_not_invent_other_or_historical_offsets) ... ok
+test_rmssd_does_not_join_missing_rr_or_timestamps (tests.test_sleep_export_audit.SleepExportAuditTests.test_rmssd_does_not_join_missing_rr_or_timestamps) ... ok
+test_same_window_separates_rhr_minimum_and_mean (tests.test_sleep_export_audit.SleepExportAuditTests.test_same_window_separates_rhr_minimum_and_mean) ... ok
+test_windows_without_iana_data_uses_verified_modern_ist_and_utc (tests.test_sleep_export_audit.SleepExportAuditTests.test_windows_without_iana_data_uses_verified_modern_ist_and_utc) ... ok
+test_detect_sleep_splits_gt12h_sedentary_plus_sleep_envelope (tests.test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_detect_sleep_splits_gt12h_sedentary_plus_sleep_envelope)
+Regression for real hardware 2026-11-18 miss: an 18h continuous quiet ... ok
+test_goertzel_spectral_window_rates_matches_textbook_dft (tests.test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_goertzel_spectral_window_rates_matches_textbook_dft)
+Goertzel in _spectral_window_rates must agree identically with textbook sin/cos DFT. ... ok
+test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance (tests.test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance)
+End-to-end 4h night staging produces 0 unclassified epochs and resists duplicates/ectopy. ... ok
+test_full_night_sleep_cycle_proportions (tests.test_sleep_stage.SleepStageTests.test_full_night_sleep_cycle_proportions) ... ok
+test_local_hr_baseline_preserves_late_night_rem_despite_circadian_hr_drop (tests.test_sleep_stage.SleepStageTests.test_local_hr_baseline_preserves_late_night_rem_despite_circadian_hr_drop) ... ok
+test_missing_heart_rate_refuses_to_invent_stages (tests.test_sleep_stage.SleepStageTests.test_missing_heart_rate_refuses_to_invent_stages) ... ok
+test_motion_bursts_are_staged_as_wake (tests.test_sleep_stage.SleepStageTests.test_motion_bursts_are_staged_as_wake) ... ok
+test_one_hour_nap_respects_rem_latency_guard (tests.test_sleep_stage.SleepStageTests.test_one_hour_nap_respects_rem_latency_guard) ... ok
+test_quiet_night_is_mostly_light_with_no_wake (tests.test_sleep_stage.SleepStageTests.test_quiet_night_is_mostly_light_with_no_wake) ... ok
+test_quiet_night_tiles_the_whole_window (tests.test_sleep_stage.SleepStageTests.test_quiet_night_tiles_the_whole_window) ... ok
+test_real_capture_replay_matches_whoop_reference (tests.test_sleep_stage.SleepStageTests.test_real_capture_replay_matches_whoop_reference) ... skipped 'Real WHOOP capture CSV not present in local test environment'
+test_short_window_refuses (tests.test_sleep_stage.SleepStageTests.test_short_window_refuses) ... ok
+test_sleep_cycle_prior_preserves_light_sleep_dominance_in_morning (tests.test_sleep_stage.SleepStageTests.test_sleep_cycle_prior_preserves_light_sleep_dominance_in_morning) ... ok
+test_totals_match_the_segments (tests.test_sleep_stage.SleepStageTests.test_totals_match_the_segments) ... ok
+test_burst_below_min_valid_seconds_is_dropped (tests.test_spo2_windows.TestSpo2Windows.test_burst_below_min_valid_seconds_is_dropped) ... ok
+test_conflicting_eligible_values_are_excluded (tests.test_spo2_windows.TestSpo2Windows.test_conflicting_eligible_values_are_excluded) ... ok
+test_empty_input_produces_no_value (tests.test_spo2_windows.TestSpo2Windows.test_empty_input_produces_no_value) ... ok
+test_nightly_is_median_of_window_medians (tests.test_spo2_windows.TestSpo2Windows.test_nightly_is_median_of_window_medians) ... ok
+test_off_wrist_and_non_pct_status_do_not_count (tests.test_spo2_windows.TestSpo2Windows.test_off_wrist_and_non_pct_status_do_not_count) ... ok
+test_out_of_band_and_status_seconds_are_excluded (tests.test_spo2_windows.TestSpo2Windows.test_out_of_band_and_status_seconds_are_excluded) ... ok
+test_replay_does_not_change_median_or_count (tests.test_spo2_windows.TestSpo2Windows.test_replay_does_not_change_median_or_count) ... ok
+test_replayed_seconds_do_not_satisfy_minimum (tests.test_spo2_windows.TestSpo2Windows.test_replayed_seconds_do_not_satisfy_minimum) ... ok
+test_short_gap_within_burst_does_not_split (tests.test_spo2_windows.TestSpo2Windows.test_short_gap_within_burst_does_not_split) ... ok
+test_single_burst_uses_median_not_mean (tests.test_spo2_windows.TestSpo2Windows.test_single_burst_uses_median_not_mean) ... ok
+test_two_bursts_separated_by_gap_are_separate_windows (tests.test_spo2_windows.TestSpo2Windows.test_two_bursts_separated_by_gap_are_separate_windows) ... ok
+test_cadence_sweep_40_to_220_spm_accuracy_and_quantization_free (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_cadence_sweep_40_to_220_spm_accuracy_and_quantization_free) ... ok
+test_overlapping_walk_run_uncertain_classifier_hysteresis_and_honest_hr (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_overlapping_walk_run_uncertain_classifier_hysteresis_and_honest_hr) ... ok
+test_restricted_arm_walking_and_non_gait_artifact_rejection (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_restricted_arm_walking_and_non_gait_artifact_rejection) ... ok
+test_rolling_estimator_latency_bounded_and_event_124_opaque (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_rolling_estimator_latency_bounded_and_event_124_opaque) ... ok
+test_short_four_step_onset_bout_streaming_matches_batch_and_replay_safe (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_short_four_step_onset_bout_streaming_matches_batch_and_replay_safe) ... ok
+test_short_walking_bouts_one_to_six_steps_and_retrospective_credit (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_short_walking_bouts_one_to_six_steps_and_retrospective_credit) ... ok
+test_startup_95_99_blocks_gyro_rail_replay_and_finalize_no_loss_no_double_credit (tests.test_step_intelligence_v2.TestStepIntelligenceV2.test_startup_95_99_blocks_gyro_rail_replay_and_finalize_no_loss_no_double_credit) ... ok
+test_catch_up_leap_is_not_a_minute_of_walking (tests.test_steps.TestStepRate.test_catch_up_leap_is_not_a_minute_of_walking) ... ok
+test_sustained_stepping (tests.test_steps.TestStepRate.test_sustained_stepping) ... ok
+test_delta_handles_a_restart (tests.test_steps.TestStepTotal.test_delta_handles_a_restart) ... ok
+test_missing_readings_are_skipped (tests.test_steps.TestStepTotal.test_missing_readings_are_skipped) ... ok
+test_no_counter_is_none (tests.test_steps.TestStepTotal.test_no_counter_is_none) ... ok
+test_sums_deltas_and_counts_a_restart_as_a_new_epoch (tests.test_steps.TestStepTotal.test_sums_deltas_and_counts_a_restart_as_a_new_epoch) ... ok
+test_unwraps_the_sixteen_bit_range (tests.test_steps.TestStepTotal.test_unwraps_the_sixteen_bit_range) ... ok
+test_advancing_frontier_is_never_stuck (tests.test_stuck_detector.TestStuckStrapDetector.test_advancing_frontier_is_never_stuck) ... ok
+test_caught_up_is_never_stuck (tests.test_stuck_detector.TestStuckStrapDetector.test_caught_up_is_never_stuck) ... ok
+test_implausible_strap_newest_is_treated_as_unreliable_hint (tests.test_stuck_detector.TestStuckStrapDetector.test_implausible_strap_newest_is_treated_as_unreliable_hint) ... ok
+test_missing_timestamps_do_not_trigger_stuck (tests.test_stuck_detector.TestStuckStrapDetector.test_missing_timestamps_do_not_trigger_stuck) ... ok
+test_recovering_from_stuck (tests.test_stuck_detector.TestStuckStrapDetector.test_recovering_from_stuck) ... ok
+test_strap_newest_behind_our_frontier_is_never_stuck (tests.test_stuck_detector.TestStuckStrapDetector.test_strap_newest_behind_our_frontier_is_never_stuck) ... ok
+test_stuck_detected_when_behind_and_frozen (tests.test_stuck_detector.TestStuckStrapDetector.test_stuck_detected_when_behind_and_frozen) ... ok
+test_incomplete_rr_payload_is_not_partially_accepted (tests.test_type40_rr_quality_regression.Type40RRRegression.test_incomplete_rr_payload_is_not_partially_accepted) ... ok
+test_multiple_intervals_preserve_order_and_declared_count (tests.test_type40_rr_quality_regression.Type40RRRegression.test_multiple_intervals_preserve_order_and_declared_count) ... ok
+test_no_rr_packet_remains_valid_hr (tests.test_type40_rr_quality_regression.Type40RRRegression.test_no_rr_packet_remains_valid_hr) ... ok
+test_rr_is_not_rejected_due_to_instantaneous_hr_disagreement (tests.test_type40_rr_quality_regression.Type40RRRegression.test_rr_is_not_rejected_due_to_instantaneous_hr_disagreement) ... ok
+test_standard_hr_16bit_bpm (tests.test_type40_rr_quality_regression.Type40RRRegression.test_standard_hr_16bit_bpm) ... ok
+test_standard_hr_energy_expended_precedes_rr (tests.test_type40_rr_quality_regression.Type40RRRegression.test_standard_hr_energy_expended_precedes_rr) ... ok
+test_standard_hr_sensor_contact_bit_has_no_extra_byte (tests.test_type40_rr_quality_regression.Type40RRRegression.test_standard_hr_sensor_contact_bit_has_no_extra_byte) ... ok
+test_four_declared_intervals_remain_valid (tests.test_v18_rr_count_boundary.V18RRCountBoundaryTests.test_four_declared_intervals_remain_valid) ... ok
+test_oversized_count_marks_padding_invalid_without_emitting_rr (tests.test_v18_rr_count_boundary.V18RRCountBoundaryTests.test_oversized_count_marks_padding_invalid_without_emitting_rr) ... ok
+test_crc_corruption_is_rejected_before_rr_decode (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_crc_corruption_is_rejected_before_rr_decode) ... ok
+test_invalid_declared_slot_is_filtered_individually (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_invalid_declared_slot_is_filtered_individually) ... ok
+test_one_declared_beat_ignores_unused_bytes (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_one_declared_beat_ignores_unused_bytes) ... ok
+test_out_of_range_count_is_not_trusted (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_out_of_range_count_is_not_trusted) ... ok
+test_truncated_v18_is_rejected (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_truncated_v18_is_rejected) ... ok
+test_two_declared_beats_ignore_unused_bytes (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_two_declared_beats_ignore_unused_bytes) ... ok
+test_wrong_record_version_is_rejected (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_wrong_record_version_is_rejected) ... ok
+test_zero_declared_beats_does_not_create_beats (tests.test_v18_rr_padding_171.V18DeclaredRRTests.test_zero_declared_beats_does_not_create_beats) ... ok
+test_both_candidate_offsets_are_preserved (tests.test_v20_group3_alignment_diagnostics.TestV20Group3Alignment.test_both_candidate_offsets_are_preserved) ... ok
+test_real_capture_alignment (tests.test_v20_group3_alignment_diagnostics.TestV20Group3Alignment.test_real_capture_alignment) ... ok
+test_rejects_non_v20_shapes (tests.test_v20_group3_alignment_diagnostics.TestV20Group3Alignment.test_rejects_non_v20_shapes) ... ok
+test_100_and_99_sample_records (tests.test_v21_capture_shape_20261203.RealCaptureShapeRegressionTests.test_100_and_99_sample_records) ... ok
+test_crc_corruption_is_rejected (tests.test_v21_capture_shape_20261203.RealCaptureShapeRegressionTests.test_crc_corruption_is_rejected) ... ok
+test_fragmented_reassembly (tests.test_v21_capture_shape_20261203.RealCaptureShapeRegressionTests.test_fragmented_reassembly) ... ok
+test_truncated_record_is_not_a_valid_frame (tests.test_v21_capture_shape_20261203.RealCaptureShapeRegressionTests.test_truncated_record_is_not_a_valid_frame) ... ok
+test_gyro_rail_is_reported_without_discarding_samples (tests.test_v21_gyro_rail_diagnostics.TestV21GyroRailDiagnostics.test_gyro_rail_is_reported_without_discarding_samples) ... ok
+test_no_rail_does_not_raise_candidate (tests.test_v21_gyro_rail_diagnostics.TestV21GyroRailDiagnostics.test_no_rail_does_not_raise_candidate) ... ok
+test_structural_rejection_reasons_match_decoder (tests.test_v21_gyro_rail_diagnostics.TestV21GyroRailDiagnostics.test_structural_rejection_reasons_match_decoder) ... ok
+test_high_positive_upper_bits_disagreement (tests.test_v26_anchor_cross_language.V26AnchorCrossLanguageTests.test_high_positive_upper_bits_disagreement) ... expected failure
+test_upper_bit_20_disagreement (tests.test_v26_anchor_cross_language.V26AnchorCrossLanguageTests.test_upper_bit_20_disagreement) ... expected failure
+test_upper_bit_21_disagreement (tests.test_v26_anchor_cross_language.V26AnchorCrossLanguageTests.test_upper_bit_21_disagreement) ... expected failure
+test_verified_shared_twenty_bit_domain (tests.test_v26_anchor_cross_language.V26AnchorCrossLanguageTests.test_verified_shared_twenty_bit_domain) ... ok
+test_ordered_records_are_continuous (tests.test_v26_cross_decoder.ContinuityAndPeakTests.test_ordered_records_are_continuous) ... ok
+test_peak_interval_recovers_synthetic_hr (tests.test_v26_cross_decoder.ContinuityAndPeakTests.test_peak_interval_recovers_synthetic_hr) ... ok
+test_shuffled_records_fail_continuity_negative_control (tests.test_v26_cross_decoder.ContinuityAndPeakTests.test_shuffled_records_fail_continuity_negative_control) ... ok
+test_negative_anchor_sign_extends_identically_in_both (tests.test_v26_cross_decoder.CrossDecoderEquivalenceTests.test_negative_anchor_sign_extends_identically_in_both) ... ok
+test_real_capture_25_vs_24_is_the_anchor (tests.test_v26_cross_decoder.CrossDecoderEquivalenceTests.test_real_capture_25_vs_24_is_the_anchor) ... ok
+test_round_trip_inner_builder_matches_real_anchor_and_deltas (tests.test_v26_cross_decoder.CrossDecoderEquivalenceTests.test_round_trip_inner_builder_matches_real_anchor_and_deltas) ... ok
+test_ring_and_screen_bind_to_shared_geometry (tests.test_visual_regression.DesignTokenWiringTests.test_ring_and_screen_bind_to_shared_geometry) ... ok
+test_shared_palette_is_used_by_both_apps (tests.test_visual_regression.DesignTokenWiringTests.test_shared_palette_is_used_by_both_apps) ... ok
+test_duplicate_nights_rejected (tests.test_wearable5_paired_benchmark.PairedBenchmarkTests.test_duplicate_nights_rejected) ... ok
+test_insufficient_windows_and_coverage (tests.test_wearable5_paired_benchmark.PairedBenchmarkTests.test_insufficient_windows_and_coverage) ... ok
+test_metrics_and_sample_gate (tests.test_wearable5_paired_benchmark.PairedBenchmarkTests.test_metrics_and_sample_gate) ... ok
+test_missing_pairs (tests.test_wearable5_paired_benchmark.PairedBenchmarkTests.test_missing_pairs) ... ok
+test_nonfinite_rejected (tests.test_wearable5_paired_benchmark.PairedBenchmarkTests.test_nonfinite_rejected) ... ok
+test_correlated_waiter_resolves_unsupported (tests.test_wg50_afe_3f_unsupported.TestWg50OpticalNegativeFixture.test_correlated_waiter_resolves_unsupported) ... ok
+test_hardware_response_is_unsupported_not_success (tests.test_wg50_afe_3f_unsupported.TestWg50OpticalNegativeFixture.test_hardware_response_is_unsupported_not_success) ... ok
+test_production_bridge_refuses_experimental_opcode (tests.test_wg50_afe_3f_unsupported.TestWg50OpticalNegativeFixture.test_production_bridge_refuses_experimental_opcode) ... ok
+test_normal_gyro_does_not_report_rail (tests.test_wg50_v21_hardware_rail_regression.WG50V21HardwareRegression.test_normal_gyro_does_not_report_rail) ... ok
+test_startup_gyro_rail_is_reported_not_silently_normalized (tests.test_wg50_v21_hardware_rail_regression.WG50V21HardwareRegression.test_startup_gyro_rail_is_reported_not_silently_normalized) ... ok
+test_bundle_has_no_extracted_product_artwork_or_commercial_fonts (tests.test_whoop_ui_parity.StrapPresentationTests.test_bundle_has_no_extracted_product_artwork_or_commercial_fonts) ... ok
+test_device_erase_stays_quarantined (tests.test_whoop_ui_parity.StrapPresentationTests.test_device_erase_stays_quarantined) ... ok
+test_health_monitor_does_not_pass_off_oxygen_candidates_as_measurements (tests.test_whoop_ui_parity.StrapPresentationTests.test_health_monitor_does_not_pass_off_oxygen_candidates_as_measurements) ... ok
+test_home_keeps_device_sync_and_score_navigation_addressable (tests.test_whoop_ui_parity.StrapPresentationTests.test_home_keeps_device_sync_and_score_navigation_addressable) ... ok
+test_home_refresh_keeps_lifecycle_and_accessibility (tests.test_whoop_ui_parity.StrapPresentationTests.test_home_refresh_keeps_lifecycle_and_accessibility) ... ok
+test_bonded_full_hr_then_imu_capture_and_cleanup (tests.test_windows_bridge.TestBridgeLifecycleAsync.test_bonded_full_hr_then_imu_capture_and_cleanup) ... ok
+test_guaranteed_cleanup_disarms_imu_when_cancelled (tests.test_windows_bridge.TestBridgeLifecycleAsync.test_guaranteed_cleanup_disarms_imu_when_cancelled) ... ok
+test_read_only_probe_and_history_peek_never_send_trim_ack (tests.test_windows_bridge.TestBridgeLifecycleAsync.test_read_only_probe_and_history_peek_never_send_trim_ack) ... ok
+test_rejected_start_raw_data_reports_command_rejected (tests.test_windows_bridge.TestBridgeLifecycleAsync.test_rejected_start_raw_data_reports_command_rejected) ... ok
+test_unbonded_auth_required_triggers_hello_then_subscribes (tests.test_windows_bridge.TestBridgeLifecycleAsync.test_unbonded_auth_required_triggers_hello_then_subscribes) ... ok
+test_parse_args_defaults (tests.test_windows_bridge.TestCliArgs.test_parse_args_defaults) ... ok
+test_memfault_0007_does_not_corrupt_puffin_reassembler (tests.test_windows_bridge.TestDiagnosticsAndMemfault.test_memfault_0007_does_not_corrupt_puffin_reassembler) ... ok
+test_puffin_0x26_command_response_accepted (tests.test_windows_bridge.TestDiagnosticsAndMemfault.test_puffin_0x26_command_response_accepted) ... ok
+test_type43_startup_accel_only_gyro_rail_and_rejections (tests.test_windows_bridge.TestDiagnosticsAndMemfault.test_type43_startup_accel_only_gyro_rail_and_rejections) ... ok
+test_type51_and_zero_hr_and_wrist_off_diagnoses (tests.test_windows_bridge.TestDiagnosticsAndMemfault.test_type51_and_zero_hr_and_wrist_off_diagnoses) ... ok
+test_client_hello_exact_verified_frame (tests.test_windows_bridge.TestFramingAndCommands.test_client_hello_exact_verified_frame) ... ok
+test_refuses_guessed_or_destructive_commands (tests.test_windows_bridge.TestFramingAndCommands.test_refuses_guessed_or_destructive_commands) ... ok
+test_verified_command_roundtrips_and_word_alignment (tests.test_windows_bridge.TestFramingAndCommands.test_verified_command_roundtrips_and_word_alignment) ... ok
+
+----------------------------------------------------------------------
+Ran 861 tests in 63.622s
+
+OK (skipped=2, expected failures=7)
+[FAIL] D1_ALIGNMENT_BYTES_REJECTED @ inner[226:228] (frame[234:236]): independent=decoded(tail_end=7f7f) vs strap=None
+[FAIL] D2_FIXED_228_LENGTH_REJECTS_VALID_SHORT_OR_LONG @ inner[0:124] (frame[0:136]): independent=decoded(n=49) vs strap=None
+[FAIL] D3_STORED_TYPE47_WITHOUT_ALLOW_GATE @ inner[0] (frame[8]): independent(allow_stored=False)=False vs strap=True
+[PASS] D4_DROPPED_HEADER_AND_TAIL_FIELDS @ inner[2], inner[3:7], inner[7:11], inner[11:13], inner[23], inner[30:228]: independent has sequence=23940969, strap_seconds=1787823784, reserved=9, tail_len=198; MGEcgPacket omits all
+[PASS] D5_FRAMING_PY_ACCEPTS_REV2_AND_TRAILING_BYTES @ frame[1] and frame[total:]: whoop.framing.parse_frame(fmt=0x02)=rejected vs Gen5Frame.parse=rejected
+[FAIL] D6_ROUNDING_HALF_TO_EVEN_VS_AWAY_FROM_ZERO @ inner[21:23] vs R17EcgDiagnostics.variabilityCandidate: candidate=2.5: Swift .rounded() match=True vs Python round() match=False
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+
+=== Phase 1: Bounded Live HR Capture (0.1s) ===
+  TOGGLE_REALTIME_HR(1) ACK: SUCCESS
+  [HR] type40_valid=1 type40_zero=0 2a37=1 last_bpm=68 wrist_on=True
+  TOGGLE_REALTIME_HR(0) ACK: SUCCESS (diagnosis=observed)
+
+=== Phase 2: Bounded Raw IMU Capture (0.1s) ===
+  START_RAW_DATA(81) ACK: SUCCESS
+  TOGGLE_IMU_MODE(106,[1,1]) ACK: SUCCESS
+  [IMU] raw43=1 decoded43=1 rej43=0 accel_only=0 (accel=100, gyro=100, rail=0, mismatches=0) type51=0 type52=0 v21_hist=0
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+
+=== Control Probe: GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) ===
+  GET_CLOCK(11) ACK: SUCCESS
+  strap clock: {'strap_unix': 1796206895, 'payload_len': 11, 'payload_hex': '2ff10f6bb87e0000000000'}
+  GET_DATA_RANGE(34) ACK: SUCCESS
+  data range: pages_behind=200 write=84425 trim=84225 used=2461 newest_unix=1796206894
+
+=== Phase 3: Non-Destructive Historical Packet Peek (0.1s) ===
+  SEND_HISTORICAL_DATA(22) ACK: SUCCESS
+  ABORT_HISTORICAL_TRANSMITS(20) ACK: SUCCESS
+  [HIST] total_0x2F=0 versions={} meta=0 type52=0
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%
+
+=== Phase 2: Bounded Raw IMU Capture (0.1s) ===
+  START_RAW_DATA(81) ACK: FAILURE
+  Aborting IMU capture because START_RAW_DATA was not accepted.
+=== Device Info ===
+  manufacturer: WHOOP
+  model: WHOOP 5.0
+  firmware_revision: 50.43.1.0
+  hardware_revision: WG50_r45
+  serial: *******9876
+  battery_pct: 88
+
+=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===
+  subscribe fd4b0003_cmd failed: RuntimeError: GATT Error: Insufficient Authentication
+  subscribe fd4b0004_evt failed: RuntimeError: GATT Error: Insufficient Authentication
+  subscribe fd4b0005_data failed: RuntimeError: GATT Error: Insufficient Authentication
+  subscribed (2): ['fd4b0007_memfault', '2a37_hr']
+  unbonded link detected -> sending CLIENT_HELLO (0x91) to establish Just-Works bond
+  post-bond subscribed (5): ['fd4b0003_cmd', 'fd4b0004_evt', 'fd4b0005_data', 'fd4b0007_memfault', '2a37_hr']
+
+=== Step 2: Send CLIENT_HELLO (0x91) & await ACK ===
+  CLIENT_HELLO ACK: result=SUCCESS (resp_seq=1)
+  strap hello: fw=50.43.1.0 sigproc=5.2.1 wrist_on=True charging=False hr_broadcast=False batt=86.5%

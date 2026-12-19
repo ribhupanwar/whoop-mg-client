@@ -1,0 +1,28 @@
+{
+  "baseline_commit": "87dae547c78f28668c7702e56892540724a6d6bd",
+  "scope": "Research candidate only; independent reliability worker owns production integration. Main classification branch must not apply this patch.",
+  "patch_sha256": "dbe4383676231abf90442da9ce4e2bec577358d709dac74f3832f2f05274d665",
+  "source_files": {
+    "ios/Strap/Analysis/SleepDetect.swift": {
+      "baseline_sha256": "f8cdc5ddf30820e69946999d1380e12446b692aafc791bf79240edbc43629dae",
+      "candidate_sha256": "f29f53e16c74684c33e2ba6111cec7cc1734095ddf60ec06fcfee4794b44398b"
+    },
+    "ios/Strap/Analysis/Respiration.swift": {
+      "baseline_sha256": "2741269b513d295572d9f3da94f0b0bfc60481d55537f3e148ea2e73a3fdc859",
+      "candidate_sha256": "98488b3ac241bb22b939268064e3a3ca7f7dd6268c98ca5b847e0f27bcdd2bc7"
+    },
+    "ios/Strap/Analysis/CaptureAnalysis.swift": {
+      "baseline_sha256": "b3ce08ca83685db4953fe44744628d1d4a2d6f65773d4f7647b6d21299009271",
+      "candidate_sha256": "f5949ee34f973a0aad7f21f391ded18d2fed67e806d64ec3e320d52a331738d3"
+    },
+    "ios/Strap/Analysis/HealthMonitor.swift": {
+      "baseline_sha256": "47febcf6524f3fab001747fc3e40848e31b58acfd37b733826a8b15ef844f15f",
+      "candidate_sha256": "41953871dbe45c3eca7b22dd30b8ef77d475b6f2c587f40a90da8bd9a7e59e80"
+    }
+  },
+  "tests": {
+    "SleepNocturnalFragmentAdmissionTests.swift": "c38855b8cb433f39291377e7795656b11e519124408663c33cd92c80f9f3f323",
+    "RespirationUnavailableReasonTests.swift": "83600fccbe66f209cf5693bc92cae18c83d5983f1e2e4215461fea70fa8e5c43",
+    "HealthMonitorSessionTimezoneTests.swift": "dfe9e51890fd2d1e08f60e0359dba5ab6da1f719374a583270348e0566c0fca2"
+  }
+}

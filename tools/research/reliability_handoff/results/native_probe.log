@@ -1,0 +1,59 @@
+{
+  "output": "/workspace/scratch/cbff655a086e/strap/tools/research/reliability_handoff/results/native_probe.json",
+  "respiration": [
+    {
+      "beats": 300,
+      "breaths_per_minute": null,
+      "input_seconds": 300,
+      "longest_segment_seconds": 300,
+      "minimum_segment_seconds": 150,
+      "name": "constant_rr_300s",
+      "reason": "no usable RSA peak train \u2014 no accepted respiratory peak in eligible R-R windows",
+      "windows": 0
+    },
+    {
+      "beats": 1800,
+      "breaths_per_minute": null,
+      "input_seconds": 1800,
+      "longest_segment_seconds": 1800,
+      "minimum_segment_seconds": 150,
+      "name": "constant_rr_1800s",
+      "reason": "no usable RSA peak train \u2014 no accepted respiratory peak in eligible R-R windows",
+      "windows": 0
+    },
+    {
+      "beats": 0,
+      "breaths_per_minute": null,
+      "input_seconds": 600,
+      "longest_segment_seconds": 0,
+      "minimum_segment_seconds": 150,
+      "name": "no_rr_600s",
+      "reason": "needs at least 30 R-R beats from a still or sleep window",
+      "windows": 0
+    },
+    {
+      "beats": 600,
+      "breaths_per_minute": 15,
+      "input_seconds": 600,
+      "longest_segment_seconds": 600,
+      "minimum_segment_seconds": 150,
+      "name": "modulation_15rpm_600s",
+      "reason": null,
+      "windows": 2
+    }
+  ],
+  "detected": [
+    {
+      "duration_seconds": 18000,
+      "end_exclusive_unix": 1796509800,
+      "start_unix": 1796491800
+    }
+  ],
+  "direct_helper_merge": [
+    {
+      "duration_seconds": 18000,
+      "end_exclusive_unix": 1796509800,
+      "start_unix": 1796491800
+    }
+  ]
+}
