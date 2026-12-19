@@ -267,7 +267,7 @@ class TestTitanActivityIntelligence(unittest.TestCase):
     def test_multisport_24h_incremental_lifecycle_fixture(self):
         """Deterministic full-day replay: rest -> confirm -> pause/resume -> stable sport
         shift split -> telemetry gap isolation -> unknown discovery -> grace-exceeded end.
-        Pins the exact state trajectory and segment boundaries; double replay must match."""
+        Pins the exact state trajectory and segment boundaries across 86,400 seconds."""
 
         def build():
             fsm = TitanMultisportStateMachine(
@@ -285,8 +285,8 @@ class TestTitanActivityIntelligence(unittest.TestCase):
                     ))
                     t += dur
 
-            # Night: stationary rest
-            run(4, TitanSportSublabel.STATIONARY_REST, 0.90, active=False)
+            # Six hours at the same cadence as the workout windows.
+            run(720, TitanSportSublabel.STATIONARY_REST, 0.90, active=False)
             # Morning run: short window -> ordinary, then candidate, then confirmed
             run(1, TitanSportSublabel.RUNNING, 0.95, dur=10)
             run(1, TitanSportSublabel.RUNNING, 0.95)
@@ -299,19 +299,19 @@ class TestTitanActivityIntelligence(unittest.TestCase):
             # Stable shift to elliptical -> split once transition_confirm_s elapses
             run(1, TitanSportSublabel.ELLIPTICAL, 0.90)
             run(1, TitanSportSublabel.ELLIPTICAL, 0.90)
-            # 200s telemetry gap, then evening: unknown discovery, then run, then end
+            # 200s telemetry gap, then unknown discovery, another run, and end
             t += 200
             run(2, TitanSportSublabel.UNKNOWN, 0.20)
             run(1, TitanSportSublabel.RUNNING, 0.90)
             run(1, TitanSportSublabel.RUNNING, 0.90)
             run(3, TitanSportSublabel.RUNNING, 0.90, active=False)
-            return fsm, states
+            # Replay the rest of the day; another idle window must return to rest.
+            run(2137, TitanSportSublabel.STATIONARY_REST, 0.90, active=False)
+            return fsm, states, t
 
-        fsm, states = build()
-        # Exact state trajectory contract for the full day
-        self.assertEqual(states, [
-            LifecycleState.STATIONARY_REST, LifecycleState.STATIONARY_REST,
-            LifecycleState.STATIONARY_REST, LifecycleState.STATIONARY_REST,
+        fsm, states, end_exclusive = build()
+        self.assertEqual(end_exclusive, 86_400)
+        expected = [LifecycleState.STATIONARY_REST] * 720 + [
             LifecycleState.ORDINARY_MOVEMENT,
             LifecycleState.CANDIDATE_WORKOUT,
             LifecycleState.CONFIRMED_WORKOUT, LifecycleState.CONFIRMED_WORKOUT,
@@ -324,22 +324,26 @@ class TestTitanActivityIntelligence(unittest.TestCase):
             LifecycleState.CONFIRMED_WORKOUT, LifecycleState.CONFIRMED_WORKOUT,
             LifecycleState.TEMPORARY_PAUSE, LifecycleState.TEMPORARY_PAUSE,
             LifecycleState.ENDED_WORKOUT,
-        ])
+        ] + [LifecycleState.STATIONARY_REST] * 2137
+        self.assertEqual(states, expected)
+        self.assertEqual(fsm.state, LifecycleState.STATIONARY_REST)
         segs = fsm.finalize()
         self.assertEqual(fsm.state, LifecycleState.ENDED_WORKOUT)
         self.assertEqual(
             [(s.sport, s.start_unix, s.end_unix, s.confirmed_unix) for s in segs],
             [
-                (TitanSportSublabel.RUNNING, 120, 339, 189),
-                (TitanSportSublabel.ELLIPTICAL, 340, 399, 399),
-                (TitanSportSublabel.RUNNING, 600, 719, 689),
+                (TitanSportSublabel.RUNNING, 21_600, 21_819, 21_669),
+                (TitanSportSublabel.ELLIPTICAL, 21_820, 21_879, 21_879),
+                (TitanSportSublabel.RUNNING, 22_080, 22_199, 22_169),
             ],
         )
         self.assertEqual(segs[0].family, TitanActivityFamily.LOCOMOTION)
         self.assertEqual(segs[1].family, TitanActivityFamily.CYCLIC_CARDIO)
         self.assertEqual(segs[2].family, TitanActivityFamily.LOCOMOTION)
-        # Determinism: identical replay yields identical segments
-        fsm2, _ = build()
+        # Determinism covers every state as well as the final segments.
+        fsm2, states2, end2 = build()
+        self.assertEqual(end2, end_exclusive)
+        self.assertEqual(states2, states)
         self.assertEqual(fsm2.finalize(), segs)
 
 
