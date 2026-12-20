@@ -415,11 +415,22 @@ enum HealthMonitor {
                 value = dailyVitals.hrv
             } else if let dailyVitals, vital == .rhr {
                 value = dailyVitals.rhr
+            } else if let dailyVitals, vital == .respiration {
+                value = dailyVitals.respiration
             } else {
                 value = current.flatMap { measurement($0, vital: vital) }
             }
             let qualified = prior.filter { measurement($0, vital: vital) != nil }
-            let distinct = Dictionary(qualified.map { ($0.dateKey, $0) }, uniquingKeysWith: { earlier, later in
+            let baselineCandidates: [DayMetrics]
+            if vital == .temperature {
+                // Exclude unrepresentative partial nights (e.g. legacy 300s snippets inside >=4h sleeps)
+                // from contaminating personal baselines whenever representative nights exist.
+                let representative = qualified.filter { isRepresentativeTemperatureBaselineDay($0) }
+                baselineCandidates = representative.isEmpty ? qualified : representative
+            } else {
+                baselineCandidates = qualified
+            }
+            let distinct = Dictionary(baselineCandidates.map { ($0.dateKey, $0) }, uniquingKeysWith: { earlier, later in
                 // A duplicate saved night must not depend on enumeration order.
                 // Prefer the latest completed interval, then its earliest start.
                 let earlierEnd = earlier.sleepEndUnix ?? Int.min
@@ -463,6 +474,19 @@ enum HealthMonitor {
                                      freshness: analyzing ? .recalculating : .current,
                                      oxygenAssessment: oxygenAssessment,
                                      respiratoryAssessment: respiratoryAssessment)
+    }
+
+    private static func isRepresentativeTemperatureBaselineDay(_ day: DayMetrics) -> Bool {
+        guard let seconds = day.skinTemperatureSeconds, seconds >= 300 else { return false }
+        guard let start = day.sleepStartUnix, let end = day.sleepEndUnix, end >= start else {
+            return true
+        }
+        let span = end - start + 1
+        if span >= 14_400 {
+            let required = max(1800, Int((Double(span) * NightTemperature.minimumCoverageFraction).rounded()))
+            return seconds >= required
+        }
+        return true
     }
 
     private static func measurement(_ day: DayMetrics, vital: HealthVital) -> Double? {

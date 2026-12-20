@@ -21,6 +21,9 @@ struct WatchStartPresentation {
     let summary: WatchSummaryPresentation?
     let uploadStatus: String
     let retryUpload: Bool
+    var gpsLabel: String = "GPS not checked"
+    var gpsReady: Bool = false
+    var preparingGPS: Bool = false
 }
 
 struct WatchMetricsPresentation {
@@ -67,13 +70,16 @@ struct WatchStartPage<RoutePreview: View, Coaching: View>: View {
     private let routePreview: () -> RoutePreview
     private let coaching: () -> Coaching
     let initialScrollTarget: String?
+    private let prepareGPS: (() -> Void)?
 
     init(presentation: WatchStartPresentation,
          startOrRetry: @escaping () -> Void,
          retryUpload: @escaping () -> Void,
          @ViewBuilder routePreview: @escaping () -> RoutePreview,
          @ViewBuilder coaching: @escaping () -> Coaching,
-         initialScrollTarget: String? = nil) {
+         initialScrollTarget: String? = nil,
+         prepareGPS: (() -> Void)? = nil) {
+        self.prepareGPS = prepareGPS
         self.presentation = presentation
         self.startOrRetry = startOrRetry
         self.retryUpload = retryUpload
@@ -91,19 +97,37 @@ struct WatchStartPage<RoutePreview: View, Coaching: View>: View {
                     Button(action: startOrRetry) {
                         Label(presentation.retrySave ? "Retry Save" : "Start Run",
                               systemImage: presentation.retrySave ? "arrow.clockwise" : "play.fill")
+                            .font(WatchTypography.body(17, bold: true, relativeTo: .headline))
                             .frame(maxWidth: .infinity, minHeight: StrapDesign.Layout.minimumTarget)
                     }
                     .buttonStyle(.borderedProminent)
                     .foregroundStyle(WatchStyle.canvas)
                     .disabled(presentation.busy)
                     if !presentation.retrySave {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "location.fill")
+                                .foregroundStyle(presentation.gpsReady ? WatchStyle.positive : WatchStyle.caution)
+                            Text(presentation.gpsLabel)
+                                .font(WatchTypography.captionStrong)
+                                .foregroundStyle(WatchStyle.text)
+                            Spacer(minLength: 0)
+                        }
+                        if let prepareGPS {
+                            Button(presentation.preparingGPS ? "Checking GPS…" : "Check GPS",
+                                   systemImage: "location", action: prepareGPS)
+                                .font(WatchTypography.body())
+                                .disabled(presentation.preparingGPS || presentation.busy)
+                        }
+                        Text("Live heart rate and cadence appear during your run.")
+                            .font(WatchTypography.caption)
+                            .foregroundStyle(WatchStyle.secondary)
                         if let route = presentation.route {
                             Label(route, systemImage: "map")
-                                .font(.caption)
+                                .font(WatchTypography.caption)
                                 .foregroundStyle(WatchStyle.accent)
                                 .accessibilityLabel(presentation.spokenRoute ?? route)
                         } else {
-                            Text("No GPX route loaded").font(.caption).foregroundStyle(WatchStyle.secondary)
+                            Text("No GPX route loaded").font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                         }
                         NavigationLink { routePreview() } label: {
                             Label("Route Preview", systemImage: "map")
@@ -113,16 +137,16 @@ struct WatchStartPage<RoutePreview: View, Coaching: View>: View {
                         }
                     }
                     if !presentation.status.isEmpty {
-                        Text(presentation.status).font(.caption).foregroundStyle(WatchStyle.secondary)
+                        Text(presentation.status).font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                     }
                     if let summary = presentation.summary {
                         WatchSummaryCard(presentation: summary)
                             .id("watch.start.summary")
                     }
                     VStack(alignment: .leading, spacing: WatchStyle.compactSpacing) {
-                        Text(presentation.uploadStatus).font(.caption2).foregroundStyle(WatchStyle.secondary)
+                        Text(presentation.uploadStatus).font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                         if presentation.retryUpload {
-                            Button("Retry Strava Upload", action: retryUpload).font(.caption)
+                            Button("Retry Strava Upload", action: retryUpload).font(WatchTypography.caption)
                         }
                     }
                 }
@@ -146,12 +170,12 @@ struct WatchSummaryCard: View {
                 WatchPresentationMetric(label: "Duration", value: presentation.duration)
             }
             if let drift = presentation.cardiacDrift {
-                Text(drift).font(.caption).foregroundStyle(WatchStyle.secondary)
+                Text(drift).font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
             }
             if let records = presentation.personalRecords {
-                Text(records).font(.caption.weight(.semibold)).foregroundStyle(WatchStyle.positive)
+                Text(records).font(WatchTypography.captionStrong).foregroundStyle(WatchStyle.positive)
             }
-            Text(presentation.coachingNote).font(.caption).foregroundStyle(WatchStyle.secondary)
+            Text(presentation.coachingNote).font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(WatchStyle.compactSpacing)
@@ -175,29 +199,34 @@ struct WatchMetricsPage: View {
                     }
                     if presentation.restored {
                         Text("Restored interrupted run")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(WatchStyle.caution)
+                            .font(WatchTypography.captionStrong).foregroundStyle(WatchStyle.caution)
                     }
                     WatchPresentationMetric(label: "Elapsed", value: presentation.elapsed, prominent: true)
                     WatchPresentationMetric(label: "Distance", value: presentation.distance)
+                    if !presentation.dimmed {
+                        WatchPresentationPair {
+                            WatchPresentationMetric(label: "Heart rate", value: presentation.heartRate ?? "—")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label(presentation.gps.label, systemImage: "location.fill")
+                                    .font(WatchTypography.captionStrong)
+                                    .foregroundStyle(presentation.gps == .locked ? WatchStyle.positive : WatchStyle.caution)
+                                if presentation.heartRate == nil {
+                                    Text(presentation.paused ? "HR paused" : "Waiting for HR")
+                                        .font(WatchTypography.caption)
+                                        .foregroundStyle(WatchStyle.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .id("watch.metrics.sensors")
+                    }
                     WatchPresentationPair {
                         WatchPresentationMetric(label: "Pace / km", value: presentation.pace,
                                                 spokenLabel: "Pace per kilometer")
                         WatchPresentationMetric(label: "Avg. / km", value: presentation.averagePace,
                                                 spokenLabel: "Average pace per kilometer")
                     }
-                    if !presentation.dimmed {
-                        WatchPresentationPair {
-                            Label(presentation.heartRate ?? "—", systemImage: "heart.fill")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(WatchStyle.critical)
-                                .accessibilityLabel("Heart rate")
-                                .accessibilityValue(presentation.heartRate ?? "Unavailable")
-                            Label(presentation.gps.label, systemImage: "location.fill")
-                                .font(.caption2)
-                                .foregroundStyle(presentation.gps == .locked ? WatchStyle.positive : WatchStyle.caution)
-                        }
-                        .id("watch.metrics.sensors")
-                    }
+
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -228,10 +257,10 @@ struct WatchControlsPage: View {
                         .tint(WatchStyle.positive)
                 }
                 Button("Finish", systemImage: "stop.fill", role: .destructive, action: finish)
-                Toggle("Battery Saver", isOn: $forceBatterySaver).font(.caption)
+                Toggle("Battery Saver", isOn: $forceBatterySaver).font(WatchTypography.caption)
                 WatchBatteryModeBadge(mode: presentation.batteryMode)
                 if !presentation.status.isEmpty {
-                    Text(presentation.status).font(.caption).foregroundStyle(WatchStyle.secondary)
+                    Text(presentation.status).font(WatchTypography.caption).foregroundStyle(WatchStyle.secondary)
                 }
             }
         }
@@ -241,7 +270,7 @@ struct WatchControlsPage: View {
 struct WatchPresentationTitle: View {
     let title: String
     var body: some View {
-        Text(title).font(.headline.weight(.bold)).foregroundStyle(WatchStyle.text)
+        Text(title).font(WatchTypography.heading).foregroundStyle(WatchStyle.text)
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -251,7 +280,7 @@ struct WatchPresentationBadge: View {
     let icon: String
     let tint: Color
     var body: some View {
-        Label(title, systemImage: icon).font(.caption2.weight(.semibold))
+        Label(title, systemImage: icon).font(WatchTypography.captionStrong)
             .foregroundStyle(tint)
             .padding(.horizontal, WatchStyle.spacing)
             .padding(.vertical, WatchStyle.compactSpacing)
@@ -299,9 +328,9 @@ struct WatchPresentationMetric: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(label).font(.caption2.weight(.semibold)).foregroundStyle(WatchStyle.secondary)
+            Text(label).font(WatchTypography.captionStrong).foregroundStyle(WatchStyle.secondary)
             Text(value)
-                .font(.system(prominent ? .title : .title3, design: .rounded).weight(.bold).monospacedDigit())
+                .font(WatchTypography.metric(prominent))
                 .foregroundStyle(WatchStyle.text)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .minimumScaleFactor(0.75)

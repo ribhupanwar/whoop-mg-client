@@ -51,6 +51,36 @@ struct FirmwareImageLabView: View {
                     }
                     Hint("STRAP uses its existing bounded sync recovery before considering firmware. Installation remains disabled until trusted firmware, hardware compatibility and physical recovery tests are verified.")
                 }
+                MoreSettingsCard("FIRMWARE UTILIZATION MATRIX") {
+                    if let summary = store.band.featureProviderSnapshot?.firmwareTelemetrySummary() {
+                        VStack(alignment: .leading, spacing: 10) {
+                            informationRow("Motion source", value: summary.motionSource.provenance.rawValue)
+                            informationRow("R21 vs R22 Tag-6", value: "\(summary.motionSource.r21Seconds)s / \(summary.motionSource.r22Tag6Seconds)s")
+                            informationRow("R22 Tag-5/R26 dedup", value: "\(summary.motionSource.r22Tag5DuplicateSuppressedCount) suppressed")
+                            informationRow("Step provenance", value: "EDMP \(summary.telemetry.steps.hardwareEDMPSeconds)s · SW-MLP \(summary.telemetry.steps.softwareMLPOverrideSeconds)s")
+                            informationRow("Optical quality inner[32]", value: summary.telemetry.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "Unavailable")
+                            informationRow("PPG harmonic inner[97]", value: summary.telemetry.optical.medianSpectralPeakCPM.map { String(format: "%.1f cpm", $0) } ?? "Absent")
+                            informationRow("5s orient shifts (0xb2574)", value: "\(summary.telemetry.orientation.orientationChange5sCount)")
+                            informationRow("Shadow vitals", value: "Resp \(summary.shadowVitals.respiratoryEligibleSeconds)s · SpO₂ \(summary.shadowVitals.spo2CandidateReadings)c")
+                            if let cont = store.band.continuousActivityReport {
+                                informationRow("Auto workouts", value: "\(cont.continuousSessions.count) live · \(store.band.persistedContinuousWorkouts.count) saved (\(cont.continuousSessions.first?.sport.rawValue ?? "none"))")
+                                if let gym = cont.gymSummary, !gym.sets.isEmpty {
+                                    informationRow("Shadow gym sets", value: "\(gym.sets.count) live · \(store.band.persistedShadowGymSets.count) saved · \(gym.totalReps) reps (\(gym.sets.first?.exercise.rawValue ?? "unknown"))")
+                                }
+                            }
+                            if store.band.hasMoreContinuousWorkouts {
+                                Button("Load older continuous workouts") {
+                                    store.band.loadOlderContinuousWorkoutsPage(limit: 64)
+                                }
+                                .font(StrapTypography.body(12, weight: .semibold))
+                                .foregroundStyle(Color.appAccent)
+                            }
+                        }
+                    } else {
+                        Hint("Sync history to inspect live R18/R21/R22 decoder utilization.")
+                    }
+                    Hint("R22 v8 is gated via enable_r22_v8_packets; only tags 1..6 and 9 emit wire bodies in 50.41.1.0 while tag 8 stays opaque. Thermal and SpO₂ candidates remain shadow-only.")
+                }
                 MoreSettingsCard("LOCAL IMAGE INSPECTION") {
                     Hint("Experimental read-only laboratory. Incorrect firmware can permanently damage a device. This screen cannot write to the band.")
                     Button {

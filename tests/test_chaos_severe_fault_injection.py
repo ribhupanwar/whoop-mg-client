@@ -262,41 +262,45 @@ class TestSevereChaosScenario(TestCase):
         self.assertEqual(retry.stats.duplicate_frames_suppressed, 30)
 
     def test_corruption_false_acceptance(self):
-        """
-        Isolated test: 2% corruption rate sometimes produces false accepts.
-        
-        REPRODUCES: CRC32 collision or parser accepts corrupted frame
-        because corruption hits non-critical bytes.
-        """
+        """Every accepted record must match authored bytes under seeded corruption."""
         config = WireImpairmentConfig(
             drop_rate=0.0,
             duplicate_rate=0.0,
-            corrupt_rate=0.02,  # 2% byte corruption
+            corrupt_rate=0.02,  # Original per-chunk corruption probability.
             reorder_depth=0,
             reconnect_every_n_chunks=0,
             random_seed=FIXED_SEED
         )
         engine = BlePacketReplayEngine(impairments=config)
 
-        frames = []
-        for i in range(100):
-            inner = make_v18_inner(unix=BASE_UNIX + i, record_index=i)
-            frames.append(make_frame(inner))
-
+        authored = {}
         all_chunks = []
-        for frame in frames:
-            chunks = fragment_frame(frame, mtu=20)
+        for i in range(100):
+            key = (i, BASE_UNIX + i)
+            inner = make_v18_inner(unix=key[1], record_index=key[0])
+            authored[key] = inner
+            chunks = fragment_frame(make_frame(inner), mtu=20)
+            self.assertEqual([len(chunk) for chunk in chunks], [20] * 6 + [4])
             all_chunks.extend(chunks)
 
-        events = list(engine.replay_chunks(all_chunks))
+        durable = {}
+        verify_authored_events(self, engine.replay_chunks(all_chunks),
+                               authored, durable)
 
-        print(f"corrupted_injected: {engine.stats.corrupted_injected}")
-        print(f"bad_frames: {engine.stats.bad_frames}")
-        print(f"v18_decoded: {engine.stats.v18_decoded}")
-
-        # With 2% corruption, most frames should be rejected
-        # But some may slip through if corruption doesn't break CRC
-        # This is a known probabilistic failure
+        # Independently enumerated Python Random(0xBADF00D) schedule:
+        # 14 single-byte flips across 13 distinct authored frames.
+        # Two flips hit record 64; all affected records must be rejected.
+        corrupted_indices = {2, 8, 9, 14, 25, 50, 63, 64, 66, 84, 89, 91, 99}
+        expected = {key: inner for key, inner in authored.items()
+                    if key[0] not in corrupted_indices}
+        self.assertEqual(engine.stats.corrupted_injected, 14)
+        self.assertEqual(durable, expected)
+        self.assertEqual(engine.stats.v18_decoded, 87)
+        self.assertEqual(engine.stats.frames_reassembled, 87)
+        self.assertEqual(engine.stats.other_frames, 0)
+        self.assertGreaterEqual(engine.stats.bad_frames, len(corrupted_indices))
+        self.assertEqual(engine.stats.dropped_bytes + engine.reassembler.pending,
+                         len(corrupted_indices) * 124)
 
     def test_timestamp_cache_eviction_under_load(self):
         """

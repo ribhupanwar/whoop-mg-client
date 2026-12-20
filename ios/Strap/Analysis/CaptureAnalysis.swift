@@ -307,6 +307,10 @@ struct CaptureSummary: Codable, Equatable {
 
 /// Per-local-day metrics, the input a personal baseline is built from.
 enum DailyAnalysis {
+    // Shared by the persisted daily context and its cache-invalidation regression.
+    static let respirationRecipe = 7
+    static let temperaturePersistenceRecipe = 2
+
     /// Canonical rolling baseline window discovered from WHOOP `GetRestingHeartRateBaselineRequest` (`0x1099623a0`).
     /// WHOOP evaluates baseline statistics over a rolling buffer of 28 eligible days.
     static let rollingBaselineDays = 28
@@ -528,13 +532,15 @@ enum DailyAnalysis {
                 // to low heart rate (`<= 60 bpm`) so >60 bpm omission gaps do not collapse consensus.
                 // 5: persist the exact-night estimator result in the daily checkpoint.
                 // 6: PR #594 corroborated long-night RSA consensus; retry cached refusals.
-                var respirationRecipe: Int = 6
+                // 7: 120s wall-clock linear-detrend Hann-Goertzel RSA with quiet-sleep quantile.
+                var respirationRecipe: Int = DailyAnalysis.respirationRecipe
                 var oxygenRecipe: String = OxygenHighSignalEvidence.recipe
                 // Revisit saved daily rows after strain RHR & temperature backfill repairs.
                 // 3: invalidate stale strain checkpoints for canonical archive reconciliation.
                 // Preserve the established reliable-night / quiet-awake Strain anchor gate.
                 var strainRecipe: Int = 3
-                var temperaturePersistenceRecipe: Int = 1
+                // 2: representative overnight temperature coverage + post-warmup stillness trim.
+                var temperaturePersistenceRecipe: Int = DailyAnalysis.temperaturePersistenceRecipe
                 // Invalidate broken/zero-hour/truncated sleep checkpoints for safe historical repair.
                 var sleepRepairRecipe: Int = 1
                 let key: String
@@ -633,6 +639,13 @@ enum DailyAnalysis {
             let sleepReliable = !daySleep.isEmpty && daySleep.allSatisfy(\.isComplete)
             // Persist value, evidence count and rejection reason for the same canonical night.
             let respiratory = longest.map { _ in Respiration.estimate(primaryRows) }
+            // Metric-specific R-R coverage: unique seconds carrying a valid R-R payload,
+            // matching Respiration's beat bounds rather than merely timestamp row presence.
+            let rrCoverageSeconds = Set(primaryRows.filter { row in
+                !row.rrIntervalsMS.isEmpty
+                    && row.rrIntervalsMS.count <= 4
+                    && row.rrIntervalsMS.allSatisfy { (320...1800).contains($0) }
+            }.map(\.unix)).count
             let temperature = NightTemperature.measure(primaryRows, session: longest)
             let oxygenCandidate = longest?.isComplete == true
                 ? OxygenHighSignalEvidence.calculate(primaryRows).candidateMedian : nil
@@ -687,6 +700,7 @@ enum DailyAnalysis {
                     restingHRWindowSeconds: resting == nil ? nil : 300,
                     respiratoryWindows: respiratory?.windows,
                     respiratoryReason: respiratory?.reason,
+                    rrCoverageSeconds: rrCoverageSeconds,
                     skinTemperatureC: temperature.celsius,
                     skinTemperatureSeconds: temperature.seconds,
                     skinTemperatureSource: temperature.celsius == nil ? nil : NightTemperature.source,
@@ -747,14 +761,29 @@ enum DailyAnalysis {
         if !sameSession {
             // Changed sleep bounds require new evidence, never another night's rate.
             useFreshRespiratory = replacesSleep
-        } else if respiratoryCoverageIsComplete {
-            // A committed full-night recomputation is authoritative, including rejection.
+        } else if respiratoryCoverageIsComplete && fresh.rrCoverageComplete {
+            // Both the timestamp rows and the underlying RR payload span the
+            // exact saved night. An estimator rejection can now be authoritative.
             useFreshRespiratory = true
-        } else if qualifiedRespiratory(fresh) {
-            // Fill rejected or invalid results; keep stronger same-night evidence
-            // when only part of the raw archive was available for this pass.
+        } else if respiratoryCoverageIsComplete {
+            // Timestamp rows alone do not establish complete RR evidence.
             useFreshRespiratory = !qualifiedRespiratory(previous)
-                || (replacesSleep && (fresh.respiratoryWindows ?? 0) >= (previous.respiratoryWindows ?? 0))
+        } else if qualifiedRespiratory(fresh) {
+            let freshWindows = fresh.respiratoryWindows ?? 0
+            let prevWindows = previous.respiratoryWindows ?? 0
+            let strongerEvidence: Bool
+            switch (fresh.rrCoverageSeconds, previous.rrCoverageSeconds) {
+            case let (freshSeconds?, previousSeconds?):
+                strongerEvidence = freshSeconds >= previousSeconds
+                    && (freshWindows > prevWindows
+                        || (freshWindows == prevWindows && freshSeconds > previousSeconds))
+            case (nil, _?):
+                strongerEvidence = false
+            default:
+                // A legacy saved row has no measured RR coverage to compare.
+                strongerEvidence = freshWindows > prevWindows
+            }
+            useFreshRespiratory = !qualifiedRespiratory(previous) || strongerEvidence
         } else if qualifiedRespiratory(previous) {
             // Replacing the sleep metadata alone is not proof of complete RR coverage.
             useFreshRespiratory = false
@@ -863,6 +892,7 @@ enum DailyAnalysis {
                 restingHRWindowSeconds: replacesSleep ? fresh.restingHRWindowSeconds : previous.restingHRWindowSeconds,
                 respiratoryWindows: useFreshRespiratory ? fresh.respiratoryWindows : previous.respiratoryWindows,
                 respiratoryReason: useFreshRespiratory ? fresh.respiratoryReason : previous.respiratoryReason,
+                rrCoverageSeconds: useFreshRespiratory ? fresh.rrCoverageSeconds : previous.rrCoverageSeconds,
                 skinTemperatureC: useFreshTemperature ? fresh.skinTemperatureC : previous.skinTemperatureC,
                 skinTemperatureSeconds: useFreshTemperature ? fresh.skinTemperatureSeconds : previous.skinTemperatureSeconds,
                 skinTemperatureSource: useFreshTemperature ? fresh.skinTemperatureSource : previous.skinTemperatureSource,
