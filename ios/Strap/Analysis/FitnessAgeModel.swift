@@ -128,6 +128,22 @@ enum FitnessAgeModel {
         return (firstDay, today, formatter.string(from: firstDay), formatter.string(from: today), formatter)
     }
 
+    enum Blocker: Equatable {
+        case missingProfile, unsupportedAge, invalidWindow
+        case insufficientCoverage(restingNights: Int, stepDays: Int)
+        case heartRateOutsideModel, missingWorkout, unusableWorkoutData
+    }
+
+    enum Evaluation: Equatable {
+        case ready(FitnessAgeSnapshot)
+        case blocked(Blocker)
+
+        var snapshot: FitnessAgeSnapshot? {
+            if case let .ready(value) = self { return value }
+            return nil
+        }
+    }
+
     /// Require a populated 7-day window rather than confusing a failed band
     /// sync with a sedentary week. Only measured RHR is accepted; overrides
     /// and design-preview samples never feed this calculation.
@@ -141,19 +157,29 @@ enum FitnessAgeModel {
         asOf: Date = Date(),
         birthDate: ProfileBirthDate? = nil
     ) -> FitnessAgeSnapshot? {
+        evaluate(age: age, sex: sex, ageConfirmed: ageConfirmed, days: days,
+                 detected: detected, live: live, asOf: asOf, birthDate: birthDate).snapshot
+    }
+
+    static func evaluate(
+        age: Int, sex: Sex, ageConfirmed: Bool, days: [DayMetrics],
+        detected: [ActivitySession], live: [LiveActivityRecord], asOf: Date,
+        birthDate: ProfileBirthDate? = nil
+    ) -> Evaluation {
         let fractionalAge = birthDate?.age(on: asOf)
-        guard (ageConfirmed || fractionalAge != nil), sex != .unspecified else { return nil }
+        guard (ageConfirmed || fractionalAge != nil), sex != .unspecified else { return .blocked(.missingProfile) }
         let comparisonAge = fractionalAge ?? Double(age)
-        guard let window = measurementWindow(ending: asOf) else { return nil }
+        guard comparisonAge.isFinite, (20..<81).contains(comparisonAge) else { return .blocked(.unsupportedAge) }
+        guard let window = measurementWindow(ending: asOf) else { return .blocked(.invalidWindow) }
         let coverage = measuredCoverage(days: days, from: window.startKey, through: window.endKey)
         let resting = coverage.resting
         let capturedSteps = coverage.stepDays
         guard resting.count >= minRestingNights, capturedSteps >= minCapturedDays else {
-            return nil
+            return .blocked(.insufficientCoverage(restingNights: resting.count, stepDays: capturedSteps))
         }
         let medianRHR = Stats.median(resting)
         let predictedMaxHR = 208.0 - 0.7 * comparisonAge
-        guard predictedMaxHR > medianRHR + 30 else { return nil }
+        guard predictedMaxHR > medianRHR + 30 else { return .blocked(.heartRateOutsideModel) }
         let cutoff = Int(window.firstDay.timeIntervalSince1970)
         let end = Int((Calendar.current.date(byAdding: .day, value: 1, to: window.today)
                        ?? asOf).timeIntervalSince1970)
@@ -188,12 +214,12 @@ enum FitnessAgeModel {
             }
             sessions.append((item.startedUnix, item.minutes, highMinutes))
         }
-        guard !sessions.isEmpty else { return nil }
+        guard !sessions.isEmpty else { return .blocked(.missingWorkout) }
         let exerciseDays = Set(sessions.map {
             window.formatter.string(from: Date(timeIntervalSince1970: TimeInterval($0.start)))
         }).count
         let totalMinutes = sessions.reduce(0.0) { $0 + $1.minutes }
-        guard totalMinutes > 0 else { return nil }
+        guard totalMinutes > 0 else { return .blocked(.unusableWorkoutData) }
         let highMinutes = sessions.reduce(0.0) { $0 + $1.highMinutes }
         guard let pa = activityIndex(
             activeDays: exerciseDays,
@@ -201,9 +227,9 @@ enum FitnessAgeModel {
             highIntensityFraction: min(1, highMinutes / totalMinutes)
         ), let impact = impact(continuousAge: comparisonAge, sex: sex,
                               restingHR: medianRHR, activityIndex: pa) else {
-            return nil
+            return .blocked(.unusableWorkoutData)
         }
-        return FitnessAgeSnapshot(
+        return .ready(FitnessAgeSnapshot(
             years: comparisonAge + impact.restingHeartRate + impact.activity + impact.boundaryAdjustment,
             chronologicalYears: Int(comparisonAge),
             restingHeartRate: medianRHR,
@@ -214,6 +240,6 @@ enum FitnessAgeModel {
             confidenceNote: "Exploratory fitness comparison · ±5 years is a display band, not a validated confidence interval.",
             impact: impact,
             fractionalChronologicalAge: fractionalAge
-        )
+        ))
     }
 }
