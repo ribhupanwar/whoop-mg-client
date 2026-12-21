@@ -1714,25 +1714,57 @@ def analyze_gym_session(
     for cl_idx, cl in enumerate(active_clusters):
         i0 = max(0, int(round((cl[0] - 1.0) * sample_rate_hz)))
         i1 = min(len(ax), int(round((cl[-1] + 0.5) * sample_rate_hz)))
-        ex, conf = classify_exercise_window(
-            ax[i0:i1],
-            ay[i0:i1],
-            az[i0:i1],
-            gx_dps[i0:i1] if gx_dps else None,
-            gy_dps[i0:i1] if gy_dps else None,
-            gz_dps[i0:i1] if gz_dps else None,
-        )
-        sh_ex, sh_conf = classify_shadow_70d(
-            ax[i0:i1],
-            ay[i0:i1],
-            az[i0:i1],
-            gx_dps[i0:i1] if gx_dps else None,
-            gy_dps[i0:i1] if gy_dps else None,
-            gz_dps[i0:i1] if gz_dps else None,
-            sample_rate_hz=sample_rate_hz,
-        )
         w0_pad = max(0, i0 - int(round(1.5 * sample_rate_hz)))
         w1_pad = min(len(ax), i1 + int(round(1.5 * sample_rate_hz)))
+
+        # Stage A + Stage E fast periodic-set gate BEFORE running expensive legacy/shadow classifiers
+        seg_ax = ax[i0:i1]
+        seg_ay = ay[i0:i1]
+        seg_az = az[i0:i1]
+        seg_gx = gx_dps[i0:i1] if gx_dps else None
+        seg_gy = gy_dps[i0:i1] if gy_dps else None
+        seg_gz = gz_dps[i0:i1] if gz_dps else None
+        q_ok, _, _ = assess_r21_window_quality_v2(seg_ax, seg_ay, seg_az, seg_gx, seg_gy, seg_gz)
+        e_cnt, e_meta = count_reps_physics_v2(
+            ax[w0_pad:w1_pad],
+            ay[w0_pad:w1_pad],
+            az[w0_pad:w1_pad],
+            gx_dps[w0_pad:w1_pad] if gx_dps else None,
+            gy_dps[w0_pad:w1_pad] if gy_dps else None,
+            gz_dps[w0_pad:w1_pad] if gz_dps else None,
+            hz=sample_rate_hz,
+            exercise_hint=None,
+        )
+        e_periodic = bool(e_meta.get("is_periodic_set", False))
+        # Strict free-living daily clutter filter: reject non-periodic random arm bursts early
+        if strict_periodic_gate and (q_ok or seg_gx is not None):
+            short_coherent_ok = (
+                len(cl) >= min_reps_per_set
+                and e_cnt >= min_reps_per_set
+                and e_meta.get("acf", 0.0) >= 0.55
+                and e_meta.get("ibi_cv", 1.0) <= 0.30
+                and (e_meta.get("dyn_rms", 0.0) >= 0.12 or e_meta.get("ang_rom_deg", 0.0) >= 22.0)
+            )
+            if not e_periodic and not short_coherent_ok:
+                continue
+
+        ex, conf = classify_exercise_window(
+            seg_ax,
+            seg_ay,
+            seg_az,
+            seg_gx,
+            seg_gy,
+            seg_gz,
+        )
+        sh_ex, sh_conf = classify_shadow_70d(
+            seg_ax,
+            seg_ay,
+            seg_az,
+            seg_gx,
+            seg_gy,
+            seg_gz,
+            sample_rate_hz=sample_rate_hz,
+        )
         cc_reps, cc_rej, cc_events = _detect_rep_events_internal(
             ax[w0_pad:w1_pad],
             ay[w0_pad:w1_pad],
@@ -1832,17 +1864,10 @@ def analyze_gym_session(
             duty = mean_act / mean_cycle
             is_alt = duty < 0.55 and dwell_s >= 0.85
 
-        # Stage A + Stage D (TITAN V2) + Stage E physics rep & periodic set verification
-        seg_ax = ax[i0:i1]
-        seg_ay = ay[i0:i1]
-        seg_az = az[i0:i1]
-        seg_gx = gx_dps[i0:i1] if gx_dps else None
-        seg_gy = gy_dps[i0:i1] if gy_dps else None
-        seg_gz = gz_dps[i0:i1] if gz_dps else None
+        # Stage D (TITAN V2) + hint-refined Stage E verification on surviving sets
         t_v2_ex: str | None = None
         t_v2_conf: float | None = None
         t_v2_cands: tuple[tuple[str, float], ...] = ()
-        q_ok, _, _ = assess_r21_window_quality_v2(seg_ax, seg_ay, seg_az, seg_gx, seg_gy, seg_gz)
         if q_ok and t_bundle is not None:
             g_mod = t_bundle.gym_6axis if (seg_gx is not None and seg_gy is not None and seg_gz is not None) else t_bundle.gym_accel
             if g_mod is not None:
@@ -1868,10 +1893,11 @@ def analyze_gym_session(
             exercise_hint=(t_v2_ex or ex.value),
         )
         e_periodic = bool(e_meta.get("is_periodic_set", False))
-        # Strict free-living daily clutter filter: reject non-periodic random arm bursts on physical IMU signals
+        # Re-check strict gate against post-CC rep_cnt + hint-refined Stage E metrics
         if strict_periodic_gate and (q_ok or seg_gx is not None):
             short_coherent_ok = (
                 rep_cnt >= min_reps_per_set
+                and e_cnt >= min_reps_per_set
                 and e_meta.get("acf", 0.0) >= 0.55
                 and e_meta.get("ibi_cv", 1.0) <= 0.30
                 and (e_meta.get("dyn_rms", 0.0) >= 0.12 or e_meta.get("ang_rom_deg", 0.0) >= 22.0)

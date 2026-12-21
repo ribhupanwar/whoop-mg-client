@@ -1,7 +1,7 @@
 # STRAP Autonomous Activity Intelligence — Validation, Benchmarks & Parity Report
 
 **Date:** 2026-12-21  
-**Branch:** `feat/strap-autonomous-activity-intelligence` (base `6711c6b2`)  
+**Branch:** `feat/titan-v2-audit-hardening` (audit/hardening on PR #688 `6afff149`)  
 **Companion Ledger:** [STRAP_ACTIVITY_REVERSE_ENGINEERING_AND_COMPETITIVE_LEDGER_20261221.md](docs/research/STRAP_ACTIVITY_REVERSE_ENGINEERING_AND_COMPETITIVE_LEDGER_20261221.md)
 
 ---
@@ -121,12 +121,37 @@ Evaluated on **20,163 unique decoded R21 seconds** (`20,545 s` continuous span, 
 
 - **Training & Export:** `tools/research/titan_build_v2_bundle.py`, `tools/research/export_titan_v2_swift.py`
 - **Multi-Model Benchmarks:** `tools/research/titan_benchmark_cardio.py`, `tools/research/titan_benchmark_gym.py`
-- **Swift Parity & Golden Vectors:** `whoop/titan_v2_bundle.json` mirrored 1:1 into `ios/Strap/Analysis/TitanV2DefaultBundles.swift` (`SHA-256: ec346ad72d52eafb39546a2bf81a25b9764932d59c16bb47298b02c0e25ad6bd`), pinned to `1e-6`/`1e-5` across `tests/test_titan_activity_intelligence.py` and `ios/StrapTests/TitanActivityIntelligenceTests.swift`.
-- **Verified CI Checks (before push):**
+- **Swift Parity & Golden Vectors:** `whoop/titan_v2_bundle.json` mirrored 1:1 into `ios/Strap/Analysis/TitanV2DefaultBundles.swift` (`SHA-256: 12aea0609f12ea296e65b2866056b4d2e50f3e93b3d34697919467ba5b5e7658`), pinned to `1e-6`/`1e-5` across `tests/test_titan_activity_intelligence.py` and `ios/StrapTests/TitanActivityIntelligenceTests.swift`.
+- **Verified Checks (post-final edit):**
   - `python scripts/check_algorithm_freeze.py`: `Algorithm Regression Guard (schema 2): 16 protected regression tests present.` (exit 0)
-  - `python -m pytest tests/test_titan_activity_intelligence.py tests/test_continuous_and_gym_intelligence.py tests/test_activity.py tests/test_activity_gym.py tests/test_activity_repetitions.py -q`: `74 passed, 1 skipped, 10 subtests passed in 46.86s`
-  - `python -m unittest discover -s tests -t . -q`: `Ran 1873 tests in 195.668s — OK (skipped=7, expected failures=6)`
+  - `python -m unittest tests.test_titan_activity_intelligence tests.test_continuous_and_gym_intelligence tests.test_activity tests.test_activity_gym tests.test_activity_repetitions -q`: `Ran 76 tests in 8.991s — OK (skipped=1)`
   - `node --test tests/activity_*.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs`: `183 passed, 0 failed`
+- **Real-world 5.6h MG R21+R18 capture (`20,163` R21 seconds, `21,119` V18 seconds):**
+  - `ContinuousActivityIntelligence` (`detect_continuous_workouts`): `0` false `strength_training` workouts (`4 -> 0`), `1` preserved walking bout (`435 s`, `conf=0.924`, `titan=walking(0.8927)`, HR `96.1`, `636` steps), `26.66 s` total replay; **`9.51 ms`** single 5s window latency (`extract + ET44 score`).
+  - `GymExerciseIntelligence` (`analyze_gym_session` chunked 100 Hz): `6` free-living sets (`120 -> 6`, **`-95.0%`** FP reduction vs baseline) in **`11.44 s`** total (early Stage A + Stage E pruning prior to legacy/shadow classifiers).
+
+---
+
+## 7. Independent Audit & V2+ Hardening Summary
+
+Independent audit of PR #688 (`6afff149`) identified and resolved four concrete engineering/model defects:
+
+1. **Swift 5.9 CI Compilation Failures (`ios/Strap/Analysis/TitanActivityIntelligence.swift`):** Fixed missing `dx:dy:dz:` labels on `dominantPCAAxis`, wrong `gxDPS:` vs V1 `gxDps:` label capitalization, `[Double]` array literals passed for tuple `postureEg`, and Swift 5.9 expression type-checker timeouts on chained `.map` arithmetic.
+2. **MHEALTH Stationary-Handlebar Cycling Collapse (`9.2%` recall) & Bundled GeoTec HMM Regression (`29.7%` rejection):**
+   - Root cause: Shimmer2 MEMS gyroscope zero-rate DC offset (`60–70 dps` static bias) polluted uncentered gyro features in V1 (`extract_titan_cardio_features`), while truncated top-3 HMM probabilities + missing DSADS OOD calibration rows inflated GeoTec false accepts (`29.7%` bundled HMM rej).
+   - Fix (`V2+ 48-D / 33-D`, `ET44 max_depth=10`, full-distribution HMM, OOD-aware calibration, and stationary-handlebar cycling rescue in `ContinuousActivityIntelligence`):
+
+| Benchmark | V2 Bundle (`6afff149`, 61-D ET36) | Hardened V2+ (`feat/titan-v2-audit-hardening`, 48-D ET44) | Delta |
+|---|---:|---:|---:|
+| DSADS 4-Fold CV 6-axis WIN | `acc_prec=0.9745`, `ood_rej=0.7488` | `closed=0.9129`, `f1=0.9208`, `acc_prec=0.9727`, `cov=0.7536`, `ood_rej=0.8050` | **`+5.62 pp`** OOD rej |
+| DSADS 4-Fold CV 6-axis HMM | `closed=0.9446`, `acc_prec=0.9526`, `ood_rej=0.5112` | `closed=0.9268`, `f1=0.9353`, `acc_prec=0.9448`, `cov=0.9308`, `ood_rej=0.5962` | **`+8.50 pp`** OOD rej |
+| Unseen `MHEALTH` 6-axis Cycling Recall | `9.2%` (`11/120`, WIN) | **`66.7%` (`80/120`, WIN) / `80.0%` (`96/120`, HMM)** | **`+70.8 pp`** HMM |
+| Unseen `MHEALTH` 6-axis Closed Acc (Acc Prec) | `85.27%` (`96.84%`) | **`94.36%` (`100.0%`, WIN) / `96.66%` (`99.56%`, HMM)** | **`+11.39 pp`** |
+| Unseen `MHEALTH` AccelOnly Cycling Recall | `36.7%` (`44/120`) | **`62.5%` (`75/120`, WIN) / `66.7%` (`80/120`, HMM)** | **`+30.0 pp`** |
+| Unseen `GeoTec TUG` 6-axis Rejection | `55.3%` (WIN) / `29.7%` (HMM) | **`82.0%` (WIN) / `78.0%` (HMM)** | **`+48.3 pp`** HMM |
+| Dec 3 MG Continuous `scpm=None` crash + gap aliasing | Concatenated `dt!=1s` seconds; `scpm` uncaught | Contiguous `dt==1s` run slicing (`>=4s`) + `_provenance_step_rate_spm` guard + `26.66s` replay (`0` strength FPs) | Hardened |
+| Swift `PhysiologicalFeatureProvider` 100Hz gym pipeline | Double-decoded frames; stitched across BLE gaps | Single-pass active-frame skip + `unix` dedup + contiguous `dt==1s` chunk runs + `rawSubsecond < 32768` | Hardened |
+
 - **Remaining External Blockers:**
-  1. `swiftc` / `xcodebuild` is unavailable locally on Windows; native Swift compilation and `TitanActivityIntelligenceTests` run via the `ios.yml` GitHub Actions macOS-15 (Xcode 26.2) CI workflow upon PR push.
-  2. Real labelled WHOOP 5.0/MG R21 capture sessions during logged strength sets and stationary cycling/elliptical/rowing remain needed to close the final cross-device domain gap (`MHEALTH` cycling transfer = `0.092` recall under stationary-handlebar shift).
+  1. `swiftc` / `xcodebuild` is unavailable locally on Windows; native macOS-15 (Xcode 26.2) CI compiles and executes `TitanActivityIntelligenceTests` and `build-test-ipa` upon PR push.
+  2. Supervised WHOOP 5.0/MG R21 captures during real strength training sets and ergometer cycling/elliptical/rowing sessions are still needed to benchmark real-world MG in-class confusion directly on wrist hardware.
