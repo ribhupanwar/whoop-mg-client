@@ -622,7 +622,8 @@ enum TitanActivityIntelligence {
             let e = c.reduce(0.0) { $0 + $1 * $1 }
             var out = [Double]()
             for s in [0.3, 0.5, 0.8, 1.2, 2.0] {
-                let lag = Int((s * sampleRateHz).rounded())
+                // Match Python round() for half-sample autocorrelation lags.
+                let lag = Int((s * sampleRateHz).rounded(.toNearestOrEven))
                 if n > lag && lag > 0 && e > 1e-9 {
                     var num = 0.0
                     for i in lag..<n { num += c[i] * c[i - lag] }
@@ -1276,10 +1277,15 @@ extension TitanActivityIntelligence {
             pz[i] = dz[i] - ap * eg.2
             totHAcc += px[i] * px[i] + py[i] * py[i] + pz[i] * pz[i]
         }
-        let (eh1, lam1) = dominantPCAAxis(px, py, pz)
+        let (eh1, lam1) = dominantPCAAxis(dx: px, dy: py, dz: pz)
         let totH = max(1e-8, totHAcc / Double(max(1, m)))
         let lin = min(1.0, lam1 / totH)
-        let aH1 = (0..<m).map { px[$0] * eh1.0 + py[$0] * eh1.1 + pz[$0] * eh1.2 }
+        let aH1 = (0..<m).map { i -> Double in
+            let x = px[i] * eh1.0
+            let y = py[i] * eh1.1
+            let z = pz[i] * eh1.2
+            return x + y + z
+        }
         return (aPar, aH1, lin)
     }
 
@@ -1289,7 +1295,7 @@ extension TitanActivityIntelligence {
         sampleRateHz: Double = 25.0,
         orientationMode: TitanOrientationMode = .mountInvariant
     ) -> TitanFeatureVector {
-        let v1 = extractCardioFeatures(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+        let v1 = extractCardioFeatures(ax: ax, ay: ay, az: az, gxDps: gxDPS, gyDps: gyDPS, gzDps: gzDPS, sampleRateHz: sampleRateHz)
         let n = min(ax.count, min(ay.count, az.count))
         let hasG = v1.hasGyro
         if n < 12 || sampleRateHz <= 0.0 {
@@ -1331,7 +1337,7 @@ extension TitanActivityIntelligence {
         let extraA = [tiltDeg / 180.0, hLin, aAsym, aKurt, quietFrac, domF, specEnt, pRow, pCyc]
 
         guard hasG, let gx = gxDPS, let gy = gyDPS, let gz = gzDPS else {
-            return TitanFeatureVector(features: v1.features + extraA, postureEg: [eg.0, eg.1, eg.2], hasGyro: false, orientationMode: orientationMode)
+            return TitanFeatureVector(features: v1.features + extraA, postureEg: eg, hasGyro: false, orientationMode: orientationMode)
         }
         let gxS = Array(gx.prefix(n)), gyS = Array(gy.prefix(n)), gzS = Array(gz.prefix(n))
         let gPar = (0..<n).map { gxS[$0] * eg.0 + gyS[$0] * eg.1 + gzS[$0] * eg.2 }
@@ -1344,8 +1350,8 @@ extension TitanActivityIntelligence {
         }
         let gPerpRms = mean(gPerpMag.map { $0 * $0 }).squareRoot()
         let gTotRms = max(1e-3, (gpRms * gpRms + gPerpRms * gPerpRms).squareRoot())
-        let (vg1, _) = dominantPCAAxis(gxS, gyS, gzS)
-        let (va1, _) = dominantPCAAxis(dx, dy, dz)
+        let (vg1, _) = dominantPCAAxis(dx: gxS, dy: gyS, dz: gzS)
+        let (va1, _) = dominantPCAAxis(dx: dx, dy: dy, dz: dz)
         let vgGrav = abs(vg1.0 * eg.0 + vg1.1 * eg.1 + vg1.2 * eg.2)
         let vgVa = abs(vg1.0 * va1.0 + vg1.1 * va1.1 + vg1.2 * va1.2)
 
@@ -1374,7 +1380,7 @@ extension TitanActivityIntelligence {
             gCv = pvariance(g1s).squareRoot() / max(1.0, mg1)
         }
         let extraG = [gpRms / gTotRms, gPerpRms / gTotRms, vgGrav, vgVa, gAsym, gDomF, gLowRatio, gARatio, gCv]
-        return TitanFeatureVector(features: v1.features + extraA + extraG, postureEg: [eg.0, eg.1, eg.2], hasGyro: true, orientationMode: orientationMode)
+        return TitanFeatureVector(features: v1.features + extraA + extraG, postureEg: eg, hasGyro: true, orientationMode: orientationMode)
     }
 
     static func extractGymFeaturesV2(
@@ -1383,7 +1389,7 @@ extension TitanActivityIntelligence {
         sampleRateHz: Double = 50.0,
         orientationMode: TitanOrientationMode = .wristStandard
     ) -> TitanFeatureVector {
-        let v1 = extractGymFeatures(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz, orientationMode: orientationMode)
+        let v1 = extractGymFeatures(ax: ax, ay: ay, az: az, gxDps: gxDPS, gyDps: gyDPS, gzDps: gzDPS, sampleRateHz: sampleRateHz, orientationMode: orientationMode)
         let n = min(ax.count, min(ay.count, az.count))
         let hasG = v1.hasGyro
         if n < 12 || sampleRateHz <= 0.0 {
@@ -1411,28 +1417,43 @@ extension TitanActivityIntelligence {
         let extraA = [hLin, vhRatio, acfPar, fPar, acfH1, fH1, signedEgZ, aParSkew]
 
         guard hasG, let gx = gxDPS, let gy = gyDPS, let gz = gzDPS else {
-            return TitanFeatureVector(features: v1.features + extraA, postureEg: [eg.0, eg.1, eg.2], hasGyro: false, orientationMode: orientationMode)
+            return TitanFeatureVector(features: v1.features + extraA, postureEg: eg, hasGyro: false, orientationMode: orientationMode)
         }
         let gxc = Array(gx[s0..<s1]), gyc = Array(gy[s0..<s1]), gzc = Array(gz[s0..<s1])
         let px = (0..<m).map { dx[$0] - aPar[$0] * eg.0 }
         let py = (0..<m).map { dy[$0] - aPar[$0] * eg.1 }
         let pz = (0..<m).map { dz[$0] - aPar[$0] * eg.2 }
-        let (eh1, _) = dominantPCAAxis(px, py, pz)
+        let (eh1, _) = dominantPCAAxis(dx: px, dy: py, dz: pz)
         let eh2 = (
             eg.1 * eh1.2 - eg.2 * eh1.1,
             eg.2 * eh1.0 - eg.0 * eh1.2,
             eg.0 * eh1.1 - eg.1 * eh1.0
         )
         let gPar = (0..<m).map { gxc[$0] * eg.0 + gyc[$0] * eg.1 + gzc[$0] * eg.2 }
-        let gH1 = (0..<m).map { gxc[$0] * eh1.0 + gyc[$0] * eh1.1 + gzc[$0] * eh1.2 }
-        let gH2 = (0..<m).map { gxc[$0] * eh2.0 + gyc[$0] * eh2.1 + gzc[$0] * eh2.2 }
+        let gH1 = (0..<m).map { i -> Double in
+            let x = gxc[i] * eh1.0
+            let y = gyc[i] * eh1.1
+            let z = gzc[i] * eh1.2
+            return x + y + z
+        }
+        let gH2 = (0..<m).map { i -> Double in
+            let x = gxc[i] * eh2.0
+            let y = gyc[i] * eh2.1
+            let z = gzc[i] * eh2.2
+            return x + y + z
+        }
         let gTot = max(1e-2, mean((0..<m).map { gxc[$0] * gxc[$0] + gyc[$0] * gyc[$0] + gzc[$0] * gzc[$0] }).squareRoot())
         let gParFrac = mean(gPar.map { $0 * $0 }).squareRoot() / gTot
         let gH1Frac = mean(gH1.map { $0 * $0 }).squareRoot() / gTot
         let gH2Frac = mean(gH2.map { $0 * $0 }).squareRoot() / gTot
 
-        let (vg1, lamG) = dominantPCAAxis(gxc, gyc, gzc)
-        let gDom = (0..<m).map { gxc[$0] * vg1.0 + gyc[$0] * vg1.1 + gzc[$0] * vg1.2 }
+        let (vg1, lamG) = dominantPCAAxis(dx: gxc, dy: gyc, dz: gzc)
+        let gDom = (0..<m).map { i -> Double in
+            let x = gxc[i] * vg1.0
+            let y = gyc[i] * vg1.1
+            let z = gzc[i] * vg1.2
+            return x + y + z
+        }
         let (acfG, fG) = acfPeakPeriod(gDom, hz: sampleRateHz, minS: 0.7, maxS: 4.2)
         let gLin = min(1.0, lamG / (gTot * gTot))
 
@@ -1460,7 +1481,7 @@ extension TitanActivityIntelligence {
         let (_, _, _, _, gPurity) = dftSpectralSummary(gDom, hz: sampleRateHz, fMin: 0.2, fMax: 5.0)
 
         let extraG = [gParFrac, gH1Frac, gH2Frac, acfG, fG, gLin, min(2.0, angRom), min(2.0, aGCross), gAsym, gPurity]
-        return TitanFeatureVector(features: v1.features + extraA + extraG, postureEg: [eg.0, eg.1, eg.2], hasGyro: true, orientationMode: orientationMode)
+        return TitanFeatureVector(features: v1.features + extraA + extraG, postureEg: eg, hasGyro: true, orientationMode: orientationMode)
     }
 
     private static func mahalanobisZRms(_ features: [Double], _ meanVec: [Double], _ invStd: [Double]) -> Double {
@@ -1674,7 +1695,7 @@ extension TitanActivityIntelligence {
         ]
         var angRom = 0.0
         if let gxv = gxS, let gyv = gyS, let gzv = gzS {
-            let (vg1, _) = dominantPCAAxis(gxv, gyv, gzv)
+            let (vg1, _) = dominantPCAAxis(dx: gxv, dy: gyv, dz: gzv)
             let gDom = (0..<n).map { gxv[$0] * vg1.0 + gyv[$0] * vg1.1 + gzv[$0] * vg1.2 }
             let rhoG = exp(-1.0 / (2.0 * effHz))
             var th = 0.0

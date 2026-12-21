@@ -1753,7 +1753,7 @@ enum GymExerciseIntelligence {
             ))
         }
         var rests: [RestSegment] = []
-        for i in 1..<sets.count {
+        for i in sets.indices.dropFirst() {
             let currEnd = sets[i - 1].endUnix
             let nextStart = sets[i].startUnix
             let dur = nextStart - currEnd
