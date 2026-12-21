@@ -623,7 +623,8 @@ enum TitanActivityIntelligence {
             let e = c.reduce(0.0) { $0 + $1 * $1 }
             var out = [Double]()
             for s in [0.3, 0.5, 0.8, 1.2, 2.0] {
-                let lag = Int((s * sampleRateHz).rounded())
+                // Match Python round() for half-sample autocorrelation lags.
+                let lag = Int((s * sampleRateHz).rounded(.toNearestOrEven))
                 if n > lag && lag > 0 && e > 1e-9 {
                     var num = 0.0
                     for i in lag..<n { num += c[i] * c[i - lag] }
