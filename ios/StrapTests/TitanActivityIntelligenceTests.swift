@@ -207,6 +207,38 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(fsm.state, .endedWorkout)
     }
 
+    func testIncrementalGapPauseAndReplayedWindows() {
+        let tracker = TitanMultisportStateMachine(confirmActiveS: 60, transitionConfirmS: 60)
+        func feed(_ t: Int, _ sport: TitanSportSublabel = .running, active: Bool = true,
+                  reconnect: Bool = false) -> TitanMultisportStateMachine.LifecycleState {
+            tracker.step(windowStartUnix: t, windowEndUnix: t + 29, active: active,
+                         sport: sport, confidence: 0.875, reconnected: reconnect)
+        }
+        for t in [0, 0, 15, 46] { XCTAssertEqual(feed(t), .candidateWorkout) }
+        XCTAssertEqual(feed(76), .confirmedWorkout)
+        XCTAssertEqual(feed(106, .walking), .transitionPending)
+        XCTAssertEqual(feed(136, .walking, active: false), .temporaryPause)
+        XCTAssertEqual(feed(166, .walking), .transitionPending)
+        XCTAssertEqual(feed(196, reconnect: true), .candidateWorkout)
+        let segments = tracker.finalize()
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments.first?.startUnix, 46)
+        XCTAssertEqual(segments.first?.endUnix, 195)
+        XCTAssertEqual(segments.first?.sport, .running)
+    }
+
+    func testIncrementalLongReplayMean() {
+        let tracker = TitanMultisportStateMachine(confirmActiveS: 60)
+        for i in 0..<2880 {
+            tracker.step(windowStartUnix: i * 30, windowEndUnix: i * 30 + 29, active: true,
+                         sport: i == 0 ? .running : .walking, confidence: i.isMultiple(of: 2) ? 0.75 : 1)
+        }
+        let segments = tracker.finalize()
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments.first?.sport, .walking)
+        XCTAssertEqual(segments.first?.confidence ?? 0, (1440.0 + 1439.0 * 0.75) / 2879.0, accuracy: 1e-10)
+    }
+
     func testShortGyroUsesAccelRouteBeforeDecimationAndSetSlicing() {
         let flat = Array(repeating: 0.0, count: 2000)
         let gravity = Array(repeating: -1.0, count: 2000)

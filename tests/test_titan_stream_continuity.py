@@ -7,7 +7,9 @@ from unittest.mock import patch
 from whoop import continuous_activity_intelligence as continuous
 from whoop.gym_exercise_intelligence import analyze_gym_session
 from whoop.records import IMUBuffer, RecordHeader, V18Sample
-from whoop.titan_activity_intelligence import TitanCausalHMMFilter, TitanPrediction
+from whoop.titan_activity_intelligence import (
+    LifecycleState, TitanCausalHMMFilter, TitanMultisportStateMachine, TitanPrediction, TitanSportSublabel,
+)
 
 
 def sample(t, index=None):
@@ -115,3 +117,31 @@ class TitanStreamContinuityTests(unittest.TestCase):
         self.assertTrue(accel.sets)
         self.assertEqual(analyze_gym_session(flat, motion, flat, flat, flat[:1], flat), accel)
         self.assertFalse(analyze_gym_session(flat, motion[:-1], flat).sets)
+
+    def test_incremental_gap_pause_and_replayed_windows(self):
+        fsm = TitanMultisportStateMachine(confirm_active_s=60, transition_confirm_s=60)
+        run, walk = TitanSportSublabel.RUNNING, TitanSportSublabel.WALKING
+
+        def feed(t, sport=run, active=True, reconnect=False):
+            return fsm.step(window_start_unix=t, window_end_unix=t + 29, active=active,
+                            sport=sport, confidence=.875, reconnected=reconnect)
+
+        for t in (0, 0, 15, 46):
+            self.assertEqual(feed(t), LifecycleState.CANDIDATE_WORKOUT)
+        self.assertEqual(feed(76), LifecycleState.CONFIRMED_WORKOUT)
+        self.assertEqual(feed(106, walk), LifecycleState.TRANSITION_PENDING)
+        self.assertEqual(feed(136, walk, False), LifecycleState.TEMPORARY_PAUSE)
+        self.assertEqual(feed(166, walk), LifecycleState.TRANSITION_PENDING)
+        self.assertEqual(feed(196, reconnect=True), LifecycleState.CANDIDATE_WORKOUT)
+        self.assertEqual([(x.start_unix, x.end_unix, x.sport) for x in fsm.finalize()], [(46, 195, run)])
+
+    def test_incremental_vote_mean_and_tie_are_stable_on_long_replay(self):
+        tracker = TitanMultisportStateMachine(confirm_active_s=60)
+        for i in range(2880):
+            tracker.step(window_start_unix=i * 30, window_end_unix=i * 30 + 29, active=True,
+                         sport=TitanSportSublabel.RUNNING if i == 0 else TitanSportSublabel.WALKING,
+                         confidence=.75 if i % 2 == 0 else 1.)
+        segments = tracker.finalize()
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0].sport, TitanSportSublabel.WALKING)
+        self.assertAlmostEqual(segments[0].confidence, (1440 + 1439 * .75) / 2879)
