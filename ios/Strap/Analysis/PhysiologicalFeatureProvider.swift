@@ -1184,12 +1184,66 @@ enum PhysiologicalFeatureProvider {
                     gymSummary: nil
                 )
             }
+            // Extract lightweight 25 Hz raw IMU summaries during the single-pass R21 decode when deepFrames exist
+            // so ContinuousActivityIntelligence gets full TITAN V2 + Stage E 6-DOF inference with bounded memory.
+            var rawIMU25ByUnix: [Int: ContinuousActivityIntelligence.RawIMUSecondWindow] = [:]
+            if !deepFrames.isEmpty {
+                for frame in deepFrames {
+                    autoreleasepool {
+                        guard let rec = Gen5IMUBuffer.decode(frame),
+                              rec.accelerationG.count == 3 else { return }
+                        let unixSec = Int(rec.unix)
+                        guard rawIMU25ByUnix[unixSec] == nil else { return }
+                        let na = min(rec.accelerationG[0].count, min(rec.accelerationG[1].count, rec.accelerationG[2].count))
+                        guard na >= 20 else { return }
+                        let stride = max(1, Int((Double(na) / 25.0).rounded()))
+                        var ax25: [Double] = [], ay25: [Double] = [], az25: [Double] = []
+                        var gx25: [Double] = [], gy25: [Double] = [], gz25: [Double] = []
+                        let hasG = rec.angularVelocityDPS.count == 3 &&
+                            min(rec.angularVelocityDPS[0].count, min(rec.angularVelocityDPS[1].count, rec.angularVelocityDPS[2].count)) >= na
+                        var j = 0
+                        while j + stride <= na {
+                            let inv = 1.0 / Double(stride)
+                            var sx = 0.0, sy = 0.0, sz = 0.0
+                            for k in j..<(j + stride) {
+                                sx += rec.accelerationG[0][k]
+                                sy += rec.accelerationG[1][k]
+                                sz += rec.accelerationG[2][k]
+                            }
+                            ax25.append(sx * inv); ay25.append(sy * inv); az25.append(sz * inv)
+                            if hasG {
+                                var gsx = 0.0, gsy = 0.0, gsz = 0.0
+                                for k in j..<(j + stride) {
+                                    gsx += rec.angularVelocityDPS[0][k]
+                                    gsy += rec.angularVelocityDPS[1][k]
+                                    gsz += rec.angularVelocityDPS[2][k]
+                                }
+                                gx25.append(gsx * inv); gy25.append(gsy * inv); gz25.append(gsz * inv)
+                            }
+                            j += stride
+                        }
+                        if !ax25.isEmpty {
+                            rawIMU25ByUnix[unixSec] = ContinuousActivityIntelligence.RawIMUSecondWindow(
+                                unix: unixSec,
+                                ax: ax25, ay: ay25, az: az25,
+                                gxDPS: hasG ? gx25 : nil,
+                                gyDPS: hasG ? gy25 : nil,
+                                gzDPS: hasG ? gz25 : nil,
+                                accelRailSamples: rec.accelRailSampleCount ?? 0,
+                                gyroRailSamples: rec.gyroRailSampleCount ?? 0
+                            )
+                        }
+                    }
+                }
+            }
             let sessions = ContinuousActivityIntelligence.detect(
                 samples: orderedV18,
                 imuByUnix: imuByUnix,
                 v22ByUnix: v22ByUnix,
-                restingHR: restingHR
+                restingHR: restingHR,
+                rawIMUByUnix: rawIMU25ByUnix
             )
+            rawIMU25ByUnix.removeAll(keepingCapacity: false)
             let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
 
             // Bounded incremental chunked R21 gym analysis across ALL frames (including >8h sessions without silent truncation):

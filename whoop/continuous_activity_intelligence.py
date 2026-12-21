@@ -19,7 +19,17 @@ import statistics
 from typing import Iterable, Sequence
 
 from whoop.firmware_telemetry import evaluate_orientation_and_stillness
-from whoop.records import V18Sample, V22Tag6WireFields
+from whoop.records import IMUBuffer, V18Sample, V22Tag6WireFields
+from whoop.titan_activity_intelligence import (
+    OrientationMode,
+    TitanCausalHMMFilter,
+    TitanV2Bundle,
+    assess_r21_window_quality_v2,
+    count_reps_physics_v2,
+    extract_titan_cardio_features_v2,
+    load_default_titan_v2_bundle,
+    score_titan_forest_v2,
+)
 
 
 class SportKind(str, Enum):
@@ -71,6 +81,9 @@ class ContinuousWorkoutSession:
     spectral_consistency_cpm: float | None
     confirmed_unix: int | None = None
     detection_latency_s: int = 0
+    top_candidates: tuple[tuple[str, float], ...] = ()
+    titan_v2_sport: str | None = None
+    titan_v2_confidence: float | None = None
 
 
 def _provenance_step_delta(samples: Sequence[V18Sample]) -> int:
@@ -417,21 +430,21 @@ def _score_window(
     non_smooth = orient_changes >= 1 or burst_ratio >= 0.06
     strength_base = 0.0
     if (step_spm < 42.0 and (
-        (mean_accel >= 0.11 and (hr_lift >= 8.0 or orient_changes >= 2 or burst_ratio >= 0.08))
-        or (mean_accel >= 0.062 and hr_lift >= 11.0 and (non_smooth or p90_dyn >= 0.075))
-        or (mean_gyro >= 18.0 and (orient_changes >= 2 or burst_ratio >= 0.08))
-    )) or (step_spm < 68.0 and walk_frac < 0.45 and mean_accel >= 0.14 and non_smooth and hr_lift >= 7.0):
+        (mean_accel >= 0.11 and (hr_lift >= 12.0 or orient_changes >= 2 or burst_ratio >= 0.08))
+        or (mean_accel >= 0.085 and hr_lift >= 14.0 and (non_smooth or p90_dyn >= 0.085))
+        or (mean_gyro >= 18.0 and (hr_lift >= 14.0 or mean_accel >= 0.145) and (orient_changes >= 2 or burst_ratio >= 0.08))
+    )) or (step_spm < 68.0 and walk_frac < 0.45 and mean_accel >= 0.14 and non_smooth and hr_lift >= 10.0):
         strength_base += 0.56
-    if mean_gyro >= 18.0 and step_spm < 35.0 and walk_frac < 0.25 and (orient_changes >= 1 or burst_ratio >= 0.08):
+    if mean_gyro >= 18.0 and step_spm < 35.0 and walk_frac < 0.25 and (hr_lift >= 14.0 or mean_accel >= 0.145) and (orient_changes >= 1 or burst_ratio >= 0.08):
         strength_base += 0.28
-    if p90_dyn >= 0.070 and hr_lift >= 10.0 and step_spm < 68.0 and walk_frac < 0.45:
+    if p90_dyn >= 0.080 and hr_lift >= 12.0 and step_spm < 68.0 and walk_frac < 0.45:
         strength_base += 0.22
-    if mean_accel >= 0.062 and hr_lift >= 22.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
+    if mean_accel >= 0.080 and hr_lift >= 22.0 and step_spm < 65.0 and walk_frac < 0.35 and non_smooth:
         strength_base += 0.24
 
-    # Strength-specific IMU onset signatures (works even without HR elevation)
+    # Strength-specific IMU onset signatures (guarded against resting daily arm gestures)
     strength_sig = 0.0
-    if r21_rows:
+    if r21_rows and (hr_lift >= 12.0 or mean_accel >= 0.145):
         # Crest factor: impulsive bursts have high peak/RMS ratio
         accel_series = [r.accel_rms_g for r in r21_rows]
         if len(accel_series) >= 10:
@@ -483,6 +496,62 @@ def _rolling_baselines(ordered: list[V18Sample]) -> list[float | None]:
     return out
 
 
+_TITAN_TO_SPORT: dict[str, SportKind] = {
+    "rest": SportKind.STATIONARY_REST,
+    "walking": SportKind.WALKING,
+    "running": SportKind.RUNNING,
+    "cycling": SportKind.CYCLING,
+    "elliptical": SportKind.ELLIPTICAL,
+    "rowing": SportKind.ROWING,
+    "stair_climbing": SportKind.WALKING,
+}
+
+
+def _extract_window_raw_imu(
+    window_v18: Sequence[V18Sample],
+    r21_raw_by_unix: dict[int, IMUBuffer] | None,
+    *,
+    target_hz: float = 25.0,
+) -> tuple[list[float], list[float], list[float], list[float] | None, list[float] | None, list[float] | None, int, int] | None:
+    if not r21_raw_by_unix:
+        return None
+    recs = [r21_raw_by_unix[s.unix] for s in window_v18 if s.unix in r21_raw_by_unix]
+    if len(recs) < 4:
+        return None
+    ax: list[float] = []
+    ay: list[float] = []
+    az: list[float] = []
+    gx: list[float] = []
+    gy: list[float] = []
+    gz: list[float] = []
+    has_g = True
+    a_rail = 0
+    g_rail = 0
+    for rec in recs:
+        a_rail += rec.accel_rail_sample_count or 0
+        g_rail += rec.gyro_rail_sample_count or 0
+        na = len(rec.accel_g)
+        if na < 20:
+            continue
+        stride = max(1, int(round(na / target_hz)))
+        for j in range(0, na - stride + 1, stride):
+            blk_a = rec.accel_g[j : j + stride]
+            ax.append(sum(v[0] for v in blk_a) / stride)
+            ay.append(sum(v[1] for v in blk_a) / stride)
+            az.append(sum(v[2] for v in blk_a) / stride)
+        if has_g and len(rec.gyro_dps) >= na:
+            for j in range(0, na - stride + 1, stride):
+                blk_g = rec.gyro_dps[j : j + stride]
+                gx.append(sum(v[0] for v in blk_g) / stride)
+                gy.append(sum(v[1] for v in blk_g) / stride)
+                gz.append(sum(v[2] for v in blk_g) / stride)
+        else:
+            has_g = False
+    if len(ax) < 25:
+        return None
+    return (ax, ay, az, gx if has_g else None, gy if has_g else None, gz if has_g else None, a_rail, g_rail)
+
+
 def detect_continuous_workouts(
     samples: Iterable[V18Sample],
     r21_summaries: Iterable[R21SecondSummary] = (),
@@ -491,6 +560,9 @@ def detect_continuous_workouts(
     resting_hr: float = 62.0,
     min_duration_s: int = 120,
     max_pause_s: int = 90,
+    r21_raw_by_unix: dict[int, IMUBuffer] | None = None,
+    enable_titan_v2: bool = True,
+    titan_bundle: TitanV2Bundle | None = None,
 ) -> list[ContinuousWorkoutSession]:
     """Stateful continuous workout onset, pause/resume, transition, and end detector."""
     by_unix: dict[int, V18Sample] = {}
@@ -506,6 +578,8 @@ def detect_continuous_workouts(
     tag6_map = r22_tag6_by_unix or {}
     pos_map = {s.unix: i_s for i_s, s in enumerate(ordered)}
 
+    bundle = (titan_bundle if titan_bundle is not None else load_default_titan_v2_bundle()) if (enable_titan_v2 and r21_raw_by_unix) else None
+    hmm_filter = TitanCausalHMMFilter(sorted(_TITAN_TO_SPORT), stay_prob=0.88) if bundle is not None else None
     step_s = 15
     win_s = 30
     confirm_s = min(75, min_duration_s)
@@ -537,6 +611,66 @@ def detect_continuous_workouts(
                 latched_base = None
             use_base = latched_base if latched_base is not None else eff_base
             kind, conf, prov, mhr, macc, ocnt, scpm = _score_window(w, r21_map, tag6_map, use_base)
+
+            # TITAN V2 + Causal HMM + Stage E corroboration when raw 100Hz R21 IMU is present
+            w_cands: tuple[tuple[str, float], ...] = ()
+            w_titan_sport: str | None = None
+            w_titan_conf: float | None = None
+            if bundle is not None and hmm_filter is not None and (kind != SportKind.STATIONARY_REST or macc >= 0.045):
+                raw_win = _extract_window_raw_imu(w, r21_raw_by_unix, target_hz=25.0)
+                if raw_win is not None:
+                    ax_w, ay_w, az_w, gx_w, gy_w, gz_w, ar_cnt, gr_cnt = raw_win
+                    # Use trailing 5s (125 samples @ 25 Hz) matching TITAN V2 cardio window horizon
+                    sub = min(len(ax_w), 125)
+                    q_ok, _, _ = assess_r21_window_quality_v2(
+                        ax_w[-sub:], ay_w[-sub:], az_w[-sub:],
+                        gx_w[-sub:] if gx_w is not None else None,
+                        gy_w[-sub:] if gy_w is not None else None,
+                        gz_w[-sub:] if gz_w is not None else None,
+                        accel_rail_samples=ar_cnt, gyro_rail_samples=gr_cnt,
+                    )
+                    c_mod = bundle.cardio_6axis if gx_w is not None else bundle.cardio_accel
+                    if q_ok and c_mod is not None:
+                        fv = extract_titan_cardio_features_v2(
+                            ax_w[-sub:], ay_w[-sub:], az_w[-sub:],
+                            gx_w[-sub:] if gx_w is not None else None,
+                            gy_w[-sub:] if gy_w is not None else None,
+                            gz_w[-sub:] if gz_w is not None else None,
+                            sample_rate_hz=25.0,
+                            orientation_mode=OrientationMode.MOUNT_INVARIANT,
+                        )
+                        pred = score_titan_forest_v2(fv, c_mod)
+                        sm = hmm_filter.step({c.label: max(0.01, c.probability) for c in pred.top_candidates})
+                        ranked_sm = sorted(sm.items(), key=lambda kv: kv[1], reverse=True)
+                        w_cands = tuple((lbl, round(p, 4)) for lbl, p in ranked_sm[:3])
+                        top_s, top_sp = ranked_sm[0]
+                        mar_s = top_sp - (ranked_sm[1][1] if len(ranked_sm) > 1 else 0.0)
+                        lim_s = c_mod.limits.get(top_s)
+                        if (
+                            pred.rejected_reason != "ood_z_radius"
+                            and (lim_s is None or (top_sp >= lim_s.min_prob and mar_s >= lim_s.min_margin and pred.z_rms <= lim_s.max_z_rms))
+                        ):
+                            w_titan_sport = top_s
+                            w_titan_conf = round(top_sp, 4)
+                            mapped = _TITAN_TO_SPORT.get(top_s)
+                            if top_s == "rest" and (mhr - use_base) < 20.0:
+                                kind = SportKind.STATIONARY_REST
+                                conf = max(conf, top_sp)
+                            elif mapped == SportKind.CYCLING and kind in (SportKind.INDOOR_CYCLING, SportKind.OUTDOOR_CYCLING):
+                                conf = max(conf, top_sp)
+                            elif mapped is not None and mapped != SportKind.STATIONARY_REST:
+                                # Trust calibrated TITAN V2 cardio over heuristic strength confusion (e.g. walking/elliptical)
+                                if kind in (SportKind.STRENGTH_TRAINING, SportKind.UNKNOWN) or top_sp >= 0.72:
+                                    kind = mapped
+                                    conf = max(conf, top_sp)
+
+                    # Eliminate false daily strength_training when full IMU shows zero periodic sets & no high cardio drive
+                    if kind == SportKind.STRENGTH_TRAINING and w_titan_sport in (None, "rest"):
+                        _, rep_meta = count_reps_physics_v2(ax_w, ay_w, az_w, gx_w, gy_w, gz_w, hz=25.0)
+                        if (not rep_meta.get("is_periodic_set", False)) and (mhr - use_base) < 24.0:
+                            kind = SportKind.UNKNOWN
+                            conf = min(0.45, conf)
+
             if kind not in (SportKind.STATIONARY_REST, SportKind.UNKNOWN):
                 if latched_base is None:
                     latched_base = eff_base
@@ -547,11 +681,13 @@ def detect_continuous_workouts(
                 s1 = w[-1].step_motion_counter
                 if s0 is not None and s1 is not None and s1 >= s0:
                     steps = s1 - s0
-            windows.append((w[0].unix, w[-1].unix, kind, conf, prov, mhr, macc, steps, ocnt, scpm, use_base, seg_id, seg_floor_idx))
+            windows.append((w[0].unix, w[-1].unix, kind, conf, prov, mhr, macc, steps, ocnt, scpm, use_base, seg_id, seg_floor_idx, w_cands, w_titan_sport, w_titan_conf))
         next_idx = min(len(ordered), idx + step_s)
         scan = idx + 1
         while scan <= next_idx and scan < len(ordered):
             if ordered[scan].unix - ordered[scan - 1].unix - 1 > max_pause_s:
+                if hmm_filter is not None:
+                    hmm_filter.reset()
                 seg_floor_idx = scan
                 seg_id += 1
                 lo_b = scan
@@ -704,10 +840,43 @@ def detect_continuous_workouts(
                     brief_household = (not has_imu) and net_active_s < 270 and (mean_hr_val - base_used) < 36.0
                     excess_pause_non_imu = (not has_imu) and bridged_pause_seconds > 0.30 * max(1, ref_dur)
                     confirm_u = max(refined_start, causal_confirm_u if causal_confirm_u is not None else active[0][1])
-                    if ref_dur >= min_duration_s and active_frac >= min_frac and not low_drive_brief and not low_hr_non_locomotor and not low_strain_low_power and not low_dyn_non_step and not low_hr_low_conf_brief and not brief_household and not excess_pause_non_imu:
+                    low_strength_r21_daily = (
+                        has_imu
+                        and dom == SportKind.STRENGTH_TRAINING
+                        and (mean_hr_val - base_used) < 20.0
+                        and mean_dyn_acc < 0.145
+                        and mean_hr_val < 96.0
+                    )
+                    if (
+                        ref_dur >= min_duration_s
+                        and active_frac >= min_frac
+                        and not low_drive_brief
+                        and not low_hr_non_locomotor
+                        and not low_strain_low_power
+                        and not low_dyn_non_step
+                        and not low_hr_low_conf_brief
+                        and not brief_household
+                        and not excess_pause_non_imu
+                        and not low_strength_r21_daily
+                    ):
                         final_sport = dom
                         if dom == SportKind.STRENGTH_TRAINING and (mean_hr_val - base_used) >= 35.0 and mean_hr_val >= 140.0 and spm >= 30.0 and mean_dyn_acc >= 0.16:
                             final_sport = SportKind.MIXED_HIIT
+                        cands_list = [row[13] for row in active if len(row) > 13 and row[13]]
+                        agg_cands: dict[str, list[float]] = {}
+                        for c_row in cands_list:
+                            for lbl, pr in c_row:
+                                agg_cands.setdefault(lbl, []).append(pr)
+                        sess_cands = tuple(
+                            sorted(
+                                ((lbl, round(statistics.fmean(ps), 4)) for lbl, ps in agg_cands.items()),
+                                key=lambda item: item[1],
+                                reverse=True,
+                            )[:3]
+                        )
+                        t_sports = [row[14] for row in active if len(row) > 14 and row[14] is not None]
+                        t_confs = [row[15] for row in active if len(row) > 15 and row[15] is not None]
+                        dom_titan = max(set(t_sports), key=t_sports.count) if t_sports else None
                         sessions.append(
                             ContinuousWorkoutSession(
                                 start_unix=refined_start,
@@ -727,6 +896,9 @@ def detect_continuous_workouts(
                                 ),
                                 confirmed_unix=confirm_u,
                                 detection_latency_s=max(0, confirm_u - refined_start),
+                                top_candidates=sess_cands,
+                                titan_v2_sport=dom_titan,
+                                titan_v2_confidence=(round(statistics.fmean(t_confs), 4) if t_confs else None),
                             )
                         )
                         last_emitted_end = refined_end

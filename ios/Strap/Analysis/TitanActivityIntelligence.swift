@@ -117,6 +117,20 @@ struct TitanPrototypeBundle {
     let limits: [String: TitanClassLimits]
 }
 
+struct TitanCandidate: Codable, Equatable {
+    let label: String
+    let probability: Double
+    let score: Double
+    let zRms: Double
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case probability
+        case score
+        case zRms = "z_rms"
+    }
+}
+
 struct TitanPrediction: Equatable {
     let acceptedLabel: String?
     let topLabel: String
@@ -125,6 +139,122 @@ struct TitanPrediction: Equatable {
     let probability: Double
     let zRms: Double
     let rejectedReason: String?
+    var topCandidates: [TitanCandidate] = []
+}
+
+struct TitanForestLimits: Codable, Equatable {
+    let minProb: Double
+    let minMargin: Double
+    let maxZRms: Double
+    let nCal: Int
+
+    enum CodingKeys: String, CodingKey {
+        case minProb = "min_prob"
+        case minMargin = "min_margin"
+        case maxZRms = "max_z_rms"
+        case nCal = "n_cal"
+    }
+}
+
+struct TitanForestModel: Codable {
+    let name: String
+    let version: String
+    let featureDim: Int
+    let hasGyro: Bool
+    let classes: [String]
+    let trees: [[[Double]]]
+    let classMeans: [String: [Double]]
+    let classInvStds: [String: [Double]]
+    let limits: [String: TitanForestLimits]
+
+    enum CodingKeys: String, CodingKey {
+        case name, version, classes, trees, limits
+        case featureDim = "feature_dim"
+        case hasGyro = "has_gyro"
+        case classMeans = "class_means"
+        case classInvStds = "class_inv_stds"
+    }
+}
+
+struct TitanV2Bundle: Codable {
+    let version: String
+    let sha256Manifest: [String: String]
+    let cardio6Axis: TitanForestModel?
+    let cardioAccel: TitanForestModel?
+    let gym6Axis: TitanForestModel?
+    let gymAccel: TitanForestModel?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case sha256Manifest = "sha256_manifest"
+        case cardio6Axis = "cardio_6axis"
+        case cardioAccel = "cardio_accel"
+        case gym6Axis = "gym_6axis"
+        case gymAccel = "gym_accel"
+    }
+}
+
+struct TitanRepCountResult: Equatable {
+    let count: Int
+    let channel: String
+    let acf: Double
+    let periodS: Double
+    let ibiCV: Double
+    let dynRMS: Double
+    let angROMDeg: Double
+    let repTimes: [Double]
+    let isPeriodicSet: Bool
+}
+
+final class TitanCausalHMMFilter {
+    let states: [String]
+    private let logStay: Double
+    private let logSwitch: Double
+    private var logPost: [Double]
+
+    init(states: [String], stayProb: Double = 0.88) {
+        self.states = states
+        let n = max(1, states.count)
+        let off = n > 1 ? (1.0 - stayProb) / Double(n - 1) : 0.0
+        self.logStay = log(max(1e-6, stayProb))
+        self.logSwitch = n > 1 ? log(max(1e-6, off)) : -30.0
+        self.logPost = [Double](repeating: -log(Double(n)), count: n)
+    }
+
+    func reset() {
+        let n = max(1, states.count)
+        logPost = [Double](repeating: -log(Double(n)), count: n)
+    }
+
+    func step(_ probsByState: [String: Double]) -> [String: Double] {
+        let n = states.count
+        guard n > 0 else { return [:] }
+        var newLog = [Double](repeating: 0.0, count: n)
+        for j in 0..<n {
+            var m = -Double.infinity
+            var cands = [Double](repeating: 0.0, count: n)
+            for i in 0..<n {
+                let v = logPost[i] + (i == j ? logStay : logSwitch)
+                cands[i] = v
+                if v > m { m = v }
+            }
+            var sumExp = 0.0
+            for c in cands { sumExp += exp(c - m) }
+            let logPred = m + log(sumExp)
+            let obs = max(1e-6, probsByState[states[j]] ?? 1e-6)
+            newLog[j] = logPred + log(obs)
+        }
+        let mx = newLog.max() ?? 0.0
+        var exps = newLog.map { exp($0 - mx) }
+        let s = max(1e-12, exps.reduce(0.0, +))
+        for i in 0..<n {
+            exps[i] /= s
+            logPost[i] = log(max(1e-12, exps[i]))
+        }
+        var out: [String: Double] = [:]
+        for i in 0..<n { out[states[i]] = exps[i] }
+        return out
+    }
 }
 
 /// STRAP TITAN Next-Generation Local Activity Intelligence (Shadow / Research).
@@ -492,7 +622,8 @@ enum TitanActivityIntelligence {
             let e = c.reduce(0.0) { $0 + $1 * $1 }
             var out = [Double]()
             for s in [0.3, 0.5, 0.8, 1.2, 2.0] {
-                let lag = Int((s * sampleRateHz).rounded())
+                // Match Python round() for half-sample autocorrelation lags.
+                let lag = Int((s * sampleRateHz).rounded(.toNearestOrEven))
                 if n > lag && lag > 0 && e > 1e-9 {
                     var num = 0.0
                     for i in lag..<n { num += c[i] * c[i - lag] }
@@ -759,7 +890,15 @@ enum TitanActivityIntelligence {
             margin: margin,
             probability: prob,
             zRms: topZ,
-            rejectedReason: reason
+            rejectedReason: reason,
+            topCandidates: scored.prefix(3).enumerated().map { idx, item in
+                TitanCandidate(
+                    label: item.0,
+                    probability: exps[idx] / max(1e-12, exps.reduce(0.0, +)),
+                    score: item.1,
+                    zRms: item.2
+                )
+            }
         )
     }
 
@@ -981,5 +1120,672 @@ final class TitanMultisportStateMachine {
         closeCurrent()
         if !completed.isEmpty { state = .endedWorkout }
         return completed
+    }
+}
+
+// MARK: - TITAN V2 Parity Extension (Pure Swift, Zero External Dependencies)
+
+extension TitanActivityIntelligence {
+    private static func pyRoundInt(_ x: Double) -> Int {
+        Int(x.rounded(.toNearestOrEven))
+    }
+
+    private static func medianSorted(_ sortedVals: [Double]) -> Double {
+        let m = sortedVals.count
+        guard m > 0 else { return 0.0 }
+        if m % 2 == 1 { return sortedVals[m / 2] }
+        return 0.5 * (sortedVals[m / 2 - 1] + sortedVals[m / 2])
+    }
+
+    private static func quantileSorted(_ sortedVals: [Double], _ q: Double) -> Double {
+        let n = sortedVals.count
+        guard n > 0 else { return 0.0 }
+        let pos = max(0.0, min(1.0, q)) * Double(n - 1)
+        let lo = Int(floor(pos))
+        let hi = min(n - 1, lo + 1)
+        let frac = pos - Double(lo)
+        return sortedVals[lo] * (1.0 - frac) + sortedVals[hi] * frac
+    }
+
+    private static func smoothBoxcar(_ sig: [Double], hz: Double, winS: Double) -> [Double] {
+        let n = sig.count
+        guard n > 0 else { return [] }
+        let w = max(3, pyRoundInt(winS * hz) | 1)
+        let pad = w / 2
+        var padded = [Double]()
+        padded.reserveCapacity(n + 2 * pad)
+        for _ in 0..<pad { padded.append(sig[0]) }
+        padded.append(contentsOf: sig)
+        for _ in 0..<pad { padded.append(sig[n - 1]) }
+        var pref = [Double](repeating: 0.0, count: padded.count + 1)
+        for i in 0..<padded.count { pref[i + 1] = pref[i] + padded[i] }
+        let invW = 1.0 / Double(w)
+        var out = [Double](repeating: 0.0, count: n)
+        for i in 0..<n { out[i] = (pref[i + w] - pref[i]) * invW }
+        return out
+    }
+
+    private static func acfPeakPeriod(_ sig: [Double], hz: Double, minS: Double = 0.8, maxS: Double = 4.2) -> (Double, Double) {
+        let n = sig.count
+        guard n >= 12, hz > 0.0 else { return (0.0, 0.0) }
+        let mu = mean(sig)
+        let c = sig.map { $0 - mu }
+        var e = 0.0
+        for v in c { e += v * v }
+        guard e > 1e-9 else { return (0.0, 0.0) }
+        let lo = max(3, pyRoundInt(minS * hz))
+        let hi = min(n - 3, pyRoundInt(maxS * hz))
+        guard hi > lo else { return (0.0, 0.0) }
+        let step = max(1, pyRoundInt(hz / 25.0))
+        var bestR = 0.0
+        var bestLag = lo
+        var lag = lo
+        while lag <= hi {
+            var num = 0.0
+            for i in lag..<n { num += c[i] * c[i - lag] }
+            let r = num / e
+            if r > bestR {
+                bestR = r
+                bestLag = lag
+            }
+            lag += step
+        }
+        return (bestR, Double(bestLag) / hz)
+    }
+
+    private static func dftSpectralSummary(
+        _ sig: [Double],
+        hz: Double,
+        fMin: Double = 0.2,
+        fMax: Double = 6.0
+    ) -> (domF: Double, ent: Double, pRow: Double, pCyc: Double, purity: Double) {
+        let n = sig.count
+        guard n >= 10, hz > 0.0 else { return (0.0, 1.0, 0.0, 0.0, 0.0) }
+        let stride = max(1, Int(hz / 16.0))
+        var s: [Double] = []
+        let effHz: Double
+        if stride > 1 {
+            s.reserveCapacity((n + stride - 1) / stride)
+            var i = 0
+            while i < n {
+                s.append(mean(Array(sig[i..<min(n, i + stride)])))
+                i += stride
+            }
+            effHz = hz / Double(stride)
+        } else {
+            s = sig
+            effHz = hz
+        }
+        let m = s.count
+        guard m >= 8 else { return (0.0, 1.0, 0.0, 0.0, 0.0) }
+        let mu = mean(s)
+        let c = s.map { $0 - mu }
+        let kLo = max(1, Int(ceil(fMin * Double(m) / effHz)))
+        let kHi = min(m / 2, Int(floor(min(fMax, effHz * 0.45) * Double(m) / effHz)))
+        guard kHi >= kLo else { return (0.0, 1.0, 0.0, 0.0, 0.0) }
+
+        var freqs: [Double] = []
+        var powers: [Double] = []
+        let twoPiOverM = 2.0 * Double.pi / Double(m)
+        for k in kLo...kHi {
+            var re = 0.0
+            var im = 0.0
+            let w = twoPiOverM * Double(k)
+            for i in 0..<m {
+                let ang = w * Double(i)
+                re += c[i] * cos(ang)
+                im -= c[i] * sin(ang)
+            }
+            freqs.append(Double(k) * effHz / Double(m))
+            powers.append(re * re + im * im)
+        }
+        let tot = powers.reduce(0.0, +)
+        guard tot > 1e-12 else { return (0.0, 1.0, 0.0, 0.0, 0.0) }
+        var bestI = 0
+        for idx in 1..<powers.count where powers[idx] > powers[bestI] { bestI = idx }
+        let domF = freqs[bestI]
+        var entSum = 0.0
+        for p in powers {
+            let pn = p / tot
+            entSum += pn * log(pn + 1e-12)
+        }
+        let ent = -entSum / log(Double(max(2, powers.count)))
+        var pRowSum = 0.0
+        var pCycSum = 0.0
+        for (f, p) in zip(freqs, powers) {
+            if f >= 0.25 && f <= 0.75 { pRowSum += p }
+            if f >= 0.80 && f <= 1.80 { pCycSum += p }
+        }
+        return (domF, ent, pRowSum / tot, pCycSum / tot, powers[bestI] / tot)
+    }
+
+    private static func dominantPerpAxis(
+        dx: [Double], dy: [Double], dz: [Double],
+        eg: (Double, Double, Double)
+    ) -> (aPar: [Double], aH1: [Double], linearity: Double) {
+        let m = dx.count
+        var aPar = [Double](repeating: 0.0, count: m)
+        var px = [Double](repeating: 0.0, count: m)
+        var py = [Double](repeating: 0.0, count: m)
+        var pz = [Double](repeating: 0.0, count: m)
+        var totHAcc = 0.0
+        for i in 0..<m {
+            let ap = dx[i] * eg.0 + dy[i] * eg.1 + dz[i] * eg.2
+            aPar[i] = ap
+            px[i] = dx[i] - ap * eg.0
+            py[i] = dy[i] - ap * eg.1
+            pz[i] = dz[i] - ap * eg.2
+            totHAcc += px[i] * px[i] + py[i] * py[i] + pz[i] * pz[i]
+        }
+        let (eh1, lam1) = dominantPCAAxis(dx: px, dy: py, dz: pz)
+        let totH = max(1e-8, totHAcc / Double(max(1, m)))
+        let lin = min(1.0, lam1 / totH)
+        let aH1 = (0..<m).map { i -> Double in
+            let x = px[i] * eh1.0
+            let y = py[i] * eh1.1
+            let z = pz[i] * eh1.2
+            return x + y + z
+        }
+        return (aPar, aH1, lin)
+    }
+
+    static func extractCardioFeaturesV2(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 25.0,
+        orientationMode: TitanOrientationMode = .mountInvariant
+    ) -> TitanFeatureVector {
+        let v1 = extractCardioFeatures(ax: ax, ay: ay, az: az, gxDps: gxDPS, gyDps: gyDPS, gzDps: gzDPS, sampleRateHz: sampleRateHz)
+        let n = min(ax.count, min(ay.count, az.count))
+        let hasG = v1.hasGyro
+        if n < 12 || sampleRateHz <= 0.0 {
+            let pad = [Double](repeating: 0.0, count: hasG ? 18 : 9)
+            return TitanFeatureVector(features: v1.features + pad, postureEg: v1.postureEg, hasGyro: hasG, orientationMode: orientationMode)
+        }
+        let axS = Array(ax.prefix(n)), ayS = Array(ay.prefix(n)), azS = Array(az.prefix(n))
+        let mx = mean(axS), my = mean(ayS), mz = mean(azS)
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+        let dx = axS.map { $0 - mx }, dy = ayS.map { $0 - my }, dz = azS.map { $0 - mz }
+        let (aPar, _, hLin) = dominantPerpAxis(dx: dx, dy: dy, dz: dz, eg: eg)
+
+        let win = max(3, pyRoundInt(0.8 * sampleRateHz))
+        let bx = smoothBoxcar(axS, hz: sampleRateHz, winS: 0.8)
+        let by = smoothBoxcar(ayS, hz: sampleRateHz, winS: 0.8)
+        let bz = smoothBoxcar(azS, hz: sampleRateHz, winS: 0.8)
+        let half = win / 2
+        let loB = min(half, n - 1)
+        let hiB = max(loB + 1, n - half)
+        var cosT: [Double] = []
+        cosT.reserveCapacity(hiB - loB)
+        for i in loB..<hiB {
+            let bm = max(1e-6, (bx[i] * bx[i] + by[i] * by[i] + bz[i] * bz[i]).squareRoot())
+            cosT.append(max(-1.0, min(1.0, (bx[i] * eg.0 + by[i] * eg.1 + bz[i] * eg.2) / bm)))
+        }
+        cosT.sort()
+        let tiltDeg = (acos(quantileSorted(cosT, 0.05)) - acos(quantileSorted(cosT, 0.95))) * 180.0 / Double.pi
+
+        let apS = aPar.sorted()
+        let p95 = quantileSorted(apS, 0.95), p05 = quantileSorted(apS, 0.05)
+        let aAsym = (p95 - abs(p05)) / max(1e-4, p95 + abs(p05))
+        let apVar = max(1e-8, mean(aPar.map { $0 * $0 }))
+        let aKurt = min(12.0, mean(aPar.map { pow($0, 4) }) / (apVar * apVar) - 3.0)
+        var qCnt = 0
+        for i in 0..<n where (dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i]).squareRoot() < 0.04 { qCnt += 1 }
+        let quietFrac = Double(qCnt) / Double(n)
+        let (domF, specEnt, pRow, pCyc, _) = dftSpectralSummary(aPar, hz: sampleRateHz, fMin: 0.2, fMax: 6.0)
+        let extraA = [tiltDeg / 180.0, hLin, aAsym, aKurt, quietFrac, domF, specEnt, pRow, pCyc]
+
+        guard hasG, let gx = gxDPS, let gy = gyDPS, let gz = gzDPS else {
+            return TitanFeatureVector(features: v1.features + extraA, postureEg: eg, hasGyro: false, orientationMode: orientationMode)
+        }
+        let gxS = Array(gx.prefix(n)), gyS = Array(gy.prefix(n)), gzS = Array(gz.prefix(n))
+        let gPar = (0..<n).map { gxS[$0] * eg.0 + gyS[$0] * eg.1 + gzS[$0] * eg.2 }
+        let gpRms = mean(gPar.map { $0 * $0 }).squareRoot()
+        let gPerpMag = (0..<n).map { i -> Double in
+            let px = gxS[i] - gPar[i] * eg.0
+            let py = gyS[i] - gPar[i] * eg.1
+            let pz = gzS[i] - gPar[i] * eg.2
+            return (px * px + py * py + pz * pz).squareRoot()
+        }
+        let gPerpRms = mean(gPerpMag.map { $0 * $0 }).squareRoot()
+        let gTotRms = max(1e-3, (gpRms * gpRms + gPerpRms * gPerpRms).squareRoot())
+        let (vg1, _) = dominantPCAAxis(dx: gxS, dy: gyS, dz: gzS)
+        let (va1, _) = dominantPCAAxis(dx: dx, dy: dy, dz: dz)
+        let vgGrav = abs(vg1.0 * eg.0 + vg1.1 * eg.1 + vg1.2 * eg.2)
+        let vgVa = abs(vg1.0 * va1.0 + vg1.1 * va1.1 + vg1.2 * va1.2)
+
+        let gpS = gPar.sorted()
+        let gp95 = quantileSorted(gpS, 0.95), gp05 = quantileSorted(gpS, 0.05)
+        let gAsym = (gp95 - abs(gp05)) / max(1.0, gp95 + abs(gp05))
+        let (gDomF, _, gLowRatio, _, _) = dftSpectralSummary(gPerpMag, hz: sampleRateHz, fMin: 0.2, fMax: 6.0)
+        let aDynRms = max(0.03, mean((0..<n).map { dx[$0] * dx[$0] + dy[$0] * dy[$0] + dz[$0] * dz[$0] }).squareRoot())
+        let gARatio = min(10.0, gTotRms / (100.0 * aDynRms))
+
+        let blk = max(1, pyRoundInt(sampleRateHz))
+        let nb = n / blk
+        var gCv = 0.0
+        if nb >= 3 {
+            var g1s: [Double] = []
+            g1s.reserveCapacity(nb)
+            for b in 0..<nb {
+                var acc = 0.0
+                for j in 0..<blk {
+                    let idx = b * blk + j
+                    acc += gxS[idx] * gxS[idx] + gyS[idx] * gyS[idx] + gzS[idx] * gzS[idx]
+                }
+                g1s.append((acc / Double(blk)).squareRoot())
+            }
+            let mg1 = mean(g1s)
+            gCv = pvariance(g1s).squareRoot() / max(1.0, mg1)
+        }
+        let extraG = [gpRms / gTotRms, gPerpRms / gTotRms, vgGrav, vgVa, gAsym, gDomF, gLowRatio, gARatio, gCv]
+        return TitanFeatureVector(features: v1.features + extraA + extraG, postureEg: eg, hasGyro: true, orientationMode: orientationMode)
+    }
+
+    static func extractGymFeaturesV2(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0,
+        orientationMode: TitanOrientationMode = .wristStandard
+    ) -> TitanFeatureVector {
+        let v1 = extractGymFeatures(ax: ax, ay: ay, az: az, gxDps: gxDPS, gyDps: gyDPS, gzDps: gzDPS, sampleRateHz: sampleRateHz, orientationMode: orientationMode)
+        let n = min(ax.count, min(ay.count, az.count))
+        let hasG = v1.hasGyro
+        if n < 12 || sampleRateHz <= 0.0 {
+            return TitanFeatureVector(features: v1.features + [Double](repeating: 0.0, count: hasG ? 18 : 8), postureEg: v1.postureEg, hasGyro: hasG, orientationMode: orientationMode)
+        }
+        let trim = n >= 120 ? Int(0.10 * Double(n)) : 0
+        let s0 = trim, s1 = n - trim
+        let m = max(1, s1 - s0)
+        if m < 10 {
+            return TitanFeatureVector(features: v1.features + [Double](repeating: 0.0, count: hasG ? 18 : 8), postureEg: v1.postureEg, hasGyro: hasG, orientationMode: orientationMode)
+        }
+        let axc = Array(ax[s0..<s1]), ayc = Array(ay[s0..<s1]), azc = Array(az[s0..<s1])
+        let mx = mean(axc), my = mean(ayc), mz = mean(azc)
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+        let dx = axc.map { $0 - mx }, dy = ayc.map { $0 - my }, dz = azc.map { $0 - mz }
+        let (aPar, aH1, hLin) = dominantPerpAxis(dx: dx, dy: dy, dz: dz, eg: eg)
+        let vParRms = max(1e-6, mean(aPar.map { $0 * $0 }).squareRoot())
+        let h1Rms = mean(aH1.map { $0 * $0 }).squareRoot()
+        let vhRatio = min(4.0, vParRms / max(1e-4, h1Rms))
+        let (acfPar, fPar) = acfPeakPeriod(aPar, hz: sampleRateHz, minS: 0.7, maxS: 4.2)
+        let (acfH1, fH1) = acfPeakPeriod(aH1, hz: sampleRateHz, minS: 0.7, maxS: 4.2)
+        let signedEgZ = orientationMode == .mountInvariant ? abs(eg.2) : eg.2
+        let aParSkew = max(-4.0, min(4.0, mean(aPar.map { $0 * $0 * $0 }) / max(1e-8, pow(vParRms, 3))))
+        let extraA = [hLin, vhRatio, acfPar, fPar, acfH1, fH1, signedEgZ, aParSkew]
+
+        guard hasG, let gx = gxDPS, let gy = gyDPS, let gz = gzDPS else {
+            return TitanFeatureVector(features: v1.features + extraA, postureEg: eg, hasGyro: false, orientationMode: orientationMode)
+        }
+        let gxc = Array(gx[s0..<s1]), gyc = Array(gy[s0..<s1]), gzc = Array(gz[s0..<s1])
+        let px = (0..<m).map { dx[$0] - aPar[$0] * eg.0 }
+        let py = (0..<m).map { dy[$0] - aPar[$0] * eg.1 }
+        let pz = (0..<m).map { dz[$0] - aPar[$0] * eg.2 }
+        let (eh1, _) = dominantPCAAxis(dx: px, dy: py, dz: pz)
+        let eh2 = (
+            eg.1 * eh1.2 - eg.2 * eh1.1,
+            eg.2 * eh1.0 - eg.0 * eh1.2,
+            eg.0 * eh1.1 - eg.1 * eh1.0
+        )
+        let gPar = (0..<m).map { gxc[$0] * eg.0 + gyc[$0] * eg.1 + gzc[$0] * eg.2 }
+        let gH1 = (0..<m).map { i -> Double in
+            let x = gxc[i] * eh1.0
+            let y = gyc[i] * eh1.1
+            let z = gzc[i] * eh1.2
+            return x + y + z
+        }
+        let gH2 = (0..<m).map { i -> Double in
+            let x = gxc[i] * eh2.0
+            let y = gyc[i] * eh2.1
+            let z = gzc[i] * eh2.2
+            return x + y + z
+        }
+        let gTot = max(1e-2, mean((0..<m).map { gxc[$0] * gxc[$0] + gyc[$0] * gyc[$0] + gzc[$0] * gzc[$0] }).squareRoot())
+        let gParFrac = mean(gPar.map { $0 * $0 }).squareRoot() / gTot
+        let gH1Frac = mean(gH1.map { $0 * $0 }).squareRoot() / gTot
+        let gH2Frac = mean(gH2.map { $0 * $0 }).squareRoot() / gTot
+
+        let (vg1, lamG) = dominantPCAAxis(dx: gxc, dy: gyc, dz: gzc)
+        let gDom = (0..<m).map { i -> Double in
+            let x = gxc[i] * vg1.0
+            let y = gyc[i] * vg1.1
+            let z = gzc[i] * vg1.2
+            return x + y + z
+        }
+        let (acfG, fG) = acfPeakPeriod(gDom, hz: sampleRateHz, minS: 0.7, maxS: 4.2)
+        let gLin = min(1.0, lamG / (gTot * gTot))
+
+        let rho = exp(-1.0 / (1.8 * sampleRateHz))
+        let dt = 1.0 / sampleRateHz
+        var val = 0.0
+        var ang: [Double] = []
+        ang.reserveCapacity(m)
+        for gd in gDom {
+            val = rho * val + gd * dt
+            ang.append(val)
+        }
+        let angS = ang.sorted()
+        let angRom = (quantileSorted(angS, 0.95) - quantileSorted(angS, 0.05)) / 180.0
+        let crossMean = mean((0..<m).map { i -> Double in
+            let pxG = gxc[i] - gPar[i] * eg.0
+            let pyG = gyc[i] - gPar[i] * eg.1
+            let pzG = gzc[i] - gPar[i] * eg.2
+            return abs(aPar[i]) * (pxG * pxG + pyG * pyG + pzG * pzG).squareRoot()
+        })
+        let aGCross = crossMean / (max(1e-4, vParRms) * gTot)
+        let gdS = gDom.sorted()
+        let gp95 = quantileSorted(gdS, 0.95), gp05 = quantileSorted(gdS, 0.05)
+        let gAsym = (gp95 - abs(gp05)) / max(1.0, gp95 + abs(gp05))
+        let (_, _, _, _, gPurity) = dftSpectralSummary(gDom, hz: sampleRateHz, fMin: 0.2, fMax: 5.0)
+
+        let extraG = [gParFrac, gH1Frac, gH2Frac, acfG, fG, gLin, min(2.0, angRom), min(2.0, aGCross), gAsym, gPurity]
+        return TitanFeatureVector(features: v1.features + extraA + extraG, postureEg: eg, hasGyro: true, orientationMode: orientationMode)
+    }
+
+    private static func mahalanobisZRms(_ features: [Double], _ meanVec: [Double], _ invStd: [Double]) -> Double {
+        let d = features.count
+        guard d > 0, meanVec.count == d, invStd.count == d else { return 0.0 }
+        var acc = 0.0
+        for i in 0..<d {
+            let z = min(6.0, abs(features[i] - meanVec[i]) * invStd[i])
+            acc += z * z
+        }
+        return (acc / Double(d)).squareRoot()
+    }
+
+    static func scoreForestV2(
+        sample: TitanFeatureVector,
+        model: TitanForestModel,
+        personalizationBias: [String: Double]? = nil,
+        useCalibratedLimits: Bool = true
+    ) -> TitanPrediction {
+        guard !model.trees.isEmpty, !model.classes.isEmpty else {
+            return TitanPrediction(acceptedLabel: nil, topLabel: "unknown", score: 0.0, margin: 0.0, probability: 0.0, zRms: 0.0, rejectedReason: "empty_model")
+        }
+        guard sample.features.count == model.featureDim else {
+            return TitanPrediction(acceptedLabel: nil, topLabel: "unknown", score: 0.0, margin: 0.0, probability: 0.0, zRms: 0.0, rejectedReason: "feature_schema_mismatch")
+        }
+        if sample.features.contains(where: { !$0.isFinite }) {
+            return TitanPrediction(acceptedLabel: nil, topLabel: "unknown", score: 0.0, margin: 0.0, probability: 0.0, zRms: 0.0, rejectedReason: "non_finite_features")
+        }
+
+        let nc = model.classes.count
+        var sums = [Double](repeating: 0.0, count: nc)
+        let invNt = 1.0 / Double(model.trees.count)
+        let feats = sample.features
+        for tree in model.trees {
+            var idx = 0
+            while true {
+                let node = tree[idx]
+                if node.count == nc {
+                    for cI in 0..<nc { sums[cI] += node[cI] * 0.001 }
+                    break
+                }
+                let fIdx = Int(node[0])
+                idx = feats[fIdx] <= node[1] ? Int(node[2]) : Int(node[3])
+            }
+        }
+        var probs = sums.map { $0 * invNt }
+        if let bias = personalizationBias {
+            var nudged = [Double](repeating: 0.0, count: nc)
+            for i in 0..<nc {
+                let d = max(-0.08, min(0.10, bias[model.classes[i]] ?? 0.0))
+                nudged[i] = max(0.0, probs[i] + d)
+            }
+            let pt = nudged.reduce(0.0, +)
+            if pt > 1e-9 { probs = nudged.map { $0 / pt } }
+        }
+
+        var zByCls: [String: Double] = [:]
+        for clsI in model.classes {
+            if let mu = model.classMeans[clsI], let istd = model.classInvStds[clsI] {
+                zByCls[clsI] = mahalanobisZRms(feats, mu, istd)
+            }
+        }
+        let ranked = (0..<nc)
+            .map { i in (model.classes[i], probs[i], zByCls[model.classes[i]] ?? 0.0) }
+            .sorted { $0.1 > $1.1 }
+        let (topCls, topP, topZ) = ranked[0]
+        let secondP = ranked.count > 1 ? ranked[1].1 : 0.0
+        let margin = topP - secondP
+        let lim = useCalibratedLimits ? model.limits[topCls] : nil
+        var reason: String? = nil
+        if let lim {
+            if topP < lim.minProb { reason = "low_probability" }
+            else if margin < lim.minMargin { reason = "low_margin" }
+            else if topZ > lim.maxZRms { reason = "ood_z_radius" }
+        }
+        return TitanPrediction(
+            acceptedLabel: reason == nil ? topCls : nil,
+            topLabel: topCls,
+            score: topP,
+            margin: margin,
+            probability: topP,
+            zRms: topZ,
+            rejectedReason: reason,
+            topCandidates: ranked.prefix(3).map { TitanCandidate(label: $0.0, probability: $0.1, score: $0.1, zRms: $0.2) }
+        )
+    }
+
+    static func assessR21WindowQualityV2(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        accelRailSamples: Int = 0,
+        gyroRailSamples: Int = 0
+    ) -> (ok: Bool, reason: String?, dynRMS: Double) {
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 12 else { return (false, "insufficient_samples", 0.0) }
+        for i in 0..<n where !ax[i].isFinite || !ay[i].isFinite || !az[i].isFinite {
+            return (false, "non_finite_accel", 0.0)
+        }
+        if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS, min(gx.count, min(gy.count, gz.count)) >= n {
+            for i in 0..<n where !gx[i].isFinite || !gy[i].isFinite || !gz[i].isFinite {
+                return (false, "non_finite_gyro", 0.0)
+            }
+        }
+        if Double(accelRailSamples) / Double(n) > 0.02 || Double(gyroRailSamples) / Double(n) > 0.02 {
+            return (false, "sensor_rail_saturated", 0.0)
+        }
+        let axS = Array(ax.prefix(n)), ayS = Array(ay.prefix(n)), azS = Array(az.prefix(n))
+        let mx = mean(axS), my = mean(ayS), mz = mean(azS)
+        let gm = (mx * mx + my * my + mz * mz).squareRoot()
+        guard (0.55...1.45).contains(gm) else { return (false, "gravity_implausible", 0.0) }
+        let dynRMS = mean((0..<n).map { (axS[$0] - mx) * (axS[$0] - mx) + (ayS[$0] - my) * (ayS[$0] - my) + (azS[$0] - mz) * (azS[$0] - mz) }).squareRoot()
+        return (true, nil, dynRMS)
+    }
+
+    private static func findPeaks1D(_ sig: [Double], minDist: Int, minProm: Double) -> [(Int, Double)] {
+        let n = sig.count
+        guard n >= 3 else { return [] }
+        var rawIdx: [Int] = []
+        for i in 1..<(n - 1) where sig[i] >= sig[i - 1] && sig[i] > sig[i + 1] { rawIdx.append(i) }
+        guard !rawIdx.isEmpty else { return [] }
+        var promOK: [(Int, Double)] = []
+        for p in rawIdx {
+            let pk = sig[p]
+            var leftMin = pk
+            if p > 0 {
+                for j in stride(from: p - 1, through: 0, by: -1) {
+                    if sig[j] < leftMin { leftMin = sig[j] }
+                    if sig[j] > pk { break }
+                }
+            }
+            var rightMin = pk
+            if p + 1 < n {
+                for j in (p + 1)..<n {
+                    if sig[j] < rightMin { rightMin = sig[j] }
+                    if sig[j] > pk { break }
+                }
+            }
+            let prom = pk - max(leftMin, rightMin)
+            if prom >= minProm { promOK.append((p, prom)) }
+        }
+        var selected: [(Int, Double)] = []
+        for (idx, prom) in promOK.sorted(by: { sig[$0.0] > sig[$1.0] }) {
+            if selected.allSatisfy({ abs(idx - $0.0) >= minDist }) {
+                selected.append((idx, prom))
+            }
+        }
+        selected.sort { $0.0 < $1.0 }
+        return selected
+    }
+
+    static func countRepsPhysicsV2(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        hz: Double = 50.0,
+        exerciseHint: String? = nil
+    ) -> TitanRepCountResult {
+        var n = min(ax.count, min(ay.count, az.count))
+        var effHz = hz
+        guard effHz > 0.0, n >= Int(1.5 * effHz) else {
+            return TitanRepCountResult(count: 0, channel: "none", acf: 0.0, periodS: 0.0, ibiCV: 1.0, dynRMS: 0.0, angROMDeg: 0.0, repTimes: [], isPeriodicSet: false)
+        }
+        var axS = Array(ax.prefix(n)), ayS = Array(ay.prefix(n)), azS = Array(az.prefix(n))
+        var gxS = (gxDPS != nil && gyDPS != nil && gzDPS != nil && min(gxDPS!.count, min(gyDPS!.count, gzDPS!.count)) >= n) ? Array(gxDPS!.prefix(n)) : nil
+        var gyS = gxS != nil ? Array(gyDPS!.prefix(n)) : nil
+        var gzS = gxS != nil ? Array(gzDPS!.prefix(n)) : nil
+
+        if effHz > 60.0 {
+            let step = max(2, pyRoundInt(effHz / 50.0))
+            let mDec = n / step
+            if mDec >= Int(1.5 * (effHz / Double(step))) {
+                axS = (0..<mDec).map { mean(Array(axS[($0 * step)..<(($0 + 1) * step)])) }
+                ayS = (0..<mDec).map { mean(Array(ayS[($0 * step)..<(($0 + 1) * step)])) }
+                azS = (0..<mDec).map { mean(Array(azS[($0 * step)..<(($0 + 1) * step)])) }
+                if let gxv = gxS, let gyv = gyS, let gzv = gzS {
+                    gxS = (0..<mDec).map { mean(Array(gxv[($0 * step)..<(($0 + 1) * step)])) }
+                    gyS = (0..<mDec).map { mean(Array(gyv[($0 * step)..<(($0 + 1) * step)])) }
+                    gzS = (0..<mDec).map { mean(Array(gzv[($0 * step)..<(($0 + 1) * step)])) }
+                }
+                n = mDec
+                effHz = effHz / Double(step)
+            }
+        }
+
+        let mx = mean(axS), my = mean(ayS), mz = mean(azS)
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+        let dx = axS.map { $0 - mx }, dy = ayS.map { $0 - my }, dz = azS.map { $0 - mz }
+        let dynRMS = mean((0..<n).map { dx[$0] * dx[$0] + dy[$0] * dy[$0] + dz[$0] * dz[$0] }).squareRoot()
+        let aPar = (0..<n).map { dx[$0] * eg.0 + dy[$0] * eg.1 + dz[$0] * eg.2 }
+
+        let rhoV = exp(-1.0 / (0.85 * effHz))
+        let dt = 1.0 / effHz
+        var vp = 0.0
+        var vParRaw: [Double] = []
+        vParRaw.reserveCapacity(n)
+        for ap in aPar {
+            vp = rhoV * vp + ap * dt
+            vParRaw.append(vp)
+        }
+        let vDrift = smoothBoxcar(vParRaw, hz: effHz, winS: 4.5)
+        let vPar = (0..<n).map { vParRaw[$0] - vDrift[$0] }
+
+        let varsA = [mean(dx.map { $0 * $0 }), mean(dy.map { $0 * $0 }), mean(dz.map { $0 * $0 })]
+        let domAxisIdx = varsA.enumerated().max(by: { $0.1 < $1.1 })?.offset ?? 0
+        let domSeq = domAxisIdx == 0 ? axS : (domAxisIdx == 1 ? ayS : azS)
+
+        var candidates: [String: ([Double], Double)] = [
+            "a_par": (smoothBoxcar(aPar, hz: effHz, winS: 0.22), 0.06),
+            "v_par": (smoothBoxcar(vPar, hz: effHz, winS: 0.22), 0.012),
+            "a_dom": (smoothBoxcar(domSeq, hz: effHz, winS: 0.24), 0.06),
+        ]
+        var angRom = 0.0
+        if let gxv = gxS, let gyv = gyS, let gzv = gzS {
+            let (vg1, _) = dominantPCAAxis(dx: gxv, dy: gyv, dz: gzv)
+            let gDom = (0..<n).map { gxv[$0] * vg1.0 + gyv[$0] * vg1.1 + gzv[$0] * vg1.2 }
+            let rhoG = exp(-1.0 / (2.0 * effHz))
+            var th = 0.0
+            var thRaw: [Double] = []
+            thRaw.reserveCapacity(n)
+            for gd in gDom {
+                th = rhoG * th + gd * dt
+                thRaw.append(th)
+            }
+            let thDrift = smoothBoxcar(thRaw, hz: effHz, winS: 5.0)
+            let thetaS = smoothBoxcar((0..<n).map { thRaw[$0] - thDrift[$0] }, hz: effHz, winS: 0.20)
+            let thSorted = thetaS.sorted()
+            angRom = quantileSorted(thSorted, 0.95) - quantileSorted(thSorted, 0.05)
+            candidates["theta_g"] = (thetaS, 10.0)
+        }
+
+        var bestName = "v_par"
+        var bestScore = -1e9
+        var bestACF = 0.0
+        var bestPeriod = 2.0
+        let hint = (exerciseHint ?? "").lowercased()
+        for (cname, pair) in candidates {
+            let (sig, minRom) = pair
+            let ss = sig.sorted()
+            let span = quantileSorted(ss, 0.95) - quantileSorted(ss, 0.05)
+            if span < minRom { continue }
+            let (acfR, perS) = acfPeakPeriod(sig, hz: effHz, minS: 0.8, maxS: 4.2)
+            var bonus = 0.0
+            if ["bicep_curls", "bicep_curl", "tricep_extensions", "tricep_extension", "lateral_shoulder_raises", "lateral_raise"].contains(hint) && cname == "theta_g" {
+                bonus = 0.12
+            } else if ["dumbbell_shoulder_press", "shoulder_press", "chest_press", "bench_press", "push_press", "bb_military_press"].contains(hint) && cname == "v_par" {
+                bonus = 0.12
+            } else if ["squats", "squat", "lunges", "lunge", "pushups", "push_up", "situps"].contains(hint) && (cname == "v_par" || cname == "a_par") {
+                bonus = 0.08
+            }
+            if acfR + bonus > bestScore {
+                bestScore = acfR + bonus
+                bestACF = acfR
+                bestName = cname
+                bestPeriod = perS > 0.0 ? perS : 2.0
+            }
+        }
+
+        let (sig, minRom) = candidates[bestName]!
+        let ss = sig.sorted()
+        let span = quantileSorted(ss, 0.95) - quantileSorted(ss, 0.05)
+        if span < minRom {
+            return TitanRepCountResult(count: 0, channel: bestName, acf: (bestACF * 1000).rounded() / 1000, periodS: bestPeriod, ibiCV: 1.0, dynRMS: dynRMS, angROMDeg: angRom, repTimes: [], isPeriodicSet: false)
+        }
+        let md = min(pyRoundInt(1.6 * effHz), max(pyRoundInt(0.65 * effHz), pyRoundInt(0.58 * bestPeriod * effHz)))
+        let prom = max(0.30 * span, minRom * 0.65)
+        let pp = findPeaks1D(sig, minDist: md, minProm: prom)
+        let pn = findPeaks1D(sig.map { -$0 }, minDist: md, minProm: prom)
+        let p95 = quantileSorted(ss, 0.95), p50 = quantileSorted(ss, 0.50), p05 = quantileSorted(ss, 0.05)
+        var peaks: [(Int, Double)]
+        if pp.count >= 2 && pn.count >= 2 && abs(pp.count - pn.count) == 1 {
+            peaks = pp.count > pn.count ? pp : pn
+        } else {
+            peaks = (p95 - p50) >= (p50 - p05) ? pp : pn
+        }
+        if peaks.count >= 3 {
+            let sortedP = peaks.map(\.1).sorted()
+            let ref = medianSorted(Array(sortedP[(sortedP.count / 2)...]))
+            let floorP = max(minRom * 0.55, 0.42 * ref)
+            peaks = peaks.filter { $0.1 >= floorP }
+        }
+        let repTimes = peaks.map { ((Double($0.0) / effHz) * 1000).rounded() / 1000 }
+        var cnt = repTimes.count
+        if (hint == "bicep_curl" || hint == "bicep_curls"), bestPeriod > 2.9, let gxv = gxS, let gyv = gyS, let gzv = gzS {
+            var actCnt = 0
+            for i in 0..<n where (gxv[i] * gxv[i] + gyv[i] * gyv[i] + gzv[i] * gzv[i]).squareRoot() > 35.0 { actCnt += 1 }
+            if Double(actCnt) / Double(n) < 0.75 { cnt *= 2 }
+        }
+        var ibiCV = 1.0
+        if repTimes.count >= 3 {
+            let ibis = (1..<repTimes.count).map { repTimes[$0] - repTimes[$0 - 1] }
+            let mIbi = mean(ibis)
+            if mIbi > 1e-6 { ibiCV = pvariance(ibis).squareRoot() / mIbi }
+        }
+        let isPeriodic = cnt >= 4 && bestACF >= 0.45 && ibiCV <= 0.35 && (dynRMS >= 0.14 || angRom >= 28.0)
+        return TitanRepCountResult(
+            count: cnt,
+            channel: bestName,
+            acf: (bestACF * 1000).rounded() / 1000,
+            periodS: (bestPeriod * 100).rounded() / 100,
+            ibiCV: (ibiCV * 1000).rounded() / 1000,
+            dynRMS: (dynRMS * 10000).rounded() / 10000,
+            angROMDeg: (angRom * 10).rounded() / 10,
+            repTimes: repTimes,
+            isPeriodicSet: isPeriodic
+        )
     }
 }
