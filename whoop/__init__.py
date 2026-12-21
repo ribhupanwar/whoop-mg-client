@@ -32,9 +32,12 @@ __all__ = [
     "profile_for_service",
 ]
 
-# Type 51/52 decoder is experimental and unverified against hardware captures.
-# Import directly from whoop.type51_52 if needed for research purposes.
+# Experimental revision decoder, not the dedicated packet types 0x33/0x34.
+# Use whoop.raw_pipeline_diagnostics.decode_dedicated_imu_frame for raw words.
 from . import type51_52 as _type51_52_experimental
+decode_experimental_revision_51_52_frame = (
+    _type51_52_experimental.decode_experimental_revision_51_52_frame
+)
 decode_type51_frame = _type51_52_experimental.decode_type51_frame
 decode_type52_frame = _type51_52_experimental.decode_type52_frame
 decode_type51_52 = _type51_52_experimental.decode_type51_52
@@ -48,6 +51,7 @@ REVISION_51 = _type51_52_experimental.REVISION_51
 REVISION_52 = _type51_52_experimental.REVISION_52
 
 __all__.extend([
+    "decode_experimental_revision_51_52_frame",
     "decode_type51_frame",
     "decode_type52_frame",
     "decode_type51_52",
