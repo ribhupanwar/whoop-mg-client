@@ -25,13 +25,15 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
     }
 
     private func day(_ session: SleepSession, reason: String? = nil,
-                     rpm: Double? = nil, windows: Int? = 0, offset: Int = 0) throws -> DayMetrics {
+                     rpm: Double? = nil, windows: Int? = 0,
+                     rrCoverageSeconds: Int? = nil, offset: Int = 0) throws -> DayMetrics {
         let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix - 1)))
         let base = DayMetrics(dateKey: key, state: "sleep", restingHR: 55, lnRMSSD: log(45),
             hrvWindowSeconds: 300, sleepHours: 8,
             sleepStartUnix: session.startUnix + offset, sleepEndUnix: session.endUnix - 1 + offset,
             strain: nil, steps: nil, sleepDurationReliable: true,
-            respiratoryRate: rpm, restingHRWindowSeconds: 300, respiratoryWindows: windows)
+            respiratoryRate: rpm, restingHRWindowSeconds: 300, respiratoryWindows: windows,
+            rrCoverageSeconds: rrCoverageSeconds)
         // JSON injection lets this regression compile on the prior model too:
         // the old decoder silently ignores this missing optional field.
         var json = try object(base)
@@ -133,10 +135,14 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
         let weaker = try day(night, rpm: 17.2, windows: 3)
         let kept = DailyAnalysis.mergeDay(previous: saved, fresh: weaker, replacesSleep: true)
         XCTAssertEqual(kept.respiratoryRate, 18.6)
-        let authoritative = DailyAnalysis.mergeDay(previous: saved, fresh: weaker,
+        var fullWeak = weaker
+        fullWeak.rrCoverageSeconds = night.endUnix - night.startUnix
+        let authoritative = DailyAnalysis.mergeDay(previous: saved, fresh: fullWeak,
             replacesSleep: true, respiratoryCoverageIsComplete: true)
         XCTAssertEqual(authoritative.respiratoryRate, 17.2)
-        let completeRejection = DailyAnalysis.mergeDay(previous: saved, fresh: rejected,
+        var fullRejection = rejected
+        fullRejection.rrCoverageSeconds = night.endUnix - night.startUnix
+        let completeRejection = DailyAnalysis.mergeDay(previous: saved, fresh: fullRejection,
             replacesSleep: true, respiratoryCoverageIsComplete: true)
         XCTAssertNil(completeRejection.respiratoryRate)
         XCTAssertEqual(completeRejection.respiratoryReason, rejected.respiratoryReason)
@@ -321,7 +327,9 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
             respiratoryCoverageIsComplete: false)
         XCTAssertEqual(upgraded.respiratoryRate, 18.5)
         XCTAssertEqual(upgraded.respiratoryWindows, 15)
-        let authoritative = DailyAnalysis.mergeDay(previous: settled, fresh: incompleteEqual, replacesSleep: true,
+        var fullEqual = incompleteEqual
+        fullEqual.rrCoverageSeconds = night.endUnix - night.startUnix
+        let authoritative = DailyAnalysis.mergeDay(previous: settled, fresh: fullEqual, replacesSleep: true,
             respiratoryCoverageIsComplete: true)
         XCTAssertEqual(authoritative.respiratoryRate, 19.2)
 
@@ -348,5 +356,128 @@ final class RespirationAvailabilityRegressionTests: XCTestCase {
             immediateDay: settled, reconciling: false, archiveRevision: 3, recovery: 75, sleepPerformance: 85,
             now: wakeDate)
         XCTAssertEqual(settledPub.byDate[key]?.respiration, 16.9)
+    }
+
+    func testRowCompleteArchiveWithEightyPercentRRDoesNotOverwriteQualifiedRate() throws {
+        let night = session()
+        let saved = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        let rejected = try day(night, reason: "No qualifying RR windows",
+                               rpm: nil, windows: 0, rrCoverageSeconds: 23_040)
+        let qualifiedButPartial = try day(night, rpm: 19.2, windows: 241, rrCoverageSeconds: 23_040)
+        let missingEvidence = try day(night, rpm: 19.2, windows: 241)
+        for fresh in [rejected, qualifiedButPartial, missingEvidence] {
+            for rowComplete in [false, true] {
+                for replacesSleep in [false, true] {
+                    let merged = DailyAnalysis.mergeDay(previous: saved, fresh: fresh,
+                        replacesSleep: replacesSleep, respiratoryCoverageIsComplete: rowComplete)
+                    XCTAssertEqual(merged.respiratoryRate, 15.0)
+                    XCTAssertEqual(merged.respiratoryWindows, 240)
+                    XCTAssertEqual(merged.rrCoverageSeconds, 28_800)
+                    XCTAssertNil(merged.respiratoryReason)
+                }
+            }
+        }
+        let corrected = try day(night, reason: "Corrected bounds lack usable RR",
+                                rpm: nil, windows: 0, rrCoverageSeconds: 23_040, offset: 60)
+        let replaced = DailyAnalysis.mergeDay(previous: saved, fresh: corrected,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(replaced.sleepStartUnix, corrected.sleepStartUnix)
+        XCTAssertNil(replaced.respiratoryRate)
+        XCTAssertEqual(replaced.respiratoryWindows, 0)
+        XCTAssertEqual(replaced.rrCoverageSeconds, 23_040)
+        XCTAssertEqual(replaced.respiratoryReason, corrected.respiratoryReason)
+    }
+
+    func testFullRowCoverageWithoutRRCoverageDoesNotOverwriteQualifiedRate() throws {
+        let night = session()
+        let saved = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        // Fresh result has row-complete archive but explicitly zero valid R-R payload coverage.
+        let freshRowCompleteNoRR = try day(night, reason: "No R-R payloads in archive",
+                                           rpm: nil, windows: 0, rrCoverageSeconds: 0)
+        let merged = DailyAnalysis.mergeDay(previous: saved, fresh: freshRowCompleteNoRR,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(merged.respiratoryRate, 15.0)
+        XCTAssertEqual(merged.respiratoryWindows, 240)
+        XCTAssertEqual(merged.rrCoverageSeconds, 28_800)
+        XCTAssertNil(merged.respiratoryReason)
+    }
+
+    func testEqualWindowCountsDifferentCoveragePrefersHigherCoverage() throws {
+        let night = session()
+        let partial = try day(night, rpm: 15.0, windows: 120, rrCoverageSeconds: 14_400)
+        let fuller = try day(night, rpm: 16.0, windows: 120, rrCoverageSeconds: 28_800)
+        let merged = DailyAnalysis.mergeDay(previous: partial, fresh: fuller,
+            replacesSleep: false, respiratoryCoverageIsComplete: false)
+        XCTAssertEqual(merged.respiratoryRate, 16.0)
+        XCTAssertEqual(merged.respiratoryWindows, 120)
+        XCTAssertEqual(merged.rrCoverageSeconds, 28_800)
+    }
+
+    func testPartialNightReconciliationPreservesQualifiedPrevious() throws {
+        let night = session()
+        let saved = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        let partial = try day(night, rpm: 18.0, windows: 120, rrCoverageSeconds: 14_400)
+        let merged = DailyAnalysis.mergeDay(previous: saved, fresh: partial,
+            replacesSleep: false, respiratoryCoverageIsComplete: false)
+        XCTAssertEqual(merged.respiratoryRate, 15.0)
+        XCTAssertEqual(merged.respiratoryWindows, 240)
+        XCTAssertEqual(merged.rrCoverageSeconds, 28_800)
+    }
+
+    func testCompleteNightAuthoritativeReplacesQualifiedWhenFreshAlsoQualified() throws {
+        let night = session()
+        let saved = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        let fresh = try day(night, rpm: 16.5, windows: 240, rrCoverageSeconds: 28_800)
+        let merged = DailyAnalysis.mergeDay(previous: saved, fresh: fresh,
+            replacesSleep: true, respiratoryCoverageIsComplete: true)
+        XCTAssertEqual(merged.respiratoryRate, 16.5)
+        XCTAssertEqual(merged.respiratoryWindows, 240)
+    }
+
+    func testRelaunchAndRepeatedHistoricalSyncStabilizesQualifiedRate() throws {
+        let night = session()
+        var current = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        for _ in 0..<5 {
+            let unqualifiedFresh = try day(night, reason: "temporary rejection",
+                                           rpm: nil, windows: 0, rrCoverageSeconds: 0)
+            current = DailyAnalysis.mergeDay(previous: current, fresh: unqualifiedFresh,
+                replacesSleep: false, respiratoryCoverageIsComplete: true)
+        }
+        XCTAssertEqual(current.respiratoryRate, 15.0)
+        XCTAssertEqual(current.respiratoryWindows, 240)
+        XCTAssertNil(current.respiratoryReason)
+    }
+
+    func testCorrectedSleepBoundariesOwnAllRespiratoryFields() throws {
+        let night = session()
+        let saved = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        let corrected = try day(night, rpm: 16.0, windows: 240, rrCoverageSeconds: 28_800, offset: 60)
+        let merged = DailyAnalysis.mergeDay(previous: saved, fresh: corrected, replacesSleep: true)
+        XCTAssertEqual(merged.respiratoryRate, 16.0)
+        XCTAssertEqual(merged.respiratoryWindows, 240)
+        XCTAssertEqual(merged.sleepStartUnix, corrected.sleepStartUnix)
+    }
+
+    func testRRCoverageCompleteMatchesFullNightSeconds() throws {
+        let night = session()
+        let full = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_800)
+        XCTAssertTrue(full.rrCoverageComplete)
+        let missingLastSecond = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 28_799)
+        XCTAssertFalse(missingLastSecond.rrCoverageComplete)
+        let partial = try day(night, rpm: 15.0, windows: 240, rrCoverageSeconds: 14_400)
+        XCTAssertFalse(partial.rrCoverageComplete)
+        let empty = try day(night, rpm: 15.0, windows: 0, rrCoverageSeconds: 0)
+        XCTAssertFalse(empty.rrCoverageComplete)
+    }
+
+    func testLegacyDayMetricsWithoutRRCoverageDecodesCleanly() throws {
+        let night = session()
+        let current = try day(night, rpm: 16.2, windows: 10, rrCoverageSeconds: 18_000)
+        var json = try object(current)
+        json.removeValue(forKey: "rrCoverageSeconds")
+        let decoded = try JSONDecoder().decode(DayMetrics.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(decoded.rrCoverageSeconds)
+        XCTAssertFalse(decoded.rrCoverageComplete)
+        XCTAssertEqual(decoded.qualifiedRespiratoryRate, 16.2)
     }
 }

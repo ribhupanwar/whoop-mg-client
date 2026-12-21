@@ -1137,6 +1137,20 @@ struct DiagnosticsSupportView: View {
                     infoRow("BLE Chunks / Frames / Drops", value: "\(pipeline.totalDataNotifications) / \(pipeline.reassembledFramesByCharacteristic["fd4b0005_data", default: 0]) / \(pipeline.totalDataReassemblyDrops)")
                     Divider().background(Color.appLine)
                     infoRow("0x2B / 0x33 / 0x34 Frames", value: "\(store.band.remainingNativeRoutes.type43Frames) / \(store.band.remainingNativeRoutes.type51Frames) / \(store.band.remainingNativeRoutes.type52Frames)")
+                    Divider().background(Color.appLine)
+                    NavigationLink(value: Route.dataQuality) {
+                        HStack {
+                            Text("Capture Data Quality")
+                                .font(StrapTypography.body(13, weight: .medium))
+                                .foregroundStyle(Color.appFG)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(StrapTypography.body(11, weight: .semibold))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .accessibilityIdentifier("diagnostics.dataQuality")
                 }
 
                 // Section 3b: Experimental Bounded Raw IMU Capture (WHOOP 5/MG)
@@ -1450,6 +1464,36 @@ struct DiagnosticsSupportView: View {
             }
             do {
                 let anonymize = anonymizeDiagnostics
+                let pipeline = store.band.rawPipelineDiagnostics
+                let monitor = store.healthMonitor
+                var unavailableReasons: [String: String] = [:]
+                for vital in HealthVital.allCases {
+                    if let reason = monitor[vital].unavailableReason {
+                        unavailableReasons[String(describing: vital)] = reason
+                    }
+                }
+                if let sleepReason = store.band.summary?.sleepStaging?.reason {
+                    unavailableReasons["sleep"] = sleepReason
+                }
+                if !store.band.isConnected {
+                    unavailableReasons["bleLink"] = "offline"
+                }
+                var rejectedCounters = pipeline.rejectedByRoute
+                for (reason, count) in pipeline.passiveWireCoverage?.rejectedByReason ?? [:] {
+                    rejectedCounters["wire_" + reason, default: 0] += count
+                }
+                let skipSummary = PersistenceDiagnostics.SkipAndAvailabilitySummary(
+                    generatedAt: Date(),
+                    anonymized: anonymize,
+                    bandMetricsDatabasePresent: false,
+                    incompleteHistory: store.band.hasIncompleteHistoryForContract,
+                    incompleteHistoryReason: store.band.incompleteHistoryReason,
+                    missingRawIMUStage: pipeline.diagnoseRawIMUPipeline().rawValue,
+                    totalDataNotifications: pipeline.totalDataNotifications,
+                    totalDataReassemblyDrops: pipeline.totalDataReassemblyDrops,
+                    rejectedByReason: rejectedCounters,
+                    unavailableReasons: unavailableReasons
+                )
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -1457,7 +1501,7 @@ struct DiagnosticsSupportView: View {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
                         preferenceSource: {
                             .defaults(excluding: anonymize ? PersistenceDiagnostics.anonymizedExclusions : [])
-                        }, fullBackup: false, cancellation: progress) { stage in
+                        }, fullBackup: false, cancellation: progress, skipSummary: skipSummary) { stage in
                             DispatchQueue.main.async {
                                 if diagnosticProgress === progress { diagnosticStage = stage }
                             }

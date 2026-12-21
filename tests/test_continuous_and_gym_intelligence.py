@@ -11,6 +11,7 @@ from whoop.continuous_activity_intelligence import (
     SportKind,
     _elliptical_signature_score,
     _provenance_step_rate_spm,
+    _rowing_signature_score,
     _score_window,
     detect_continuous_workouts,
 )
@@ -116,6 +117,30 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         ]
         spm = _provenance_step_rate_spm(rows)
         self.assertAlmostEqual(spm, 60.0, delta=1.0)
+
+    def test_onset_backscan_counts_missing_seconds_without_losing_brief_pause(self):
+        t = 10_000
+
+        def row(unix, active=False):
+            steps = min(358, max(0, unix - t) * 2)
+            return _v18(unix, hr=120 if active else 62, dyn=0.14 if active else 0.01,
+                        steps=steps, gait=1 if active else 0)
+
+        bout_and_tail = [row(u, True) for u in range(t, t + 180)] + [
+            row(u) for u in range(t + 180, t + 360)
+        ]
+        prefix = [row(u) for u in range(t - 54, t - 40)] + [row(t - 40, True)]
+        for name, prelude, start, confirmation in (
+            ("missing", prefix, t, t + 74),
+            ("quiet", prefix + [row(u) for u in range(t - 39, t)], t, t + 65),
+            ("short pause", [row(t - 5, True)] + [row(u) for u in range(t - 4, t)], t - 5, t + 69),
+        ):
+            with self.subTest(name=name):
+                result = detect_continuous_workouts(prelude + bout_and_tail)
+                self.assertEqual(len(result), 1)
+                self.assertEqual((result[0].start_unix, result[0].end_unix,
+                                  result[0].confirmed_unix, result[0].sport),
+                                 (start, t + 179, confirmation, SportKind.WALKING))
 
     def test_daily_micro_burst_rejected_and_pause_resume_preserved(self):
         # 60s daily burst surrounded by rest must yield 0 sessions
@@ -461,6 +486,39 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             for t in range(420)
         ]
         self.assertEqual(detect_continuous_workouts(sed_stream, resting_hr=62.0), [])
+
+    def test_fisher_centroid_cardinality_determinism_and_parity(self):
+        # Cardinality contract: per-class centroids must be exactly min(n, k_per_class).
+        # The legacy stride (n // k) over-produced groups for ragged counts (e.g. n=9, k=4 -> 5).
+        import random
+
+        rng = random.Random(11)
+        for n in (1, 2, 3, 4, 5, 6, 7, 9, 11, 25):
+            samples = {
+                "class_a": [[rng.random() for _ in range(8)] for _ in range(n)],
+                "class_b": [[rng.random() for _ in range(8)] for _ in range(n)],
+            }
+            fisher = fit_fisher_centered_multi_centroid(samples, k_per_class=4)
+            fisher_cents = fisher[4]
+            _, _, canon_cents = fit_canonical_multi_centroid(samples, k_per_class=4)
+            for cents in (fisher_cents, canon_cents):
+                self.assertEqual(sorted(cents.keys()), ["class_a", "class_b"])
+                for cls, subs in cents.items():
+                    self.assertEqual(len(subs), min(n, 4), f"n={n} cls={cls}")
+            # Every fitted value must remain exact across input class insertion orders.
+            reverse_order = dict(reversed(tuple(samples.items())))
+            self.assertEqual(fit_fisher_centered_multi_centroid(reverse_order, k_per_class=4), fisher)
+        # Production parity: n == k_per_class must match the exact-stride grouping
+        n = 4
+        samples = {
+            "class_a": [[rng.random() for _ in range(8)] for _ in range(n)],
+            "class_b": [[rng.random() for _ in range(8)] for _ in range(n)],
+        }
+        _, _, canon_cents = fit_canonical_multi_centroid(samples, k_per_class=4)
+        for cls, subs in canon_cents.items():
+            self.assertEqual(len(subs), 4)
+            for vec in subs:
+                self.assertAlmostEqual(sum(x * x for x in vec) ** 0.5, 1.0, places=9)
 
     def test_fisher_centered_65d_fast_14s_reps_and_observed_vs_alternating_counts(self):
         # Fisher-centered centroid handles dead zero-variance axes (accel-only) & removes hubness cleanly
@@ -1168,6 +1226,79 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             detect_continuous_workouts(sub_p0, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_p0], max_pause_s=10)
             + detect_continuous_workouts(sub_seg, [R21SecondSummary(r.unix, 0.10, 20.0) for r in sub_seg], max_pause_s=10),
         )
+
+    def test_rowing_stroke_rate_does_not_count_flat_samples_or_gaps(self) -> None:
+        def score(values: list[float], stride: int = 1) -> float:
+            rows = [R21SecondSummary(unix=90_000 + i * stride, accel_rms_g=value, gyro_rms_dps=55.0)
+                    for i, value in enumerate(values)]
+            return _rowing_signature_score(rows, None, 0, 0, 0)
+
+        self.assertEqual(score([0.25] * 30), 0.0)
+        self.assertEqual(score([0.125, 0.25, 0.375, 0.25] * 8), 0.0)
+        self.assertEqual(score([0.125, 0.375] * 15, stride=2), 0.0)
+        self.assertAlmostEqual(score([0.125, 0.375] * 15), 0.30)
+
+    def test_batch8_9_rowing_stroke_rate_elliptical_symmetry_running_and_gym_rest_quiescence(self) -> None:
+        # 1. Fixed rowing stroke rate (~30 SPM = ~1 zero-crossing/s over 30s R21 window -> 30.0 SPM, not 900.0)
+        row_v18 = [_v18(50_000 + t, hr=136, dyn=0.16, steps=2, gait=0, gx=0.8, gy=0.1, gz=0.5) for t in range(180)]
+        row_r21 = [
+            R21SecondSummary(
+                unix=50_000 + t,
+                accel_rms_g=0.22 if t % 2 == 0 else 0.12,
+                gyro_rms_dps=55.0,
+            )
+            for t in range(180)
+        ]
+        row_sessions = detect_continuous_workouts(row_v18, row_r21, resting_hr=60.0)
+        self.assertEqual(len(row_sessions), 1)
+        self.assertEqual(row_sessions[0].sport, SportKind.ROWING)
+
+        # 2. Normal running with high gyro + high steps must not trigger false unknown conflict at low HR lift
+        run_low_hr = [
+            _v18(51_000 + t, hr=70, dyn=0.32, steps=t * 3, gait=2, gx=0.2, gy=0.9, gz=0.3)
+            for t in range(150)
+        ]
+        run_r21 = [R21SecondSummary(unix=51_000 + t, accel_rms_g=0.32, gyro_rms_dps=95.0) for t in range(150)]
+        run_sessions = detect_continuous_workouts(run_low_hr, run_r21, resting_hr=62.0)
+        self.assertEqual(len(run_sessions), 1)
+        self.assertEqual(run_sessions[0].sport, SportKind.RUNNING)
+
+        # 3. Elliptical with R21 multi-plane gravity oscillation outscores fixed-grip indoor cycling fallback
+        ellip_v18 = [
+            _v18(
+                52_000 + t,
+                hr=126,
+                dyn=0.14,
+                steps=t * 2,
+                gait=0,
+                gx=0.5 * math.sin(t * 1.4),
+                gy=0.5 * math.cos(t * 1.4),
+                gz=0.7 + 0.25 * math.sin(t * 1.4),
+                spectral_bin=148,
+            )
+            for t in range(150)
+        ]
+        ellip_r21 = [R21SecondSummary(unix=52_000 + t, accel_rms_g=0.15, gyro_rms_dps=48.0) for t in range(150)]
+        ellip_sessions = detect_continuous_workouts(ellip_v18, ellip_r21, resting_hr=62.0)
+        self.assertEqual(len(ellip_sessions), 1)
+        self.assertEqual(ellip_sessions[0].sport, SportKind.ELLIPTICAL)
+
+        # 4. Gym post-sets quiescence check preserves rests without overlapping set start boundaries
+        set_ax, set_ay, set_az, set_gx, set_gy, set_gz = _synth_gym_wave(14.0, 50.0, 0.4, 0.20, 0.92, 0.20, 0.04, 0.35, 0.10, 8.0)
+        rest_quiet = _synth_gym_wave(14.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.004, 0.004, 0.004, 1.0)
+        summary = analyze_gym_session(
+            set_ax + rest_quiet[0] + set_ax,
+            set_ay + rest_quiet[1] + set_ay,
+            set_az + rest_quiet[2] + set_az,
+            set_gx + rest_quiet[3] + set_gx,
+            set_gy + rest_quiet[4] + set_gy,
+            set_gz + rest_quiet[5] + set_gz,
+            sample_rate_hz=50.0,
+        )
+        self.assertEqual(len(summary.sets), 2)
+        self.assertEqual(len(summary.rests), 1)
+        self.assertAlmostEqual(summary.rests[0].start_unix, summary.sets[0].end_unix, places=2)
+        self.assertAlmostEqual(summary.rests[0].end_unix, summary.sets[1].start_unix, places=2)
 
 
 if __name__ == "__main__":

@@ -33,9 +33,63 @@ enum ContinuousActivityIntelligence {
         let spectralConsistencyCPM: Double?
         var confirmedUnix: Int? = nil
         var detectionLatencyS: Int = 0
+        var stepDelta: Int = 0
 
         var id: Int { startUnix }
         var durationS: Int { max(0, endUnix - startUnix + 1) }
+
+        init(
+            startUnix: Int,
+            endUnix: Int,
+            sport: SportKind,
+            confidence: Double,
+            provenance: FirmwareMotionTelemetry.MotionSourceProvenance,
+            meanHRBPM: Double?,
+            meanDynAccelG: Double,
+            pausedSeconds: Int,
+            orientationChanges: Int,
+            spectralConsistencyCPM: Double?,
+            confirmedUnix: Int? = nil,
+            detectionLatencyS: Int = 0,
+            stepDelta: Int = 0
+        ) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+            self.sport = sport
+            self.confidence = confidence
+            self.provenance = provenance
+            self.meanHRBPM = meanHRBPM
+            self.meanDynAccelG = meanDynAccelG
+            self.pausedSeconds = pausedSeconds
+            self.orientationChanges = orientationChanges
+            self.spectralConsistencyCPM = spectralConsistencyCPM
+            self.confirmedUnix = confirmedUnix
+            self.detectionLatencyS = detectionLatencyS
+            self.stepDelta = stepDelta
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case startUnix, endUnix, sport, confidence, provenance, meanHRBPM
+            case meanDynAccelG, pausedSeconds, orientationChanges, spectralConsistencyCPM
+            case confirmedUnix, detectionLatencyS, stepDelta
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            startUnix = try c.decode(Int.self, forKey: .startUnix)
+            endUnix = try c.decode(Int.self, forKey: .endUnix)
+            sport = try c.decode(SportKind.self, forKey: .sport)
+            confidence = try c.decode(Double.self, forKey: .confidence)
+            provenance = try c.decode(FirmwareMotionTelemetry.MotionSourceProvenance.self, forKey: .provenance)
+            meanHRBPM = try c.decodeIfPresent(Double.self, forKey: .meanHRBPM)
+            meanDynAccelG = try c.decode(Double.self, forKey: .meanDynAccelG)
+            pausedSeconds = try c.decode(Int.self, forKey: .pausedSeconds)
+            orientationChanges = try c.decode(Int.self, forKey: .orientationChanges)
+            spectralConsistencyCPM = try c.decodeIfPresent(Double.self, forKey: .spectralConsistencyCPM)
+            confirmedUnix = try c.decodeIfPresent(Int.self, forKey: .confirmedUnix)
+            detectionLatencyS = try c.decodeIfPresent(Int.self, forKey: .detectionLatencyS) ?? 0
+            stepDelta = try c.decodeIfPresent(Int.self, forKey: .stepDelta) ?? 0
+        }
     }
 
     private struct WindowEval {
@@ -111,15 +165,122 @@ enum ContinuousActivityIntelligence {
         return totalSecs > 0 ? (Double(totalSteps) / Double(totalSecs)) * 60.0 : 0.0
     }
 
+    static func gravityPlaneSymmetry(
+        windowV18: [V18Sample],
+        r21Rows: [PhysiologicalFeatureProvider.V21SecondSummary] = []
+    ) -> Double? {
+        var gxVals: [Double] = []
+        var gyVals: [Double] = []
+        var gzVals: [Double] = []
+        for r in r21Rows {
+            if let gx = r.meanGravityXG, let gy = r.meanGravityYG, let gz = r.meanGravityZG,
+               gx.isFinite, gy.isFinite, gz.isFinite {
+                gxVals.append(gx)
+                gyVals.append(gy)
+                gzVals.append(gz)
+            }
+        }
+        if gxVals.count < 10 {
+            gxVals.removeAll(); gyVals.removeAll(); gzVals.removeAll()
+            for s in windowV18 {
+                if let gx = s.gravityXG, let gy = s.gravityYG, let gz = s.gravityZG,
+                   gx.isFinite, gy.isFinite, gz.isFinite {
+                    gxVals.append(gx)
+                    gyVals.append(gy)
+                    gzVals.append(gz)
+                }
+            }
+        }
+        guard gxVals.count >= 10 else { return nil }
+        let varZ = Stats.variance(gzVals)
+        let xyMags = zip(gxVals, gyVals).map { hypot($0, $1) }
+        let varXY = Stats.variance(xyMags)
+        guard varZ + varXY >= 0.004, varZ > 0.0, varXY > 0.0 else { return nil }
+        return 1.0 - abs(varZ - varXY) / max(varZ, varXY)
+    }
+
     static func ellipticalSignatureScore(
         dynamicAccel: [Double], orientationChanges: Int, spectralCPM: Double?, burstRatio: Double
     ) -> Double {
-        // Scalar motion evidence cannot establish bilateral or inter-axis symmetry.
+        ellipticalSignatureScoreR21(
+            dynamicAccel: dynamicAccel, orientationChanges: orientationChanges,
+            spectralCPM: spectralCPM, burstRatio: burstRatio
+        )
+    }
+
+    static func ellipticalSignatureScoreR21(
+        dynamicAccel: [Double], orientationChanges: Int, spectralCPM: Double?, burstRatio: Double,
+        r21Rows: [PhysiologicalFeatureProvider.V21SecondSummary] = [],
+        gravitySymmetry: Double? = nil
+    ) -> Double {
         var score = spectralCPM.map { (60.0...180.0).contains($0) } == true ? 0.15 : 0.0
         if dynamicAccel.count >= 2 && orientationChanges <= 1 && Stats.variance(dynamicAccel) < 0.005 {
             score += 0.10
         }
         if burstRatio >= 0.08 { score -= 0.20 }
+        if r21Rows.count >= 10 {
+            let gyroVals = r21Rows.compactMap(\.qualifiedAngularVelocityRMSDPS)
+            if gyroVals.count >= 5 {
+                let gyroVar = Stats.variance(gyroVals)
+                if gyroVar < 50.0, let cpm = spectralCPM, (60.0...180.0).contains(cpm) {
+                    score += 0.10
+                } else if gyroVar < 100.0 {
+                    score += 0.05
+                }
+            }
+        }
+        if let sym = gravitySymmetry, sym >= 0.55, orientationChanges <= 2 {
+            score += 0.12
+        }
+        return max(0.0, score)
+    }
+
+    static func rowingSignatureScore(
+        r21Rows: [PhysiologicalFeatureProvider.V21SecondSummary],
+        spectralCPM: Double?, zcX: Double, zcZ: Double, stepSPM: Double,
+        gravitySymmetry: Double? = nil
+    ) -> Double {
+        var score = 0.0
+        guard r21Rows.count >= 20 else {
+            if let cpm = spectralCPM, (18.0...46.0).contains(cpm) { score += 0.15 }
+            if zcX > zcZ { score += 0.10 }
+            return max(0.0, score)
+        }
+        let qualified: [(unix: Int, accel: Double)] = r21Rows.compactMap { row in
+            guard let accel = row.qualifiedCenteredAccelerationRMSG else { return nil }
+            return (unix: row.unix, accel: accel)
+        }
+        guard qualified.count >= 20 else { return 0.0 }
+        let accelSeries = qualified.map { $0.accel }
+        guard accelSeries.min() != accelSeries.max() else { return 0.0 }
+        let meanA = Stats.mean(accelSeries)
+        let detrended = accelSeries.map { $0 - meanA }
+        var zc = 0
+        var previousSign = 0
+        var previousUnix: Int?
+        for (sample, value) in zip(qualified, detrended) {
+            if let previousUnix, sample.unix != previousUnix + 1 { previousSign = 0 }
+            previousUnix = sample.unix
+            // Mean-only samples don't add a crossing, and gaps reset continuity.
+            if value == 0 { continue }
+            let sign = value > 0 ? 1 : -1
+            if previousSign != 0 && previousSign != sign { zc += 1 }
+            previousSign = sign
+        }
+        let durationS = max(1, (qualified.last?.unix ?? 0) - (qualified.first?.unix ?? 0) + 1)
+        let strokeRateCPM = (Double(zc) / 2.0) * (60.0 / Double(durationS))
+        if (18.0...40.0).contains(strokeRateCPM) { score += 0.30 }
+        let maxD = detrended.max() ?? 0.0
+        let minD = detrended.min() ?? 0.0
+        let posPeaks = detrended.filter { $0 > 0.5 * maxD }
+        let negPeaks = detrended.filter { $0 < 0.5 * minD }
+        if !posPeaks.isEmpty && !negPeaks.isEmpty {
+            let ratio = Stats.mean(posPeaks) / max(1e-6, abs(Stats.mean(negPeaks)))
+            if (1.5...5.0).contains(ratio) { score += 0.20 }
+        }
+        if let sym = gravitySymmetry, sym >= 0.65, stepSPM >= 60.0 {
+            score -= 0.20
+        }
         return max(0.0, score)
     }
 
@@ -202,10 +363,11 @@ enum ContinuousActivityIntelligence {
                               orientationChanges: orientChanges, spectralCPM: spectralCPM)
         }
 
-        // Enhanced unknown rejection: reject windows with conflicting sport signatures
+        // Unknown rejection for physically inconsistent sensor combinations
         var sigConflicts = 0
         if runFrac >= 0.2 && walkFrac >= 0.2 { sigConflicts += 1 }
-        if meanGyro >= 30.0 && stepSPM >= 80.0 { sigConflicts += 1 }
+        if stepSPM >= 80.0 && meanAccel < 0.05 { sigConflicts += 1 }
+        if meanGyro >= 30.0 && meanAccel < 0.03 { sigConflicts += 1 }
         if burstRatio >= 0.15 && stepSPM < 15.0 && meanGyro < 10.0 { sigConflicts += 1 }
         if let cpm = spectralCPM {
             if cpm < 30.0 && stepSPM >= 100.0 { sigConflicts += 1 }
@@ -225,6 +387,8 @@ enum ContinuousActivityIntelligence {
                               orientationChanges: orientChanges, spectralCPM: spectralCPM)
         }
 
+        let gravitySymmetry = gravityPlaneSymmetry(windowV18: windowV18, r21Rows: r21Rows)
+
         var scores: [SportKind: Double] = Dictionary(uniqueKeysWithValues: SportKind.allCases.map { ($0, 0.0) })
         if (65.0...136.0).contains(stepSPM) && (hrLift >= 12.0 || walkFrac >= 0.35) { scores[.walking, default: 0] += 0.48 }
         if walkFrac >= 0.35 && hrLift >= 10.0 { scores[.walking, default: 0] += 0.38 }
@@ -239,6 +403,19 @@ enum ContinuousActivityIntelligence {
         if (0.04...0.15).contains(meanAccel) && burstRatio < 0.08 && orientChanges <= 1 && stepSPM < 25.0 && walkFrac < 0.30 { bikeScore += 0.34 }
         if ((10.0...42.0).contains(meanGyro) && stepSPM < 25.0 && walkFrac < 0.30) || (spectralCPM.map { (60.0...115.0).contains($0) && stepSPM < 18.0 && burstRatio < 0.08 } ?? false) {
             bikeScore += 0.26
+        }
+        if r21Rows.count >= 10 {
+            let gyroVals = r21Rows.compactMap(\.qualifiedAngularVelocityRMSDPS)
+            if gyroVals.count >= 5 && Stats.variance(gyroVals) < 50.0 && (10.0...42.0).contains(meanGyro) && stepSPM < 20.0 && burstRatio < 0.08 {
+                bikeScore += 0.10
+            }
+        }
+        if let sym = gravitySymmetry {
+            if sym < 0.45 && orientChanges <= 1 && stepSPM < 25.0 {
+                bikeScore += 0.12
+            } else if sym >= 0.65 && (28.0...95.0).contains(meanGyro) {
+                bikeScore = max(0.0, bikeScore - 0.12)
+            }
         }
         let isOutdoorBike = orientChanges >= 1 || burstRatio >= 0.025 || meanGyro >= 28.0
         scores[isOutdoorBike ? .outdoorCycling : .indoorCycling, default: 0] = bikeScore
@@ -258,8 +435,9 @@ enum ContinuousActivityIntelligence {
             ellipticalBase += 0.18
         }
 
-        scores[.elliptical, default: 0] += ellipticalBase + ellipticalSignatureScore(
-            dynamicAccel: dynVals, orientationChanges: orientChanges, spectralCPM: spectralCPM, burstRatio: burstRatio
+        scores[.elliptical, default: 0] += ellipticalBase + ellipticalSignatureScoreR21(
+            dynamicAccel: dynVals, orientationChanges: orientChanges, spectralCPM: spectralCPM, burstRatio: burstRatio,
+            r21Rows: r21Rows, gravitySymmetry: gravitySymmetry
         )
 
         let zcRows = tag6Rows.compactMap(\.tag6AxisZeroCrossings).filter { $0.count == 3 }
@@ -278,29 +456,10 @@ enum ContinuousActivityIntelligence {
             rowingBase += 0.16
         }
 
-        // Rowing-specific: drive/recovery duty cycle estimation from R21 IMU
-        var rowingSig = 0.0
-        if !r21Rows.isEmpty {
-            // Estimate stroke rate from accel zero-crossings (drive phase = high accel, recovery = low accel)
-            let accelSeries = r21Rows.map(\.centeredAccelerationRMSG).compactMap { $0 }
-            if accelSeries.count >= 20 {
-                let meanA = Stats.mean(accelSeries)
-                let detrended = accelSeries.map { $0 - meanA }
-                var zc = 0
-                for i in 1..<detrended.count {
-                    if detrended[i-1] * detrended[i] <= 0 { zc += 1 }
-                }
-                let strokeRateCPM = (Double(zc) / 2.0) * (60.0 / Double(accelSeries.count)) * Double(windowV18.count)
-                if (18.0...40.0).contains(strokeRateCPM) { rowingSig += 0.30 }
-                // Drive/recovery asymmetry: drive has higher accel than recovery
-                let posPeaks = detrended.filter { $0 > 0.5 * (detrended.max() ?? 0) }
-                let negPeaks = detrended.filter { $0 < 0.5 * (detrended.min() ?? 0) }
-                if !posPeaks.isEmpty && !negPeaks.isEmpty {
-                    let driveRecoveryRatio = Stats.mean(posPeaks) / max(1e-6, abs(Stats.mean(negPeaks)))
-                    if (1.5...5.0).contains(driveRecoveryRatio) { rowingSig += 0.20 }
-                }
-            }
-        }
+        let rowingSig = rowingSignatureScore(
+            r21Rows: r21Rows, spectralCPM: spectralCPM, zcX: zcX, zcZ: zcZ, stepSPM: stepSPM,
+            gravitySymmetry: gravitySymmetry
+        )
 
         scores[.rowing, default: 0] += rowingBase + rowingSig
 
@@ -334,8 +493,8 @@ enum ContinuousActivityIntelligence {
                 let m2 = Stats.mean(centered.map { $0 * $0 })
                 let kurt = m4 / max(1e-12, m2 * m2) - 3.0
                 if kurt >= 1.5 { strengthSig += 0.15 }
-                // Gravity posture stability: low orientation variance during bursts
-                if orientChanges <= 2 && meanAccel >= 0.08 { strengthSig += 0.10 }
+                // Gravity posture stability accompanying impulsive/leptokurtic bursts
+                if (crest >= 2.5 || kurt >= 1.5 || burstRatio >= 0.06) && orientChanges <= 2 && meanAccel >= 0.08 { strengthSig += 0.10 }
             }
         }
 
@@ -501,6 +660,9 @@ enum ContinuousActivityIntelligence {
             var cursor = iStart - 1
             let anchorS = iStart
             while cursor >= minI && (ordered[anchorS].unix - ordered[cursor].unix) <= 45 {
+                // Missing seconds are not evidence that the active bout continued.
+                gap += ordered[cursor + 1].unix - ordered[cursor].unix - 1
+                if gap > 8 { break }
                 if isActiveSec(cursor) { iStart = cursor; gap = 0 }
                 else { gap += 1; if gap > 8 { break } }
                 cursor -= 1
@@ -603,7 +765,8 @@ enum ContinuousActivityIntelligence {
                 orientationChanges: active.reduce(0) { $0 + $1.eval.orientationChanges },
                 spectralConsistencyCPM: cpms.isEmpty ? nil : Stats.median(cpms),
                 confirmedUnix: confirmU,
-                detectionLatencyS: max(0, confirmU - refStart)
+                detectionLatencyS: max(0, confirmU - refStart),
+                stepDelta: max(0, stepDeltaVal)
             ))
             lastEmittedEnd = refEnd
         }

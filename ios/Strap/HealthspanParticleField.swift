@@ -1,5 +1,25 @@
 import SwiftUI
 
+/// Visual tokens derived from the proportions visible in WHOOP's public
+/// Healthspan marketing image. These are STRAP drawing parameters, not assets.
+enum HealthspanOrbArt {
+    static let shellRadiusRatio = 0.421
+    static let detailMaxDiameter: Double = 385
+    static let emerald: UInt32 = 0x39EAC0
+
+    static func shellBrightness(radius: Double) -> Double {
+        let depth = min(1, max(0, radius))
+        return 0.13 + 0.87 * depth * depth * depth
+    }
+
+    static func membrane(_ angle: Double, elapsed: Double) -> Double {
+        1 + 0.022 * sin(3 * angle - elapsed * 0.82)
+            + 0.015 * cos(5 * angle + elapsed * 0.57)
+            + 0.008 * sin(2 * angle + elapsed * 0.31)
+            + 0.006 * sin(8 * angle - elapsed * 0.47)
+    }
+}
+
 struct HealthspanOrbParticle: Equatable {
     let angle: Double
     let phase: Double
@@ -47,6 +67,7 @@ struct HealthspanParticleField: View {
     @State private var visible = false
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var epoch = Date()
+    var ready = true
 
     static func animates(reduceMotion: Bool, active: Bool, visible: Bool, lowPower: Bool) -> Bool {
         !reduceMotion && active && visible && !lowPower
@@ -55,11 +76,7 @@ struct HealthspanParticleField: View {
     // Independent decorative membrane, not a physiological score.
     // Bounded radius and continuous time; never invent a pace-of-aging input.
     static func membrane(_ angle: Double, elapsed: Double) -> Double {
-        let t = elapsed
-        return 1 + 0.065 * sin(3 * angle - t * 0.82)
-            + 0.038 * cos(5 * angle + t * 0.57)
-            + 0.022 * sin(2 * angle + t * 0.31)
-            + 0.012 * sin(8 * angle - t * 0.47)
+        HealthspanOrbArt.membrane(angle, elapsed: elapsed)
     }
 
     var body: some View {
@@ -84,8 +101,8 @@ struct HealthspanParticleField: View {
         Canvas(opaque: false, rendersAsynchronously: true) { context, size in
             let diameter = min(size.width, size.height)
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let cyan = Color(hex: 0x69DBF0)
-            let base = diameter * 0.421 * (1 + 0.015 * sin(elapsed * 0.62))
+            let jade = Color(hex: ready ? HealthspanOrbArt.emerald : 0x559A8B)
+            let base = diameter * HealthspanOrbArt.shellRadiusRatio * (1 + 0.007 * sin(elapsed * 0.62))
             func membrane(_ angle: Double) -> Double {
                 Self.membrane(angle, elapsed: elapsed)
             }
@@ -104,18 +121,18 @@ struct HealthspanParticleField: View {
             let scale = diameter / 300
             context.drawLayer { halo in
                 halo.addFilter(.blur(radius: 12 * scale))
-                halo.stroke(edge, with: .color(cyan.opacity(0.29)), lineWidth: 12 * scale)
+                halo.stroke(edge, with: .color(jade.opacity(0.29)), lineWidth: 12 * scale)
             }
             context.drawLayer { halo in
                 halo.addFilter(.blur(radius: 3.5 * scale))
-                halo.stroke(edge, with: .color(cyan.opacity(0.24)), lineWidth: 3 * scale)
+                halo.stroke(edge, with: .color(jade.opacity(0.24)), lineWidth: 3 * scale)
             }
             context.fill(edge, with: .radialGradient(
-                Gradient(stops: [.init(color: Color(hex: 0x080F14), location: 0.0),
-                                 .init(color: Color(hex: 0x091B23), location: 0.47),
-                                 .init(color: Color(hex: 0x10333E), location: 0.72),
-                                 .init(color: Color(hex: 0x206576), location: 0.92),
-                                 .init(color: Color(hex: 0x163E4C), location: 1)]),
+                Gradient(stops: [.init(color: Color(hex: 0x030907), location: 0.0),
+                                 .init(color: Color(hex: 0x04110D), location: 0.47),
+                                 .init(color: Color(hex: 0x082920), location: 0.72),
+                                 .init(color: Color(hex: 0x0E5040), location: 0.92),
+                                 .init(color: Color(hex: 0x104F41), location: 1)]),
                 center: center, startRadius: 0, endRadius: base))
             var clipped = context
             clipped.clip(to: edge)
@@ -126,7 +143,7 @@ struct HealthspanParticleField: View {
                 let state = particle.position(at: elapsed)
                 let location = point(angle: state.angle, radius: base * membrane(state.angle) * state.radius)
                 let dot = particle.size * scale
-                let shell = 0.45 + 0.55 * state.radius * state.radius
+                let shell = HealthspanOrbArt.shellBrightness(radius: state.radius)
                 let level = min(4, Int(state.opacity * shell * 6))
                 guard level > 0 else { continue }
                 dust[level].addEllipse(in: CGRect(x: location.x - dot / 2, y: location.y - dot / 2,
@@ -144,16 +161,15 @@ struct HealthspanParticleField: View {
             }
             clipped.drawLayer { glow in
                 glow.addFilter(.blur(radius: max(0.5, 2 * scale)))
-                glow.fill(glows, with: .color(cyan.opacity(0.72)))
+                glow.fill(glows, with: .color(jade.opacity(0.72)))
             }
             for level in 1..<dust.count {
-                clipped.fill(dust[level], with: .color(cyan.opacity(Double(level) * 0.24)))
+                clipped.fill(dust[level], with: .color(jade.opacity(Double(level) * 0.24)))
             }
-            clipped.fill(sparks, with: .color(Color(hex: 0xC2F5FF).opacity(0.8)))
-            // Keep the edge diffuse: the animated dust and halo, rather than a
-            // rigid neon outline, create the luminous organic shell.
+            clipped.fill(sparks, with: .color(Color(hex: 0xA9FFE8).opacity(0.8)))
+            // Thin rim, with the depth carried by the annular particle field.
             context.stroke(edge, with: .linearGradient(
-                Gradient(colors: [cyan.opacity(0.36), Color(hex: 0x4581BB).opacity(0.08), cyan.opacity(0.3)]),
+                Gradient(colors: [jade.opacity(0.64), Color(hex: 0x2D957E).opacity(0.24), jade.opacity(0.59)]),
                 startPoint: .zero, endPoint: CGPoint(x: size.width, y: size.height)), lineWidth: max(0.35, 0.6 * scale))
         }
     }

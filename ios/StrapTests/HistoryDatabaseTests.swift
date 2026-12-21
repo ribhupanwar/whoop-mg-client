@@ -1138,4 +1138,169 @@ extension HistoryDatabaseTests {
         XCTAssertEqual(try database.historySampleCount(), 801)
         XCTAssertEqual(try database.metadata("legacy_json_imported"), "1")
     }
+
+    func testStressMinuteLegacySchemaMigratesAndIsolatesByDevice() throws {
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(
+            sqlite3_exec(
+                handle,
+                "CREATE TABLE stress_minute (model_version INTEGER NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (model_version, unix))",
+                nil,
+                nil,
+                nil
+            ),
+            SQLITE_OK
+        )
+        let legacyMinute = StressEngineV2.StressMinute(
+            unix: 1_700_000_000,
+            index: 1.1,
+            unclampedScore: 1.1,
+            method: .hrv,
+            confidence: .high,
+            source: .historical,
+            rrBeats: 40,
+            hr: 60,
+            measuredDurationSeconds: 60,
+            estimated: false,
+            provenance: "legacy"
+        )
+        let payload = try JSONEncoder().encode(legacyMinute)
+        var insertStmt: OpaquePointer?
+        XCTAssertEqual(
+            sqlite3_prepare_v2(handle, "INSERT INTO stress_minute (model_version, unix, payload) VALUES (2, 1700000000, ?)", -1, &insertStmt, nil),
+            SQLITE_OK
+        )
+        defer { sqlite3_finalize(insertStmt) }
+        payload.withUnsafeBytes { raw in
+            _ = sqlite3_bind_blob(insertStmt, 1, raw.baseAddress, Int32(payload.count), nil)
+        }
+        XCTAssertEqual(sqlite3_step(insertStmt), SQLITE_DONE)
+        sqlite3_finalize(insertStmt)
+        insertStmt = nil
+        sqlite3_close(handle)
+        handle = nil
+
+        // A read-only launch must replay the personal history before migration.
+        do {
+            let coldReader = try HistoryDatabase(url: url, readOnly: true)
+            XCTAssertEqual(try coldReader.personalStressMinutes(modelVersion: 2, from: 0,
+                                                               through: 1_800_000_000), [legacyMinute])
+        }
+
+        let db = try HistoryDatabase(url: url)
+        XCTAssertEqual(try db.stressMinuteCount(modelVersion: 2), 1)
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000, deviceID: "band-A").count, 0)
+
+        let minuteA = StressEngineV2.StressMinute(
+            unix: 1_700_000_060, index: 1.25, unclampedScore: 1.25, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 50, hr: 62,
+            measuredDurationSeconds: 60, estimated: false, provenance: "band-A")
+        let minuteB = StressEngineV2.StressMinute(
+            unix: 1_700_000_060, index: 2.35, unclampedScore: 2.35, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 50, hr: 75,
+            measuredDurationSeconds: 60, estimated: false, provenance: "band-B")
+        XCTAssertEqual(try db.commitStressMinutes([minuteA], modelVersion: 2, deviceID: "band-A"), 1)
+        XCTAssertEqual(try db.commitStressMinutes([minuteB], modelVersion: 2, deviceID: "band-B"), 1)
+
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000, deviceID: "band-A"), [minuteA])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000, deviceID: "band-B"), [minuteB])
+        XCTAssertEqual(try db.latestStressMinute(modelVersion: 2, atOrBefore: 1_800_000_000, deviceID: "band-A"), minuteA)
+        XCTAssertEqual(try db.latestStressMinute(modelVersion: 2, atOrBefore: 1_800_000_000, deviceID: "band-B"), minuteB)
+
+        // Deliberately collide on time across all three namespaces.
+        let personal = StressEngineV2.StressMinute(
+            unix: minuteA.unix, index: 1.8, unclampedScore: 1.8, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 45, hr: 66,
+            measuredDurationSeconds: 60, estimated: false, provenance: "personal")
+        XCTAssertEqual(try db.commitStressMinutes([personal], modelVersion: 2), 1)
+        XCTAssertEqual(try db.personalStressMinutes(modelVersion: 2, from: 0, through: 1_800_000_000),
+                       [legacyMinute, personal])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: minuteA.unix,
+                                             through: minuteA.unix, deviceID: "band-A"), [minuteA])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: 2, from: minuteB.unix,
+                                             through: minuteB.unix, deviceID: "band-B"), [minuteB])
+        XCTAssertEqual(try db.stressMinuteCount(modelVersion: 2), 4)
+    }
+
+    func testBandLinkHydratesPersistedStressAndYieldsRecoveryWithoutStarvation() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bandlink-stress-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let defaults = UserDefaults.standard
+        let priorPreferred = defaults.object(forKey: "strap.band.preferred.id.v1")
+        defer { defaults.set(priorPreferred, forKey: "strap.band.preferred.id.v1") }
+
+        let band = BandLink(
+            restoreIdentifier: nil,
+            captureDirectory: dir.appendingPathComponent("captures", isDirectory: true),
+            archiveURL: dir.appendingPathComponent("history.json")
+        )
+        let db = try HistoryDatabase(url: band.databaseURLForTesting)
+        let now = Int(Date().timeIntervalSince1970)
+        let bandA = "11111111-1111-1111-1111-111111111111"
+        let bandB = "22222222-2222-2222-2222-222222222222"
+        let minute = StressEngineV2.StressMinute(
+            unix: now - 60,
+            index: 1.55,
+            unclampedScore: 1.55,
+            method: .hrv,
+            confidence: .high,
+            source: .historical,
+            rrBeats: 48,
+            hr: 65,
+            measuredDurationSeconds: 60,
+            estimated: false,
+            provenance: "test-hydrate"
+        )
+        let scopedOnly = StressEngineV2.StressMinute(
+            unix: minute.unix, index: 2.15, unclampedScore: 2.15, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 50, hr: 72,
+            measuredDurationSeconds: 60, estimated: false, provenance: "legacy-scoped")
+        try db.commitStressMinutes([scopedOnly], modelVersion: StressEngineV2.modelVersion, deviceID: bandA)
+        try db.commitStressMinutes([minute], modelVersion: StressEngineV2.modelVersion)
+        band.setPreferredBandIDForTesting(bandA)
+        XCTAssertEqual(band.persistedStressMinutes, [minute])
+
+        band.setPreferredBandIDForTesting(bandB)
+        XCTAssertEqual(band.persistedStressMinutes, [minute])
+        let relaunched = BandLink(
+            restoreIdentifier: nil,
+            captureDirectory: dir.appendingPathComponent("captures", isDirectory: true),
+            archiveURL: dir.appendingPathComponent("history.json")
+        )
+        relaunched.setPreferredBandIDForTesting(bandB)
+        XCTAssertEqual(relaunched.persistedStressMinutes, [minute])
+        XCTAssertEqual(try db.stressMinutes(modelVersion: StressEngineV2.modelVersion, from: now - 120,
+                                             through: now, deviceID: bandA), [scopedOnly])
+        XCTAssertEqual(try db.stressMinuteCount(modelVersion: StressEngineV2.modelVersion, deviceID: bandB), 0)
+
+        // When recovery hit the per-cycle foreground budget, recalculateRetainedMetrics
+        // must proceed rather than bouncing indefinitely back to recoverSavedCaptures.
+        band.setPreferredBandIDForTesting(bandA)
+        band.historyForegroundDidBecomeActive()
+        band.setHistorySamplesForTesting((0..<120).map { offset in
+            V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(offset), unix: UInt32(now - 600 + offset), subsecQ15: 0),
+                heartRate: 62,
+                rrIntervalsMS: [offset.isMultiple(of: 2) ? 940 : 980],
+                dynamicAccelG: 0.01,
+                gravityXG: nil, gravityYG: nil, gravityZG: nil,
+                stepCounter: nil, stepCadence: nil, activityClass: 0,
+                skinTempC: nil, tempAux1C: nil, tempAux2C: nil,
+                sleepStateByte: nil, sleepState: nil,
+                cardiacFlags: nil, hrQualityFlags: nil,
+                spo2CandidateRaw: nil, spo2CandidatePct: nil,
+                spo2CandidateKind: .absent,
+                signalQualityLogVariance: nil, psnrB: nil, psnrA: nil,
+                rrPaddingValid: true
+            )
+        })
+        band.setConsecutiveForegroundRecoverySlicesForTesting(2, recoveryPending: true)
+        band.recalculateRetainedMetrics()
+        XCTAssertTrue(band.isAnalyzingHistory || band.summary != nil)
+    }
 }

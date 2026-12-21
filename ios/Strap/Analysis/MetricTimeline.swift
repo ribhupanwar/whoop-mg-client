@@ -147,7 +147,7 @@ enum MetricTimeline {
                      sleepNeedHours: Double, maxHR: Double? = nil,
                      imported: [String: WhoopImportedDay] = [:],
                      runningVO2Observations: [RunningVO2Observation] = [],
-                     calendar: Calendar = .current) -> [MetricDay] {
+                     calendar: Calendar = .current, includeRecovery: Bool = true) -> [MetricDay] {
         let byKey = Dictionary(days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let liveByDay = Dictionary(grouping: live, by: \.dateKey)
         let manualByDay = Dictionary(grouping: manual, by: \.dateKey)
@@ -160,8 +160,8 @@ enum MetricTimeline {
             guard let date = calendar.date(byAdding: .day, value: offset - count + 1, to: end) else { return nil }
             let key = JournalStore.dayKey(for: date, calendar: calendar)
             let day = byKey[key]
-            let recovery = DatedRecovery.evaluate(day: day, priorDays: days, date: date,
-                sleepNeedHours: sleepNeedHours, calendar: calendar).result.score
+            let recovery = includeRecovery ? DatedRecovery.evaluate(day: day, priorDays: days, date: date,
+                sleepNeedHours: sleepNeedHours, calendar: calendar).result.score : nil
             let sessions = liveByDay[key] ?? []
             var zones: [Double]?
             if let raw = day?.zoneSeconds, raw.count == 5, raw.allSatisfy({ $0 >= 0 }) {
