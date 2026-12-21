@@ -10,7 +10,7 @@ import unittest
 from tests.test_activity_mg_capture import imu, records
 from tools.activity_episode_metrics import score_episode_streams
 from tools.benchmark_activity_mg_labelled import (
-    CLOCK, FORMAT, annotate_windows, evaluate, validate_manifest,
+    CLOCK, FORMAT, annotate_windows, evaluate, validate_manifest, write_private_windows,
 )
 
 LABELS = ("cycling", "elliptical", "rowing", "stepper", "rest")
@@ -100,6 +100,31 @@ class LabelledMGBenchmarkTests(unittest.TestCase):
             self.assertFalse(withheld["research_replay_ready"])
             self.assertEqual(withheld["coverage"]["test"]["windows"]["unscored"], 1)
             self.assertNotIn("test", withheld)
+
+    def test_private_windows_preserve_canonical_whole_interval_ground_truth(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            entry = write_capture(root, "test", 2000, [("cycling", 6)])
+            entry["annotations"] = [
+                {"start_ms": 0, "end_ms": 25000, "label": "cycling"},
+                {"start_ms": 25000, "end_ms": 60000, "label": "rowing"},
+            ]
+            private = []
+            result = evaluate(manifest([entry]), root, qualify_only=True, export_sessions=private)
+            self.assertNotIn("test", result)
+            rows = private[0]["windows"]
+            self.assertEqual([row["label"] for row in rows], ["cycling", "cycling", None, "rowing", "rowing", "rowing"])
+            self.assertEqual([row["start_q15"] for row in rows], [i * 10 * 32768 for i in range(6)])
+            self.assertTrue(all(row["end_q15"] - row["start_q15"] == 10 * 32768 for row in rows))
+            self.assertTrue(all(len(row["vector"]) == 32 for row in rows))
+            self.assertEqual(result["coverage"]["test"]["windows"], {"cycling": 2, "rowing": 3, "unscored": 1})
+            path = root / "private-windows.json"
+            write_private_windows(path, private)
+            self.assertEqual(json.loads(path.read_text())["sessions"][0]["participant"], 0)
+            with self.assertRaises(FileExistsError):
+                write_private_windows(path, private)
+            with self.assertRaisesRegex(ValueError, "qualification-only"):
+                evaluate(manifest([entry]), root, export_sessions=[])
 
     def test_episode_edge_units_use_the_r21_window_duration(self):
         rows = [(False, "unknown", "unknown"),

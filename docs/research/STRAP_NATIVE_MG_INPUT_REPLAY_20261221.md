@@ -24,3 +24,36 @@ Input is the existing capture schema with inbound chunks plus their decoded fram
 ## Remaining gates
 
 STRAP-PC was offline; existing Ghidra exports and recorded writer findings were reused rather than repeated. No new firmware producer qualified. The locally replayed physical fixture is WHOOP 5.0, **not** labelled MG. The prior authorized MG report documents a separate 12-packet 50.44.1.0 capture, but its raw file was not accessible in this pass. No fresh MG-labelled workout or paired physical R18/R22 replay; no physical axes/orientation calibration; no native iPhone CI result claimed. Routine app validation remains required before any production adoption.
+
+## Follow-up: canonical labelled windows and retained MG checks
+
+For labelled comparisons, use the same non-overlapping, ten-second tiles and
+whole-interval annotations as the existing qualification/scoring tool:
+
+```sh
+python -m tools.benchmark_activity_mg_labelled PRIVATE_MANIFEST.json --private-windows LOCAL_WINDOWS.json
+```
+
+This mode qualifies and exports only; it never fits or scores a model. It
+preserves the canonical participant split, capture boundaries, exact
+retransmission handling, and relative Q15 start/end. Participant and capture
+names are not exported. The file still contains sensitive activity labels and
+derived motion: keep it private. A window crossing an annotation boundary has
+a null label, not an inferred activity. Use the existing evaluation rules and
+minimum cohort coverage before comparing scores. The dense parity export above
+is a separate one-second-stride input witness, not scored ground truth. Do not
+label it by the start or pick every tenth surviving row after missing windows.
+
+Read-only replays after STRAP-PC returned online:
+- Retained MG 50.44.1.0 live capture: 12 R21 packets, 7,188 exact
+  sensor scalar matches. One complete ten-second descriptor qualified;
+  all 32 features agreed within 8.89e-16. Two startup windows were rejected.
+- Separate retained MG 50.44.1.0 historical baseline: 107 inbound frames with
+  verified CRC, including 30 distinct R18 records. Swift and Python agreed on
+  R18 motion and spectral fields; 8 records had a nonzero spectral bin and all
+  30 had a nonzero period byte with zero high byte. A nonzero period alone does
+  not establish freshness or physical step cadence. No R21 or R22 Tag-6 was
+  present in this capture. Neither capture has independent workout labels.
+
+No raw capture or derived personal vector was committed. This does not qualify
+R22 live fallback or any new firmware producer for production.

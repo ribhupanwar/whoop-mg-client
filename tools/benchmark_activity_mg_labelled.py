@@ -5,6 +5,7 @@ from bisect import bisect_right
 from collections import Counter
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import struct
 
@@ -109,7 +110,7 @@ def qualified_windows(blocks):
             last_window_end = end
 
 
-def annotate_windows(blocks, annotations, subject):
+def annotate_windows(blocks, annotations, subject, *, export_rows=None):
     if not blocks:
         return []
     first_header = next(((unix, sub) for _, unix, sub in
@@ -127,10 +128,15 @@ def annotate_windows(blocks, annotations, subject):
         label = annotations[index]["label"] if index >= 0 and (end - origin) * 1000 <= ends[index] else None
         row = Window(subject, ACTIVITIES.get(label, 0), features, label if label in LABELS else UNKNOWN)
         timeline.append(TimedWindow(row, continuous))
+        if export_rows is not None:
+            export_rows.append({
+                "start_q15": start - origin, "end_q15": end - origin,
+                "joins_previous": continuous, "label": label, "vector": features,
+            })
     return timeline
 
 
-def read_cohort(entries, directory):
+def read_cohort(entries, directory, *, export_sessions=None):
     paths, seen_blocks = set(), set()
     timelines = {split: {} for split in REQUIREMENTS}
     subjects = {split: set() for split in REQUIREMENTS}
@@ -154,7 +160,11 @@ def read_cohort(entries, directory):
         person = participant_ids.setdefault(entry["participant"], len(participant_ids))
         split = entry["split"]
         subjects[split].add(person)
-        timelines[split][session] = annotate_windows(blocks, entry["annotations"], person)
+        output = [] if export_sessions is not None else None
+        timelines[split][session] = annotate_windows(blocks, entry["annotations"], person, export_rows=output)
+        if export_sessions is not None:
+            export_sessions.append({"participant": person, "session": session, "split": split,
+                                    "windows": output})
     return timelines, subjects
 
 
@@ -175,8 +185,10 @@ def qualification(timelines, subjects):
     return result
 
 
-def evaluate(document, directory, *, qualify_only=False):
-    timelines, subjects = read_cohort(validate_manifest(document), directory)
+def evaluate(document, directory, *, qualify_only=False, export_sessions=None):
+    if export_sessions is not None and not qualify_only:
+        raise ValueError("private window export requires qualification-only mode")
+    timelines, subjects = read_cohort(validate_manifest(document), directory, export_sessions=export_sessions)
     summary = qualification(timelines, subjects)
     sufficient = all(split["participants"] and not split["missing_windows"] for split in summary.values())
     output = {"domain": R21_HYBRID_DOMAIN, "window_seconds": WINDOW_SECONDS,
@@ -204,14 +216,31 @@ def evaluate(document, directory, *, qualify_only=False):
     return output
 
 
+def write_private_windows(path, sessions):
+    bundle = {"format": "strap-mg-canonical-windows-v1", "domain": R21_HYBRID_DOMAIN,
+              "clock": CLOCK, "ticks_per_second": Q15, "window_seconds": WINDOW_SECONDS,
+              "sessions": sessions}
+    data = json.dumps(bundle, separators=(",", ":"), allow_nan=False)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        output.write(data)
+        output.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--qualify-only", action="store_true")
+    parser.add_argument("--private-windows", type=Path,
+                        help="Export canonical labelled replay windows locally; never publish this file")
     args = parser.parse_args()
     try:
         document = json.loads(args.manifest.read_text(encoding="utf-8"))
-        result = evaluate(document, args.manifest.parent, qualify_only=args.qualify_only)
+        sessions = [] if args.private_windows is not None else None
+        result = evaluate(document, args.manifest.parent,
+                          qualify_only=args.qualify_only or sessions is not None, export_sessions=sessions)
+        if sessions is not None:
+            write_private_windows(args.private_windows, sessions)
     except OSError:
         parser.exit(2, "Could not open the private manifest or capture.\n")
     except (AttributeError, KeyError, TypeError, OverflowError, struct.error, json.JSONDecodeError):
