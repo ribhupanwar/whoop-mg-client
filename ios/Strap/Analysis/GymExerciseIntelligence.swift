@@ -1593,13 +1593,34 @@ enum GymExerciseIntelligence {
         for (idxCl, cl) in activeClusters.enumerated() {
             let i0 = max(0, Int(((cl[0] - 1.0) * sampleRateHz).rounded()))
             let i1 = min(ax.count, Int(((cl.last! + 0.5) * sampleRateHz).rounded()))
+            let w0Pad = max(0, i0 - Int((1.5 * sampleRateHz).rounded()))
+            let w1Pad = min(ax.count, i1 + Int((1.5 * sampleRateHz).rounded()))
             let gxS = gxDPS.map { Array($0[i0..<min($0.count, i1)]) }
             let gyS = gyDPS.map { Array($0[i0..<min($0.count, i1)]) }
             let gzS = gzDPS.map { Array($0[i0..<min($0.count, i1)]) }
-            let (ex, conf) = classifyWindow(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS)
-            let (shEx, shConf) = classifyShadow70D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
-            let w0Pad = max(0, i0 - Int((1.5 * sampleRateHz).rounded()))
-            let w1Pad = min(ax.count, i1 + Int((1.5 * sampleRateHz).rounded()))
+            let segAx = Array(ax[i0..<i1]), segAy = Array(ay[i0..<i1]), segAz = Array(az[i0..<i1])
+
+            // Stage A + Stage E fast periodic-set gate BEFORE running expensive legacy/shadow classifiers
+            let qCheck = TitanActivityIntelligence.assessR21WindowQualityV2(
+                ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS
+            )
+            let preStageE = TitanActivityIntelligence.countRepsPhysicsV2(
+                ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
+                gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gyDPS: gyDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                hz: sampleRateHz,
+                exerciseHint: nil
+            )
+            if strictPeriodicGate && (qCheck.ok || gxS != nil) {
+                let preShortOK = cl.count >= minRepsPerSet && preStageE.count >= minRepsPerSet && preStageE.acf >= 0.55 && preStageE.ibiCV <= 0.30 && (preStageE.dynRMS >= 0.12 || preStageE.angROMDeg >= 22.0)
+                if !preStageE.isPeriodicSet && !preShortOK {
+                    continue
+                }
+            }
+
+            let (ex, conf) = classifyWindow(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS)
+            let (shEx, shConf) = classifyShadow70D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let cc = detectRepEventsInternal(
                 ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
                 gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
@@ -1607,8 +1628,8 @@ enum GymExerciseIntelligence {
                 gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
                 sampleRateHz: sampleRateHz, exerciseHint: ex
             )
-            let (canEx, canConf) = classifyCanonicalShadow56D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
-            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (canEx, canConf) = classifyCanonicalShadow56D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let winLoS = Double(i0) / sampleRateHz - 0.5
             let winHiS = Double(i1) / sampleRateHz + 0.5
             let sLo = idxCl > 0 ? max(winLoS, 0.5 * (activeClusters[idxCl - 1].last! + cl[0])) : winLoS
@@ -1691,10 +1712,6 @@ enum GymExerciseIntelligence {
                 isAlt = duty < 0.55 && dwellS >= 0.85
             }
 
-            let segAx = Array(ax[i0..<i1]), segAy = Array(ay[i0..<i1]), segAz = Array(az[i0..<i1])
-            let qCheck = TitanActivityIntelligence.assessR21WindowQualityV2(
-                ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS
-            )
             var tV2Ex: String? = nil
             var tV2Conf: Double? = nil
             var tV2Cands: [TitanCandidate] = []
@@ -1722,7 +1739,7 @@ enum GymExerciseIntelligence {
                 exerciseHint: tV2Ex ?? ex.rawValue
             )
             if strictPeriodicGate && (qCheck.ok || gxS != nil) {
-                let shortCoherentOK = repCnt >= minRepsPerSet && stageE.acf >= 0.55 && stageE.ibiCV <= 0.30 && (stageE.dynRMS >= 0.12 || stageE.angROMDeg >= 22.0)
+                let shortCoherentOK = repCnt >= minRepsPerSet && stageE.count >= minRepsPerSet && stageE.acf >= 0.55 && stageE.ibiCV <= 0.30 && (stageE.dynRMS >= 0.12 || stageE.angROMDeg >= 22.0)
                 if !stageE.isPeriodicSet && !shortCoherentOK {
                     continue
                 }

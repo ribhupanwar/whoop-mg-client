@@ -153,12 +153,12 @@ def _calibrate_limits_from_cv(
             istd = np.array(inv_stds[lbl])
             dz = np.minimum(6.0, np.abs(X_cal[m] - mu) * istd)
             z = np.sqrt(np.mean(dz * dz, axis=1))
-            mp = max(0.32 if is_gym else 0.36, float(np.quantile(top_p[m], 0.08)))
-            mm = max(0.05 if is_gym else 0.06, float(np.quantile(margins[m], 0.08)))
-            mz = min(3.1 if is_gym else 2.8, max(1.8, float(np.quantile(z, 0.96))))
+            mp = max(0.32 if is_gym else 0.42, float(np.quantile(top_p[m], 0.08 if is_gym else 0.12)))
+            mm = max(0.05 if is_gym else 0.08, float(np.quantile(margins[m], 0.08 if is_gym else 0.12)))
+            mz = min(3.1 if is_gym else 2.65, max(1.8, float(np.quantile(z, 0.96 if is_gym else 0.94))))
             out[lbl] = TitanForestLimits(min_prob=mp, min_margin=mm, max_z_rms=mz, n_cal=int(m.sum()))
         else:
-            out[lbl] = TitanForestLimits(min_prob=0.38, min_margin=0.08, max_z_rms=2.6, n_cal=int(m.sum()))
+            out[lbl] = TitanForestLimits(min_prob=0.42, min_margin=0.08, max_z_rms=2.55, n_cal=int(m.sum()))
     return out
 
 
@@ -248,7 +248,7 @@ def main() -> None:
             ytr = [r[2] for r in tr_r]; ytri = np.array([c_labels.index(y) for y in ytr])
             yca = [r[2] for r in ca_r]; yte = [r[2] for r in te_r]
 
-            clf = ExtraTreesClassifier(n_estimators=36, max_depth=9, min_samples_leaf=3, random_state=42, n_jobs=1).fit(Xtr, ytri)
+            clf = ExtraTreesClassifier(n_estimators=44, max_depth=10, min_samples_leaf=3, random_state=42, n_jobs=1).fit(Xtr, ytri)
             means = {lbl: tuple(float(v) for v in Xtr[ytri == ci].mean(0)) for ci, lbl in enumerate(c_labels)}
             istds = {lbl: tuple(1.0 / max(1e-3, float(v)) for v in Xtr[ytri == ci].std(0)) for ci, lbl in enumerate(c_labels)}
             lim = _calibrate_limits_from_cv(clf.predict_proba(Xca), Xca, yca, c_labels, means, istds)
@@ -284,7 +284,7 @@ def main() -> None:
                 flt = TitanCausalHMMFilter(c_labels, stay_prob=0.88)
                 for idx_r in idxs:
                     p_raw = preds[idx_r]
-                    raw_map = {c.label: max(0.01, c.probability) for c in p_raw.top_candidates}
+                    raw_map = p_raw.all_probabilities if p_raw.all_probabilities else {c.label: max(0.01, c.probability) for c in p_raw.top_candidates}
                     sm = flt.step(raw_map)
                     top_s = max(sm, key=sm.get)
                     s_vals = sorted(sm.values(), reverse=True)
@@ -302,30 +302,30 @@ def main() -> None:
                 "ood_rej": float((acc_h[~km] == "unknown").mean()),
             })
 
-    print("Stdlib Quantized ET36(md=9) DSADS 4-Fold CV:")
+    print("Stdlib Quantized ET44(md=10) DSADS 4-Fold CV:")
     for k, flist in cardio_cv_res.items():
         print(" ", k, {m: round(float(np.mean([f[m] for f in flist])), 4) for m in flist[0]})
 
     # Fit deployable cardio_6axis and cardio_accel strictly on DSADS (using CV-calibrated quantile rules on out-of-fold / cal split)
     def build_full_cardio(idx_feat: int, name: str, has_g: bool) -> TitanForestModel:
         tr_r = [r for r in ds_61 if r[0] in (1, 2, 3, 4, 5, 6) and r[2] in c_labels]
-        ca_r = [r for r in ds_61 if r[0] in (7, 8) and r[2] in c_labels]
+        ca_r = [r for r in ds_61 if r[0] in (7, 8)]
         X_cal_full = np.stack([r[idx_feat] for r in ca_r]); y_cal_full = [r[2] for r in ca_r]
         X_tr_cv = np.stack([r[idx_feat] for r in tr_r]); y_tr_cv = np.array([c_labels.index(r[2]) for r in tr_r])
-        clf_cal = ExtraTreesClassifier(n_estimators=36, max_depth=9, min_samples_leaf=3, random_state=42, n_jobs=1).fit(X_tr_cv, y_tr_cv)
+        clf_cal = ExtraTreesClassifier(n_estimators=44, max_depth=10, min_samples_leaf=3, random_state=42, n_jobs=1).fit(X_tr_cv, y_tr_cv)
         all_r = [r for r in ds_61 if r[2] in c_labels]
         X_all = np.stack([r[idx_feat] for r in all_r]); y_all_i = np.array([c_labels.index(r[2]) for r in all_r])
-        clf_all = ExtraTreesClassifier(n_estimators=36, max_depth=9, min_samples_leaf=3, random_state=42, n_jobs=1).fit(X_all, y_all_i)
+        clf_all = ExtraTreesClassifier(n_estimators=44, max_depth=10, min_samples_leaf=3, random_state=42, n_jobs=1).fit(X_all, y_all_i)
         means = {lbl: tuple(float(v) for v in X_all[y_all_i == ci].mean(0)) for ci, lbl in enumerate(c_labels)}
         istds = {lbl: tuple(1.0 / max(1e-3, float(v)) for v in X_all[y_all_i == ci].std(0)) for ci, lbl in enumerate(c_labels)}
         lim = _calibrate_limits_from_cv(clf_cal.predict_proba(X_cal_full), X_cal_full, y_cal_full, c_labels, means, istds)
-        return _compress_sk_forest(clf_all, name=name, version="titan-v2.0", classes=c_labels, X_tr=X_all, y_tr_i=y_all_i, has_gyro=has_g, limits=lim)
+        return _compress_sk_forest(clf_all, name=name, version="titan-v2.1", classes=c_labels, X_tr=X_all, y_tr_i=y_all_i, has_gyro=has_g, limits=lim)
 
     c6_model = build_full_cardio(3, "cardio_6axis_v2", True)
     ca_model = build_full_cardio(4, "cardio_accel_v2", False)
 
-    # Verify MHEALTH & GeoTec TUG (100% unseen external benchmarks!)
-    for tag, mod, Xm, Xg in [("MHEALTH+GeoTec 6axis", c6_model, mh_61, geo_61), ("MHEALTH+GeoTec AccelOnly", ca_model, mh_37, geo_37)]:
+    # Verify MHEALTH & GeoTec TUG (100% unseen external benchmarks - Window & Causal HMM!)
+    for tag, mod, Xm, Xg, raw_mh in [("MHEALTH+GeoTec 6axis", c6_model, mh_61, geo_61, mh_raw), ("MHEALTH+GeoTec AccelOnly", ca_model, mh_37, geo_37, mh_raw)]:
         mp = [score_titan_forest_v2(TitanFeatureVector(fv.tolist(), (0,0,1), mod.has_gyro, OrientationMode.MOUNT_INVARIANT), mod) for fv in Xm]
         gp = [score_titan_forest_v2(TitanFeatureVector(fv.tolist(), (0,0,1), mod.has_gyro, OrientationMode.MOUNT_INVARIANT), mod) for fv in Xg]
         km = np.array([y in c_labels for y in y_mh])
@@ -333,7 +333,48 @@ def main() -> None:
         cls = np.array([p.top_label for p in mp])
         acc = np.array([p.accepted_label or "unknown" for p in mp])
         ak = (acc != "unknown") & km
-        print(f"External {tag}: closed_acc={(cls[km]==ya[km]).mean():.4f} acc_prec={(acc[ak]==ya[ak]).mean():.4f} cov={ak.sum()/km.sum():.4f} ood_rej={(acc[~km]=='unknown').mean():.4f} geotec_win_rej={np.mean([p.accepted_label is None for p in gp]):.4f}")
+        print(f"External {tag} WIN: closed_acc={(cls[km]==ya[km]).mean():.4f} acc_prec={(acc[ak]==ya[ak]).mean():.4f} cov={ak.sum()/km.sum():.4f} ood_rej={(acc[~km]=='unknown').mean():.4f} geotec_win_rej={np.mean([p.accepted_label is None for p in gp]):.4f}")
+        for cl_t in c_labels:
+            mc = (ya == cl_t)
+            if mc.any():
+                print(f"    WIN {cl_t}: rec={(cls[mc]==cl_t).mean():.4f} ({int((cls[mc]==cl_t).sum())}/{int(mc.sum())})")
+        # Full-prob HMM over MHEALTH subjects & GeoTec trials
+        mh_hcls, mh_hacc = [None] * len(mp), [None] * len(mp)
+        by_m = defaultdict(list)
+        for ii, r_m in enumerate(raw_mh):
+            by_m[(r_m[0], r_m[1])].append(ii)
+        for idxs in by_m.values():
+            flt = TitanCausalHMMFilter(c_labels, stay_prob=0.88)
+            for ii in idxs:
+                pr = mp[ii]
+                sm = flt.step(pr.all_probabilities or {})
+                ts = max(sm, key=sm.get)
+                sv = sorted(sm.values(), reverse=True)
+                mar = sv[0] - (sv[1] if len(sv) > 1 else 0.0)
+                lm = mod.limits[ts]
+                mh_hcls[ii] = ts
+                mh_hacc[ii] = ts if (pr.rejected_reason != "ood_z_radius" and sm[ts] >= lm.min_prob and mar >= lm.min_margin and pr.z_rms <= lm.max_z_rms) else "unknown"
+        hcls_a, hacc_a = np.array(mh_hcls), np.array(mh_hacc)
+        akh = (hacc_a != "unknown") & km
+        geo_hrej = []
+        by_g = defaultdict(list)
+        for ii, r_g in enumerate(geo_raw):
+            by_g[(r_g[0], r_g[1])].append(ii)
+        for idxs in by_g.values():
+            flt = TitanCausalHMMFilter(c_labels, stay_prob=0.88)
+            for ii in idxs:
+                pr = gp[ii]
+                sm = flt.step(pr.all_probabilities or {})
+                ts = max(sm, key=sm.get)
+                sv = sorted(sm.values(), reverse=True)
+                mar = sv[0] - (sv[1] if len(sv) > 1 else 0.0)
+                lm = mod.limits[ts]
+                geo_hrej.append(not (pr.rejected_reason != "ood_z_radius" and sm[ts] >= lm.min_prob and mar >= lm.min_margin and pr.z_rms <= lm.max_z_rms))
+        print(f"External {tag} HMM: closed_acc={(hcls_a[km]==ya[km]).mean():.4f} acc_prec={(hacc_a[akh]==ya[akh]).mean():.4f} cov={akh.sum()/km.sum():.4f} ood_rej={(hacc_a[~km]=='unknown').mean():.4f} geotec_hmm_rej={np.mean(geo_hrej):.4f}")
+        for cl_t in c_labels:
+            mc = (ya == cl_t)
+            if mc.any():
+                print(f"    HMM {cl_t}: rec={(hcls_a[mc]==cl_t).mean():.4f} ({int((hcls_a[mc]==cl_t).sum())}/{int(mc.sum())})")
 
     # 2. Load & extract Gym features (MM-Fit + RecoFit + uLift) using PURE STDLIB extract_titan_gym_features_v2!
     mm = load_mmfit_sets()

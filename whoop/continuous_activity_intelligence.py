@@ -515,9 +515,34 @@ def _extract_window_raw_imu(
 ) -> tuple[list[float], list[float], list[float], list[float] | None, list[float] | None, list[float] | None, int, int] | None:
     if not r21_raw_by_unix:
         return None
-    recs = [r21_raw_by_unix[s.unix] for s in window_v18 if s.unix in r21_raw_by_unix]
-    if len(recs) < 4:
+    ux_recs = sorted(
+        ((s.unix, r21_raw_by_unix[s.unix]) for s in window_v18 if s.unix in r21_raw_by_unix),
+        key=lambda item: item[0],
+    )
+    if len(ux_recs) < 4:
         return None
+    # Split on any missing second (dt != 1s) so FFT/ACF never alias across BLE gaps;
+    # prefer the latest contiguous run (with >= 4s) inside the window.
+    runs: list[list[IMUBuffer]] = []
+    cur_run: list[IMUBuffer] = []
+    prev_u: int | None = None
+    for u, rec in ux_recs:
+        if prev_u is not None and u == prev_u:
+            continue
+        if prev_u is None or u != prev_u + 1:
+            if cur_run:
+                runs.append(cur_run)
+            cur_run = [rec]
+        else:
+            cur_run.append(rec)
+        prev_u = u
+    if cur_run:
+        runs.append(cur_run)
+    valid_runs = [r for r in runs if len(r) >= 4]
+    if not valid_runs:
+        return None
+    recs = valid_runs[-1]
+
     ax: list[float] = []
     ay: list[float] = []
     az: list[float] = []
@@ -640,12 +665,19 @@ def detect_continuous_workouts(
                             orientation_mode=OrientationMode.MOUNT_INVARIANT,
                         )
                         pred = score_titan_forest_v2(fv, c_mod)
-                        sm = hmm_filter.step({c.label: max(0.01, c.probability) for c in pred.top_candidates})
+                        obs_probs = (
+                            pred.all_probabilities
+                            if pred.all_probabilities
+                            else {c.label: max(0.01, c.probability) for c in pred.top_candidates}
+                        )
+                        sm = hmm_filter.step(obs_probs)
                         ranked_sm = sorted(sm.items(), key=lambda kv: kv[1], reverse=True)
                         w_cands = tuple((lbl, round(p, 4)) for lbl, p in ranked_sm[:3])
                         top_s, top_sp = ranked_sm[0]
                         mar_s = top_sp - (ranked_sm[1][1] if len(ranked_sm) > 1 else 0.0)
                         lim_s = c_mod.limits.get(top_s)
+                        hr_lift = mhr - use_base
+                        step_spm = _provenance_step_rate_spm(w)
                         if (
                             pred.rejected_reason != "ood_z_radius"
                             and (lim_s is None or (top_sp >= lim_s.min_prob and mar_s >= lim_s.min_margin and pred.z_rms <= lim_s.max_z_rms))
@@ -653,7 +685,10 @@ def detect_continuous_workouts(
                             w_titan_sport = top_s
                             w_titan_conf = round(top_sp, 4)
                             mapped = _TITAN_TO_SPORT.get(top_s)
-                            if top_s == "rest" and (mhr - use_base) < 20.0:
+                            if top_s == "rest" and hr_lift >= 22.0 and step_spm < 25.0 and sm.get("cycling", 0.0) >= 0.22:
+                                kind = SportKind.INDOOR_CYCLING if step_spm < 15.0 else SportKind.CYCLING
+                                conf = max(conf, 0.68, sm.get("cycling", 0.0))
+                            elif top_s == "rest" and hr_lift < 20.0:
                                 kind = SportKind.STATIONARY_REST
                                 conf = max(conf, top_sp)
                             elif mapped == SportKind.CYCLING and kind in (SportKind.INDOOR_CYCLING, SportKind.OUTDOOR_CYCLING):
@@ -663,6 +698,9 @@ def detect_continuous_workouts(
                                 if kind in (SportKind.STRENGTH_TRAINING, SportKind.UNKNOWN) or top_sp >= 0.72:
                                     kind = mapped
                                     conf = max(conf, top_sp)
+                        elif hr_lift >= 22.0 and step_spm < 25.0 and sm.get("cycling", 0.0) >= 0.24 and pred.rejected_reason != "ood_z_radius":
+                            kind = SportKind.INDOOR_CYCLING
+                            conf = max(conf, 0.66, sm.get("cycling", 0.0))
 
                     # Eliminate false daily strength_training when full IMU shows zero periodic sets & no high cardio drive
                     if kind == SportKind.STRENGTH_TRAINING and w_titan_sport in (None, "rest"):

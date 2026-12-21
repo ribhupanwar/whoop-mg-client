@@ -629,8 +629,27 @@ enum ContinuousActivityIntelligence {
                 var ev = scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: useBase)
 
                 if let bundle = v2Bundle, let hmm = hmmFilter, (ev.sport != .stationaryRest || ev.meanAccel >= 0.045) {
-                    let recs = slice.compactMap { rawIMUByUnix[$0.unix] }
-                    if recs.count >= 4 {
+                    // Split on any missing second (dt != 1s) so FFT/ACF never alias across BLE gaps;
+                    // prefer the latest contiguous run (with >= 4s) inside the window.
+                    let uxRecs: [(Int, RawIMUSecondWindow)] = slice.compactMap { s in
+                        guard let rec = rawIMUByUnix[s.unix] else { return nil }
+                        return (s.unix, rec)
+                    }.sorted { $0.0 < $1.0 }
+                    var runs: [[RawIMUSecondWindow]] = []
+                    var curRun: [RawIMUSecondWindow] = []
+                    var prevU: Int? = nil
+                    for (u, rec) in uxRecs {
+                        if let pu = prevU, u == pu { continue }
+                        if prevU == nil || u != prevU! + 1 {
+                            if !curRun.isEmpty { runs.append(curRun) }
+                            curRun = [rec]
+                        } else {
+                            curRun.append(rec)
+                        }
+                        prevU = u
+                    }
+                    if !curRun.isEmpty { runs.append(curRun) }
+                    if let recs = runs.last(where: { $0.count >= 4 }) {
                         var axW: [Double] = [], ayW: [Double] = [], azW: [Double] = []
                         var gxW: [Double] = [], gyW: [Double] = [], gzW: [Double] = []
                         var hasG = true, arCnt = 0, grCnt = 0
@@ -655,17 +674,22 @@ enum ContinuousActivityIntelligence {
                                 accelRailSamples: arCnt, gyroRailSamples: grCnt
                             )
                             let model = hasG ? bundle.cardio6Axis : bundle.cardioAccel
+                            let stepSPM = provenanceIsolatedStepRateSPM(slice)
+                            let hrLift = ev.meanHR - useBase
                             if q.ok, let mod = model {
                                 let fv = TitanActivityIntelligence.extractCardioFeaturesV2(
                                     ax: axSub, ay: aySub, az: azSub, gxDPS: gxSub, gyDPS: gySub, gzDPS: gzSub,
                                     sampleRateHz: 25.0, orientationMode: .mountInvariant
                                 )
                                 let pred = TitanActivityIntelligence.scoreForestV2(sample: fv, model: mod)
-                                var probMap: [String: Double] = [:]
-                                for c in pred.topCandidates { probMap[c.label] = max(0.01, c.probability) }
+                                var probMap: [String: Double] = pred.allProbabilities
+                                if probMap.isEmpty {
+                                    for c in pred.topCandidates { probMap[c.label] = max(0.01, c.probability) }
+                                }
                                 let sm = hmm.step(probMap)
                                 let ranked = sm.sorted { $0.value > $1.value }
                                 ev.topCandidates = ranked.prefix(3).map { RankedCandidate(label: $0.key, probability: ($0.value * 10000).rounded() / 10000) }
+                                let cycProb = sm["cycling"] ?? 0.0
                                 if let topPair = ranked.first {
                                     let marS = topPair.value - (ranked.count > 1 ? ranked[1].value : 0.0)
                                     let limS = mod.limits[topPair.key]
@@ -673,7 +697,10 @@ enum ContinuousActivityIntelligence {
                                     if pred.rejectedReason != "ood_z_radius" && limOK {
                                         ev.titanV2Sport = topPair.key
                                         ev.titanV2Confidence = (topPair.value * 10000).rounded() / 10000
-                                        if topPair.key == "rest" && (ev.meanHR - useBase) < 20.0 {
+                                        if topPair.key == "rest" && hrLift >= 22.0 && stepSPM < 25.0 && cycProb >= 0.22 {
+                                            ev.sport = stepSPM < 15.0 ? .indoorCycling : .cycling
+                                            ev.confidence = max(ev.confidence, 0.68, cycProb)
+                                        } else if topPair.key == "rest" && hrLift < 20.0 {
                                             ev.sport = .stationaryRest
                                             ev.confidence = max(ev.confidence, topPair.value)
                                         } else if let mapped = titanToSport[topPair.key], mapped != .stationaryRest {
@@ -684,6 +711,9 @@ enum ContinuousActivityIntelligence {
                                                 ev.confidence = max(ev.confidence, topPair.value)
                                             }
                                         }
+                                    } else if hrLift >= 22.0 && stepSPM < 25.0 && cycProb >= 0.24 && pred.rejectedReason != "ood_z_radius" {
+                                        ev.sport = .indoorCycling
+                                        ev.confidence = max(ev.confidence, 0.66, cycProb)
                                     }
                                 }
                             }

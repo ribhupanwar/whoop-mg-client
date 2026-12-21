@@ -218,21 +218,40 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         let fvC = TitanActivityIntelligence.extractCardioFeaturesV2(
             ax: axC, ay: ayC, az: azC, gxDPS: gxC, gyDPS: gyC, gzDPS: gzC, sampleRateHz: 25.0
         )
-        XCTAssertEqual(fvC.features.count, 61)
-        let goldenCTail = [
-            0.00495377, 0.6054895, 0.01201612, -1.46141257, 0.0, 1.2,
-            0.2612794, 0.01047933, 0.95557368, 0.36258542, 0.93195054, 0.10443258,
-            0.15451208, -0.00060442, 2.4, 0.00071018, 1.72795774, 0.02961967,
+        XCTAssertEqual(fvC.features.count, 48)
+        let goldenC48: [Double] = [
+            0.99109539, 0.11966692, 0.05839319, 0.66953152, 0.22642342, 0.14457834, 0.1830979,
+            0.61215344, 0.03783512, 1.20206553, 0.00495377, 0.6054895, 0.01201612, -1.46141257,
+            0.0, 1.2, 0.25746433, 0.01047487, 0.95516763, 0.0291321, 4.6, 0.18292724, 0.00026915,
+            0.01563121, 0.97928949, -0.62170843, -0.84397654, 0.73443015, -0.54423859, -0.18363222,
+            0.87498268, 0.44, 0.41400036, 3.80403757, 0.36257953, 0.93195283, 2.10814239, 1.34984066,
+            0.10508757, 0.1539612, -0.02588812, 1.72691456, 0.02990472, 2.4, 0.00060281, 0.03167522,
+            0.92923733, 0.88969244,
         ]
-        for (got, exp) in zip(fvC.features.dropFirst(43), goldenCTail) {
+        for (got, exp) in zip(fvC.features, goldenC48) {
             XCTAssertEqual(got, exp, accuracy: 1e-6)
+        }
+
+        // MEMS gyroscope DC zero-rate offset invariance (+65 / -42 / +18 dps)
+        let fvCBias = TitanActivityIntelligence.extractCardioFeaturesV2(
+            ax: axC, ay: ayC, az: azC,
+            gxDPS: gxC.map { $0 + 65.0 },
+            gyDPS: gyC.map { $0 - 42.0 },
+            gzDPS: gzC.map { $0 + 18.0 },
+            sampleRateHz: 25.0
+        )
+        for (got, exp) in zip(fvCBias.features, fvC.features) {
+            XCTAssertEqual(got, exp, accuracy: 1e-9)
         }
 
         let fvCa = TitanActivityIntelligence.extractCardioFeaturesV2(
             ax: axC, ay: ayC, az: azC, sampleRateHz: 25.0
         )
-        XCTAssertEqual(fvCa.features.count, 37)
+        XCTAssertEqual(fvCa.features.count, 33)
         XCTAssertFalse(fvCa.hasGyro)
+        for (got, exp) in zip(fvCa.features, goldenC48.prefix(33)) {
+            XCTAssertEqual(got, exp, accuracy: 1e-6)
+        }
 
         let axG = (0..<600).map { 0.12 + 0.28 * sin(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
         let ayG = (0..<600).map { -0.90 + 0.22 * cos(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
@@ -261,9 +280,11 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         }
         let pc = TitanActivityIntelligence.scoreForestV2(sample: fvC, model: cMod)
         XCTAssertEqual(pc.topLabel, "walking")
-        XCTAssertEqual(pc.probability, 0.36291667, accuracy: 1e-5)
-        XCTAssertEqual(pc.zRms, 1.84659693, accuracy: 1e-4)
+        XCTAssertEqual(pc.probability, 0.45370455, accuracy: 1e-5)
+        XCTAssertEqual(pc.zRms, 1.83921937, accuracy: 1e-4)
         XCTAssertEqual(pc.topCandidates.count, 3)
+        XCTAssertFalse(pc.allProbabilities.isEmpty)
+        XCTAssertEqual(pc.allProbabilities.values.reduce(0.0, +), 1.0, accuracy: 1e-2)
 
         let pg = TitanActivityIntelligence.scoreForestV2(sample: fvG, model: gMod)
         XCTAssertEqual(pg.topLabel, "dumbbell_row")
@@ -275,6 +296,12 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(repRes.count, 6)
         XCTAssertEqual(repRes.channel, "theta_g")
         XCTAssertTrue(repRes.isPeriodicSet)
+        let repResBias = TitanActivityIntelligence.countRepsPhysicsV2(
+            ax: axG, ay: ayG, az: azG,
+            gxDPS: gxG.map { $0 + 55.0 }, gyDPS: gyG.map { $0 - 40.0 }, gzDPS: gzG.map { $0 + 25.0 },
+            hz: 50.0, exerciseHint: "bicep_curl"
+        )
+        XCTAssertEqual(repResBias.count, 6)
 
         let hnAx = (0..<1500).map { 0.05 + (($0 % 197 < 6) ? 0.45 : 0.0) }
         let hnAy = (0..<1500).map { 0.98 - (($0 % 197 < 6) ? 0.30 : 0.0) }
@@ -290,5 +317,54 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         let s1 = hmm.step(["walking": 0.85, "running": 0.10, "rest": 0.05])
         let s2 = hmm.step(["walking": 0.80, "running": 0.15, "rest": 0.05])
         XCTAssertGreaterThan(s2["walking"] ?? 0.0, s1["walking"] ?? 1.0)
+    }
+
+    func testV2StationaryHandlebarCyclingWithMEMSBiasAndBLEGapResilience() {
+        let cycU = 1_796_900_000
+        let axCyc = (0..<25).map { 0.04 * sin(2.0 * Double.pi * 4.0 * Double($0) / 25.0) }
+        let ayCyc = (0..<25).map { -0.96 + 0.03 * sin(2.0 * Double.pi * 1.0 * Double($0) / 25.0) }
+        let azCyc = [Double](repeating: 0.26, count: 25)
+        let gxCyc = (0..<25).map { 62.0 + 3.5 * cos(2.0 * Double.pi * 1.0 * Double($0) / 25.0) }
+        let gyCyc = (0..<25).map { -38.0 + 2.0 * sin(2.0 * Double.pi * 4.0 * Double($0) / 25.0) }
+        let gzCyc = [Double](repeating: 14.0, count: 25)
+        let restA0 = [Double](repeating: 0.0, count: 25)
+        let restAy0 = [Double](repeating: -1.0, count: 25)
+        let restGx = [Double](repeating: 62.0, count: 25)
+        let restGy = [Double](repeating: -38.0, count: 25)
+        let restGz = [Double](repeating: 14.0, count: 25)
+
+        var samples: [V18Sample] = []
+        var rawByUnix: [Int: ContinuousActivityIntelligence.RawIMUSecondWindow] = [:]
+        samples.reserveCapacity(480)
+        for i in 0..<480 {
+            let ux = cycU + i
+            let hr = i < 240 ? 60 : 128
+            samples.append(V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(i), unix: UInt32(ux), subsecQ15: 0),
+                heartRate: hr,
+                rrIntervalsMS: [i < 240 ? 1000 : 468],
+                dynamicAccelG: i < 240 ? 0.01 : 0.05,
+                gravityXG: 0.04,
+                gravityYG: -0.96,
+                gravityZG: 0.26,
+                stepCounter: 0,
+                activityClass: 0,
+                skinTempC: 34.0
+            ))
+            rawByUnix[ux] = ContinuousActivityIntelligence.RawIMUSecondWindow(
+                unix: ux,
+                ax: i < 240 ? restA0 : axCyc,
+                ay: i < 240 ? restAy0 : ayCyc,
+                az: i < 240 ? restA0 : azCyc,
+                gxDPS: i < 240 ? restGx : gxCyc,
+                gyDPS: i < 240 ? restGy : gyCyc,
+                gzDPS: i < 240 ? restGz : gzCyc,
+                accelRailSamples: 0,
+                gyroRailSamples: 0
+            )
+        }
+        let sessions = ContinuousActivityIntelligence.detect(samples: samples, restingHR: 60.0, rawIMUByUnix: rawByUnix)
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions.first?.sport, .indoorCycling)
     }
 }

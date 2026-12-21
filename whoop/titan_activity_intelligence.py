@@ -516,6 +516,7 @@ class TitanPrediction:
     z_rms: float
     rejected_reason: str | None
     top_candidates: tuple[TitanCandidate, ...] = ()
+    all_probabilities: dict[str, float] | None = None
 
 
 def _kmedoids_prototypes(items: Sequence[TitanPrototype], k_max: int) -> list[TitanPrototype]:
@@ -1082,18 +1083,18 @@ def _acf_peak_period(sig: Sequence[float], hz: float, min_s: float = 0.8, max_s:
     return best_r, best_lag / hz
 
 
-def _dft_spectral_summary(
+def _dft_spectral_profile(
     sig: Sequence[float],
     hz: float,
     *,
     f_min: float = 0.2,
-    f_max: float = 6.0,
-) -> tuple[float, float, float, float, float]:
-    """Deterministic zero-numpy DFT summary: (dom_hz, norm_entropy, low_band, mid_band, peak_purity)."""
+    f_max: float = 6.5,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Deterministic zero-numpy DFT profile: (dom_hz, norm_entropy, low_025_075, walk_080_195, hi_220_650, cyc_080_180, purity)."""
     n = len(sig)
     if n < 10 or hz <= 0.0:
-        return 0.0, 1.0, 0.0, 0.0, 0.0
-    # Downsample long 50/100Hz signals gently to <= 16 Hz for fast exact <6Hz spectrum
+        return 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    # Downsample long 50/100Hz signals gently to <= 16 Hz for fast exact <7Hz spectrum
     stride = max(1, int(hz // 16.0))
     if stride > 1:
         s = [statistics.fmean(sig[i : min(n, i + stride)]) for i in range(0, n, stride)]
@@ -1103,13 +1104,13 @@ def _dft_spectral_summary(
         eff_hz = hz
     m = len(s)
     if m < 8:
-        return 0.0, 1.0, 0.0, 0.0, 0.0
+        return 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
     mu = statistics.fmean(s)
     c = [v - mu for v in s]
     k_lo = max(1, int(math.ceil(f_min * m / eff_hz)))
     k_hi = min(m // 2, int(math.floor(min(f_max, eff_hz * 0.45) * m / eff_hz)))
     if k_hi < k_lo:
-        return 0.0, 1.0, 0.0, 0.0, 0.0
+        return 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
     freqs: list[float] = []
     powers: list[float] = []
     two_pi_over_m = 2.0 * math.pi / m
@@ -1125,13 +1126,27 @@ def _dft_spectral_summary(
         powers.append(re * re + im * im)
     tot = sum(powers)
     if tot <= 1e-12:
-        return 0.0, 1.0, 0.0, 0.0, 0.0
+        return 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0
     best_i = max(range(len(powers)), key=lambda idx: powers[idx])
     dom_f = freqs[best_i]
     ent = -sum((p / tot) * math.log((p / tot) + 1e-12) for p in powers) / math.log(max(2, len(powers)))
     p_row = sum(p for f, p in zip(freqs, powers) if 0.25 <= f <= 0.75) / tot
+    p_walk = sum(p for f, p in zip(freqs, powers) if 0.80 <= f <= 1.95) / tot
+    p_hi = sum(p for f, p in zip(freqs, powers) if 2.20 <= f <= 6.50) / tot
     p_cyc = sum(p for f, p in zip(freqs, powers) if 0.80 <= f <= 1.80) / tot
     purity = powers[best_i] / tot
+    return dom_f, ent, p_row, p_walk, p_hi, p_cyc, purity
+
+
+def _dft_spectral_summary(
+    sig: Sequence[float],
+    hz: float,
+    *,
+    f_min: float = 0.2,
+    f_max: float = 6.0,
+) -> tuple[float, float, float, float, float]:
+    """Deterministic zero-numpy DFT summary: (dom_hz, norm_entropy, low_band, mid_band, peak_purity)."""
+    dom_f, ent, p_row, _, _, p_cyc, purity = _dft_spectral_profile(sig, hz, f_min=f_min, f_max=f_max)
     return dom_f, ent, p_row, p_cyc, purity
 
 
@@ -1165,23 +1180,39 @@ def extract_titan_cardio_features_v2(
     sample_rate_hz: float = 25.0,
     orientation_mode: OrientationMode = OrientationMode.MOUNT_INVARIANT,
 ) -> TitanFeatureVector:
-    """Extract TITAN V2 61-D (6-axis) or 37-D (accel-only) gravity-aligned cardio features."""
-    v1 = extract_titan_cardio_features(
-        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
-    )
+    """Extract TITAN V2+ 48-D (6-axis) or 33-D (accel-only) bias-invariant gravity-aligned cardio features."""
     n = min(len(ax), len(ay), len(az))
-    has_g = v1.has_gyro
+    has_g = (
+        gx_dps is not None
+        and gy_dps is not None
+        and gz_dps is not None
+        and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
+    )
     if n < 12 or sample_rate_hz <= 0.0:
-        pad = [0.0] * (18 if has_g else 9)
-        return TitanFeatureVector(v1.features + pad, v1.posture_eg, has_g, orientation_mode)
+        return TitanFeatureVector(
+            features=[0.0] * (48 if has_g else 33),
+            posture_eg=(1.0, 0.0, 0.0),
+            has_gyro=has_g,
+            orientation_mode=orientation_mode,
+        )
 
     mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
     gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
     eg = (mx / gm, my / gm, mz / gm)
+    eg_s = sorted((abs(eg[0]), abs(eg[1]), abs(eg[2])), reverse=True)
+
     dx = [ax[i] - mx for i in range(n)]
     dy = [ay[i] - my for i in range(n)]
     dz = [az[i] - mz for i in range(n)]
-    a_par, _, h_linearity = _dominant_perp_axis(dx, dy, dz, eg)
+    a_par, a_h1, h_linearity = _dominant_perp_axis(dx, dy, dz, eg)
+    amag = [math.sqrt(dx[i] * dx[i] + dy[i] * dy[i] + dz[i] * dz[i]) for i in range(n)]
+    araw = [math.sqrt(ax[i] * ax[i] + ay[i] * ay[i] + az[i] * az[i]) for i in range(n)]
+    par_rms = math.sqrt(statistics.fmean(v * v for v in a_par))
+    tot_rms = math.sqrt(statistics.fmean(v * v for v in amag))
+    h_rms = math.sqrt(max(0.0, tot_rms * tot_rms - par_rms * par_rms))
+    jerk_a = math.sqrt(statistics.fmean((amag[i] - amag[i - 1]) ** 2 for i in range(1, n))) if n > 1 else 0.0
+    araw_rms = math.sqrt(statistics.fmean(v * v for v in araw))
+    crest_a = max(araw) / max(1e-6, araw_rms)
 
     # Low-pass gravity tilt excursion over ~0.8s
     win = max(3, int(round(0.8 * sample_rate_hz)))
@@ -1206,27 +1237,60 @@ def extract_titan_cardio_features_v2(
     ap_s = sorted(a_par)
     p95, p05 = _quantile_sorted(ap_s, 0.95), _quantile_sorted(ap_s, 0.05)
     a_asym = (p95 - abs(p05)) / max(1e-4, p95 + abs(p05))
-    ap_var = max(1e-8, statistics.fmean(v * v for v in a_par))
+    ap_var = max(1e-8, par_rms * par_rms)
     a_kurt = min(12.0, statistics.fmean(v**4 for v in a_par) / (ap_var * ap_var) - 3.0)
-    quiet_frac = sum(1 for i in range(n) if math.sqrt(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2) < 0.04) / n
-    dom_f, spec_ent, p_row, p_cyc, _ = _dft_spectral_summary(a_par, sample_rate_hz, f_min=0.2, f_max=6.0)
-    extra_a = [tilt_deg / 180.0, h_linearity, a_asym, a_kurt, quiet_frac, dom_f, spec_ent, p_row, p_cyc]
-    if not has_g or gx_dps is None or gy_dps is None or gz_dps is None:
-        return TitanFeatureVector(v1.features + extra_a, eg, False, orientation_mode)
+    quiet_frac = sum(1 for v in amag if v < 0.04) / n
 
-    g_par = [gx_dps[i] * eg[0] + gy_dps[i] * eg[1] + gz_dps[i] * eg[2] for i in range(n)]
+    dom_f, spec_ent, p_row, p_walk, p_hi, _, _ = _dft_spectral_profile(a_par, sample_rate_hz, f_min=0.2, f_max=6.5)
+    m_dom_f, m_ent, m_row, m_walk, m_hi, _, _ = _dft_spectral_profile(amag, sample_rate_hz, f_min=0.2, f_max=6.5)
+    _, _, _, _, _, _, h1_purity = _dft_spectral_profile(a_h1, sample_rate_hz, f_min=0.2, f_max=6.5)
+    step_acf_r, step_acf_period = _acf_peak_period(amag, sample_rate_hz, min_s=0.45, max_s=1.25)
+
+    lags_s = (0.3, 0.5, 0.8, 1.2, 2.0)
+    c_ap = [v - statistics.fmean(a_par) for v in a_par]
+    e_ap = sum(v * v for v in c_ap)
+    acf_par = []
+    for s in lags_s:
+        lag = int(round(s * sample_rate_hz))
+        acf_par.append(sum(c_ap[i] * c_ap[i - lag] for i in range(lag, n)) / e_ap if n > lag > 0 and e_ap > 1e-9 else 0.0)
+
+    feat_a = [
+        eg_s[0], eg_s[1], eg_s[2],
+        math.log1p(gm),
+        math.log1p(tot_rms), math.log1p(par_rms), math.log1p(h_rms), par_rms / max(1e-4, tot_rms),
+        math.log1p(jerk_a), crest_a,
+        tilt_deg / 180.0, h_linearity, a_asym, a_kurt, quiet_frac,
+        dom_f, spec_ent, p_row, p_walk, p_hi,
+        m_dom_f, m_ent, m_row, m_walk, m_hi,
+        *acf_par,
+        step_acf_r, step_acf_period, h1_purity,
+    ]
+    if not has_g or gx_dps is None or gy_dps is None or gz_dps is None:
+        return TitanFeatureVector(feat_a, eg, False, orientation_mode)
+
+    # Bias-invariant centered AC gyroscope features (immune to MEMS zero-rate DC drift)
+    gmx, gmy, gmz = statistics.fmean(gx_dps[:n]), statistics.fmean(gy_dps[:n]), statistics.fmean(gz_dps[:n])
+    cgx = [gx_dps[i] - gmx for i in range(n)]
+    cgy = [gy_dps[i] - gmy for i in range(n)]
+    cgz = [gz_dps[i] - gmz for i in range(n)]
+
+    g_par = [cgx[i] * eg[0] + cgy[i] * eg[1] + cgz[i] * eg[2] for i in range(n)]
     gp_rms = math.sqrt(statistics.fmean(v * v for v in g_par))
     g_perp_mag = [
         math.sqrt(
-            (gx_dps[i] - g_par[i] * eg[0]) ** 2
-            + (gy_dps[i] - g_par[i] * eg[1]) ** 2
-            + (gz_dps[i] - g_par[i] * eg[2]) ** 2
+            (cgx[i] - g_par[i] * eg[0]) ** 2
+            + (cgy[i] - g_par[i] * eg[1]) ** 2
+            + (cgz[i] - g_par[i] * eg[2]) ** 2
         )
         for i in range(n)
     ]
+    gmag_ac = [math.sqrt(cgx[i] * cgx[i] + cgy[i] * cgy[i] + cgz[i] * cgz[i]) for i in range(n)]
     gperp_rms = math.sqrt(statistics.fmean(v * v for v in g_perp_mag))
-    g_tot_rms = max(1e-3, math.sqrt(gp_rms**2 + gperp_rms**2))
-    vg1, _ = _dominant_pca_axis(gx_dps[:n], gy_dps[:n], gz_dps[:n])
+    g_tot_rms = max(1e-3, math.sqrt(gp_rms * gp_rms + gperp_rms * gperp_rms))
+    jerk_g = math.sqrt(statistics.fmean((gmag_ac[i] - gmag_ac[i - 1]) ** 2 for i in range(1, n))) if n > 1 else 0.0
+    crest_g = max(gmag_ac) / g_tot_rms if g_tot_rms > 0.5 else 1.0
+
+    vg1, _ = _dominant_pca_axis(cgx, cgy, cgz)
     va1, _ = _dominant_pca_axis(dx, dy, dz)
     vg_grav = abs(vg1[0] * eg[0] + vg1[1] * eg[1] + vg1[2] * eg[2])
     vg_va = abs(vg1[0] * va1[0] + vg1[1] * va1[1] + vg1[2] * va1[2])
@@ -1234,8 +1298,7 @@ def extract_titan_cardio_features_v2(
     gp_s = sorted(g_par)
     gp95, gp05 = _quantile_sorted(gp_s, 0.95), _quantile_sorted(gp_s, 0.05)
     g_asym = (gp95 - abs(gp05)) / max(1.0, gp95 + abs(gp05))
-    g_dom_f, _, g_low_ratio, _, _ = _dft_spectral_summary(g_perp_mag, sample_rate_hz, f_min=0.2, f_max=6.0)
-    a_dyn_rms = max(0.03, math.sqrt(statistics.fmean(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2 for i in range(n))))
+    a_dyn_rms = max(0.03, tot_rms)
     g_a_ratio = min(10.0, g_tot_rms / (100.0 * a_dyn_rms))
 
     blk = max(1, int(round(sample_rate_hz)))
@@ -1244,7 +1307,7 @@ def extract_titan_cardio_features_v2(
         g_1s = [
             math.sqrt(
                 statistics.fmean(
-                    gx_dps[b * blk + j] ** 2 + gy_dps[b * blk + j] ** 2 + gz_dps[b * blk + j] ** 2
+                    gmag_ac[b * blk + j] * gmag_ac[b * blk + j]
                     for j in range(blk)
                 )
             )
@@ -1255,8 +1318,27 @@ def extract_titan_cardio_features_v2(
     else:
         g_cv = 0.0
 
-    extra_g = [gp_rms / g_tot_rms, gperp_rms / g_tot_rms, vg_grav, vg_va, g_asym, g_dom_f, g_low_ratio, g_a_ratio, g_cv]
-    return TitanFeatureVector(v1.features + extra_a + extra_g, eg, True, orientation_mode)
+    g_dom_f, _, g_row, g_walk, g_hi, _, _ = _dft_spectral_profile(gmag_ac, sample_rate_hz, f_min=0.2, f_max=6.5)
+    step_acf_g, _ = _acf_peak_period(gmag_ac, sample_rate_hz, min_s=0.45, max_s=1.25)
+
+    feat_g = [
+        math.log1p(g_tot_rms),
+        gp_rms / g_tot_rms,
+        gperp_rms / g_tot_rms,
+        math.log1p(jerk_g),
+        crest_g,
+        vg_grav,
+        vg_va,
+        g_asym,
+        g_a_ratio,
+        g_cv,
+        g_dom_f,
+        g_row,
+        g_walk,
+        g_hi,
+        step_acf_g,
+    ]
+    return TitanFeatureVector(feat_a + feat_g, eg, True, orientation_mode)
 
 
 def extract_titan_gym_features_v2(
@@ -1565,6 +1647,7 @@ def score_titan_forest_v2(
             TitanCandidate(label=cls_i, probability=p_i, score=p_i, z_rms=z_i)
             for cls_i, p_i, z_i in ranked[:3]
         ),
+        all_probabilities={model.classes[i]: probs[i] for i in range(nc)},
     )
 
 
@@ -1741,9 +1824,18 @@ def count_reps_physics_v2(
         and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
     )
     ang_rom = 0.0
+    cgx: list[float] | None = None
+    cgy: list[float] | None = None
+    cgz: list[float] | None = None
     if has_g and gx_dps is not None and gy_dps is not None and gz_dps is not None:
-        vg1, _ = _dominant_pca_axis(gx_dps[:n], gy_dps[:n], gz_dps[:n])
-        g_dom = [gx_dps[i] * vg1[0] + gy_dps[i] * vg1[1] + gz_dps[i] * vg1[2] for i in range(n)]
+        gmx = statistics.fmean(gx_dps[:n])
+        gmy = statistics.fmean(gy_dps[:n])
+        gmz = statistics.fmean(gz_dps[:n])
+        cgx = [gx_dps[i] - gmx for i in range(n)]
+        cgy = [gy_dps[i] - gmy for i in range(n)]
+        cgz = [gz_dps[i] - gmz for i in range(n)]
+        vg1, _ = _dominant_pca_axis(cgx, cgy, cgz)
+        g_dom = [cgx[i] * vg1[0] + cgy[i] * vg1[1] + cgz[i] * vg1[2] for i in range(n)]
         rho_g = math.exp(-1.0 / (2.0 * hz))
         th = 0.0
         th_raw: list[float] = []
@@ -1816,9 +1908,9 @@ def count_reps_physics_v2(
     rep_times = [round(i / hz, 3) for i, _ in peaks]
     cnt = len(rep_times)
     # Alternating curl detection: long cycle (>2.9s) with low gyro duty -> 2x bilateral total reps
-    if hint in ("bicep_curl", "bicep_curls") and best_period > 2.9 and has_g and gx_dps and gy_dps and gz_dps:
+    if hint in ("bicep_curl", "bicep_curls") and best_period > 2.9 and has_g and cgx is not None and cgy is not None and cgz is not None:
         active_frac = sum(
-            1 for i in range(n) if math.sqrt(gx_dps[i] ** 2 + gy_dps[i] ** 2 + gz_dps[i] ** 2) > 35.0
+            1 for i in range(n) if math.sqrt(cgx[i] ** 2 + cgy[i] ** 2 + cgz[i] ** 2) > 35.0
         ) / n
         if active_frac < 0.75:
             cnt *= 2
