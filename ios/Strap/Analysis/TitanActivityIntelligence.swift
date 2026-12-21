@@ -1357,7 +1357,8 @@ extension TitanActivityIntelligence {
             if amag[i] < 0.04 { qCnt += 1 }
         }
         let parRms = (apSqSum / Double(n)).squareRoot()
-        let totRms = mean(amag)
+        // Match Python and the trained bundle: RMS, not mean magnitude.
+        let totRms = mean(amag.map { $0 * $0 }).squareRoot()
         let hRms = max(0.0, totRms * totRms - parRms * parRms).squareRoot()
         var jerkAcc = 0.0
         if n > 1 {
