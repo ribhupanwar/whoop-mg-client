@@ -20,6 +20,23 @@ enum ContinuousActivityIntelligence {
         var isCycling: Bool { self == .cycling || self == .indoorCycling || self == .outdoorCycling }
     }
 
+    struct RankedCandidate: Codable, Equatable {
+        let label: String
+        let probability: Double
+    }
+
+    struct RawIMUSecondWindow: Equatable {
+        let unix: Int
+        let ax: [Double]
+        let ay: [Double]
+        let az: [Double]
+        let gxDPS: [Double]?
+        let gyDPS: [Double]?
+        let gzDPS: [Double]?
+        let accelRailSamples: Int
+        let gyroRailSamples: Int
+    }
+
     struct ContinuousSession: Codable, Equatable, Identifiable {
         let startUnix: Int
         let endUnix: Int
@@ -34,6 +51,9 @@ enum ContinuousActivityIntelligence {
         var confirmedUnix: Int? = nil
         var detectionLatencyS: Int = 0
         var stepDelta: Int = 0
+        var topCandidates: [RankedCandidate] = []
+        var titanV2Sport: String? = nil
+        var titanV2Confidence: Double? = nil
 
         var id: Int { startUnix }
         var durationS: Int { max(0, endUnix - startUnix + 1) }
@@ -51,7 +71,10 @@ enum ContinuousActivityIntelligence {
             spectralConsistencyCPM: Double?,
             confirmedUnix: Int? = nil,
             detectionLatencyS: Int = 0,
-            stepDelta: Int = 0
+            stepDelta: Int = 0,
+            topCandidates: [RankedCandidate] = [],
+            titanV2Sport: String? = nil,
+            titanV2Confidence: Double? = nil
         ) {
             self.startUnix = startUnix
             self.endUnix = endUnix
@@ -66,12 +89,16 @@ enum ContinuousActivityIntelligence {
             self.confirmedUnix = confirmedUnix
             self.detectionLatencyS = detectionLatencyS
             self.stepDelta = stepDelta
+            self.topCandidates = topCandidates
+            self.titanV2Sport = titanV2Sport
+            self.titanV2Confidence = titanV2Confidence
         }
 
         private enum CodingKeys: String, CodingKey {
             case startUnix, endUnix, sport, confidence, provenance, meanHRBPM
             case meanDynAccelG, pausedSeconds, orientationChanges, spectralConsistencyCPM
             case confirmedUnix, detectionLatencyS, stepDelta
+            case topCandidates, titanV2Sport, titanV2Confidence
         }
 
         init(from decoder: Decoder) throws {
@@ -89,19 +116,25 @@ enum ContinuousActivityIntelligence {
             confirmedUnix = try c.decodeIfPresent(Int.self, forKey: .confirmedUnix)
             detectionLatencyS = try c.decodeIfPresent(Int.self, forKey: .detectionLatencyS) ?? 0
             stepDelta = try c.decodeIfPresent(Int.self, forKey: .stepDelta) ?? 0
+            topCandidates = try c.decodeIfPresent([RankedCandidate].self, forKey: .topCandidates) ?? []
+            titanV2Sport = try c.decodeIfPresent(String.self, forKey: .titanV2Sport)
+            titanV2Confidence = try c.decodeIfPresent(Double.self, forKey: .titanV2Confidence)
         }
     }
 
     private struct WindowEval {
         let startUnix: Int
         let endUnix: Int
-        let sport: SportKind
-        let confidence: Double
+        var sport: SportKind
+        var confidence: Double
         let provenance: FirmwareMotionTelemetry.MotionSourceProvenance
         let meanHR: Double
         let meanAccel: Double
         let orientationChanges: Int
         let spectralCPM: Double?
+        var topCandidates: [RankedCandidate] = []
+        var titanV2Sport: String? = nil
+        var titanV2Confidence: Double? = nil
     }
 
     /// Sums positive step increments without bridging provenance switches or transient counter wraps.
@@ -466,19 +499,19 @@ enum ContinuousActivityIntelligence {
         let nonSmooth = orientChanges >= 1 || burstRatio >= 0.06
         var strengthBase = 0.0
         if (stepSPM < 42.0 && (
-            (meanAccel >= 0.11 && (hrLift >= 8.0 || orientChanges >= 2 || burstRatio >= 0.08))
-            || (meanAccel >= 0.062 && hrLift >= 11.0 && (nonSmooth || p90Dyn >= 0.075))
-            || (meanGyro >= 18.0 && (orientChanges >= 2 || burstRatio >= 0.08))
-        )) || (stepSPM < 68.0 && walkFrac < 0.45 && meanAccel >= 0.14 && nonSmooth && hrLift >= 7.0) {
+            (meanAccel >= 0.11 && (hrLift >= 12.0 || orientChanges >= 2 || burstRatio >= 0.08))
+            || (meanAccel >= 0.085 && hrLift >= 14.0 && (nonSmooth || p90Dyn >= 0.085))
+            || (meanGyro >= 18.0 && (hrLift >= 14.0 || meanAccel >= 0.145) && (orientChanges >= 2 || burstRatio >= 0.08))
+        )) || (stepSPM < 68.0 && walkFrac < 0.45 && meanAccel >= 0.14 && nonSmooth && hrLift >= 10.0) {
             strengthBase += 0.56
         }
-        if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (orientChanges >= 1 || burstRatio >= 0.08) { strengthBase += 0.28 }
-        if p90Dyn >= 0.070 && hrLift >= 10.0 && stepSPM < 68.0 && walkFrac < 0.45 { strengthBase += 0.22 }
-        if meanAccel >= 0.062 && hrLift >= 22.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { strengthBase += 0.24 }
+        if meanGyro >= 18.0 && stepSPM < 35.0 && walkFrac < 0.25 && (hrLift >= 14.0 || meanAccel >= 0.145) && (orientChanges >= 1 || burstRatio >= 0.08) { strengthBase += 0.28 }
+        if p90Dyn >= 0.080 && hrLift >= 12.0 && stepSPM < 68.0 && walkFrac < 0.45 { strengthBase += 0.22 }
+        if meanAccel >= 0.080 && hrLift >= 22.0 && stepSPM < 65.0 && walkFrac < 0.35 && nonSmooth { strengthBase += 0.24 }
 
-        // Strength-specific IMU onset signatures (works even without HR elevation)
+        // Strength-specific IMU onset signatures (guarded against resting daily arm gestures)
         var strengthSig = 0.0
-        if !r21Rows.isEmpty {
+        if !r21Rows.isEmpty && (hrLift >= 12.0 || meanAccel >= 0.145) {
             // Crest factor: impulsive bursts have high peak/RMS ratio
             let accelSeries = r21Rows.map(\.centeredAccelerationRMSG).compactMap { $0 }
             if accelSeries.count >= 10 {
@@ -532,13 +565,25 @@ enum ContinuousActivityIntelligence {
         return out
     }
 
+    private static let titanToSport: [String: SportKind] = [
+        "rest": .stationaryRest,
+        "walking": .walking,
+        "running": .running,
+        "cycling": .cycling,
+        "elliptical": .elliptical,
+        "rowing": .rowing,
+        "stair_climbing": .walking,
+    ]
+
     static func detect(
         samples: [V18Sample],
         imuByUnix: [Int: PhysiologicalFeatureProvider.V21SecondSummary] = [:],
         v22ByUnix: [Int: PhysiologicalFeatureProvider.V22SecondSummary] = [:],
         restingHR: Double = 62.0,
         minimumDurationS: Int = 120,
-        maxPauseS: Int = 90
+        maxPauseS: Int = 90,
+        rawIMUByUnix: [Int: RawIMUSecondWindow] = [:],
+        enableTitanV2: Bool = true
     ) -> [ContinuousSession] {
         var dedup: [Int: V18Sample] = [:]
         for s in samples {
@@ -550,6 +595,9 @@ enum ContinuousActivityIntelligence {
 
         var posMap: [Int: Int] = [:]
         for (i, s) in ordered.enumerated() { posMap[s.unix] = i }
+
+        let v2Bundle = (enableTitanV2 && !rawIMUByUnix.isEmpty) ? TitanV2DefaultBundles.decoded : nil
+        let hmmFilter = v2Bundle != nil ? TitanCausalHMMFilter(states: titanToSport.keys.sorted(), stayProb: 0.88) : nil
 
         let confirmS = min(75, minimumDurationS)
         var windows: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
@@ -578,7 +626,82 @@ enum ContinuousActivityIntelligence {
                 let effBase = rb.map { max(restingHR, min(86.0, $0)) } ?? restingHR
                 if let lu = lastEvU, startU - lu > 120 { latchedBase = nil }
                 let useBase = latchedBase ?? effBase
-                let ev = scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: useBase)
+                var ev = scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: useBase)
+
+                if let bundle = v2Bundle, let hmm = hmmFilter, (ev.sport != .stationaryRest || ev.meanAccel >= 0.045) {
+                    let recs = slice.compactMap { rawIMUByUnix[$0.unix] }
+                    if recs.count >= 4 {
+                        var axW: [Double] = [], ayW: [Double] = [], azW: [Double] = []
+                        var gxW: [Double] = [], gyW: [Double] = [], gzW: [Double] = []
+                        var hasG = true, arCnt = 0, grCnt = 0
+                        for rec in recs {
+                            arCnt += rec.accelRailSamples
+                            grCnt += rec.gyroRailSamples
+                            axW.append(contentsOf: rec.ax); ayW.append(contentsOf: rec.ay); azW.append(contentsOf: rec.az)
+                            if hasG, let gx = rec.gxDPS, let gy = rec.gyDPS, let gz = rec.gzDPS, gx.count == rec.ax.count {
+                                gxW.append(contentsOf: gx); gyW.append(contentsOf: gy); gzW.append(contentsOf: gz)
+                            } else {
+                                hasG = false
+                            }
+                        }
+                        if axW.count >= 25 {
+                            let sub = min(axW.count, 125)
+                            let axSub = Array(axW.suffix(sub)), aySub = Array(ayW.suffix(sub)), azSub = Array(azW.suffix(sub))
+                            let gxSub = hasG ? Array(gxW.suffix(sub)) : nil
+                            let gySub = hasG ? Array(gyW.suffix(sub)) : nil
+                            let gzSub = hasG ? Array(gzW.suffix(sub)) : nil
+                            let q = TitanActivityIntelligence.assessR21WindowQualityV2(
+                                ax: axSub, ay: aySub, az: azSub, gxDPS: gxSub, gyDPS: gySub, gzDPS: gzSub,
+                                accelRailSamples: arCnt, gyroRailSamples: grCnt
+                            )
+                            let model = hasG ? bundle.cardio6Axis : bundle.cardioAccel
+                            if q.ok, let mod = model {
+                                let fv = TitanActivityIntelligence.extractCardioFeaturesV2(
+                                    ax: axSub, ay: aySub, az: azSub, gxDPS: gxSub, gyDPS: gySub, gzDPS: gzSub,
+                                    sampleRateHz: 25.0, orientationMode: .mountInvariant
+                                )
+                                let pred = TitanActivityIntelligence.scoreForestV2(sample: fv, model: mod)
+                                var probMap: [String: Double] = [:]
+                                for c in pred.topCandidates { probMap[c.label] = max(0.01, c.probability) }
+                                let sm = hmm.step(probMap)
+                                let ranked = sm.sorted { $0.value > $1.value }
+                                ev.topCandidates = ranked.prefix(3).map { RankedCandidate(label: $0.key, probability: ($0.value * 10000).rounded() / 10000) }
+                                if let topPair = ranked.first {
+                                    let marS = topPair.value - (ranked.count > 1 ? ranked[1].value : 0.0)
+                                    let limS = mod.limits[topPair.key]
+                                    let limOK = limS.map { topPair.value >= $0.minProb && marS >= $0.minMargin && pred.zRms <= $0.maxZRms } ?? true
+                                    if pred.rejectedReason != "ood_z_radius" && limOK {
+                                        ev.titanV2Sport = topPair.key
+                                        ev.titanV2Confidence = (topPair.value * 10000).rounded() / 10000
+                                        if topPair.key == "rest" && (ev.meanHR - useBase) < 20.0 {
+                                            ev.sport = .stationaryRest
+                                            ev.confidence = max(ev.confidence, topPair.value)
+                                        } else if let mapped = titanToSport[topPair.key], mapped != .stationaryRest {
+                                            if mapped == .cycling && ev.sport.isCycling {
+                                                ev.confidence = max(ev.confidence, topPair.value)
+                                            } else if ev.sport == .strengthTraining || ev.sport == .unknown || topPair.value >= 0.72 {
+                                                ev.sport = mapped
+                                                ev.confidence = max(ev.confidence, topPair.value)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if ev.sport == .strengthTraining && (ev.titanV2Sport == nil || ev.titanV2Sport == "rest") {
+                                let repRes = TitanActivityIntelligence.countRepsPhysicsV2(
+                                    ax: axW, ay: ayW, az: azW,
+                                    gxDPS: hasG ? gxW : nil, gyDPS: hasG ? gyW : nil, gzDPS: hasG ? gzW : nil,
+                                    hz: 25.0
+                                )
+                                if !repRes.isPeriodicSet && (ev.meanHR - useBase) < 24.0 {
+                                    ev.sport = .unknown
+                                    ev.confidence = min(0.45, ev.confidence)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if ev.sport != .stationaryRest && ev.sport != .unknown {
                     if latchedBase == nil { latchedBase = effBase }
                     lastEvU = slice.last?.unix
@@ -589,6 +712,7 @@ enum ContinuousActivityIntelligence {
             var scan = idx + 1
             while scan <= nextIdx && scan < ordered.count {
                 if ordered[scan].unix - ordered[scan - 1].unix - 1 > maxPauseS {
+                    hmmFilter?.reset()
                     segFloorIdx = scan
                     segID += 1
                     loB = scan
@@ -749,10 +873,22 @@ enum ContinuousActivityIntelligence {
             let lowHRLowConfBrief = !hasIMU && dominant == .strengthTraining && meanConf < 0.62 && stepDeltaVal < 20 && meanHRVal < 105.0
             let briefHousehold = !hasIMU && netActiveS < 270 && (meanHRVal - baseUsed) < 36.0
             let excessPauseNonIMU = !hasIMU && Double(bridgedPauseSeconds) > 0.30 * Double(max(1, refDur))
+            let lowStrengthR21Daily = hasIMU && dominant == .strengthTraining && (meanHRVal - baseUsed) < 20.0 && meanDynAcc < 0.145 && meanHRVal < 96.0
             let confirmU = max(refStart, causalConfirmU ?? first.eval.endUnix)
-            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !lowStrainLowPower && !lowDynNonStep && !lowHRLowConfBrief && !briefHousehold && !excessPauseNonIMU else { return }
+            guard refDur >= minimumDurationS && activeFrac >= minFrac && !lowDriveBrief && !lowHRNonLocomotor && !lowStrainLowPower && !lowDynNonStep && !lowHRLowConfBrief && !briefHousehold && !excessPauseNonIMU && !lowStrengthR21Daily else { return }
             let spm = Double(stepDeltaVal) / max(1.0, Double(refDur) / 60.0)
             let finalSport: SportKind = (dominant == .strengthTraining && (meanHRVal - baseUsed) >= 35.0 && meanHRVal >= 140.0 && spm >= 30.0 && meanDynAcc >= 0.16) ? .mixedHIIT : dominant
+            var aggCands: [String: [Double]] = [:]
+            for row in active {
+                for c in row.eval.topCandidates { aggCands[c.label, default: []].append(c.probability) }
+            }
+            let sessCands = aggCands
+                .map { RankedCandidate(label: $0.key, probability: (Stats.mean($0.value) * 10000).rounded() / 10000) }
+                .sorted { $0.probability > $1.probability }
+                .prefix(3)
+            let tSports = active.compactMap(\.eval.titanV2Sport)
+            let tConfs = active.compactMap(\.eval.titanV2Confidence)
+            let domTitan = Dictionary(grouping: tSports, by: { $0 }).max { $0.value.count < $1.value.count }?.key
             sessions.append(ContinuousSession(
                 startUnix: refStart,
                 endUnix: refEnd,
@@ -766,7 +902,10 @@ enum ContinuousActivityIntelligence {
                 spectralConsistencyCPM: cpms.isEmpty ? nil : Stats.median(cpms),
                 confirmedUnix: confirmU,
                 detectionLatencyS: max(0, confirmU - refStart),
-                stepDelta: max(0, stepDeltaVal)
+                stepDelta: max(0, stepDeltaVal),
+                topCandidates: Array(sessCands),
+                titanV2Sport: domTitan,
+                titanV2Confidence: tConfs.isEmpty ? nil : (Stats.mean(tConfs) * 10000).rounded() / 10000
             ))
             lastEmittedEnd = refEnd
         }

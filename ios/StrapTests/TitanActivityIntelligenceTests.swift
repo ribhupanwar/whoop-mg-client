@@ -206,4 +206,89 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(segs[1].startUnix, 1480)
         XCTAssertEqual(fsm.state, .endedWorkout)
     }
+
+    func testV2GoldenParityBundleStageEAndHardNegatives() {
+        let axC = (0..<125).map { 0.18 * sin(2.0 * Double.pi * 1.15 * Double($0) / 25.0) + 0.05 }
+        let ayC = (0..<125).map { 0.95 + 0.22 * cos(2.0 * Double.pi * 1.15 * Double($0) / 25.0) }
+        let azC = (0..<125).map { 0.22 * sin(2.0 * Double.pi * 2.30 * Double($0) / 25.0) - 0.12 }
+        let gxC = (0..<125).map { 55.0 * cos(2.0 * Double.pi * 1.15 * Double($0) / 25.0) }
+        let gyC = (0..<125).map { 22.0 * sin(2.0 * Double.pi * 1.15 * Double($0) / 25.0) }
+        let gzC = (0..<125).map { -18.0 * cos(2.0 * Double.pi * 1.15 * Double($0) / 25.0) }
+
+        let fvC = TitanActivityIntelligence.extractCardioFeaturesV2(
+            ax: axC, ay: ayC, az: azC, gxDPS: gxC, gyDPS: gyC, gzDPS: gzC, sampleRateHz: 25.0
+        )
+        XCTAssertEqual(fvC.features.count, 61)
+        let goldenCTail = [
+            0.00495377, 0.6054895, 0.01201612, -1.46141257, 0.0, 1.2,
+            0.2612794, 0.01047933, 0.95557368, 0.36258542, 0.93195054, 0.10443258,
+            0.15451208, -0.00060442, 2.4, 0.00071018, 1.72795774, 0.02961967,
+        ]
+        for (got, exp) in zip(fvC.features.dropFirst(43), goldenCTail) {
+            XCTAssertEqual(got, exp, accuracy: 1e-6)
+        }
+
+        let fvCa = TitanActivityIntelligence.extractCardioFeaturesV2(
+            ax: axC, ay: ayC, az: azC, sampleRateHz: 25.0
+        )
+        XCTAssertEqual(fvCa.features.count, 37)
+        XCTAssertFalse(fvCa.hasGyro)
+
+        let axG = (0..<600).map { 0.12 + 0.28 * sin(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
+        let ayG = (0..<600).map { -0.90 + 0.22 * cos(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
+        let azG = (0..<600).map { 0.15 + 0.18 * sin(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
+        let gxG = (0..<600).map { 110.0 * sin(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
+        let gyG = (0..<600).map { 25.0 * cos(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
+        let gzG = (0..<600).map { 15.0 * sin(2.0 * Double.pi * 0.5 * Double($0) / 50.0) }
+        let fvG = TitanActivityIntelligence.extractGymFeaturesV2(
+            ax: axG, ay: ayG, az: azG, gxDPS: gxG, gyDPS: gyG, gzDPS: gzG, sampleRateHz: 50.0, orientationMode: .wristStandard
+        )
+        XCTAssertEqual(fvG.features.count, 55)
+        let goldenGTail = [
+            0.9980687, 0.66338161, 0.786046, 1.98, 0.79773222, 1.98,
+            0.16426649, 0.06781006, 0.2558042, 0.87228427, 0.41675456, 0.79784464,
+            1.98, 0.95455075, 0.41067594, 0.64383023, 0.0, 0.8853681,
+        ]
+        for (got, exp) in zip(fvG.features.dropFirst(37), goldenGTail) {
+            XCTAssertEqual(got, exp, accuracy: 1e-6)
+        }
+
+        guard let bundle = TitanV2DefaultBundles.decoded,
+              let cMod = bundle.cardio6Axis,
+              let gMod = bundle.gym6Axis else {
+            XCTFail("Failed to decode embedded TitanV2DefaultBundles")
+            return
+        }
+        let pc = TitanActivityIntelligence.scoreForestV2(sample: fvC, model: cMod)
+        XCTAssertEqual(pc.topLabel, "walking")
+        XCTAssertEqual(pc.probability, 0.36291667, accuracy: 1e-5)
+        XCTAssertEqual(pc.zRms, 1.84659693, accuracy: 1e-4)
+        XCTAssertEqual(pc.topCandidates.count, 3)
+
+        let pg = TitanActivityIntelligence.scoreForestV2(sample: fvG, model: gMod)
+        XCTAssertEqual(pg.topLabel, "dumbbell_row")
+        XCTAssertEqual(pg.probability, 0.20011111, accuracy: 1e-5)
+
+        let repRes = TitanActivityIntelligence.countRepsPhysicsV2(
+            ax: axG, ay: ayG, az: azG, gxDPS: gxG, gyDPS: gyG, gzDPS: gzG, hz: 50.0, exerciseHint: "bicep_curl"
+        )
+        XCTAssertEqual(repRes.count, 6)
+        XCTAssertEqual(repRes.channel, "theta_g")
+        XCTAssertTrue(repRes.isPeriodicSet)
+
+        let hnAx = (0..<1500).map { 0.05 + (($0 % 197 < 6) ? 0.45 : 0.0) }
+        let hnAy = (0..<1500).map { 0.98 - (($0 % 197 < 6) ? 0.30 : 0.0) }
+        let hnAz = (0..<1500).map { 0.10 + (($0 % 241 < 5) ? 0.25 : 0.0) }
+        let hnGx = (0..<1500).map { ($0 % 197 < 6) ? 90.0 : 2.0 }
+        let hnGy = (0..<1500).map { ($0 % 241 < 5) ? 30.0 : 1.5 }
+        let hnGz = (0..<1500).map { ($0 % 197 < 6) ? 20.0 : 1.0 }
+        XCTAssertTrue(GymExerciseIntelligence.analyzeSession(
+            ax: hnAx, ay: hnAy, az: hnAz, gxDPS: hnGx, gyDPS: hnGy, gzDPS: hnGz, sampleRateHz: 50.0
+        ).sets.isEmpty)
+
+        let hmm = TitanCausalHMMFilter(states: ["walking", "running", "rest"], stayProb: 0.88)
+        let s1 = hmm.step(["walking": 0.85, "running": 0.10, "rest": 0.05])
+        let s2 = hmm.step(["walking": 0.80, "running": 0.15, "rest": 0.05])
+        XCTAssertGreaterThan(s2["walking"] ?? 0.0, s1["walking"] ?? 1.0)
+    }
 }

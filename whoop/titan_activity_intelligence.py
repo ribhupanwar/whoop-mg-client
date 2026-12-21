@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
+import json
 import math
+from pathlib import Path
 import statistics
 from typing import Sequence
 
@@ -492,8 +495,18 @@ class TitanPrototypeBundle:
 
 
 @dataclass(frozen=True)
+class TitanCandidate:
+    """Ranked sport or exercise prediction candidate with probability and OOD radius."""
+
+    label: str
+    probability: float
+    score: float
+    z_rms: float
+
+
+@dataclass(frozen=True)
 class TitanPrediction:
-    """Calibrated TITAN prediction with top-1/margin, confidence, OOD diagnostics, and family."""
+    """Calibrated TITAN prediction with top-1/margin, confidence, OOD diagnostics, and top-k."""
 
     accepted_label: str | None
     top_label: str
@@ -502,6 +515,7 @@ class TitanPrediction:
     probability: float
     z_rms: float
     rejected_reason: str | None
+    top_candidates: tuple[TitanCandidate, ...] = ()
 
 
 def _kmedoids_prototypes(items: Sequence[TitanPrototype], k_max: int) -> list[TitanPrototype]:
@@ -677,6 +691,10 @@ def score_titan_classifier(
         probability=prob,
         z_rms=top_z,
         rejected_reason=reason,
+        top_candidates=tuple(
+            TitanCandidate(label=cls_i, probability=exps[idx] / max(1e-12, sum(exps)), score=sc_i, z_rms=z_i)
+            for idx, (cls_i, sc_i, z_i) in enumerate(scored[:3])
+        ),
     )
 
 
@@ -1008,3 +1026,823 @@ class TitanMultisportStateMachine:
         if self.completed:
             self.state = LifecycleState.ENDED_WORKOUT
         return list(self.completed)
+
+
+# ---------------------------------------------------------------------------
+# TITAN V2: Pure-Stdlib Gravity-Aligned Features, ExtraTrees+Mahalanobis OOD,
+# Causal HMM Sport Filtering, and Stage E Physics-Fused Rep Counting
+# ---------------------------------------------------------------------------
+
+def _quantile_sorted(sorted_vals: Sequence[float], q: float) -> float:
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    pos = max(0.0, min(1.0, q)) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _smooth_boxcar(sig: Sequence[float], hz: float, win_s: float) -> list[float]:
+    n = len(sig)
+    if n == 0:
+        return []
+    w = max(3, int(round(win_s * hz)) | 1)
+    pad = w // 2
+    padded = [sig[0]] * pad + list(sig) + [sig[-1]] * pad
+    pref = [0.0] * (len(padded) + 1)
+    acc = 0.0
+    for i, v in enumerate(padded):
+        acc += v
+        pref[i + 1] = acc
+    inv_w = 1.0 / w
+    return [(pref[i + w] - pref[i]) * inv_w for i in range(n)]
+
+
+def _acf_peak_period(sig: Sequence[float], hz: float, min_s: float = 0.8, max_s: float = 4.2) -> tuple[float, float]:
+    n = len(sig)
+    if n < 12 or hz <= 0.0:
+        return 0.0, 0.0
+    mu = statistics.fmean(sig)
+    c = [v - mu for v in sig]
+    e = sum(v * v for v in c)
+    if e <= 1e-9:
+        return 0.0, 0.0
+    lo = max(3, int(round(min_s * hz)))
+    hi = min(n - 3, int(round(max_s * hz)))
+    if hi <= lo:
+        return 0.0, 0.0
+    step = max(1, int(round(hz / 25.0)))
+    best_r, best_lag = 0.0, lo
+    for lag in range(lo, hi + 1, step):
+        r = sum(c[i] * c[i - lag] for i in range(lag, n)) / e
+        if r > best_r:
+            best_r, best_lag = r, lag
+    return best_r, best_lag / hz
+
+
+def _dft_spectral_summary(
+    sig: Sequence[float],
+    hz: float,
+    *,
+    f_min: float = 0.2,
+    f_max: float = 6.0,
+) -> tuple[float, float, float, float, float]:
+    """Deterministic zero-numpy DFT summary: (dom_hz, norm_entropy, low_band, mid_band, peak_purity)."""
+    n = len(sig)
+    if n < 10 or hz <= 0.0:
+        return 0.0, 1.0, 0.0, 0.0, 0.0
+    # Downsample long 50/100Hz signals gently to <= 16 Hz for fast exact <6Hz spectrum
+    stride = max(1, int(hz // 16.0))
+    if stride > 1:
+        s = [statistics.fmean(sig[i : min(n, i + stride)]) for i in range(0, n, stride)]
+        eff_hz = hz / stride
+    else:
+        s = list(sig)
+        eff_hz = hz
+    m = len(s)
+    if m < 8:
+        return 0.0, 1.0, 0.0, 0.0, 0.0
+    mu = statistics.fmean(s)
+    c = [v - mu for v in s]
+    k_lo = max(1, int(math.ceil(f_min * m / eff_hz)))
+    k_hi = min(m // 2, int(math.floor(min(f_max, eff_hz * 0.45) * m / eff_hz)))
+    if k_hi < k_lo:
+        return 0.0, 1.0, 0.0, 0.0, 0.0
+    freqs: list[float] = []
+    powers: list[float] = []
+    two_pi_over_m = 2.0 * math.pi / m
+    for k in range(k_lo, k_hi + 1):
+        re = 0.0
+        im = 0.0
+        w = two_pi_over_m * k
+        for i, v in enumerate(c):
+            ang = w * i
+            re += v * math.cos(ang)
+            im -= v * math.sin(ang)
+        freqs.append(k * eff_hz / m)
+        powers.append(re * re + im * im)
+    tot = sum(powers)
+    if tot <= 1e-12:
+        return 0.0, 1.0, 0.0, 0.0, 0.0
+    best_i = max(range(len(powers)), key=lambda idx: powers[idx])
+    dom_f = freqs[best_i]
+    ent = -sum((p / tot) * math.log((p / tot) + 1e-12) for p in powers) / math.log(max(2, len(powers)))
+    p_row = sum(p for f, p in zip(freqs, powers) if 0.25 <= f <= 0.75) / tot
+    p_cyc = sum(p for f, p in zip(freqs, powers) if 0.80 <= f <= 1.80) / tot
+    purity = powers[best_i] / tot
+    return dom_f, ent, p_row, p_cyc, purity
+
+
+def _dominant_perp_axis(
+    dx: Sequence[float],
+    dy: Sequence[float],
+    dz: Sequence[float],
+    eg: tuple[float, float, float],
+) -> tuple[list[float], list[float], float]:
+    """Project dynamic accel perpendicular to gravity and find dominant horizontal PCA axis + linearity."""
+    m = len(dx)
+    a_par = [dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2] for i in range(m)]
+    px = [dx[i] - a_par[i] * eg[0] for i in range(m)]
+    py = [dy[i] - a_par[i] * eg[1] for i in range(m)]
+    pz = [dz[i] - a_par[i] * eg[2] for i in range(m)]
+    eh1, lam1 = _dominant_pca_axis(px, py, pz)
+    tot_h = max(1e-8, statistics.fmean(px[i] ** 2 + py[i] ** 2 + pz[i] ** 2 for i in range(m)))
+    linearity = min(1.0, lam1 / tot_h)
+    a_h1 = [px[i] * eh1[0] + py[i] * eh1[1] + pz[i] * eh1[2] for i in range(m)]
+    return a_par, a_h1, linearity
+
+
+def extract_titan_cardio_features_v2(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 25.0,
+    orientation_mode: OrientationMode = OrientationMode.MOUNT_INVARIANT,
+) -> TitanFeatureVector:
+    """Extract TITAN V2 61-D (6-axis) or 37-D (accel-only) gravity-aligned cardio features."""
+    v1 = extract_titan_cardio_features(
+        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
+    )
+    n = min(len(ax), len(ay), len(az))
+    has_g = v1.has_gyro
+    if n < 12 or sample_rate_hz <= 0.0:
+        pad = [0.0] * (18 if has_g else 9)
+        return TitanFeatureVector(v1.features + pad, v1.posture_eg, has_g, orientation_mode)
+
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    a_par, _, h_linearity = _dominant_perp_axis(dx, dy, dz, eg)
+
+    # Low-pass gravity tilt excursion over ~0.8s
+    win = max(3, int(round(0.8 * sample_rate_hz)))
+    bx = _smooth_boxcar(ax[:n], sample_rate_hz, 0.8)
+    by = _smooth_boxcar(ay[:n], sample_rate_hz, 0.8)
+    bz = _smooth_boxcar(az[:n], sample_rate_hz, 0.8)
+    half = win // 2
+    lo_b, hi_b = min(half, n - 1), max(min(half, n - 1) + 1, n - half)
+    cos_t = sorted(
+        max(
+            -1.0,
+            min(
+                1.0,
+                (bx[i] * eg[0] + by[i] * eg[1] + bz[i] * eg[2])
+                / max(1e-6, math.sqrt(bx[i] ** 2 + by[i] ** 2 + bz[i] ** 2)),
+            ),
+        )
+        for i in range(lo_b, hi_b)
+    )
+    tilt_deg = math.degrees(math.acos(_quantile_sorted(cos_t, 0.05)) - math.acos(_quantile_sorted(cos_t, 0.95)))
+
+    ap_s = sorted(a_par)
+    p95, p05 = _quantile_sorted(ap_s, 0.95), _quantile_sorted(ap_s, 0.05)
+    a_asym = (p95 - abs(p05)) / max(1e-4, p95 + abs(p05))
+    ap_var = max(1e-8, statistics.fmean(v * v for v in a_par))
+    a_kurt = min(12.0, statistics.fmean(v**4 for v in a_par) / (ap_var * ap_var) - 3.0)
+    quiet_frac = sum(1 for i in range(n) if math.sqrt(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2) < 0.04) / n
+    dom_f, spec_ent, p_row, p_cyc, _ = _dft_spectral_summary(a_par, sample_rate_hz, f_min=0.2, f_max=6.0)
+    extra_a = [tilt_deg / 180.0, h_linearity, a_asym, a_kurt, quiet_frac, dom_f, spec_ent, p_row, p_cyc]
+    if not has_g or gx_dps is None or gy_dps is None or gz_dps is None:
+        return TitanFeatureVector(v1.features + extra_a, eg, False, orientation_mode)
+
+    g_par = [gx_dps[i] * eg[0] + gy_dps[i] * eg[1] + gz_dps[i] * eg[2] for i in range(n)]
+    gp_rms = math.sqrt(statistics.fmean(v * v for v in g_par))
+    g_perp_mag = [
+        math.sqrt(
+            (gx_dps[i] - g_par[i] * eg[0]) ** 2
+            + (gy_dps[i] - g_par[i] * eg[1]) ** 2
+            + (gz_dps[i] - g_par[i] * eg[2]) ** 2
+        )
+        for i in range(n)
+    ]
+    gperp_rms = math.sqrt(statistics.fmean(v * v for v in g_perp_mag))
+    g_tot_rms = max(1e-3, math.sqrt(gp_rms**2 + gperp_rms**2))
+    vg1, _ = _dominant_pca_axis(gx_dps[:n], gy_dps[:n], gz_dps[:n])
+    va1, _ = _dominant_pca_axis(dx, dy, dz)
+    vg_grav = abs(vg1[0] * eg[0] + vg1[1] * eg[1] + vg1[2] * eg[2])
+    vg_va = abs(vg1[0] * va1[0] + vg1[1] * va1[1] + vg1[2] * va1[2])
+
+    gp_s = sorted(g_par)
+    gp95, gp05 = _quantile_sorted(gp_s, 0.95), _quantile_sorted(gp_s, 0.05)
+    g_asym = (gp95 - abs(gp05)) / max(1.0, gp95 + abs(gp05))
+    g_dom_f, _, g_low_ratio, _, _ = _dft_spectral_summary(g_perp_mag, sample_rate_hz, f_min=0.2, f_max=6.0)
+    a_dyn_rms = max(0.03, math.sqrt(statistics.fmean(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2 for i in range(n))))
+    g_a_ratio = min(10.0, g_tot_rms / (100.0 * a_dyn_rms))
+
+    blk = max(1, int(round(sample_rate_hz)))
+    nb = n // blk
+    if nb >= 3:
+        g_1s = [
+            math.sqrt(
+                statistics.fmean(
+                    gx_dps[b * blk + j] ** 2 + gy_dps[b * blk + j] ** 2 + gz_dps[b * blk + j] ** 2
+                    for j in range(blk)
+                )
+            )
+            for b in range(nb)
+        ]
+        mg1 = statistics.fmean(g_1s)
+        g_cv = math.sqrt(statistics.fmean((v - mg1) ** 2 for v in g_1s)) / max(1.0, mg1)
+    else:
+        g_cv = 0.0
+
+    extra_g = [gp_rms / g_tot_rms, gperp_rms / g_tot_rms, vg_grav, vg_va, g_asym, g_dom_f, g_low_ratio, g_a_ratio, g_cv]
+    return TitanFeatureVector(v1.features + extra_a + extra_g, eg, True, orientation_mode)
+
+
+def extract_titan_gym_features_v2(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+    orientation_mode: OrientationMode = OrientationMode.WRIST_STANDARD,
+) -> TitanFeatureVector:
+    """Extract TITAN V2 55-D (6-axis) or 37-D (accel-only) gravity-aligned gym features."""
+    v1 = extract_titan_gym_features(
+        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz, orientation_mode=orientation_mode
+    )
+    n = min(len(ax), len(ay), len(az))
+    has_g = v1.has_gyro
+    if n < 12 or sample_rate_hz <= 0.0:
+        pad = [0.0] * (18 if has_g else 8)
+        return TitanFeatureVector(v1.features + pad, v1.posture_eg, has_g, orientation_mode)
+
+    trim = int(0.10 * n) if n >= 120 else 0
+    s0, s1 = trim, n - trim
+    m = max(1, s1 - s0)
+    if m < 10:
+        pad = [0.0] * (18 if has_g else 8)
+        return TitanFeatureVector(v1.features + pad, v1.posture_eg, has_g, orientation_mode)
+
+    axc, ayc, azc = ax[s0:s1], ay[s0:s1], az[s0:s1]
+    mx, my, mz = statistics.fmean(axc), statistics.fmean(ayc), statistics.fmean(azc)
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+    dx = [axc[i] - mx for i in range(m)]
+    dy = [ayc[i] - my for i in range(m)]
+    dz = [azc[i] - mz for i in range(m)]
+
+    a_par, a_h1, h_linearity = _dominant_perp_axis(dx, dy, dz, eg)
+    v_par_rms = max(1e-6, math.sqrt(statistics.fmean(v * v for v in a_par)))
+    h1_rms = math.sqrt(statistics.fmean(v * v for v in a_h1))
+    vh_ratio = min(4.0, v_par_rms / max(1e-4, h1_rms))
+    acf_par, f_par = _acf_peak_period(a_par, sample_rate_hz, 0.7, 4.2)
+    acf_h1, f_h1 = _acf_peak_period(a_h1, sample_rate_hz, 0.7, 4.2)
+    signed_eg_z = abs(eg[2]) if orientation_mode == OrientationMode.MOUNT_INVARIANT else eg[2]
+    a_par_skew = max(-4.0, min(4.0, statistics.fmean(v**3 for v in a_par) / max(1e-8, v_par_rms**3)))
+
+    extra_a = [h_linearity, vh_ratio, acf_par, f_par, acf_h1, f_h1, signed_eg_z, a_par_skew]
+    if not has_g or gx_dps is None or gy_dps is None or gz_dps is None:
+        return TitanFeatureVector(v1.features + extra_a, eg, False, orientation_mode)
+
+    gxc, gyc, gzc = gx_dps[s0:s1], gy_dps[s0:s1], gz_dps[s0:s1]
+    eh1, _ = _dominant_pca_axis(
+        [dx[i] - a_par[i] * eg[0] for i in range(m)],
+        [dy[i] - a_par[i] * eg[1] for i in range(m)],
+        [dz[i] - a_par[i] * eg[2] for i in range(m)],
+    )
+    eh2 = (
+        eg[1] * eh1[2] - eg[2] * eh1[1],
+        eg[2] * eh1[0] - eg[0] * eh1[2],
+        eg[0] * eh1[1] - eg[1] * eh1[0],
+    )
+    g_par = [gxc[i] * eg[0] + gyc[i] * eg[1] + gzc[i] * eg[2] for i in range(m)]
+    g_h1 = [gxc[i] * eh1[0] + gyc[i] * eh1[1] + gzc[i] * eh1[2] for i in range(m)]
+    g_h2 = [gxc[i] * eh2[0] + gyc[i] * eh2[1] + gzc[i] * eh2[2] for i in range(m)]
+    g_tot = max(1e-2, math.sqrt(statistics.fmean(gxc[i] ** 2 + gyc[i] ** 2 + gzc[i] ** 2 for i in range(m))))
+    g_par_frac = math.sqrt(statistics.fmean(v * v for v in g_par)) / g_tot
+    g_h1_frac = math.sqrt(statistics.fmean(v * v for v in g_h1)) / g_tot
+    g_h2_frac = math.sqrt(statistics.fmean(v * v for v in g_h2)) / g_tot
+
+    vg1, lam_g = _dominant_pca_axis(gxc, gyc, gzc)
+    g_dom = [gxc[i] * vg1[0] + gyc[i] * vg1[1] + gzc[i] * vg1[2] for i in range(m)]
+    acf_g, f_g = _acf_peak_period(g_dom, sample_rate_hz, 0.7, 4.2)
+    g_linearity = min(1.0, lam_g / (g_tot * g_tot))
+
+    rho = math.exp(-1.0 / (1.8 * sample_rate_hz))
+    dt = 1.0 / sample_rate_hz
+    val = 0.0
+    ang: list[float] = []
+    for gd in g_dom:
+        val = rho * val + gd * dt
+        ang.append(val)
+    ang_s = sorted(ang)
+    ang_rom = (_quantile_sorted(ang_s, 0.95) - _quantile_sorted(ang_s, 0.05)) / 180.0
+
+    a_g_cross = statistics.fmean(
+        abs(a_par[i]) * math.sqrt(
+            (gxc[i] - g_par[i] * eg[0]) ** 2
+            + (gyc[i] - g_par[i] * eg[1]) ** 2
+            + (gzc[i] - g_par[i] * eg[2]) ** 2
+        )
+        for i in range(m)
+    ) / (max(1e-4, v_par_rms) * g_tot)
+    gd_s = sorted(g_dom)
+    gp95, gp05 = _quantile_sorted(gd_s, 0.95), _quantile_sorted(gd_s, 0.05)
+    g_asym = (gp95 - abs(gp05)) / max(1.0, gp95 + abs(gp05))
+    _, _, _, _, g_purity = _dft_spectral_summary(g_dom, sample_rate_hz, f_min=0.2, f_max=5.0)
+
+    extra_g = [
+        g_par_frac,
+        g_h1_frac,
+        g_h2_frac,
+        acf_g,
+        f_g,
+        g_linearity,
+        min(2.0, ang_rom),
+        min(2.0, a_g_cross),
+        g_asym,
+        g_purity,
+    ]
+    return TitanFeatureVector(v1.features + extra_a + extra_g, eg, True, orientation_mode)
+
+
+@dataclass(frozen=True)
+class TitanForestLimits:
+    """Calibrated per-class open-set acceptance thresholds (probability, margin, Mahalanobis z_rms)."""
+
+    min_prob: float
+    min_margin: float
+    max_z_rms: float
+    n_cal: int
+
+
+@dataclass
+class TitanForestModel:
+    """Compact quantized ExtraTrees + diagonal Mahalanobis OOD envelope (zero external deps)."""
+
+    name: str
+    version: str
+    feature_dim: int
+    has_gyro: bool
+    classes: tuple[str, ...]
+    # Compact trees: each tree is list of nodes; internal: [feat, thr, left, right], leaf: [p0_milli, ..., pC_milli]
+    trees: tuple[tuple[tuple[float, ...], ...], ...]
+    class_means: dict[str, tuple[float, ...]]
+    class_inv_stds: dict[str, tuple[float, ...]]
+    limits: dict[str, TitanForestLimits]
+
+
+@dataclass
+class TitanV2Bundle:
+    """Complete serialized TITAN V2 bundle across 6-axis primary and accel-only fallbacks."""
+
+    version: str
+    sha256_manifest: dict[str, str]
+    cardio_6axis: TitanForestModel | None = None
+    cardio_accel: TitanForestModel | None = None
+    gym_6axis: TitanForestModel | None = None
+    gym_accel: TitanForestModel | None = None
+
+
+def _parse_forest_model(raw: dict) -> TitanForestModel:
+    return TitanForestModel(
+        name=str(raw["name"]),
+        version=str(raw["version"]),
+        feature_dim=int(raw["feature_dim"]),
+        has_gyro=bool(raw["has_gyro"]),
+        classes=tuple(str(c) for c in raw["classes"]),
+        trees=tuple(tuple(tuple(float(v) for v in node) for node in tree) for tree in raw["trees"]),
+        class_means={str(k): tuple(float(v) for v in arr) for k, arr in raw["class_means"].items()},
+        class_inv_stds={str(k): tuple(float(v) for v in arr) for k, arr in raw["class_inv_stds"].items()},
+        limits={
+            str(k): TitanForestLimits(
+                min_prob=float(v["min_prob"]),
+                min_margin=float(v["min_margin"]),
+                max_z_rms=float(v["max_z_rms"]),
+                n_cal=int(v["n_cal"]),
+            )
+            for k, v in raw["limits"].items()
+        },
+    )
+
+
+def forest_model_to_dict(model: TitanForestModel) -> dict:
+    """Serialize TitanForestModel deterministically for JSON export & Swift parity."""
+    return {
+        "name": model.name,
+        "version": model.version,
+        "feature_dim": model.feature_dim,
+        "has_gyro": model.has_gyro,
+        "classes": list(model.classes),
+        "trees": [[list(node) for node in tree] for tree in model.trees],
+        "class_means": {k: [round(v, 5) for v in arr] for k, arr in sorted(model.class_means.items())},
+        "class_inv_stds": {k: [round(v, 5) for v in arr] for k, arr in sorted(model.class_inv_stds.items())},
+        "limits": {
+            k: {
+                "min_prob": round(lim.min_prob, 4),
+                "min_margin": round(lim.min_margin, 4),
+                "max_z_rms": round(lim.max_z_rms, 4),
+                "n_cal": lim.n_cal,
+            }
+            for k, lim in sorted(model.limits.items())
+        },
+    }
+
+
+def load_titan_v2_bundle(path: str | Path) -> TitanV2Bundle:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return TitanV2Bundle(
+        version=str(raw.get("version", "titan-v2.0")),
+        sha256_manifest={str(k): str(v) for k, v in raw.get("sha256_manifest", {}).items()},
+        cardio_6axis=_parse_forest_model(raw["cardio_6axis"]) if raw.get("cardio_6axis") else None,
+        cardio_accel=_parse_forest_model(raw["cardio_accel"]) if raw.get("cardio_accel") else None,
+        gym_6axis=_parse_forest_model(raw["gym_6axis"]) if raw.get("gym_6axis") else None,
+        gym_accel=_parse_forest_model(raw["gym_accel"]) if raw.get("gym_accel") else None,
+    )
+
+
+_DEFAULT_V2_CACHE: TitanV2Bundle | None = None
+
+
+def load_default_titan_v2_bundle() -> TitanV2Bundle | None:
+    """Load the repo's validated default TITAN V2 JSON bundle if present."""
+    global _DEFAULT_V2_CACHE
+    if _DEFAULT_V2_CACHE is not None:
+        return _DEFAULT_V2_CACHE
+    bundle_path = Path(__file__).with_name("titan_v2_bundle.json")
+    if not bundle_path.exists():
+        return None
+    _DEFAULT_V2_CACHE = load_titan_v2_bundle(bundle_path)
+    return _DEFAULT_V2_CACHE
+
+
+def _mahalanobis_z_rms(features: Sequence[float], mean: Sequence[float], inv_std: Sequence[float]) -> float:
+    d = len(features)
+    if d == 0 or len(mean) != d or len(inv_std) != d:
+        return 0.0
+    acc = 0.0
+    for i in range(d):
+        z = min(6.0, abs(features[i] - mean[i]) * inv_std[i])
+        acc += z * z
+    return math.sqrt(acc / d)
+
+
+def score_titan_forest_v2(
+    sample: TitanFeatureVector,
+    model: TitanForestModel,
+    *,
+    personalization_bias: dict[str, float] | None = None,
+    use_calibrated_limits: bool = True,
+) -> TitanPrediction:
+    """Score a V2 feature vector via pure-stdlib ExtraTrees + Mahalanobis OOD envelope + bounded personalization."""
+    if not model.trees or not model.classes:
+        return TitanPrediction(None, "unknown", 0.0, 0.0, 0.0, 0.0, "empty_model")
+    if len(sample.features) != model.feature_dim:
+        return TitanPrediction(None, "unknown", 0.0, 0.0, 0.0, 0.0, "feature_schema_mismatch")
+    if any(not math.isfinite(x) for x in sample.features):
+        return TitanPrediction(None, "unknown", 0.0, 0.0, 0.0, 0.0, "non_finite_features")
+
+    nc = len(model.classes)
+    sums = [0.0] * nc
+    inv_nt = 1.0 / len(model.trees)
+    feats = sample.features
+    for tree in model.trees:
+        idx = 0
+        while True:
+            node = tree[idx]
+            if len(node) == nc:
+                for c_i in range(nc):
+                    sums[c_i] += node[c_i] * 0.001
+                break
+            f_idx = int(node[0])
+            idx = int(node[2]) if feats[f_idx] <= node[1] else int(node[3])
+
+    probs = [s * inv_nt for s in sums]
+    # Bounded local personalization: gentle <= +/- 0.10 probability nudge, never overrides OOD radius!
+    if personalization_bias:
+        nudged = [max(0.0, p + max(-0.08, min(0.10, personalization_bias.get(cls_i, 0.0)))) for cls_i, p in zip(model.classes, probs)]
+        pt = sum(nudged)
+        if pt > 1e-9:
+            probs = [v / pt for v in nudged]
+
+    z_by_cls = {
+        cls_i: _mahalanobis_z_rms(feats, model.class_means[cls_i], model.class_inv_stds[cls_i])
+        for cls_i in model.classes
+        if cls_i in model.class_means and cls_i in model.class_inv_stds
+    }
+    ranked = sorted(
+        ((model.classes[i], probs[i], z_by_cls.get(model.classes[i], 0.0)) for i in range(nc)),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    top_cls, top_p, top_z = ranked[0]
+    second_p = ranked[1][1] if len(ranked) > 1 else 0.0
+    margin = top_p - second_p
+
+    lim = model.limits.get(top_cls) if use_calibrated_limits else None
+    reason: str | None = None
+    if use_calibrated_limits and lim is not None:
+        if top_p < lim.min_prob:
+            reason = "low_probability"
+        elif margin < lim.min_margin:
+            reason = "low_margin"
+        elif top_z > lim.max_z_rms:
+            reason = "ood_z_radius"
+
+    return TitanPrediction(
+        accepted_label=(top_cls if reason is None else None),
+        top_label=top_cls,
+        score=top_p,
+        margin=margin,
+        probability=top_p,
+        z_rms=top_z,
+        rejected_reason=reason,
+        top_candidates=tuple(
+            TitanCandidate(label=cls_i, probability=p_i, score=p_i, z_rms=z_i)
+            for cls_i, p_i, z_i in ranked[:3]
+        ),
+    )
+
+
+class TitanCausalHMMFilter:
+    """Causal log-space HMM smoother over discrete sport predictions (deterministic replay parity)."""
+
+    def __init__(self, states: Sequence[str], *, stay_prob: float = 0.88) -> None:
+        self.states = tuple(states)
+        n = max(1, len(self.states))
+        off = (1.0 - stay_prob) / max(1, n - 1) if n > 1 else 0.0
+        self._log_stay = math.log(max(1e-6, stay_prob))
+        self._log_switch = math.log(max(1e-6, off)) if n > 1 else -30.0
+        self._log_post = [-math.log(n)] * n
+
+    def reset(self) -> None:
+        n = max(1, len(self.states))
+        self._log_post = [-math.log(n)] * n
+
+    def step(self, probs_by_state: dict[str, float]) -> dict[str, float]:
+        n = len(self.states)
+        if n == 0:
+            return {}
+        new_log: list[float] = []
+        for j, st in enumerate(self.states):
+            cands = [
+                self._log_post[i] + (self._log_stay if i == j else self._log_switch)
+                for i in range(n)
+            ]
+            m = max(cands)
+            log_pred = m + math.log(sum(math.exp(c - m) for c in cands))
+            obs = max(1e-6, float(probs_by_state.get(st, 1e-6)))
+            new_log.append(log_pred + math.log(obs))
+        mx = max(new_log)
+        exps = [math.exp(v - mx) for v in new_log]
+        s = max(1e-12, sum(exps))
+        self._log_post = [math.log(max(1e-12, e / s)) for e in exps]
+        return {self.states[i]: exps[i] / s for i in range(n)}
+
+
+def assess_r21_window_quality_v2(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    accel_rail_samples: int = 0,
+    gyro_rail_samples: int = 0,
+) -> tuple[bool, str | None, float]:
+    """Stage A deterministic sensor quality check (continuity, saturation, gravity plausibility, dyn RMS)."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 12:
+        return False, "insufficient_samples", 0.0
+    if any(not (math.isfinite(ax[i]) and math.isfinite(ay[i]) and math.isfinite(az[i])) for i in range(n)):
+        return False, "non_finite_accel", 0.0
+    if gx_dps is not None and gy_dps is not None and gz_dps is not None and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n:
+        if any(not (math.isfinite(gx_dps[i]) and math.isfinite(gy_dps[i]) and math.isfinite(gz_dps[i])) for i in range(n)):
+            return False, "non_finite_gyro", 0.0
+    if accel_rail_samples / n > 0.02 or gyro_rail_samples / n > 0.02:
+        return False, "sensor_rail_saturated", 0.0
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = math.sqrt(mx * mx + my * my + mz * mz)
+    if not (0.55 <= gm <= 1.45):
+        return False, "gravity_implausible", 0.0
+    dyn_rms = math.sqrt(
+        statistics.fmean((ax[i] - mx) ** 2 + (ay[i] - my) ** 2 + (az[i] - mz) ** 2 for i in range(n))
+    )
+    return True, None, dyn_rms
+
+
+def _find_peaks_1d(sig: Sequence[float], *, min_dist: int, min_prom: float) -> list[tuple[int, float]]:
+    """Deterministic zero-scipy 1D peak & exact topological prominence finder."""
+    n = len(sig)
+    if n < 3:
+        return []
+    raw_idx = [i for i in range(1, n - 1) if sig[i] >= sig[i - 1] and sig[i] > sig[i + 1]]
+    if not raw_idx:
+        return []
+    prom_ok: list[tuple[int, float]] = []
+    for p in raw_idx:
+        pk = sig[p]
+        left_min = pk
+        for j in range(p - 1, -1, -1):
+            if sig[j] < left_min:
+                left_min = sig[j]
+            if sig[j] > pk:
+                break
+        right_min = pk
+        for j in range(p + 1, n):
+            if sig[j] < right_min:
+                right_min = sig[j]
+            if sig[j] > pk:
+                break
+        prom = pk - max(left_min, right_min)
+        if prom >= min_prom:
+            prom_ok.append((p, prom))
+    # Greedy peak NMS sorted by peak value descending
+    selected: list[tuple[int, float]] = []
+    for idx, prom in sorted(prom_ok, key=lambda item: sig[item[0]], reverse=True):
+        if all(abs(idx - s_idx) >= min_dist for s_idx, _ in selected):
+            selected.append((idx, prom))
+    selected.sort(key=lambda item: item[0])
+    return selected
+
+
+def count_reps_physics_v2(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    hz: float = 50.0,
+    exercise_hint: str | None = None,
+) -> tuple[int, dict]:
+    """Stage E pure-stdlib physics-fused repetition counter and periodic set coherence validator."""
+    n = min(len(ax), len(ay), len(az))
+    if n < int(1.5 * hz) or hz <= 0.0:
+        return 0, {"reason": "too_short", "is_periodic_set": False, "acf": 0.0, "ibi_cv": 1.0, "dyn_rms": 0.0}
+
+    # Decimate high-rate IMU streams (>60 Hz -> ~50 Hz) identically across channels for fast Stage E parity
+    if hz > 60.0:
+        step = max(2, int(round(hz / 50.0)))
+        m_dec = n // step
+        if m_dec >= int(1.5 * (hz / step)):
+            ax = [statistics.fmean(ax[i * step : (i + 1) * step]) for i in range(m_dec)]
+            ay = [statistics.fmean(ay[i * step : (i + 1) * step]) for i in range(m_dec)]
+            az = [statistics.fmean(az[i * step : (i + 1) * step]) for i in range(m_dec)]
+            if gx_dps is not None and gy_dps is not None and gz_dps is not None and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n:
+                gx_dps = [statistics.fmean(gx_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
+                gy_dps = [statistics.fmean(gy_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
+                gz_dps = [statistics.fmean(gz_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
+            n = m_dec
+            hz = hz / step
+
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    dyn_rms = math.sqrt(statistics.fmean(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2 for i in range(n)))
+    a_par = [dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2] for i in range(n)]
+
+    rho_v = math.exp(-1.0 / (0.85 * hz))
+    dt = 1.0 / hz
+    vp = 0.0
+    v_par_raw: list[float] = []
+    for ap in a_par:
+        vp = rho_v * vp + ap * dt
+        v_par_raw.append(vp)
+    v_drift = _smooth_boxcar(v_par_raw, hz, 4.5)
+    v_par = [v_par_raw[i] - v_drift[i] for i in range(n)]
+
+    vars_a = [
+        statistics.fmean(v * v for v in dx),
+        statistics.fmean(v * v for v in dy),
+        statistics.fmean(v * v for v in dz),
+    ]
+    dom_seq = [ax[:n], ay[:n], az[:n]][max(range(3), key=lambda k: vars_a[k])]
+
+    candidates: dict[str, tuple[list[float], float]] = {
+        "a_par": (_smooth_boxcar(a_par, hz, 0.22), 0.06),
+        "v_par": (_smooth_boxcar(v_par, hz, 0.22), 0.012),
+        "a_dom": (_smooth_boxcar(dom_seq, hz, 0.24), 0.06),
+    }
+
+    has_g = (
+        gx_dps is not None
+        and gy_dps is not None
+        and gz_dps is not None
+        and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
+    )
+    ang_rom = 0.0
+    if has_g and gx_dps is not None and gy_dps is not None and gz_dps is not None:
+        vg1, _ = _dominant_pca_axis(gx_dps[:n], gy_dps[:n], gz_dps[:n])
+        g_dom = [gx_dps[i] * vg1[0] + gy_dps[i] * vg1[1] + gz_dps[i] * vg1[2] for i in range(n)]
+        rho_g = math.exp(-1.0 / (2.0 * hz))
+        th = 0.0
+        th_raw: list[float] = []
+        for gd in g_dom:
+            th = rho_g * th + gd * dt
+            th_raw.append(th)
+        th_drift = _smooth_boxcar(th_raw, hz, 5.0)
+        theta_s = _smooth_boxcar([th_raw[i] - th_drift[i] for i in range(n)], hz, 0.20)
+        th_sorted = sorted(theta_s)
+        ang_rom = _quantile_sorted(th_sorted, 0.95) - _quantile_sorted(th_sorted, 0.05)
+        candidates["theta_g"] = (theta_s, 10.0)
+
+    best_name = "v_par"
+    best_score = -1e9
+    best_acf = 0.0
+    best_period = 2.0
+    hint = (exercise_hint or "").lower()
+    for cname, (sig, min_rom) in candidates.items():
+        ss = sorted(sig)
+        span = _quantile_sorted(ss, 0.95) - _quantile_sorted(ss, 0.05)
+        if span < min_rom:
+            continue
+        acf_r, per_s = _acf_peak_period(sig, hz, 0.8, 4.2)
+        bonus = 0.0
+        if hint in ("bicep_curls", "bicep_curl", "tricep_extensions", "tricep_extension", "lateral_shoulder_raises", "lateral_raise"):
+            if cname == "theta_g":
+                bonus = 0.12
+        elif hint in ("dumbbell_shoulder_press", "shoulder_press", "chest_press", "bench_press", "push_press", "bb_military_press"):
+            if cname == "v_par":
+                bonus = 0.12
+        elif hint in ("squats", "squat", "lunges", "lunge", "pushups", "push_up", "situps"):
+            if cname in ("v_par", "a_par"):
+                bonus = 0.08
+        if acf_r + bonus > best_score:
+            best_score = acf_r + bonus
+            best_acf = acf_r
+            best_name = cname
+            best_period = per_s if per_s > 0.0 else 2.0
+
+    sig, min_rom = candidates[best_name]
+    ss = sorted(sig)
+    span = _quantile_sorted(ss, 0.95) - _quantile_sorted(ss, 0.05)
+    if span < min_rom:
+        return 0, {
+            "channel": best_name,
+            "reason": "low_rom",
+            "is_periodic_set": False,
+            "acf": round(best_acf, 3),
+            "ibi_cv": 1.0,
+            "dyn_rms": round(dyn_rms, 4),
+            "ang_rom_deg": round(ang_rom, 1),
+        }
+
+    md = min(int(round(1.6 * hz)), max(int(round(0.65 * hz)), int(round(0.58 * best_period * hz))))
+    prom = max(0.30 * span, min_rom * 0.65)
+    pp = _find_peaks_1d(sig, min_dist=md, min_prom=prom)
+    pn = _find_peaks_1d([-v for v in sig], min_dist=md, min_prom=prom)
+    p95, p50, p05 = _quantile_sorted(ss, 0.95), _quantile_sorted(ss, 0.50), _quantile_sorted(ss, 0.05)
+    if len(pp) >= 2 and len(pn) >= 2 and abs(len(pp) - len(pn)) == 1:
+        peaks = pp if len(pp) > len(pn) else pn
+    else:
+        peaks = pp if (p95 - p50) >= (p50 - p05) else pn
+
+    if len(peaks) >= 3:
+        sorted_p = sorted(pr for _, pr in peaks)
+        ref = statistics.median(sorted_p[len(sorted_p) // 2 :])
+        floor_p = max(min_rom * 0.55, 0.42 * ref)
+        peaks = [(i, pr) for i, pr in peaks if pr >= floor_p]
+
+    rep_times = [round(i / hz, 3) for i, _ in peaks]
+    cnt = len(rep_times)
+    # Alternating curl detection: long cycle (>2.9s) with low gyro duty -> 2x bilateral total reps
+    if hint in ("bicep_curl", "bicep_curls") and best_period > 2.9 and has_g and gx_dps and gy_dps and gz_dps:
+        active_frac = sum(
+            1 for i in range(n) if math.sqrt(gx_dps[i] ** 2 + gy_dps[i] ** 2 + gz_dps[i] ** 2) > 35.0
+        ) / n
+        if active_frac < 0.75:
+            cnt *= 2
+
+    ibi_cv = 1.0
+    if len(rep_times) >= 3:
+        ibis = [rep_times[k] - rep_times[k - 1] for k in range(1, len(rep_times))]
+        mean_ibi = statistics.fmean(ibis)
+        if mean_ibi > 1e-6:
+            ibi_cv = math.sqrt(statistics.fmean((v - mean_ibi) ** 2 for v in ibis)) / mean_ibi
+
+    is_periodic = (
+        cnt >= 4
+        and best_acf >= 0.45
+        and ibi_cv <= 0.35
+        and (dyn_rms >= 0.14 or ang_rom >= 28.0)
+    )
+    return cnt, {
+        "channel": best_name,
+        "acf": round(best_acf, 3),
+        "period_s": round(best_period, 2),
+        "ibi_cv": round(ibi_cv, 3),
+        "dyn_rms": round(dyn_rms, 4),
+        "ang_rom_deg": round(ang_rom, 1),
+        "rep_times": rep_times,
+        "is_periodic_set": is_periodic,
+    }
