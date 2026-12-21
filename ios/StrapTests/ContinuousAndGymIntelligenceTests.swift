@@ -62,6 +62,53 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         return (ax, ay, az, gx, gy, gz)
     }
 
+    func testFisherCentroidCardinalityDeterminismAndParity() {
+        // Cardinality contract: per-class centroids must be exactly min(n, kPerClass).
+        // The legacy stride (n / k) over-produced groups for ragged counts (e.g. n=9, k=4 -> 5).
+        var seed: UInt64 = 11
+        func rnd() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Double((seed >> 33) % 10000) / 10000.0
+        }
+        for n in [1, 2, 3, 4, 5, 6, 7, 9, 11, 25] {
+            let samples: [String: [[Double]]] = [
+                "class_a": (0..<n).map { _ in (0..<8).map { _ in rnd() } },
+                "class_b": (0..<n).map { _ in (0..<8).map { _ in rnd() } },
+            ]
+            let fisher = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samplesByLabel: samples, kPerClass: 4)
+            let canon = GymExerciseIntelligence.fitCanonicalMultiCentroid(samplesByLabel: samples, kPerClass: 4)
+            for cents in [fisher.centroids, canon.centroids] {
+                XCTAssertEqual(cents.keys.sorted(), ["class_a", "class_b"])
+                for (_, subs) in cents {
+                    XCTAssertEqual(subs.count, min(n, 4))
+                }
+            }
+            // Reorder dictionary construction and keep the original exact comparison.
+            let reversed: [String: [[Double]]] = Dictionary(uniqueKeysWithValues: samples.keys.sorted(by: >).compactMap { key in
+                samples[key].map { (key, $0) }
+            })
+            let again = GymExerciseIntelligence.fitFisherCenteredMultiCentroid(samplesByLabel: reversed, kPerClass: 4)
+            XCTAssertEqual(again.mu, fisher.mu)
+            XCTAssertEqual(again.sd, fisher.sd)
+            XCTAssertEqual(again.fw, fisher.fw)
+            XCTAssertEqual(again.wg, fisher.wg)
+            XCTAssertEqual(again.centroids, fisher.centroids)
+        }
+        // Production parity: n == kPerClass yields exactly k L2-normalized centroids per class
+        let samples: [String: [[Double]]] = [
+            "class_a": (0..<4).map { _ in (0..<8).map { _ in rnd() } },
+            "class_b": (0..<4).map { _ in (0..<8).map { _ in rnd() } },
+        ]
+        let canon = GymExerciseIntelligence.fitCanonicalMultiCentroid(samplesByLabel: samples, kPerClass: 4)
+        for (_, subs) in canon.centroids {
+            XCTAssertEqual(subs.count, 4)
+            for vec in subs {
+                let norm = vec.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+                XCTAssertEqual(norm, 1.0, accuracy: 1e-9)
+            }
+        }
+    }
+
     func testEllipticalSignatureRequiresObservedMotionEvidence() {
         let values = Array(repeating: [0.10, 0.12], count: 15).flatMap { $0 }
         let score = ContinuousActivityIntelligence.ellipticalSignatureScore
@@ -76,6 +123,33 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         rows.append(contentsOf: (0..<10).map { sample(10 + $0, steps: 5 + $0, swOverride: 0x10) })
         let spm = ContinuousActivityIntelligence.provenanceIsolatedStepRateSPM(rows)
         XCTAssertEqual(spm, 60.0, accuracy: 1.5)
+    }
+
+    func testOnsetBackscanCountsMissingSecondsWithoutLosingBriefPause() {
+        let t = 10_000
+        func row(_ unix: Int, active: Bool = false) -> V18Sample {
+            let steps = min(358, max(0, unix - t) * 2)
+            return sample(unix, hr: active ? 120 : 62, dyn: active ? 0.14 : 0.01,
+                          steps: steps, gait: active ? 1 : 0)
+        }
+
+        let boutAndTail = (t..<(t + 180)).map { row($0, active: true) }
+            + ((t + 180)..<(t + 360)).map { row($0) }
+        let prefix = ((t - 54)..<(t - 40)).map { row($0) } + [row(t - 40, active: true)]
+        let cases: [(name: String, prelude: [V18Sample], start: Int, confirmation: Int)] = [
+            ("missing", prefix, t, t + 74),
+            ("quiet", prefix + ((t - 39)..<t).map { row($0) }, t, t + 65),
+            ("short pause", [row(t - 5, active: true)] + ((t - 4)..<t).map { row($0) }, t - 5, t + 69),
+        ]
+        for fixture in cases {
+            let result = ContinuousActivityIntelligence.detect(samples: fixture.prelude + boutAndTail)
+            XCTAssertEqual(result.count, 1, fixture.name)
+            guard let session = result.first else { continue }
+            XCTAssertEqual(session.startUnix, fixture.start, fixture.name)
+            XCTAssertEqual(session.endUnix, t + 179, fixture.name)
+            XCTAssertEqual(session.confirmedUnix, fixture.confirmation, fixture.name)
+            XCTAssertEqual(session.sport, .walking, fixture.name)
+        }
     }
 
     func testPauseResumeContinuousWalkAndDailyBurstRejection() {
