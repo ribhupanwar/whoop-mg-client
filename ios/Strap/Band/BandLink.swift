@@ -2019,6 +2019,9 @@ final class BandLink: NSObject, ObservableObject {
     private var historyReceiptLink = UUID()
     private var previousBareHistoryEnd: Data?
     private var historyTestPeer: String?
+    #if DEBUG
+    var historyTailArchiveEnqueuedForTesting: (() -> Void)?
+    #endif
     private var historyBurstValidationToken: [UInt8]?
     private var historyRecoveredMarker = false
     private var historyRecoveredMarkerSequenceCount = 0
@@ -7371,6 +7374,7 @@ final class BandLink: NSObject, ObservableObject {
         let completedRecordFrames = historicalRecordFrames
         let rawCompletionDurable = historyCompletionCaptureDurable
         let completedDeviceID = peripheral?.identifier.uuidString
+        let preferredBandAtFinish = preferredBandID
         let emptyDrainDeviceID = completedDeviceID == preferredBandID && pendingPairID == nil
             ? completedDeviceID : nil
         let finishedAt = Date()
@@ -7617,6 +7621,18 @@ final class BandLink: NSObject, ObservableObject {
                 pendingBgCompletion?(false)
                 return
             }
+            // The serial writer must finish preserving the old pass, but its
+            // callback cannot publish status or consume retry intent for a new
+            // link, clock mapping or selected device. resetLink advances only
+            // the connection generation until a new drain actually starts.
+            guard self.historySyncGeneration == generation,
+                  self.connectionGeneration == connection,
+                  self.historyClock.revision == clockRevision,
+                  self.peripheral?.identifier.uuidString == completedDeviceID,
+                  self.preferredBandID == preferredBandAtFinish else {
+                self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: false)
+                return
+            }
             let tailDurable = !self.hasUnsavedArchiveRecords
                 && !self.historyPersistenceStalled
                 && !self.revisionPersistenceFailed
@@ -7626,7 +7642,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.performanceMetrics.durableRecords = self.historyDurableRecords
             }
             UserDefaults.standard.set(self.lastHistoryRecordCount, forKey: Keys.retainedHistoryCount)
-            if completed, tailDurable, integrityClean, self.historySyncGeneration == generation {
+            if completed, tailDurable, integrityClean {
                 self.recordCompletedHistorySync()
             }
             let bgSuccess = tailDurable && completed && integrityClean
@@ -7651,6 +7667,12 @@ final class BandLink: NSObject, ObservableObject {
                 self.startDraining()
             }
         }
+        #if DEBUG
+        // Main-queue writer callbacks cannot publish before this seam returns.
+        let historyTailHook = historyTailArchiveEnqueuedForTesting
+        historyTailArchiveEnqueuedForTesting = nil
+        historyTailHook?()
+        #endif
         lastMessage = "History sync: \(reason). Captured \(totalSamples) records, \(drainAcks) ACKs. \(historyQuality). \(completed ? "" : "History may be incomplete; retry sync.")"
     }
 
