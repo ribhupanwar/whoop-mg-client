@@ -109,6 +109,50 @@ final class FitnessAgeModelTests: XCTestCase {
         ))
     }
 
+    func testBlockersDoNotReplaceThePublicationGate() {
+        let today = referenceDate()
+        let calendar = Calendar.current
+        let cutoff = Int(calendar.date(byAdding: .day, value: -6,
+            to: calendar.startOfDay(for: today))!.timeIntervalSince1970)
+        func session(start: Int = 0, duration: Int = 600, heartRate: Double? = 140) -> ActivitySession {
+            ActivitySession(startUnix: cutoff + start, endUnix: cutoff + start + duration - 1,
+                kind: "run", steps: 1000, meanHR: heartRate, walkTicks: 0, runTicks: duration)
+        }
+        func evaluate(days: [DayMetrics], detected: [ActivitySession],
+                      age: Int = 35, confirmed: Bool = true, sex: Sex = .male, date: Date? = nil)
+            -> FitnessAgeModel.Evaluation {
+            let end = date ?? today
+            let result = FitnessAgeModel.evaluate(age: age, sex: sex, ageConfirmed: confirmed,
+                days: days, detected: detected, live: [], asOf: end)
+            XCTAssertEqual(result.snapshot, FitnessAgeModel.snapshot(age: age, sex: sex,
+                ageConfirmed: confirmed, days: days, detected: detected, live: [], asOf: end))
+            return result
+        }
+
+        let days = recordedDays()
+        let firstThree = Array(days.prefix(3))
+        func fourth(state: String = "sleep", steps: Int?) -> DayMetrics {
+            DayMetrics(dateKey: days[3].dateKey, state: state, restingHR: 54,
+                lnRMSSD: 4, hrvWindowSeconds: 120, sleepHours: 7.5,
+                sleepStartUnix: nil, sleepEndUnix: nil, strain: 10, steps: steps)
+        }
+        XCTAssertEqual(evaluate(days: days, detected: [session()], confirmed: false), .blocked(.missingProfile))
+        XCTAssertEqual(evaluate(days: days, detected: [session()], sex: .unspecified), .blocked(.missingProfile))
+        XCTAssertEqual(evaluate(days: days, detected: [session()], age: 19), .blocked(.unsupportedAge))
+        XCTAssertEqual(evaluate(days: firstThree + [fourth(steps: nil)], detected: [session()]),
+                       .blocked(.insufficientCoverage(restingNights: 4, stepDays: 3)))
+        XCTAssertEqual(evaluate(days: firstThree + [fourth(state: "awake", steps: 0)], detected: [session()]),
+                       .blocked(.insufficientCoverage(restingNights: 3, stepDays: 4)))
+        XCTAssertNotNil(evaluate(days: firstThree + [fourth(steps: 0)], detected: [session()]).snapshot)
+        XCTAssertEqual(evaluate(days: days, detected: [session(duration: 599)]), .blocked(.missingWorkout))
+        XCTAssertEqual(evaluate(days: days, detected: [session(heartRate: nil)]), .blocked(.missingWorkout))
+        XCTAssertEqual(evaluate(days: days, detected: [session(start: -1)]), .blocked(.missingWorkout))
+        XCTAssertNotNil(evaluate(days: days, detected: [session(start: 0)]).snapshot)
+        let previousWeek = calendar.date(byAdding: .day, value: -7, to: today)!
+        XCTAssertEqual(evaluate(days: days, detected: [session()], date: previousWeek),
+                       .blocked(.insufficientCoverage(restingNights: 0, stepDays: 0)))
+    }
+
     func testSameSessionFromLiveAndHistoryIsCountedOnce() {
         let run = runningSession()
         let live = LiveActivityRecord(

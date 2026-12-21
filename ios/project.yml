@@ -91,6 +91,9 @@ targets:
       - path: Shared/StrapDesign.swift
       - path: StrapWatch
         excludes: ["Info.plist", "WatchRootView.swift"]
+      - path: PrivateFontResources
+        type: folder
+        buildPhase: resources
     info:
       path: StrapWatch/Info.plist
       properties:
@@ -104,6 +107,7 @@ targets:
         NSHealthShareUsageDescription: "Strap displays heart rate and active energy during your Watch run."
         NSHealthUpdateUsageDescription: "Strap saves your running workouts to Apple Health."
         NSLocationWhenInUseUsageDescription: "Strap records your distance, pace and route using Watch GPS."
+        NSMotionUsageDescription: "Strap uses Apple Watch motion data to display your measured running cadence."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ribhupanwar.strap.watchkitapp

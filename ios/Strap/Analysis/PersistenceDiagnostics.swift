@@ -63,6 +63,18 @@ enum PersistenceDiagnostics {
         /// restore validation and the Python verifier stay compatible.
         let deviceIdentity: DeviceIdentityEvidence.Record?
     }
+    struct SkipAndAvailabilitySummary: Codable, Equatable {
+        let generatedAt: Date
+        let anonymized: Bool
+        let bandMetricsDatabasePresent: Bool
+        let incompleteHistory: Bool
+        let incompleteHistoryReason: String?
+        let missingRawIMUStage: String?
+        let totalDataNotifications: Int
+        let totalDataReassemblyDrops: Int
+        let rejectedByReason: [String: Int]
+        let unavailableReasons: [String: String]
+    }
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
@@ -296,7 +308,9 @@ enum PersistenceDiagnostics {
     /// app really stores (`BandLink.Keys.preferredBandID` and `.cachedSerial`);
     /// the earlier literals did not match them, so nothing was excluded.
     static let anonymizedExclusions: Set<String> = [
-        DeviceIdentityEvidence.preferredBandIDKey, "strap.band.cached_serial_number"
+        DeviceIdentityEvidence.preferredBandIDKey,
+        "strap.band.preferred.name.v1",
+        "strap.band.cached_serial_number"
     ]
 
     /// Capture only the allowlisted records and the identity hash input.
@@ -317,10 +331,11 @@ enum PersistenceDiagnostics {
                       fullBackup: Bool = false,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
+                      skipSummary: SkipAndAvailabilitySummary? = nil,
                       report: (Stage) -> Void = { _ in }) throws -> URL {
         try write(support: support, documents: documents, preferencesProvider: { preferences },
                   destinationDirectory: destinationDirectory, fullBackup: fullBackup,
-                  defaults: defaults, cancellation: cancellation, report: report)
+                  defaults: defaults, cancellation: cancellation, skipSummary: skipSummary, report: report)
     }
 
     /// Dictionary-returning provider kept for existing callers and fixtures.
@@ -329,12 +344,13 @@ enum PersistenceDiagnostics {
                       fullBackup: Bool = false,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
+                      skipSummary: SkipAndAvailabilitySummary? = nil,
                       report: (Stage) -> Void = { _ in },
                       packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
         try write(support: support, documents: documents,
                   preferenceSource: { .dictionary(try preferencesProvider()) },
                   destinationDirectory: destinationDirectory, fullBackup: fullBackup,
-                  defaults: defaults, cancellation: cancellation, report: report, packager: packager)
+                  defaults: defaults, cancellation: cancellation, skipSummary: skipSummary, report: report, packager: packager)
     }
 
     /// Acquire the export lease before creating any large preference snapshot.
@@ -345,6 +361,7 @@ enum PersistenceDiagnostics {
                       fullBackup: Bool = false,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
+                      skipSummary: SkipAndAvailabilitySummary? = nil,
                       report: (Stage) -> Void = { _ in },
                       packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
         func checkCancellation() throws {
@@ -374,8 +391,11 @@ enum PersistenceDiagnostics {
         try checkCancellation()
         // Stream preferences straight into the plist: one value in memory at a
         // time, plus compact inventory and identity evidence for later phases.
+        let preferenceSource = try preferenceSource()
+        let anonymizedExport = preferenceSource.excluded.contains(DeviceIdentityEvidence.preferredBandIDKey)
+            || skipSummary?.anonymized == true
         let preferenceEvidence = try writePreferenceSnapshot(
-            source: try preferenceSource(), support: support,
+            source: preferenceSource, support: support,
             to: folder.appendingPathComponent("persisted-records.plist"),
             defaults: defaults, checkCancellation: checkCancellation)
         try checkCancellation()
@@ -406,6 +426,23 @@ enum PersistenceDiagnostics {
                 } else { missing.append(url.lastPathComponent) }
             }
         } else { missing.append(databaseURL.lastPathComponent) }
+        let metricsDatabaseURL = support.appendingPathComponent(BandMetricsStorage.filename)
+        let metricsDatabaseExists = fm.fileExists(atPath: metricsDatabaseURL.path)
+        if metricsDatabaseExists {
+            for suffix in ["", "-wal", "-shm"] {
+                let url = URL(fileURLWithPath: metricsDatabaseURL.path + suffix)
+                if fm.fileExists(atPath: url.path) {
+                    files.append(observedRecord(url, relativePath: "source-inventory/" + url.lastPathComponent))
+                } else { missing.append(url.lastPathComponent) }
+            }
+            if !fullBackup && !anonymizedExport {
+                try copySQLiteOnlineBackup(metricsDatabaseURL, to: folder.appendingPathComponent("band-metrics.sqlite"),
+                                           cancellation: cancellation) { _ in }
+                try record("band-metrics.sqlite")
+            }
+        } else {
+            missing.append(metricsDatabaseURL.lastPathComponent)
+        }
         journal.update("collectingFiles", force: true)
         report(.collectingFiles)
         try checkCancellation()
@@ -461,6 +498,39 @@ enum PersistenceDiagnostics {
             for url in try fm.contentsOfDirectory(at: vault, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
                 try record("sleep-recovery/" + url.lastPathComponent)
             }
+        }
+        if !fullBackup {
+            let resolvedSummary = skipSummary.map { existing in
+                SkipAndAvailabilitySummary(
+                    generatedAt: existing.generatedAt,
+                    anonymized: anonymizedExport || existing.anonymized,
+                    bandMetricsDatabasePresent: metricsDatabaseExists,
+                    incompleteHistory: existing.incompleteHistory,
+                    incompleteHistoryReason: existing.incompleteHistoryReason,
+                    missingRawIMUStage: existing.missingRawIMUStage,
+                    totalDataNotifications: existing.totalDataNotifications,
+                    totalDataReassemblyDrops: existing.totalDataReassemblyDrops,
+                    rejectedByReason: existing.rejectedByReason,
+                    unavailableReasons: existing.unavailableReasons
+                )
+            } ?? SkipAndAvailabilitySummary(
+                generatedAt: Date(),
+                anonymized: anonymizedExport,
+                bandMetricsDatabasePresent: metricsDatabaseExists,
+                incompleteHistory: false,
+                incompleteHistoryReason: nil,
+                missingRawIMUStage: nil,
+                totalDataNotifications: 0,
+                totalDataReassemblyDrops: 0,
+                rejectedByReason: [:],
+                unavailableReasons: [:]
+            )
+            let summaryEncoder = JSONEncoder()
+            summaryEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            summaryEncoder.dateEncodingStrategy = .iso8601
+            try summaryEncoder.encode(resolvedSummary)
+                .write(to: folder.appendingPathComponent("diagnostics-context.json"), options: .atomic)
+            try record("diagnostics-context.json")
         }
         journal.update("manifest", files: files.count, force: true)
         try checkCancellation()
@@ -579,8 +649,8 @@ enum PersistenceDiagnostics {
         }
     }
 
-    static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
-                         report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
+    private static func copySQLiteOnlineBackup(_ source: URL, to destination: URL, cancellation: Progress? = nil,
+                                               report: (Stage) -> Void = { _ in }) throws {
         var input: OpaquePointer?, output: OpaquePointer?
         guard sqlite3_open_v2(source.path, &input, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             sqlite3_close(input); throw Failure(message: "Cannot read retained SQLite history; original files preserved.")
@@ -632,6 +702,16 @@ enum PersistenceDiagnostics {
         guard sqlite3_exec(output, "PRAGMA journal_mode=DELETE", nil, nil, nil) == SQLITE_OK else {
             throw Failure(message: "Cannot finalize portable diagnostic snapshot.")
         }
+    }
+
+    static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
+                         report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
+        try copySQLiteOnlineBackup(source, to: destination, cancellation: cancellation, report: report)
+        var output: OpaquePointer?
+        guard sqlite3_open_v2(destination.path, &output, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(output); throw Failure(message: "Cannot inspect portable diagnostic snapshot.")
+        }
+        defer { sqlite3_close(output) }
         if let cancellation {
             sqlite3_progress_handler(output, 4096, { context in
                 guard let context else { return 0 }

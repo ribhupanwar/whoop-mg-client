@@ -58,7 +58,8 @@ from .records import (
 
 QUIET_ACCEL_G = 0.08
 MIN_SLEEP_S = 1800
-MAX_SLEEP_WINDOW_S = 12 * 3600  # WHOOP 5.80.2 TWELVE_HOUR limit (SleepWindow.swift)
+MAX_SLEEP_WINDOW_S = 12 * 3600  # Legacy protocol/reference constant, not a detector ceiling
+MAX_VERIFIED_SLEEP_S = 24 * 3600  # Bound verified windows against multi-day RTC jumps
 SLEEP_GAP_TOLERANCE_S = 300
 HR_DROP_BPM = 5.0
 
@@ -584,23 +585,23 @@ def detect_sleep(
         end = i
         run = ordered[start:end]
         duration = run[-1].unix - run[0].unix + 1
-        if duration < min_sleep_s or duration > 24 * 3600:
+        if duration < min_sleep_s or duration > MAX_VERIFIED_SLEEP_S:
             if trace_sink:
                 trace_sink({"gate": "minSleepMin", "verdict": "dropped", 
-                            "duration": duration, "min": min_sleep_s, "max": 24 * 3600})
+                            "duration": duration, "min": min_sleep_s, "max": MAX_VERIFIED_SLEEP_S})
             continue
         
-        # Split long runs at sustained HR elevations BEFORE enforcing MAX_SLEEP_WINDOW_S,
-        # matching Swift SleepDetect.swift so daytime stillness + overnight sleep (>12h)
-        # splits cleanly around the true sleep onset HR drop instead of discarding sleep.
+        # Split long runs at sustained HR elevations before verifying sleep.
+        # The legacy 12-hour reference constant must not discard genuine long nights.
+        # Retain the existing 24-hour RTC safety bound.
         run_segments = _split_run_at_hr_transitions(run, active_median, hr_drop_bpm, min_sleep_s)
         
         for run in run_segments:
             duration = run[-1].unix - run[0].unix + 1
-            if duration < min_sleep_s or duration > MAX_SLEEP_WINDOW_S:
-                if trace_sink and duration > MAX_SLEEP_WINDOW_S:
+            if duration < min_sleep_s or duration > MAX_VERIFIED_SLEEP_S:
+                if trace_sink and duration > MAX_VERIFIED_SLEEP_S:
                     trace_sink({"gate": "maxSleepWindow", "verdict": "dropped",
-                                "duration": duration, "max": MAX_SLEEP_WINDOW_S})
+                                "duration": duration, "max": MAX_VERIFIED_SLEEP_S})
                 continue
             
             run_hrs = [float(s.heart_rate) for s in run if s.wearing]
@@ -980,7 +981,7 @@ def detect_sleep(
             
             # Genuine sleep can exceed 12 hours (Issue #126) - protect only against multi-day RTC jumps
             if not (verified_end - verified_start + 1 >= min_sleep_s and 
-                    verified_end - verified_start + 1 <= 24 * 3600):
+                    verified_end - verified_start + 1 <= MAX_VERIFIED_SLEEP_S):
                 continue
             
             # Metrics must describe the verified interval
@@ -1653,12 +1654,12 @@ def _spectral_window_rates(
 
 
 def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
-    """Estimate sleeping respiratory rate from R-R via RSA.
+    """Estimate sleeping respiratory rate from R-R via wall-clock aligned RSA.
 
-    This recovers the breathing modulation of beat-to-beat timing, which tracks
-    but does not equal a chest-band or capnography rate. It is an on-device
-    estimate: the v18 wire carries no respiration ADC. Requires a still or
-    sleep window with a continuous R-R train; otherwise returns no value.
+    Uses 120-second wall-clock windows inside unbroken quiet wearing stretches,
+    linear detrending, Hann-tapered Goertzel spectra [0.165, 0.44] Hz with
+    subharmonic verification, and a steady-NREM 0.30 quantile to remove
+    cumulative-RR time compression and REM/light positive breathing skew.
     """
     segments = _rr_segments(samples)
     total_beats = sum(len(segment) for segment in segments)
@@ -1670,95 +1671,286 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
             0,
         )
 
-    rates: list[float] = []
-    spectral_rates: list[float] = []
-    overcounted_segments = 0
-    undercovered_segments = 0
-    attempted_windows = 0
-    for segment in segments:
-        if len(segment) < MIN_RSA_BEATS:
-            continue
-        span = segment[-1][0] - segment[0][0] + 1
-        beat_seconds = sum(rr for _, rr in segment) / 1000
-        if beat_seconds > span * 1.05:
-            overcounted_segments += 1
-            continue
-        if beat_seconds < span * 0.80:
-            undercovered_segments += 1
-            continue
-        times: list[float] = []
-        acc = 0.0
-        for _, rr in segment:
-            acc += rr / 1000.0
-            times.append(acc)
-        if times[-1] < RSA_WINDOW_S / 2.0:
-            continue
-        grid = _resample_beat_times(times, [rr for _, rr in segment])
-        if len(grid) < 8:
-            continue
-        detrended = _detrend(grid)
-        # Include rejected and flat windows in the consensus denominator.
-        window_samples = round(RSA_WINDOW_S * RSA_RESAMPLE_HZ)
-        min_samples = round(RSA_WINDOW_S * RSA_RESAMPLE_HZ / 2.0)
-        full, tail = divmod(len(detrended), window_samples)
-        attempted_windows += full + int(tail >= min_samples)
-        if statistics.pstdev(detrended) <= 1e-9:
-            continue
-        median_rr_s = statistics.median(rr / 1000.0 for _, rr in segment)
-        spectral_rates.extend(_spectral_window_rates(detrended, median_rr_s))
-        rates.extend(_window_rates(detrended))
+    def _quality(sample: V18Sample) -> tuple[int, int]:
+        valid = sum(MIN_RR_MS <= v <= MAX_RR_MS for v in sample.rr_intervals_ms)
+        return valid, -(len(sample.rr_intervals_ms) - valid)
 
-    # A plausible peak train alone can be a harmonic or noise. Require
-    # agreement between spectral windows and corroboration for thin evidence.
-    active_rates = spectral_rates
-    if active_rates:
-        center = statistics.median(active_rates)
-        agreeing = sum(abs(rate - center) <= 2.0 for rate in active_rates)
-        corroborated = bool(rates) and abs(statistics.median(rates) - center) <= 2.0
-        majority_consensus = agreeing * 2 >= attempted_windows and (len(active_rates) >= 3 or corroborated)
-        # Long overnight sleeps include REM/light/movement windows where RSA
-        # amplitude drops below spectral prominence. Accept a strong corroborated
-        # multi-window consensus (>= 15 agreeing spectral windows, >= 40% of all
-        # attempted windows, >= 50% of active spectral windows, and time-domain
-        # peak-train corroboration within 2.0 rpm).
+    unique: dict[int, V18Sample] = {}
+    for sample in samples:
+        previous = unique.get(sample.unix)
+        if previous is None or _quality(sample) > _quality(previous):
+            unique[sample.unix] = sample
+    ordered = sorted(unique.values(), key=lambda s: s.unix)
+
+    stretches: list[list[V18Sample]] = []
+    cur_stretch: list[V18Sample] = []
+    for sample in ordered:
+        motion = sample.dynamic_accel_g
+        rrs = sample.rr_intervals_ms
+        valid_rr = len(rrs) <= 4 and all(320 <= v <= 1800 for v in rrs)
+        valid_motion = motion is not None and math.isfinite(motion) and 0.0 <= motion <= 0.06
+        valid_hr = 35 <= sample.heart_rate <= 120
+        if sample.wearing and valid_motion and valid_hr and valid_rr:
+            if cur_stretch and sample.unix != cur_stretch[-1].unix + 1:
+                stretches.append(cur_stretch)
+                cur_stretch = []
+            cur_stretch.append(sample)
+        else:
+            if cur_stretch:
+                stretches.append(cur_stretch)
+            cur_stretch = []
+    if cur_stretch:
+        stretches.append(cur_stretch)
+
+    win_s = 120
+    spectral_rates: list[float] = []
+    td_rates: list[float] = []
+    attempted_windows = 0
+    overcounted_windows = 0
+    undercovered_windows = 0
+
+    # Split at sustained R-R dropout; short natural empty-second runs remain.
+    beat_continuous_stretches: list[list[V18Sample]] = []
+    for stretch in stretches:
+        start = i = 0
+        while i < len(stretch):
+            if stretch[i].rr_intervals_ms:
+                i += 1
+                continue
+            gap_start = i
+            while i < len(stretch) and not stretch[i].rr_intervals_ms:
+                i += 1
+            if i - gap_start > RSA_GAP_TOLERANCE_S:
+                if gap_start > start:
+                    beat_continuous_stretches.append(stretch[start:gap_start])
+                start = i
+        if start < len(stretch):
+            beat_continuous_stretches.append(stretch[start:])
+
+    for stretch in beat_continuous_stretches:
+        minimum_evidence_s = RSA_WINDOW_S / 2.0
+        beat_duration_s = sum(sum(row.rr_intervals_ms) for row in stretch) / 1000.0
+        if len(stretch) < minimum_evidence_s or beat_duration_s + 1e-9 < minimum_evidence_s:
+            continue
+        for offset in range(0, len(stretch) - win_s + 1, win_s):
+            win = stretch[offset : offset + win_s]
+            start_u = win[0].unix
+            times: list[float] = []
+            rr_vals: list[float] = []
+            hrs: list[int] = []
+            empty_seconds = 0
+            for row in win:
+                hrs.append(row.heart_rate)
+                vals = row.rr_intervals_ms
+                if not vals:
+                    empty_seconds += 1
+                else:
+                    for idx, v in enumerate(vals):
+                        times.append((row.unix - start_u) + (idx + 0.5) / len(vals))
+                        rr_vals.append(float(v))
+            if len(rr_vals) < 72:
+                continue
+            beat_time = sum(rr_vals) / 1000.0
+            if beat_time > win_s * 1.05:
+                overcounted_windows += 1
+                continue
+            if beat_time < win_s * 0.80:
+                undercovered_windows += 1
+                continue
+            if empty_seconds > 10 and statistics.median(hrs) > 65:
+                continue
+            outliers = 0
+            for i in range(len(rr_vals)):
+                med = statistics.median(rr_vals[max(0, i - 5) : min(len(rr_vals), i + 6)])
+                if abs(rr_vals[i] - med) > 0.22 * med:
+                    outliers += 1
+            if outliers / len(rr_vals) > 0.05:
+                continue
+
+            attempted_windows += 1
+            dt = 1.0 / RSA_RESAMPLE_HZ
+            grid: list[float] = []
+            seg_idx = 0
+            t = times[0]
+            last_t = times[-1]
+            if last_t <= t:
+                continue
+            while t <= last_t + 1e-9:
+                while seg_idx + 1 < len(times) - 1 and times[seg_idx + 1] < t:
+                    seg_idx += 1
+                denom_t = times[seg_idx + 1] - times[seg_idx]
+                frac = min(max((t - times[seg_idx]) / denom_t, 0.0), 1.0) if denom_t > 0 else 0.0
+                grid.append(rr_vals[seg_idx] + frac * (rr_vals[seg_idx + 1] - rr_vals[seg_idx]))
+                t += dt
+            n = len(grid)
+            if n < 384 or statistics.pstdev(grid) < 1.0:
+                continue
+
+            mean_g = sum(grid) / n
+            mid = (n - 1) / 2.0
+            sum_xx = sum((i - mid) ** 2 for i in range(n))
+            sum_xy = sum((i - mid) * (grid[i] - mean_g) for i in range(n))
+            slope = sum_xy / sum_xx if sum_xx > 0 else 0.0
+            linear_det = [grid[i] - (mean_g + slope * (i - mid)) for i in range(n)]
+            hann_denom = max(1, n - 1)
+            tapered = [
+                linear_det[i] * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / hann_denom))
+                for i in range(n)
+            ]
+
+            upper_hz = min(0.44, 450.0 / statistics.median(rr_vals))
+            powers: list[tuple[float, float]] = []
+            freq = 0.165
+            while freq <= upper_hz + 1e-9:
+                omega = 2.0 * math.pi * freq / RSA_RESAMPLE_HZ
+                cos_w = math.cos(omega)
+                sin_w = math.sin(omega)
+                coeff = 2.0 * cos_w
+                s1 = s2 = 0.0
+                for v in tapered:
+                    s0 = v + coeff * s1 - s2
+                    s2, s1 = s1, s0
+                re_p = s1 - s2 * cos_w
+                im_p = s2 * sin_w
+                powers.append((freq, re_p * re_p + im_p * im_p))
+                freq += 0.005
+            if len(powers) < 10:
+                continue
+            peak = max(powers, key=lambda item: item[1])
+            total_power = sum(p for _, p in powers)
+            noise_floor = statistics.median(p for _, p in powers)
+            if not (math.isfinite(total_power) and total_power > 0 and peak[1] >= 3.0 * max(noise_floor, 1e-12)):
+                continue
+            max_oob_power = 0.0
+            oob_freq = 0.05
+            while oob_freq <= 0.160 + 1e-9:
+                omega = 2.0 * math.pi * oob_freq / RSA_RESAMPLE_HZ
+                cos_w = math.cos(omega)
+                sin_w = math.sin(omega)
+                coeff = 2.0 * cos_w
+                s1 = s2 = 0.0
+                for v in tapered:
+                    s0 = v + coeff * s1 - s2
+                    s2, s1 = s1, s0
+                re_p = s1 - s2 * cos_w
+                im_p = s2 * sin_w
+                p_val = re_p * re_p + im_p * im_p
+                if p_val > max_oob_power:
+                    max_oob_power = p_val
+                oob_freq += 0.005
+            if max_oob_power > 100.0 * peak[1]:
+                continue
+
+            selected = peak
+            if peak[0] > 0.32:
+                sub = [item for item in powers if abs(item[0] - peak[0] / 2.0) <= 0.02]
+                if sub:
+                    fund = max(sub, key=lambda item: item[1])
+                    if fund[1] >= 0.70 * peak[1]:
+                        selected = fund
+            conc = sum(p for f, p in powers if abs(f - selected[0]) <= 0.022) / total_power
+            rpm = selected[0] * 60.0
+            if conc >= 0.25 and RESP_PLAUSIBLE_MIN_BPM <= rpm <= RESP_PLAUSIBLE_MAX_BPM:
+                spectral_rates.append(rpm)
+                td_rates.extend(_window_rates(linear_det))
+
+    if spectral_rates:
+        ordered_rates = sorted(spectral_rates)
+        center = statistics.median(ordered_rates)
+        agreeing = sum(abs(rate - center) <= 2.0 for rate in ordered_rates)
+        corroborated = bool(td_rates) and abs(statistics.median(td_rates) - center) <= 2.0
+        majority_consensus = agreeing * 2 >= attempted_windows and (
+            len(ordered_rates) >= 3 or corroborated
+        )
         corroborated_multi_window = (
-            corroborated
-            and agreeing >= 15
+            agreeing >= 36
             and agreeing * 5 >= attempted_windows * 2
-            and agreeing * 2 >= len(active_rates)
+            and agreeing * 2 >= len(ordered_rates)
         )
         if not (majority_consensus or corroborated_multi_window):
-            return RespRate(None, f"Insufficient RSA consensus: {agreeing}/{attempted_windows} eligible windows agree; "
-                            "or thin evidence lacks peak-train corroboration",
-                            total_beats, len(active_rates))
-    if not active_rates:
-        longest_unbroken_s = 0
-        for segment in segments:
-            if segment:
-                seg_span = segment[-1][0] - segment[0][0] + 1
-                if seg_span > longest_unbroken_s:
-                    longest_unbroken_s = seg_span
-        min_required_s = int(RSA_WINDOW_S / 2.0)
-        return RespRate(
-            None,
-            ("no usable RSA peak train - RR beat duration exceeded elapsed recording time"
-             if overcounted_segments else
-             ("no usable RSA peak train - insufficient RR beat-time coverage"
-              if undercovered_segments else
-              f"no usable RSA peak train - longest unbroken stretch {longest_unbroken_s} s, short of {min_required_s} s (needs a continuous still or sleep R-R window)")),
-            total_beats,
-            0,
-        )
-    median = statistics.median(active_rates)
-    if not (RESP_PLAUSIBLE_MIN_BPM <= median <= RESP_PLAUSIBLE_MAX_BPM):
-        return RespRate(
-            None,
-            f"RSA estimate {median:.1f}/min fell outside the plausible"
-            f" {RESP_PLAUSIBLE_MIN_BPM:.0f}-{RESP_PLAUSIBLE_MAX_BPM:.0f} band",
-            total_beats,
-            len(active_rates),
-        )
-    return RespRate(round(median, 1), None, total_beats, len(active_rates))
+            return RespRate(
+                None,
+                f"Insufficient RSA consensus: {agreeing}/{attempted_windows} eligible windows agree; "
+                "or thin evidence lacks peak-train corroboration",
+                total_beats,
+                len(ordered_rates),
+            )
+        q_idx = min(len(ordered_rates) - 1, max(0, math.floor(0.30 * (len(ordered_rates) - 1))))
+        candidate = ordered_rates[q_idx]
+        if not (RESP_PLAUSIBLE_MIN_BPM <= candidate <= RESP_PLAUSIBLE_MAX_BPM):
+            return RespRate(
+                None,
+                f"RSA estimate {candidate:.1f}/min fell outside the plausible"
+                f" {RESP_PLAUSIBLE_MIN_BPM:.0f}-{RESP_PLAUSIBLE_MAX_BPM:.0f} band",
+                total_beats,
+                len(ordered_rates),
+            )
+        return RespRate(round(candidate, 1), None, total_beats, len(ordered_rates))
+
+    longest_unbroken_s = 0
+    for segment in segments:
+        if segment:
+            seg_span = segment[-1][0] - segment[0][0] + 1
+            if seg_span > longest_unbroken_s:
+                longest_unbroken_s = seg_span
+            beat_s = sum(rr for _, rr in segment) / 1000.0
+            if beat_s > seg_span * 1.05:
+                overcounted_windows += 1
+            elif beat_s < seg_span * 0.80:
+                undercovered_windows += 1
+    min_required_s = int(RSA_WINDOW_S / 2.0)
+    return RespRate(
+        None,
+        ("no usable RSA peak train - RR beat duration exceeded elapsed recording time"
+         if overcounted_windows else
+         ("no usable RSA peak train - insufficient RR beat-time coverage"
+          if undercovered_windows else
+          ("no usable RSA peak train - no qualifying respiratory modulation in the eligible R-R windows"
+           if attempted_windows > 0 else
+           (f"no usable RSA peak train - longest unbroken stretch {longest_unbroken_s} s, short of {min_required_s} s (needs a continuous still or sleep R-R window)"
+            if longest_unbroken_s < min_required_s else
+            f"no usable RSA peak train - no continuous R-R segment met the {min_required_s} s analysis window requirements")))),
+        total_beats,
+        0,
+    )
+
+
+def night_skin_temperature(
+    samples: list[V18Sample],
+    start_unix: int,
+    end_unix: int,
+) -> tuple[float | None, int]:
+    """Python parity helper matching NightTemperature.measure/funnel gates."""
+    if end_unix <= start_unix:
+        return None, 0
+    session_span = end_unix - start_unix
+    required_s = max(300, round(session_span * 0.25)) if session_span >= 7200 else 300
+    by_sec: dict[int, V18Sample] = {}
+    for s in samples:
+        if start_unix <= s.unix < end_unix:
+            by_sec.setdefault(s.unix, s)
+    eligible: list[tuple[int, float, float]] = []
+    for u in sorted(by_sec):
+        s = by_sec[u]
+        if not s.wearing or not (35 <= s.heart_rate <= 220):
+            continue
+        m = s.dynamic_accel_g
+        if m is None or not math.isfinite(m) or m < 0 or m > 0.03:
+            continue
+        t = s.skin_temp_c
+        if t is None or not math.isfinite(t) or not (20.0 <= t <= 43.0):
+            continue
+        eligible.append((u, t, m))
+    if len(eligible) < required_s:
+        return None, len(eligible)
+
+    def covered_thirds(items: list[tuple[int, float, float]]) -> int:
+        return len({min(2, max(0, int((u - start_unix) / session_span * 3.0))) for u, _, _ in items})
+
+    if session_span >= 7200 and covered_thirds(eligible) < 2:
+        return None, len(eligible)
+
+    return statistics.median(x[1] for x in eligible), len(eligible)
 
 
 @dataclass

@@ -30,7 +30,7 @@ struct LatestNightDisplay {
         case .sleepPerformance: raw = sleepPerformance
         case .hrv: raw = day.flatMap(DailyMetricPresentation.qualifiedHRV)
         case .rhr: raw = day.flatMap(DailyMetricPresentation.qualifiedRHR)
-        case .respiration: raw = day?.respiratoryRate
+        case .respiration: raw = day?.qualifiedRespiratoryRate
         default: return nil
         }
         guard let raw, raw.isFinite, raw >= 0 else { return nil }
@@ -57,7 +57,7 @@ struct MetricDay: Identifiable {
     var currentLocalStrain: Double? = nil
     var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
-        if dailyVitals != nil && (metric == .hrv || metric == .rhr) { return false }
+        if dailyVitals != nil && (metric == .hrv || metric == .rhr || metric == .respiration) { return false }
         if latestNight != nil && LatestNightDisplay.governs(metric) { return false }
         guard imported != nil else { return false }
         switch metric {
@@ -66,7 +66,7 @@ struct MetricDay: Identifiable {
         case .sleepPerformance: return allowsImportedSleep && recorded?.sleepPerformancePct == nil && imported?.performance != nil
         case .hrv: return recorded?.lnRMSSD == nil && imported?.hrvMS != nil
         case .rhr: return recorded?.restingHR == nil && imported?.restingHR != nil
-        case .respiration: return recorded?.respiratoryRate == nil && imported?.respiratoryRate != nil
+        case .respiration: return recorded?.qualifiedRespiratoryRate == nil && imported?.respiratoryRate != nil
         case .calories: return calories == nil && imported?.energyKcal != nil
         default: return false
         }
@@ -77,6 +77,7 @@ struct MetricDay: Identifiable {
         if let dailyVitals {
             if metric == .hrv { return dailyVitals.hrv }
             if metric == .rhr { return dailyVitals.rhr }
+            if metric == .respiration { return dailyVitals.respiration }
         }
         if let latestNight, LatestNightDisplay.governs(metric) {
             return latestNight.value(metric)
@@ -87,7 +88,7 @@ struct MetricDay: Identifiable {
         case .recovery: result = recovery ?? imported?.recovery
         case .hrv: result = recorded?.lnRMSSD.map { exp($0) } ?? imported?.hrvMS
         case .rhr: result = recorded?.restingHR ?? imported?.restingHR
-        case .respiration: result = recorded?.respiratoryRate ?? imported?.respiratoryRate
+        case .respiration: result = recorded?.qualifiedRespiratoryRate ?? imported?.respiratoryRate
         case .sleepPerformance: result = recorded?.sleepPerformancePct ?? (allowsImportedSleep ? imported?.performance : nil)
         case .steps: result = recorded?.steps.map(Double.init)
         case .calories: result = calories ?? imported?.energyKcal
@@ -146,7 +147,7 @@ enum MetricTimeline {
                      sleepNeedHours: Double, maxHR: Double? = nil,
                      imported: [String: WhoopImportedDay] = [:],
                      runningVO2Observations: [RunningVO2Observation] = [],
-                     calendar: Calendar = .current) -> [MetricDay] {
+                     calendar: Calendar = .current, includeRecovery: Bool = true) -> [MetricDay] {
         let byKey = Dictionary(days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let liveByDay = Dictionary(grouping: live, by: \.dateKey)
         let manualByDay = Dictionary(grouping: manual, by: \.dateKey)
@@ -159,8 +160,8 @@ enum MetricTimeline {
             guard let date = calendar.date(byAdding: .day, value: offset - count + 1, to: end) else { return nil }
             let key = JournalStore.dayKey(for: date, calendar: calendar)
             let day = byKey[key]
-            let recovery = DatedRecovery.evaluate(day: day, priorDays: days, date: date,
-                sleepNeedHours: sleepNeedHours, calendar: calendar).result.score
+            let recovery = includeRecovery ? DatedRecovery.evaluate(day: day, priorDays: days, date: date,
+                sleepNeedHours: sleepNeedHours, calendar: calendar).result.score : nil
             let sessions = liveByDay[key] ?? []
             var zones: [Double]?
             if let raw = day?.zoneSeconds, raw.count == 5, raw.allSatisfy({ $0 >= 0 }) {

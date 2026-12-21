@@ -12,6 +12,12 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     @Published private(set) var run: WatchRun?
     @Published private(set) var route: WatchRoute?
     @Published private(set) var fix: WatchFix?
+    // Signal readiness is independent of accepting movement into a route.
+    @Published private(set) var signalFix: WatchFix?
+    @Published private(set) var preparingGPS = false
+    @Published private(set) var gpsIssue: String?
+    @Published private(set) var lastHeartRateSampleAt: Date?
+    @Published private(set) var lastCadenceSampleAt: Date?
     @Published private(set) var smoothedPace: Double?
     @Published private(set) var routeProgress: WatchRoute.RouteProgress?
     @Published private(set) var upcomingTurn: (direction: WatchRoute.Turn.Direction, distanceMeters: Double)?
@@ -54,6 +60,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private let health = HKHealthStore()
     private let location = CLLocationManager()
     private let pedometer = CMPedometer()
+    private var pedometerGeneration: UInt64 = 0
     private let speech = AVSpeechSynthesizer()
     private var session: HKWorkoutSession?
     private var builder: HKLiveWorkoutBuilder?
@@ -164,22 +171,76 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     }
 
     private func startPedometer(from date: Date) {
+        stopPedometer()
+        let generation = pedometerGeneration
         guard CMPedometer.isCadenceAvailable() else {
             provenance.cadenceSource = "Unavailable"
             return
         }
-        provenance.cadenceSource = "Apple Watch Pedometer"
-        pedometer.startUpdates(from: date) { [weak self] data, _ in
-            guard let cadencePerSec = data?.currentCadence?.doubleValue, cadencePerSec.isFinite else { return }
+        provenance.cadenceSource = "Waiting for Apple Watch Pedometer"
+        pedometer.startUpdates(from: date) { [weak self] data, error in
             DispatchQueue.main.async {
-                guard let self, self.run?.phase == .running else { return }
+                guard let self, self.pedometerGeneration == generation,
+                      self.run?.phase == .running else { return }
+                if error != nil {
+                    self.provenance.cadenceSource = "Unavailable — check Motion permission"
+                    self.lastCadenceSampleAt = nil
+                    return
+                }
+                guard let data, let cadencePerSec = data.currentCadence?.doubleValue,
+                      cadencePerSec.isFinite, cadencePerSec >= 0 else { return }
+                self.provenance.cadenceSource = "Apple Watch Pedometer"
+                self.lastCadenceSampleAt = data.endDate
                 self.run?.cadenceSpm = cadencePerSec * 60.0
             }
         }
     }
 
     private func stopPedometer() {
+        pedometerGeneration &+= 1
+        lastCadenceSampleAt = nil
         pedometer.stopUpdates()
+    }
+
+    func liveHeartRate(at now: Date) -> Double? {
+        guard let run, run.phase == .running else { return nil }
+        return WatchSensorFreshness.value(run.heartRate, measuredAt: lastHeartRateSampleAt,
+                                          activeSince: run.activeSince, now: now, range: 35...230)
+    }
+
+    func liveCadence(at now: Date) -> Double? {
+        guard let run, run.phase == .running else { return nil }
+        return WatchSensorFreshness.value(run.cadenceSpm, measuredAt: lastCadenceSampleAt,
+                                          activeSince: run.activeSince, now: now, range: 0...300)
+    }
+
+    /// User-initiated one-shot preflight; never appends idle fixes to a run.
+    func prepareGPS() {
+        guard run == nil, !busy, !preparingGPS else { return }
+        gpsIssue = nil
+        preparingGPS = true
+        requestPreflightLocation()
+    }
+
+    private func requestPreflightLocation() {
+        guard preparingGPS, run == nil else { return }
+        switch location.authorizationStatus {
+        case .notDetermined:
+            location.requestWhenInUseAuthorization()
+        case .authorizedAlways, .authorizedWhenInUse:
+            location.requestLocation()
+        case .restricted, .denied:
+            preparingGPS = false
+            gpsIssue = "Allow Location in Watch Settings"
+        @unknown default:
+            preparingGPS = false
+            gpsIssue = "Location unavailable"
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard preparingGPS, manager.authorizationStatus != .notDetermined else { return }
+        requestPreflightLocation()
     }
 
     func reloadRoute() {
@@ -241,6 +302,10 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         guard !busy, run == nil, !FileManager.default.fileExists(atPath: files.checkpoint.path) else { return }
         busy = true
         status = ""
+        preparingGPS = false
+        gpsIssue = nil
+        lastHeartRateSampleAt = nil
+        lastCadenceSampleAt = nil
         Task { @MainActor in
             defer { busy = false }
             do {
@@ -281,6 +346,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 recentElevationDistanceMeters = 0
                 announcedBackToStartArrival = false
                 fix = nil
+                signalFix = nil
                 returnToStart = false
                 newSession.startActivity(with: now)
                 try await builder?.beginCollection(at: now)
@@ -291,6 +357,12 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 session?.end()
                 session = nil
                 builder = nil
+                location.stopUpdatingLocation()
+                stopPedometer()
+                if let failedRun = run {
+                    run?.pause(at: failedRun.startedAt)
+                    checkpoint()
+                }
                 status = error.localizedDescription
             }
         }
@@ -484,6 +556,13 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
             let sample = WatchFix(latitude: point.coordinate.latitude, longitude: point.coordinate.longitude,
                                   date: point.timestamp, accuracy: point.horizontalAccuracy,
                                   elevationMeters: validElevation)
+            let readiness = WatchGPSReadiness.evaluate(fix: sample, now: now)
+            if (readiness == .locked || readiness == .fair),
+               signalFix.map({ $0.date <= sample.date }) ?? true {
+                signalFix = sample
+                gpsIssue = nil
+            }
+            // Stationary accurate fixes qualify the signal, not movement.
             guard run?.accept(sample, now: now) == true else { continue }
             fix = sample
             smoothedPace = paceSmoother.push(sample)
@@ -579,24 +658,45 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 }
             }
         }
-        checkpointIfDue(at: now)
+        if preparingGPS && run == nil {
+            preparingGPS = false
+            let readiness = WatchGPSReadiness.evaluate(fix: signalFix, now: now)
+            if readiness == .searching || readiness == .stale {
+                gpsIssue = "GPS not ready — try outdoors"
+            }
+        }
+        if run?.phase == .running { checkpointIfDue(at: now) }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        if (error as? CLError)?.code == .denied { status = "Location permission is required for GPS." }
+        if preparingGPS {
+            preparingGPS = false
+            gpsIssue = (error as? CLError)?.code == .denied
+                ? "Allow Location in Watch Settings" : "GPS unavailable — try outdoors"
+        }
+        if (error as? CLError)?.code == .denied {
+            signalFix = nil
+            status = "Location permission is required for GPS."
+        }
     }
 
     func workoutSession(_ workoutSession: HKWorkoutSession, didChangeTo toState: HKWorkoutSessionState,
                         from fromState: HKWorkoutSessionState, date: Date) {
         DispatchQueue.main.async {
             guard self.session === workoutSession else { return }
-            if toState == .paused {
+            if toState == .paused, self.run?.phase == .running {
                 self.run?.pause(at: date)
+                self.paceSmoother.reset()
+                self.smoothedPace = nil
                 self.location.stopUpdatingLocation()
+                self.stopPedometer()
                 self.stopSpeaking()
             } else if toState == .running, self.run?.phase == .paused {
                 self.run?.resume(at: date)
+                self.paceSmoother.reset()
+                self.smoothedPace = nil
                 self.location.startUpdatingLocation()
+                self.startPedometer(from: date)
             }
             self.checkpoint()
         }
@@ -623,6 +723,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 case HKQuantityTypeIdentifier.heartRate.rawValue:
                     let bpm = stats?.mostRecentQuantity()?.doubleValue(for: .count().unitDivided(by: .minute()))
                     self.run?.heartRate = bpm
+                    self.lastHeartRateSampleAt = stats?.mostRecentQuantityDateInterval()?.end
                     if let bpm, let currentRun = self.run, currentRun.phase == .running {
                         let elapsed = currentRun.elapsed(at: Date())
                         self.hrHistory.append((elapsed: elapsed, bpm: bpm))

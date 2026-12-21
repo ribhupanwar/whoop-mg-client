@@ -9,7 +9,7 @@ struct DataQualityView: View {
                 SectionTitle("Capture diagnostics")
                 Text("These indicators describe the most recent analyzed capture, not the entire day.")
                     .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
-                ForEach(DataQuality.inspect(store.lastCapture)) { item in
+                ForEach(DataQuality.inspect(store.lastCapture, snapshot: store.band.featureProviderSnapshot)) { item in
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
                             Text(item.name).font(StrapTypography.body(14, weight: .medium))

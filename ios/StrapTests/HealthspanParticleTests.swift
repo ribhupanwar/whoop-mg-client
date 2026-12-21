@@ -69,4 +69,22 @@ final class HealthspanParticleTests: XCTestCase {
         XCTAssertFalse(HealthspanParticleField.animates(reduceMotion: false, active: true, visible: false, lowPower: false))
         XCTAssertFalse(HealthspanParticleField.animates(reduceMotion: false, active: true, visible: true, lowPower: true))
     }
+
+    func testOrbArtworkRetainsDarkCenterAndBrightOuterShell() {
+        XCTAssertEqual(HealthspanOrbArt.shellRadiusRatio * 2, 0.842, accuracy: 0.001)
+        XCTAssertLessThan(HealthspanOrbArt.shellBrightness(radius: 0.35), 0.2)
+        XCTAssertGreaterThan(HealthspanOrbArt.shellBrightness(radius: 0.9), 0.7)
+        var minimum = Double.infinity
+        var maximum = -Double.infinity
+        for second in 0...20 {
+            for sample in 0..<96 {
+                let value = HealthspanOrbArt.membrane(Double(sample) * 2 * .pi / 96,
+                                                      elapsed: Double(second))
+                minimum = min(minimum, value)
+                maximum = max(maximum, value)
+            }
+        }
+        XCTAssertGreaterThanOrEqual(minimum, 0.949)
+        XCTAssertLessThanOrEqual(maximum, 1.051)
+    }
 }

@@ -94,6 +94,36 @@ struct HomeView: View {
     }
 
     var body: some View {
+        homeSleepEditorPresentation
+        .sheet(isPresented: $showLiveSession) {
+            NavigationStack {
+                GPSRunView()
+                    .environmentObject(store)
+            }
+        }
+        .fullScreenCover(isPresented: $showDeviceSettings) {
+            NavigationStack {
+                DeviceSettingsView()
+            }
+        }
+        .sheet(isPresented: $showDashboardCustomize) {
+            DashboardCustomizeSheet()
+        }
+        .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
+            Button("Cancel", role: .cancel) { endSleepSessionID = nil }
+            Button("End Sleep", role: .destructive) {
+                let requestedID = endSleepSessionID
+                endSleepSessionID = nil
+                store.endSleepNow(expectedSessionID: requestedID)
+            }
+        } message: {
+            Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
+        }
+    }
+
+    // Split the view builder at existing modifier boundaries so Xcode checks
+    // each opaque view independently without changing layout or lifecycle.
+    private var homeScrollContent: some View {
         Screen(canvas: .appHomeCanvas) {
             VStack(alignment: .leading, spacing: 0) {
                 if dayOffset != 0 {
@@ -139,6 +169,10 @@ struct HomeView: View {
                 discoverSection
             }
         }
+    }
+
+    private var homeLifecycleContent: some View {
+        homeScrollContent
         .onChange(of: historicalScoreInput, initial: true) { _, input in
             historicalScores = input.map(HomeDatedScores.make)
         }
@@ -200,6 +234,10 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    private var homeRefreshContent: some View {
+        homeLifecycleContent
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             let overscroll = -(geometry.contentOffset.y + geometry.contentInsets.top)
             return min(1, max(0, overscroll / 64))
@@ -265,6 +303,10 @@ struct HomeView: View {
             syncSuccessDismissal = nil
             syncSuccessAt = nil
         }
+    }
+
+    private var homeActivityPresentation: some View {
+        homeRefreshContent
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showLogger) {
             ActivityLoggerView()
@@ -286,8 +328,14 @@ struct HomeView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Save") {
                             if let id = editingDetectedID {
+                                if let session = store.detectedActivities(on: selectedDayKey).first(where: { "band-\($0.startUnix)" == id }) {
+                                    store.setUserCorrectedActivity(session, kind: correctedKind)
+                                } else {
+                                    var map = UserDefaults.standard.dictionary(forKey: AppStore.detectedLabelOverrideKey) as? [String: String] ?? [:]
+                                    map[id] = correctedKind.rawValue
+                                    UserDefaults.standard.set(map, forKey: AppStore.detectedLabelOverrideKey)
+                                }
                                 correctedLabels[id] = correctedKind.rawValue
-                                UserDefaults.standard.set(correctedLabels, forKey: "strap.detected.activity.labels.v1")
                             }
                             editingDetectedID = nil
                         }
@@ -295,6 +343,10 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    private var homeSleepEditorPresentation: some View {
+        homeActivityPresentation
         .sheet(isPresented: $showSleepEditor) {
             NavigationStack {
                 Form {
@@ -346,30 +398,6 @@ struct HomeView: View {
                     Text((homeSleepCorrectionDescription ?? "Review the selected times.") + "\n\nAutomatic extension will stop for this night. If you are still sleeping, cancel and let the band continue recording.")
                 }
             }
-        }
-        .sheet(isPresented: $showLiveSession) {
-            NavigationStack {
-                GPSRunView()
-                    .environmentObject(store)
-            }
-        }
-        .fullScreenCover(isPresented: $showDeviceSettings) {
-            NavigationStack {
-                DeviceSettingsView()
-            }
-        }
-        .sheet(isPresented: $showDashboardCustomize) {
-            DashboardCustomizeSheet()
-        }
-        .alert("End Sleep?", isPresented: $confirmHomeEndSleep) {
-            Button("Cancel", role: .cancel) { endSleepSessionID = nil }
-            Button("End Sleep", role: .destructive) {
-                let requestedID = endSleepSessionID
-                endSleepSessionID = nil
-                store.endSleepNow(expectedSessionID: requestedID)
-            }
-        } message: {
-            Text("Finish the current sleep session. Later band history can refine its automatic wake time.")
         }
     }
 
@@ -789,6 +817,7 @@ struct HomeView: View {
         }
 
         let stress = StressMonitorPresentation(v2: store.band.stressEngineV2,
+            persistedMinutes: store.band.persistedStressMinutes,
             legacy: store.band.stress, legacySeries: store.band.summary?.stressSeries ?? [],
             now: now, provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
         let stressColor: Color
@@ -1191,7 +1220,8 @@ struct HomeView: View {
             let kcal = store.activeKcal(for: session).map { " · \(Int($0.rounded())) kcal" } ?? ""
             let strainText = session.strain.map { " · Strain \(String(format: "%.1f", $0))" } ?? ""
             let key = "band-\(session.startUnix)"
-            let corrected = correctedLabels[key].flatMap(ActivityKind.init(rawValue:))
+            let corrected = store.userCorrectedActivityKind(for: session)
+                ?? correctedLabels[key].flatMap(ActivityKind.init(rawValue:))
             return ActivityRowModel(
                 id: key,
                 icon: corrected?.icon ?? ActivityIconRegistry.detectedIcon(session.kind),
