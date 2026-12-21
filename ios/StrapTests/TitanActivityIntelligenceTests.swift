@@ -207,6 +207,24 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(fsm.state, .endedWorkout)
     }
 
+    func testShortGyroUsesAccelRouteBeforeDecimationAndSetSlicing() {
+        let flat = Array(repeating: 0.0, count: 2000)
+        let gravity = Array(repeating: -1.0, count: 2000)
+        let short = (0..<1000).map { 150.0 * sin(Double($0) * .pi / 100.0) }
+        let result = TitanActivityIntelligence.countRepsPhysicsV2(
+            ax: flat, ay: gravity, az: flat, gxDPS: short, gyDPS: short, gzDPS: short, hz: 100)
+        XCTAssertEqual(result, TitanActivityIntelligence.countRepsPhysicsV2(
+            ax: flat, ay: gravity, az: flat, hz: 100))
+        XCTAssertFalse(result.isPeriodicSet)
+        let motion = (0..<2000).map { 1.0 + 0.55 * sin(Double($0) * .pi / 100.0) }
+        let accel = GymExerciseIntelligence.analyzeSession(ax: flat, ay: motion, az: flat)
+        XCTAssertFalse(accel.sets.isEmpty)
+        XCTAssertEqual(GymExerciseIntelligence.analyzeSession(
+            ax: flat, ay: motion, az: flat, gxDPS: flat, gyDPS: [0], gzDPS: flat), accel)
+        XCTAssertTrue(GymExerciseIntelligence.analyzeSession(
+            ax: flat, ay: Array(motion.dropLast()), az: flat).sets.isEmpty)
+    }
+
     func testV2GoldenParityBundleStageEAndHardNegatives() {
         let axC = (0..<125).map { 0.18 * sin(2.0 * Double.pi * 1.15 * Double($0) / 25.0) + 0.05 }
         let ayC = (0..<125).map { 0.95 + 0.22 * cos(2.0 * Double.pi * 1.15 * Double($0) / 25.0) }

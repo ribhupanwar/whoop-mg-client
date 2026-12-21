@@ -1770,6 +1770,14 @@ def count_reps_physics_v2(
     if n < int(1.5 * hz) or hz <= 0.0:
         return 0, {"reason": "too_short", "is_periodic_set": False, "acf": 0.0, "ibi_cv": 1.0, "dyn_rms": 0.0}
 
+    # Qualify against the original time base. A short native-rate gyro
+    # prefix can look complete once acceleration has been decimated.
+    has_g = (
+        gx_dps is not None
+        and gy_dps is not None
+        and gz_dps is not None
+        and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
+    )
     # Decimate high-rate IMU streams (>60 Hz -> ~50 Hz) identically across channels for fast Stage E parity
     if hz > 60.0:
         step = max(2, int(round(hz / 50.0)))
@@ -1778,7 +1786,7 @@ def count_reps_physics_v2(
             ax = [statistics.fmean(ax[i * step : (i + 1) * step]) for i in range(m_dec)]
             ay = [statistics.fmean(ay[i * step : (i + 1) * step]) for i in range(m_dec)]
             az = [statistics.fmean(az[i * step : (i + 1) * step]) for i in range(m_dec)]
-            if gx_dps is not None and gy_dps is not None and gz_dps is not None and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n:
+            if has_g and gx_dps is not None and gy_dps is not None and gz_dps is not None:
                 gx_dps = [statistics.fmean(gx_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
                 gy_dps = [statistics.fmean(gy_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
                 gz_dps = [statistics.fmean(gz_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
@@ -1817,12 +1825,6 @@ def count_reps_physics_v2(
         "a_dom": (_smooth_boxcar(dom_seq, hz, 0.24), 0.06),
     }
 
-    has_g = (
-        gx_dps is not None
-        and gy_dps is not None
-        and gz_dps is not None
-        and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
-    )
     ang_rom = 0.0
     cgx: list[float] | None = None
     cgy: list[float] | None = None

@@ -1,9 +1,11 @@
 """Stream boundaries are different from an observed pause."""
 from dataclasses import replace
+import math
 import unittest
 from unittest.mock import patch
 
 from whoop import continuous_activity_intelligence as continuous
+from whoop.gym_exercise_intelligence import analyze_gym_session
 from whoop.records import IMUBuffer, RecordHeader, V18Sample
 from whoop.titan_activity_intelligence import TitanCausalHMMFilter, TitanPrediction
 
@@ -97,3 +99,19 @@ class TitanStreamContinuityTests(unittest.TestCase):
             sessions = continuous.detect_continuous_workouts([sample(i) for i in range(450)])
         self.assertEqual([(x.sport, x.start_unix, x.end_unix) for x in sessions],
                          [(continuous.SportKind.WALKING, 0, 449)])
+
+    def test_native_short_gyro_cannot_be_reinterpreted_after_decimation(self):
+        flat = [0.] * 2000
+        gravity = [-1.] * 2000
+        short = [150 * math.sin(i * math.pi / 100) for i in range(1000)]
+        result = continuous.count_reps_physics_v2(flat, gravity, flat, short, short, short, hz=100)
+        self.assertEqual(result, continuous.count_reps_physics_v2(flat, gravity, flat, hz=100))
+        self.assertFalse(result[1]["is_periodic_set"])
+
+    def test_truncated_axis_cannot_change_the_session_route_mid_set(self):
+        flat = [0.] * 2000
+        motion = [1 + .55 * math.sin(i * math.pi / 100) for i in range(2000)]
+        accel = analyze_gym_session(flat, motion, flat)
+        self.assertTrue(accel.sets)
+        self.assertEqual(analyze_gym_session(flat, motion, flat, flat, flat[:1], flat), accel)
+        self.assertFalse(analyze_gym_session(flat, motion[:-1], flat).sets)

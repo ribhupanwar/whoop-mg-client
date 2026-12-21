@@ -1659,13 +1659,18 @@ def analyze_gym_session(
     titan_bundle: TitanV2Bundle | None = None,
 ) -> GymWorkoutSummary:
     """Segment continuous IMU stream into discrete exercise sets, intra-set transitions & rest intervals."""
-    t_bundle = titan_bundle if titan_bundle is not None else load_default_titan_v2_bundle()
+    if len(ax) != len(ay) or len(ax) != len(az):
+        return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
+    # Resolve the channel route before taking any per-set slices.
+    if any(axis is None or len(axis) < len(ax) for axis in (gx_dps, gy_dps, gz_dps)):
+        gx_dps = gy_dps = gz_dps = None
     rep_times, partial_rejected = _count_reps_detailed(
         ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
     )
     if len(rep_times) < min_reps_per_set:
         return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
 
+    t_bundle = titan_bundle if titan_bundle is not None else load_default_titan_v2_bundle()
     clusters: list[list[float]] = [[rep_times[0]]]
     for t in rep_times[1:]:
         if t - clusters[-1][-1] <= max_inter_rep_s:
