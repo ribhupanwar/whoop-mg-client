@@ -515,33 +515,31 @@ def _extract_window_raw_imu(
 ) -> tuple[list[float], list[float], list[float], list[float] | None, list[float] | None, list[float] | None, int, int] | None:
     if not r21_raw_by_unix:
         return None
-    ux_recs = sorted(
-        ((s.unix, r21_raw_by_unix[s.unix]) for s in window_v18 if s.unix in r21_raw_by_unix),
-        key=lambda item: item[0],
-    )
-    if len(ux_recs) < 4:
+    # Walk back from the decision time. An older complete run is stale if
+    # the newest packet is absent, incomplete or from another acquisition.
+    recs: list[IMUBuffer] = []
+    for sample in reversed(window_v18):
+        rec = r21_raw_by_unix.get(sample.unix)
+        if rec is None or rec.unix != sample.unix or not 0 <= rec.header.subsec_q15 < 32768:
+            break
+        meta = rec.raw_metadata
+        # Metadata-free callers may already supply one reduced 25 Hz second.
+        if meta is not None:
+            if meta.accel_odr_raw != 100 or meta.accel_count_raw != 100 or rec.accel_count != 100:
+                break
+        elif rec.accel_count not in (25, 100):
+            break
+        if recs:
+            newer = recs[-1]
+            if (newer.unix != rec.unix + 1
+                    or newer.header.subsec_q15 != rec.header.subsec_q15
+                    or newer.header.record_index != (rec.header.record_index + 1) % (1 << 32)
+                    or newer.accel_count != rec.accel_count):
+                break
+        recs.append(rec)
+    if len(recs) < 4:
         return None
-    # Split on any missing second (dt != 1s) so FFT/ACF never alias across BLE gaps;
-    # prefer the latest contiguous run (with >= 4s) inside the window.
-    runs: list[list[IMUBuffer]] = []
-    cur_run: list[IMUBuffer] = []
-    prev_u: int | None = None
-    for u, rec in ux_recs:
-        if prev_u is not None and u == prev_u:
-            continue
-        if prev_u is None or u != prev_u + 1:
-            if cur_run:
-                runs.append(cur_run)
-            cur_run = [rec]
-        else:
-            cur_run.append(rec)
-        prev_u = u
-    if cur_run:
-        runs.append(cur_run)
-    valid_runs = [r for r in runs if len(r) >= 4]
-    if not valid_runs:
-        return None
-    recs = valid_runs[-1]
+    recs.reverse()
 
     ax: list[float] = []
     ay: list[float] = []
@@ -556,15 +554,16 @@ def _extract_window_raw_imu(
         a_rail += rec.accel_rail_sample_count or 0
         g_rail += rec.gyro_rail_sample_count or 0
         na = len(rec.accel_g)
-        if na < 20:
-            continue
         stride = max(1, int(round(na / target_hz)))
         for j in range(0, na - stride + 1, stride):
             blk_a = rec.accel_g[j : j + stride]
             ax.append(sum(v[0] for v in blk_a) / stride)
             ay.append(sum(v[1] for v in blk_a) / stride)
             az.append(sum(v[2] for v in blk_a) / stride)
-        if has_g and len(rec.gyro_dps) >= na:
+        meta = rec.raw_metadata
+        if has_g and rec.gyro_count == na and (
+            meta is None or (meta.gyro_odr_raw == 100 and meta.gyro_count_raw == 100)
+        ):
             for j in range(0, na - stride + 1, stride):
                 blk_g = rec.gyro_dps[j : j + stride]
                 gx.append(sum(v[0] for v in blk_g) / stride)
@@ -588,6 +587,7 @@ def detect_continuous_workouts(
     r21_raw_by_unix: dict[int, IMUBuffer] | None = None,
     enable_titan_v2: bool = True,
     titan_bundle: TitanV2Bundle | None = None,
+    reconnect_unix: frozenset[int] | set[int] = frozenset(),
 ) -> list[ContinuousWorkoutSession]:
     """Stateful continuous workout onset, pause/resume, transition, and end detector."""
     by_unix: dict[int, V18Sample] = {}
@@ -605,6 +605,14 @@ def detect_continuous_workouts(
 
     bundle = (titan_bundle if titan_bundle is not None else load_default_titan_v2_bundle()) if (enable_titan_v2 and r21_raw_by_unix) else None
     hmm_filter = TitanCausalHMMFilter(sorted(_TITAN_TO_SPORT), stay_prob=0.88) if bundle is not None else None
+    last_motion: tuple[int, bool] | None = None
+
+    def discontinuity(left: V18Sample, right: V18Sample) -> bool:
+        # Pause grace applies only to observed rest. Mark the first sample
+        # after a known reconnect even when the device counters continued.
+        return (right.unix != left.unix + 1 or right.unix in reconnect_unix
+                or right.header.record_index != (left.header.record_index + 1) % (1 << 32))
+
     step_s = 15
     win_s = 30
     confirm_s = min(75, min_duration_s)
@@ -625,9 +633,10 @@ def detect_continuous_workouts(
         for s in ordered[idx : idx + win_s]:
             if s.unix - start_u >= win_s:
                 break
-            if w and (s.unix - w[-1].unix - 1) > max_pause_s:
+            if w and discontinuity(w[-1], s):
                 break
             w.append(s)
+        previous_motion, last_motion = last_motion, None
         if len(w) >= 20:
             hrs_b = [float(x.heart_rate) for x in ordered[lo_b:hi_b] if 35 <= x.heart_rate <= 220]
             rb = statistics.median(hrs_b) if len(hrs_b) >= 30 else None
@@ -670,6 +679,16 @@ def detect_continuous_workouts(
                             if pred.all_probabilities
                             else {c.label: max(0.01, c.probability) for c in pred.top_candidates}
                         )
+                        # The 30 s windows overlap. Require the actual raw suffix
+                        # to reach the previous observation, including its packet
+                        # so a sequence break on the very next second is visible.
+                        first_raw = w[-1].unix + 1 - len(ax_w) // 25
+                        has_gyro = gx_w is not None
+                        if (previous_motion is None or previous_motion[0] < first_raw
+                                or previous_motion[1] != has_gyro or pred.rejected_reason == "ood_z_radius"):
+                            hmm_filter.reset()
+                        if pred.rejected_reason != "ood_z_radius":
+                            last_motion = (w[-1].unix, has_gyro)
                         sm = hmm_filter.step(obs_probs)
                         ranked_sm = sorted(sm.items(), key=lambda kv: kv[1], reverse=True)
                         w_cands = tuple((lbl, round(p, 4)) for lbl, p in ranked_sm[:3])
@@ -703,7 +722,7 @@ def detect_continuous_workouts(
                             conf = max(conf, 0.66, sm.get("cycling", 0.0))
 
                     # Eliminate false daily strength_training when full IMU shows zero periodic sets & no high cardio drive
-                    if kind == SportKind.STRENGTH_TRAINING and w_titan_sport in (None, "rest"):
+                    if q_ok and kind == SportKind.STRENGTH_TRAINING and w_titan_sport in (None, "rest"):
                         _, rep_meta = count_reps_physics_v2(ax_w, ay_w, az_w, gx_w, gy_w, gz_w, hz=25.0)
                         if (not rep_meta.get("is_periodic_set", False)) and (mhr - use_base) < 24.0:
                             kind = SportKind.UNKNOWN
@@ -723,7 +742,7 @@ def detect_continuous_workouts(
         next_idx = min(len(ordered), idx + step_s)
         scan = idx + 1
         while scan <= next_idx and scan < len(ordered):
-            if ordered[scan].unix - ordered[scan - 1].unix - 1 > max_pause_s:
+            if discontinuity(ordered[scan - 1], ordered[scan]):
                 if hmm_filter is not None:
                     hmm_filter.reset()
                 seg_floor_idx = scan
@@ -810,7 +829,7 @@ def detect_continuous_workouts(
         if has_r21_end and i_end < len(ordered) - 1:
             for lookahead in range(1, min(5, len(ordered) - 1 - i_end) + 1):
                 unix = ordered[i_end + lookahead].unix
-                if unix - ordered[i_end].unix > 5 or unix - ordered[i_end + lookahead - 1].unix - 1 > max_pause_s:
+                if unix - ordered[i_end].unix > 5 or discontinuity(ordered[i_end + lookahead - 1], ordered[i_end + lookahead]):
                     break
                 if unix in r21_map:
                     r21 = r21_map[unix]
@@ -992,6 +1011,9 @@ def detect_continuous_workouts(
 
         dom = active[0][2]
         if kind != dom:
+            if pending_shift and pending_shift[-1][2] != kind:
+                active.extend(pending_shift)
+                pending_shift = []
             pending_shift.append(row)
             shift_span = pending_shift[-1][1] - pending_shift[0][0] + 1
             if shift_span >= confirm_s:

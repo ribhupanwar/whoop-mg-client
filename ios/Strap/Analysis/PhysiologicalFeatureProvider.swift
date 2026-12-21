@@ -1242,15 +1242,21 @@ enum PhysiologicalFeatureProvider {
                             }
                             let active = (dynSq / m25).squareRoot() >= 0.035 || (hasG && (angSq / m25).squareRoot() >= 15.0)
                             frameIsActive[frameIdx] = active
-                            guard rawIMU25ByUnix[unixSec] == nil else { return }
+                            // A partial second cannot be stretched to the model rate.
+                            // Leave the independent gym frame activity flag unchanged.
+                            guard na == 100, rec.rawMetadata?.accelODRHz == 100,
+                                  rawIMU25ByUnix[unixSec] == nil else { return }
+                            let fullGyro = hasG && rec.rawMetadata?.gyroODRHz == 100
+                                && rec.rawMetadata?.gyroCountRaw == 100
                             rawIMU25ByUnix[unixSec] = ContinuousActivityIntelligence.RawIMUSecondWindow(
                                 unix: unixSec,
                                 ax: ax25, ay: ay25, az: az25,
-                                gxDPS: hasG ? gx25 : nil,
-                                gyDPS: hasG ? gy25 : nil,
-                                gzDPS: hasG ? gz25 : nil,
+                                gxDPS: fullGyro ? gx25 : nil,
+                                gyDPS: fullGyro ? gy25 : nil,
+                                gzDPS: fullGyro ? gz25 : nil,
                                 accelRailSamples: rec.accelRailSampleCount ?? 0,
-                                gyroRailSamples: rec.gyroRailSampleCount ?? 0
+                                gyroRailSamples: rec.gyroRailSampleCount ?? 0,
+                                recordIndex: rec.recordIndex, subsecQ15: rec.rawSubsecond
                             )
                         }
                     }

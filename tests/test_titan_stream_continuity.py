@@ -1,0 +1,99 @@
+"""Stream boundaries are different from an observed pause."""
+from dataclasses import replace
+import unittest
+from unittest.mock import patch
+
+from whoop import continuous_activity_intelligence as continuous
+from whoop.records import IMUBuffer, RecordHeader, V18Sample
+from whoop.titan_activity_intelligence import TitanCausalHMMFilter, TitanPrediction
+
+
+def sample(t, index=None):
+    return V18Sample(
+        header=RecordHeader(18, 128, t if index is None else index, t, 0),
+        heart_rate=125, dynamic_accel_g=0.14, activity_class=1, step_motion_counter=t * 2,
+    )
+
+
+def block(t):
+    return IMUBuffer(
+        header=RecordHeader(21, 128, t, t, 0),
+        accel_g=[(0.0, -1.0, 0.0)] * 100, gyro_dps=[(0.0, 0.0, 0.0)] * 100,
+    )
+
+
+class TitanStreamContinuityTests(unittest.TestCase):
+    def test_no_stale_tail_or_partial_packet(self):
+        rows = [sample(i) for i in range(10)]
+        for i in (6, 9):
+            original = block(i)
+            for packet in (None, block(i + 1), replace(original, accel_g=original.accel_g[:99]),
+                           replace(original, header=replace(original.header, subsec_q15=32768))):
+                raw = {t: block(t) for t in range(10) if t != i}
+                if packet:
+                    raw[i] = packet
+                with self.subTest(i=i, missing=packet is None):
+                    self.assertIsNone(continuous._extract_window_raw_imu(rows, raw))
+
+    def test_index_wrap_q15_and_degraded_gyro(self):
+        rows = [sample(i) for i in range(10)]
+        raw = {t: block(t) for t in range(10)}
+        for i, rec in raw.items():
+            raw[i] = replace(rec, header=replace(rec.header, record_index=(i - 5) % 2**32))
+        self.assertEqual(len(continuous._extract_window_raw_imu(rows, raw)[0]), 250)
+        for changes in (dict(record_index=100), dict(subsec_q15=327)):
+            modified = dict(raw)
+            modified[5] = replace(raw[5], header=replace(raw[5].header, **changes))
+            self.assertEqual(len(continuous._extract_window_raw_imu(rows, modified)[0]), 100)
+        raw[9] = replace(raw[9], gyro_dps=raw[9].gyro_dps[:99])
+        self.assertEqual(continuous._extract_window_raw_imu(rows, raw)[3:6], (None, None, None))
+
+    def test_missing_second_or_restarted_index_never_confirms_two_short_bouts(self):
+        for suffix in ([sample(i + 1) for i in range(75, 150)],
+                       [sample(i, i - 75) for i in range(75, 150)]):
+            rows = [sample(t) for t in range(75)] + suffix
+            self.assertEqual(continuous.detect_continuous_workouts(rows), [])
+
+    def test_explicit_reconnection_restarts_grid_even_with_seamless_counters(self):
+        rows = [sample(t) for t in range(265)]
+        self.assertEqual(continuous.detect_continuous_workouts(rows, reconnect_unix={131}),
+                         continuous.detect_continuous_workouts(rows[:131])
+                         + continuous.detect_continuous_workouts(rows[131:]))
+
+    def test_hmm_restarts_between_observations_even_with_dense_r18(self):
+        rows = [sample(t) for t in range(120)]
+        original = TitanCausalHMMFilter.step
+        priors = []
+
+        def observe(hmm, probabilities):
+            priors.append(tuple(hmm._log_post))
+            return original(hmm, probabilities)
+
+        raw = {t: block(t) for t in range(120) if t != 36}
+        # Control the observation so the OOD gate on a static test vector
+        # cannot mask a missing reset or make the continuous control pass.
+        pred = TitanPrediction("walking", "walking", .9, .8, .9, 1., None,
+                               all_probabilities={"walking": .9, "running": .1})
+        with patch.object(TitanCausalHMMFilter, "step", observe), patch.object(
+            continuous, "score_titan_forest_v2", return_value=pred
+        ):
+            continuous.detect_continuous_workouts(rows, r21_raw_by_unix=raw)
+        self.assertGreaterEqual(len(priors), 3)
+        self.assertEqual(priors[0], priors[1])
+        self.assertNotEqual(priors[1], priors[2])
+
+    def test_alternating_challengers_cannot_pool_transition_time(self):
+        original = continuous._score_window
+
+        def alternate(w, *args):
+            row = original(w, *args)
+            t = w[0].unix
+            kind = continuous.SportKind.WALKING
+            if 150 <= t < 270:
+                kind = continuous.SportKind.RUNNING if t % 30 else continuous.SportKind.ROWING
+            return (kind, *row[1:])
+
+        with patch.object(continuous, "_score_window", alternate):
+            sessions = continuous.detect_continuous_workouts([sample(i) for i in range(450)])
+        self.assertEqual([(x.sport, x.start_unix, x.end_unix) for x in sessions],
+                         [(continuous.SportKind.WALKING, 0, 449)])
