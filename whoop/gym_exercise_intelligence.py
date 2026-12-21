@@ -592,6 +592,31 @@ def embed_canonical_temporal_56d(
     return feats
 
 
+def _balanced_partitions(vecs: Sequence[Sequence[float]], k: int) -> list[list[Sequence[float]]]:
+    """Split ``vecs`` into at most ``k`` contiguous, evenly sized groups.
+
+    Deriving a stride as ``len(vecs) // k`` over-produces groups whenever the sample
+    count is not an exact multiple of ``k`` (9 samples with ``k=4`` yields 5 centroids),
+    so per-class centroid cardinality silently exceeded the ``k_per_class`` contract.
+    Partitioning into exactly ``min(len(vecs), k)`` groups bounds cardinality and is
+    identical to the previous stride whenever ``len(vecs)`` is a multiple of ``k``.
+    """
+    n = len(vecs)
+    m = min(n, max(1, k))
+    if m <= 0:
+        return []
+    base, rem = divmod(n, m)
+    parts: list[list[Sequence[float]]] = []
+    start = 0
+    for i in range(m):
+        size = base + (1 if i < rem else 0)
+        if size <= 0:
+            continue
+        parts.append(list(vecs[start : start + size]))
+        start += size
+    return parts
+
+
 def fit_canonical_multi_centroid(
     samples_by_label: dict[str, Sequence[Sequence[float]]],
     *,
@@ -609,10 +634,9 @@ def fit_canonical_multi_centroid(
         if not vecs:
             continue
         zn = [_l2_normalize([(v[i] - mu[i]) / sd[i] for i in range(d)]) for v in vecs]
-        step = max(1, len(zn) // max(1, k_per_class))
         subs = [
             _l2_normalize([statistics.fmean(grp[r][j] for r in range(len(grp))) for j in range(d)])
-            for grp in (zn[i : i + step] for i in range(0, len(zn), step))
+            for grp in _balanced_partitions(zn, k_per_class)
             if grp
         ]
         if subs:
@@ -1049,7 +1073,9 @@ def fit_fisher_centered_multi_centroid(
     prior_wvar: float | None = None,
 ) -> tuple[list[float], list[float], list[float], list[float], dict[str, list[list[float]]]]:
     """Train Bayesian-shrunk Fisher-weighted, global-mean-centered L2 multi-centroids strictly from train data."""
-    all_vecs = [list(v) for vecs in samples_by_label.values() for v in vecs]
+    # Use the same canonical class order as Swift for floating-point reductions.
+    ordered_samples = [(c, samples_by_label[c]) for c in sorted(samples_by_label) if samples_by_label[c]]
+    all_vecs = [list(v) for _, vecs in ordered_samples for v in vecs]
     if not all_vecs:
         return [0.0] * 65, [1.0] * 65, [1.0] * 65, [0.0] * 65, {}
     d = len(all_vecs[0])
@@ -1057,8 +1083,7 @@ def fit_fisher_centered_multi_centroid(
     sd = [max(1e-6, math.sqrt(statistics.fmean((v[i] - mu[i]) ** 2 for v in all_vecs))) for i in range(d)]
     z_by: dict[str, list[list[float]]] = {
         c: [[(v[i] - mu[i]) / sd[i] for i in range(d)] for v in vs]
-        for c, vs in samples_by_label.items()
-        if vs
+        for c, vs in ordered_samples
     }
     c_means = {c: [statistics.fmean(v[i] for v in zs) for i in range(d)] for c, zs in z_by.items()}
     g_mean = [statistics.fmean(v[i] for zs in z_by.values() for v in zs) for i in range(d)]
@@ -1078,10 +1103,9 @@ def fit_fisher_centered_multi_centroid(
     centroids: dict[str, list[list[float]]] = {}
     for cls, vs in sorted(w_all.items()):
         embs = [_l2_normalize([v[i] - w_g[i] for i in range(d)]) for v in vs]
-        step = max(1, len(embs) // max(1, k_per_class))
         subs = [
             _l2_normalize([statistics.fmean(grp[r][j] for r in range(len(grp))) for j in range(d)])
-            for grp in (embs[i : i + step] for i in range(0, len(embs), step))
+            for grp in _balanced_partitions(embs, k_per_class)
             if grp
         ]
         if subs:
@@ -1519,7 +1543,12 @@ def _detect_rep_events_internal(
     upper_half = roms_sorted[len(roms_sorted) // 2 :]
     med_all = statistics.median(roms_sorted)
     ref_rom = upper_half[-1] if not upper_half else min(statistics.median(upper_half), 1.45 * med_all)
-    rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
+    if exercise_hint in (ExerciseKind.SQUAT, ExerciseKind.DEADLIFT):
+        rom_floor = max(eff_prom * 0.85, 0.50 * ref_rom)
+    elif exercise_hint in (ExerciseKind.BICEP_CURL, ExerciseKind.TRICEP_EXTENSION):
+        rom_floor = max(eff_prom * 0.85, 0.45 * ref_rom)
+    else:
+        rom_floor = max(eff_prom * 0.85, 0.42 * ref_rom)
     kept_events = [ev for ev in nms_cands if ev.rom >= rom_floor]
     rejected = len(nms_cands) - len(kept_events)
     return [ev.return_s for ev in kept_events], rejected, kept_events
@@ -1808,9 +1837,23 @@ def analyze_gym_session(
 
     rests: list[RestSegment] = []
     for i in range(1, len(sets)):
-        dur = round(sets[i].start_unix - sets[i - 1].end_unix, 2)
+        curr_end = sets[i - 1].end_unix
+        next_start = sets[i].start_unix
+        dur = round(next_start - curr_end, 2)
         if dur >= 10.0:
-            rests.append(RestSegment(start_unix=sets[i - 1].end_unix, end_unix=sets[i].start_unix, duration_seconds=dur))
+            is_true_rest = True
+            if gx_dps and gy_dps and gz_dps:
+                r0 = int(round((curr_end - start_unix) * sample_rate_hz))
+                r1 = int(round((next_start - start_unix) * sample_rate_hz))
+                if 0 <= r0 < r1 <= len(gx_dps) and r1 <= len(gy_dps) and r1 <= len(gz_dps):
+                    g_rms = math.sqrt(
+                        statistics.fmean(g * g for g in gx_dps[r0:r1])
+                        + statistics.fmean(g * g for g in gy_dps[r0:r1])
+                        + statistics.fmean(g * g for g in gz_dps[r0:r1])
+                    )
+                    is_true_rest = g_rms < 18.0
+            if is_true_rest:
+                rests.append(RestSegment(start_unix=curr_end, end_unix=next_start, duration_seconds=dur))
 
     return GymWorkoutSummary(sets=sets, rests=rests, total_reps=sum(s.rep_count for s in sets))
 

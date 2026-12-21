@@ -32,15 +32,21 @@ struct DashboardRows: View {
                 .padding(.bottom, 8)
             }
         }
-        .onAppear { store.band.refreshRecordedTodaySteps() }
+        .onAppear {
+            store.band.refreshRecordedTodaySteps()
+            store.band.hydratePersistedStressMinutesIfNeeded()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             store.band.refreshRecordedTodaySteps()
+            store.band.hydratePersistedStressMinutesIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             store.band.refreshRecordedTodaySteps()
+            store.band.handleStressDayOrTimezoneChange()
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
             store.band.refreshRecordedTodaySteps()
+            store.band.handleStressDayOrTimezoneChange()
         }
     }
 
@@ -212,15 +218,27 @@ struct DashboardRows: View {
         return "Max HR comes from the override you entered; resting HR is your measured quiet value. A population formula with wide error — not a lab test, and never a strap reading."
     }
 
-    private var stressValue: String {
-        guard let index = store.band.stress.index else { return "—" }
-        return "\(store.band.stress.band.uppercased()) \(String(format: "%.1f", index))"
+    private func stressDisplay(now: Date) -> StressMonitorPresentation {
+        StressMonitorPresentation(
+            v2: store.band.stressEngineV2,
+            persistedMinutes: store.band.persistedStressMinutes,
+            legacy: store.band.stress,
+            legacySeries: store.band.summary?.stressSeries ?? [],
+            now: now,
+            provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil
+        )
     }
 
-    private var stressCaption: String {
-        guard let stamp = store.band.stress.diagnostics?.lastUpdateUnix else { return "No recent reading" }
+    private func stressValue(_ display: StressMonitorPresentation) -> String {
+        guard let index = display.index else { return "—" }
+        return "\(display.band) \(String(format: "%.1f", index))"
+    }
+
+    private func stressCaption(_ display: StressMonitorPresentation) -> String {
+        guard let stamp = display.lastUnix else { return display.reason ?? "No recent reading" }
         let date = Date(timeIntervalSince1970: Double(stamp))
-        return "Last updated " + date.formatted(date: .omitted, time: .shortened)
+        let prefix = display.isRecent ? "Last updated " : "Last estimate "
+        return prefix + date.formatted(date: .omitted, time: .shortened)
     }
 
     // MARK: VO₂ max — published estimate, never a strap reading
@@ -236,7 +254,8 @@ struct DashboardRows: View {
     // MARK: Stress monitor row
 
     private var stressRow: some View {
-        NavigationLink(value: Route.stress) {
+        let display = stressDisplay(now: Date())
+        return NavigationLink(value: Route.stress) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text("STRESS MONITOR")
@@ -247,11 +266,11 @@ struct DashboardRows: View {
                     Text("›").font(StrapTypography.body(15)).foregroundStyle(Color.appMuted)
                 }
                 HStack {
-                    Text(demo ? "Last updated 11:49 · sample" : stressCaption)
+                    Text(demo ? "Last updated 11:49 · sample" : stressCaption(display))
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                     Spacer()
-                    Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue)
+                    Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue(display))
                         .font(StrapTypography.metric(13, compactFallback: true))
                         .foregroundStyle(demo ? Color.appAccent : Color.appFG)
                 }
@@ -259,7 +278,7 @@ struct DashboardRows: View {
                     LineChart(values: SampleData.stressMiniSeries, color: .appAccent, minY: 0, maxY: 3,
                               height: 150, yLabels: ["3.0", "2.0", "1.0", "0.0"])
                 } else {
-                    RecordedStressChart(points: summary?.stressSeries ?? [])
+                    RecordedStressChart(points: display.series)
                 }
             }
             .padding(14)

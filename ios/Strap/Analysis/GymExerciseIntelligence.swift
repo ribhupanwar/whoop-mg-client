@@ -586,6 +586,30 @@ enum GymExerciseIntelligence {
         return feats
     }
 
+    /// Split `vecs` into at most `k` contiguous, evenly sized groups.
+    ///
+    /// Deriving a stride as `vecs.count / k` over-produces groups whenever the sample
+    /// count is not an exact multiple of `k` (9 samples with `k=4` yields 5 centroids),
+    /// so per-class centroid cardinality silently exceeded the `kPerClass` contract.
+    /// Partitioning into exactly `min(vecs.count, k)` groups bounds cardinality and is
+    /// identical to the previous stride whenever `vecs.count` is a multiple of `k`.
+    private static func balancedPartitions<T>(_ vecs: [T], k: Int) -> [[T]] {
+        let n = vecs.count
+        let m = min(n, max(1, k))
+        guard m > 0 else { return [] }
+        let base = n / m
+        let rem = n % m
+        var parts: [[T]] = []
+        var start = 0
+        for i in 0..<m {
+            let size = base + (i < rem ? 1 : 0)
+            if size <= 0 { continue }
+            parts.append(Array(vecs[start..<min(n, start + size)]))
+            start += size
+        }
+        return parts
+    }
+
     static func fitCanonicalMultiCentroid(
         samplesByLabel: [String: [[Double]]],
         kPerClass: Int = 4
@@ -600,16 +624,12 @@ enum GymExerciseIntelligence {
         for cls in samplesByLabel.keys.sorted() {
             guard let vecs = samplesByLabel[cls], !vecs.isEmpty else { continue }
             let zn = vecs.map { v in l2Normalize((0..<d).map { (v[$0] - mu[$0]) / sd[$0] }) }
-            let step = max(1, zn.count / max(1, kPerClass))
             var subs: [[Double]] = []
-            var idx = 0
-            while idx < zn.count {
-                let grp = Array(zn[idx..<min(zn.count, idx + step)])
+            for grp in balancedPartitions(zn, k: kPerClass) {
                 if !grp.isEmpty {
                     let meanVec = (0..<d).map { j in Stats.mean(grp.map { $0[j] }) }
                     subs.append(l2Normalize(meanVec))
                 }
-                idx += step
             }
             if !subs.isEmpty { centroids[cls] = subs }
         }
@@ -1004,7 +1024,9 @@ enum GymExerciseIntelligence {
         capW: Double = 2.2,
         priorWVar: Double? = nil
     ) -> (mu: [Double], sd: [Double], fw: [Double], wg: [Double], centroids: [String: [[Double]]]) {
-        let allVecs = samplesByLabel.values.flatMap { $0 }
+        // Keep floating-point reductions independent of Dictionary iteration order.
+        let classOrder = samplesByLabel.keys.sorted().filter { !(samplesByLabel[$0]?.isEmpty ?? true) }
+        let allVecs = classOrder.flatMap { samplesByLabel[$0] ?? [] }
         guard let d = allVecs.first?.count, d > 0 else {
             let z = [Double](repeating: 0.0, count: 65)
             let o = [Double](repeating: 1.0, count: 65)
@@ -1013,11 +1035,12 @@ enum GymExerciseIntelligence {
         let mu = (0..<d).map { i in Stats.mean(allVecs.map { $0[i] }) }
         let sd = (0..<d).map { i in max(1e-6, Stats.mean(allVecs.map { ($0[i] - mu[i]) * ($0[i] - mu[i]) }).squareRoot()) }
         var zBy: [String: [[Double]]] = [:]
-        for (cls, vecs) in samplesByLabel where !vecs.isEmpty {
+        for cls in classOrder {
+            guard let vecs = samplesByLabel[cls] else { continue }
             zBy[cls] = vecs.map { v in (0..<d).map { (v[$0] - mu[$0]) / sd[$0] } }
         }
         let cMeans = zBy.mapValues { zs in (0..<d).map { i in Stats.mean(zs.map { $0[i] }) } }
-        let zAll = zBy.values.flatMap { $0 }
+        let zAll = classOrder.flatMap { zBy[$0] ?? [] }
         let gMean = (0..<d).map { i in Stats.mean(zAll.map { $0[i] }) }
         let nTot = Double(max(1, allVecs.count))
         let effPrior = priorWVar ?? max(0.20, min(1.0, 24.0 / nTot))
@@ -1025,7 +1048,8 @@ enum GymExerciseIntelligence {
         for i in 0..<d {
             if sd[i] <= 1e-5 { fw.append(0.0); continue }
             var bVar = 0.0, wVar = 0.0
-            for (c, zs) in zBy {
+            for c in classOrder {
+                guard let zs = zBy[c] else { continue }
                 let cm = cMeans[c]![i]
                 bVar += Double(zs.count) * (cm - gMean[i]) * (cm - gMean[i])
                 for z in zs { wVar += (z[i] - cm) * (z[i] - cm) }
@@ -1033,21 +1057,17 @@ enum GymExerciseIntelligence {
             fw.append(min(capW, max(floorW, ((bVar / nTot) / ((wVar / nTot) + effPrior)).squareRoot())))
         }
         let wBy = zBy.mapValues { zs in zs.map { z in (0..<d).map { z[$0] * fw[$0] } } }
-        let wAll = wBy.values.flatMap { $0 }
+        let wAll = classOrder.flatMap { wBy[$0] ?? [] }
         let wg = (0..<d).map { i in Stats.mean(wAll.map { $0[i] }) }
         var centroids: [String: [[Double]]] = [:]
-        for cls in wBy.keys.sorted() {
+        for cls in classOrder {
             guard let ws = wBy[cls], !ws.isEmpty else { continue }
             let embs = ws.map { v in l2Normalize((0..<d).map { v[$0] - wg[$0] }) }
-            let step = max(1, embs.count / max(1, kPerClass))
             var subs: [[Double]] = []
-            var idx = 0
-            while idx < embs.count {
-                let grp = Array(embs[idx..<min(embs.count, idx + step)])
+            for grp in balancedPartitions(embs, k: kPerClass) {
                 if !grp.isEmpty {
                     subs.append(l2Normalize((0..<d).map { j in Stats.mean(grp.map { $0[j] }) }))
                 }
-                idx += step
             }
             if !subs.isEmpty { centroids[cls] = subs }
         }
@@ -1420,7 +1440,14 @@ enum GymExerciseIntelligence {
         let upper = Array(sortedRoms.dropFirst(sortedRoms.count / 2))
         let medAll = Stats.median(sortedRoms)
         let refRom = upper.isEmpty ? (sortedRoms.last ?? 0) : min(Stats.median(upper), 1.45 * medAll)
-        let floor = max(effProm * 0.85, 0.42 * refRom)
+        let floor: Double
+        if exerciseHint == .squat || exerciseHint == .deadlift {
+            floor = max(effProm * 0.85, 0.50 * refRom)
+        } else if exerciseHint == .bicepCurl || exerciseHint == .tricepExtension {
+            floor = max(effProm * 0.85, 0.45 * refRom)
+        } else {
+            floor = max(effProm * 0.85, 0.42 * refRom)
+        }
         let keptEvents: [RepEvent] = nmsCands.filter { $0.rom >= floor }
         let returnTimes: [Double] = keptEvents.map { event in event.returnS }
         return (returnTimes, nmsCands.count - keptEvents.count, keptEvents)
@@ -1656,9 +1683,24 @@ enum GymExerciseIntelligence {
         }
         var rests: [RestSegment] = []
         for i in 1..<sets.count {
-            let dur = sets[i].startUnix - sets[i - 1].endUnix
+            let currEnd = sets[i - 1].endUnix
+            let nextStart = sets[i].startUnix
+            let dur = nextStart - currEnd
             if dur >= 10.0 {
-                rests.append(RestSegment(startUnix: sets[i - 1].endUnix, endUnix: sets[i].startUnix, durationSeconds: dur))
+                var isTrueRest = true
+                if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+                    let r0 = Int(((currEnd - startUnix) * sampleRateHz).rounded())
+                    let r1 = Int(((nextStart - startUnix) * sampleRateHz).rounded())
+                    if 0 <= r0 && r0 < r1 && r1 <= gx.count && r1 <= gy.count && r1 <= gz.count {
+                        let gx2 = Stats.mean(gx[r0..<r1].map { $0 * $0 })
+                        let gy2 = Stats.mean(gy[r0..<r1].map { $0 * $0 })
+                        let gz2 = Stats.mean(gz[r0..<r1].map { $0 * $0 })
+                        isTrueRest = (gx2 + gy2 + gz2).squareRoot() < 18.0
+                    }
+                }
+                if isTrueRest {
+                    rests.append(RestSegment(startUnix: currEnd, endUnix: nextStart, durationSeconds: dur))
+                }
             }
         }
         return Summary(sets: sets, rests: rests, totalReps: sets.reduce(0) { $0 + $1.repCount })
