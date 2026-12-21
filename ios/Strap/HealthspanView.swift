@@ -122,8 +122,8 @@ struct HealthspanView: View {
                     .frame(maxWidth: CGFloat(HealthspanOrbArt.detailMaxDiameter))
                     .frame(maxWidth: .infinity)
                     .accessibilityIdentifier("healthspan.orb")
-                paceCard
                 statusCard
+                paceCard
                 if let insights {
                     contributionSection("Sleep", readings: insights.sleep)
                     contributionSection("Activity", readings: insights.activity)
@@ -319,7 +319,6 @@ struct HealthspanView: View {
                     .accessibilityIdentifier("healthspan.fitnessAgeStatus")
             }
         }
-        .accessibilityIdentifier("healthspan.statusCard")
     }
 
     private var fitnessAgeStatus: String {
