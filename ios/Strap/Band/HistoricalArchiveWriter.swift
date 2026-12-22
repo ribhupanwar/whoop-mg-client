@@ -25,6 +25,9 @@ final class HistoricalArchiveWriter {
     }
 
     private var database: HistoryDatabase?
+    // BandLink numbers chunks from one on each launch. Anchor that sequence
+    // once per writer, so late callbacks retain their original ordering.
+    private var checkpointBase: UInt64?
     /// One copy-on-write buffer, shared with the returned analysis window.
     /// Owned by the serial archive queue; invalidated on external SQLite writes,
     /// reopen or explicit release. Local changes track the earliest dirty second.
@@ -279,16 +282,19 @@ final class HistoricalArchiveWriter {
                           let directory = self.captureDirectory,
                           try HistoricalCaptureRecovery.containsBurstReceipt(directory: directory, receipt: pending)
                     else {
-                        var held = checkpoint
-                        held.lastToken = nil
-                        return try self.commit(incoming, token: nil, checkpoint: held, revisionBatches: revisionBatches)
+                        // No verified burst. An empty retry must not replace
+                        // the original pass's durable counts or gap evidence.
+                        return try self.commit(incoming, token: nil, revisionBatches: revisionBatches)
                     }
                     receipt = pending
                     frames = []
                     recoveredMarker = true
                 }
                 let candidates: Set<Data>
-                if !receipt.gaps.isEmpty, let directory = self.captureDirectory {
+                // Only exact-phase gaps can use scanned captures. Mixed-phase
+                // verification is restricted to the device's SQLite evidence.
+                if receipt.gaps.values.contains(where: { $0.expectedArchiveUnix != nil }),
+                   let directory = self.captureDirectory {
                     candidates = try HistoricalCaptureRecovery.sequenceCandidates(
                         directory: directory, inventory: db.allCaptureInventoryEntries(), receipt: receipt)
                 } else {
@@ -933,12 +939,24 @@ final class HistoricalArchiveWriter {
                 hadPriorV20BeforeCommit[batch.source] = (try opened.revisionEvidenceLatest(source: batch.source, revision: 20)) != nil
             }
 
+            var anchored = checkpoint
+            if var current = checkpoint {
+                if checkpointBase == nil {
+                    checkpointBase = try opened.latestSyncCheckpoint()?.checkpointSequence ?? 0
+                }
+                guard let base = checkpointBase, base <= UInt64(Int64.max),
+                      current.checkpointSequence <= UInt64(Int64.max) - base else {
+                    throw HistoryDatabase.Failure(message: "Invalid history checkpoint sequence")
+                }
+                current.checkpointSequence += base
+                anchored = current
+            }
             let progress = try opened.commitReportingProgress(
                 // Pending keys are unique by unix. Sort directly into one
                 // array instead of materializing and then sorting a copy.
                 pending.values.sorted { $0.unix < $1.unix },
                 token: token,
-                checkpoint: checkpoint,
+                checkpoint: anchored,
                 revisionBatches: orderedRevisionBatches,
                 burst: burst
             )

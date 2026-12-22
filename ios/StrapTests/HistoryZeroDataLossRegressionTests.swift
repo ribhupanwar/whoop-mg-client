@@ -720,12 +720,14 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
     }
 
     func testMixedPhaseBurstReconcilesOnlyExactDeviceSequenceEvidence() throws {
-        for scenario in [PriorEvidence.exact, .otherDevice, .wrongIndex, .unknownPhase, .differentPayload] {
+        for scenario in [PriorEvidence.exact, .otherDevice, .wrongIndex, .unknownPhase, .differentPayload, .ambiguous] {
             try exerciseMixedPhaseBurst(scenario)
         }
     }
 
-    private enum PriorEvidence: String { case missing, exact, otherDevice, wrongIndex, unknownPhase, differentPayload }
+    private enum PriorEvidence: String {
+        case missing, exact, otherDevice, wrongIndex, unknownPhase, differentPayload, ambiguous
+    }
 
     private func exerciseMixedPhaseBurst(_ evidence: PriorEvidence) throws {
         let device = "SYNTHETIC-MIXED-93"
@@ -761,12 +763,20 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
                 burst: .init(receipt: prior, currentFrames: transport.v18Frames,
                     archiveCandidates: [], recoveredMarker: false))
             XCTAssertTrue(progress.burstCanAcknowledge)
-            if evidence == .differentPayload {
+            if evidence == .differentPayload || evidence == .ambiguous {
                 var connection: OpaquePointer?
                 XCTAssertEqual(sqlite3_open(root.appendingPathComponent("history.sqlite").path, &connection), SQLITE_OK)
                 defer { sqlite3_close(connection) }
-                let change = "UPDATE history_sample SET payload = (SELECT payload FROM history_sample WHERE unix = \(base + 31)) WHERE unix = \(base + 30)"
+                let change = evidence == .ambiguous ? """
+                    INSERT INTO history_sequence_evidence
+                    SELECT device, sequence, unix, CAST(substr(inner, 1, 14) || x'47' || substr(inner, 16) AS BLOB)
+                    FROM history_sequence_evidence WHERE sequence = 130
+                    """ : """
+                    UPDATE history_sample SET payload = (SELECT payload FROM history_sample WHERE unix = \(base + 31))
+                    WHERE unix = \(base + 30)
+                    """
                 XCTAssertEqual(sqlite3_exec(connection, change, nil, nil, nil), SQLITE_OK)
+                XCTAssertEqual(sqlite3_changes(connection), 1)
             }
         }
         let band = BandLink(restoreIdentifier: nil, captureDirectory: root, archiveURL: root.appendingPathComponent("history.json"))

@@ -461,21 +461,31 @@ final class HistoryDatabase {
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
-            guard let unix = window.expectedArchiveUnix, window.contains(unix) else { continue }
+            guard let unix = window.expectedArchiveUnix ?? window.mixedRevisionEvidenceUnix,
+                  window.contains(unix) else { continue }
             guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
             sqlite3_bind_int64(lookup, 2, Int64(index))
             sqlite3_bind_int64(lookup, 3, Int64(unix))
+            var storedIdentities = 0
             while true {
                 let status = sqlite3_step(lookup)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw failure() }
+                storedIdentities += 1
                 let payload = try blob(lookup, column: 0)
-                if let sample = try matchingStoredSample(payload),
-                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
+                // The primary key alone is insufficient. Re-decode the raw
+                // evidence and compare the entire sample with history_sample.
+                guard let sample = try matchingStoredSample(payload),
+                      sample.header.recordIndex == index, sample.unix == unix else { continue }
+                let phase = sample.header.subsecQ15
+                if window.matchesArchive(unix: unix, subsecQ15: phase)
+                    || (window.mixedRevisionEvidenceUnix == unix
+                        && (phase == window.lowerSubsecQ15 || phase == window.upperSubsecQ15)) {
                     matches[index, default: []].insert(payload)
                 }
             }
             reset(lookup)
+            if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 { continue }
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
         let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
@@ -552,7 +562,7 @@ final class HistoryDatabase {
                             checkpoint.missingRangesSummary = nil
                         }
                     }
-                    try writeSyncCheckpoint(checkpoint)
+                    try writeSyncCheckpoint(checkpoint, requireAdvance: burst != nil)
                 }
                 return progress
             }
@@ -630,7 +640,7 @@ final class HistoryDatabase {
         )
     }
 
-    private func writeSyncCheckpoint(_ cp: SyncCheckpoint) throws {
+    private func writeSyncCheckpoint(_ cp: SyncCheckpoint, requireAdvance: Bool = false) throws {
         let s = try prepare("""
             INSERT INTO history_sync_checkpoint (
                 id, last_token, checkpoint_sequence, device_identifier, firmware_revision,
@@ -660,7 +670,8 @@ final class HistoryDatabase {
                 missing_ranges_summary = excluded.missing_ranges_summary,
                 incomplete_reason = excluded.incomplete_reason,
                 updated_unix = excluded.updated_unix
-            WHERE excluded.checkpoint_sequence >= history_sync_checkpoint.checkpoint_sequence
+            WHERE excluded.checkpoint_sequence > history_sync_checkpoint.checkpoint_sequence
+               OR (? = 0 AND excluded.checkpoint_sequence = history_sync_checkpoint.checkpoint_sequence)
             """)
         defer { sqlite3_finalize(s) }
         if let token = cp.lastToken { sqlite3_bind_text(s, 1, token, -1, transient) } else { sqlite3_bind_null(s, 1) }
@@ -683,7 +694,13 @@ final class HistoryDatabase {
         if let ranges = cp.missingRangesSummary { sqlite3_bind_text(s, 18, ranges, -1, transient) } else { sqlite3_bind_null(s, 18) }
         if let reason = cp.incompleteReason { sqlite3_bind_text(s, 19, reason, -1, transient) } else { sqlite3_bind_null(s, 19) }
         sqlite3_bind_int64(s, 20, Int64(cp.updatedUnix))
+        guard sqlite3_bind_int(s, 21, requireAdvance ? 1 : 0) == SQLITE_OK else { throw failure() }
         guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }
+        // SQLITE_DONE also describes a no-op UPSERT. Never publish a token
+        // or authorize trim if this transaction lost the checkpoint race.
+        if requireAdvance && sqlite3_changes(db) != 1 {
+            throw Failure(message: "History burst did not advance the durable checkpoint")
+        }
     }
 
     /// Distinguishes transient SQLITE_BUSY/LOCKED from actual SQLITE_CORRUPT (11) /
