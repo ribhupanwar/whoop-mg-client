@@ -605,6 +605,7 @@ enum PhysiologicalFeatureProvider {
         let runStartTick: Int64
         let startTick: Int64
         let blocks: [Gen5IMUBuffer]
+        let activeBlockCount: Int
 
         var coverage: Range<Int64> {
             startTick..<(startTick + Int64(blocks.count) * 32_768)
@@ -620,7 +621,10 @@ enum PhysiologicalFeatureProvider {
     // Sort lightweight positions globally, not decoded data. This resolves duplicate
     // or conflicting timestamps even when the copies cross a 300-block boundary.
     // Only one decoded window (at most 300 blocks) is held during inference.
-    static func forEachGymR21Window(_ frames: [[UInt8]], consume: (GymR21Run) -> Void) {
+    static func forEachGymR21Window(
+        _ frames: [[UInt8]], isActive: (Int) -> Bool = { _ in false },
+        consume: (GymR21Run) -> Void
+    ) {
         var positions: [(tick: Int64, index: Int)] = []
         for (index, frame) in frames.enumerated() {
             guard frame.count == 1232, frame[1] == 21,
@@ -637,6 +641,8 @@ enum PhysiologicalFeatureProvider {
         let overlap = 60
         var window: [Gen5IMUBuffer] = []
         window.reserveCapacity(capacity)
+        var activeWindow: [Bool] = []
+        activeWindow.reserveCapacity(capacity)
         var startTick: Int64 = 0
         var runStartTick: Int64 = 0
         var lastTick: Int64?
@@ -644,9 +650,11 @@ enum PhysiologicalFeatureProvider {
         var unseenBlocks = 0
         func finishRun() {
             if unseenBlocks > 0 {
-                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window))
+                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window,
+                    activeBlockCount: activeWindow.filter { $0 }.count))
             }
             window.removeAll(keepingCapacity: true)
+            activeWindow.removeAll(keepingCapacity: true)
             lastTick = nil
             lastIndex = nil
             unseenBlocks = 0
@@ -685,12 +693,15 @@ enum PhysiologicalFeatureProvider {
                 startTick = tick
             }
             window.append(imu)
+            activeWindow.append(isActive(frameIndex))
             unseenBlocks += 1
             lastTick = tick
             lastIndex = imu.recordIndex
             if window.count == capacity {
-                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window))
+                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window,
+                    activeBlockCount: activeWindow.filter { $0 }.count))
                 window = Array(window.suffix(overlap))
+                activeWindow = Array(activeWindow.suffix(overlap))
                 startTick = tick - Int64(overlap - 1) * 32_768
                 unseenBlocks = 0
             }
@@ -1314,12 +1325,92 @@ enum PhysiologicalFeatureProvider {
                     gymSummary: nil
                 )
             }
+            // Extract lightweight 25 Hz raw IMU summaries during the single-pass R21 decode when deepFrames exist
+            // so ContinuousActivityIntelligence gets full TITAN V2 + Stage E 6-DOF inference with bounded memory,
+            // and track active frame flags so resting gym chunks can skip redundant 100 Hz decodes.
+            var rawIMU25ByUnix: [Int: ContinuousActivityIntelligence.RawIMUSecondWindow] = [:]
+            var frameIsActive = [Bool](repeating: false, count: deepFrames.count)
+            if !deepFrames.isEmpty {
+                for (frameIdx, frame) in deepFrames.enumerated() {
+                    autoreleasepool {
+                        guard let rec = Gen5IMUBuffer.decode(frame),
+                              rec.rawSubsecond < 32_768,
+                              rec.accelerationG.count == 3 else { return }
+                        let unixSec = Int(rec.unix)
+                        let na = min(rec.accelerationG[0].count, min(rec.accelerationG[1].count, rec.accelerationG[2].count))
+                        guard na >= 20 else { return }
+                        let stride = max(1, Int((Double(na) / 25.0).rounded()))
+                        var ax25: [Double] = [], ay25: [Double] = [], az25: [Double] = []
+                        var gx25: [Double] = [], gy25: [Double] = [], gz25: [Double] = []
+                        let hasG = rec.angularVelocityDPS.count == 3 &&
+                            min(rec.angularVelocityDPS[0].count, min(rec.angularVelocityDPS[1].count, rec.angularVelocityDPS[2].count)) >= na
+                        var j = 0
+                        while j + stride <= na {
+                            let inv = 1.0 / Double(stride)
+                            var sx = 0.0, sy = 0.0, sz = 0.0
+                            for k in j..<(j + stride) {
+                                sx += rec.accelerationG[0][k]
+                                sy += rec.accelerationG[1][k]
+                                sz += rec.accelerationG[2][k]
+                            }
+                            ax25.append(sx * inv); ay25.append(sy * inv); az25.append(sz * inv)
+                            if hasG {
+                                var gsx = 0.0, gsy = 0.0, gsz = 0.0
+                                for k in j..<(j + stride) {
+                                    gsx += rec.angularVelocityDPS[0][k]
+                                    gsy += rec.angularVelocityDPS[1][k]
+                                    gsz += rec.angularVelocityDPS[2][k]
+                                }
+                                gx25.append(gsx * inv); gy25.append(gsy * inv); gz25.append(gsz * inv)
+                            }
+                            j += stride
+                        }
+                        if !ax25.isEmpty {
+                            let m25 = Double(ax25.count)
+                            let mx = ax25.reduce(0.0, +) / m25, my = ay25.reduce(0.0, +) / m25, mz = az25.reduce(0.0, +) / m25
+                            var dynSq = 0.0
+                            for idx in 0..<ax25.count {
+                                let dx = ax25[idx] - mx, dy = ay25[idx] - my, dz = az25[idx] - mz
+                                dynSq += dx * dx + dy * dy + dz * dz
+                            }
+                            var angSq = 0.0
+                            if hasG {
+                                let gmx = gx25.reduce(0.0, +) / m25, gmy = gy25.reduce(0.0, +) / m25, gmz = gz25.reduce(0.0, +) / m25
+                                for idx in 0..<gx25.count {
+                                    let dx = gx25[idx] - gmx, dy = gy25[idx] - gmy, dz = gz25[idx] - gmz
+                                    angSq += dx * dx + dy * dy + dz * dz
+                                }
+                            }
+                            let active = (dynSq / m25).squareRoot() >= 0.035 || (hasG && (angSq / m25).squareRoot() >= 15.0)
+                            frameIsActive[frameIdx] = active
+                            // A partial second cannot be stretched to the model rate.
+                            // Leave the independent gym frame activity flag unchanged.
+                            guard na == 100, rec.rawMetadata?.accelODRHz == 100,
+                                  rawIMU25ByUnix[unixSec] == nil else { return }
+                            let fullGyro = hasG && rec.rawMetadata?.gyroODRHz == 100
+                                && rec.rawMetadata?.gyroCountRaw == 100
+                            rawIMU25ByUnix[unixSec] = ContinuousActivityIntelligence.RawIMUSecondWindow(
+                                unix: unixSec,
+                                ax: ax25, ay: ay25, az: az25,
+                                gxDPS: fullGyro ? gx25 : nil,
+                                gyDPS: fullGyro ? gy25 : nil,
+                                gzDPS: fullGyro ? gz25 : nil,
+                                accelRailSamples: rec.accelRailSampleCount ?? 0,
+                                gyroRailSamples: rec.gyroRailSampleCount ?? 0,
+                                recordIndex: rec.recordIndex, subsecQ15: rec.rawSubsecond
+                            )
+                        }
+                    }
+                }
+            }
             let sessions = ContinuousActivityIntelligence.detect(
                 samples: orderedV18,
                 imuByUnix: imuByUnix,
                 v22ByUnix: v22ByUnix,
-                restingHR: restingHR
+                restingHR: restingHR,
+                rawIMUByUnix: rawIMU25ByUnix
             )
+            rawIMU25ByUnix.removeAll(keepingCapacity: false)
             let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
 
             // Gym shadows use ordered packet time, with a bounded 300-block
@@ -1328,11 +1419,13 @@ enum PhysiologicalFeatureProvider {
             if !deepFrames.isEmpty {
                 var mergedSets: [(set: GymExerciseIntelligence.ExerciseSetSegment, support: GymR21Support)] = []
                 var observedRanges: [Int64: Range<Int64>] = [:]
-                PhysiologicalFeatureProvider.forEachGymR21Window(deepFrames) { run in
+                PhysiologicalFeatureProvider.forEachGymR21Window(deepFrames, isActive: { frameIsActive[$0] }) { run in
                     autoreleasepool {
                         let support = run.support
                         PhysiologicalFeatureProvider.recordGymCoverage(support, in: &observedRanges)
-                        guard run.blocks.count >= 2 else { return }
+                        // Keep main's idle-chunk guard on actual unique blocks;
+                        // coverage still records every verified block for rest attribution.
+                        guard run.activeBlockCount >= 3 else { return }
                         let cap = run.blocks.count * 100
                         var ax: [Double] = []; ax.reserveCapacity(cap)
                         var ay: [Double] = []; ay.reserveCapacity(cap)

@@ -68,6 +68,12 @@ enum GymExerciseIntelligence {
         var observedSingleWristReps: Int = 0
         var inferredAlternatingTotalReps: Int? = nil
         var repEvents: [RepEvent] = []
+        var titanV2Exercise: String? = nil
+        var titanV2Confidence: Double? = nil
+        var titanV2TopCandidates: [TitanCandidate] = []
+        var stageERepCount: Int? = nil
+        var stageEChannel: String? = nil
+        var stageEPeriodicSet: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case startUnix, endUnix, exercise, repCount, confidence, source
@@ -75,6 +81,8 @@ enum GymExerciseIntelligence {
             case shadowCanonicalExercise, shadowCanonicalConfidence
             case shadowFamily, shadowHierarchicalExercise, shadowHierarchicalConfidence
             case unilateralAlternating, observedSingleWristReps, inferredAlternatingTotalReps, repEvents
+            case titanV2Exercise, titanV2Confidence, titanV2TopCandidates
+            case stageERepCount, stageEChannel, stageEPeriodicSet
         }
 
         init(
@@ -95,7 +103,13 @@ enum GymExerciseIntelligence {
             unilateralAlternating: Bool = false,
             observedSingleWristReps: Int? = nil,
             inferredAlternatingTotalReps: Int? = nil,
-            repEvents: [RepEvent] = []
+            repEvents: [RepEvent] = [],
+            titanV2Exercise: String? = nil,
+            titanV2Confidence: Double? = nil,
+            titanV2TopCandidates: [TitanCandidate] = [],
+            stageERepCount: Int? = nil,
+            stageEChannel: String? = nil,
+            stageEPeriodicSet: Bool? = nil
         ) {
             self.startUnix = startUnix
             self.endUnix = endUnix
@@ -115,6 +129,12 @@ enum GymExerciseIntelligence {
             self.observedSingleWristReps = observedSingleWristReps ?? repCount
             self.inferredAlternatingTotalReps = inferredAlternatingTotalReps
             self.repEvents = repEvents
+            self.titanV2Exercise = titanV2Exercise
+            self.titanV2Confidence = titanV2Confidence
+            self.titanV2TopCandidates = titanV2TopCandidates
+            self.stageERepCount = stageERepCount
+            self.stageEChannel = stageEChannel
+            self.stageEPeriodicSet = stageEPeriodicSet
         }
 
         init(from decoder: Decoder) throws {
@@ -137,6 +157,12 @@ enum GymExerciseIntelligence {
             observedSingleWristReps = try c.decodeIfPresent(Int.self, forKey: .observedSingleWristReps) ?? repCount
             inferredAlternatingTotalReps = try c.decodeIfPresent(Int.self, forKey: .inferredAlternatingTotalReps)
             repEvents = try c.decodeIfPresent([RepEvent].self, forKey: .repEvents) ?? []
+            titanV2Exercise = try c.decodeIfPresent(String.self, forKey: .titanV2Exercise)
+            titanV2Confidence = try c.decodeIfPresent(Double.self, forKey: .titanV2Confidence)
+            titanV2TopCandidates = try c.decodeIfPresent([TitanCandidate].self, forKey: .titanV2TopCandidates) ?? []
+            stageERepCount = try c.decodeIfPresent(Int.self, forKey: .stageERepCount)
+            stageEChannel = try c.decodeIfPresent(String.self, forKey: .stageEChannel)
+            stageEPeriodicSet = try c.decodeIfPresent(Bool.self, forKey: .stageEPeriodicSet)
         }
     }
 
@@ -1501,13 +1527,23 @@ enum GymExerciseIntelligence {
 
     static func analyzeSession(
         ax: [Double], ay: [Double], az: [Double],
-        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        gxDPS rawGX: [Double]? = nil, gyDPS rawGY: [Double]? = nil, gzDPS rawGZ: [Double]? = nil,
         sampleRateHz: Double = 100.0,
         startUnix: Double = 0.0,
         maxInterRepS: Double = 6.0,
         minRepsPerSet: Int = 3,
-        source: String = "r21_primary_100hz"
+        source: String = "r21_primary_100hz",
+        strictPeriodicGate: Bool = true
     ) -> Summary {
+        guard ax.count == ay.count, ax.count == az.count else {
+            return Summary(sets: [], rests: [], totalReps: 0)
+        }
+        // Never construct a range whose lower bound is past a short gyro
+        // axis. Use the same three-axis route across the entire input.
+        let fullGyro = [rawGX, rawGY, rawGZ].allSatisfy { ($0?.count ?? 0) >= ax.count }
+        let gxDPS = fullGyro ? rawGX : nil
+        let gyDPS = fullGyro ? rawGY : nil
+        let gzDPS = fullGyro ? rawGZ : nil
         let detailed = countRepsDetailed(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
         let reps = detailed.reps
         guard reps.count >= minRepsPerSet else { return Summary(sets: [], rests: [], totalReps: 0) }
@@ -1566,13 +1602,34 @@ enum GymExerciseIntelligence {
         for (idxCl, cl) in activeClusters.enumerated() {
             let i0 = max(0, Int(((cl[0] - 1.0) * sampleRateHz).rounded()))
             let i1 = min(ax.count, Int(((cl.last! + 0.5) * sampleRateHz).rounded()))
+            let w0Pad = max(0, i0 - Int((1.5 * sampleRateHz).rounded()))
+            let w1Pad = min(ax.count, i1 + Int((1.5 * sampleRateHz).rounded()))
             let gxS = gxDPS.map { Array($0[i0..<min($0.count, i1)]) }
             let gyS = gyDPS.map { Array($0[i0..<min($0.count, i1)]) }
             let gzS = gzDPS.map { Array($0[i0..<min($0.count, i1)]) }
-            let (ex, conf) = classifyWindow(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS)
-            let (shEx, shConf) = classifyShadow70D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
-            let w0Pad = max(0, i0 - Int((1.5 * sampleRateHz).rounded()))
-            let w1Pad = min(ax.count, i1 + Int((1.5 * sampleRateHz).rounded()))
+            let segAx = Array(ax[i0..<i1]), segAy = Array(ay[i0..<i1]), segAz = Array(az[i0..<i1])
+
+            // Stage A + Stage E fast periodic-set gate BEFORE running expensive legacy/shadow classifiers
+            let qCheck = TitanActivityIntelligence.assessR21WindowQualityV2(
+                ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS
+            )
+            let preStageE = TitanActivityIntelligence.countRepsPhysicsV2(
+                ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
+                gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gyDPS: gyDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                hz: sampleRateHz,
+                exerciseHint: nil
+            )
+            if strictPeriodicGate && (qCheck.ok || gxS != nil) {
+                let preShortOK = cl.count >= minRepsPerSet && preStageE.count >= minRepsPerSet && preStageE.acf >= 0.55 && preStageE.ibiCV <= 0.30 && (preStageE.dynRMS >= 0.12 || preStageE.angROMDeg >= 22.0)
+                if !preStageE.isPeriodicSet && !preShortOK {
+                    continue
+                }
+            }
+
+            let (ex, conf) = classifyWindow(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS)
+            let (shEx, shConf) = classifyShadow70D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let cc = detectRepEventsInternal(
                 ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
                 gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
@@ -1580,8 +1637,8 @@ enum GymExerciseIntelligence {
                 gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
                 sampleRateHz: sampleRateHz, exerciseHint: ex
             )
-            let (canEx, canConf) = classifyCanonicalShadow56D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
-            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: Array(ax[i0..<i1]), ay: Array(ay[i0..<i1]), az: Array(az[i0..<i1]), gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (canEx, canConf) = classifyCanonicalShadow56D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
             let winLoS = Double(i0) / sampleRateHz - 0.5
             let winHiS = Double(i1) / sampleRateHz + 0.5
             let sLo = idxCl > 0 ? max(winLoS, 0.5 * (activeClusters[idxCl - 1].last! + cl[0])) : winLoS
@@ -1663,6 +1720,40 @@ enum GymExerciseIntelligence {
                 let duty = meanAct / meanCycle
                 isAlt = duty < 0.55 && dwellS >= 0.85
             }
+
+            var tV2Ex: String? = nil
+            var tV2Conf: Double? = nil
+            var tV2Cands: [TitanCandidate] = []
+            if qCheck.ok, let bundle = TitanV2DefaultBundles.decoded {
+                let gMod = (gxS != nil && gyS != nil && gzS != nil) ? bundle.gym6Axis : bundle.gymAccel
+                if let mod = gMod {
+                    let fv = TitanActivityIntelligence.extractGymFeaturesV2(
+                        ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS,
+                        sampleRateHz: sampleRateHz, orientationMode: .wristStandard
+                    )
+                    let pred = TitanActivityIntelligence.scoreForestV2(sample: fv, model: mod)
+                    tV2Cands = pred.topCandidates
+                    if let accLbl = pred.acceptedLabel {
+                        tV2Ex = accLbl
+                        tV2Conf = (pred.probability * 10000).rounded() / 10000
+                    }
+                }
+            }
+            let stageE = TitanActivityIntelligence.countRepsPhysicsV2(
+                ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
+                gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gyDPS: gyDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
+                hz: sampleRateHz,
+                exerciseHint: tV2Ex ?? ex.rawValue
+            )
+            if strictPeriodicGate && (qCheck.ok || gxS != nil) {
+                let shortCoherentOK = repCnt >= minRepsPerSet && stageE.count >= minRepsPerSet && stageE.acf >= 0.55 && stageE.ibiCV <= 0.30 && (stageE.dynRMS >= 0.12 || stageE.angROMDeg >= 22.0)
+                if !stageE.isPeriodicSet && !shortCoherentOK {
+                    continue
+                }
+            }
+
             sets.append(ExerciseSetSegment(
                 startUnix: startUnix + max(0, cl[0] - 1.0),
                 endUnix: startUnix + cl.last!,
@@ -1678,11 +1769,17 @@ enum GymExerciseIntelligence {
                 unilateralAlternating: isAlt,
                 observedSingleWristReps: repCnt,
                 inferredAlternatingTotalReps: isAlt ? (2 * repCnt) : nil,
-                repEvents: useCC ? ccEvsIn : []
+                repEvents: useCC ? ccEvsIn : [],
+                titanV2Exercise: tV2Ex,
+                titanV2Confidence: tV2Conf,
+                titanV2TopCandidates: tV2Cands,
+                stageERepCount: stageE.count,
+                stageEChannel: stageE.channel,
+                stageEPeriodicSet: stageE.isPeriodicSet
             ))
         }
         var rests: [RestSegment] = []
-        for i in 1..<sets.count {
+        for i in sets.indices.dropFirst() {
             let currEnd = sets[i - 1].endUnix
             let nextStart = sets[i].startUnix
             let dur = nextStart - currEnd

@@ -9,6 +9,7 @@ from whoop.titan_activity_intelligence import (
     OrientationMode,
     SPORT_TO_FAMILY,
     TitanActivityFamily,
+    TitanCausalHMMFilter,
     TitanFeatureVector,
     TitanPrototype,
     TitanPrototypeBundle,
@@ -16,12 +17,21 @@ from whoop.titan_activity_intelligence import (
     TitanSportSublabel,
     TitanMultisportStateMachine,
     TitanUnknownDiscoveryTracker,
+    assess_r21_window_quality_v2,
     calibrate_titan_classifier,
+    count_reps_physics_v2,
     extract_titan_cardio_features,
+    extract_titan_cardio_features_v2,
     extract_titan_gym_features,
+    extract_titan_gym_features_v2,
     fit_titan_classifier,
+    load_default_titan_v2_bundle,
     score_titan_classifier,
+    score_titan_forest_v2,
 )
+from whoop.continuous_activity_intelligence import R21SecondSummary, SportKind, _extract_window_raw_imu, detect_continuous_workouts
+from whoop.gym_exercise_intelligence import analyze_gym_session
+from whoop.records import IMUBuffer, RecordHeader, V18Sample
 
 
 def _synth_imu(
@@ -371,6 +381,234 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         self.assertEqual(end2, end_exclusive)
         self.assertEqual(states2, states)
         self.assertEqual(fsm2.finalize(), segs)
+
+    def test_v2_golden_parity_bundle_stage_e_and_hard_negatives(self):
+        ax_c = [0.18 * math.sin(2 * math.pi * 1.15 * i / 25.0) + 0.05 for i in range(125)]
+        ay_c = [0.95 + 0.22 * math.cos(2 * math.pi * 1.15 * i / 25.0) for i in range(125)]
+        az_c = [0.22 * math.sin(2 * math.pi * 2.30 * i / 25.0) - 0.12 for i in range(125)]
+        gx_c = [55.0 * math.cos(2 * math.pi * 1.15 * i / 25.0) for i in range(125)]
+        gy_c = [22.0 * math.sin(2 * math.pi * 1.15 * i / 25.0) for i in range(125)]
+        gz_c = [-18.0 * math.cos(2 * math.pi * 1.15 * i / 25.0) for i in range(125)]
+        fv_c = extract_titan_cardio_features_v2(ax_c, ay_c, az_c, gx_c, gy_c, gz_c, sample_rate_hz=25.0)
+        self.assertEqual(len(fv_c.features), 48)
+        golden_c48 = [
+            0.99109539, 0.11966692, 0.05839319, 0.66953152, 0.22642342, 0.14457834, 0.1830979,
+            0.61215344, 0.03783512, 1.20206553, 0.00495377, 0.6054895, 0.01201612, -1.46141257,
+            0.0, 1.2, 0.25746433, 0.01047487, 0.95516763, 0.0291321, 4.6, 0.18292724, 0.00026915,
+            0.01563121, 0.97928949, -0.62170843, -0.84397654, 0.73443015, -0.54423859, -0.18363222,
+            0.87498268, 0.44, 0.41400036, 3.80403757, 0.36257953, 0.93195283, 2.10814239, 1.34984066,
+            0.10508757, 0.1539612, -0.02588812, 1.72691456, 0.02990472, 2.4, 0.00060281, 0.03167522,
+            0.92923733, 0.88969244,
+        ]
+        for got, exp in zip(fv_c.features, golden_c48):
+            self.assertAlmostEqual(got, exp, places=7)
+
+        # MEMS gyroscope DC zero-rate offset invariance (+65 / -42 / +18 dps)
+        fv_c_bias = extract_titan_cardio_features_v2(
+            ax_c, ay_c, az_c,
+            [v + 65.0 for v in gx_c],
+            [v - 42.0 for v in gy_c],
+            [v + 18.0 for v in gz_c],
+            sample_rate_hz=25.0,
+        )
+        for got, exp in zip(fv_c_bias.features, fv_c.features):
+            self.assertAlmostEqual(got, exp, places=10)
+
+        # Accel-only fallback must never fabricate gyro channels
+        fv_ca = extract_titan_cardio_features_v2(ax_c, ay_c, az_c, sample_rate_hz=25.0)
+        self.assertEqual(len(fv_ca.features), 33)
+        self.assertFalse(fv_ca.has_gyro)
+        for got, exp in zip(fv_ca.features, golden_c48[:33]):
+            self.assertAlmostEqual(got, exp, places=7)
+
+        ax_g = [0.12 + 0.28 * math.sin(2 * math.pi * 0.5 * i / 50.0) for i in range(600)]
+        ay_g = [-0.90 + 0.22 * math.cos(2 * math.pi * 0.5 * i / 50.0) for i in range(600)]
+        az_g = [0.15 + 0.18 * math.sin(2 * math.pi * 0.5 * i / 50.0) for i in range(600)]
+        gx_g = [110.0 * math.sin(2 * math.pi * 0.5 * i / 50.0) for i in range(600)]
+        gy_g = [25.0 * math.cos(2 * math.pi * 0.5 * i / 50.0) for i in range(600)]
+        gz_g = [15.0 * math.sin(2 * math.pi * 0.5 * i / 50.0) for i in range(600)]
+        fv_g = extract_titan_gym_features_v2(
+            ax_g, ay_g, az_g, gx_g, gy_g, gz_g, sample_rate_hz=50.0, orientation_mode=OrientationMode.WRIST_STANDARD
+        )
+        self.assertEqual(len(fv_g.features), 55)
+        golden_g_tail = [
+            0.9980687, 0.66338161, 0.786046, 1.98, 0.79773222, 1.98,
+            0.16426649, 0.06781006, 0.2558042, 0.87228427, 0.41675456, 0.79784464,
+            1.98, 0.95455075, 0.41067594, 0.64383023, 0.0, 0.8853681,
+        ]
+        for got, exp in zip(fv_g.features[37:], golden_g_tail):
+            self.assertAlmostEqual(got, exp, places=7)
+
+        fv_ga = extract_titan_gym_features_v2(ax_g, ay_g, az_g, sample_rate_hz=50.0)
+        self.assertEqual(len(fv_ga.features), 37)
+        self.assertFalse(fv_ga.has_gyro)
+
+        bundle = load_default_titan_v2_bundle()
+        self.assertIsNotNone(bundle)
+        assert bundle is not None and bundle.cardio_6axis is not None and bundle.gym_6axis is not None
+        pc = score_titan_forest_v2(fv_c, bundle.cardio_6axis)
+        self.assertEqual(pc.top_label, "walking")
+        self.assertAlmostEqual(pc.probability, 0.45370455, places=5)
+        self.assertAlmostEqual(pc.z_rms, 1.83921937, places=4)
+        self.assertEqual(len(pc.top_candidates), 3)
+        self.assertIsNotNone(pc.all_probabilities)
+        assert pc.all_probabilities is not None
+        self.assertAlmostEqual(sum(pc.all_probabilities.values()), 1.0, places=2)
+        # Accel-only inference runs natively without synthetic gyro
+        self.assertIsNotNone(bundle.cardio_accel)
+        assert bundle.cardio_accel is not None
+        self.assertEqual(len(score_titan_forest_v2(fv_ca, bundle.cardio_accel).top_candidates), 3)
+
+        pg = score_titan_forest_v2(fv_g, bundle.gym_6axis)
+        self.assertEqual(pg.top_label, "dumbbell_row")
+        self.assertAlmostEqual(pg.probability, 0.20011111, places=5)
+
+        reps, rmeta = count_reps_physics_v2(ax_g, ay_g, az_g, gx_g, gy_g, gz_g, hz=50.0, exercise_hint="bicep_curl")
+        self.assertEqual(reps, 6)
+        self.assertEqual(rmeta["channel"], "theta_g")
+        self.assertTrue(rmeta["is_periodic_set"])
+        # Stage E rep counting must also remain invariant under constant gyro DC offset
+        reps_b, _ = count_reps_physics_v2(
+            ax_g, ay_g, az_g,
+            [v + 55.0 for v in gx_g],
+            [v - 40.0 for v in gy_g],
+            [v + 25.0 for v in gz_g],
+            hz=50.0,
+            exercise_hint="bicep_curl",
+        )
+        self.assertEqual(reps_b, 6)
+
+        # Hard negative: sparse daily reach spikes must NOT trigger gym sets or false daily strength workouts
+        n_hn = 1500
+        hn_ax = [0.05 + (0.45 if i % 197 < 6 else 0.0) for i in range(n_hn)]
+        hn_ay = [0.98 - (0.30 if i % 197 < 6 else 0.0) for i in range(n_hn)]
+        hn_az = [0.10 + (0.25 if i % 241 < 5 else 0.0) for i in range(n_hn)]
+        hn_gx = [90.0 if i % 197 < 6 else 2.0 for i in range(n_hn)]
+        hn_gy = [30.0 if i % 241 < 5 else 1.5 for i in range(n_hn)]
+        hn_gz = [20.0 if i % 197 < 6 else 1.0 for i in range(n_hn)]
+        self.assertEqual(analyze_gym_session(hn_ax, hn_ay, hn_az, hn_gx, hn_gy, hn_gz, sample_rate_hz=50.0).sets, [])
+
+        q_ok, q_reason, _ = assess_r21_window_quality_v2(ax_c, ay_c, az_c, accel_rail_samples=5)
+        self.assertFalse(q_ok)
+        self.assertEqual(q_reason, "sensor_rail_saturated")
+
+        # Hard negative continuous desk/daily arm bursts at low HR must emit 0 false strength sessions
+        v18_hn = [
+            V18Sample(
+                header=RecordHeader(version=18, flags=0, record_index=50_000 + u, unix=50_000 + u, subsec_q15=0),
+                heart_rate=(64 if u < 180 else 86),
+                rr_intervals_ms=[700],
+                dynamic_accel_g=(0.01 if u < 180 else (0.14 if u % 17 == 0 else 0.03)),
+                gravity_g=(0.1, 0.9, 0.2),
+                step_motion_counter=0,
+                activity_class=0,
+            )
+            for u in range(420)
+        ]
+        r21_hn = [R21SecondSummary(50_000 + u, 0.02 if u < 180 else (0.22 if u % 17 == 0 else 0.04), 25.0 if u >= 180 else 2.0) for u in range(420)]
+        self.assertEqual(detect_continuous_workouts(v18_hn, r21_summaries=r21_hn, resting_hr=62.0), [])
+
+        hmm = TitanCausalHMMFilter(["walking", "running", "rest"], stay_prob=0.88)
+        s1 = hmm.step({"walking": 0.85, "running": 0.10, "rest": 0.05})
+        s2 = hmm.step({"walking": 0.80, "running": 0.15, "rest": 0.05})
+        self.assertGreater(s2["walking"], s1["walking"])
+
+    def test_v2_ble_gap_contiguous_extraction_and_cross_midnight(self):
+        # Construct a 30s window with a BLE gap between seconds [0..5] and [10..16] (6s + 7s contiguous runs);
+        # _extract_window_raw_imu must pick the trailing contiguous run (7s -> 175 samples @ 25Hz), never stitching across the gap.
+        base_u = 1_796_860_790  # crosses UTC midnight
+        win_v18 = [
+            V18Sample(
+                header=RecordHeader(version=18, flags=0x80, record_index=u, unix=base_u + u, subsec_q15=0),
+                heart_rate=132,
+                rr_intervals_ms=[450],
+                dynamic_accel_g=0.14,
+                gravity_g=(0.1, -0.95, 0.2),
+                step_motion_counter=u * 2,
+                activity_class=1,
+            )
+            for u in list(range(0, 6)) + list(range(10, 17))
+        ]
+        r21_map = {
+            s.unix: IMUBuffer(
+                header=RecordHeader(version=21, flags=0x80, record_index=s.unix, unix=s.unix, subsec_q15=0),
+                accel_g=[(0.0, -1.0, 0.0)] * 100,
+                gyro_dps=[(0.0, 0.0, 0.0)] * 100,
+                accel_rail_sample_count=0,
+                gyro_rail_sample_count=0,
+            )
+            for s in win_v18
+        }
+        raw = _extract_window_raw_imu(win_v18, r21_map, target_hz=25.0)
+        self.assertIsNotNone(raw)
+        assert raw is not None
+        self.assertEqual(len(raw[0]), 7 * 25)
+        # Disjoint <4s fragments across repeated packet drops must cleanly return None rather than aliasing
+        frag_v18 = [win_v18[0], win_v18[1], win_v18[6], win_v18[7]]
+        self.assertIsNone(_extract_window_raw_imu(frag_v18, r21_map, target_hz=25.0))
+
+        # Cross-midnight workout continuity + duplicate record suppression
+        pre_u = 86_400 * 20_000 - 120  # 120s before UTC midnight
+        stream = [
+            V18Sample(
+                header=RecordHeader(version=18, flags=0x80, record_index=i, unix=pre_u - 240 + i, subsec_q15=0),
+                heart_rate=60,
+                rr_intervals_ms=[950],
+                dynamic_accel_g=0.01,
+                gravity_g=(0.0, -1.0, 0.0),
+                step_motion_counter=0,
+                activity_class=0,
+            )
+            for i in range(240)
+        ]
+        walk_part = [
+            V18Sample(
+                header=RecordHeader(version=18, flags=0x80, record_index=300 + i, unix=pre_u + i, subsec_q15=0),
+                heart_rate=118,
+                rr_intervals_ms=[510],
+                dynamic_accel_g=0.14,
+                gravity_g=(0.1, -0.95, 0.2),
+                step_motion_counter=int(i * 1.6),
+                activity_class=1,
+            )
+            for i in range(300)
+        ]
+        # Inject duplicate unix timestamps with stale record_index before newer record_index
+        dup_part = [walk_part[10]] + walk_part
+        sessions = detect_continuous_workouts(stream + dup_part, resting_hr=60.0)
+        self.assertEqual(len(sessions), 1)
+        self.assertLess(sessions[0].start_unix, pre_u + 120)
+        self.assertGreater(sessions[0].end_unix, pre_u + 120)
+
+        # Stationary-handlebar indoor cycling with MEMS gyro DC bias and missing spectral bin (scpm=None)
+        cyc_a = [(0.04 * math.sin(2 * math.pi * 4.0 * (j / 25.0)), -0.96 + 0.03 * math.sin(2 * math.pi * 1.0 * (j / 25.0)), 0.26) for j in range(25)]
+        cyc_g = [(62.0 + 3.5 * math.cos(2 * math.pi * 1.0 * (j / 25.0)), -38.0 + 2.0 * math.sin(2 * math.pi * 4.0 * (j / 25.0)), 14.0) for j in range(25)]
+        cyc_u = 1_796_900_000
+        v18_cyc = [
+            V18Sample(
+                header=RecordHeader(version=18, flags=0x80, record_index=i, unix=cyc_u + i, subsec_q15=0),
+                heart_rate=(60 if i < 240 else 128),
+                rr_intervals_ms=[1000 if i < 240 else 468],
+                dynamic_accel_g=(0.01 if i < 240 else 0.05),
+                gravity_g=(0.04, -0.96, 0.26),
+                step_motion_counter=0,
+                activity_class=0,
+            )
+            for i in range(480)
+        ]
+        r21_cyc = {
+            cyc_u + i: IMUBuffer(
+                header=RecordHeader(version=21, flags=0x80, record_index=i, unix=cyc_u + i, subsec_q15=0),
+                accel_g=([(0.0, -1.0, 0.0)] * 25 if i < 240 else cyc_a),
+                gyro_dps=([(62.0, -38.0, 14.0)] * 25 if i < 240 else cyc_g),
+                accel_rail_sample_count=0,
+                gyro_rail_sample_count=0,
+            )
+            for i in range(480)
+        }
+        cyc_sess = detect_continuous_workouts(v18_cyc, r21_raw_by_unix=r21_cyc, resting_hr=60.0)
+        self.assertEqual(len(cyc_sess), 1)
+        self.assertEqual(cyc_sess[0].sport, SportKind.INDOOR_CYCLING)
 
 
 if __name__ == "__main__":

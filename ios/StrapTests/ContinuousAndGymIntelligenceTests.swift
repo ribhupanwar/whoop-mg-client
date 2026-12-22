@@ -42,6 +42,41 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         )
     }
 
+    func testMissingSecondAndReconnectAreNotObservedPauses() {
+        let rows = (0..<265).map { sample($0, hr: 125, dyn: 0.14, steps: $0 * 2, gait: 1) }
+        let fragments = Array(rows.prefix(75)) + Array(rows[76..<151])
+        XCTAssertTrue(ContinuousActivityIntelligence.detect(samples: fragments).isEmpty)
+        let separate = ContinuousActivityIntelligence.detect(samples: Array(rows.prefix(131)))
+            + ContinuousActivityIntelligence.detect(samples: Array(rows.dropFirst(131)))
+        XCTAssertEqual(separate.count, 2)
+        XCTAssertEqual(ContinuousActivityIntelligence.detect(samples: rows, reconnectUnix: [131]), separate)
+    }
+
+    func testTrailingMotionRequiresFreshCompletePacketsAndChecksSequenceWrap() {
+        typealias Detector = ContinuousActivityIntelligence
+        let rows = (0..<10).map { sample($0) }
+        let axis = Array(repeating: 0.0, count: 25)
+        var raw: [Int: Detector.RawIMUSecondWindow] = [:]
+        for i in 0..<10 {
+            raw[i] = Detector.RawIMUSecondWindow(
+                unix: i, ax: axis, ay: axis, az: axis,
+                gxDPS: nil, gyDPS: nil, gzDPS: nil,
+                accelRailSamples: 0, gyroRailSamples: 0,
+                recordIndex: UInt32(truncatingIfNeeded: i - 5), subsecQ15: 0
+            )
+        }
+        XCTAssertEqual(Detector.trailingMotion(rows, raw: raw).count, 10)
+        raw[5]?.recordIndex = 100
+        XCTAssertEqual(Detector.trailingMotion(rows, raw: raw).count, 4)
+        raw[5]?.recordIndex = 0
+        raw[5]?.subsecQ15 = 327
+        XCTAssertEqual(Detector.trailingMotion(rows, raw: raw).count, 4)
+        raw[6] = nil
+        XCTAssertTrue(Detector.trailingMotion(rows, raw: raw).isEmpty)
+        raw[9] = nil
+        XCTAssertTrue(Detector.trailingMotion(rows, raw: raw).isEmpty)
+    }
+
     private func synthGymWave(
         seconds: Double, hz: Double, repHz: Double,
         gxDC: Double, gyDC: Double, gzDC: Double,

@@ -120,6 +120,23 @@ final class PhysiologicalIntelligenceMaxTests: XCTestCase {
         XCTAssertEqual(spans[1].lowerBound - spans[0].upperBound, 32_768)
     }
 
+    func testGymR21WindowActivityGateCountsUniqueBlocksAndRetainsOverlap() {
+        let base: UInt32 = 1_796_000_000
+        var frames = (0..<301).map {
+            makeV21Frame(unix: base + UInt32($0), seq: UInt32($0))
+        }
+        var duplicate = frames[299]
+        duplicate[0] = 0x2B
+        frames.append(duplicate)
+        let active: Set<Int> = [0, 1, 239, 240, 299, 300, 301]
+        var gateCounts: [Int] = []
+        PhysiologicalFeatureProvider.forEachGymR21Window(frames, isActive: { active.contains($0) }) {
+            gateCounts.append($0.activeBlockCount)
+        }
+        XCTAssertEqual(gateCounts, [5, 3],
+                       "Transport copies are not extra activity; observed overlap still counts in each window")
+    }
+
     func testGymR21OverlappingTickRangesAcrossPhaseBreakCannotMergeSetsOrRest() {
         let base: UInt32 = 1_796_000_000
         let frames = (0..<620).map { second -> [UInt8] in

@@ -16,6 +16,16 @@ import sqlite3
 import statistics
 from typing import Sequence
 
+from whoop.titan_activity_intelligence import (
+    OrientationMode,
+    TitanV2Bundle,
+    assess_r21_window_quality_v2,
+    count_reps_physics_v2,
+    extract_titan_gym_features_v2,
+    load_default_titan_v2_bundle,
+    score_titan_forest_v2,
+)
+
 
 class ExerciseKind(str, Enum):
     BENCH_PRESS = "bench_press"
@@ -177,6 +187,12 @@ class ExerciseSetSegment:
     observed_single_wrist_reps: int = 0
     inferred_alternating_total_reps: int | None = None
     rep_events: tuple[RepEvent, ...] = ()
+    titan_v2_exercise: str | None = None
+    titan_v2_confidence: float | None = None
+    titan_v2_top_candidates: tuple[tuple[str, float], ...] = ()
+    stage_e_rep_count: int | None = None
+    stage_e_channel: str | None = None
+    stage_e_periodic_set: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1639,14 +1655,22 @@ def analyze_gym_session(
     max_inter_rep_s: float = 6.0,
     min_reps_per_set: int = 3,
     source: str = "r21_primary_100hz",
+    strict_periodic_gate: bool = True,
+    titan_bundle: TitanV2Bundle | None = None,
 ) -> GymWorkoutSummary:
     """Segment continuous IMU stream into discrete exercise sets, intra-set transitions & rest intervals."""
+    if len(ax) != len(ay) or len(ax) != len(az):
+        return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
+    # Resolve the channel route before taking any per-set slices.
+    if any(axis is None or len(axis) < len(ax) for axis in (gx_dps, gy_dps, gz_dps)):
+        gx_dps = gy_dps = gz_dps = None
     rep_times, partial_rejected = _count_reps_detailed(
         ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
     )
     if len(rep_times) < min_reps_per_set:
         return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
 
+    t_bundle = titan_bundle if titan_bundle is not None else load_default_titan_v2_bundle()
     clusters: list[list[float]] = [[rep_times[0]]]
     for t in rep_times[1:]:
         if t - clusters[-1][-1] <= max_inter_rep_s:
@@ -1695,25 +1719,57 @@ def analyze_gym_session(
     for cl_idx, cl in enumerate(active_clusters):
         i0 = max(0, int(round((cl[0] - 1.0) * sample_rate_hz)))
         i1 = min(len(ax), int(round((cl[-1] + 0.5) * sample_rate_hz)))
-        ex, conf = classify_exercise_window(
-            ax[i0:i1],
-            ay[i0:i1],
-            az[i0:i1],
-            gx_dps[i0:i1] if gx_dps else None,
-            gy_dps[i0:i1] if gy_dps else None,
-            gz_dps[i0:i1] if gz_dps else None,
-        )
-        sh_ex, sh_conf = classify_shadow_70d(
-            ax[i0:i1],
-            ay[i0:i1],
-            az[i0:i1],
-            gx_dps[i0:i1] if gx_dps else None,
-            gy_dps[i0:i1] if gy_dps else None,
-            gz_dps[i0:i1] if gz_dps else None,
-            sample_rate_hz=sample_rate_hz,
-        )
         w0_pad = max(0, i0 - int(round(1.5 * sample_rate_hz)))
         w1_pad = min(len(ax), i1 + int(round(1.5 * sample_rate_hz)))
+
+        # Stage A + Stage E fast periodic-set gate BEFORE running expensive legacy/shadow classifiers
+        seg_ax = ax[i0:i1]
+        seg_ay = ay[i0:i1]
+        seg_az = az[i0:i1]
+        seg_gx = gx_dps[i0:i1] if gx_dps else None
+        seg_gy = gy_dps[i0:i1] if gy_dps else None
+        seg_gz = gz_dps[i0:i1] if gz_dps else None
+        q_ok, _, _ = assess_r21_window_quality_v2(seg_ax, seg_ay, seg_az, seg_gx, seg_gy, seg_gz)
+        e_cnt, e_meta = count_reps_physics_v2(
+            ax[w0_pad:w1_pad],
+            ay[w0_pad:w1_pad],
+            az[w0_pad:w1_pad],
+            gx_dps[w0_pad:w1_pad] if gx_dps else None,
+            gy_dps[w0_pad:w1_pad] if gy_dps else None,
+            gz_dps[w0_pad:w1_pad] if gz_dps else None,
+            hz=sample_rate_hz,
+            exercise_hint=None,
+        )
+        e_periodic = bool(e_meta.get("is_periodic_set", False))
+        # Strict free-living daily clutter filter: reject non-periodic random arm bursts early
+        if strict_periodic_gate and (q_ok or seg_gx is not None):
+            short_coherent_ok = (
+                len(cl) >= min_reps_per_set
+                and e_cnt >= min_reps_per_set
+                and e_meta.get("acf", 0.0) >= 0.55
+                and e_meta.get("ibi_cv", 1.0) <= 0.30
+                and (e_meta.get("dyn_rms", 0.0) >= 0.12 or e_meta.get("ang_rom_deg", 0.0) >= 22.0)
+            )
+            if not e_periodic and not short_coherent_ok:
+                continue
+
+        ex, conf = classify_exercise_window(
+            seg_ax,
+            seg_ay,
+            seg_az,
+            seg_gx,
+            seg_gy,
+            seg_gz,
+        )
+        sh_ex, sh_conf = classify_shadow_70d(
+            seg_ax,
+            seg_ay,
+            seg_az,
+            seg_gx,
+            seg_gy,
+            seg_gz,
+            sample_rate_hz=sample_rate_hz,
+        )
         cc_reps, cc_rej, cc_events = _detect_rep_events_internal(
             ax[w0_pad:w1_pad],
             ay[w0_pad:w1_pad],
@@ -1812,6 +1868,48 @@ def analyze_gym_session(
             dwell_s = max(0.0, mean_cycle - mean_act)
             duty = mean_act / mean_cycle
             is_alt = duty < 0.55 and dwell_s >= 0.85
+
+        # Stage D (TITAN V2) + hint-refined Stage E verification on surviving sets
+        t_v2_ex: str | None = None
+        t_v2_conf: float | None = None
+        t_v2_cands: tuple[tuple[str, float], ...] = ()
+        if q_ok and t_bundle is not None:
+            g_mod = t_bundle.gym_6axis if (seg_gx is not None and seg_gy is not None and seg_gz is not None) else t_bundle.gym_accel
+            if g_mod is not None:
+                fv = extract_titan_gym_features_v2(
+                    seg_ax, seg_ay, seg_az, seg_gx, seg_gy, seg_gz,
+                    sample_rate_hz=sample_rate_hz,
+                    orientation_mode=OrientationMode.WRIST_STANDARD,
+                )
+                pred = score_titan_forest_v2(fv, g_mod)
+                t_v2_cands = tuple((c.label, round(c.probability, 4)) for c in pred.top_candidates)
+                if pred.accepted_label is not None:
+                    t_v2_ex = pred.accepted_label
+                    t_v2_conf = round(pred.probability, 4)
+
+        e_cnt, e_meta = count_reps_physics_v2(
+            ax[w0_pad:w1_pad],
+            ay[w0_pad:w1_pad],
+            az[w0_pad:w1_pad],
+            gx_dps[w0_pad:w1_pad] if gx_dps else None,
+            gy_dps[w0_pad:w1_pad] if gy_dps else None,
+            gz_dps[w0_pad:w1_pad] if gz_dps else None,
+            hz=sample_rate_hz,
+            exercise_hint=(t_v2_ex or ex.value),
+        )
+        e_periodic = bool(e_meta.get("is_periodic_set", False))
+        # Re-check strict gate against post-CC rep_cnt + hint-refined Stage E metrics
+        if strict_periodic_gate and (q_ok or seg_gx is not None):
+            short_coherent_ok = (
+                rep_cnt >= min_reps_per_set
+                and e_cnt >= min_reps_per_set
+                and e_meta.get("acf", 0.0) >= 0.55
+                and e_meta.get("ibi_cv", 1.0) <= 0.30
+                and (e_meta.get("dyn_rms", 0.0) >= 0.12 or e_meta.get("ang_rom_deg", 0.0) >= 22.0)
+            )
+            if not e_periodic and not short_coherent_ok:
+                continue
+
         sets.append(
             ExerciseSetSegment(
                 start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
@@ -1832,6 +1930,12 @@ def analyze_gym_session(
                 observed_single_wrist_reps=rep_cnt,
                 inferred_alternating_total_reps=(2 * rep_cnt if is_alt else None),
                 rep_events=tuple(cc_evs_in if use_cc else ()),
+                titan_v2_exercise=t_v2_ex,
+                titan_v2_confidence=t_v2_conf,
+                titan_v2_top_candidates=t_v2_cands,
+                stage_e_rep_count=e_cnt,
+                stage_e_channel=e_meta.get("channel"),
+                stage_e_periodic_set=e_periodic,
             )
         )
 
@@ -1942,6 +2046,12 @@ def _encode_shadow_set_payload(seg: ExerciseSetSegment) -> bytes:
         "unilateralAlternating": seg.unilateral_alternating,
         "observedSingleWristReps": seg.observed_single_wrist_reps,
         "inferredAlternatingTotalReps": seg.inferred_alternating_total_reps,
+        "titanV2Exercise": seg.titan_v2_exercise,
+        "titanV2Confidence": seg.titan_v2_confidence,
+        "titanV2TopCandidates": [[lbl, pr] for lbl, pr in seg.titan_v2_top_candidates],
+        "stageERepCount": seg.stage_e_rep_count,
+        "stageEChannel": seg.stage_e_channel,
+        "stageEPeriodicSet": seg.stage_e_periodic_set,
         "repEvents": [
             {
                 "onsetS": ev.onset_s,
@@ -1977,6 +2087,12 @@ def _decode_shadow_set_payload(blob: bytes | str) -> ExerciseSetSegment:
         unilateral_alternating=bool(raw.get("unilateralAlternating", False)),
         observed_single_wrist_reps=int(raw.get("observedSingleWristReps", raw["repCount"])),
         inferred_alternating_total_reps=raw.get("inferredAlternatingTotalReps"),
+        titan_v2_exercise=raw.get("titanV2Exercise"),
+        titan_v2_confidence=raw.get("titanV2Confidence"),
+        titan_v2_top_candidates=tuple((str(item[0]), float(item[1])) for item in raw.get("titanV2TopCandidates", ()) if len(item) == 2),
+        stage_e_rep_count=raw.get("stageERepCount"),
+        stage_e_channel=raw.get("stageEChannel"),
+        stage_e_periodic_set=raw.get("stageEPeriodicSet"),
         rep_events=tuple(
             RepEvent(
                 onset_s=float(ev["onsetS"]),
