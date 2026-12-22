@@ -207,6 +207,19 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(fsm.state, .endedWorkout)
     }
 
+    func testReplayedReconnectDoesNotRepeatConfirmedSegment() {
+        let tracker = TitanMultisportStateMachine(confirmActiveS: 60)
+        for (start, end, reconnect) in [(0, 29, true), (30, 59, false),
+                                        (0, 29, true), (30, 59, false),
+                                        (45, 74, true),
+                                        (75, 104, true), (105, 134, false)] {
+            tracker.step(windowStartUnix: start, windowEndUnix: end, active: true,
+                         sport: .walking, confidence: 0.875, reconnected: reconnect)
+        }
+        XCTAssertEqual(tracker.finalize().map { [$0.startUnix, $0.endUnix] },
+                       [[0, 74], [75, 134]])
+    }
+
     func testIncrementalGapPauseAndReplayedWindows() {
         let tracker = TitanMultisportStateMachine(confirmActiveS: 60, transitionConfirmS: 60)
         func feed(_ t: Int, _ sport: TitanSportSublabel = .running, active: Bool = true,

@@ -135,6 +135,17 @@ class TitanStreamContinuityTests(unittest.TestCase):
         self.assertEqual(feed(196, reconnect=True), LifecycleState.CANDIDATE_WORKOUT)
         self.assertEqual([(x.start_unix, x.end_unix, x.sport) for x in fsm.finalize()], [(46, 195, run)])
 
+    def test_replayed_reconnect_does_not_repeat_confirmed_segment(self):
+        tracker = TitanMultisportStateMachine(confirm_active_s=60)
+        for start, end, reconnect in [(0, 29, True), (30, 59, False),
+                                      (0, 29, True), (30, 59, False),
+                                      (45, 74, True),
+                                      (75, 104, True), (105, 134, False)]:
+            tracker.step(window_start_unix=start, window_end_unix=end, active=True,
+                         sport=TitanSportSublabel.WALKING, confidence=.875, reconnected=reconnect)
+        self.assertEqual([(s.start_unix, s.end_unix) for s in tracker.finalize()],
+                         [(0, 74), (75, 134)])
+
     def test_incremental_vote_mean_and_tie_are_stable_on_long_replay(self):
         tracker = TitanMultisportStateMachine(confirm_active_s=60)
         for i in range(2880):

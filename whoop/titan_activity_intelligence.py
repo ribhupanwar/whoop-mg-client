@@ -952,12 +952,16 @@ class TitanMultisportStateMachine:
     ) -> LifecycleState:
         if window_end_unix < window_start_unix:
             return self.state
-        if reconnected or (self._last_unix is not None and window_start_unix > self._last_unix + 1):
-            self._close_current()
-            self.state = LifecycleState.STATIONARY_REST
-        elif self._last_unix is not None:
+        # The reconnect marker belongs to the window's first second. An
+        # overlapping replay can contribute its unseen tail, not its old marker.
+        if self._last_unix is not None:
             if window_end_unix <= self._last_unix:
                 return self.state
+            if window_start_unix > self._last_unix and (
+                reconnected or window_start_unix > self._last_unix + 1
+            ):
+                self._close_current()
+                self.state = LifecycleState.STATIONARY_REST
             window_start_unix = max(window_start_unix, self._last_unix + 1)
         dur = window_end_unix - window_start_unix + 1
         self._last_unix = window_end_unix

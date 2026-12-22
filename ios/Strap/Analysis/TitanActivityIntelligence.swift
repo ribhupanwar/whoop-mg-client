@@ -1060,11 +1060,14 @@ final class TitanMultisportStateMachine {
               confidence: Double, reconnected: Bool = false) -> LifecycleState {
         guard windowEndUnix >= windowStartUnix else { return state }
         var start = windowStartUnix
-        if reconnected || (lastUnix.map { start > $0 + 1 } ?? false) {
-            closeCurrent()
-            state = .stationaryRest
-        } else if let prev = lastUnix {
+        // The reconnect marker belongs to the window's first second. An
+        // overlapping replay can contribute its unseen tail, not its old marker.
+        if let prev = lastUnix {
             guard windowEndUnix > prev else { return state }
+            if start > prev && (reconnected || start > prev + 1) {
+                closeCurrent()
+                state = .stationaryRest
+            }
             start = max(start, prev + 1)
         }
         let dur = windowEndUnix - start + 1
