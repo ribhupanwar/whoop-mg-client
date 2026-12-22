@@ -304,6 +304,28 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(incident(pages: 0).evidence.contains("Reported pages: 0"))
     }
 
+    func testSequenceValidationIncidentsDoNotMisreportFirstFrameFailure() throws {
+        let decoded = HistoryOffloadIncident(
+            peerID: "fixture-peer", observedAt: Date(timeIntervalSince1970: 1000),
+            firmware: nil, stage: .sequenceContinuity, requestWritten: true,
+            requestAccepted: true, reportedPages: 10, dataBytesDuringPass: 8056,
+            dataBytesAfterAcceptance: 8056, rejectedDataCallbacks: 0,
+            historicalFrames: 30, unverifiedSequenceGaps: 25
+        )
+        XCTAssertTrue(decoded.diagnosis.contains("25 sequence gaps"))
+        XCTAssertTrue(decoded.diagnosis.contains("Saved data is retained"))
+        XCTAssertTrue(decoded.evidence.contains("Unverified sequence gaps: 25"))
+        XCTAssertFalse(decoded.diagnosis.contains("no history records were decoded"))
+        XCTAssertEqual(try JSONDecoder().decode(HistoryOffloadIncident.self,
+            from: JSONEncoder().encode(decoded)), decoded)
+        let marker = incident(stage: .markerVerification, bytes: 100, afterAcceptance: 100, pages: 11)
+        XCTAssertTrue(marker.diagnosis.contains("end marker"))
+        XCTAssertTrue(marker.diagnosis.contains("without replaying records"))
+        XCTAssertFalse(HistorySyncPolicy.shouldRetryResponsiveEmptyCompletion(
+            incident: marker, repairAttempts: 0, silentFailures: 0))
+        XCTAssertTrue(incident(stage: .burstVerification, bytes: 512).diagnosis.contains("durable burst"))
+    }
+
     func testEmptyRecoveryRequiresConfirmedRangeOrHistoricalFrames() {
         for recovering in [false, true] {
             XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(

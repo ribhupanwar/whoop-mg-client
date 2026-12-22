@@ -6473,7 +6473,8 @@ final class BandLink: NSObject, ObservableObject {
             dataBytesAfterAcceptance: historyBytesAfterAcceptance,
             rejectedDataCallbacks: historyRejectedDataCallbacks,
             historicalFrames: historicalRecordFrames,
-            dataRouteEvidence: historyOffloadDataEvidence
+            dataRouteEvidence: historyOffloadDataEvidence,
+            unverifiedSequenceGaps: sequenceGapCount > 0 ? sequenceGapCount : nil
         )
         storedHistoryOffloadIncident = incident
         if customCaptureDirectory == nil, customArchiveURL == nil,
@@ -7871,6 +7872,17 @@ final class BandLink: NSObject, ObservableObject {
                 publishDurableChunk()
                 self.pendingHistoryFlushes -= 1
                 if burst != nil, peripheral != nil, !historyPersistenceStalled {
+                    let stage: HistoryOffloadIncident.Stage
+                    if sequenceGapCount > 0 {
+                        stage = .sequenceContinuity
+                    } else if case .marker = burst {
+                        stage = .markerVerification
+                    } else {
+                        stage = .burstVerification
+                    }
+                    // Replace the old incident with this pass's actual failure.
+                    // A CRC-valid marker is not evidence of durable records.
+                    recordHistoryOffloadIncident(stage)
                     let reason = sequenceGapCount > 0
                         ? "Unresolved historical sequence gaps"
                         : "Could not verify persisted history burst"
