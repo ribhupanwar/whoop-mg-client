@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import plistlib
@@ -146,7 +147,7 @@ class ProspectiveTests(unittest.TestCase):
 
         start = snapshot["start_unix"]+900
         window = interval(start,start+10800,"in_bed")
-        with sqlite3.connect(":memory:") as db:
+        with closing(sqlite3.connect(":memory:")) as db:
             db.execute("CREATE TABLE history_sample(unix INTEGER PRIMARY KEY,payload TEXT NOT NULL)")
             db.executemany("INSERT INTO history_sample values (?,?)", persisted())
             sessions = replay(db, [window], detect_sleep, stage_sleep, observation)

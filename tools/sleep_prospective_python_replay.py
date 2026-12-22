@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Produce one local prospective score receipt using a clean, frozen Python checkout."""
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -83,7 +84,7 @@ def main():
     labels, _ = load_reference(args.healthkit)
     refs = [s for s in labels if s.label == "in_bed" and s.start >= contract["not_before_us"]
             and 3600*SECOND <= s.end-s.start <= 57600*SECOND]
-    with sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
         sessions = replay(db, refs, detect_sleep, stage_sleep, observation)
     if digest(path) != archive_hash or (wal.exists() and wal.stat().st_size):
         raise ValueError("archive changed during replay")

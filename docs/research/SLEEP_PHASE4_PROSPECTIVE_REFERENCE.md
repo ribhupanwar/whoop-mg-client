@@ -21,7 +21,12 @@ It reports input/selector/detector divergences separately from publication.
 Synthetic receipts must not be described as a replay of a personal night.
 The focal disagreement still requires the same private snapshot
 on a native Mac and separate prior-state/cache evidence if the divergence
-only appears at publication.
+only appears at publication. On the owner's private Mac, use
+`bash tools/sleep_focal_native_local.sh "$SNAPSHOT" "$DEVICE_TYPE_ID" "$RUNTIME_ID"`
+with Xcode 26.2 and XcodeGen (the simulator identifiers come from
+`xcrun simctl list`). This refuses CI and never creates a workflow input.
+The XCTest writes a local attachment; the fresh publication is cacheless
+and intentionally is not a replay of a previously published app session.
 
 ## HealthKit reference
 
@@ -65,7 +70,7 @@ Other trusted runners can emit the same receipt schema:
 mixups, not fabricated or independently unverified evaluator outputs.
 
 A reference must have a single unambiguous In Bed window per IST date,
-1â€“16 hours wide, at least 80% distinct archive-second coverage, and at
+1Ã¢â‚¬â€œ16 hours wide, at least 80% distinct archive-second coverage, and at
 least 80% explicit binary-label coverage without conflicts. Each arm
 must independently have a unique session with at least one hour of
 overlap. A candidate cannot be shared across windows. An arm that omits

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Freeze and score local prospective sleep comparisons; never upload artifacts."""
 import argparse
+from contextlib import closing
 from collections import Counter
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
@@ -212,7 +213,7 @@ def main():
     sessions = {n: receipt_sessions(read(getattr(args, n)), c, n, archive_hash, reference_hash)
                 for n in ("baseline", "candidate")}
     spans, ingestion = load_reference(args.healthkit)
-    with sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         rows = list(score(c, spans, sessions, lambda a, b: db.execute(
             "SELECT COUNT(DISTINCT unix) FROM history_sample WHERE unix>=? AND unix<?",
             (a, b)).fetchone()[0]))

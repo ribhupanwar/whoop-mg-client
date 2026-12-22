@@ -11,6 +11,11 @@ final class SleepFocalPrivateLocalTests: XCTestCase {
         let end: Int
         let wakeEvents: Int
     }
+    private struct PublishedWindow: Encodable {
+        let start: Int
+        let end: Int
+        let movementBouts: Int
+    }
     private struct Reference: Decodable {
         let snapshotSHA256: String
         let timezoneOffset: Int
@@ -23,7 +28,7 @@ final class SleepFocalPrivateLocalTests: XCTestCase {
         let firstDivergence: String
         let native: [Window]
         let python: [Window]
-        let freshNativePublication: [Window]
+        let freshNativePublication: [PublishedWindow]
         let nativeGates: [String]
         let pythonGates: [String]
     }
@@ -55,7 +60,7 @@ final class SleepFocalPrivateLocalTests: XCTestCase {
         }
         let native = periods.map { Window(start: $0.startUnix, end: $0.endUnix + 1, wakeEvents: $0.wakeEvents) }
         let published = SleepSession.makeAll(samples: rows, periods: periods, overrides: [:], calendar: calendar)
-            .map { Window(start: $0.startUnix, end: $0.endUnix, wakeEvents: $0.movementBouts) }
+            .map { PublishedWindow(start: $0.startUnix, end: $0.endUnix, movementBouts: $0.movementBouts) }
         let first: String
         if sha(Data(winners.utf8)) != reference.canonicalWinnerSHA256 {
             first = "canonical.selection"
