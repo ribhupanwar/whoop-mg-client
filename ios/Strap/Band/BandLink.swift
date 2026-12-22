@@ -6214,6 +6214,11 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func retryHistorySync() {
+        prepareHistoryRetry()
+        requestUrgentSync(reason: .explicitUserSync)
+    }
+
+    private func prepareHistoryRetry() {
         if historyRepairCooldownUntil != nil {
             historyRestartWork?.cancel()
             historyRestartWork = nil
@@ -6221,11 +6226,11 @@ final class BandLink: NSObject, ObservableObject {
         historyRepairCooldownUntil = nil
         if drainStartedAt == nil && historyAbortReason == nil && historyRestartWork == nil {
             historyRepairAttempts = 0
-            historySequenceRecoveryToken = nil
+            // Reset the retry budget, not same-link recovery evidence. A bare
+            // END still needs the exact marker, durable capture and every gap.
             historySequenceRetryParked = false
             historySilentOffloadFailures = 0
         }
-        requestUrgentSync(reason: .explicitUserSync)
     }
 
     /// Request recent band history for a walk/run or when the app resumes,
@@ -6324,7 +6329,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             historyRepairCooldownUntil = nil
             historyRepairAttempts = 0
-            historySequenceRecoveryToken = nil
+            // Expiring a budget must not erase a pending same-link receipt.
         }
         guard historyClock.permitsHistory(on: peripheral.identifier) else {
             historySyncError = "The band reported that its clock is out of sync. Waiting for a clock synchronization event."
@@ -7703,6 +7708,9 @@ final class BandLink: NSObject, ObservableObject {
         fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
         guard let peer = peripheral?.identifier else { return }
         historyClock.noteLoss(on: peer)
+        // A corrected clock cannot make an earlier transfer eligible for replay.
+        historySequenceRecoveryToken = nil
+        historyReceiptLink = UUID()
         // Preserve an ATT write already sent. Remove queued, unsent offload writes.
         let firstUnsent = commandInFlight ? 1 : 0
         if firstUnsent < commandQueue.count {
@@ -9876,6 +9884,19 @@ final class BandLink: NSObject, ObservableObject {
         drainStartedAt = Date()
         historyCompletionReceived = false
     }
+
+    #if DEBUG
+    var historyChunkPersistencePendingForTesting: Bool { pendingHistoryFlushes > 0 }
+
+    func prepareParkedHistoryRetryForTesting(device: String, token: [UInt8]) -> UUID {
+        setPreferredBandIDForTesting(device)
+        historySequenceRecoveryToken = token
+        historyRepairCooldownUntil = Date().addingTimeInterval(90)
+        historySequenceRetryParked = true
+        prepareHistoryRetry()
+        return historyReceiptLink
+    }
+    #endif
 
     func feedHistoricalInnerForTesting(_ inner: [UInt8]) {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)

@@ -835,6 +835,83 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertFalse(otherPass.burstCanAcknowledge)
     }
 
+    #if DEBUG
+    func testManualRetryUsesOnlyAnExactSameLinkDurableBurst() throws {
+        let channel = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+        let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
+        let end = sequenceFixtureEnd()
+        let token = Array(end[13..<21])
+        let current = sequenceFixtureFrame(index: 42, unix: base + 2)
+        let prior = sequenceFixtureFrame(index: 41, unix: base + 1)
+        let gap = HistorySequenceWindow(lowerUnix: base, upperUnix: base + 2,
+            expectedArchiveUnix: base + 1, expectedArchiveSubsecQ15: 0)
+
+        for scenario in ["exact", "changed-end", "old-link", "other-band", "missing-history"] {
+            let root = directory.appendingPathComponent(scenario)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let archive = root.appendingPathComponent("history.json")
+            let device = "synthetic-band"
+            let band = BandLink(restoreIdentifier: nil, captureDirectory: root, archiveURL: archive)
+            let link = band.prepareParkedHistoryRetryForTesting(device: device, token: token)
+            let receiptDevice = scenario == "other-band" ? "different-band" : device
+            let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+
+            func writeCapture(_ name: String, frame: [UInt8]) throws {
+                var capture = CaptureRecord.fileHeader
+                for (index, inner) in [start, frame, Array(end)].enumerated() {
+                    try CaptureRecord.append(.chunk, channel: channel, seconds: Double(index),
+                        payload: Data(Gen5Frame.build(inner)), to: &capture)
+                }
+                try capture.write(to: root.appendingPathComponent(name))
+                try db.registerCaptureSource(filename: name, source: receiptDevice)
+            }
+
+            try writeCapture("initial.strapcap", frame: current)
+            var accounting = HistoryBurstFrameAccounting()
+            accounting.begin()
+            XCTAssertTrue(accounting.observe(current, onDataCharacteristic: true))
+            let receipt = HistoryBurstReceipt(device: receiptDevice,
+                link: scenario == "old-link" ? UUID() : link, capture: "initial.strapcap",
+                end: Data(Gen5Frame.padded(Array(end))), frameDigests: accounting.seal().frameDigests,
+                epoch: 1, gaps: [41: gap], unboundedGaps: false)
+            let held = try db.commitReportingProgress([try XCTUnwrap(V18Decoder.decode(current))],
+                token: "0700000000000000", burst: .init(receipt: receipt, currentFrames: [Data(current)],
+                    archiveCandidates: [], recoveredMarker: false))
+            XCTAssertFalse(held.burstCanAcknowledge)
+
+            if scenario != "missing-history" {
+                try writeCapture("prior.strapcap", frame: prior)
+                try db.commit([try XCTUnwrap(V18Decoder.decode(prior))])
+            }
+            band.beginAuthenticatedHistoricalDrainForTesting()
+            var retryEnd = Array(receipt.end)
+            if scenario == "changed-end" { retryEnd[3] ^= 1 }
+            band.feedHistoricalInnerForTesting(retryEnd)
+
+            func trimCommands() -> [[UInt8]] {
+                band.commandEmissionLogForTesting.filter {
+                    $0.opcode == BandCommand.historicalDataResult.rawValue
+                }.map(\.body)
+            }
+            // Await the actual SQLite/writer completion, not a fixed sleep.
+            let deadline = Date().addingTimeInterval(5)
+            while band.historyChunkPersistencePendingForTesting && Date() < deadline && trimCommands().isEmpty {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            if scenario == "exact" {
+                XCTAssertEqual(trimCommands(), [[0x01] + token])
+                XCTAssertNil(try db.pendingBurstReceipt(device: device, link: link, end: receipt.end))
+                band.completeQueuedCommandsForTesting()
+            } else {
+                XCTAssertFalse(band.historyChunkPersistencePendingForTesting, scenario)
+                XCTAssertTrue(trimCommands().isEmpty, scenario)
+                XCTAssertNotNil(try db.pendingBurstReceipt(device: receipt.device, link: receipt.link, end: receipt.end),
+                    scenario)
+            }
+        }
+    }
+    #endif
+
     func testRepeatedBareEndCanParkLinkWithoutProofOfAnyPayload() {
         var accounting = HistoryBurstFrameAccounting()
         let bare = accounting.seal()
