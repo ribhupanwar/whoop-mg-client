@@ -998,7 +998,6 @@ final class TitanMultisportStateMachine {
 
     private let confirmActiveS: Int
     private let pauseGraceS: Int
-    private let maxGapS: Int
     private let transitionConfirmS: Int
     private(set) var state: LifecycleState = .stationaryRest
     private(set) var completed: [MultisportSegment] = []
@@ -1008,32 +1007,41 @@ final class TitanMultisportStateMachine {
     private var confirmedUnix: Int? = nil
     private var lastActiveUnix: Int? = nil
     private var activeS: Int = 0
-    private var votes: [TitanSportSublabel: [Double]] = [:]
+    private struct Votes {
+        var count = 0
+        var total = 0.0
+        mutating func add(_ value: Double) {
+            count += 1
+            total += value
+        }
+    }
+
+    private var votes: [TitanSportSublabel: Votes] = [:]
     private var shiftLabel: TitanSportSublabel? = nil
     private var shiftStart: Int? = nil
     private var shiftS: Int = 0
-    private var shiftVotes: [Double] = []
+    private var shiftVotes = Votes()
 
     init(confirmActiveS: Int = 75, pauseGraceS: Int = 90, maxGapS: Int = 90, transitionConfirmS: Int = 90) {
         self.confirmActiveS = max(30, confirmActiveS)
         self.pauseGraceS = max(30, pauseGraceS)
-        self.maxGapS = max(30, maxGapS)
+        // Keep maxGapS for source compatibility. Only observed pauses have grace.
         self.transitionConfirmS = max(45, transitionConfirmS)
     }
 
-    private func winningSport(_ v: [TitanSportSublabel: [Double]]) -> (TitanSportSublabel, Double) {
-        guard !v.isEmpty else { return (.unknown, 0.0) }
-        var bestK: TitanSportSublabel = .unknown
-        var bestVals: [Double] = []
-        var bestSum = -1.0
-        for (k, vals) in v {
-            let s = vals.reduce(0.0, +)
-            if vals.count > bestVals.count
-                || (vals.count == bestVals.count && (s > bestSum || (s == bestSum && k.rawValue > bestK.rawValue))) {
-                bestK = k; bestVals = vals; bestSum = s
-            }
+    private func winningSport(_ votes: [TitanSportSublabel: Votes]) -> (TitanSportSublabel, Double) {
+        let winner = votes.max { a, b in
+            (a.value.count, a.value.total, a.key.rawValue) < (b.value.count, b.value.total, b.key.rawValue)
         }
-        return (bestK, bestVals.isEmpty ? 0.0 : bestSum / Double(bestVals.count))
+        guard let winner else { return (.unknown, 0.0) }
+        return (winner.key, winner.value.total / Double(winner.value.count))
+    }
+
+    private func clearShift() {
+        shiftLabel = nil
+        shiftStart = nil
+        shiftS = 0
+        shiftVotes = Votes()
     }
 
     private func closeCurrent() {
@@ -1044,19 +1052,29 @@ final class TitanMultisportStateMachine {
             ))
         }
         startUnix = nil; confirmedUnix = nil; lastActiveUnix = nil; activeS = 0; votes.removeAll()
-        shiftLabel = nil; shiftStart = nil; shiftS = 0; shiftVotes.removeAll()
+        clearShift()
     }
 
     @discardableResult
-    func step(windowStartUnix: Int, windowEndUnix: Int, active: Bool, sport: TitanSportSublabel, confidence: Double) -> LifecycleState {
-        let dur = max(1, windowEndUnix - windowStartUnix + 1)
-        if let prev = lastUnix, (windowStartUnix - prev - 1) > maxGapS {
-            closeCurrent()
-            state = .stationaryRest
+    func step(windowStartUnix: Int, windowEndUnix: Int, active: Bool, sport: TitanSportSublabel,
+              confidence: Double, reconnected: Bool = false) -> LifecycleState {
+        guard windowEndUnix >= windowStartUnix else { return state }
+        var start = windowStartUnix
+        // The reconnect marker belongs to the window's first second. An
+        // overlapping replay can contribute its unseen tail, not its old marker.
+        if let prev = lastUnix {
+            guard windowEndUnix > prev else { return state }
+            if start > prev && (reconnected || start > prev + 1) {
+                closeCurrent()
+                state = .stationaryRest
+            }
+            start = max(start, prev + 1)
         }
+        let dur = windowEndUnix - start + 1
         lastUnix = windowEndUnix
 
         if !active {
+            clearShift()
             if confirmedUnix != nil, let la = lastActiveUnix, (windowEndUnix - la) <= pauseGraceS {
                 state = .temporaryPause
             } else {
@@ -1067,7 +1085,7 @@ final class TitanMultisportStateMachine {
             return state
         }
 
-        if startUnix == nil { startUnix = windowStartUnix; activeS = 0 }
+        if startUnix == nil { startUnix = start; activeS = 0 }
         lastActiveUnix = windowEndUnix
         activeS += dur
 
@@ -1075,7 +1093,7 @@ final class TitanMultisportStateMachine {
             if sport == .unknown && confidence < 0.35 {
                 state = .unknownMovement
             } else {
-                votes[sport, default: []].append(confidence)
+                votes[sport, default: Votes()].add(confidence)
                 if activeS >= confirmActiveS {
                     confirmedUnix = windowEndUnix
                     state = .confirmedWorkout
@@ -1091,7 +1109,7 @@ final class TitanMultisportStateMachine {
         if sport != domSport && sport != .unknown {
             if shiftLabel == sport {
                 shiftS += dur
-                shiftVotes.append(confidence)
+                shiftVotes.add(confidence)
                 state = .transitionPending
                 if shiftS >= transitionConfirmS, let sStart = shiftStart, let st = startUnix {
                     let prevEnd = max(st + 1, sStart - 1)
@@ -1103,22 +1121,23 @@ final class TitanMultisportStateMachine {
                     startUnix = sStart
                     confirmedUnix = windowEndUnix
                     votes = [sport: shiftVotes]
-                    shiftLabel = nil; shiftStart = nil; shiftS = 0; shiftVotes.removeAll()
+                    clearShift()
                     state = .confirmedWorkout
                 }
             } else {
-                shiftLabel = sport; shiftStart = windowStartUnix; shiftS = dur; shiftVotes = [confidence]
+                shiftLabel = sport; shiftStart = start; shiftS = dur; shiftVotes = Votes(count: 1, total: confidence)
                 state = .transitionPending
             }
         } else {
-            shiftLabel = nil; shiftStart = nil; shiftS = 0; shiftVotes.removeAll()
-            if sport != .unknown { votes[sport, default: []].append(confidence) }
+            clearShift()
+            if sport != .unknown { votes[sport, default: Votes()].add(confidence) }
         }
         return state
     }
 
     func finalize() -> [MultisportSegment] {
         closeCurrent()
+        lastUnix = nil
         if !completed.isEmpty { state = .endedWorkout }
         return completed
     }

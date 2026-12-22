@@ -207,6 +207,69 @@ final class TitanActivityIntelligenceTests: XCTestCase {
         XCTAssertEqual(fsm.state, .endedWorkout)
     }
 
+    func testReplayedReconnectDoesNotRepeatConfirmedSegment() {
+        let tracker = TitanMultisportStateMachine(confirmActiveS: 60)
+        for (start, end, reconnect) in [(0, 29, true), (30, 59, false),
+                                        (0, 29, true), (30, 59, false),
+                                        (45, 74, true),
+                                        (75, 104, true), (105, 134, false)] {
+            tracker.step(windowStartUnix: start, windowEndUnix: end, active: true,
+                         sport: .walking, confidence: 0.875, reconnected: reconnect)
+        }
+        XCTAssertEqual(tracker.finalize().map { [$0.startUnix, $0.endUnix] },
+                       [[0, 74], [75, 134]])
+    }
+
+    func testIncrementalGapPauseAndReplayedWindows() {
+        let tracker = TitanMultisportStateMachine(confirmActiveS: 60, transitionConfirmS: 60)
+        func feed(_ t: Int, _ sport: TitanSportSublabel = .running, active: Bool = true,
+                  reconnect: Bool = false) -> TitanMultisportStateMachine.LifecycleState {
+            tracker.step(windowStartUnix: t, windowEndUnix: t + 29, active: active,
+                         sport: sport, confidence: 0.875, reconnected: reconnect)
+        }
+        for t in [0, 0, 15, 46] { XCTAssertEqual(feed(t), .candidateWorkout) }
+        XCTAssertEqual(feed(76), .confirmedWorkout)
+        XCTAssertEqual(feed(106, .walking), .transitionPending)
+        XCTAssertEqual(feed(136, .walking, active: false), .temporaryPause)
+        XCTAssertEqual(feed(166, .walking), .transitionPending)
+        XCTAssertEqual(feed(196, reconnect: true), .candidateWorkout)
+        let segments = tracker.finalize()
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments.first?.startUnix, 46)
+        XCTAssertEqual(segments.first?.endUnix, 195)
+        XCTAssertEqual(segments.first?.sport, .running)
+    }
+
+    func testIncrementalLongReplayMean() {
+        let tracker = TitanMultisportStateMachine(confirmActiveS: 60)
+        for i in 0..<2880 {
+            tracker.step(windowStartUnix: i * 30, windowEndUnix: i * 30 + 29, active: true,
+                         sport: i == 0 ? .running : .walking, confidence: i.isMultiple(of: 2) ? 0.75 : 1)
+        }
+        let segments = tracker.finalize()
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertEqual(segments.first?.sport, .walking)
+        XCTAssertEqual(segments.first?.confidence ?? 0, (1440.0 + 1439.0 * 0.75) / 2879.0, accuracy: 1e-10)
+    }
+
+    func testShortGyroUsesAccelRouteBeforeDecimationAndSetSlicing() {
+        let flat = Array(repeating: 0.0, count: 2000)
+        let gravity = Array(repeating: -1.0, count: 2000)
+        let short = (0..<1000).map { 150.0 * sin(Double($0) * .pi / 100.0) }
+        let result = TitanActivityIntelligence.countRepsPhysicsV2(
+            ax: flat, ay: gravity, az: flat, gxDPS: short, gyDPS: short, gzDPS: short, hz: 100)
+        XCTAssertEqual(result, TitanActivityIntelligence.countRepsPhysicsV2(
+            ax: flat, ay: gravity, az: flat, hz: 100))
+        XCTAssertFalse(result.isPeriodicSet)
+        let motion = (0..<2000).map { 1.0 + 0.55 * sin(Double($0) * .pi / 100.0) }
+        let accel = GymExerciseIntelligence.analyzeSession(ax: flat, ay: motion, az: flat)
+        XCTAssertFalse(accel.sets.isEmpty)
+        XCTAssertEqual(GymExerciseIntelligence.analyzeSession(
+            ax: flat, ay: motion, az: flat, gxDPS: flat, gyDPS: [0], gzDPS: flat), accel)
+        XCTAssertTrue(GymExerciseIntelligence.analyzeSession(
+            ax: flat, ay: Array(motion.dropLast()), az: flat).sets.isEmpty)
+    }
+
     func testV2GoldenParityBundleStageEAndHardNegatives() {
         let axC = (0..<125).map { 0.18 * sin(2.0 * Double.pi * 1.15 * Double($0) / 25.0) + 0.05 }
         let ayC = (0..<125).map { 0.95 + 0.22 * cos(2.0 * Double.pi * 1.15 * Double($0) / 25.0) }

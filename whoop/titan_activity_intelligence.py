@@ -858,11 +858,21 @@ class MultisportSegment:
     confidence: float
 
 
+@dataclass
+class _SportVotes:
+    count: int = 0
+    total: float = 0.0
+
+    def add(self, confidence: float) -> None:
+        self.count += 1
+        self.total += confidence
+
+
 class TitanMultisportStateMachine:
     """Gap-aware causal 9-state 24h & multisport lifecycle FSM (CP86/87/105 hardened).
 
     Prevents alternating label flapping from forcing spurious splits, breaks cleanly across
-    missing-sample gaps > `max_gap_s`, and uses deterministic `(count, score_sum, sport_name)` ties.
+    any missing second, and uses deterministic `(count, score_sum, sport_name)` ties.
     """
 
     def __init__(
@@ -875,7 +885,7 @@ class TitanMultisportStateMachine:
     ) -> None:
         self.confirm_active_s = max(30, confirm_active_s)
         self.pause_grace_s = max(30, pause_grace_s)
-        self.max_gap_s = max(30, max_gap_s)
+        # max_gap_s remains a compatible argument. Only observed pauses have grace.
         self.transition_confirm_s = max(45, transition_confirm_s)
         self.state: LifecycleState = LifecycleState.STATIONARY_REST
         self.completed: list[MultisportSegment] = []
@@ -884,20 +894,20 @@ class TitanMultisportStateMachine:
         self._confirmed_unix: int | None = None
         self._last_active_unix: int | None = None
         self._active_s: int = 0
-        self._votes: dict[TitanSportSublabel, list[float]] = {}
+        self._votes: dict[TitanSportSublabel, _SportVotes] = {}
         self._shift_label: TitanSportSublabel | None = None
         self._shift_start: int | None = None
         self._shift_s: int = 0
-        self._shift_votes: list[float] = []
+        self._shift_votes = _SportVotes()
 
-    def _winning_sport(self, votes: dict[TitanSportSublabel, list[float]]) -> tuple[TitanSportSublabel, float]:
+    def _winning_sport(self, votes: dict[TitanSportSublabel, _SportVotes]) -> tuple[TitanSportSublabel, float]:
         if not votes:
             return TitanSportSublabel.UNKNOWN, 0.0
         best_s, vals = max(
             votes.items(),
-            key=lambda kv: (len(kv[1]), sum(kv[1]), kv[0].value),
+            key=lambda kv: (kv[1].count, kv[1].total, kv[0].value),
         )
-        return best_s, statistics.fmean(vals)
+        return best_s, vals.total / vals.count
 
     def _close_current(self) -> None:
         if (
@@ -922,10 +932,13 @@ class TitanMultisportStateMachine:
         self._last_active_unix = None
         self._active_s = 0
         self._votes.clear()
+        self._clear_shift()
+
+    def _clear_shift(self) -> None:
         self._shift_label = None
         self._shift_start = None
         self._shift_s = 0
-        self._shift_votes.clear()
+        self._shift_votes = _SportVotes()
 
     def step(
         self,
@@ -935,14 +948,26 @@ class TitanMultisportStateMachine:
         active: bool,
         sport: TitanSportSublabel,
         confidence: float,
+        reconnected: bool = False,
     ) -> LifecycleState:
-        dur = max(1, window_end_unix - window_start_unix + 1)
-        if self._last_unix is not None and (window_start_unix - self._last_unix - 1) > self.max_gap_s:
-            self._close_current()
-            self.state = LifecycleState.STATIONARY_REST
+        if window_end_unix < window_start_unix:
+            return self.state
+        # The reconnect marker belongs to the window's first second. An
+        # overlapping replay can contribute its unseen tail, not its old marker.
+        if self._last_unix is not None:
+            if window_end_unix <= self._last_unix:
+                return self.state
+            if window_start_unix > self._last_unix and (
+                reconnected or window_start_unix > self._last_unix + 1
+            ):
+                self._close_current()
+                self.state = LifecycleState.STATIONARY_REST
+            window_start_unix = max(window_start_unix, self._last_unix + 1)
+        dur = window_end_unix - window_start_unix + 1
         self._last_unix = window_end_unix
 
         if not active:
+            self._clear_shift()
             if self._confirmed_unix is not None and self._last_active_unix is not None:
                 if (window_end_unix - self._last_active_unix) <= self.pause_grace_s:
                     self.state = LifecycleState.TEMPORARY_PAUSE
@@ -964,7 +989,7 @@ class TitanMultisportStateMachine:
             if sport == TitanSportSublabel.UNKNOWN and confidence < 0.35:
                 self.state = LifecycleState.UNKNOWN_MOVEMENT
             else:
-                self._votes.setdefault(sport, []).append(confidence)
+                self._votes.setdefault(sport, _SportVotes()).add(confidence)
                 if self._active_s >= self.confirm_active_s:
                     self._confirmed_unix = window_end_unix
                     self.state = LifecycleState.CONFIRMED_WORKOUT
@@ -984,7 +1009,7 @@ class TitanMultisportStateMachine:
             # Stable shift only: oscillating different candidate resets counter (CP86 protection).
             if self._shift_label == sport:
                 self._shift_s += dur
-                self._shift_votes.append(confidence)
+                self._shift_votes.add(confidence)
                 self.state = LifecycleState.TRANSITION_PENDING
                 if self._shift_s >= self.transition_confirm_s and self._shift_start is not None:
                     prev_end = max(self._start_unix + 1, self._shift_start - 1)
@@ -1001,29 +1026,24 @@ class TitanMultisportStateMachine:
                     )
                     self._start_unix = self._shift_start
                     self._confirmed_unix = window_end_unix
-                    self._votes = {sport: list(self._shift_votes)}
-                    self._shift_label = None
-                    self._shift_start = None
-                    self._shift_s = 0
-                    self._shift_votes.clear()
+                    self._votes = {sport: self._shift_votes}
+                    self._clear_shift()
                     self.state = LifecycleState.CONFIRMED_WORKOUT
             else:
                 self._shift_label = sport
                 self._shift_start = window_start_unix
                 self._shift_s = dur
-                self._shift_votes = [confidence]
+                self._shift_votes = _SportVotes(1, confidence)
                 self.state = LifecycleState.TRANSITION_PENDING
         else:
-            self._shift_label = None
-            self._shift_start = None
-            self._shift_s = 0
-            self._shift_votes.clear()
+            self._clear_shift()
             if sport != TitanSportSublabel.UNKNOWN:
-                self._votes.setdefault(sport, []).append(confidence)
+                self._votes.setdefault(sport, _SportVotes()).add(confidence)
         return self.state
 
     def finalize(self) -> list[MultisportSegment]:
         self._close_current()
+        self._last_unix = None
         if self.completed:
             self.state = LifecycleState.ENDED_WORKOUT
         return list(self.completed)
@@ -1770,6 +1790,14 @@ def count_reps_physics_v2(
     if n < int(1.5 * hz) or hz <= 0.0:
         return 0, {"reason": "too_short", "is_periodic_set": False, "acf": 0.0, "ibi_cv": 1.0, "dyn_rms": 0.0}
 
+    # Qualify against the original time base. A short native-rate gyro
+    # prefix can look complete once acceleration has been decimated.
+    has_g = (
+        gx_dps is not None
+        and gy_dps is not None
+        and gz_dps is not None
+        and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
+    )
     # Decimate high-rate IMU streams (>60 Hz -> ~50 Hz) identically across channels for fast Stage E parity
     if hz > 60.0:
         step = max(2, int(round(hz / 50.0)))
@@ -1778,7 +1806,7 @@ def count_reps_physics_v2(
             ax = [statistics.fmean(ax[i * step : (i + 1) * step]) for i in range(m_dec)]
             ay = [statistics.fmean(ay[i * step : (i + 1) * step]) for i in range(m_dec)]
             az = [statistics.fmean(az[i * step : (i + 1) * step]) for i in range(m_dec)]
-            if gx_dps is not None and gy_dps is not None and gz_dps is not None and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n:
+            if has_g and gx_dps is not None and gy_dps is not None and gz_dps is not None:
                 gx_dps = [statistics.fmean(gx_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
                 gy_dps = [statistics.fmean(gy_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
                 gz_dps = [statistics.fmean(gz_dps[i * step : (i + 1) * step]) for i in range(m_dec)]
@@ -1817,12 +1845,6 @@ def count_reps_physics_v2(
         "a_dom": (_smooth_boxcar(dom_seq, hz, 0.24), 0.06),
     }
 
-    has_g = (
-        gx_dps is not None
-        and gy_dps is not None
-        and gz_dps is not None
-        and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n
-    )
     ang_rom = 0.0
     cgx: list[float] | None = None
     cgy: list[float] | None = None

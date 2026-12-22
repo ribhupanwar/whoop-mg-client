@@ -35,6 +35,28 @@ enum ContinuousActivityIntelligence {
         let gzDPS: [Double]?
         let accelRailSamples: Int
         let gyroRailSamples: Int
+        var recordIndex: UInt32? = nil
+        var subsecQ15: UInt16? = nil
+    }
+
+    // Return only a complete suffix ending at this decision. A short or
+    // missing tail must never fall back to an older pre-gap observation.
+    static func trailingMotion(
+        _ slice: [V18Sample], raw: [Int: RawIMUSecondWindow]
+    ) -> [RawIMUSecondWindow] {
+        var run: [RawIMUSecondWindow] = []
+        for sample in slice.reversed() {
+            guard let rec = raw[sample.unix], rec.unix == sample.unix,
+                  rec.ax.count == 25, rec.ay.count == 25, rec.az.count == 25,
+                  rec.subsecQ15.map({ $0 < 32768 }) ?? true else { break }
+            if let newer = run.last {
+                guard newer.unix == rec.unix + 1, newer.subsecQ15 == rec.subsecQ15,
+                      newer.recordIndex == rec.recordIndex.map({ $0 &+ 1 }) else { break }
+            }
+            run.append(rec)
+        }
+        guard run.count >= 4 else { return [] }
+        return run.reversed()
     }
 
     struct ContinuousSession: Codable, Equatable, Identifiable {
@@ -583,7 +605,8 @@ enum ContinuousActivityIntelligence {
         minimumDurationS: Int = 120,
         maxPauseS: Int = 90,
         rawIMUByUnix: [Int: RawIMUSecondWindow] = [:],
-        enableTitanV2: Bool = true
+        enableTitanV2: Bool = true,
+        reconnectUnix: Set<Int> = []
     ) -> [ContinuousSession] {
         var dedup: [Int: V18Sample] = [:]
         for s in samples {
@@ -598,6 +621,13 @@ enum ContinuousActivityIntelligence {
 
         let v2Bundle = (enableTitanV2 && !rawIMUByUnix.isEmpty) ? TitanV2DefaultBundles.decoded : nil
         let hmmFilter = v2Bundle != nil ? TitanCausalHMMFilter(states: titanToSport.keys.sorted(), stayProb: 0.88) : nil
+
+        var lastMotion: (end: Int, hasGyro: Bool)?
+        func discontinuity(_ left: V18Sample, _ right: V18Sample) -> Bool {
+            // Pause grace only applies to observed rest.
+            right.unix != left.unix + 1 || reconnectUnix.contains(right.unix)
+                || right.header.recordIndex != (left.header.recordIndex &+ 1)
+        }
 
         let confirmS = min(75, minimumDurationS)
         var windows: [(eval: WindowEval, baseHR: Double, segID: Int, segFloorIdx: Int)] = []
@@ -617,9 +647,11 @@ enum ContinuousActivityIntelligence {
             let endCand = min(ordered.count, idx + 30)
             for s in ordered[idx..<endCand] {
                 if s.unix - startU >= 30 { break }
-                if let prevS = slice.last, s.unix - prevS.unix - 1 > maxPauseS { break }
+                if let prevS = slice.last, discontinuity(prevS, s) { break }
                 slice.append(s)
             }
+            let previousMotion = lastMotion
+            lastMotion = nil
             if slice.count >= 20 {
                 let hrsB = ordered[loB..<hiB].map(\.heartRate).filter { (35...220).contains($0) }.map(Double.init)
                 let rb: Double? = hrsB.count >= 30 ? Stats.median(hrsB) : nil
@@ -629,27 +661,8 @@ enum ContinuousActivityIntelligence {
                 var ev = scoreWindow(slice, imuByUnix: imuByUnix, v22ByUnix: v22ByUnix, restingHR: useBase)
 
                 if let bundle = v2Bundle, let hmm = hmmFilter, (ev.sport != .stationaryRest || ev.meanAccel >= 0.045) {
-                    // Split on any missing second (dt != 1s) so FFT/ACF never alias across BLE gaps;
-                    // prefer the latest contiguous run (with >= 4s) inside the window.
-                    let uxRecs: [(Int, RawIMUSecondWindow)] = slice.compactMap { s in
-                        guard let rec = rawIMUByUnix[s.unix] else { return nil }
-                        return (s.unix, rec)
-                    }.sorted { $0.0 < $1.0 }
-                    var runs: [[RawIMUSecondWindow]] = []
-                    var curRun: [RawIMUSecondWindow] = []
-                    var prevU: Int? = nil
-                    for (u, rec) in uxRecs {
-                        if let pu = prevU, u == pu { continue }
-                        if prevU == nil || u != prevU! + 1 {
-                            if !curRun.isEmpty { runs.append(curRun) }
-                            curRun = [rec]
-                        } else {
-                            curRun.append(rec)
-                        }
-                        prevU = u
-                    }
-                    if !curRun.isEmpty { runs.append(curRun) }
-                    if let recs = runs.last(where: { $0.count >= 4 }) {
+                    let recs = trailingMotion(slice, raw: rawIMUByUnix)
+                    if let firstRaw = recs.first {
                         var axW: [Double] = [], ayW: [Double] = [], azW: [Double] = []
                         var gxW: [Double] = [], gyW: [Double] = [], gzW: [Double] = []
                         var hasG = true, arCnt = 0, grCnt = 0
@@ -657,7 +670,7 @@ enum ContinuousActivityIntelligence {
                             arCnt += rec.accelRailSamples
                             grCnt += rec.gyroRailSamples
                             axW.append(contentsOf: rec.ax); ayW.append(contentsOf: rec.ay); azW.append(contentsOf: rec.az)
-                            if hasG, let gx = rec.gxDPS, let gy = rec.gyDPS, let gz = rec.gzDPS, gx.count == rec.ax.count {
+                            if hasG, let gx = rec.gxDPS, let gy = rec.gyDPS, let gz = rec.gzDPS, gx.count == 25, gy.count == 25, gz.count == 25 {
                                 gxW.append(contentsOf: gx); gyW.append(contentsOf: gy); gzW.append(contentsOf: gz)
                             } else {
                                 hasG = false
@@ -685,6 +698,15 @@ enum ContinuousActivityIntelligence {
                                 var probMap: [String: Double] = pred.allProbabilities
                                 if probMap.isEmpty {
                                     for c in pred.topCandidates { probMap[c.label] = max(0.01, c.probability) }
+                                }
+                                // Require overlap at the last observation itself,
+                                // including the sequence check across the join.
+                                let continuous = previousMotion.map {
+                                    $0.end >= firstRaw.unix && $0.hasGyro == hasG
+                                } ?? false
+                                if !continuous || pred.rejectedReason == "ood_z_radius" { hmm.reset() }
+                                if pred.rejectedReason != "ood_z_radius" {
+                                    lastMotion = (ev.endUnix, hasG)
                                 }
                                 let sm = hmm.step(probMap)
                                 let ranked = sm.sorted { $0.value > $1.value }
@@ -717,7 +739,7 @@ enum ContinuousActivityIntelligence {
                                     }
                                 }
                             }
-                            if ev.sport == .strengthTraining && (ev.titanV2Sport == nil || ev.titanV2Sport == "rest") {
+                            if q.ok && ev.sport == .strengthTraining && (ev.titanV2Sport == nil || ev.titanV2Sport == "rest") {
                                 let repRes = TitanActivityIntelligence.countRepsPhysicsV2(
                                     ax: axW, ay: ayW, az: azW,
                                     gxDPS: hasG ? gxW : nil, gyDPS: hasG ? gyW : nil, gzDPS: hasG ? gzW : nil,
@@ -741,7 +763,7 @@ enum ContinuousActivityIntelligence {
             var nextIdx = min(ordered.count, idx + 15)
             var scan = idx + 1
             while scan <= nextIdx && scan < ordered.count {
-                if ordered[scan].unix - ordered[scan - 1].unix - 1 > maxPauseS {
+                if discontinuity(ordered[scan - 1], ordered[scan]) {
                     hmmFilter?.reset()
                     segFloorIdx = scan
                     segID += 1
@@ -838,7 +860,7 @@ enum ContinuousActivityIntelligence {
             if hasR21End && iEnd < ordered.count - 1 {
                 for lookahead in 1...min(5, ordered.count - 1 - iEnd) {
                     let unix = ordered[iEnd + lookahead].unix
-                    if unix - ordered[iEnd].unix > 5 || unix - ordered[iEnd + lookahead - 1].unix - 1 > maxPauseS { break }
+                    if unix - ordered[iEnd].unix > 5 || discontinuity(ordered[iEnd + lookahead - 1], ordered[iEnd + lookahead]) { break }
                     if let imu = imuByUnix[unix] {
                         let accelQuiet = imu.qualifiedCenteredAccelerationRMSG.map { $0 < 0.03 } ?? false
                         let gyroQuiet = imu.qualifiedAngularVelocityRMSDPS.map { $0 < 10.0 } ?? false
@@ -986,6 +1008,10 @@ enum ContinuousActivityIntelligence {
                 paused.removeAll()
             }
             if let dom = active.first?.eval.sport, row.eval.sport != dom {
+                if let last = pendingShift.last, last.eval.sport != row.eval.sport {
+                    active.append(contentsOf: pendingShift)
+                    pendingShift.removeAll()
+                }
                 pendingShift.append(row)
                 if let sh0 = pendingShift.first, row.eval.endUnix - sh0.eval.startUnix + 1 >= confirmS {
                     let next = pendingShift

@@ -1527,7 +1527,7 @@ enum GymExerciseIntelligence {
 
     static func analyzeSession(
         ax: [Double], ay: [Double], az: [Double],
-        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        gxDPS rawGX: [Double]? = nil, gyDPS rawGY: [Double]? = nil, gzDPS rawGZ: [Double]? = nil,
         sampleRateHz: Double = 100.0,
         startUnix: Double = 0.0,
         maxInterRepS: Double = 6.0,
@@ -1535,6 +1535,15 @@ enum GymExerciseIntelligence {
         source: String = "r21_primary_100hz",
         strictPeriodicGate: Bool = true
     ) -> Summary {
+        guard ax.count == ay.count, ax.count == az.count else {
+            return Summary(sets: [], rests: [], totalReps: 0)
+        }
+        // Never construct a range whose lower bound is past a short gyro
+        // axis. Use the same three-axis route across the entire input.
+        let fullGyro = [rawGX, rawGY, rawGZ].allSatisfy { ($0?.count ?? 0) >= ax.count }
+        let gxDPS = fullGyro ? rawGX : nil
+        let gyDPS = fullGyro ? rawGY : nil
+        let gzDPS = fullGyro ? rawGZ : nil
         let detailed = countRepsDetailed(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
         let reps = detailed.reps
         guard reps.count >= minRepsPerSet else { return Summary(sets: [], rests: [], totalReps: 0) }
