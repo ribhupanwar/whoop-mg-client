@@ -326,6 +326,33 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(incident(stage: .burstVerification, bytes: 512).diagnosis.contains("durable burst"))
     }
 
+    func testFailedHistoryCaptureShareKeepsEligibleClosedCaptureAcrossLateCallbacks() {
+        let file = URL(fileURLWithPath: "/tmp/failed.strapcap")
+        let old = URL(fileURLWithPath: "/tmp/earlier.strapcap")
+        let first = FailedHistoryCapture.selectAfterClose(
+            nil, url: file, size: 4096, peerID: "a", generation: 3, preferredPeerID: "a", pairing: false)
+        XCTAssertEqual(first?.url, file)
+        XCTAssertTrue(first?.belongs(to: "a", pairing: false) == true)
+        XCTAssertFalse(first?.belongs(to: "b", pairing: false) == true)
+        XCTAssertFalse(first?.belongs(to: "a", pairing: true) == true)
+        XCTAssertEqual(FailedHistoryCapture.selectAfterClose(
+            first, url: old, size: 4096, peerID: "a", generation: 2, preferredPeerID: "a", pairing: false), first)
+    }
+
+    func testFailedHistoryCaptureShareRejectsOversizedEmptyAndOtherPeerFiles() {
+        let file = URL(fileURLWithPath: "/tmp/failed.strapcap")
+        for (size, peer, pairing) in [
+            (Int64(0), "a", false), (FailedHistoryCapture.maxShareBytes + 1, "a", false),
+            (4096, "b", false), (4096, "a", true)
+        ] {
+            XCTAssertNil(FailedHistoryCapture.selectAfterClose(
+                nil, url: file, size: size, peerID: peer, generation: 4, preferredPeerID: "a", pairing: pairing))
+        }
+        XCTAssertNil(FailedHistoryCapture.selectAfterClose(
+            nil, url: file.deletingPathExtension().appendingPathExtension("json"), size: 512,
+            peerID: "a", generation: 4, preferredPeerID: "a", pairing: false))
+    }
+
     func testEmptyRecoveryRequiresConfirmedRangeOrHistoricalFrames() {
         for recovering in [false, true] {
             XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(

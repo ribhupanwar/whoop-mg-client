@@ -486,3 +486,27 @@ struct HistoryOffloadIncident: Codable, Equatable {
         return base + gaps + (dataRouteEvidence.map { " · " + $0.summary } ?? "")
     }
 }
+
+/// A small, successfully closed raw capture from a failed history pass.
+/// Eligibility is independent of archive recovery and never authorizes BLE writes.
+struct FailedHistoryCapture: Equatable {
+    static let maxShareBytes: Int64 = 4 * 1024 * 1024
+    let url: URL
+    let peerID: String
+    let generation: Int
+
+    static func selectAfterClose(
+        _ current: Self?, url: URL, size: Int64, peerID: String, generation: Int,
+        preferredPeerID: String?, pairing: Bool
+    ) -> Self? {
+        guard !pairing, preferredPeerID == peerID,
+              size > 0, size <= maxShareBytes,
+              url.isFileURL, url.pathExtension == "strapcap",
+              current.map({ $0.generation < generation }) ?? true else { return current }
+        return Self(url: url, peerID: peerID, generation: generation)
+    }
+
+    func belongs(to preferredPeerID: String?, pairing: Bool) -> Bool {
+        !pairing && peerID == preferredPeerID
+    }
+}

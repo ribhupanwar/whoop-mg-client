@@ -1171,6 +1171,18 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastDataRangeResponse: DataRangeResponse?
     @Published private(set) var isStrapStuck = false
     @Published private(set) var lastCapturePath: String?
+    @Published private var failedHistoryCapture: FailedHistoryCapture?
+    private var historyFailureCaptureGeneration: Int?
+
+    var failedHistoryCaptureShareURL: URL? {
+        guard let capture = failedHistoryCapture,
+              capture.belongs(to: preferredBandID, pairing: pendingPairID != nil),
+              let info = try? capture.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false,
+              let size = info.fileSize, size > 0, Int64(size) <= FailedHistoryCapture.maxShareBytes
+        else { return nil }
+        return capture.url
+    }
     @Published private(set) var isLiveSession = false
     @Published var lastMessage: String?
     /// Straps seen in the current discovery pass, strongest signal first.
@@ -5797,17 +5809,7 @@ final class BandLink: NSObject, ObservableObject {
         alarmWasDisabled = false
         lastAlarmAttempt = nil
         commandSeq = 1
-        let finishedCaptureSource = activeCaptureSource
-        captureWriter?.close { [weak self] url, size, modified in
-            guard let self, let finishedCaptureSource else { return }
-            self.archiveWriter.checkpointCaptureFileMetadata(
-                url: url,
-                source: finishedCaptureSource,
-                fileSize: size,
-                modifiedUnix: modified,
-                status: "pending"
-            )
-        }
+        closeHistoryCaptureForArchive()
         captureWriter = nil
         activeCaptureSource = nil
         historyDecoder = nil
@@ -6477,6 +6479,10 @@ final class BandLink: NSObject, ObservableObject {
             unverifiedSequenceGaps: sequenceGapCount > 0 ? sequenceGapCount : nil
         )
         storedHistoryOffloadIncident = incident
+        if stage == .sequenceContinuity, historicalRecordFrames > 0, activeCaptureSource == peer {
+            // Keep the nonempty failure rather than a later END-only retry.
+            historyFailureCaptureGeneration = historySyncGeneration
+        }
         if customCaptureDirectory == nil, customArchiveURL == nil,
            let encoded = try? JSONEncoder().encode(incident) {
             UserDefaults.standard.set(encoded, forKey: Keys.historyOffloadIncident)
@@ -7364,6 +7370,26 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private func closeHistoryCaptureForArchive() {
+        let source = activeCaptureSource
+        let generation = historySyncGeneration
+        let offerFailedCapture = historyFailureCaptureGeneration == generation
+        historyFailureCaptureGeneration = nil
+        captureWriter?.close { [weak self] url, size, modified in
+            guard let self, let source else { return }
+            if offerFailedCapture {
+                let candidate = FailedHistoryCapture.selectAfterClose(
+                    self.failedHistoryCapture, url: url, size: size, peerID: source,
+                    generation: generation, preferredPeerID: self.preferredBandID,
+                    pairing: self.pendingPairID != nil)
+                if candidate != self.failedHistoryCapture { self.failedHistoryCapture = candidate }
+            }
+            self.archiveWriter.checkpointCaptureFileMetadata(
+                url: url, source: source, fileSize: size, modifiedUnix: modified, status: "pending"
+            )
+        }
+    }
+
     private func finishDrain(reason: String = "interrupted", restoreConnectedState: Bool = true) {
         guard drainStartedAt != nil else { return }
         let generation = historySyncGeneration
@@ -7398,17 +7424,7 @@ final class BandLink: NSObject, ObservableObject {
         if let captureWriter, let historyDecoder {
             BLEDiagnosticLog.shared.log("history pipeline peakCaptureBytes=\(captureWriter.pressure.peakBytes) peakDecodeBytes=\(historyDecoder.peakPendingBytes)")
         }
-        let finishedCaptureSource = activeCaptureSource
-        captureWriter?.close { [weak self] url, size, modified in
-            guard let self, let finishedCaptureSource else { return }
-            self.archiveWriter.checkpointCaptureFileMetadata(
-                url: url,
-                source: finishedCaptureSource,
-                fileSize: size,
-                modifiedUnix: modified,
-                status: "pending"
-            )
-        }
+        closeHistoryCaptureForArchive()
         captureWriter = nil
         activeCaptureSource = nil
         historyDecoder = nil
