@@ -41,12 +41,28 @@ jobs:
       - name: Run production Swift through iPhone simulator XCTest
         run: |
           set -euo pipefail
-          xcodebuild -project ios/Strap.xcodeproj -scheme Strap -showdestinations \
-            > "$RUNNER_TEMP/synthetic-destinations.log"
-          udid=$(awk '/Ineligible destinations/ {exit} /platform:iOS Simulator/ && /name:iPhone/ {print}' \
-            "$RUNNER_TEMP/synthetic-destinations.log" \
-            | sed -nE 's/.*id:([A-F0-9-]{36}).*/\1/p' | sed -n '1p')
-          test -n "$udid"
+          # A runner can have Xcode installed without an eligible iOS runtime.
+          # Keep destination discovery failures visible and retry once after provisioning.
+          destinations="$RUNNER_TEMP/synthetic-destinations.log"
+          select_device() {
+            xcodebuild -project ios/Strap.xcodeproj -scheme Strap -showdestinations > "$destinations" 2>&1 || true
+            awk '/Ineligible destinations/ {exit} /platform:[[:space:]]*iOS Simulator/ && /name:[[:space:]]*iPhone/ {print}' "$destinations" \
+              | sed -nE 's/.*id:[[:space:]]*([A-Fa-f0-9-]{36}).*/\1/p' | sed -n '1p'
+          }
+          udid=$(select_device)
+          if [ -z "$udid" ]; then
+            echo "::warning::No eligible iPhone simulator; provisioning iOS runtime once"
+            cat "$destinations"
+            xcodebuild -downloadPlatform iOS 2>&1 | tee "$RUNNER_TEMP/synthetic-runtime.log" || true
+            udid=$(select_device)
+          fi
+          if [ -z "$udid" ]; then
+            cat "$destinations"
+            xcrun simctl list devices available
+            echo "::error::No eligible concrete iPhone simulator for native parity tests"
+            exit 1
+          fi
+          echo "Using simulator $udid"
           xcrun simctl boot "$udid" || true
           xcrun simctl bootstatus "$udid" -b
           xcodebuild -project ios/Strap.xcodeproj -scheme Strap \
@@ -64,6 +80,8 @@ jobs:
           name: sleep-phase3-synthetic-receipts
           path: |
             ${{ runner.temp }}/synthetic-python.jsonl
+            ${{ runner.temp }}/synthetic-destinations.log
+            ${{ runner.temp }}/synthetic-runtime.log
             ${{ runner.temp }}/synthetic-xctest.log
             ${{ runner.temp }}/SyntheticParity.xcresult
           if-no-files-found: ignore
