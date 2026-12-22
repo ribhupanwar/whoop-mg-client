@@ -708,6 +708,14 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
     }
 
     func testProductionBandLinkReconcilesMixedBurstFromEarlierCapturesBeforeTrim() throws {
+        try exerciseMixedBurst(markerCount: 70)
+    }
+
+    func testRepeatedEndOnlyPassesCannotHideDurableSequenceEvidence() throws {
+        try exerciseMixedBurst(markerCount: 300)
+    }
+
+    private func exerciseMixedBurst(markerCount: Int) throws {
         let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
         let channel = "fd4b0005-cce1-4033-93ce-002d5875f58a"
         let missing = 63...79
@@ -744,7 +752,7 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             archiveEnd[13] = 9
             try CaptureRecord.append(.chunk, channel: channel, seconds: 0,
                                      payload: Data(Gen5Frame.build(Array(archiveEnd))), to: &markerOnly)
-            for retry in 0..<70 {
+            for retry in 0..<markerCount {
                 let file = root.appendingPathComponent("z-retry-\(retry).strapcap")
                 try markerOnly.write(to: file)
                 try db.registerCaptureSource(filename: file.lastPathComponent, source: device)
@@ -780,6 +788,108 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             XCTAssertEqual(try db.latestSyncCheckpoint()?.lastToken, exactMatch ? "0900000000000000" : nil)
             band.completeQueuedCommandsForTesting()
         }
+    }
+
+    func testUnconfirmedTrimSurvivesDisconnectAndRelaunchUntilFullReplay() throws {
+        let device = "SYNTHETIC-REPLAY"
+        let db = try HistoryDatabase(url: directory.appendingPathComponent("history.sqlite"))
+        let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
+        let end = Gen5Frame.padded(Array(sequenceFixtureEnd()))
+        XCTAssertEqual(Gen5Frame.build(end).count, 36)
+        let sample = sequenceFixtureFrame(index: 40, unix: base)
+        func newLink() -> BandLink {
+            let band = BandLink(restoreIdentifier: nil, captureDirectory: directory, archiveURL: archiveURL)
+            band.setPreferredBandIDForTesting(device)
+            band.beginAuthenticatedHistoricalDrainForTesting()
+            return band
+        }
+        func trims(_ band: BandLink) -> [[UInt8]] {
+            band.commandEmissionLogForTesting.filter {
+                $0.opcode == BandCommand.historicalDataResult.rawValue
+            }.map(\.body)
+        }
+        func waitUntilDurable(_ band: BandLink) {
+            let deadline = Date().addingTimeInterval(10)
+            while band.historyDurableRecords != 1 && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(band.historyDurableRecords, 1)
+        }
+
+        // Disconnect with a complete local row but no firmware response to the trim.
+        do {
+            let band = newLink()
+            let initial = band.lastHistorySyncAt
+            band.feedHistoricalInnerForTesting(start)
+            band.feedHistoricalInnerForTesting(sample)
+            band.feedHistoricalInnerForTesting(end)
+            waitUntilDurable(band)
+            band.feedHistoricalInnerForTesting(end)
+            XCTAssertEqual(trims(band), [[1] + Array(end[13..<21])])
+            XCTAssertEqual(try db.samples(from: base, through: base).count, 1)
+            band.disconnect()
+            XCTAssertEqual(band.lastHistorySyncAt, initial)
+        }
+        let first = try XCTUnwrap(db.latestSyncCheckpoint())
+        XCTAssertEqual(first.lastToken, "0700000000000000")
+        // A new instance must not use a previous connection's token as trim authority.
+        do {
+            let band = newLink()
+            let initial = band.lastHistorySyncAt
+            band.feedHistoricalInnerForTesting(end)
+            band.feedHistoricalInnerForTesting(end)
+            var changed = end
+            changed[13] ^= 1
+            band.feedHistoricalInnerForTesting(changed)
+            band.disconnect()
+            XCTAssertTrue(trims(band).isEmpty)
+            XCTAssertEqual(band.lastHistorySyncAt, initial)
+        }
+        do {
+            let band = newLink()
+            band.feedHistoricalInnerForTesting(start)
+            band.feedHistoricalInnerForTesting(sample)
+            band.disconnect() // interrupted before END
+            XCTAssertTrue(trims(band).isEmpty)
+        }
+        let replay = newLink()
+        replay.feedHistoricalInnerForTesting(start)
+        replay.feedHistoricalInnerForTesting(sample)
+        replay.feedHistoricalInnerForTesting(end)
+        waitUntilDurable(replay)
+        XCTAssertEqual(trims(replay), [[1] + Array(end[13..<21])])
+        XCTAssertEqual(try db.samples(from: base, through: base).count, 1)
+        let resumed = try XCTUnwrap(db.latestSyncCheckpoint())
+        XCTAssertGreaterThan(resumed.checkpointSequence, first.checkpointSequence)
+        XCTAssertEqual(resumed.lastRecordIndex, 40)
+        XCTAssertEqual(resumed.lastToken, first.lastToken)
+        replay.completeQueuedCommandsForTesting()
+    }
+
+    func testRelaunchDoesNotAckAheadOfPersistedCheckpoint() throws {
+        let db = try HistoryDatabase(url: directory.appendingPathComponent("history.sqlite"))
+        try db.commitSyncCheckpoint(.init(lastToken: "0000000000000000", checkpointSequence: 779,
+            durableRecords: 1, recordEpoch: 1, lastRecordIndex: 40, newestUnix: base,
+            oldestUnix: base, missingPackets: 0, sequenceGaps: 0, incompleteReason: nil, updatedUnix: base))
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("SYNTHETIC-RELAUNCH")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting([BandPacket.metadata, 0, BandPacket.historyStart])
+        band.feedHistoricalInnerForTesting(sequenceFixtureFrame(index: 41, unix: base + 1))
+        band.feedHistoricalInnerForTesting(Array(sequenceFixtureEnd()))
+        let deadline = Date().addingTimeInterval(10)
+        while band.historyDurableRecords != 1 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(band.historyDurableRecords, 1)
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        }.count, 1)
+        let checkpoint = try XCTUnwrap(db.latestSyncCheckpoint())
+        XCTAssertEqual(checkpoint.checkpointSequence, 780)
+        XCTAssertEqual(checkpoint.lastToken, "0700000000000000")
+        XCTAssertEqual(checkpoint.lastRecordIndex, 41)
+        band.completeQueuedCommandsForTesting()
     }
 
     func testDeviceScopedBurstReceiptRequiresFullSQLiteIdentityAndExactMarker() throws {
