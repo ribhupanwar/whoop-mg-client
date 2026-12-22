@@ -9853,6 +9853,15 @@ final class BandLink: NSObject, ObservableObject {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
     }
 
+    #if DEBUG
+    func beginMarkerRetryForTesting(token: [UInt8]) {
+        historySequenceRecoveryToken = token
+        beginAuthenticatedHistoricalDrainForTesting()
+    }
+
+    var markerValidationPendingForTesting: Bool { historyBurstValidationToken != nil }
+    #endif
+
     func feedHistoricalDataChunkForTesting(_ data: Data) {
         handleChunk(data, uuid: BandUUID.data)
     }

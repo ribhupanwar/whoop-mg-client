@@ -715,6 +715,124 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         try exerciseMixedBurst(markerCount: 300)
     }
 
+    func testMixed93FrameBurstThenChangedBareEndPreservesUnverifiedCheckpoint() throws {
+        try exerciseMixedPhaseBurst(.missing)
+    }
+
+    func testMixedPhaseBurstReconcilesOnlyExactDeviceSequenceEvidence() throws {
+        for scenario in [PriorEvidence.exact, .otherDevice, .wrongIndex, .unknownPhase, .differentPayload] {
+            try exerciseMixedPhaseBurst(scenario)
+        }
+    }
+
+    private enum PriorEvidence: String { case missing, exact, otherDevice, wrongIndex, unknownPhase, differentPayload }
+
+    private func exerciseMixedPhaseBurst(_ evidence: PriorEvidence) throws {
+        let device = "SYNTHETIC-MIXED-93"
+        let root = directory.appendingPathComponent(evidence.rawValue)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let db = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        func summary(_ n: Int, phase: UInt16) -> [UInt8] {
+            var frame = sequenceFixtureFrame(index: UInt32(100 + n), unix: base + n)
+            frame[11] = UInt8(truncatingIfNeeded: phase)
+            frame[12] = UInt8(phase >> 8)
+            return frame
+        }
+        if evidence != .missing {
+            let source = evidence == .otherDevice ? "other-device" : device
+            var accounting = HistoryBurstFrameAccounting()
+            accounting.begin()
+            var rows = [V18Sample]()
+            for n in 15..<40 {
+                var frame = summary(n, phase: n == 35 ? 4328 : 4000)
+                if n == 30 && evidence == .wrongIndex { frame[3] = 200 }
+                if n == 30 && evidence == .unknownPhase { frame[11] &+= 1 }
+                XCTAssertTrue(accounting.observe(frame, onDataCharacteristic: true))
+                rows.append(try XCTUnwrap(V18Decoder.decode(frame)))
+            }
+            let transport = accounting.seal()
+            var priorEnd = sequenceFixtureEnd()
+            priorEnd[9] = 25
+            priorEnd[13] = 6
+            let prior = HistoryBurstReceipt(device: source, link: UUID(), capture: "prior.strapcap",
+                end: priorEnd, frameDigests: transport.frameDigests, epoch: 1, gaps: [:], unboundedGaps: false)
+            try db.registerCaptureSource(filename: prior.capture, source: source)
+            let progress = try db.commitReportingProgress(rows, token: "0600000000000000",
+                burst: .init(receipt: prior, currentFrames: transport.v18Frames,
+                    archiveCandidates: [], recoveredMarker: false))
+            XCTAssertTrue(progress.burstCanAcknowledge)
+            if evidence == .differentPayload {
+                var connection: OpaquePointer?
+                XCTAssertEqual(sqlite3_open(root.appendingPathComponent("history.sqlite").path, &connection), SQLITE_OK)
+                defer { sqlite3_close(connection) }
+                let change = "UPDATE history_sample SET payload = (SELECT payload FROM history_sample WHERE unix = \(base + 31)) WHERE unix = \(base + 30)"
+                XCTAssertEqual(sqlite3_exec(connection, change, nil, nil, nil), SQLITE_OK)
+            }
+        }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: root, archiveURL: root.appendingPathComponent("history.json"))
+        band.setPreferredBandIDForTesting(device)
+        let initial = band.lastHistorySyncAt
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        func feed(_ inner: [UInt8]) {
+            band.feedHistoricalDataChunkForTesting(Data(Gen5Frame.build(inner)))
+        }
+        func waitFor(_ ready: () -> Bool) {
+            let deadline = Date().addingTimeInterval(10)
+            while !ready() && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertTrue(ready())
+        }
+        // Relative wire geometry from the MG incident. No personal payloads.
+        feed([BandPacket.metadata, 0, BandPacket.historyStart, 0])
+        for n in 0..<63 {
+            var log = [UInt8](repeating: 0, count: 64)
+            log[0] = BandPacket.consoleLog
+            log[1] = UInt8(n)
+            feed(log)
+        }
+        for n in 0..<15 {
+            var late = Array(summary(n, phase: 4000).prefix(76))
+            late[1] = 26
+            feed(late)
+            feed(summary(40 + n, phase: n == 0 ? 4328 : 4000))
+        }
+        var end = Gen5Frame.padded(Array(sequenceFixtureEnd()))
+        end[9] = 93
+        feed(end)
+        waitFor { band.historyDurableRecords == 15 }
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: device)[26], 15)
+        let original = try XCTUnwrap(db.latestSyncCheckpoint())
+        if evidence != .missing {
+            let trims = band.commandEmissionLogForTesting.filter { $0.opcode == BandCommand.historicalDataResult.rawValue }
+            let clean = evidence == .exact
+            XCTAssertEqual(trims.map(\.body), clean ? [[1] + Array(end[13..<21])] : [], evidence.rawValue)
+            XCTAssertEqual(original.lastToken, clean ? "0700000000000000" : nil)
+            XCTAssertEqual(band.sequenceGapCount, evidence == .otherDevice ? 25 : (clean ? 0 : 1))
+            XCTAssertEqual(original.sequenceGaps, band.sequenceGapCount)
+            band.completeQueuedCommandsForTesting()
+            return
+        }
+        XCTAssertEqual(band.sequenceGapCount, 25)
+        XCTAssertEqual(original.sequenceGaps, 25)
+        XCTAssertNil(original.lastToken)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+
+        // Simulate the confirmed abort boundary without a CoreBluetooth peripheral.
+        band.beginMarkerRetryForTesting(token: Array(end[13..<21]))
+        end[1] &+= 1
+        end[3] &+= 2
+        XCTAssertEqual(Gen5Frame.build(end).count, 36)
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertTrue(band.markerValidationPendingForTesting)
+        waitFor { !band.markerValidationPendingForTesting }
+        XCTAssertEqual(try db.latestSyncCheckpoint(), original)
+        XCTAssertNil(try db.metadata("last_history_chunk"))
+        XCTAssertEqual(try db.samples(from: base, through: base + 54).count, 15)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+        XCTAssertEqual(band.lastHistorySyncAt, initial)
+    }
+
     private func exerciseMixedBurst(markerCount: Int) throws {
         let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
         let channel = "fd4b0005-cce1-4033-93ce-002d5875f58a"
@@ -890,6 +1008,34 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertEqual(checkpoint.lastToken, "0700000000000000")
         XCTAssertEqual(checkpoint.lastRecordIndex, 41)
         band.completeQueuedCommandsForTesting()
+    }
+
+    func testStaleBurstCannotPublishTokenOrSupersedeNewerCheckpoint() throws {
+        let db = try HistoryDatabase(url: directory.appendingPathComponent("checkpoint.sqlite"))
+        let checkpoint = HistoryDatabase.SyncCheckpoint(lastToken: "previous", checkpointSequence: 12,
+            durableRecords: 1, recordEpoch: 1, lastRecordIndex: 40, newestUnix: base,
+            oldestUnix: base, missingPackets: 0, sequenceGaps: 0, incompleteReason: nil, updatedUnix: base)
+        try db.commitSyncCheckpoint(checkpoint)
+        let frame = sequenceFixtureFrame(index: 41, unix: base + 1)
+        let row = try XCTUnwrap(V18Decoder.decode(frame))
+        var accounting = HistoryBurstFrameAccounting()
+        accounting.begin()
+        XCTAssertTrue(accounting.observe(frame, onDataCharacteristic: true))
+        let receipt = HistoryBurstReceipt(device: "device-a", link: UUID(), capture: "stale.strapcap",
+            end: sequenceFixtureEnd(), frameDigests: accounting.seal().frameDigests,
+            epoch: 1, gaps: [:], unboundedGaps: false)
+        try db.registerCaptureSource(filename: receipt.capture, source: receipt.device)
+        for sequence: UInt64 in [11, 12] {
+            var stale = checkpoint
+            stale.checkpointSequence = sequence
+            stale.lastToken = "0700000000000000"
+            XCTAssertThrowsError(try db.commitReportingProgress([row], token: stale.lastToken,
+                checkpoint: stale, burst: .init(receipt: receipt, currentFrames: [Data(frame)],
+                    archiveCandidates: [], recoveredMarker: false)))
+            XCTAssertEqual(try db.latestSyncCheckpoint(), checkpoint)
+            XCTAssertNil(try db.metadata("last_history_chunk"))
+            XCTAssertTrue(try db.samples(from: base, through: base + 1).isEmpty)
+        }
     }
 
     func testDeviceScopedBurstReceiptRequiresFullSQLiteIdentityAndExactMarker() throws {
