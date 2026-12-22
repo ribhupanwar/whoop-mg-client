@@ -13,6 +13,11 @@ final class SleepPhase3ParityTests: XCTestCase {
         let state: Int?
         let rr: [Int]
         let padding: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case seconds, hr, state, rr, padding
+            case motionMg = "motion_mg"
+        }
     }
 
     private struct Scenario: Decodable {
@@ -21,6 +26,12 @@ final class SleepPhase3ParityTests: XCTestCase {
         let expectedCount: Int
         let segments: [Segment]
         let duplicateOffsets: [Int]?
+
+        enum CodingKeys: String, CodingKey {
+            case name, arm, segments
+            case expectedCount = "expected_count"
+            case duplicateOffsets = "duplicate_offsets"
+        }
     }
 
     private struct Snapshot: Decodable {
@@ -118,7 +129,6 @@ final class SleepPhase3ParityTests: XCTestCase {
         XCTAssertEqual(SHA256.hash(data: snapshot).map { String(format: "%02x", $0) }.joined(), digest)
         let decoder = JSONDecoder()
         let input = try decoder.decode(Snapshot.self, from: snapshot)
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
         let expected = try decoder.decode([String: Reference].self, from: reference)
         XCTAssertEqual(input.schema, 1)
         XCTAssertEqual(input.cases.count, 5)
