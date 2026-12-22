@@ -1058,6 +1058,62 @@ final class NativeBandUtilizationTests: XCTestCase {
         band.completeQueuedCommandsForTesting()
     }
 
+    #if DEBUG
+    func testNonemptyHistoryArchiveCompletionDoesNotPublishAfterLinkReset() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkStaleTail-\(UUID())")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletion = defaults.object(forKey: completionKey)
+        let previousIncomplete = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletion, forKey: completionKey)
+            defaults.set(previousIncomplete, forKey: incompleteKey)
+        }
+
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        let initialSync = band.lastHistorySyncAt
+        band.setPreferredBandIDForTesting("SYNTHETIC-STALE-TAIL")
+        var outcomes = [Bool]()
+        var didResetAfterQueue = false
+        band.setBackgroundSyncCompletionForTesting { outcomes.append($0) }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.historyTailArchiveEnqueuedForTesting = { [weak band] in
+            didResetAfterQueue = true
+            band?.disconnect()
+            // Represent newer incomplete evidence, not failure to persist the old rows.
+            defaults.set(true, forKey: incompleteKey)
+        }
+
+        let unix: UInt32 = 1_768_000_000
+        var frame = makeHistoricalFrame(version: 18, length: 112, unix: unix)
+        frame[14] = 65
+        XCTAssertNotNil(V18Decoder.decode(frame))
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        band.feedHistoricalInnerForTesting(frame)
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 1, tokenByte: 0x71))
+        XCTAssertTrue(waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        })
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        // Production ACK was enqueued only after the exact sample was durable.
+        XCTAssertEqual(try db.samples(from: Int(unix), through: Int(unix)).count, 1)
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.completeQueuedCommandsForTesting()
+        XCTAssertTrue(waitUntil { !outcomes.isEmpty })
+        XCTAssertTrue(didResetAfterQueue, "Exercise the delayed nonempty tail callback, not reset during decode")
+        XCTAssertEqual(outcomes, [false])
+        XCTAssertEqual(band.lastHistorySyncAt, initialSync)
+        XCTAssertTrue(defaults.bool(forKey: incompleteKey))
+        // A late callback is not permission to discard stored data.
+        XCTAssertEqual(try db.samples(from: Int(unix), through: Int(unix)).count, 1)
+    }
+    #endif
+
     func testBandLinkSub64FrameRevisionBurstCommitsAtomicallyBeforeAckAndHydratesOnRelaunch() throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevAtomic-\(UUID().uuidString)")
         let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
