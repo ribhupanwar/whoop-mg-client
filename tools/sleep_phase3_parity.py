@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -32,6 +33,14 @@ SNAPSHOT = {
     "version": 18,
     "flags": 128,
     "subsec_q15": 8192,
+    # Each pair differs in exactly one auxiliary field; each case has two
+    # records at a single second, so it cannot grow into a real sleep window.
+    "selector_probes": [
+        dict(name="off_skin_control", hr=0, second_skin_deci_c=None, second_oxygen=None, swift=1),
+        dict(name="off_skin_temperature", hr=0, second_skin_deci_c=320, second_oxygen=None, swift=2),
+        dict(name="worn_control", hr=56, second_skin_deci_c=None, second_oxygen=None, swift=1),
+        dict(name="worn_eligible_oxygen", hr=56, second_skin_deci_c=None, second_oxygen=97, swift=2),
+    ],
     "cases": [
         dict(name="still_active", arm="exact", expected_count=0,
              segments=[ACTIVE, ACTIVE, WAKE]),
@@ -42,6 +51,9 @@ SNAPSHOT = {
         dict(name="gap_and_missing_motion", arm="observe", expected_count=1,
              segments=[ACTIVE, QUIET, segment(120, None, None, None),
                        segment(300, 56, None, 2, [1062], padding=False), QUIET, WAKE]),
+        dict(name="quiet_awake_lead_then_still", arm="observe", expected_count=1,
+             segments=[ACTIVE, segment(150, 72, 30, 0), segment(750, 72, 8, 0),
+                       segment(600, 59, 6, 1), QUIET, QUIET, WAKE]),
         dict(name="sparse_duplicate_clocks", arm="observe", expected_count=1,
              duplicate_offsets=[901, 6042],
              segments=[ACTIVE, QUIET, QUIET, WAKE]),
@@ -76,6 +88,7 @@ FIELDS = ("rows", "versions", "flags", "recordIndices", "seconds", "q15",
 
 def observations(rows):
     output = dict.fromkeys(FIELDS, 0)
+    ordered_hash = sha256()
     for r in rows:
         h = r.header
         values = (1, h.version, h.flags, h.record_index, h.unix, h.subsec_q15, r.heart_rate,
@@ -86,7 +99,36 @@ def observations(rows):
                   int(not r.rr_padding_valid), int(r.wearing))
         for k, value in zip(FIELDS, values, strict=True):
             output[k] += value
-    return output
+        # A fixed signed 64-bit little-endian encoding makes this an ordered,
+        # per-input receipt, not merely a total that can conceal row swaps.
+        detailed = values + (r.gravity_g is not None, r.skin_temp_c is not None,
+                             r.sleep_state is not None, *r.rr_intervals_ms)
+        ordered_hash.update(struct.pack("<" + "q" * len(detailed), *detailed))
+    return dict(totals=output, ordered_sha256=ordered_hash.hexdigest())
+
+
+def selector_reference(snapshot):
+    reference = {}
+    for probe in snapshot["selector_probes"]:
+        rows = [
+            V18Sample(RecordHeader(snapshot["version"], snapshot["flags"], index,
+                                  snapshot["start_unix"], snapshot["subsec_q15"]),
+                      heart_rate=probe["hr"],
+                      skin_temp_c=probe["second_skin_deci_c"] / 10
+                      if index == 2 and probe["second_skin_deci_c"] is not None else None,
+                      spo2_candidate_pct=probe["second_oxygen"] if index == 2 else None,
+                      spo2_candidate_status="pct" if index == 2 and probe["second_oxygen"] else None)
+            for index in (1, 2)
+        ]
+        selected = _canonical_sleep_rows(rows)
+        if len(selected) != 1 or selected[0].header.record_index != 1:
+            raise ValueError(f"Python selector changed: {probe['name']}")
+        # Canonical selector is the first differing checkpoint on the two
+        # positive cases. Still run real Python detector (must never invent a window).
+        if detect_sleep(rows):
+            raise ValueError(f"One-second fixture incorrectly detected sleep: {probe['name']}")
+        reference[probe["name"]] = selected[0].header.record_index
+    return reference
 
 
 def oracle(snapshot):
@@ -94,7 +136,9 @@ def oracle(snapshot):
     for case in snapshot["cases"]:
         rows = list(records(snapshot, case))
         canonical = _canonical_sleep_rows(rows)
-        windows = detect_sleep(rows, tz_offset=timedelta(seconds=snapshot["timezone_offset_seconds"]))
+        trace = []
+        windows = detect_sleep(rows, trace_sink=trace.append,
+                               tz_offset=timedelta(seconds=snapshot["timezone_offset_seconds"]))
         if case["arm"] == "exact" and len(windows) != case["expected_count"]:
             raise ValueError(f"Python {case['name']} changed expected session count")
         if case["arm"] == "observe" and not windows:
@@ -111,6 +155,7 @@ def oracle(snapshot):
                                epochs=staged.epochs)
         reference[case["name"]] = {
             "fixedStage": fixed_stage,
+            "trace": [f"{event.get('gate', '?')}:{event.get('verdict', '?')}" for event in trace[:100]],
             "input": observations(rows),
             "canonical": observations(canonical),
             "windows": [
@@ -131,7 +176,7 @@ def main():
     parser.add_argument("--xctest", type=Path, help="Create a new Swift XCTest source")
     args = parser.parse_args()
     snapshot = compact(SNAPSHOT)
-    reference = compact(oracle(SNAPSHOT))
+    reference = compact(dict(windows=oracle(SNAPSHOT), selectors=selector_reference(SNAPSHOT)))
     identity = sha256(snapshot.encode("ascii")).hexdigest()
     if args.xctest:
         template = Path(__file__).with_suffix(".swift").read_text(encoding="utf-8")

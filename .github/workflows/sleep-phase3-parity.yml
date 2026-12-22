@@ -11,6 +11,7 @@ on:
       - "ios/Strap/Band/HistoricalCaptureRecovery.swift"
       - "whoop/health.py"
       - "whoop/records.py"
+      - "whoop/sleep_stage.py"
 
 permissions:
   contents: read
@@ -56,7 +57,8 @@ jobs:
             -parallel-testing-enabled NO \
             -only-testing:StrapTests/SleepPhase3ParityTests CODE_SIGNING_ALLOWED=NO test \
             2>&1 | tee "$RUNNER_TEMP/synthetic-xctest.log"
-          test "$(grep -c 'SLEEP_PHASE3_PARITY ' "$RUNNER_TEMP/synthetic-xctest.log")" -eq 5
+          test "$(grep -c 'SLEEP_PHASE3_PARITY ' "$RUNNER_TEMP/synthetic-xctest.log")" -eq 6
+          test "$(grep -c 'SLEEP_PHASE4_SELECTOR ' "$RUNNER_TEMP/synthetic-xctest.log")" -eq 4
           test "$(grep -c 'SLEEP_PHASE3_STAGE_OBSERVE ' "$RUNNER_TEMP/synthetic-xctest.log")" -eq 1
       - uses: actions/upload-artifact@v4
         if: always()
