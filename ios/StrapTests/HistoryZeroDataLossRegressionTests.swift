@@ -715,6 +715,60 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         try exerciseMixedBurst(markerCount: 300)
     }
 
+    #if DEBUG
+    func testAcceptedHistoryWithOnlyType40TrafficStillTimesOutWithoutTrim() throws {
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory, archiveURL: archiveURL)
+        let db = try HistoryDatabase(url: directory.appendingPathComponent("history.sqlite"))
+        band.setPreferredBandIDForTesting("SYNTHETIC-LIVE-ONLY")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.armWrittenHistoryRequestForTesting(sequence: 42, pages: 827)
+        let initial = band.lastHistorySyncAt
+        let request = BandCommand.sendHistoricalData.rawValue
+        band.feedHistoryCommandReplyForTesting([0x24, 0, request, 41, 1, 0, 0, 0])
+        XCTAssertNil(band.historyRequestStateForTesting.accepted)
+        band.feedHistoryCommandReplyForTesting([0x24, 1, request, 42, 1, 0, 0, 0])
+        let before = band.historyRequestStateForTesting
+        let accepted = try XCTUnwrap(before.accepted)
+        let written = try XCTUnwrap(before.written)
+        for second in 0..<26 {
+            var live = [UInt8](repeating: 0, count: 20)
+            live[0] = 0x28
+            live[1] = 2
+            for byte in 0..<4 {
+                live[2 + byte] = UInt8(truncatingIfNeeded: (base + second) >> (byte * 8))
+            }
+            live[8] = 75
+            live[9] = 1
+            live[10] = 0x20
+            live[11] = 0x03
+            live[18] = 1
+            band.feedHistoricalDataChunkForTesting(Data(Gen5Frame.build(live)))
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while band.type40HRPackets < 26 && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        let after = band.historyRequestStateForTesting
+        XCTAssertEqual(band.type40HRPackets, 26)
+        XCTAssertEqual(after.bytesAfterAcceptance, 832)
+        XCTAssertEqual(after.evidence.typeCounts, [0x28: 26])
+        XCTAssertEqual(after.records, 0)
+        XCTAssertEqual(after.lastFrame, before.lastFrame)
+        XCTAssertEqual(after.accepted, accepted)
+        XCTAssertEqual(after.written, written)
+        XCTAssertEqual(HistorySyncPolicy.initialDrainTimeout(
+            now: accepted.addingTimeInterval(26), startedAt: written, queuedAt: written,
+            writtenAt: after.written, firstFrameSeconds: BandLink.drainEmptySeconds,
+            acceptedAt: after.accepted), .firstFrame)
+        XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(
+            historicalFrames: after.records, reportedPages: after.pages,
+            recoveringSilentOffload: false), .backlogWithoutRecords)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+        XCTAssertEqual(band.lastHistorySyncAt, initial)
+        XCTAssertEqual(band.historyDurableRecords, 0)
+        XCTAssertNil(try db.latestSyncCheckpoint())
+        XCTAssertNil(try db.metadata("last_history_chunk"))
+    }
     func testMixed93FrameBurstThenChangedBareEndPreservesUnverifiedCheckpoint() throws {
         try exerciseMixedPhaseBurst(.missing)
     }
@@ -842,6 +896,8 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
         XCTAssertEqual(band.lastHistorySyncAt, initial)
     }
+
+    #endif
 
     private func exerciseMixedBurst(markerCount: Int) throws {
         let start: [UInt8] = [BandPacket.metadata, 0, BandPacket.historyStart]
