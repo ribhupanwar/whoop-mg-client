@@ -13,6 +13,11 @@ final class SleepPhase3ParityTests: XCTestCase {
         let state: Int?
         let rr: [Int]
         let padding: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case seconds, hr, state, rr, padding
+            case motionMg = "motion_mg"
+        }
     }
 
     private struct Scenario: Decodable {
@@ -21,6 +26,12 @@ final class SleepPhase3ParityTests: XCTestCase {
         let expectedCount: Int
         let segments: [Segment]
         let duplicateOffsets: [Int]?
+
+        enum CodingKeys: String, CodingKey {
+            case name, arm, segments
+            case expectedCount = "expected_count"
+            case duplicateOffsets = "duplicate_offsets"
+        }
     }
 
     private struct SelectorProbe: Decodable {
