@@ -2033,6 +2033,9 @@ final class BandLink: NSObject, ObservableObject {
     private var historyTestPeer: String?
     #if DEBUG
     var historyTailArchiveEnqueuedForTesting: (() -> Void)?
+    // An admission-only probe for simulator tests with no CoreBluetooth peer.
+    // It must return before any physical command or history state mutation.
+    var historyStartAdmissionProbeForTesting: ((Bool) -> Void)?
     #endif
     private var historyBurstValidationToken: [UInt8]?
     private var historyRecoveredMarker = false
@@ -6169,11 +6172,19 @@ final class BandLink: NSObject, ObservableObject {
         completeClockPreflightIfReady()
     }
 
+    private var probingHistoryStart: Bool {
+        #if DEBUG
+        return historyStartAdmissionProbeForTesting != nil
+        #else
+        return false
+        #endif
+    }
+
     /// Pull stored history again on an already-authenticated link. Used for a
     /// second read while the strap stays connected.
     func readHistory() {
         guard firmwareBLELease == nil else { return }
-        guard peripheral?.state == .connected, commandCharacteristic != nil else {
+        guard probingHistoryStart || (peripheral?.state == .connected && commandCharacteristic != nil) else {
             connect(sex: sex, maxHR: maxHR, needHours: needHours)
             return
         }
@@ -6309,7 +6320,16 @@ final class BandLink: NSObject, ObservableObject {
         guard firmwareBLELease == nil else { return }
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
               !historySequenceRetryParked, historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
-              let peripheral, peripheral.state == .connected else { return }
+              probingHistoryStart || peripheral?.state == .connected else { return }
+        // Wear/contact validity gates live physiological samples, not access
+        // to already-stored history. Off-wrist alone is not a transfer failure.
+        #if DEBUG
+        if let probe = historyStartAdmissionProbeForTesting {
+            probe(continuing)
+            return
+        }
+        #endif
+        guard let peripheral, peripheral.state == .connected else { return }
         #if canImport(UIKit)
         if !BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
             isForeground: historyForegroundActive,
@@ -9887,6 +9907,11 @@ final class BandLink: NSObject, ObservableObject {
 
     #if DEBUG
     var historyChunkPersistencePendingForTesting: Bool { pendingHistoryFlushes > 0 }
+
+    func requestHistoryStartAdmissionForTesting(continuing: Bool) {
+        precondition(historyStartAdmissionProbeForTesting != nil)
+        startDraining(continuing: continuing)
+    }
 
     func prepareParkedHistoryRetryForTesting(device: String, token: [UInt8]) -> UUID {
         setPreferredBandIDForTesting(device)

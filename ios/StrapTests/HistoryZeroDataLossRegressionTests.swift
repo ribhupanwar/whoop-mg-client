@@ -58,6 +58,54 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         )
     }
 
+    #if DEBUG
+    // Exercises the actual entry points through the shared startDraining
+    // admission guards. Only the simulated transport boundary is bypassed;
+    // no radio commands, clock preflight, archive writes or trim are simulated.
+    func testExplicitOffWristDoesNotBlockHistoryStartAdmission() throws {
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory, archiveURL: archiveURL)
+        band.setAuthenticatedForTesting(true)
+        var admitted: [Bool] = []
+        band.historyStartAdmissionProbeForTesting = { admitted.append($0) }
+        defer { band.historyStartAdmissionProbeForTesting = nil }
+
+        func event(_ opcode: UInt8) throws -> BandHardwareEventPacket {
+            try XCTUnwrap(BandHardwareEventPacket.decode(
+                [0x30, 1, opcode, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        }
+
+        band.handleHardwareEventPacket(try event(0x09), innerType: 0x30)
+        XCTAssertEqual(band.wristState, .onWrist)
+        band.handleHardwareEventPacket(try event(0x0A), innerType: 0x30)
+        XCTAssertEqual(band.wristState, .offWrist)
+        XCTAssertFalse(band.acceptsUnconfirmedWearHR)
+        XCTAssertNil(band.liveHeartRate)
+        band.clearCommandEmissionLogForTesting()
+
+        band.readHistory()
+        band.requestUrgentSync(reason: .pullToRefresh)
+        band.retryHistorySync()
+        band.requestHistoryStartAdmissionForTesting(continuing: false)
+        band.requestHistoryStartAdmissionForTesting(continuing: true)
+        XCTAssertEqual(admitted, [false, false, false, false, true])
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+
+        // Wrist-on must not be needed to regain admission, nor change its result.
+        band.handleHardwareEventPacket(try event(0x09), innerType: 0x30)
+        XCTAssertEqual(band.wristState, .onWrist)
+        band.readHistory()
+        XCTAssertEqual(admitted, [false, false, false, false, true, false])
+
+        // A real prerequisite is still enforced; the probe cannot make an
+        // unauthenticated link eligible for historical data.
+        band.setAuthenticatedForTesting(false)
+        band.requestHistoryStartAdmissionForTesting(continuing: true)
+        XCTAssertEqual(admitted.count, 6)
+    }
+    #endif
+
     // MARK: - 1. Actual Writer Connection Durability + Safe Corrupt Store Recovery
 
     func testActualWriterConnectionPreservesFullSynchronousAndWalMode() throws {
@@ -958,6 +1006,61 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertTrue(try db.samples(from: base, through: base + 2).isEmpty)
         XCTAssertNil(try db.metadata("last_history_chunk"))
         XCTAssertNil(try db.pendingBurstReceipt(device: receipt.device, link: receipt.link, end: receipt.end))
+    }
+
+    func testLateCheckpointWriteFailureKeepsPriorDurableBatchAcrossReopen() throws {
+        let url = directory.appendingPathComponent("checkpoint-rollback.sqlite")
+        let first = sample(unix: base, index: 1)
+        let second = sample(unix: base + 1, index: 2)
+        let previous = HistoryDatabase.SyncCheckpoint(
+            lastToken: "prior", checkpointSequence: 1, durableRecords: 1, recordEpoch: 1,
+            lastRecordIndex: 1, newestUnix: base, oldestUnix: base,
+            missingPackets: 0, sequenceGaps: 0, incompleteReason: nil, updatedUnix: base)
+        var next = previous
+        next.lastToken = "next"
+        next.checkpointSequence = 2
+        next.durableRecords = 2
+        next.lastRecordIndex = 2
+        next.newestUnix = base + 1
+        next.updatedUnix = base + 1
+
+        do {
+            let db = try HistoryDatabase(url: url)
+            XCTAssertEqual(try db.verifyWriterDurability().journalMode, "wal")
+            XCTAssertEqual(try db.commitReportingProgress([first], token: "prior", checkpoint: previous).changed, 1)
+            var connection: OpaquePointer?
+            let sqliteOpen = sqlite3_open(url.path, &connection)
+            defer { sqlite3_close(connection) }
+            guard sqliteOpen == SQLITE_OK, let connection else {
+                return XCTFail("Could not open independently controlled SQLite connection")
+            }
+            let trigger = """
+                CREATE TRIGGER fail_checkpoint_update BEFORE UPDATE ON history_sync_checkpoint
+                BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint update failure'); END
+                """
+            guard sqlite3_exec(connection, trigger, nil, nil, nil) == SQLITE_OK else {
+                return XCTFail("Could not install checkpoint write failure trigger")
+            }
+            // Production order stages the historical row and token before the checkpoint.
+            XCTAssertThrowsError(try db.commitReportingProgress([second], token: "next", checkpoint: next)) {
+                XCTAssertTrue(String(describing: $0).contains("synthetic checkpoint update failure"), "\($0)")
+            }
+            XCTAssertEqual(sqlite3_exec(connection, "DROP TRIGGER fail_checkpoint_update", nil, nil, nil), SQLITE_OK)
+        }
+
+        // A new database instance sees exactly the last committed batch, not a fresh replay.
+        let reopened = try HistoryDatabase(url: url)
+        XCTAssertEqual(try reopened.samples(from: base, through: base + 1).map(\.unix), [base])
+        XCTAssertEqual(try reopened.metadata("last_history_chunk"), "prior")
+        XCTAssertEqual(try reopened.latestSyncCheckpoint()?.checkpointSequence, 1)
+
+        // Replay the attempted row, then an overlapping retransmission; exactly one insert.
+        XCTAssertEqual(try reopened.commitReportingProgress([second], token: "next", checkpoint: next).changed, 1)
+        XCTAssertEqual(try reopened.commitReportingProgress([first, second], token: "next", checkpoint: next).changed, 0)
+        XCTAssertEqual(try reopened.samples(from: base, through: base + 1).map(\.unix), [base, base + 1])
+        XCTAssertEqual(try reopened.metadata("last_history_chunk"), "next")
+        XCTAssertEqual(try reopened.latestSyncCheckpoint()?.checkpointSequence, 2)
+        XCTAssertEqual(try reopened.latestSyncCheckpoint()?.durableRecords, 2)
     }
 
     func testCanonicalDigestPrecisionAndResolvedSequenceGapAndFailedAckRetry() {
