@@ -1352,6 +1352,13 @@ struct DiagnosticsSupportView: View {
                         ShareLink("Share Pipeline Diagnostics JSON", item: pipelineDiagnosticsURL)
                     }
 
+                    if let capture = store.band.failedHistoryCaptureShareURL {
+                        ShareLink("Share Failed History Capture", item: capture)
+                        Text("This file contains sensor data. Share only with someone you trust.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+
                     if let rawPath = store.band.lastRawCapturePath ?? store.band.lastCapturePath,
                        FileManager.default.fileExists(atPath: rawPath) {
                         ShareLink("Share Latest Raw Capture JSONL", item: URL(fileURLWithPath: rawPath))

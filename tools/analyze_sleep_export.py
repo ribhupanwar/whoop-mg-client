@@ -171,6 +171,53 @@ def audit(rows, start, end, timezone='Asia/Kolkata'):
             'hr_quality_flags_opaque': dict(collections.Counter(row['hr_quality_flags'] for row in selected))}
 
 
+def aggregate_stage_bounds(totals, start, end, overlap_start, overlap_end, tolerance=0):
+    """Feasible marginal stage durations from aggregates, not inferred epochs.
+
+    Bounds for each stage are conditional on the other stages filling the
+    reference window. Bounds for different stages need not be attainable
+    simultaneously. 'restorative' is bounded as a group, not by summing bounds.
+    """
+    stages = ("wake", "light", "deep", "rem")
+    if type(totals) is not dict or set(totals) != set(stages):
+        raise ValueError("reference stage totals must contain wake, light, deep and rem")
+    if type(tolerance) is not int or not 0 <= tolerance <= 60:
+        raise ValueError("reference stage tolerance must be an integer from 0 to 60 seconds")
+    duration = end - start
+    if duration <= 0 or not start <= overlap_start <= overlap_end <= end:
+        raise ValueError("invalid reference and common window")
+    if any(type(totals[k]) is not int or not 0 <= totals[k] <= duration + tolerance for k in stages):
+        raise ValueError("reference stage totals must be nonnegative integer seconds")
+    lower = {k: max(0, totals[k] - tolerance) for k in stages}
+    upper = {k: min(duration, totals[k] + tolerance) for k in stages}
+    if not sum(lower.values()) <= duration <= sum(upper.values()):
+        raise ValueError("reference stage totals cannot fill the reference window")
+    shared = overlap_end - overlap_start
+    outside = duration - shared
+
+    def bound(group):
+        other = set(stages) - set(group)
+        full_min = max(sum(lower[k] for k in group), duration - sum(upper[k] for k in other))
+        full_max = min(sum(upper[k] for k in group), duration - sum(lower[k] for k in other))
+        return {
+            'common_min_seconds': max(0, full_min - outside),
+            'common_max_seconds': min(shared, full_max),
+            'outside_min_seconds': max(0, full_min - shared),
+            'outside_max_seconds': min(outside, full_max),
+        }
+
+    return {
+        "method": "aggregate marginal bounds only; positions and epoch agreement unknown",
+        "reference_seconds": duration,
+        "common_seconds": shared,
+        "outside_common_seconds": outside,
+        "per_stage_absolute_tolerance_seconds": tolerance,
+        "stage_bounds": {k: bound((k,)) for k in stages} | {"restorative": bound(("deep", "rem"))},
+    }
+
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('csv')
@@ -179,9 +226,17 @@ def main():
     parser.add_argument('--reference-end', type=instant)
     parser.add_argument('--allow-context', action='store_true',
                         help='Accept unstaged observations outside the saved window; canonical metrics remain clipped')
+    parser.add_argument('--reference-stage-totals', type=Path,
+                        help='Optional JSON object of wake/light/deep/rem totals in integer seconds')
+    parser.add_argument('--reference-stage-tolerance-seconds', type=int, default=0,
+                        help='Absolute rounding tolerance per reported reference stage')
     args = parser.parse_args()
     if (args.reference_start is None) != (args.reference_end is None):
         parser.error('Supply both reference bounds with explicit timezone offsets')
+    if args.reference_stage_totals is not None and args.reference_start is None:
+        parser.error('Reference stage totals require both reference bounds')
+    if args.reference_stage_tolerance_seconds and args.reference_stage_totals is None:
+        parser.error('Reference stage tolerance requires a totals file')
     rows, start, end, version, digest = load(args.csv, allow_context=args.allow_context)
     report = {'source_sha256': digest, 'algorithm_version': version,
               'exported_window': audit(rows, start, end, args.timezone)}
@@ -196,6 +251,28 @@ def main():
         report['reference_window_available_data_only'] = audit(rows, args.reference_start, args.reference_end, args.timezone)
         lo, hi = max(start, args.reference_start), min(end, args.reference_end)
         report['intersection'] = audit(rows, lo, hi, args.timezone) if lo < hi else None
+        if args.reference_stage_totals is not None:
+            try:
+                with args.reference_stage_totals.open('rb') as handle:
+                    raw = handle.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError('reference stage totals file is too large')
+                def unique_fields(pairs):
+                    fields = {}
+                    for name, value in pairs:
+                        if name in fields:
+                            raise ValueError('duplicate reference stage total')
+                        fields[name] = value
+                    return fields
+                totals = json.loads(raw, object_pairs_hook=unique_fields)
+                # Empty intersections still have well-defined aggregate bounds.
+                common_start = min(lo, args.reference_end)
+                common_end = max(common_start, hi)
+                report['reference_stage_aggregate_bounds'] = aggregate_stage_bounds(
+                    totals, args.reference_start, args.reference_end, common_start, common_end,
+                    args.reference_stage_tolerance_seconds)
+            except (OSError, ValueError, RecursionError) as exc:
+                parser.error(str(exc))
     print(json.dumps(report, indent=2, allow_nan=False))
 
 
