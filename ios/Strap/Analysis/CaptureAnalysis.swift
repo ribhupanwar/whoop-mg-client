@@ -683,7 +683,8 @@ enum DailyAnalysis {
             if let maxHR, let strainResting, maxHR > strainResting {
                 strain = WhoopDerivedStrain.score(awakeDaySamples, restingHR: strainResting, maxHR: maxHR)
             }
-            let steps = StepCounter.total(daySamples)
+            let stepSummary = StepCounter.summarize(daySamples)
+            let steps = stepSummary.steps
             result.append(
                 DayMetrics(
                     dateKey: key,
@@ -711,7 +712,10 @@ enum DailyAnalysis {
                     oxygenCandidatePct: oxygenCandidate,
                     oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                     zoneCoverageStartUnix: zoneSeconds == nil ? nil : zoneSamples.first?.unix,
-                    zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 }
+                    zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 },
+                    stepValidSeconds: steps == nil ? nil : stepSummary.validSeconds,
+                    stepMaxGapSeconds: steps == nil ? nil : stepSummary.maxGapSeconds,
+                    stepCoverageSource: steps == nil ? nil : stepSummary.source
                 )
             )
             mark("daily metrics; saving checkpoint")
@@ -907,7 +911,16 @@ enum DailyAnalysis {
                     : (useFreshZones ? fresh.zoneCoverageStartUnix : previous.zoneCoverageStartUnix),
                 zoneCoverageEndUnix: canonicalStrainIsAuthoritative
                     ? (fresh.zoneCoverageEndUnix ?? previous.zoneCoverageEndUnix)
-                    : (useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix)
+                    : (useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix),
+                stepValidSeconds: (fresh.stepValidSeconds ?? -1) >= (previous.stepValidSeconds ?? -1)
+                    ? (fresh.stepValidSeconds ?? previous.stepValidSeconds)
+                    : previous.stepValidSeconds,
+                stepMaxGapSeconds: (fresh.stepValidSeconds ?? -1) >= (previous.stepValidSeconds ?? -1)
+                    ? (fresh.stepMaxGapSeconds ?? previous.stepMaxGapSeconds)
+                    : previous.stepMaxGapSeconds,
+                stepCoverageSource: (fresh.stepValidSeconds ?? -1) >= (previous.stepValidSeconds ?? -1)
+                    ? (fresh.stepCoverageSource ?? previous.stepCoverageSource)
+                    : previous.stepCoverageSource
             )
         merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
         return merged

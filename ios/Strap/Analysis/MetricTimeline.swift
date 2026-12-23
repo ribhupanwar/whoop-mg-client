@@ -208,13 +208,11 @@ enum MetricTimeline {
                     day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
                 } : nil
             }
-            // zoneCoverageStartUnix / zoneCoverageEndUnix reflect only the first and
-            // last awake HR sample timestamps (NOT gap-free step wear duration), so do
-            // not infer `.complete` or `.partial` step coverage from their elapsed span.
-            // Keep `.unknown` until dense step-sensor coverage seconds are persisted.
+            // Use evidence-backed step-sensor coverage (actual valid on-wrist
+            // non-conflicting counter seconds + max internal gap), NEVER HR endpoint span.
             let resolvedSteps = AppleHealthStepHistory.resolveEffectiveSteps(
                 bandSteps: day?.steps,
-                bandCoverage: .unknown,
+                bandCoverage: day?.stepCoverageClassification ?? .unknown,
                 appleHealthBackfill: backfilledStepsByDay[key]
             )
             let effectiveBackfill = resolvedSteps.provenance.hasPrefix("apple_health")
