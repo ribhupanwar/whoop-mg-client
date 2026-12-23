@@ -26,8 +26,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      # The protocol tests need no Bluetooth radio and no third-party packages,
-      # so they run on any CI runner. BLE behaviour is validated locally instead.
+      # No Bluetooth radio or numerical packages are required. Python's
+      # first-party IANA data fallback is needed for named zones on Windows.
+      - name: Install pinned time-zone data
+        run: python -m pip install --only-binary=:all: -r requirements-timezone.txt
       - run: python -m unittest discover -s tests -t . -v
   
   activity-research-tests:
