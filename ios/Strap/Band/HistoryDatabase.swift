@@ -466,21 +466,34 @@ final class HistoryDatabase {
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
-            if let unix = window.expectedArchiveUnix, window.contains(unix) {
+            if let unix = window.expectedArchiveUnix ?? window.mixedRevisionEvidenceUnix,
+               window.contains(unix) {
                 guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
                 sqlite3_bind_int64(lookup, 2, Int64(index))
                 sqlite3_bind_int64(lookup, 3, Int64(unix))
+                var storedIdentities = 0
                 while true {
                     let status = sqlite3_step(lookup)
                     if status == SQLITE_DONE { break }
                     guard status == SQLITE_ROW else { throw failure() }
+                    storedIdentities += 1
                     let payload = try blob(lookup, column: 0)
-                    if let sample = try matchingStoredSample(payload),
-                       window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
+                    // The primary key alone is insufficient. Re-decode the raw
+                    // evidence and compare the entire sample with history_sample.
+                    guard let sample = try matchingStoredSample(payload),
+                          sample.header.recordIndex == index, sample.unix == unix else { continue }
+                    let phase = sample.header.subsecQ15
+                    if window.matchesArchive(unix: unix, subsecQ15: phase)
+                        || (window.mixedRevisionEvidenceUnix == unix
+                            && (phase == window.lowerSubsecQ15 || phase == window.upperSubsecQ15)) {
                         matches[index, default: []].insert(payload)
                     }
                 }
                 reset(lookup)
+                if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 {
+                    matches[index] = nil
+                    continue
+                }
             } else if window.expectedArchiveUnix == nil,
                       window.expectedArchiveSubsecQ15 == nil,
                       window.lowerSubsecQ15 != nil,

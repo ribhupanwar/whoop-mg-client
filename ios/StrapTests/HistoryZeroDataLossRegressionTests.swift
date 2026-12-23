@@ -1031,6 +1031,45 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             )
             XCTAssertFalse(missingRes.burstCanAcknowledge)
         }
+
+        // 5. Mixed R26->R18 gap (PR #693 mixedRevisionEvidenceUnix) reconciles uniquely
+        //    and fails closed if two evidence rows share the target unix second.
+        do {
+            let url = directory.appendingPathComponent("mixed-phase.sqlite")
+            let p1 = Data(frame(index: 55, unix: base + 1, subsecQ15: 4_259, heartRate: 64))
+            let p2 = Data(frame(index: 55, unix: base + 1, subsecQ15: 4_587, heartRate: 65))
+            let s1 = try XCTUnwrap(V18Decoder.decode(Array(p1)))
+            let mixedWindow = HistorySequenceWindow(
+                lowerUnix: base, upperUnix: base + 2,
+                expectedArchiveUnix: nil, expectedArchiveSubsecQ15: nil,
+                lowerSubsecQ15: 4_259, upperSubsecQ15: 4_587,
+                mixedRevisionEvidenceUnix: base + 1
+            )
+            let db = try HistoryDatabase(url: url)
+            try db.registerCaptureSource(filename: "mixed.strapcap", source: "band-a")
+            _ = try db.commitReportingProgress([s1], token: nil)
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 55, unix: base + 1, payload: p1)
+            let mixedReceipt = HistoryBurstReceipt(
+                device: "band-a", link: UUID(), capture: "mixed.strapcap", end: end,
+                frameDigests: [Data(repeating: 6, count: 32)], epoch: 1,
+                gaps: [55: mixedWindow], unboundedGaps: false
+            )
+            let okRes = try db.commitReportingProgress(
+                [], token: token,
+                burst: .init(receipt: mixedReceipt, currentFrames: [], archiveCandidates: [], recoveredMarker: false)
+            )
+            XCTAssertTrue(okRes.burstCanAcknowledge)
+            XCTAssertEqual(okRes.reconciledSequenceIndices, [55])
+
+            // Adding a second evidence row at base+1 forces storedIdentities == 2 -> fails closed.
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 55, unix: base + 1, payload: p2)
+            let conflictRes = try db.commitReportingProgress(
+                [], token: token,
+                burst: .init(receipt: mixedReceipt, currentFrames: [p1], archiveCandidates: [p1], recoveredMarker: false)
+            )
+            XCTAssertFalse(conflictRes.burstCanAcknowledge)
+            XCTAssertTrue(conflictRes.reconciledSequenceIndices.isEmpty)
+        }
     }
 
     #if DEBUG

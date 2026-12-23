@@ -190,6 +190,34 @@ class TestReV4HardenedBoundedLookup(unittest.TestCase):
         self.assertEqual(cur.rowcount, 0)
         self.assertEqual(conn.execute("SELECT token FROM cp WHERE id = 1").fetchone()[0], "tok-5")
 
+        # Mirror PR #693 mixedRevisionEvidenceUnix lookup: unique passes, 2 rows fail closed
+        def mixed_lookup(c: sqlite3.Connection, device: str, seq: int, target_u: int, lo_s: int, hi_s: int, stored: dict[int, bytes]) -> bytes | None:
+            rows = c.execute(
+                "SELECT inner FROM history_sequence_evidence WHERE device = ? AND sequence = ? AND unix = ?",
+                (device, seq, target_u),
+            ).fetchall()
+            identities = 0
+            found: set[bytes] = set()
+            for (payload,) in rows:
+                identities += 1
+                if len(payload) == 112 and payload[0] == 0x2F and payload[1] == 18:
+                    r_seq = struct.unpack_from("<I", payload, 3)[0]
+                    r_u = struct.unpack_from("<I", payload, 7)[0]
+                    r_s = struct.unpack_from("<H", payload, 11)[0]
+                    if r_seq == seq and r_u == target_u and r_s in (lo_s, hi_s) and stored.get(r_u) == payload:
+                        found.add(payload)
+            if identities != 1:
+                return None
+            return next(iter(found)) if len(found) == 1 else None
+
+        cm = self._new_db()
+        mp1 = _make_v18_blob(300, 1797917321, 4259, hr=64)
+        mp2 = _make_v18_blob(300, 1797917321, 4587, hr=65)
+        cm.execute("INSERT INTO history_sequence_evidence VALUES (?, ?, ?, ?)", ("band-a", 300, 1797917321, mp1))
+        self.assertEqual(mixed_lookup(cm, "band-a", 300, 1797917321, 4259, 4587, {1797917321: mp1}), mp1)
+        cm.execute("INSERT INTO history_sequence_evidence VALUES (?, ?, ?, ?)", ("band-a", 300, 1797917321, mp2))
+        self.assertIsNone(mixed_lookup(cm, "band-a", 300, 1797917321, 4259, 4587, {1797917321: mp1}))
+
 
 class TestReV4R26MorphologyV2AndFirmwareContracts(unittest.TestCase):
     def test_amp_and_span_cv_reject_erratic_amplitude_beats(self) -> None:

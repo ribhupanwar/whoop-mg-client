@@ -10,9 +10,9 @@ Scope: Deduplicated strictly against PRs `#693`–`#723` (no re-claimed RR units
 | PR | `HistoryDatabase.swift` region | Status |
 |---|---|---|
 | `#718` (`bd26b3e3`) | line `1607` (`poolBatchSize = 256` autorelease batching) | Completely disjoint from `commitBurst` |
-| `#693` (`3b726468`) | `mixedRevisionEvidenceUnix` (future `R26→R18` bursts) + `writeSyncCheckpoint(requireAdvance:)` + `sqlite3_changes(db) != 1` | **`requireAdvance` + `sqlite3_changes(db) != 1` consolidated here**; keep PR #693's `HistoryTransferEngine.swift` `mixedRevisionEvidenceUnix` when merging |
+| `#693` (`48e39c53`) | `mixedRevisionEvidenceUnix` (future `R26→R18` bursts) + `writeSyncCheckpoint(requireAdvance:)` + `sqlite3_changes(db) != 1` (also picked up `#722`'s first `boundedLookup`) | **Fully reconciled into `#722`**: `HistoryTransferEngine.swift` `mixedRevisionEvidenceUnix` + `HistoryDatabase.swift` `lookup` (`storedIdentities == 1`, clearing `matches[index] = nil` on conflict) + `requireAdvance: burst != nil` + hardened `boundedLookup` |
 | `#720` (`3e35c430`) | `boundedLookup` (exclusive `unix > ? AND unix < ?`) | Superseded by hardened `#722` below |
-| `#722` (this PR) | `boundedLookup` inclusive `unix >= ? AND unix <= ?`, `SELECT unix, inner`, corrupt/mixed-version/mismatched-`rowUnix` fail-closed, `matches[index] = nil`, `sample.header.recordIndex == index`, plus `requireAdvance: burst != nil` | Native Swift regression test added (`testBoundedLookupInclusiveJitterCorruptIdentityAndStaleCheckpointFailClosed`; XCTest requires macOS CI) |
+| `#722` (this PR) | `boundedLookup` inclusive `unix >= ? AND unix <= ?`, `SELECT unix, inner`, corrupt/mixed-version/mismatched-`rowUnix` fail-closed, `matches[index] = nil`, `sample.header.recordIndex == index`, plus `mixedRevisionEvidenceUnix` & `requireAdvance: burst != nil` | Native Swift regression test extended with case 5 (`mixedRevisionEvidenceUnix` unique + conflict fail-closed); XCTest requires macOS CI |
 
 - **Read-only replay of the real stuck `history.sqlite` receipt (`recovery_pending = 1`, `25` gaps, `unbounded = False`)**:
   - `PR #720 (exclusive)`: **`(25, 0, 0)`** (`ok`, `ambiguous`, `missing`); `0` gaps currently fall on boundary seconds.
@@ -49,7 +49,12 @@ Evaluated on **identical `200`-sample `V4._inner._wave` buffers** (`26,554` R26 
   - `Lab V5` (`max_template_mse = 0.08`, `min_beats = 2`) rejected **`0 / 6,625`** `Lab V4`-accepted windows — identical to `Lab V4`.
   - On identical `200`-sample windows, `Clean-V2` performs **pure selection, not better estimation** — on holdout, the `140` dropped windows had `MAE = 2.458` and **`0` errors `> 15 bpm`**, leaving all `25` `>15 bpm` errors and `worst = 35.95` untouched.
   - Running `Clean-V2` **without** firmware AE weights reaches near-parity (`+0.010` DEV / `+0.028` HOLD MAE), admitting `64`/`47` noisier `FW=0` windows (`MAE 4.52–4.85`).
-  - **`0 / 26` DEV** and **`0 / 25` HOLD** errors `>15 bpm` are `0.5× / 2×` octave harmonics. Keep R26 shadow-only until unseen multi-subject evaluation.
+- **Individual `>15 bpm` outlier forensics (`DEV 26`, `HOLD 25`; zero threshold tuning)**:
+  - **R18 quality flag (`qf != 5`)**: **`22/26` (84.6%) DEV** and **`24/25` (96.0%) HOLD** (`46/51 = 90.2%` overall) carry non-5 R18 HR quality flags.
+  - **Rapid R18 transition lag (`r18_span >= 15 bpm` in `±10 s`)**: **`5/26` DEV** and **`18/25` (72.0%) HOLD**; `5/26` DEV and `9/25` HOLD resolve to `<= 5 bpm` error within `±10 s` (e.g., `est=62.0, r18=98.0, prev=106.0 → next=87.0`; `est=71.6, r18=91.0, prev=95.0 → next=80.0, bestLag=+10 s, err=1.4`).
+  - **Non-octave subharmonic & spike cluster (DEV only)**: `-61.8 / -61.0 / -60.5` are a **`1/3×` subharmonic** (`est=30.0..30.5`, `r18=91..92`, `lag=49.23..49.97`, `corr=0.85`, `qf=4`, `ss=2`), and `+133.9` is a `2.52×` spike (`est=221.9`, `r18=88.0`, `lag=6.76`, `qf=2`).
+  - **Saturated / post-gap**: `0/26` DEV and `0/25` HOLD had `saturated=True` or `dt > 2 s`. `1.5×/0.67×`: `0/26` DEV, `4/25` HOLD.
+  - **Conclusion**: Remaining outliers are dominated by lagged/low-confidence R18 references during recovery drops plus one `1/3×` DEV subharmonic; keep R26 shadow-only and halt morphology/octave-harmonic threshold tuning.
 
 ## 4. P1 — Optical Sensor & SpO₂ Completion (`maverick-50.41.1.0.bin`)
 - **AFE & channels**: `MAX86176` confirmed (`0xafee3..0xaffdf`); `0xd62c0` logs `green (CH1) 42 mA`, `Red/IR (CH2/3)` (`5 s on / 9:55 off`, `Red 127.5 mA / IR 53 mA`). `MEAS1..MEAS6` register names sit at `0x165806..0x1659e0`, and `0x59fa6..0x59fcc` writes `0x58038(0..2)` R18 status words (`bit 13 = 0x2000` saturation). Static `Red` vs `IR` slot assignment between `CH2` (`+0x274` / `0x100ace30`) and `CH3` (`+0x4c8` / `0x100ad47c`) remains mux-config-bounded.
