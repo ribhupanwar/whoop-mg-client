@@ -250,4 +250,32 @@ enum TitanLabV3 {
             periodS: period, locomotionProb: locomotionProb, pWalkBand: pWalkBand
         )
     }
+
+    /// Temporal multi-window gait veto requiring sustained locomotion context
+    /// across trailing windows before rejecting a borderline candidate gym set.
+    /// Avoids single-window spikes while preserving upstream cardio protection.
+    static func evaluateTemporalGymGaitVeto(
+        isPeriodicSet: Bool,
+        periodS: Double?,
+        trailingLocomotionProbs: [Double],
+        gyroGravParRatio: Double? = nil,
+        borderlineLocoProb: Double = 0.40,
+        borderlineGyroGravParMin: Double? = 0.50,
+        minContextWindows: Int = 2,
+        isCardioUpstream: Bool = false
+    ) -> GaitVetoDecision {
+        let valid = trailingLocomotionProbs.filter(\.isFinite)
+        let sustainedLoco: Double? = valid.count >= max(1, minContextWindows)
+            ? (valid.reduce(0.0, +) / Double(valid.count))
+            : nil
+        return evaluateGymSetWithGaitVeto(
+            isPeriodicSet: isPeriodicSet,
+            periodS: periodS,
+            locomotionProb: sustainedLoco,
+            gyroGravParRatio: gyroGravParRatio,
+            borderlineLocoProb: borderlineLocoProb,
+            borderlineGyroGravParMin: borderlineGyroGravParMin,
+            isCardioUpstream: isCardioUpstream
+        )
+    }
 }

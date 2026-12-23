@@ -55,8 +55,10 @@ struct MetricDay: Identifiable {
     var dailyVitals: DailyMetricPresentation? = nil
     // Presentation only; never changes the recorded daily archive.
     var currentLocalStrain: Double? = nil
-    /// Deduplicated Apple Health daily step backfill used ONLY when `recorded?.steps == nil`.
+    /// Deduplicated Apple Health daily step backfill used when band steps are nil
+    /// or confirmed partial (`resolvedStepProvenance == "apple_health_replaces_partial_band"`).
     var stepBackfill: Int? = nil
+    var resolvedStepProvenance: String? = nil
     var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
         if dailyVitals != nil && (metric == .hrv || metric == .rhr || metric == .respiration) { return false }
@@ -92,7 +94,12 @@ struct MetricDay: Identifiable {
         case .rhr: result = recorded?.restingHR ?? imported?.restingHR
         case .respiration: result = recorded?.qualifiedRespiratoryRate ?? imported?.respiratoryRate
         case .sleepPerformance: result = recorded?.sleepPerformancePct ?? (allowsImportedSleep ? imported?.performance : nil)
-        case .steps: result = recorded?.steps.map(Double.init) ?? stepBackfill.map(Double.init)
+        case .steps:
+            if resolvedStepProvenance == "apple_health_replaces_partial_band", let backfilled = stepBackfill {
+                result = Double(backfilled)
+            } else {
+                result = recorded?.steps.map(Double.init) ?? stepBackfill.map(Double.init)
+            }
         case .calories: result = calories ?? imported?.energyKcal
         case .strength: result = strength
         case .vo2: result = vo2
@@ -201,9 +208,29 @@ enum MetricTimeline {
                     day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
                 } : nil
             }
+            let bandStepCoverage: AppleHealthStepHistory.DayStepCoverage = {
+                guard let start = day?.zoneCoverageStartUnix,
+                      let end = day?.zoneCoverageEndUnix,
+                      end > start else {
+                    return .unknown
+                }
+                let span = end - start
+                if span < 6 * 3600 { return .partial }
+                if span >= 14 * 3600 { return .complete }
+                return .unknown
+            }()
+            let resolvedSteps = AppleHealthStepHistory.resolveEffectiveSteps(
+                bandSteps: day?.steps,
+                bandCoverage: bandStepCoverage,
+                appleHealthBackfill: backfilledStepsByDay[key]
+            )
+            let effectiveBackfill = resolvedSteps.provenance.hasPrefix("apple_health")
+                ? resolvedSteps.steps
+                : nil
             return MetricDay(date: date, key: key, recorded: day, recovery: recovery,
                              zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key],
-                             stepBackfill: day?.steps == nil ? backfilledStepsByDay[key] : nil)
+                             stepBackfill: effectiveBackfill,
+                             resolvedStepProvenance: resolvedSteps.provenance)
         }
     }
 

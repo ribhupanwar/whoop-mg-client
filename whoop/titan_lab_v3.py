@@ -325,3 +325,31 @@ def evaluate_gym_set_with_gait_veto(
         if p_walk_ok and gpar_ok:
             return GaitVetoDecision(False, "borderline_ambulation_veto", period_s, locomotion_prob, p_walk_band)
     return GaitVetoDecision(True, "accepted_gym_set", period_s, locomotion_prob, p_walk_band)
+
+
+def evaluate_temporal_gym_gait_veto(
+    diagnostics: dict,
+    *,
+    trailing_locomotion_probs: Sequence[float],
+    gyro_grav_par_ratio: float | None = None,
+    borderline_loco_prob: float = 0.40,
+    borderline_gyro_grav_par_min: float | None = 0.50,
+    min_context_windows: int = 2,
+    is_cardio_upstream: bool = False,
+) -> GaitVetoDecision:
+    """Temporal multi-window gait veto requiring sustained locomotion context.
+
+    Averages finite trailing locomotion probabilities (requiring at least
+    `min_context_windows` windows) before firing the borderline veto so
+    single-window motion spikes do not suppress genuine resistance sets.
+    """
+    valid = [float(p) for p in trailing_locomotion_probs if math.isfinite(p)]
+    sustained = (sum(valid) / len(valid)) if len(valid) >= max(1, min_context_windows) else None
+    return evaluate_gym_set_with_gait_veto(
+        diagnostics,
+        locomotion_prob=sustained,
+        gyro_grav_par_ratio=gyro_grav_par_ratio,
+        borderline_loco_prob=borderline_loco_prob,
+        borderline_gyro_grav_par_min=borderline_gyro_grav_par_min,
+        is_cardio_upstream=is_cardio_upstream,
+    )

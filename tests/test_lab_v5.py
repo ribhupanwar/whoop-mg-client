@@ -170,6 +170,23 @@ class TestLabV5(unittest.TestCase):
         for a, b in zip(f1, f2):
             self.assertAlmostEqual(a, b, places=12)
 
+        from whoop.titan_lab_v3 import evaluate_temporal_gym_gait_veto
+        # Single-window spike (len=1 < 2) must NOT trigger borderline veto
+        spike = evaluate_temporal_gym_gait_veto(
+            {"is_periodic_set": True, "period_s": 1.25},
+            trailing_locomotion_probs=[0.75],
+            gyro_grav_par_ratio=0.72,
+        )
+        self.assertTrue(spike.accepted)
+        # Sustained locomotion context triggers borderline veto cleanly
+        sustained = evaluate_temporal_gym_gait_veto(
+            {"is_periodic_set": True, "period_s": 1.25},
+            trailing_locomotion_probs=[0.62, 0.58, 0.65],
+            gyro_grav_par_ratio=0.72,
+        )
+        self.assertFalse(sustained.accepted)
+        self.assertEqual(sustained.reason, "borderline_ambulation_veto")
+
     def test_r26_v5_shadow_accepts_clean_and_rejects_noisy_morphology(self) -> None:
         est_clean = V26PulseShadowEstimatorV5(max_template_mse=0.08)
         accepted = [est_clean.ingest(rec) for rec in _make_v26_stream(12, 64.0)]

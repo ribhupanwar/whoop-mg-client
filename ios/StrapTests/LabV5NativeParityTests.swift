@@ -227,5 +227,22 @@ final class LabV5NativeParityTests: XCTestCase {
         )
         XCTAssertFalse(walkDecision.accepted)
         XCTAssertEqual(walkDecision.reason, "borderline_ambulation_veto")
+
+        // Temporal context ignores single-window spike and vetoes sustained locomotion
+        let spike = TitanLabV3.evaluateTemporalGymGaitVeto(
+            isPeriodicSet: true,
+            periodS: 1.25,
+            trailingLocomotionProbs: [0.75],
+            gyroGravParRatio: 0.72
+        )
+        XCTAssertTrue(spike.accepted)
+        let sustained = TitanLabV3.evaluateTemporalGymGaitVeto(
+            isPeriodicSet: true,
+            periodS: 1.25,
+            trailingLocomotionProbs: [0.62, 0.58, 0.65],
+            gyroGravParRatio: 0.72
+        )
+        XCTAssertFalse(sustained.accepted)
+        XCTAssertEqual(sustained.reason, "borderline_ambulation_veto")
     }
 }
