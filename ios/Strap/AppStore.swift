@@ -353,19 +353,13 @@ final class AppStore: ObservableObject {
         let sleep = currentNightValue(.sleepPerformance, on: now)
         let strain = currentLocalStrain(on: now)
         let battery = band.batteryPresentation(at: now)
-        let stressDisplay = StressMonitorPresentation(
-            v2: band.stressEngineV2,
-            persistedMinutes: band.persistedStressMinutes,
-            legacy: band.stress,
-            legacySeries: band.summary?.stressSeries ?? [],
-            now: now,
-            provisionalLive: band.liveStressConnected ? band.liveStressEstimate : nil
-        )
+        let stressDisplay = band.stressPresentation(now: now)
         let recentStress = stressDisplay.isRecent ? valid(stressDisplay.index, range: 0...3) : nil
         let observed = stressDisplay.isRecent ? stressDisplay.lastUnix.map { Date(timeIntervalSince1970: Double($0)) } : nil
         let snapshot = HealthWidgetSnapshot(dayKey: key, recovery: recovery, sleep: sleep,
                                             strain: strain, battery: battery.percent, savedAt: now,
                                             stress: recentStress, stressObservedAt: observed,
+                                            stressProvisional: stressDisplay.isProvisionalLive,
                                             batteryObservedAt: battery.observedAt,
                                             hrv: vitals?.hrv, rhr: vitals?.rhr)
         let unchanged = lastSavedHealthWidgetSnapshot.map { prev in
@@ -374,6 +368,7 @@ final class AppStore: ObservableObject {
             prev.sleep == snapshot.sleep && prev.strain == snapshot.strain &&
             prev.battery == snapshot.battery && prev.stress == snapshot.stress &&
             prev.stressObservedAt == snapshot.stressObservedAt &&
+            prev.stressProvisional == snapshot.stressProvisional &&
             prev.batteryObservedAt == snapshot.batteryObservedAt
         } ?? false
         if !unchanged, HealthWidgetSnapshot.save(snapshot) {

@@ -41,6 +41,13 @@ final class StepWidgetSnapshotTests: XCTestCase {
         let snapshot = HealthWidgetSnapshot(dayKey: "2026-11-27", recovery: 62, sleep: 80,
             strain: 2.7, battery: 85, savedAt: now, stress: 1.4,
             stressObservedAt: now.addingTimeInterval(-540), batteryObservedAt: now)
+        var live = snapshot
+        live.stressObservedAt = now
+        live.stressProvisional = true
+        let expiry = now.addingTimeInterval(90)
+        XCTAssertEqual(live.refreshBoundaries(after: now, calendar: calendar).first, expiry)
+        XCTAssertEqual(HealthWidgetMetric.stress.value(in: live, at: now, calendar: calendar), 1.4)
+        XCTAssertNil(HealthWidgetMetric.stress.value(in: live, at: expiry, calendar: calendar))
         let stressExpiry = now.addingTimeInterval(60)
         let batteryExpiry = now.addingTimeInterval(600)
         XCTAssertEqual(snapshot.refreshBoundaries(after: now, calendar: calendar), [stressExpiry, batteryExpiry])

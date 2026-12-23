@@ -97,6 +97,45 @@ enum StressEngineV2 {
         let measuredDurationSeconds: Int // seconds actually measured (not estimated)
         let estimated: Bool          // true for provisional/estimated evidence, not ordinary smoothing
         let provenance: String       // human-readable data lineage
+
+        static func history(_ groups: [[Self]], through stamp: Int) -> [Self] {
+            let lower = stamp - 86_400
+            var merged: [Int: Self] = [:]
+            for rows in groups {
+                for minute in rows where minute.unix >= lower && minute.unix <= stamp && minute.qualifiesForHistory {
+                    if let old = merged[minute.unix], !minute.improves(on: old) { continue }
+                    merged[minute.unix] = minute
+                }
+            }
+            return merged.values.sorted { $0.unix < $1.unix }
+        }
+
+        var usesLiveTransport: Bool { source == .type40 || source == .standard2A37 }
+
+        // Old payloads can contain unavailable placeholders or a single HR second.
+        // Zero is meaningful only for a qualified minute.
+        var qualifiesForHistory: Bool {
+            unix > 0 && !estimated && method != .unavailable && confidence != .none
+                && index.isFinite && (0...3).contains(index)
+                && (method == .hrOnly ? measuredDurationSeconds > 1 : rrBeats >= Hrv.minCleanBeats)
+        }
+
+        /// The same conflict policy applies to SQLite replay and in-memory analysis.
+        /// Keep the incumbent on ties, including identical retransmissions.
+        func improves(on old: Self) -> Bool {
+            guard unix == old.unix, qualifiesForHistory else { return false }
+            guard old.qualifiesForHistory else { return true }
+            func rank(_ value: Confidence) -> Int {
+                switch value {
+                case .high: return 3
+                case .medium: return 2
+                case .low: return 1
+                case .none: return 0
+                }
+            }
+            return (rank(confidence), method == .hrOnly ? 0 : 1, measuredDurationSeconds)
+                > (rank(old.confidence), old.method == .hrOnly ? 0 : 1, old.measuredDurationSeconds)
+        }
     }
 
     /// Per-day stress distribution split.
@@ -147,6 +186,8 @@ enum StressEngineV2 {
         let calibration: CalibrationRecord?       // persisted calibration state
         let reason: String?                       // why unavailable, if nil then available
         let diagnostics: StressEngineDiagnostics  // provenance and gate telemetry
+        var liveEvidenceToken: String?
+        var calibrationToSave: QuietAwakeReference?
     }
 
     /// Gate telemetry for explaining why stress is or isn't available.
@@ -195,12 +236,14 @@ enum StressEngineV2 {
         samples: [V18Sample], liveRecords: [LiveRRRecord] = [],
         sleepWindows: [(start: Int, end: Int)] = [],
         workoutWindows: [(start: Int, end: Int)] = [], priorDays: [DayMetrics] = [],
-        nowUnix: Int, calendar: Calendar = .current, liveEvidenceDeviceID: String?
+        nowUnix: Int, calendar: Calendar = .current, liveEvidenceDeviceID: String?,
+        deferCalibrationWrite: Bool = false
     ) -> Result {
         build(samples: samples, liveRecords: liveEvidenceDeviceID == nil ? [] : liveRecords,
               sleepWindows: sleepWindows, workoutWindows: workoutWindows,
               priorDays: priorDays, nowUnix: nowUnix, calendar: calendar,
-              reuseCalibration: true, deviceID: liveEvidenceDeviceID, personalArchiveCalibration: true)
+              reuseCalibration: true, deviceID: liveEvidenceDeviceID, personalArchiveCalibration: true,
+              deferCalibrationWrite: deferCalibrationWrite)
     }
 
     /// Build a V2 stress result from a captured sample window plus live RR
@@ -217,19 +260,20 @@ enum StressEngineV2 {
         calendar: Calendar = .current,
         reuseCalibration: Bool = false,
         deviceID: String? = nil,
-        personalArchiveCalibration: Bool = false
+        personalArchiveCalibration: Bool = false,
+        deferCalibrationWrite: Bool = false
     ) -> Result {
         let calibrationDeviceID = personalArchiveCalibration ? nil : deviceID
         let calibration = reuseCalibration ? loadCalibration(deviceID: calibrationDeviceID) : nil
         // 1. Deduplicate samples by second, preferring richer RR payloads.
-        let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
+        let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix > 0 && $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
         // 2. Scope retained live evidence to the worn device recorded at receipt.
         let deviceToken = LiveRRRecord.stressDeviceToken(deviceID)
         let wearableHistoryMinutes = Set(ordered.lazy.filter(\.wearing).map {
             $0.unix / scoringCadenceSeconds * scoringCadenceSeconds
         })
         var liveByMinute: [Int: [LiveRRRecord]] = [:]
-        for record in liveRecords where record.sample.unix <= nowUnix {
+        for record in liveRecords where record.sample.unix > 0 && record.sample.unix <= nowUnix {
             let minute = record.sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
             if let deviceToken {
                 guard record.stressEligibleDeviceToken == deviceToken, record.receivedAtUnix != nil else { continue }
@@ -277,7 +321,7 @@ enum StressEngineV2 {
         let dayKey = physiologicalDayKey(nowUnix, sleepWindows: sleepWindows, calendar: calendar)
         let dayMinutes = smoothed.filter { physiologicalDayKey($0.unix, sleepWindows: sleepWindows, calendar: calendar) == dayKey }
         let awakeSplit = splitForMinutes(
-            dayMinutes.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
+            dayMinutes.filter { !isInWindows($0.unix, windows: sleepWindows) },
             reference: reference, kind: "awake", dateKey: dayKey
         )
         let sleepSplit = splitForMinutes(
@@ -285,14 +329,14 @@ enum StressEngineV2 {
             reference: reference, kind: "sleep", dateKey: dayKey
         )
         let outsideWorkoutSplit = splitForMinutes(
-            dayMinutes.filter { !isInWindows($0.unix, windows: workoutWindows) },
+            dayMinutes.filter { !isInWindows($0.unix, windows: sleepWindows + workoutWindows) },
             reference: reference, kind: "outsideWorkout", dateKey: dayKey
         )
 
         // 8. Latest / live / last-measured.
         let latest = smoothed.last
         let live = latest.flatMap { point in
-            point.method != .unavailable && (0...Self.freshnessSeconds).contains(nowUnix - point.unix) ? point : nil
+            point.method != .unavailable && (0..<Self.freshnessSeconds).contains(nowUnix - point.unix) ? point : nil
         }
         let lastMeasured = smoothed.last {
             $0.method != .unavailable && !$0.estimated && $0.measuredDurationSeconds > 0
@@ -316,12 +360,17 @@ enum StressEngineV2 {
             modelVersion: Self.modelVersion
         )
 
-        // Persist calibration if we have a new reference.
+        // A background build may still lose the publication race.
+        var pendingReference: QuietAwakeReference?
         let savedReferenceIsValid = calibration?.reference.map { validReference($0, nowUnix: nowUnix) } == true
         if reuseCalibration, let freshReference, validReference(freshReference, nowUnix: nowUnix),
            !savedReferenceIsValid || (calibration?.lastCalibratedUnix ?? 0) < nowUnix - 86_400 {
-            persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays,
-                               deviceID: calibrationDeviceID)
+            if deferCalibrationWrite {
+                pendingReference = freshReference
+            } else {
+                persistCalibration(reference: freshReference, eligibleDays: freshReference.calibrationDays,
+                                   deviceID: calibrationDeviceID)
+            }
         }
 
         return Result(
@@ -335,7 +384,9 @@ enum StressEngineV2 {
             reference: reference,
             calibration: calibration,
             reason: reference == nil ? "needs at least \(Self.minCalibrationDays) days of qualified awake-quiet history" : nil,
-            diagnostics: diagnostics
+            diagnostics: diagnostics,
+            liveEvidenceToken: smoothed.contains(where: { $0.usesLiveTransport }) ? deviceToken : nil,
+            calibrationToSave: pendingReference
         )
     }
 
@@ -452,7 +503,7 @@ enum StressEngineV2 {
             let validHR = samples.map(\.heartRate).filter { (35...220).contains($0) }
             let medianHR = validHR.isEmpty ? nil : Int(Stats.median(validHR.map(Double.init)).rounded())
             guard let z = hybridDeviation(lnRMSSD: ln, hr: medianHR, reference: reference) else { continue }
-            return StressMinute(unix: item.latestUnix / scoringCadenceSeconds * scoringCadenceSeconds,
+            return StressMinute(unix: item.latestUnix,
                 index: Stats.rounded(max(0, min(3, z)), 2),
                 unclampedScore: z, method: .hrv, confidence: .low, source: source,
                 rrBeats: result.nnBeats, hr: medianHR,
@@ -743,7 +794,7 @@ enum StressEngineV2 {
 
         // Determine method and confidence.
         let hasRR = !ev.rrIntervalsMS.isEmpty
-        let hasHR = ev.hr.map { (35...220).contains($0) } == true
+        let hasHR = ev.validHRSeconds > 1 && ev.hr.map { (35...220).contains($0) } == true
         let motionMeasured = ev.dynamicAccelG != nil
         let motionQuiet = ev.dynamicAccelG.map { $0.isFinite && (0...0.10).contains($0) } == true
         let wearing = ev.wearing
@@ -838,6 +889,9 @@ enum StressEngineV2 {
             provenance = "no valid HR or RR; no stress scored"
         }
 
+        if method == .unavailable && wearing && ev.validHRSeconds == 1 {
+            provenance = "single HR second without qualified RR"
+        }
         let finalIndex = stressScore.map { Stats.rounded($0, 2) } ?? 0.0
         // Never fabricate: if no method, index is 0 but confidence is none and
         // the UI must show "—", not a fabricated value.
@@ -1069,6 +1123,12 @@ enum StressEngineV2 {
         return record
     }
 
+    static func acceptPersonalCalibration(_ result: inout Result) {
+        guard let reference = result.calibrationToSave else { return }
+        result.calibrationToSave = nil
+        persistCalibration(reference: reference, eligibleDays: reference.calibrationDays)
+    }
+
     private static func persistCalibration(reference: QuietAwakeReference, eligibleDays: Int, deviceID: String? = nil) {
         let record = CalibrationRecord(
             reference: reference,
@@ -1108,7 +1168,8 @@ enum StressStore {
     }
 
     static func persistPersonalArchive(_ result: StressEngineV2.Result, to database: HistoryDatabase) throws -> Int {
-        try database.commitStressMinutes(result.minutes, modelVersion: StressEngineV2.modelVersion)
+        try database.commitStressMinutes(result.minutes.filter { !$0.usesLiveTransport },
+                                         modelVersion: StressEngineV2.modelVersion)
     }
 
     /// Replay durable minutes for a model version within an inclusive range.
@@ -1173,7 +1234,7 @@ extension StressEngineV2.Result {
     /// carries the last measured timestamp for historical display.
     func legacyStressResult(now: Date = Date()) -> StressResult {
         let nowUnix = Int(now.timeIntervalSince1970)
-        if let live, (0...StressEngineV2.freshnessSeconds).contains(nowUnix - live.unix) {
+        if let live, (0..<StressEngineV2.freshnessSeconds).contains(nowUnix - live.unix) {
             let diag = StressDiagnostics(
                 baselineMean: reference?.hrMean,
                 baselineSD: reference?.hrMAD,
