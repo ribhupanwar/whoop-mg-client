@@ -450,6 +450,11 @@ final class HistoryDatabase {
             WHERE device = ? AND sequence = ? AND unix = ?
             """)
         defer { sqlite3_finalize(lookup) }
+        let boundedLookup = try prepare("""
+            SELECT inner FROM history_sequence_evidence
+            WHERE device = ? AND sequence = ? AND unix >= ? AND unix <= ?
+            """)
+        defer { sqlite3_finalize(boundedLookup) }
         let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
         defer { sqlite3_finalize(insert) }
 
@@ -461,31 +466,68 @@ final class HistoryDatabase {
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
-            guard let unix = window.expectedArchiveUnix ?? window.mixedRevisionEvidenceUnix,
-                  window.contains(unix) else { continue }
-            guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
-            sqlite3_bind_int64(lookup, 2, Int64(index))
-            sqlite3_bind_int64(lookup, 3, Int64(unix))
-            var storedIdentities = 0
-            while true {
-                let status = sqlite3_step(lookup)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw failure() }
-                storedIdentities += 1
-                let payload = try blob(lookup, column: 0)
-                // The primary key alone is insufficient. Re-decode the raw
-                // evidence and compare the entire sample with history_sample.
-                guard let sample = try matchingStoredSample(payload),
-                      sample.header.recordIndex == index, sample.unix == unix else { continue }
-                let phase = sample.header.subsecQ15
-                if window.matchesArchive(unix: unix, subsecQ15: phase)
-                    || (window.mixedRevisionEvidenceUnix == unix
-                        && (phase == window.lowerSubsecQ15 || phase == window.upperSubsecQ15)) {
-                    matches[index, default: []].insert(payload)
+            if let unix = window.expectedArchiveUnix ?? window.mixedRevisionEvidenceUnix,
+               window.contains(unix) {
+                guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(lookup, 2, Int64(index))
+                sqlite3_bind_int64(lookup, 3, Int64(unix))
+                var storedIdentities = 0
+                while true {
+                    let status = sqlite3_step(lookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    storedIdentities += 1
+                    let payload = try blob(lookup, column: 0)
+                    // The primary key alone is insufficient. Re-decode the raw
+                    // evidence and compare the entire sample with history_sample.
+                    guard let sample = try matchingStoredSample(payload),
+                          sample.header.recordIndex == index, sample.unix == unix else { continue }
+                    let phase = sample.header.subsecQ15
+                    if window.matchesArchive(unix: unix, subsecQ15: phase)
+                        || (window.mixedRevisionEvidenceUnix == unix
+                            && (phase == window.lowerSubsecQ15 || phase == window.upperSubsecQ15)) {
+                        matches[index, default: []].insert(payload)
+                    }
                 }
+                reset(lookup)
+                if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 { continue }
+            } else if window.expectedArchiveUnix == nil,
+                      window.expectedArchiveSubsecQ15 == nil,
+                      window.lowerSubsecQ15 != nil,
+                      window.upperSubsecQ15 != nil,
+                      window.upperUnix > window.lowerUnix,
+                      window.upperUnix - window.lowerUnix <= 4_096 {
+                // Reconciled with PR #722: sub-second jitter across a burst gap leaves
+                // expectedArchiveUnix nil. Only resolve from durable sequence evidence
+                // when strictly inside the bounded (lower, upper) tuple window, every
+                // in-window row resolves to one identity (boundedIdentities == 1),
+                // recordIndex matches the gap key, and full payload matches history_sample.
+                var boundedIdentities = 0
+                var sawInWindowRow = false
+                guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(boundedLookup, 2, Int64(index))
+                sqlite3_bind_int64(boundedLookup, 3, Int64(window.lowerUnix))
+                sqlite3_bind_int64(boundedLookup, 4, Int64(window.upperUnix))
+                while true {
+                    let status = sqlite3_step(boundedLookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let payload = try blob(boundedLookup, column: 0)
+                    guard let header = V18Decoder.header(of: Array(payload)),
+                          window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false) else {
+                        continue
+                    }
+                    sawInWindowRow = true
+                    boundedIdentities += 1
+                    if let sample = try matchingStoredSample(payload),
+                       sample.header.recordIndex == index,
+                       window.containsLive(unix: sample.unix, subsecQ15: sample.header.subsecQ15, sameSlotRetransmission: false) {
+                        matches[index, default: []].insert(payload)
+                    }
+                }
+                reset(boundedLookup)
+                if sawInWindowRow && boundedIdentities != 1 { continue }
             }
-            reset(lookup)
-            if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 { continue }
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
         let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
