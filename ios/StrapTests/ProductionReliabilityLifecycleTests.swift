@@ -224,7 +224,7 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
             distanceMeters: 2_800,
             splitSeconds: [320, 322, 321],
             route: points,
-            watchMetrics: WatchMetrics(
+            watchMetrics: GPSRunRecord.WatchMetrics(
                 lastHeartRate: 155,
                 activeEnergyKcal: 180,
                 savedToAppleHealth: true,
