@@ -9902,6 +9902,32 @@ final class BandLink: NSObject, ObservableObject {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
     }
 
+    #if DEBUG
+    func beginMarkerRetryForTesting(token: [UInt8]) {
+        historySequenceRecoveryToken = token
+        beginAuthenticatedHistoricalDrainForTesting()
+    }
+
+    var markerValidationPendingForTesting: Bool { historyBurstValidationToken != nil }
+
+    func armWrittenHistoryRequestForTesting(sequence: UInt8, pages: Int) {
+        precondition(drainStartedAt != nil)
+        historyRangePages = pages
+        historyRequestExchange = HistoryCommandExchange(sequence: sequence)
+        historyRequestExchange?.noteWrite()
+        historyRequestWrittenAt = Date()
+        lastFrameAt = drainStartedAt
+    }
+
+    var historyRequestStateForTesting: (
+        written: Date?, accepted: Date?, lastFrame: Date?, pages: Int?, records: Int,
+        bytesAfterAcceptance: Int, evidence: HistoryOffloadDataEvidence
+    ) {
+        (historyRequestWrittenAt, historyRequestAcceptedAt, lastFrameAt, historyRangePages,
+         historicalRecordFrames, historyBytesAfterAcceptance, historyOffloadDataEvidence)
+    }
+    #endif
+
     func feedHistoricalDataChunkForTesting(_ data: Data) {
         handleChunk(data, uuid: BandUUID.data)
     }
