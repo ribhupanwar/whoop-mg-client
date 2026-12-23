@@ -118,7 +118,8 @@ final class AICoachTests: XCTestCase {
         XCTAssertTrue(snapshot.contains("TODAY (\(todayKey))"))
         XCTAssertTrue(snapshot.contains("Recovery: 68%"))
         XCTAssertTrue(snapshot.contains("Live Day Strain: 4.2 / 21.0"))
-        XCTAssertTrue(snapshot.contains("Latest recorded HRV: 45 ms"))
+        XCTAssertTrue(snapshot.contains("Latest qualified nightly HRV: Unavailable today (most recent qualified nightly: 48 ms on 2026-11-21)"))
+        XCTAssertTrue(snapshot.contains("Whole-capture HRV summary: 45 ms (whole-capture resting summary, not nightly Recovery HRV)"))
         XCTAssertTrue(snapshot.contains("Current Resting HR: 58 bpm"))
         XCTAssertTrue(snapshot.contains("Last Night's Sleep: 7.2h actual vs 8.0h needed"))
         XCTAssertTrue(snapshot.contains("YESTERDAY (2026-11-21)"))
@@ -144,7 +145,8 @@ final class AICoachTests: XCTestCase {
         XCTAssertTrue(text.contains("Recorded days: 1 of 7"))
         XCTAssertTrue(text.contains("Recovery: Pending"))
         XCTAssertTrue(text.contains("Live Day Strain: Unavailable"))
-        XCTAssertTrue(text.contains("Latest recorded HRV: Unavailable"))
+        XCTAssertTrue(text.contains("Latest qualified nightly HRV: Unavailable"))
+        XCTAssertFalse(text.contains("Whole-capture HRV summary:"))
         XCTAssertTrue(text.contains("Current Resting HR: Unavailable"))
         for invalid in ["73 ms", "51 bpm", "Average Day Strain", "Final Day Strain", "Typical HRV", "Typical RHR"] {
             XCTAssertFalse(text.contains(invalid), invalid)
@@ -165,7 +167,8 @@ final class AICoachTests: XCTestCase {
 
         XCTAssertTrue(snapshot.contains("Recovery: Pending"))
         XCTAssertTrue(snapshot.contains("Live Day Strain: Unavailable"))
-        XCTAssertTrue(snapshot.contains("Latest recorded HRV: Unavailable"))
+        XCTAssertTrue(snapshot.contains("Latest qualified nightly HRV: Unavailable"))
+        XCTAssertFalse(snapshot.contains("Whole-capture HRV summary:"))
         XCTAssertTrue(snapshot.contains("Current Resting HR: Unavailable"))
         XCTAssertTrue(snapshot.contains("None recorded in recent window."))
     }

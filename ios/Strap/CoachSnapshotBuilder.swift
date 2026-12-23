@@ -37,16 +37,34 @@ struct CoachBiometricSnapshotBuilder {
         // 1. TODAY's In-Progress Metrics
         let recText = recoveryScore.flatMap { (0...100).contains($0) ? $0 : nil }.map { "\(Int($0.rounded()))%" } ?? "Pending"
         let strainText = strain(dayStrain).map { String(format: "%.1f / 21.0", $0) } ?? "Unavailable"
-        let hrvText = lastCaptureHRV.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }.map { String(format: "%.0f ms", $0) } ?? "Unavailable"
+        let todayNightlyHRV = sortedDays.last(where: { $0.dateKey == todayKey })
+            .flatMap(DailyMetricPresentation.qualifiedHRV)
+        let latestNightlyDay = sortedDays.last(where: {
+            $0.dateKey <= todayKey && DailyMetricPresentation.qualifiedHRV($0) != nil
+        })
+        let latestNightlyText: String = {
+            if let v = todayNightlyHRV {
+                return String(format: "%.0f ms (qualified nightly)", v)
+            }
+            if let d = latestNightlyDay, let v = DailyMetricPresentation.qualifiedHRV(d) {
+                return String(format: "Unavailable today (most recent qualified nightly: %.0f ms on %@)", v, d.dateKey)
+            }
+            return "Unavailable"
+        }()
+        let captureHRVText = lastCaptureHRV.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            .map { String(format: "%.0f ms (whole-capture resting summary, not nightly Recovery HRV)", $0) }
         let rhrText = pulse(measuredRHR).map { String(format: "%.0f bpm", $0) } ?? "Unavailable"
 
         var todayLines = [
             "• TODAY (\(todayKey)):",
             "  - Recovery: \(recText)",
             "  - Live Day Strain: \(strainText)",
-            "  - Latest recorded HRV: \(hrvText)",
+            "  - Latest qualified nightly HRV: \(latestNightlyText)",
             "  - Current Resting HR: \(rhrText)"
         ]
+        if let captureHRVText {
+            todayLines.append("  - Whole-capture HRV summary: \(captureHRVText)")
+        }
         if let lastNight = recordedNights.last(where: { $0.dateKey == todayKey }),
            lastNight.actualHours.isFinite, lastNight.actualHours > 0,
            lastNight.neededHours.isFinite, lastNight.neededHours > 0 {
