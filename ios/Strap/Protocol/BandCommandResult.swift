@@ -120,6 +120,61 @@ struct Gen5HelloInfo: Equatable {
     let hrBroadcast: Bool
     let wristOn: Bool
     let errorByte: Int8
+    let lockFlags: UInt8?
+    let certCounterSeconds: UInt32?
+
+    init(
+        helloRevision: UInt8,
+        batteryPercent: Double?,
+        isCharging: Bool,
+        tsSeconds: UInt32,
+        tsSubseconds: UInt32,
+        serial: String,
+        hardwareFamily: UInt32,
+        pcbaRevision: UInt32,
+        opticalDiscriminator: UInt32,
+        firmwareMajor: UInt8,
+        firmwareMinor: UInt8,
+        firmwareBuild: UInt8,
+        firmwareUnreleased: UInt32,
+        sigprocMajor: UInt8,
+        sigprocMinor: UInt8,
+        sigprocPatch: UInt8,
+        hrBroadcast: Bool,
+        wristOn: Bool,
+        errorByte: Int8,
+        lockFlags: UInt8? = nil,
+        certCounterSeconds: UInt32? = nil
+    ) {
+        self.helloRevision = helloRevision
+        self.batteryPercent = batteryPercent
+        self.isCharging = isCharging
+        self.tsSeconds = tsSeconds
+        self.tsSubseconds = tsSubseconds
+        self.serial = serial
+        self.hardwareFamily = hardwareFamily
+        self.pcbaRevision = pcbaRevision
+        self.opticalDiscriminator = opticalDiscriminator
+        self.firmwareMajor = firmwareMajor
+        self.firmwareMinor = firmwareMinor
+        self.firmwareBuild = firmwareBuild
+        self.firmwareUnreleased = firmwareUnreleased
+        self.sigprocMajor = sigprocMajor
+        self.sigprocMinor = sigprocMinor
+        self.sigprocPatch = sigprocPatch
+        self.hrBroadcast = hrBroadcast
+        self.wristOn = wristOn
+        self.errorByte = errorByte
+        self.lockFlags = lockFlags
+        self.certCounterSeconds = certCounterSeconds
+    }
+
+    /// Returns revision-3 lock status when initialized, or `nil` for revision 1
+    /// or when bit `0x80` reports uninitialized/timed-out lock state.
+    var isDataLocked: Bool? {
+        guard helloRevision == 3, let lockFlags, (lockFlags & 0x80) == 0 else { return nil }
+        return (lockFlags & 0x40) != 0
+    }
 
     var firmwareVersion: String {
         "\(firmwareMajor).\(firmwareMinor).\(firmwareBuild).\(firmwareUnreleased)"
@@ -150,7 +205,8 @@ struct Gen5HelloInfo: Equatable {
 
     /// Decode from the response body starting right after the 5-byte command-response header.
     static func decode(body: [UInt8]) -> Gen5HelloInfo? {
-        guard body.count >= semanticBodyLength, body[0] == 1 else { return nil }
+        guard body.count >= semanticBodyLength, body[0] == 1 || body[0] == 3 else { return nil }
+        if body[0] == 3, body.count < 111 { return nil }
         func u32(_ off: Int) -> UInt32 {
             UInt32(body[off])
                 | (UInt32(body[off + 1]) << 8)
@@ -192,7 +248,9 @@ struct Gen5HelloInfo: Equatable {
             sigprocPatch: body[100],
             hrBroadcast: body[101] != 0,
             wristOn: body[102] == 1,
-            errorByte: Int8(bitPattern: body[103])
+            errorByte: Int8(bitPattern: body[103]),
+            lockFlags: body[0] == 3 ? body[103] : nil,
+            certCounterSeconds: body[0] == 3 ? u32(107) : nil
         )
     }
 }

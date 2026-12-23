@@ -95,10 +95,16 @@ enum BandHardwareEvent: UInt8 {
     case accelerometerSaturationDetected = 0x2A
     case bleHRProfileEnable = 0x18         // 24: Standard 0x180D HR broadcast active
     case hapticsFired = 0x3C               // 60: Haptics pattern fired
-    case extendedBatteryInformation = 0x3F // 63: Extended battery telemetry
+    case bootDeviceInfo = 0x3D             // 61: Boot firmware/sigproc identity (rev 2, 40B)
+    case bootCounter = 0x3E                // 62: Persistent boot counter (rev 2, 28B)
+    case extendedBatteryInformation = 0x3F // 63: Extended battery telemetry (rev 3, 12B)
     case hapticsTerminated = 0x64          // 100: Haptics pattern terminated
     case batteryPackInfo = 0x6D            // 109: Puffin battery pack info event
+    case chargerStatusReport = 0x6E        // 110: Periodic charger status report (rev 1, 8B)
     case temperatureLevel = 0x6F           // 111: Skin temperature level update (Gen5; not 17)
+    case rebootReason = 0x70               // 112: Pre-reboot reason code (rev 1, 20B)
+    case chargerStatusChanged = 0x75       // 117: Charger state transition (rev 1, 4B)
+    case wearDetectState = 0x78            // 120: Wear-detection state transition (rev 1, 32B)
     case genericFirmwareEvent = 0x7B       // 123: Generic firmware event (u16 sub-id at body[1])
     case genericFirmwareEvent0x7C = 0x7C // 124: Generic firmware event 0x7C (opaque; do not assign semantic meaning)
 
