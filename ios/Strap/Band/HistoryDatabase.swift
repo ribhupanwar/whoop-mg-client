@@ -12,6 +12,29 @@ final class HistoryDatabase {
     // Recipe 6 includes the independent fourth-block header routing flag.
     static let opticalRespiratoryBurstRecipe = 6
 
+    struct StorageMetrics: Equatable {
+        let pageCount: Int64
+        let pageSize: Int64
+        let freelistCount: Int64
+        let autoVacuumMode: Int
+        let walBytes: Int64
+
+        var databaseBytes: Int64 { pageCount * pageSize }
+        var freelistBytes: Int64 { freelistCount * pageSize }
+    }
+
+    enum IdleMaintenanceOutcome: Equatable {
+        case skippedSyncActive
+        case skippedBelowThreshold(StorageMetrics)
+        case completed(
+            before: StorageMetrics,
+            walLogFrames: Int32,
+            walCheckpointedFrames: Int32,
+            ranIncrementalVacuum: Bool
+        )
+    }
+
+    private let databaseURL: URL
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
     private var transactionDepth = 0
@@ -35,6 +58,7 @@ final class HistoryDatabase {
     /// A priority reader must never wait behind the archive writer's serial
     /// queue or perform schema migrations. WAL exposes committed rows only.
     init(url: URL, readOnly: Bool = false) throws {
+        self.databaseURL = url
         if readOnly {
             guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
                 let error = failure(); sqlite3_close(db); db = nil; throw error
@@ -800,6 +824,61 @@ final class HistoryDatabase {
         try transaction {
             try execute("DELETE FROM analysis_checkpoint")
         }
+    }
+
+    /// Read-only storage telemetry (zero mutation, safe while inspecting backups/diagnostics).
+    func storageMetrics() throws -> StorageMetrics {
+        func int64Pragma(_ sql: String) throws -> Int64 {
+            let st = try prepare(sql)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_step(st) == SQLITE_ROW else { return 0 }
+            return sqlite3_column_int64(st, 0)
+        }
+        let walPath = databaseURL.path + "-wal"
+        let walSize = ((try? FileManager.default.attributesOfItem(atPath: walPath)[.size]) as? NSNumber)?.int64Value ?? 0
+        return StorageMetrics(
+            pageCount: try int64Pragma("PRAGMA page_count"),
+            pageSize: try int64Pragma("PRAGMA page_size"),
+            freelistCount: try int64Pragma("PRAGMA freelist_count"),
+            autoVacuumMode: Int(try int64Pragma("PRAGMA auto_vacuum")),
+            walBytes: walSize
+        )
+    }
+
+    /// Safe idle/charging maintenance. Never runs during active sync, never deletes
+    /// raw physiological records, and avoids blocking full VACUUM rewrites.
+    func performIdleMaintenance(
+        isSyncActive: Bool,
+        isCharging: Bool,
+        walCheckpointThresholdBytes: Int64 = 8 * 1024 * 1024,
+        incrementalVacuumFreelistThresholdBytes: Int64 = 4 * 1024 * 1024,
+        incrementalVacuumMaxPages: Int = 256
+    ) throws -> IdleMaintenanceOutcome {
+        guard !isSyncActive else { return .skippedSyncActive }
+        let before = try storageMetrics()
+        let shouldCheckpoint = before.walBytes >= walCheckpointThresholdBytes
+        let shouldVacuum = isCharging
+            && before.autoVacuumMode == 2
+            && before.freelistBytes >= incrementalVacuumFreelistThresholdBytes
+            && incrementalVacuumMaxPages > 0
+        guard shouldCheckpoint || shouldVacuum else {
+            return .skippedBelowThreshold(before)
+        }
+        var logFrames: Int32 = 0
+        var checkpointedFrames: Int32 = 0
+        if shouldCheckpoint, let db {
+            let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointedFrames)
+            guard rc == SQLITE_OK || rc == SQLITE_BUSY else { throw failure() }
+        }
+        if shouldVacuum {
+            try execute("PRAGMA incremental_vacuum(\(incrementalVacuumMaxPages))")
+        }
+        return .completed(
+            before: before,
+            walLogFrames: logFrames,
+            walCheckpointedFrames: checkpointedFrames,
+            ranIncrementalVacuum: shouldVacuum
+        )
     }
 
     /// Keep the original JSON intact. The migration marker commits with its

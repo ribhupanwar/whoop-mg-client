@@ -82,6 +82,44 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertFalse(NightTemperature.funnel(good, session: nil).hasSession)
     }
 
+    func testStorageMetricsAndIdleMaintenanceGuardrails() throws {
+        let db = try HistoryDatabase(url: url)
+        _ = try db.insert([historySample(2000), historySample(2001)])
+
+        let metrics = try db.storageMetrics()
+        XCTAssertGreaterThan(metrics.pageCount, 0)
+        XCTAssertGreaterThan(metrics.pageSize, 0)
+        XCTAssertEqual(metrics.databaseBytes, metrics.pageCount * metrics.pageSize)
+        XCTAssertGreaterThanOrEqual(metrics.freelistCount, 0)
+
+        // Must refuse maintenance while sync is active.
+        let skippedSync = try db.performIdleMaintenance(isSyncActive: true, isCharging: true, walCheckpointThresholdBytes: 0)
+        XCTAssertEqual(skippedSync, .skippedSyncActive)
+
+        // Below threshold is a no-op.
+        if case .skippedBelowThreshold(let reported) = try db.performIdleMaintenance(
+            isSyncActive: false,
+            isCharging: false,
+            walCheckpointThresholdBytes: Int64.max
+        ) {
+            XCTAssertEqual(reported.databaseBytes, metrics.databaseBytes)
+        } else {
+            XCTFail("Expected skippedBelowThreshold")
+        }
+
+        // Passive WAL checkpoint works safely when idle and preserves all raw rows.
+        if case .completed(_, _, _, let vacuumed) = try db.performIdleMaintenance(
+            isSyncActive: false,
+            isCharging: true,
+            walCheckpointThresholdBytes: 0
+        ) {
+            XCTAssertFalse(vacuumed, "auto_vacuum != INCREMENTAL must not trigger incremental_vacuum")
+        } else {
+            XCTFail("Expected completed maintenance")
+        }
+        XCTAssertEqual(try db.samples(from: 2000, through: 2001).count, 2)
+    }
+
     private var directory: URL!
     private var url: URL { directory.appendingPathComponent("history.sqlite") }
     override func setUpWithError() throws {
