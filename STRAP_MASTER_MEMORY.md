@@ -151,3 +151,41 @@ The following entry preserves the earlier 43-capture/15-method checkpoint, subse
 - Baseline main `0f9cf028027843b8eb92d36e351636cc07adaad2`. The consolidated report records exact revisions, baseline and branch evidence, and outstanding acceptance checks. [Engineering report](STRAP_MASTER_ENGINEERING_REPORT.md)
 - Draft delivery covers transactional restore of source-attributed revision evidence and its conflict ledger, local firmware CRC and SHA-256 checks and interruption simulation, redacted archive accountability, and bounded recovery when completion has neither records nor verified range evidence. [#579](https://github.com/ribhupanwar/whoop-mg-client/pull/579) · [#580](https://github.com/ribhupanwar/whoop-mg-client/pull/580) · [#581](https://github.com/ribhupanwar/whoop-mg-client/pull/581) · [#582, stacked on #578](https://github.com/ribhupanwar/whoop-mg-client/pull/582)
 - Linux protocol, guard, visual-tool and focused Swift model results are in the report. Apple build and rendered screenshot verification remain tracked in Actions. Physical WHOOP 5.0/MG, paired physiological reference data and an authorized signed firmware channel are still required for device-level acceptance.
+
+## Classification correctness handoff (2026-12-07 IST)
+
+- Audited `c9ebda6626ad8a70894ae9a84acac088692b3539`, resumed
+  `fix/sleep-classification-correctness` from `5ef3e32d`; remote checkpoint
+  `87dae547c78f28668c7702e56892540724a6d6bd`. Draft
+  [#516](https://github.com/ribhupanwar/whoop-mg-client/pull/516) targets #515's
+  feature branch. No merge, main edit or #515 edit.
+- Completed numerical V2 safeguards, conservative opt-in RR continuity and
+  midrank ablations, explicit RR-pair retention diagnostics, replay gap counting
+  and standalone replay build repair. Corrected obsolete Python gap/coverage
+  behavior with regressions; no production V1 physiological tuning.
+- Executed: 117 native Swift tests pass; 21 V1 fixture outputs and original trace
+  fields exactly match reference; Python suite 861 tests OK (2 skips, 7 expected
+  failures). Swift/Python label agreement is only 17/21 fixtures, not full parity.
+  Actual replay wrapper executes all 21 variants and conserves duration.
+- Public Sleep-Accel files inspected with checksum verification: signal cadence
+  is incompatible with unchanged observed-HR coverage gates. Offline participant-
+  independent evaluator implemented/tested; no PSG accuracy claim. No private
+  hardware captures or reachable PC bridge available for independent replay.
+- Owner now explicitly wants an independent standalone STRAP app, its own
+  calculations/design and direct band data. Matching or copying the official
+  app is not the accuracy target; this clarification supersedes earlier visual-
+  parity assumptions for new work. Scientific validity remains required.
+- A separate worker owns `fix/sleep-recording-reliability`. Tested duplicate
+  detector/timezone/respiration candidates are preserved as research patches
+  and evidence, not applied again in #516. Coordinate via
+  `docs/handoff/INDEPENDENT_RELIABILITY_REVIEW.md`.
+- Full progress, reproduction, source references and current CI observations:
+  `docs/handoff/SLEEP_CLASSIFICATION_CORRECTNESS_HANDOFF.md`. Exact-head iOS,
+  watch, IPA and six-platform protocol completion must be checked before any
+  integration; Linux tests are not device acceptance.
+
+
+### Reconciliation status (2026-12-17 IST)
+
+- Reconciled #516 against the newer parent `b7647a551abd942d496c3262b95520036b007927`. Retained the parent Swift/Python staging and replay code verbatim; the historical #516 evidence and original commits remain preserved.
+- Historical test results and source manifests refer to their original audited sources, not this merge. Fresh CI and physical/PSG validation remain required; keep this PR draft.

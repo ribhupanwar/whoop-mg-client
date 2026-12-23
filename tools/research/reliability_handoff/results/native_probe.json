@@ -1,0 +1,257 @@
+{
+  "checkout_commit": "87dae547c78f28668c7702e56892540724a6d6bd",
+  "compiler": "Swift version 6.2.1 (swift-6.2.1-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "detector": {
+    "detected": [
+      {
+        "duration_seconds": 18000,
+        "end_exclusive_unix": 1796509800,
+        "start_unix": 1796491800
+      }
+    ],
+    "direct_helper_merge": [
+      {
+        "duration_seconds": 18000,
+        "end_exclusive_unix": 1796509800,
+        "start_unix": 1796491800
+      }
+    ],
+    "first_fragment_end_exclusive": 1796494800,
+    "first_fragment_start": 1796491800,
+    "input_seconds": 21600,
+    "isolated_short_detected": [],
+    "second_fragment_end_exclusive": 1796509800,
+    "second_fragment_start": 1796495400,
+    "timezone": "Asia/Kolkata",
+    "trace": [
+      {
+        "awakeHR": 90,
+        "gate": "actigraphy",
+        "segmentEnd": 1796494799,
+        "segmentStart": 1796491800,
+        "start": 1796491800,
+        "verdict": "candidate"
+      },
+      {
+        "adaptiveThreshold": 103.49999999999999,
+        "deeplyQuiescent": true,
+        "effectiveThreshold": 85,
+        "gate": "hrConfirm",
+        "primaryThreshold": 85,
+        "runMedianHR": 55,
+        "verdict": "passed"
+      },
+      {
+        "elevated": 0,
+        "gate": "terminalWake",
+        "moving": 0,
+        "restingHR": 55,
+        "terminalStart": 1796494500,
+        "verdict": "insufficient"
+      },
+      {
+        "actigraphyStart": 1796491800,
+        "gate": "onsetBoundary",
+        "segmentStart": 1796491800,
+        "selected": 1796491800,
+        "verdict": "candidateAccepted",
+        "version": 1,
+        "wake": 1796494800
+      },
+      {
+        "awakeHR": 90,
+        "gate": "actigraphy",
+        "segmentEnd": 1796509799,
+        "segmentStart": 1796495400,
+        "start": 1796495400,
+        "verdict": "candidate"
+      },
+      {
+        "adaptiveThreshold": 103.49999999999999,
+        "deeplyQuiescent": true,
+        "effectiveThreshold": 85,
+        "gate": "hrConfirm",
+        "primaryThreshold": 85,
+        "runMedianHR": 55,
+        "verdict": "passed"
+      },
+      {
+        "elevated": 0,
+        "gate": "terminalWake",
+        "moving": 0,
+        "restingHR": 55,
+        "terminalStart": 1796509500,
+        "verdict": "insufficient"
+      },
+      {
+        "actigraphyStart": 1796495400,
+        "gate": "onsetBoundary",
+        "segmentStart": 1796495400,
+        "selected": 1796495400,
+        "verdict": "candidateAccepted",
+        "version": 1,
+        "wake": 1796509800
+      },
+      {
+        "elevated": 180,
+        "gate": "shortResumption",
+        "moderateMotion": 180,
+        "observed": 180,
+        "strongMotion": 180,
+        "verdict": "strongInterruption",
+        "wake": 1796509800
+      },
+      {
+        "gate": "resumptionMinute",
+        "observed": 60,
+        "start": 1796509800,
+        "verdict": "wakeAnchor"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796509860,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796509920,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796509980,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510040,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510100,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510160,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510220,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510280,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510340,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "resumptionMinute",
+        "nightHR": 55,
+        "observed": 60,
+        "quiet": 0,
+        "start": 1796510400,
+        "verdict": "rejected"
+      },
+      {
+        "gate": "shortResumption",
+        "verdict": "noSustainedResettling",
+        "wake": 1796509800
+      }
+    ]
+  },
+  "respiration": [
+    {
+      "beats": 300,
+      "breaths_per_minute": null,
+      "input_seconds": 300,
+      "longest_segment_seconds": 300,
+      "minimum_segment_seconds": 150,
+      "name": "constant_rr_300s",
+      "reason": "no usable RSA peak train \u2014 no accepted respiratory peak in eligible R-R windows",
+      "windows": 0
+    },
+    {
+      "beats": 1800,
+      "breaths_per_minute": null,
+      "input_seconds": 1800,
+      "longest_segment_seconds": 1800,
+      "minimum_segment_seconds": 150,
+      "name": "constant_rr_1800s",
+      "reason": "no usable RSA peak train \u2014 no accepted respiratory peak in eligible R-R windows",
+      "windows": 0
+    },
+    {
+      "beats": 0,
+      "breaths_per_minute": null,
+      "input_seconds": 600,
+      "longest_segment_seconds": 0,
+      "minimum_segment_seconds": 150,
+      "name": "no_rr_600s",
+      "reason": "needs at least 30 R-R beats from a still or sleep window",
+      "windows": 0
+    },
+    {
+      "beats": 600,
+      "breaths_per_minute": 15,
+      "input_seconds": 600,
+      "longest_segment_seconds": 600,
+      "minimum_segment_seconds": 150,
+      "name": "modulation_15rpm_600s",
+      "reason": null,
+      "windows": 2
+    }
+  ],
+  "source_directory": "/tmp/strap-reliability-candidate-61jwa440",
+  "source_ref": "source_directory",
+  "source_sha256": {
+    "ios/Shared/ActivityKind.swift": "2dff7cbbf7586feeb243003454f6e03e5f6cc7e3646fabf9acda0f8a9b1d809d",
+    "ios/Strap/Analysis/AnalysisTypes.swift": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+    "ios/Strap/Analysis/Hrv.swift": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d",
+    "ios/Strap/Analysis/Respiration.swift": "98488b3ac241bb22b939268064e3a3ca7f7dd6268c98ca5b847e0f27bcdd2bc7",
+    "ios/Strap/Analysis/SleepDetect.swift": "f29f53e16c74684c33e2ba6111cec7cc1734095ddf60ec06fcfee4794b44398b",
+    "ios/Strap/Analysis/SleepStager.swift": "55ca1f96b1181e839d8515d7f44a5fde6ad6dd611379f3e179eaa71f9d431899",
+    "ios/Strap/Band/BandHardwareEventDecoder.swift": "17f758f0f0882241d067ab22d3f8e492153c58ee98c44c88e0ffc91d69548fbd",
+    "ios/Strap/Band/BandLink.swift": "ad3fa95eaac086a22f780dbeb92a7197a1978f614779ddb99cc46a610caca6e0",
+    "ios/Strap/Band/HistoricalCaptureRecovery.swift": "3758ba234fe5df82bbad5915ff0deaa4b1d8048890bd57245e74a141483f17e2",
+    "ios/Strap/Protocol/BandChecksums.swift": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+    "ios/Strap/Protocol/Gen5Frame.swift": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+    "ios/Strap/Protocol/V18Record.swift": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad"
+  },
+  "synthetic_only": true,
+  "timezone_env": "UTC"
+}

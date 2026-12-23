@@ -1,0 +1,92 @@
+{
+  "scope": "native source-exact subset with fixture-only dependency types; not full iOS/XCTest",
+  "source_ref": "c9ebda6626ad8a70894ae9a84acac088692b3539",
+  "source_sha256": {
+    "ios/Strap/Analysis/HealthMonitor.swift": "47febcf6524f3fab001747fc3e40848e31b58acfd37b733826a8b15ef844f15f",
+    "ios/Strap/Analysis/CaptureAnalysis.swift": "b3ce08ca83685db4953fe44744628d1d4a2d6f65773d4f7647b6d21299009271",
+    "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8"
+  },
+  "swift_version": "Swift version 6.2.1 (swift-6.2.1-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "checks": [
+    {
+      "actual": null,
+      "expected": 16,
+      "name": "recorded_date_health_monitor",
+      "passed": false
+    },
+    {
+      "actual": null,
+      "expected": 16,
+      "name": "recorded_date_recovery_lookup",
+      "passed": false
+    },
+    {
+      "actual": 20,
+      "expected": 20,
+      "name": "exact_bounds_caller_fallback",
+      "passed": true
+    },
+    {
+      "actual": 20,
+      "expected": 16,
+      "name": "recorded_date_preferred",
+      "passed": false
+    },
+    {
+      "actual": 20,
+      "expected": 16,
+      "name": "recorded_date_preferred_reverse",
+      "passed": false
+    },
+    {
+      "actual": 0,
+      "expected": 0,
+      "name": "duplicate_current_night_not_baseline",
+      "passed": true
+    },
+    {
+      "actual": 20,
+      "expected": 20,
+      "name": "legacy_nil_zone",
+      "passed": true
+    },
+    {
+      "actual": 20,
+      "expected": 20,
+      "name": "legacy_invalid_zone",
+      "passed": true
+    },
+    {
+      "actual": null,
+      "expected": null,
+      "name": "wrong_bounds_rejected",
+      "passed": true
+    },
+    {
+      "actual": 6,
+      "expected": 7,
+      "name": "seven_prior_nights",
+      "passed": false
+    },
+    {
+      "actual": null,
+      "expected": 16,
+      "name": "current_and_future_not_baseline",
+      "passed": false
+    },
+    {
+      "actual": null,
+      "expected": null,
+      "name": "oxygen_never_promoted_to_measurement",
+      "passed": true
+    },
+    {
+      "actual": null,
+      "expected": 97,
+      "name": "oxygen_candidate_retained",
+      "passed": false
+    }
+  ],
+  "passed": 6,
+  "total": 13
+}

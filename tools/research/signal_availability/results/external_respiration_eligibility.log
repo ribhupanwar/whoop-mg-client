@@ -1,0 +1,44 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/21] Emitting module Strap
+[5/23] Compiling Strap SupportingTypes.swift
+[6/23] Compiling Strap V18Record.swift
+[7/23] Compiling Strap Hrv.swift
+[8/23] Compiling Strap Respiration.swift
+[9/23] Compiling Strap SleepDetect.swift
+[10/23] Compiling Strap SleepStager.swift
+[11/23] Compiling Strap AnalysisTypes.swift
+[12/23] Compiling Strap BandChecksums.swift
+[13/23] Compiling Strap Gen5Frame.swift
+[14/24] Wrapping AST for Strap for debugging
+[16/26] Compiling StrapTests RespirationUnavailableReasonTests.swift
+[17/26] Emitting module StrapTests
+[18/27] /tmp/strap-reliability-native-ixwmrvq2/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[19/27] Write sources
+[20/27] Wrapping AST for StrapTests for debugging
+[22/30] Compiling StrapReliabilityNativePackageDiscoveredTests all-discovered-tests.swift
+[23/30] Compiling StrapReliabilityNativePackageDiscoveredTests StrapTests.swift
+[24/30] Emitting module StrapReliabilityNativePackageDiscoveredTests
+[25/31] /tmp/strap-reliability-native-ixwmrvq2/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageTests.derived/runner.swift
+[26/31] Write sources
+[27/31] Wrapping AST for StrapReliabilityNativePackageDiscoveredTests for debugging
+[29/33] Compiling StrapReliabilityNativePackageTests runner.swift
+[30/33] Emitting module StrapReliabilityNativePackageTests
+[31/34] Wrapping AST for StrapReliabilityNativePackageTests for debugging
+[32/34] Write Objects.LinkFileList
+[33/34] Linking StrapReliabilityNativePackageTests.xctest
+Build complete! (23.58s)
+Test Suite 'Selected tests' started at 2026-12-07 20:08:00.958
+Test Suite 'RespirationUnavailableReasonTests' started at 2026-12-07 20:08:00.962
+Test Case 'RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort' started at 2026-12-07 20:08:00.962
+/tmp/strap-reliability-native-ixwmrvq2/Tests/StrapTests/RespirationUnavailableReasonTests.swift:49: error: RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort : XCTAssertEqual failed: ("Optional("no usable RSA peak train — no qualifying respiratory modulation in the eligible R-R windows")") is not equal to ("Optional("no usable RSA peak train — no continuous R-R segment met the 150 s analysis window requirements")") - 
+Test Case 'RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort' failed (0.003 seconds)
+Test Suite 'RespirationUnavailableReasonTests' failed at 2026-12-07 20:08:00.965
+	 Executed 1 test, with 1 failure (0 unexpected) in 0.003 (0.003) seconds
+Test Suite 'Selected tests' failed at 2026-12-07 20:08:00.965
+	 Executed 1 test, with 1 failure (0 unexpected) in 0.003 (0.003) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.
