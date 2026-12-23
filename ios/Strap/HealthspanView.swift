@@ -97,6 +97,7 @@ struct HealthspanView: View {
         return evaluation?.snapshot
     }
     private struct Inputs: Equatable {
+        let timeZone: TimeZone
         let date: Date
         let count: Int
         let includeHistoryComparison: Bool
@@ -109,7 +110,7 @@ struct HealthspanView: View {
     }
 
     private var inputs: Inputs {
-        Inputs(date: selectedEnd, count: window, includeHistoryComparison: showsHistoryComparison, days: store.band.days, detected: store.detectedBandActivities,
+        Inputs(timeZone: .current, date: selectedEnd, count: window, includeHistoryComparison: showsHistoryComparison, days: store.band.days, detected: store.detectedBandActivities,
                live: store.liveActivities, manual: store.manualActivities,
                runningVO2: store.qualifiedRunningVO2Observations, settings: store.settings)
     }
@@ -325,29 +326,7 @@ struct HealthspanView: View {
         guard case let .blocked(reason)? = evaluation else {
             return "Checking measured data for the selected seven days."
         }
-        switch reason {
-        case .missingProfile:
-            return "Confirm your age or date of birth and select your sex in Profile."
-        case .unsupportedAge:
-            return "The STRAP Fitness Age model currently supports ages 20 through 80."
-        case let .insufficientCoverage(nights, steps):
-            var missing: [String] = []
-            if nights < FitnessAgeModel.minRestingNights {
-                missing.append("resting heart rate on \(nights) of \(FitnessAgeModel.minRestingNights) required nights")
-            }
-            if steps < FitnessAgeModel.minCapturedDays {
-                missing.append("steps on \(steps) of \(FitnessAgeModel.minCapturedDays) required days")
-            }
-            return "In the selected seven days, STRAP recorded " + missing.joined(separator: " and ") + "."
-        case .missingWorkout:
-            return "No detected or live workout of at least 10 minutes with recorded heart rate started in the selected seven days."
-        case .heartRateOutsideModel:
-            return "The recorded resting heart rate is outside the model’s usable range for this profile."
-        case .unusableWorkoutData:
-            return "The recorded workout data could not produce an estimate for this window."
-        case .invalidWindow:
-            return "STRAP could not read the selected date range."
-        }
+        return reason.detail
     }
 
     private var paceTrendUnavailable: some View {
@@ -591,7 +570,7 @@ struct HealthspanView: View {
                                                runningVO2Observations: measuredVO2,
                                                calendar: calendar), comparison)
         }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, inputs == input else { return }
         points = input.settings.designPreview ? [] : result.0
         insights = input.settings.designPreview ? nil : result.1
         historyComparison = input.settings.designPreview ? nil : result.2
