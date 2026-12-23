@@ -84,7 +84,7 @@ final class HistoryDatabaseTests: XCTestCase {
 
     func testStorageMetricsAndIdleMaintenanceGuardrails() throws {
         let db = try HistoryDatabase(url: url)
-        _ = try db.insert([historySample(2000), historySample(2001)])
+        XCTAssertEqual(try db.commit([historySample(2000), historySample(2001)]), 2)
 
         let metrics = try db.storageMetrics()
         XCTAssertGreaterThan(metrics.pageCount, 0)
