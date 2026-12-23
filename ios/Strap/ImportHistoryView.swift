@@ -251,6 +251,7 @@ struct StravaIntegrationView: View {
     @AppStorage(RecordedRunHealthRelay.enabledKey) private var relayEnabled = false
     @State private var clientIdInput = WatchStravaKeychain.load()?.clientId ?? ""
     @State private var clientSecretInput = WatchStravaKeychain.load()?.clientSecret ?? ""
+    @State private var tokenBrokerInput = WatchStravaKeychain.load()?.tokenEndpointURL ?? ""
     @State private var consentAccepted = WatchStravaKeychain.load()?.consentGranted ?? false
     @State private var selectedID: UUID?
     @State private var exported: URL?
@@ -399,18 +400,29 @@ struct StravaIntegrationView: View {
             TextField("Strava API Client ID", text: $clientIdInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            SecureField("Personal Client Secret (optional)", text: $clientSecretInput)
+            SecureField("Personal Client Secret (required without broker)", text: $clientSecretInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            TextField("Self-hosted HTTPS token broker URL (optional)", text: $tokenBrokerInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
             Button(directStrava.isAuthorizing ? "Connecting…" : "Connect Strava with OAuth") {
                 Task {
                     await directStrava.startInteractiveOAuth(
                         clientId: clientIdInput,
-                        clientSecret: clientSecretInput
+                        clientSecret: clientSecretInput,
+                        tokenEndpointOverride: tokenBrokerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tokenBrokerInput
                     )
                 }
             }
-            .disabled(!consentAccepted || clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || directStrava.isAuthorizing)
+            .disabled(
+                !consentAccepted
+                    || clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || (clientSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && tokenBrokerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    || directStrava.isAuthorizing
+            )
 
             if directStrava.credentials?.isConfigured == true {
                 Toggle("Auto-upload Phone workouts", isOn: Binding(
@@ -445,7 +457,7 @@ struct StravaIntegrationView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            Text("Uses your own Strava API Client ID via PKCE OAuth. STRAP bundles no shared client secret. Credentials stay in Keychain.")
+            Text("Strava API v3 requires client_secret for token exchange (no direct secret-free PKCE). STRAP bundles no shared secret and no cloud service: enter your own personal Strava API Client Secret (Keychain only) or your own self-hosted HTTPS token-exchange broker URL.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

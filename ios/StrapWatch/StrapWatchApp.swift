@@ -236,7 +236,7 @@ struct WatchRunView: View {
                     stravaAccessToken = ""
                     stravaRefreshToken = ""
                 }
-                Text("Tokens remain in Watch Keychain only. Watch and iPhone share canonical upload receipts to avoid duplicate activities.")
+                Text("Strava API v3 requires your personal Client Secret (or an owner-hosted HTTPS token broker). Tokens remain in Watch Keychain only. Watch and iPhone share canonical upload receipts to avoid duplicate activities.")
                     .font(WatchTypography.caption)
             }
         }

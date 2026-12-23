@@ -108,6 +108,9 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     // MARK: - Authorization, Consent & Revocation (No Embedded Client Secret)
 
     func updateCredentials(_ credentials: WatchStravaCredentials) throws {
+        if let aid = credentials.athleteID {
+            try queue.switchAccount(to: aid)
+        }
         try WatchStravaKeychain.save(credentials)
         self.credentials = credentials
         self.lastAuthMessage = credentials.isConfigured ? "Strava authorized." : "Strava authorization incomplete."
@@ -135,16 +138,26 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         clientId: String,
         clientSecret: String? = nil,
         redirectURI: String = StravaOAuthProtocol.defaultRedirectURI,
-        tokenURL: URL = StravaOAuthProtocol.tokenEndpoint
+        tokenURL: URL = StravaOAuthProtocol.tokenEndpoint,
+        tokenEndpointOverride: String? = nil
     ) async throws -> WatchStravaCredentials {
+        let resolvedTokenURL: URL
+        let normalizedOverride: String?
+        if let rawOverride = tokenEndpointOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOverride.isEmpty {
+            resolvedTokenURL = try StravaOAuthProtocol.validateTokenEndpoint(rawOverride)
+            normalizedOverride = rawOverride
+        } else {
+            resolvedTokenURL = tokenURL
+            normalizedOverride = StravaOAuthProtocol.isDirectStravaHost(tokenURL) ? nil : tokenURL.absoluteString
+        }
         let auth = try StravaOAuthProtocol.parseCallback(url: callbackURL, expectedState: expectedState)
-        let req = StravaOAuthProtocol.tokenExchangeRequest(
+        let req = try StravaOAuthProtocol.tokenExchangeRequest(
             clientId: clientId,
             clientSecret: clientSecret,
             code: auth.code,
             codeVerifier: codeVerifier,
             redirectURI: redirectURI,
-            tokenURL: tokenURL
+            tokenURL: resolvedTokenURL
         )
         let (data, response) = try await transport.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -186,8 +199,12 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             autoUploadPhoneWorkouts: prior?.autoUploadPhoneWorkouts ?? true,
             autoUploadWatchRuns: prior?.autoUploadWatchRuns ?? true,
             autoUploadBandWorkouts: prior?.autoUploadBandWorkouts ?? false,
-            allowHealthKitOverlapSuppression: prior?.allowHealthKitOverlapSuppression ?? true
+            allowHealthKitOverlapSuppression: prior?.allowHealthKitOverlapSuppression ?? true,
+            tokenEndpointURL: normalizedOverride
         )
+        if let newAthleteID = saved.athleteID {
+            try queue.switchAccount(to: newAthleteID)
+        }
         try WatchStravaKeychain.save(saved)
         self.credentials = saved
         self.lastAuthMessage = athleteFullName.isEmpty
@@ -201,9 +218,10 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         let token = credentials?.accessToken ?? WatchStravaKeychain.load()?.accessToken
         if let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let req = StravaOAuthProtocol.deauthorizeRequest(accessToken: token, deauthorizeURL: deauthorizeURL)
-            _ = try? await session.data(for: req)
+            _ = try? await transport.data(for: req)
         }
         WatchStravaKeychain.clear()
+        queue.clearTransientAuthState()
         credentials = nil
         lastAuthMessage = "Strava authorization revoked and Keychain cleared."
         refreshStateSummary()
@@ -213,11 +231,18 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     func startInteractiveOAuth(
         clientId: String,
         clientSecret: String? = nil,
+        tokenEndpointOverride: String? = nil,
         redirectURI: String = StravaOAuthProtocol.defaultRedirectURI
     ) async {
         let pkce = StravaPKCE.generate()
         let authURL: URL
+        let resolvedTokenURL: URL
         do {
+            resolvedTokenURL = try StravaOAuthProtocol.validateTokenEndpoint(tokenEndpointOverride)
+            let secretTrimmed = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if StravaOAuthProtocol.isDirectStravaHost(resolvedTokenURL) && secretTrimmed.isEmpty {
+                throw StravaOAuthError.missingClientSecretOrBroker
+            }
             authURL = try StravaOAuthProtocol.authorizationURL(
                 clientId: clientId,
                 redirectURI: redirectURI,
@@ -254,7 +279,9 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
                 codeVerifier: pkce.codeVerifier,
                 clientId: clientId,
                 clientSecret: clientSecret,
-                redirectURI: redirectURI
+                redirectURI: redirectURI,
+                tokenURL: resolvedTokenURL,
+                tokenEndpointOverride: tokenEndpointOverride
             )
             await flushIfAuthorized()
         } catch {
@@ -517,7 +544,8 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     private func enqueueAndFlush(_ workout: StravaCanonicalWorkout, format: StravaUploadFormat) async -> Bool {
         do {
             if let creds = credentials, creds.allowHealthKitOverlapSuppression {
-                if workout.savedToHealthKit || (await externalHealthOverlapProvider?(workout) == true) {
+                if (workout.source == .phoneWorkout && workout.savedToHealthKit)
+                    || (await externalHealthOverlapProvider?(workout) == true) {
                     return false
                 }
             }
@@ -574,7 +602,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     func handleAppBecameActive() async {
         credentials = WatchStravaKeychain.load()
         refreshCounters()
-        if pendingCount > 0 || (try? queue.uploadedReceipts()) != nil {
+        if pendingCount > 0 || queue.hasUnreconciledUploads() {
             await flushIfAuthorized()
         } else {
             refreshStateSummary()

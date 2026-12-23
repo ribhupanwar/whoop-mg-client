@@ -23,6 +23,7 @@ struct WatchStravaCredentials: Codable, Equatable {
     var autoUploadWatchRuns: Bool = true
     var autoUploadBandWorkouts: Bool = false
     var allowHealthKitOverlapSuppression: Bool = true
+    var tokenEndpointURL: String? = nil
 
     init(
         clientId: String,
@@ -38,7 +39,8 @@ struct WatchStravaCredentials: Codable, Equatable {
         autoUploadPhoneWorkouts: Bool = true,
         autoUploadWatchRuns: Bool = true,
         autoUploadBandWorkouts: Bool = false,
-        allowHealthKitOverlapSuppression: Bool = true
+        allowHealthKitOverlapSuppression: Bool = true,
+        tokenEndpointURL: String? = nil
     ) {
         self.clientId = clientId
         self.clientSecret = clientSecret
@@ -54,6 +56,7 @@ struct WatchStravaCredentials: Codable, Equatable {
         self.autoUploadWatchRuns = autoUploadWatchRuns
         self.autoUploadBandWorkouts = autoUploadBandWorkouts
         self.allowHealthKitOverlapSuppression = allowHealthKitOverlapSuppression
+        self.tokenEndpointURL = tokenEndpointURL
     }
 
     init(from decoder: Decoder) throws {
@@ -72,6 +75,7 @@ struct WatchStravaCredentials: Codable, Equatable {
         autoUploadWatchRuns = try c.decodeIfPresent(Bool.self, forKey: .autoUploadWatchRuns) ?? true
         autoUploadBandWorkouts = try c.decodeIfPresent(Bool.self, forKey: .autoUploadBandWorkouts) ?? false
         allowHealthKitOverlapSuppression = try c.decodeIfPresent(Bool.self, forKey: .allowHealthKitOverlapSuppression) ?? true
+        tokenEndpointURL = try c.decodeIfPresent(String.self, forKey: .tokenEndpointURL)
     }
 
     var hasWriteScope: Bool {
@@ -100,10 +104,23 @@ struct WatchStravaCredentials: Codable, Equatable {
             && hasWriteScope
     }
 
+    var usesCustomTokenBroker: Bool {
+        guard let raw = tokenEndpointURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let url = try? StravaOAuthProtocol.validateTokenEndpoint(raw) else {
+            return false
+        }
+        return !StravaOAuthProtocol.isDirectStravaHost(url)
+    }
+
     var canRefresh: Bool {
-        consentGranted
-            && !clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard consentGranted,
+              !clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        // Strava API v3 requires client_secret when calling www.strava.com directly.
+        // Secret-free refresh is permitted only with an owner-hosted HTTPS token broker.
+        return usesCustomTokenBroker || !clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func needsRefresh(now: Date = Date()) -> Bool {
@@ -310,7 +327,29 @@ protocol StravaHTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
 
-extension URLSession: StravaHTTPTransport {}
+#if canImport(FoundationNetworking)
+extension URLSession: StravaHTTPTransport {
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await withCheckedThrowingContinuation { continuation in
+            dataTask(with: request) { data, response, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, let response {
+                    continuation.resume(returning: (data, response))
+                } else {
+                    continuation.resume(throwing: URLError(.badServerResponse))
+                }
+            }.resume()
+        }
+    }
+}
+#else
+extension URLSession: StravaHTTPTransport {
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await data(for: request, delegate: nil)
+    }
+}
+#endif
 
 final class WatchStravaUploadQueue {
     struct QueuedJob: Codable {
@@ -351,6 +390,12 @@ final class WatchStravaUploadQueue {
     private let onCredentialsUpdated: ((WatchStravaCredentials) -> Void)?
     private var isFlushing = false
 
+    struct AccountMarker: Codable, Equatable {
+        var athleteID: Int?
+    }
+
+    private var accountURL: URL { files.root.appendingPathComponent("strava_account.json") }
+    private var athletesDir: URL { files.root.appendingPathComponent("strava_athletes", isDirectory: true) }
     private var uploadedLedgerURL: URL { files.root.appendingPathComponent("strava_uploaded.json") }
     private var receiptsLedgerURL: URL { files.root.appendingPathComponent("strava_receipts.json") }
     private var acceptedURL: URL { files.root.appendingPathComponent("strava_accepted.json") }
@@ -360,6 +405,74 @@ final class WatchStravaUploadQueue {
     private var legacyQueueDir: URL { files.root.appendingPathComponent("strava_queue", isDirectory: true) }
     private var jobsDir: URL { files.root.appendingPathComponent("strava_jobs", isDirectory: true) }
     private var quarantineDir: URL { files.root.appendingPathComponent("strava_quarantine", isDirectory: true) }
+
+    private var accountScopedFilenames: [String] {
+        [
+            "strava_uploaded.json",
+            "strava_receipts.json",
+            "strava_accepted.json",
+            "strava_inflight.json",
+            "strava_backoff.json",
+            "strava_rate_limit.json",
+        ]
+    }
+
+    /// Archives the previous athlete's ledgers and restores the target athlete's ledgers
+    /// without ever discarding queued pending workouts.
+    @discardableResult
+    func switchAccount(to newAthleteID: Int?) throws -> Bool {
+        let fm = FileManager.default
+        let current = try? files.read(AccountMarker.self, at: accountURL)
+        guard let target = newAthleteID else {
+            return false
+        }
+        if let existing = current?.athleteID, existing == target {
+            return false
+        }
+        if let existing = current?.athleteID, existing != target {
+            let archiveDir = athletesDir.appendingPathComponent(String(existing), isDirectory: true)
+            try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+            for name in accountScopedFilenames {
+                let active = files.root.appendingPathComponent(name)
+                let archived = archiveDir.appendingPathComponent(name)
+                if fm.fileExists(atPath: archived.path) {
+                    try fm.removeItem(at: archived)
+                }
+                if fm.fileExists(atPath: active.path) {
+                    try fm.moveItem(at: active, to: archived)
+                }
+            }
+            let restoreDir = athletesDir.appendingPathComponent(String(target), isDirectory: true)
+            if fm.fileExists(atPath: restoreDir.path) {
+                for name in accountScopedFilenames {
+                    let archived = restoreDir.appendingPathComponent(name)
+                    let active = files.root.appendingPathComponent(name)
+                    if fm.fileExists(atPath: archived.path) {
+                        if fm.fileExists(atPath: active.path) {
+                            try fm.removeItem(at: active)
+                        }
+                        try fm.moveItem(at: archived, to: active)
+                    }
+                }
+            }
+            try files.write(AccountMarker(athleteID: target), to: accountURL)
+            return true
+        }
+        try files.write(AccountMarker(athleteID: target), to: accountURL)
+        return false
+    }
+
+    /// Clears transient in-flight state on disconnect/revocation while preserving
+    /// queued workouts, accepted upload IDs, and already-uploaded dedup receipts.
+    func clearTransientAuthState() {
+        try? FileManager.default.removeItem(at: inFlightURL)
+    }
+
+    func hasUnreconciledUploads() -> Bool {
+        if FileManager.default.fileExists(atPath: inFlightURL.path) { return true }
+        if let accepted = try? readAccepted(), !accepted.isEmpty { return true }
+        return false
+    }
 
     init(
         files: WatchRunFiles = WatchRunFiles(),
@@ -712,10 +825,10 @@ final class WatchStravaUploadQueue {
         defer { isFlushing = false }
 
         // Fail closed immediately on unreadable ledgers without mutating them.
-        let uploadedIDSet: Set<String>
-        let receipts: [String: StravaUploadedReceipt]
+        var uploadedIDSet: Set<String>
+        var receipts: [String: StravaUploadedReceipt]
         var acceptedMap: [String: Int]
-        let inFlight: InFlightAttempt?
+        var inFlight: InFlightAttempt?
         var backoffs: [String: JobBackoff]
         var rateLimit: StravaRateLimitSnapshot
         do {
@@ -727,6 +840,21 @@ final class WatchStravaUploadQueue {
             rateLimit = try currentRateLimitState()
         } catch {
             return .failed("Upload ledger is unreadable — raw data preserved")
+        }
+
+        if let athleteID = credentials?.athleteID {
+            do {
+                if try switchAccount(to: athleteID) {
+                    uploadedIDSet = try readUploadedIDs()
+                    receipts = try uploadedReceipts()
+                    acceptedMap = try readAccepted()
+                    inFlight = try readInFlight()
+                    backoffs = try readBackoffs()
+                    rateLimit = try currentRateLimitState()
+                }
+            } catch {
+                return .failed("Could not isolate account ledger: \(error.localizedDescription)")
+            }
         }
 
         _ = quarantineCorruptJobFilesIfAny()
@@ -754,6 +882,9 @@ final class WatchStravaUploadQueue {
                 try? WatchStravaKeychain.save(activeCreds)
                 onCredentialsUpdated?(activeCreds)
             } catch let oauthErr as StravaOAuthError {
+                if case .revokedOrExpiredToken = oauthErr {
+                    invalidateExpiredTokens(&activeCreds)
+                }
                 return .failed(oauthErr.localizedDescription)
             } catch {
                 return .failed("Token refresh failed: \(error.localizedDescription)")
@@ -761,11 +892,13 @@ final class WatchStravaUploadQueue {
         }
 
         var uploadedCount = 0
+        var firstFailureMessage: String?
 
         for job in pending {
             if let backoff = backoffs[job.storageKey] ?? backoffs[job.canonicalID] {
                 if backoff.permanentlyFailed {
-                    return .failed(backoff.lastError)
+                    if firstFailureMessage == nil { firstFailureMessage = backoff.lastError }
+                    continue
                 }
                 if backoff.nextRetryUnix > nowProvider().timeIntervalSince1970 {
                     continue
@@ -843,7 +976,7 @@ final class WatchStravaUploadQueue {
                 // check Strava athlete activities by external_id / time window before uploading again.
                 if let previousInFlight = inFlight,
                    previousInFlight.canonicalID == job.canonicalID || previousInFlight.storageKey == job.storageKey {
-                    if let matchedActivityID = try await reconcileResponseLoss(
+                    if case .matched(let matchedActivityID) = try await reconcileResponseLoss(
                         for: previousInFlight,
                         creds: &activeCreds,
                         rateLimit: &rateLimit
@@ -907,43 +1040,82 @@ final class WatchStravaUploadQueue {
                     uploadedCount += 1
                 }
             } catch let validationError as StravaUploadValidationError {
-                try? markPermanentlyFailed(for: job, backoffs: &backoffs, reason: validationError.localizedDescription)
-                return .failed(validationError.localizedDescription)
+                do {
+                    try markPermanentlyFailed(for: job, backoffs: &backoffs, reason: validationError.localizedDescription)
+                } catch {
+                    return .failed("Could not persist failed upload state: \(error.localizedDescription)")
+                }
+                if firstFailureMessage == nil { firstFailureMessage = validationError.localizedDescription }
+                continue
+            } catch let oauthErr as StravaOAuthError {
+                if case .revokedOrExpiredToken = oauthErr {
+                    invalidateExpiredTokens(&activeCreds)
+                }
+                return .failed(oauthErr.localizedDescription)
             } catch let transportError as StravaTransportError {
                 switch transportError {
                 case .unauthorized:
+                    invalidateExpiredTokens(&activeCreds)
                     return .failed(StravaOAuthError.revokedOrExpiredToken.localizedDescription)
                 case .rateLimited(let retryAfter):
-                    try? scheduleRetryBackoff(
-                        for: job,
-                        backoffs: &backoffs,
-                        reason: "Strava rate limit reached",
-                        retryAfter: retryAfter
-                    )
+                    do {
+                        try scheduleRetryBackoff(
+                            for: job,
+                            backoffs: &backoffs,
+                            reason: "Strava rate limit reached",
+                            retryAfter: retryAfter
+                        )
+                    } catch {
+                        return .failed("Could not persist rate-limit backoff: \(error.localizedDescription)")
+                    }
                     return .failed("Strava rate limit reached (HTTP 429)")
                 case .permanentUploadRejection(let message):
-                    try? markPermanentlyFailed(for: job, backoffs: &backoffs, reason: message)
-                    return .failed(message)
+                    do {
+                        try markPermanentlyFailed(for: job, backoffs: &backoffs, reason: message)
+                    } catch {
+                        return .failed("Could not persist failed upload state: \(error.localizedDescription)")
+                    }
+                    if firstFailureMessage == nil { firstFailureMessage = message }
+                    continue
                 case .transient(let message, let retryAfter):
-                    try? scheduleRetryBackoff(for: job, backoffs: &backoffs, reason: message, retryAfter: retryAfter)
+                    do {
+                        try scheduleRetryBackoff(for: job, backoffs: &backoffs, reason: message, retryAfter: retryAfter)
+                    } catch {
+                        return .failed("Could not persist retry backoff: \(error.localizedDescription)")
+                    }
                     return .failed(message)
                 }
             } catch {
-                try? scheduleRetryBackoff(
-                    for: job,
-                    backoffs: &backoffs,
-                    reason: error.localizedDescription,
-                    retryAfter: nil
-                )
+                do {
+                    try scheduleRetryBackoff(
+                        for: job,
+                        backoffs: &backoffs,
+                        reason: error.localizedDescription,
+                        retryAfter: nil
+                    )
+                } catch {
+                    return .failed("Could not persist retry backoff: \(error.localizedDescription)")
+                }
                 return .failed(error.localizedDescription)
             }
         }
 
+        if let failure = firstFailureMessage {
+            return .failed(failure)
+        }
         let remainingCount = pendingJobs().count
         if remainingCount > 0 {
             return .queued(pendingCount: remainingCount)
         }
         return uploadedCount > 0 ? .uploaded : .idle
+    }
+
+    private func invalidateExpiredTokens(_ creds: inout WatchStravaCredentials) {
+        creds.accessToken = ""
+        creds.refreshToken = ""
+        creds.expiresAtUnix = 0
+        try? WatchStravaKeychain.save(creds)
+        onCredentialsUpdated?(creds)
     }
 
     // MARK: - HTTP Operations
@@ -1007,10 +1179,12 @@ final class WatchStravaUploadQueue {
         guard creds.canRefresh else {
             throw StravaOAuthError.revokedOrExpiredToken
         }
-        let req = StravaOAuthProtocol.refreshRequest(
+        let tokenURL = try StravaOAuthProtocol.validateTokenEndpoint(creds.tokenEndpointURL)
+        let req = try StravaOAuthProtocol.refreshRequest(
             clientId: creds.clientId,
             clientSecret: creds.clientSecret,
-            refreshToken: creds.refreshToken
+            refreshToken: creds.refreshToken,
+            tokenURL: tokenURL
         )
         let (data, response) = try await transport.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -1200,19 +1374,24 @@ final class WatchStravaUploadQueue {
         return .stillProcessing
     }
 
+    private enum ReconcileResult {
+        case matched(Int?)
+        case notFound
+    }
+
     private func reconcileResponseLoss(
         for attempt: InFlightAttempt,
         creds: inout WatchStravaCredentials,
         rateLimit: inout StravaRateLimitSnapshot
-    ) async throws -> Int? {
+    ) async throws -> ReconcileResult {
         if let uid = attempt.uploadID, uid > 0 {
             let confirmed = try await confirmUploadWithRefresh(id: uid, creds: &creds, rateLimit: &rateLimit)
             switch confirmed {
-            case .ready(let aid), .duplicate(let aid): return aid ?? -1
-            case .stillProcessing: return nil
+            case .ready(let aid), .duplicate(let aid): return .matched(aid)
+            case .stillProcessing: return .notFound
             }
         }
-        guard creds.hasReadScope else { return nil }
+        guard creds.hasReadScope else { return .notFound }
         let after = Int(max(0, attempt.startedAtUnix - 120))
         let before = Int(attempt.endedAtUnix + 120)
         var components = URLComponents(string: "https://www.strava.com/api/v3/athlete/activities")!
@@ -1224,12 +1403,12 @@ final class WatchStravaUploadQueue {
         var req = URLRequest(url: components.url!)
         req.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await transport.data(for: req)
-        guard let http = response as? HTTPURLResponse else { return nil }
+        guard let http = response as? HTTPURLResponse else { return .notFound }
         rateLimit.update(from: http, now: nowProvider())
         try? files.write(rateLimit, to: rateLimitURL)
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 { throw StravaTransportError.unauthorized }
-            return nil
+            return .notFound
         }
         struct ActivitySummary: Decodable {
             let id: Int
@@ -1237,9 +1416,9 @@ final class WatchStravaUploadQueue {
             let start_date: String?
             let elapsed_time: Double?
         }
-        guard let list = try? JSONDecoder().decode([ActivitySummary].self, from: data) else { return nil }
+        guard let list = try? JSONDecoder().decode([ActivitySummary].self, from: data) else { return .notFound }
         if let exact = list.first(where: { $0.external_id == attempt.externalID }) {
-            return exact.id
+            return .matched(exact.id)
         }
         let iso = ISO8601DateFormatter()
         for act in list {
@@ -1259,11 +1438,11 @@ final class WatchStravaUploadQueue {
                     uploadedAtUnix: 0
                 )
                 if probe.overlapsWindow(startUnix: attempt.startedAtUnix, endUnix: attempt.endedAtUnix) {
-                    return act.id
+                    return .matched(act.id)
                 }
             }
         }
-        return nil
+        return .notFound
     }
 
     private func extractDuplicateActivityID(from errorText: String) -> Int? {

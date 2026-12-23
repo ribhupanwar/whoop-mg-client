@@ -224,7 +224,7 @@ enum StravaSportKind: String, Codable, Equatable, CaseIterable {
         case .row: return (15, 14)            // rowing / indoor_rowing
         case .swim: return (5, 17)            // swimming / lap_swimming
         case .strengthTraining: return (10, 20) // training / strength_training
-        case .functionalFitness: return (10, 10) // training / cardio_training (CrossFit / Hybrid)
+        case .functionalFitness: return (10, 26) // training / cardio_training (CrossFit / Hybrid)
         case .hiit: return (10, 62)           // training / hiit
         case .elliptical: return (4, 15)      // fitness_equipment / elliptical
         case .stairStepper: return (4, 16)    // fitness_equipment / stair_climbing
@@ -603,9 +603,10 @@ enum StravaActivityFileEncoder {
         } else {
             // Indoor / summary-HR workouts with no 1 Hz trace emit boundary anchor records
             // with measured session averages instead of fabricating artificial fluctuations.
+            let summaryHRValue = avgHR == 0xFF ? nil : Int(avgHR)
             effectiveRecords = [
-                StravaWorkoutSample(unix: workout.startedAtUnix, heartRateBPM: Int(avgHR), distanceMeters: 0),
-                StravaWorkoutSample(unix: workout.endedAtUnix, heartRateBPM: Int(avgHR), distanceMeters: workout.distanceMeters)
+                StravaWorkoutSample(unix: workout.startedAtUnix, heartRateBPM: summaryHRValue, distanceMeters: 0),
+                StravaWorkoutSample(unix: workout.endedAtUnix, heartRateBPM: summaryHRValue, distanceMeters: workout.distanceMeters)
             ]
         }
 
@@ -905,6 +906,8 @@ struct StravaPKCE: Equatable {
 
 enum StravaOAuthError: LocalizedError, Equatable {
     case missingClientID
+    case missingClientSecretOrBroker
+    case insecureBrokerURL
     case stateMismatch
     case authorizationDenied(String)
     case missingAuthorizationCode
@@ -916,6 +919,8 @@ enum StravaOAuthError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .missingClientID: return "Enter your Strava API Client ID before connecting."
+        case .missingClientSecretOrBroker: return "Strava API v3 requires either your personal Client Secret (stored in Keychain) or your own HTTPS token-exchange broker URL."
+        case .insecureBrokerURL: return "Token-exchange broker URL must use HTTPS (localhost allowed for testing)."
         case .stateMismatch: return "OAuth callback state did not match this request."
         case .authorizationDenied(let reason): return "Strava authorization denied: \(reason)"
         case .missingAuthorizationCode: return "Strava OAuth callback did not return an authorization code."
@@ -1011,6 +1016,27 @@ enum StravaOAuthProtocol {
         return Data(body.utf8)
     }
 
+    static func isDirectStravaHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "www.strava.com" || host == "strava.com" || host.hasSuffix(".strava.com")
+    }
+
+    static func validateTokenEndpoint(_ raw: String?) throws -> URL {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return tokenEndpoint }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            throw StravaOAuthError.insecureBrokerURL
+        }
+        let isLocal = host == "localhost" || host == "127.0.0.1"
+        guard scheme == "https" || (scheme == "http" && isLocal) else {
+            throw StravaOAuthError.insecureBrokerURL
+        }
+        return url
+    }
+
     static func tokenExchangeRequest(
         clientId: String,
         clientSecret: String?,
@@ -1018,7 +1044,11 @@ enum StravaOAuthProtocol {
         codeVerifier: String? = nil,
         redirectURI: String? = nil,
         tokenURL: URL = tokenEndpoint
-    ) -> URLRequest {
+    ) throws -> URLRequest {
+        let trimmedSecret = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isDirectStravaHost(tokenURL) && trimmedSecret.isEmpty {
+            throw StravaOAuthError.missingClientSecretOrBroker
+        }
         var req = URLRequest(url: tokenURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 20
@@ -1034,8 +1064,8 @@ enum StravaOAuthProtocol {
         if let redirectURI, !redirectURI.isEmpty {
             pairs.append(("redirect_uri", redirectURI))
         }
-        if let secret = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty {
-            pairs.append(("client_secret", secret))
+        if !trimmedSecret.isEmpty {
+            pairs.append(("client_secret", trimmedSecret))
         }
         req.httpBody = formEncodedBody(pairs)
         return req
@@ -1046,7 +1076,11 @@ enum StravaOAuthProtocol {
         clientSecret: String?,
         refreshToken: String,
         tokenURL: URL = tokenEndpoint
-    ) -> URLRequest {
+    ) throws -> URLRequest {
+        let trimmedSecret = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isDirectStravaHost(tokenURL) && trimmedSecret.isEmpty {
+            throw StravaOAuthError.missingClientSecretOrBroker
+        }
         var req = URLRequest(url: tokenURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 20
@@ -1056,8 +1090,8 @@ enum StravaOAuthProtocol {
             ("grant_type", "refresh_token"),
             ("refresh_token", refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)),
         ]
-        if let secret = clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines), !secret.isEmpty {
-            pairs.append(("client_secret", secret))
+        if !trimmedSecret.isEmpty {
+            pairs.append(("client_secret", trimmedSecret))
         }
         req.httpBody = formEncodedBody(pairs)
         return req

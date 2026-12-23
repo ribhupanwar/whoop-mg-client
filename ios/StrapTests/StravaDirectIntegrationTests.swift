@@ -209,7 +209,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         let readOnlyURL = URL(string: "strap-strava://localhost/oauth/callback?code=abc&scope=read&state=\(pkce.state)")!
         XCTAssertThrowsError(try StravaOAuthProtocol.parseCallback(url: readOnlyURL, expectedState: pkce.state))
 
-        // Full token exchange + deauthorization with mock endpoint
+        // Direct Strava endpoint without personal client_secret MUST fail closed
         let probe = MockState()
         let transport = MockStravaTransport { req in
             let path = req.url?.path ?? ""
@@ -237,14 +237,48 @@ final class StravaDirectIntegrationTests: XCTestCase {
             StravaDirectSyncManager(storageRoot: dir, transport: transport, loadCredentials: false)
         }
         let goodURL = URL(string: "strap-strava://localhost/oauth/callback?code=authcode99&scope=read,activity:write,activity:read_all&state=\(pkce.state)")!
-        let creds = try await manager.handleOAuthCallback(
-            goodURL, expectedState: pkce.state, codeVerifier: pkce.codeVerifier, clientId: "123456"
+
+        do {
+            _ = try await manager.handleOAuthCallback(
+                goodURL, expectedState: pkce.state, codeVerifier: pkce.codeVerifier, clientId: "123456"
+            )
+            XCTFail("Direct Strava token exchange without client_secret must be rejected")
+        } catch let err as StravaOAuthError {
+            XCTAssertEqual(err, .missingClientSecretOrBroker)
+        }
+
+        // Insecure non-HTTPS external broker URL MUST be rejected
+        do {
+            _ = try await manager.handleOAuthCallback(
+                goodURL, expectedState: pkce.state, codeVerifier: pkce.codeVerifier, clientId: "123456",
+                tokenEndpointOverride: "http://insecure.example.com/oauth/token"
+            )
+            XCTFail("Insecure HTTP broker URL must be rejected")
+        } catch let err as StravaOAuthError {
+            XCTAssertEqual(err, .insecureBrokerURL)
+        }
+
+        // Owner-hosted HTTPS broker mode succeeds WITHOUT client_secret on device (PKCE code_verifier forwarded)
+        let brokerCreds = try await manager.handleOAuthCallback(
+            goodURL, expectedState: pkce.state, codeVerifier: pkce.codeVerifier, clientId: "123456",
+            tokenEndpointOverride: "https://broker.example.com/oauth/token"
         )
         XCTAssertTrue(probe.read(\.sawVerifier))
-        XCTAssertFalse(probe.read(\.sawSecret), "No embedded or fabricated client secret may be sent")
-        XCTAssertTrue(creds.isConfigured)
-        XCTAssertEqual(creds.athleteName, "Ribhu P")
-        XCTAssertTrue(creds.consentGranted)
+        XCTAssertFalse(probe.read(\.sawSecret), "Broker mode must keep client_secret off the device")
+        XCTAssertTrue(brokerCreds.usesCustomTokenBroker)
+        XCTAssertTrue(brokerCreds.canRefresh)
+        XCTAssertTrue(brokerCreds.isConfigured)
+        XCTAssertEqual(brokerCreds.athleteName, "Ribhu P")
+        XCTAssertTrue(brokerCreds.consentGranted)
+
+        // Direct personal-app mode WITH owner's Keychain client_secret succeeds
+        let directCreds = try await manager.handleOAuthCallback(
+            goodURL, expectedState: pkce.state, codeVerifier: pkce.codeVerifier,
+            clientId: "123456", clientSecret: "owner_personal_secret"
+        )
+        XCTAssertTrue(probe.read(\.sawSecret), "Direct Strava mode must pass owner's personal client_secret")
+        XCTAssertFalse(directCreds.usesCustomTokenBroker)
+        XCTAssertTrue(directCreds.canRefresh)
 
         await manager.revokeAuthorization()
         XCTAssertTrue(probe.read(\.sawDeauth))
@@ -298,7 +332,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         XCTAssertEqual(laps.first?.fields[15]?.first, 152)
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(sessions.first?.fields[5]?.first, 10) // training
-        XCTAssertEqual(sessions.first?.fields[6]?.first, 10) // cardio_training (CrossFit / Hybrid)
+        XCTAssertEqual(sessions.first?.fields[6]?.first, 26) // cardio_training (CrossFit / Hybrid)
         XCTAssertEqual(FITInspector.u16(sessions.first?.fields[11]), UInt16.max, "Unmeasured calories stay invalid sentinel")
 
         let tcxData = try StravaActivityFileEncoder.encodeTCX(workout)
@@ -391,7 +425,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         )
 
         let creds = WatchStravaCredentials(
-            clientId: "cid", clientSecret: "", accessToken: "tok", refreshToken: "ref",
+            clientId: "cid", clientSecret: "owner_secret", accessToken: "tok", refreshToken: "ref",
             expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write,activity:read_all"
         )
 
@@ -492,7 +526,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         }
 
         let expiredCreds = WatchStravaCredentials(
-            clientId: "cid", clientSecret: "", accessToken: "old_tok", refreshToken: "ref_1",
+            clientId: "cid", clientSecret: "owner_secret", accessToken: "old_tok", refreshToken: "ref_1",
             expiresAtUnix: clockNow.timeIntervalSince1970 - 60, grantedScope: "activity:write,activity:read_all"
         )
 
@@ -566,5 +600,145 @@ final class StravaDirectIntegrationTests: XCTestCase {
         guard case .failed = state else { return XCTFail("Corrupt uploaded ledger must fail closed") }
         XCTAssertEqual(try Data(contentsOf: ledgerURL), Data("{corrupt-json".utf8))
         XCTAssertEqual(q.pendingJobsCount(), 1)
+    }
+
+    func testAccountSwitchIsolationAndDisconnectPreservesQueue() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = WatchRunFiles(root: dir)
+
+        let probe = MockState()
+        let transport = MockStravaTransport { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v3/uploads", req.httpMethod == "POST" {
+                let n = probe.read { s -> Int in
+                    s.postCount += 1
+                    return s.postCount
+                }
+                return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"id":\#(600 + n),"activity_id":\#(900 + n)}"#.utf8))
+            }
+            if path.hasPrefix("/api/v3/uploads/") {
+                let id = Int(path.split(separator: "/").last ?? "0") ?? 0
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"id":\#(id),"activity_id":\#(id + 300)}"#.utf8))
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let queue = WatchStravaUploadQueue(
+            files: files,
+            transport: transport,
+            pollIntervalSeconds: 0,
+            maxPollAttempts: 2
+        )
+
+        let credsA = WatchStravaCredentials(
+            clientId: "cid", clientSecret: "sec", accessToken: "tokA", refreshToken: "refA",
+            expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write,activity:read_all",
+            athleteID: 101
+        )
+        let credsB = WatchStravaCredentials(
+            clientId: "cid", clientSecret: "sec", accessToken: "tokB", refreshToken: "refB",
+            expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write,activity:read_all",
+            athleteID: 202
+        )
+
+        // Athlete A uploads workout W1
+        let w1 = makeGPSWorkout(startOffset: 0, duration: 600)
+        XCTAssertTrue(try queue.enqueue(w1))
+        let resA = await queue.flush(credentials: credsA)
+        XCTAssertEqual(resA, .uploaded)
+        XCTAssertTrue(queue.uploadedIDs().contains(w1.canonicalID))
+
+        // Disconnect clears transient in-flight state while keeping queued workout W2
+        let w2 = makeGPSWorkout(startOffset: 5_000, duration: 600)
+        XCTAssertTrue(try queue.enqueue(w2))
+        queue.clearTransientAuthState()
+        XCTAssertEqual(queue.pendingJobsCount(), 1)
+
+        // Switch to Athlete B: A's W1 receipt must NOT leak, and pending W2 must upload cleanly!
+        let resB = await queue.flush(credentials: credsB)
+        XCTAssertEqual(resB, .uploaded)
+        XCTAssertFalse(queue.uploadedIDs().contains(w1.canonicalID), "Athlete A receipts must not leak to Athlete B")
+        XCTAssertTrue(queue.uploadedIDs().contains(w2.canonicalID))
+
+        // Switching back to Athlete A restores A's dedup ledger for W1!
+        XCTAssertTrue(try queue.switchAccount(to: 101))
+        XCTAssertTrue(queue.uploadedIDs().contains(w1.canonicalID))
+        XCTAssertFalse(queue.uploadedIDs().contains(w2.canonicalID))
+    }
+
+    func testPermanentFailureDoesNotStarveSubsequentValidWorkout() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = WatchRunFiles(root: dir)
+
+        let probe = MockState()
+        let transport = MockStravaTransport { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v3/uploads", req.httpMethod == "POST" {
+                probe.record { $0.postCount += 1 }
+                return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"id":801,"activity_id":901}"#.utf8))
+            }
+            if path == "/api/v3/uploads/801" {
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"id":801,"activity_id":901}"#.utf8))
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let queue = WatchStravaUploadQueue(
+            files: files,
+            transport: transport,
+            pollIntervalSeconds: 0,
+            maxPollAttempts: 2
+        )
+        let creds = WatchStravaCredentials(
+            clientId: "cid", clientSecret: "sec", accessToken: "tok", refreshToken: "ref",
+            expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write,activity:read_all"
+        )
+
+        // Write an invalid workout directly to jobsDir (earlier timestamp than valid workout)
+        let badWorkout = StravaCanonicalWorkout(
+            canonicalID: "bad-early-job",
+            source: .phoneWorkout,
+            sport: .strengthTraining,
+            title: "Corrupt HR",
+            notes: nil,
+            startedAtUnix: baseUnix,
+            endedAtUnix: baseUnix + 300,
+            movingSeconds: 300,
+            distanceMeters: 0,
+            totalCalories: nil,
+            isIndoor: true,
+            savedToHealthKit: false,
+            samples: [StravaWorkoutSample(unix: baseUnix + 10, heartRateBPM: 299)],
+            segments: [],
+            summaryAvgHeartRateBPM: nil,
+            summaryMaxHeartRateBPM: nil,
+            summaryHeartRateSampleCount: 1
+        )
+        let badJob = WatchStravaUploadQueue.QueuedJob(
+            storageKey: badWorkout.canonicalID,
+            canonicalID: badWorkout.canonicalID,
+            workout: badWorkout,
+            legacyWatchRun: nil,
+            format: .fit,
+            createdAtUnix: baseUnix
+        )
+        let jobsDir = dir.appendingPathComponent("strava_jobs", isDirectory: true)
+        try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
+        try files.write(badJob, to: jobsDir.appendingPathComponent("bad-early-job.json"))
+
+        let goodWorkout = makeGPSWorkout(startOffset: 10_000, duration: 600)
+        XCTAssertTrue(try queue.enqueue(goodWorkout))
+
+        let state = await queue.flush(credentials: creds)
+        guard case .failed = state else { return XCTFail("Expected surfaced failure for bad job") }
+        XCTAssertEqual(probe.read(\.postCount), 1, "Subsequent valid workout must NOT be starved by earlier bad job")
+        XCTAssertTrue(queue.uploadedIDs().contains(goodWorkout.canonicalID))
+        XCTAssertEqual(queue.pendingJobsCount(), 1, "Failed job must remain preserved, never silently discarded")
     }
 }
