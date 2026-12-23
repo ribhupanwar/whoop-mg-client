@@ -490,7 +490,10 @@ final class HistoryDatabase {
                     }
                 }
                 reset(lookup)
-                if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 { continue }
+                if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 {
+                    matches[index] = nil
+                    continue
+                }
             } else if window.expectedArchiveUnix == nil,
                       window.expectedArchiveSubsecQ15 == nil,
                       window.lowerSubsecQ15 != nil,
