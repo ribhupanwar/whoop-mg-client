@@ -490,11 +490,13 @@ def band_limited_resp_peak(
     lo_bin: int = 6,
     hi_bin: int = 16,
     min_band_conc: float = 0.50,
+    max_low_drift_frac: float | None = 0.85,
     interpolate: bool = True,
 ) -> tuple[int, float, float, float] | None:
     """In-band (9-24 rpm) DFT peak removing low-frequency Mayer-wave drift (bins 1-5).
 
     Research diagnostic only — never replaces validated R18 respiratory rate.
+    Rejects windows dominated by low-frequency Mayer-wave leakage (`low_frac > max_low_drift_frac`).
     Returns ``(bin_idx, band_conc, low_drift_fraction, breaths_per_min)`` or ``None``.
     """
     if len(values) != RESP_BURST_SECONDS:
@@ -512,6 +514,13 @@ def band_limited_resp_peak(
         return None
     low_frac = sum(power[1:lo_bin]) / total_all
     best_bin = max(range(lo_bin, hi_bin + 1), key=lambda k: power[k])
+    if max_low_drift_frac is not None and low_frac > max_low_drift_frac:
+        # Reject pure Mayer-wave spectral leakage piled at the lower band edge
+        # while still recovering genuine interior respiratory peaks (e.g. 15 rpm under 10x drift).
+        if best_bin == lo_bin and power[lo_bin] >= power[min(hi_bin, lo_bin + 1)]:
+            return None
+        if low_frac > 0.9999 and band_total / total_all < 1e-4:
+            return None
     num = sum(power[j] for j in (best_bin - 1, best_bin, best_bin + 1) if lo_bin <= j <= hi_bin)
     conc = num / band_total
     if conc < min_band_conc:
@@ -621,3 +630,141 @@ class V26PulseShadowEstimatorV4:
             harmonic_corrected=harm_fixed,
         )
         return self.candidate
+
+
+def _clean_room_beat_morphology_mse(
+    centered: Sequence[float],
+    lag_samples: float,
+    *,
+    n_points: int = 25,
+) -> tuple[int, float | None]:
+    """Self-consistency beat morphology MSE (zero proprietary weights).
+
+    Resamples consecutive secant-detrended windows of length `round(lag_samples)`
+    at `n_points` steps, peak-normalizes (rejecting flat/non-positive segments),
+    and returns `(valid_beat_count, median_mse_vs_median_template)`.
+    """
+    period = max(MIN_LAG, int(round(lag_samples)))
+    n = len(centered)
+    if n < 2 * period or period < 2:
+        return 0, None
+    # Locate local maxima separated by >= 0.7 * period
+    min_sep = max(MIN_LAG, int(round(0.7 * period)))
+    peaks: list[int] = []
+    for i in range(1, n - 1):
+        if centered[i] >= centered[i - 1] and centered[i] > centered[i + 1]:
+            if not peaks or (i - peaks[-1]) >= min_sep:
+                peaks.append(i)
+            elif centered[i] > centered[peaks[-1]]:
+                peaks[-1] = i
+    if len(peaks) < 3:
+        return 0, None
+    beats: list[list[float]] = []
+    denom = float(n_points - 1)
+    for i0, i1 in zip(peaks, peaks[1:]):
+        span = float(i1 - i0)
+        if span < MIN_LAG or span > MAX_LAG * 1.5:
+            continue
+        base = float(centered[i0])
+        secant = float(centered[i1]) - base
+        detr: list[float] = []
+        for k in range(n_points):
+            pos = span * float(k) / denom
+            lo = i0 + math.floor(pos)
+            hi = min(n - 1, i0 + math.ceil(pos))
+            w_hi = pos - math.floor(pos)
+            val = float(centered[lo]) * (1.0 - w_hi) + float(centered[hi]) * w_hi
+            detr.append((secant * float(k) / denom) - (val - base))
+        peak = max(detr)
+        if not math.isfinite(peak) or peak <= 0.0:
+            return 0, None
+        beats.append([x / peak for x in detr])
+    if len(beats) < 2:
+        return len(beats), None
+    template = [statistics.median(b[k] for b in beats) for k in range(n_points)]
+    mses = [
+        sum((b[k] - template[k]) ** 2 for k in range(n_points)) / float(n_points)
+        for b in beats
+    ]
+    return len(beats), statistics.median(mses)
+
+
+@dataclass(frozen=True)
+class V26PulseShadowV5Result:
+    unix: int
+    bpm: float
+    correlation: float
+    subharmonic_corr: float | None
+    morphology_beat_count: int
+    morphology_mse: float | None
+    accel_delta_g: float | None
+    harmonic_corrected: bool
+    rejected_reason: str | None
+
+
+class V26PulseShadowEstimatorV5:
+    """Lab V5 shadow-only pulse estimator combining V4 subharmonic protection
+    with clean-room RE V3 self-consistency beat morphology evidence.
+
+    Never promotes or alters production heart rate, HRV, Recovery, or Strain.
+    Must be validated on an independent unseen multi-subject R26 archive before
+    any production promotion decision (prior owner holdout errors were inspected).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_template_mse: float = 0.08,
+        min_beats: int = 2,
+        **v4_kwargs,
+    ) -> None:
+        self.max_template_mse = max_template_mse
+        self.min_beats = min_beats
+        self._v4 = V26PulseShadowEstimatorV4(**v4_kwargs)
+        self.last_result: V26PulseShadowV5Result | None = None
+
+    def ingest(self, record: V26Waveform) -> V26PulseShadowResult | None:
+        res = self._v4.ingest(record)
+        if res is None:
+            self.last_result = None
+            return None
+        centered = _detrend_linear(self._v4._inner._wave)
+        beat_count, mse = _clean_room_beat_morphology_mse(centered, res.lag_refined)
+        if beat_count < self.min_beats or mse is None or not math.isfinite(mse):
+            self.last_result = V26PulseShadowV5Result(
+                unix=res.unix,
+                bpm=res.bpm,
+                correlation=res.correlation,
+                subharmonic_corr=res.subharmonic_corr,
+                morphology_beat_count=beat_count,
+                morphology_mse=mse,
+                accel_delta_g=res.accel_delta_g,
+                harmonic_corrected=res.harmonic_corrected,
+                rejected_reason="morphology_insufficient_beats",
+            )
+            return None
+        if mse > self.max_template_mse:
+            self.last_result = V26PulseShadowV5Result(
+                unix=res.unix,
+                bpm=res.bpm,
+                correlation=res.correlation,
+                subharmonic_corr=res.subharmonic_corr,
+                morphology_beat_count=beat_count,
+                morphology_mse=mse,
+                accel_delta_g=res.accel_delta_g,
+                harmonic_corrected=res.harmonic_corrected,
+                rejected_reason="morphology_mse_exceeded",
+            )
+            return None
+        self.last_result = V26PulseShadowV5Result(
+            unix=res.unix,
+            bpm=res.bpm,
+            correlation=res.correlation,
+            subharmonic_corr=res.subharmonic_corr,
+            morphology_beat_count=beat_count,
+            morphology_mse=mse,
+            accel_delta_g=res.accel_delta_g,
+            harmonic_corrected=res.harmonic_corrected,
+            rejected_reason=None,
+        )
+        return res

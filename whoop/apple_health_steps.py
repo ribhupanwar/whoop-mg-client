@@ -96,20 +96,26 @@ def aggregate_daily_steps(
             added_from_source = 0
             new_accepted: list[tuple[float, float]] = []
             for start, end, val in sorted_iv:
-                overlaps = False
-                for ea, eb in accepted_intervals:
-                    if start == end or ea == eb:
-                        if start == ea and end == eb:
-                            overlaps = True
-                            break
-                    elif start < eb and end > ea:
-                        overlaps = True
-                        break
-                if overlaps:
+                duration = end - start
+                if duration <= 0.0:
+                    if any(start == ea and end == eb for ea, eb in accepted_intervals):
+                        skipped_overlaps += 1
+                        continue
+                    new_accepted.append((start, end))
+                    accepted_total += val
+                    sample_count += 1
+                    added_from_source += 1
+                    continue
+
+                uncovered = _subtract_intervals(start, end, accepted_intervals)
+                uncovered_len = sum(b - a for a, b in uncovered)
+                if uncovered_len <= 1e-6:
                     skipped_overlaps += 1
                     continue
-                new_accepted.append((start, end))
-                accepted_total += val
+                if uncovered_len < duration - 1e-6:
+                    skipped_overlaps += 1
+                new_accepted.extend(uncovered)
+                accepted_total += val * (uncovered_len / duration)
                 sample_count += 1
                 added_from_source += 1
             if added_from_source > 0:
@@ -125,6 +131,31 @@ def aggregate_daily_steps(
                 skipped_overlaps=skipped_overlaps,
             )
     return output
+
+
+def _subtract_intervals(
+    start: float, end: float, covered: Sequence[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Return disjoint sub-intervals of [start, end) not covered by `covered`."""
+    if end <= start:
+        return []
+    hits = sorted(
+        (max(start, ea), min(end, eb))
+        for ea, eb in covered
+        if min(end, eb) > max(start, ea)
+    )
+    if not hits:
+        return [(start, end)]
+    out: list[tuple[float, float]] = []
+    cursor = start
+    for lo, hi in hits:
+        if lo > cursor + 1e-6:
+            out.append((cursor, lo))
+        if hi > cursor:
+            cursor = hi
+    if end > cursor + 1e-6:
+        out.append((cursor, end))
+    return out
 
 
 def merge_backfill_steps(

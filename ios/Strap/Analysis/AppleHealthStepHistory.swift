@@ -27,6 +27,8 @@ actor AppleHealthStepHistory {
         let version: Int
         let lastImportedCount: Int
         let lastImportedEndUnix: Double
+        var lastImportedStartUnix: Double? = nil
+        var lastImportedValueSum: Double? = nil
         let calendarTimeZoneID: String
         let days: [String: DailyRecord]
     }
@@ -59,18 +61,31 @@ actor AppleHealthStepHistory {
               maxDays: Int = AppleHealthStepHistory.defaultMaxDays) -> [String: Int] {
         let stepRecords = records.filter { $0.type == Self.stepCountIdentifier }
         let watermark = stepRecords.reduce(0.0) { max($0, $1.endUnix) }
+        let minStart = stepRecords.map(\.startUnix).filter(\.isFinite).min() ?? 0.0
+        let valueSum = stepRecords.reduce(0.0) { acc, row in
+            guard let v = row.values["value"], v.isFinite, v > 0, v <= Self.maxSingleSampleSteps else { return acc }
+            return acc + v
+        }
         let tzID = calendar.timeZone.identifier
 
         if let existing = store,
            existing.calendarTimeZoneID == tzID,
            existing.lastImportedCount == stepRecords.count,
-           abs(existing.lastImportedEndUnix - watermark) < 1e-6 {
+           abs(existing.lastImportedEndUnix - watermark) < 1e-6,
+           let oldStart = existing.lastImportedStartUnix, abs(oldStart - minStart) < 1e-6,
+           let oldSum = existing.lastImportedValueSum, abs(oldSum - valueSum) < 1e-3 {
             return existing.days.mapValues(\.steps)
         }
 
         let aggregated = Self.aggregateDailySteps(records: stepRecords, calendar: calendar, maxDays: maxDays)
         var merged = (store?.calendarTimeZoneID == tzID) ? (store?.days ?? [:]) : [:]
         for (dateKey, record) in aggregated {
+            if let existingDay = merged[dateKey],
+               existingDay.sampleCount > record.sampleCount,
+               existingDay.steps > record.steps {
+                // Do not let a partial incremental import overwrite a fuller historical day.
+                continue
+            }
             merged[dateKey] = record
         }
         if merged.count > maxDays {
@@ -78,7 +93,8 @@ actor AppleHealthStepHistory {
             merged = merged.filter { keepKeys.contains($0.key) }
         }
         let next = Store(version: 1, lastImportedCount: stepRecords.count,
-                         lastImportedEndUnix: watermark, calendarTimeZoneID: tzID, days: merged)
+                         lastImportedEndUnix: watermark, lastImportedStartUnix: minStart,
+                         lastImportedValueSum: valueSum, calendarTimeZoneID: tzID, days: merged)
         store = next
         if let data = try? JSONEncoder().encode(next) {
             defaults.set(data, forKey: key)
@@ -148,18 +164,36 @@ actor AppleHealthStepHistory {
                 var addedFromSource = 0
                 var newAccepted: [(Double, Double)] = []
                 for item in sorted {
-                    let overlapsPrior: Bool = acceptedIntervals.contains { ea, eb in
-                        if item.start == item.end || ea == eb {
-                            return item.start == ea && item.end == eb
+                    let duration = item.end - item.start
+                    if duration <= 0 {
+                        let dupZero = acceptedIntervals.contains { ea, eb in
+                            item.start == ea && item.end == eb
                         }
-                        return item.start < eb && item.end > ea
+                        if dupZero {
+                            skippedOverlaps += 1
+                            continue
+                        }
+                        newAccepted.append((item.start, item.end))
+                        acceptedTotal += item.value
+                        sampleCount += 1
+                        addedFromSource += 1
+                        continue
                     }
-                    if overlapsPrior {
+
+                    // Subtract already-accepted overlapping sub-intervals so legitimate
+                    // non-overlapping portions of a longer sample are preserved without double-counting.
+                    let uncovered = Self.subtractIntervals(start: item.start, end: item.end, covered: acceptedIntervals)
+                    let uncoveredLen = uncovered.reduce(0.0) { $0 + ($1.1 - $1.0) }
+                    if uncoveredLen <= 1e-6 {
                         skippedOverlaps += 1
                         continue
                     }
-                    newAccepted.append((item.start, item.end))
-                    acceptedTotal += item.value
+                    if uncoveredLen < duration - 1e-6 {
+                        skippedOverlaps += 1
+                    }
+                    let creditSteps = item.value * (uncoveredLen / duration)
+                    newAccepted.append(contentsOf: uncovered)
+                    acceptedTotal += creditSteps
                     sampleCount += 1
                     addedFromSource += 1
                 }
@@ -180,5 +214,32 @@ actor AppleHealthStepHistory {
             )
         }
         return output
+    }
+
+    /// Returns sorted disjoint sub-intervals of `[start, end)` not covered by `covered`.
+    static func subtractIntervals(start: Double, end: Double, covered: [(Double, Double)]) -> [(Double, Double)] {
+        guard end > start else { return [] }
+        let hits = covered
+            .compactMap { ea, eb -> (Double, Double)? in
+                let lo = max(start, ea)
+                let hi = min(end, eb)
+                return hi > lo ? (lo, hi) : nil
+            }
+            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
+        guard !hits.isEmpty else { return [(start, end)] }
+        var out: [(Double, Double)] = []
+        var cursor = start
+        for (lo, hi) in hits {
+            if lo > cursor + 1e-6 {
+                out.append((cursor, lo))
+            }
+            if hi > cursor {
+                cursor = hi
+            }
+        }
+        if end > cursor + 1e-6 {
+            out.append((cursor, end))
+        }
+        return out
     }
 }

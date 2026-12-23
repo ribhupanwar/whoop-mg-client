@@ -4355,7 +4355,10 @@ final class BandLink: NSObject, ObservableObject {
         return try await Task.detached(priority: .utility) {
             let deep = session.staging.segments.filter { $0.stage == .deep && $0.endUnix > $0.startUnix }
                 .map { $0.startUnix...($0.endUnix - 1) }
-            let hrv = Hrv.windowedSleepHRV(samples, deepEpochs: deep, windowSeconds: 300)
+            let lateBounds: Range<Int>? = session.isComplete && session.endUnix > session.startUnix
+                ? (session.startUnix..<session.endUnix) : nil
+            let hrv = Hrv.windowedSleepHRV(samples, deepEpochs: deep, windowSeconds: 300,
+                                           lateWeightingBounds: lateBounds)
             var stageEvidence: [SleepStager.StageDecisionEvidence] = []
             _ = SleepStager.stage(samples: samples, period: SleepPeriod(
                 startUnix: session.startUnix, endUnix: session.endUnix - 1,

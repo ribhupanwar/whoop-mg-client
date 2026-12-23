@@ -280,10 +280,14 @@ def evaluate_gym_set_with_gait_veto(
     borderline_loco_prob: float = 0.40,
     borderline_p_walk_min: float | None = None,
     borderline_gyro_grav_par_min: float | None = None,
+    is_cardio_upstream: bool = False,
 ) -> GaitVetoDecision:
     """Two-tier upstream gait veto applied to Stage E candidate gym sets.
 
     Does NOT raise Stage E's RMS energy floor.
+    - Upstream cardio protection (`is_cardio_upstream=True`): never apply the
+      gym gait veto to already-classified cyclic cardio (e.g. rowing, where
+      62.5% of DSADS windows meet `gyro_grav_par_ratio >= 0.50`).
     - Tier 1 (`period_s < 1.15 s`): biomechanical walking/gait cadence veto
       (verified 14/16 GeoTec TUG vetoed, 0/420 MM-Fit resistance sets vetoed).
     - Tier 2 (`1.15 <= period_s <= 1.35 s`): only consults upstream locomotion
@@ -295,6 +299,8 @@ def evaluate_gym_set_with_gait_veto(
       from MM-Fit fast resistance (`max 0.447` for `period <= 1.35 s`, keeping
       `420/420` without needing post-hoc `p_walk >= 0.30`).
     """
+    if is_cardio_upstream:
+        return GaitVetoDecision(False, "upstream_cardio_preserved", None, locomotion_prob, p_walk_band)
     if not diagnostics.get("is_periodic_set", False):
         return GaitVetoDecision(False, "not_periodic", None, locomotion_prob, p_walk_band)
     raw_p = diagnostics.get("period_s")
