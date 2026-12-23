@@ -304,6 +304,55 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(incident(pages: 0).evidence.contains("Reported pages: 0"))
     }
 
+    func testSequenceValidationIncidentsDoNotMisreportFirstFrameFailure() throws {
+        let decoded = HistoryOffloadIncident(
+            peerID: "fixture-peer", observedAt: Date(timeIntervalSince1970: 1000),
+            firmware: nil, stage: .sequenceContinuity, requestWritten: true,
+            requestAccepted: true, reportedPages: 10, dataBytesDuringPass: 8056,
+            dataBytesAfterAcceptance: 8056, rejectedDataCallbacks: 0,
+            historicalFrames: 30, unverifiedSequenceGaps: 25
+        )
+        XCTAssertTrue(decoded.diagnosis.contains("25 sequence gaps"))
+        XCTAssertTrue(decoded.diagnosis.contains("Saved data is retained"))
+        XCTAssertTrue(decoded.evidence.contains("Unverified sequence gaps: 25"))
+        XCTAssertFalse(decoded.diagnosis.contains("no history records were decoded"))
+        XCTAssertEqual(try JSONDecoder().decode(HistoryOffloadIncident.self,
+            from: JSONEncoder().encode(decoded)), decoded)
+        let marker = incident(stage: .markerVerification, bytes: 100, afterAcceptance: 100, pages: 11)
+        XCTAssertTrue(marker.diagnosis.contains("end marker"))
+        XCTAssertTrue(marker.diagnosis.contains("without replaying records"))
+        XCTAssertFalse(HistorySyncPolicy.shouldRetryResponsiveEmptyCompletion(
+            incident: marker, repairAttempts: 0, silentFailures: 0))
+        XCTAssertTrue(incident(stage: .burstVerification, bytes: 512).diagnosis.contains("durable burst"))
+    }
+
+    func testFailedHistoryCaptureShareKeepsEligibleClosedCaptureAcrossLateCallbacks() {
+        let file = URL(fileURLWithPath: "/tmp/failed.strapcap")
+        let old = URL(fileURLWithPath: "/tmp/earlier.strapcap")
+        let first = FailedHistoryCapture.selectAfterClose(
+            nil, url: file, size: 4096, peerID: "a", generation: 3, preferredPeerID: "a", pairing: false)
+        XCTAssertEqual(first?.url, file)
+        XCTAssertTrue(first?.belongs(to: "a", pairing: false) == true)
+        XCTAssertFalse(first?.belongs(to: "b", pairing: false) == true)
+        XCTAssertFalse(first?.belongs(to: "a", pairing: true) == true)
+        XCTAssertEqual(FailedHistoryCapture.selectAfterClose(
+            first, url: old, size: 4096, peerID: "a", generation: 2, preferredPeerID: "a", pairing: false), first)
+    }
+
+    func testFailedHistoryCaptureShareRejectsOversizedEmptyAndOtherPeerFiles() {
+        let file = URL(fileURLWithPath: "/tmp/failed.strapcap")
+        for (size, peer, pairing) in [
+            (Int64(0), "a", false), (FailedHistoryCapture.maxShareBytes + 1, "a", false),
+            (4096, "b", false), (4096, "a", true)
+        ] {
+            XCTAssertNil(FailedHistoryCapture.selectAfterClose(
+                nil, url: file, size: size, peerID: peer, generation: 4, preferredPeerID: "a", pairing: pairing))
+        }
+        XCTAssertNil(FailedHistoryCapture.selectAfterClose(
+            nil, url: file.deletingPathExtension().appendingPathExtension("json"), size: 512,
+            peerID: "a", generation: 4, preferredPeerID: "a", pairing: false))
+    }
+
     func testEmptyRecoveryRequiresConfirmedRangeOrHistoricalFrames() {
         for recovering in [false, true] {
             XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(

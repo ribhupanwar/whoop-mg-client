@@ -421,6 +421,7 @@ struct HistoryOffloadIncident: Codable, Equatable {
     enum Stage: String, Codable {
         case notificationReadiness, rangeWrite, commandWrite, firmwareResponse
         case firstFrame, backlogWithoutRecords, emptyRecoveryWithoutRange, persistence
+        case sequenceContinuity, markerVerification, burstVerification
     }
 
     let peerID: String
@@ -436,6 +437,7 @@ struct HistoryOffloadIncident: Codable, Equatable {
     let historicalFrames: Int
     // Nil for receipts persisted by older IPA versions.
     var dataRouteEvidence: HistoryOffloadDataEvidence? = nil
+    var unverifiedSequenceGaps: Int? = nil
 
     func belongs(to peerID: String?) -> Bool {
         peerID == self.peerID
@@ -457,6 +459,15 @@ struct HistoryOffloadIncident: Codable, Equatable {
             return "The recovery pass completed without records or a confirmed history range."
         case .persistence:
             return "History reached the app, but a durable archive write failed."
+        case .sequenceContinuity:
+            if let count = unverifiedSequenceGaps, count > 0 {
+                return "STRAP could not verify \(count) sequence \(count == 1 ? "gap" : "gaps") in the received history. Saved data is retained."
+            }
+            return "STRAP could not verify continuity in the received history. Saved data is retained."
+        case .markerVerification:
+            return "The band sent an end marker without replaying records. STRAP could not verify the prior burst."
+        case .burstVerification:
+            return "STRAP could not verify the durable burst. The band was not asked to discard it."
         case .firstFrame:
             if dataBytesDuringPass > 0 {
                 return "Data-channel bytes arrived, but no history records were decoded."
@@ -471,6 +482,31 @@ struct HistoryOffloadIncident: Codable, Equatable {
     var evidence: String {
         let pages = reportedPages.map(String.init) ?? "unknown"
         let base = "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
-        return dataRouteEvidence.map { base + " · " + $0.summary } ?? base
+        let gaps = unverifiedSequenceGaps.map { " · Unverified sequence gaps: \($0)" } ?? ""
+        return base + gaps + (dataRouteEvidence.map { " · " + $0.summary } ?? "")
+    }
+}
+
+/// A small, successfully closed raw capture from a failed history pass.
+/// Eligibility is independent of archive recovery and never authorizes BLE writes.
+struct FailedHistoryCapture: Equatable {
+    static let maxShareBytes: Int64 = 4 * 1024 * 1024
+    let url: URL
+    let peerID: String
+    let generation: Int
+
+    static func selectAfterClose(
+        _ current: Self?, url: URL, size: Int64, peerID: String, generation: Int,
+        preferredPeerID: String?, pairing: Bool
+    ) -> Self? {
+        guard !pairing, preferredPeerID == peerID,
+              size > 0, size <= maxShareBytes,
+              url.isFileURL, url.pathExtension == "strapcap",
+              current.map({ $0.generation < generation }) ?? true else { return current }
+        return Self(url: url, peerID: peerID, generation: generation)
+    }
+
+    func belongs(to preferredPeerID: String?, pairing: Bool) -> Bool {
+        !pairing && peerID == preferredPeerID
     }
 }

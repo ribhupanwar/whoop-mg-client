@@ -1171,6 +1171,18 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastDataRangeResponse: DataRangeResponse?
     @Published private(set) var isStrapStuck = false
     @Published private(set) var lastCapturePath: String?
+    @Published private var failedHistoryCapture: FailedHistoryCapture?
+    private var historyFailureCaptureGeneration: Int?
+
+    var failedHistoryCaptureShareURL: URL? {
+        guard let capture = failedHistoryCapture,
+              capture.belongs(to: preferredBandID, pairing: pendingPairID != nil),
+              let info = try? capture.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false,
+              let size = info.fileSize, size > 0, Int64(size) <= FailedHistoryCapture.maxShareBytes
+        else { return nil }
+        return capture.url
+    }
     @Published private(set) var isLiveSession = false
     @Published var lastMessage: String?
     /// Straps seen in the current discovery pass, strongest signal first.
@@ -5797,17 +5809,7 @@ final class BandLink: NSObject, ObservableObject {
         alarmWasDisabled = false
         lastAlarmAttempt = nil
         commandSeq = 1
-        let finishedCaptureSource = activeCaptureSource
-        captureWriter?.close { [weak self] url, size, modified in
-            guard let self, let finishedCaptureSource else { return }
-            self.archiveWriter.checkpointCaptureFileMetadata(
-                url: url,
-                source: finishedCaptureSource,
-                fileSize: size,
-                modifiedUnix: modified,
-                status: "pending"
-            )
-        }
+        closeHistoryCaptureForArchive()
         captureWriter = nil
         activeCaptureSource = nil
         historyDecoder = nil
@@ -6212,6 +6214,11 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func retryHistorySync() {
+        prepareHistoryRetry()
+        requestUrgentSync(reason: .explicitUserSync)
+    }
+
+    private func prepareHistoryRetry() {
         if historyRepairCooldownUntil != nil {
             historyRestartWork?.cancel()
             historyRestartWork = nil
@@ -6219,11 +6226,11 @@ final class BandLink: NSObject, ObservableObject {
         historyRepairCooldownUntil = nil
         if drainStartedAt == nil && historyAbortReason == nil && historyRestartWork == nil {
             historyRepairAttempts = 0
-            historySequenceRecoveryToken = nil
+            // Reset the retry budget, not same-link recovery evidence. A bare
+            // END still needs the exact marker, durable capture and every gap.
             historySequenceRetryParked = false
             historySilentOffloadFailures = 0
         }
-        requestUrgentSync(reason: .explicitUserSync)
     }
 
     /// Request recent band history for a walk/run or when the app resumes,
@@ -6322,7 +6329,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             historyRepairCooldownUntil = nil
             historyRepairAttempts = 0
-            historySequenceRecoveryToken = nil
+            // Expiring a budget must not erase a pending same-link receipt.
         }
         guard historyClock.permitsHistory(on: peripheral.identifier) else {
             historySyncError = "The band reported that its clock is out of sync. Waiting for a clock synchronization event."
@@ -6473,9 +6480,14 @@ final class BandLink: NSObject, ObservableObject {
             dataBytesAfterAcceptance: historyBytesAfterAcceptance,
             rejectedDataCallbacks: historyRejectedDataCallbacks,
             historicalFrames: historicalRecordFrames,
-            dataRouteEvidence: historyOffloadDataEvidence
+            dataRouteEvidence: historyOffloadDataEvidence,
+            unverifiedSequenceGaps: sequenceGapCount > 0 ? sequenceGapCount : nil
         )
         storedHistoryOffloadIncident = incident
+        if stage == .sequenceContinuity, historicalRecordFrames > 0, activeCaptureSource == peer {
+            // Keep the nonempty failure rather than a later END-only retry.
+            historyFailureCaptureGeneration = historySyncGeneration
+        }
         if customCaptureDirectory == nil, customArchiveURL == nil,
            let encoded = try? JSONEncoder().encode(incident) {
             UserDefaults.standard.set(encoded, forKey: Keys.historyOffloadIncident)
@@ -7363,6 +7375,26 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private func closeHistoryCaptureForArchive() {
+        let source = activeCaptureSource
+        let generation = historySyncGeneration
+        let offerFailedCapture = historyFailureCaptureGeneration == generation
+        historyFailureCaptureGeneration = nil
+        captureWriter?.close { [weak self] url, size, modified in
+            guard let self, let source else { return }
+            if offerFailedCapture {
+                let candidate = FailedHistoryCapture.selectAfterClose(
+                    self.failedHistoryCapture, url: url, size: size, peerID: source,
+                    generation: generation, preferredPeerID: self.preferredBandID,
+                    pairing: self.pendingPairID != nil)
+                if candidate != self.failedHistoryCapture { self.failedHistoryCapture = candidate }
+            }
+            self.archiveWriter.checkpointCaptureFileMetadata(
+                url: url, source: source, fileSize: size, modifiedUnix: modified, status: "pending"
+            )
+        }
+    }
+
     private func finishDrain(reason: String = "interrupted", restoreConnectedState: Bool = true) {
         guard drainStartedAt != nil else { return }
         let generation = historySyncGeneration
@@ -7397,17 +7429,7 @@ final class BandLink: NSObject, ObservableObject {
         if let captureWriter, let historyDecoder {
             BLEDiagnosticLog.shared.log("history pipeline peakCaptureBytes=\(captureWriter.pressure.peakBytes) peakDecodeBytes=\(historyDecoder.peakPendingBytes)")
         }
-        let finishedCaptureSource = activeCaptureSource
-        captureWriter?.close { [weak self] url, size, modified in
-            guard let self, let finishedCaptureSource else { return }
-            self.archiveWriter.checkpointCaptureFileMetadata(
-                url: url,
-                source: finishedCaptureSource,
-                fileSize: size,
-                modifiedUnix: modified,
-                status: "pending"
-            )
-        }
+        closeHistoryCaptureForArchive()
         captureWriter = nil
         activeCaptureSource = nil
         historyDecoder = nil
@@ -7686,6 +7708,9 @@ final class BandLink: NSObject, ObservableObject {
         fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
         guard let peer = peripheral?.identifier else { return }
         historyClock.noteLoss(on: peer)
+        // A corrected clock cannot make an earlier transfer eligible for replay.
+        historySequenceRecoveryToken = nil
+        historyReceiptLink = UUID()
         // Preserve an ATT write already sent. Remove queued, unsent offload writes.
         let firstUnsent = commandInFlight ? 1 : 0
         if firstUnsent < commandQueue.count {
@@ -7871,6 +7896,17 @@ final class BandLink: NSObject, ObservableObject {
                 publishDurableChunk()
                 self.pendingHistoryFlushes -= 1
                 if burst != nil, peripheral != nil, !historyPersistenceStalled {
+                    let stage: HistoryOffloadIncident.Stage
+                    if sequenceGapCount > 0 {
+                        stage = .sequenceContinuity
+                    } else if case .marker = burst {
+                        stage = .markerVerification
+                    } else {
+                        stage = .burstVerification
+                    }
+                    // Replace the old incident with this pass's actual failure.
+                    // A CRC-valid marker is not evidence of durable records.
+                    recordHistoryOffloadIncident(stage)
                     let reason = sequenceGapCount > 0
                         ? "Unresolved historical sequence gaps"
                         : "Could not verify persisted history burst"
@@ -9848,6 +9884,19 @@ final class BandLink: NSObject, ObservableObject {
         drainStartedAt = Date()
         historyCompletionReceived = false
     }
+
+    #if DEBUG
+    var historyChunkPersistencePendingForTesting: Bool { pendingHistoryFlushes > 0 }
+
+    func prepareParkedHistoryRetryForTesting(device: String, token: [UInt8]) -> UUID {
+        setPreferredBandIDForTesting(device)
+        historySequenceRecoveryToken = token
+        historyRepairCooldownUntil = Date().addingTimeInterval(90)
+        historySequenceRetryParked = true
+        prepareHistoryRetry()
+        return historyReceiptLink
+    }
+    #endif
 
     func feedHistoricalInnerForTesting(_ inner: [UInt8]) {
         handleFrame(inner, uuid: BandUUID.data, captureNotificationTime: nil, rawNotificationTime: nil)
