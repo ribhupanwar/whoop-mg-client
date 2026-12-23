@@ -130,6 +130,15 @@ final class LabV5NativeParityTests: XCTestCase {
         let keptComplete = AppleHealthStepHistory.resolveEffectiveSteps(bandSteps: 7800, bandCoverage: .complete, appleHealthBackfill: 7500)
         XCTAssertEqual(keptComplete.steps, 7800)
         XCTAssertEqual(keptComplete.provenance, "band")
+
+        // Unknown step coverage (e.g. only awake HR endpoint span exists) must NOT let
+        // an incomplete or unverified Apple Health total replace a band-recorded total.
+        let keptUnknown = AppleHealthStepHistory.resolveEffectiveSteps(bandSteps: 4200, bandCoverage: .unknown, appleHealthBackfill: 500)
+        XCTAssertEqual(keptUnknown.steps, 4200)
+        XCTAssertEqual(keptUnknown.provenance, "band")
+        let keptUnknownHigher = AppleHealthStepHistory.resolveEffectiveSteps(bandSteps: 4200, bandCoverage: .unknown, appleHealthBackfill: 8900)
+        XCTAssertEqual(keptUnknownHigher.steps, 4200)
+        XCTAssertEqual(keptUnknownHigher.provenance, "band")
     }
 
     func testAppleHealthStepHistoryIncrementalPartialImportPreservesFullDay() async {
