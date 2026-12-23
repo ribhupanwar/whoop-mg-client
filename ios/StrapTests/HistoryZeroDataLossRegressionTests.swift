@@ -883,6 +883,156 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
         XCTAssertFalse(otherPass.burstCanAcknowledge)
     }
 
+    func testBoundedLookupInclusiveJitterCorruptIdentityAndStaleCheckpointFailClosed() throws {
+        func frame(index: UInt32, unix: Int, subsecQ15: Int, heartRate: UInt8 = 64) -> [UInt8] {
+            var bytes = sequenceFixtureFrame(index: index, unix: unix, heartRate: heartRate)
+            bytes[11] = UInt8(subsecQ15 & 0xFF)
+            bytes[12] = UInt8((subsecQ15 >> 8) & 0xFF)
+            return bytes
+        }
+
+        func insertEvidence(dbURL: URL, device: String, sequence: UInt32, unix: Int, payload: Data) throws {
+            var handle: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(dbURL.path, &handle), SQLITE_OK)
+            defer { sqlite3_close(handle) }
+            var stmt: OpaquePointer?
+            let sql = "INSERT INTO history_sequence_evidence(device, sequence, unix, inner) VALUES (?, ?, ?, ?)"
+            XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &stmt, nil), SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            XCTAssertEqual(sqlite3_bind_text(stmt, 1, device, -1, transient), SQLITE_OK)
+            XCTAssertEqual(sqlite3_bind_int64(stmt, 2, Int64(sequence)), SQLITE_OK)
+            XCTAssertEqual(sqlite3_bind_int64(stmt, 3, Int64(unix)), SQLITE_OK)
+            let bindResult = payload.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 4, raw.baseAddress, Int32(raw.count), transient)
+            }
+            XCTAssertEqual(bindResult, SQLITE_OK)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+
+        let end = sequenceFixtureEnd()
+        let token = "0700000000000000"
+        let jitterWindow = HistorySequenceWindow(
+            lowerUnix: base, upperUnix: base + 2,
+            expectedArchiveUnix: nil, expectedArchiveSubsecQ15: nil,
+            lowerSubsecQ15: 4_259, upperSubsecQ15: 4_587
+        )
+
+        // 1. Inclusive boundary second (unix == lowerUnix, subsecQ15 > lowerSubsecQ15) resolves uniquely.
+        do {
+            let url = directory.appendingPathComponent("bounded-ok.sqlite")
+            let raw = Data(frame(index: 51, unix: base, subsecQ15: 4_400, heartRate: 68))
+            let sample = try XCTUnwrap(V18Decoder.decode(Array(raw)))
+            let receipt = HistoryBurstReceipt(
+                device: "band-a", link: UUID(), capture: "ok.strapcap", end: end,
+                frameDigests: [Data(repeating: 1, count: 32)], epoch: 1,
+                gaps: [51: jitterWindow], unboundedGaps: false
+            )
+            let db = try HistoryDatabase(url: url)
+            try db.registerCaptureSource(filename: receipt.capture, source: receipt.device)
+            _ = try db.commitReportingProgress([sample], token: nil)
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 51, unix: base, payload: raw)
+            let res = try db.commitReportingProgress(
+                [], token: token,
+                checkpoint: .init(
+                    lastToken: token, checkpointSequence: 1, deviceIdentifier: "band-a",
+                    durableRecords: 1, recordEpoch: 1, lastRecordIndex: 51,
+                    newestUnix: base, oldestUnix: base, missingPackets: 0,
+                    sequenceGaps: 1, incompleteReason: "gap", updatedUnix: base
+                ),
+                burst: .init(receipt: receipt, currentFrames: [], archiveCandidates: [], recoveredMarker: false)
+            )
+            XCTAssertTrue(res.burstCanAcknowledge)
+            XCTAssertEqual(res.reconciledSequenceIndices, [51])
+            XCTAssertEqual(try db.metadata("last_history_chunk"), token)
+
+            // 2. Stale burst checkpoint (checkpointSequence == 1) must throw, roll back, and keep prior token.
+            let staleToken = "0800000000000000"
+            var staleEnd = end
+            staleEnd[13] = 0x08
+            let staleReceipt = HistoryBurstReceipt(
+                device: "band-a", link: UUID(), capture: "ok.strapcap", end: staleEnd,
+                frameDigests: [Data(repeating: 2, count: 32)], epoch: 1,
+                gaps: [:], unboundedGaps: false
+            )
+            XCTAssertThrowsError(try db.commitReportingProgress(
+                [], token: staleToken,
+                checkpoint: .init(
+                    lastToken: staleToken, checkpointSequence: 1, deviceIdentifier: "band-a",
+                    durableRecords: 1, recordEpoch: 1, lastRecordIndex: 51,
+                    newestUnix: base, oldestUnix: base, missingPackets: 0,
+                    sequenceGaps: 0, incompleteReason: nil, updatedUnix: base + 1
+                ),
+                burst: .init(receipt: staleReceipt, currentFrames: [], archiveCandidates: [], recoveredMarker: false)
+            ))
+            XCTAssertEqual(try db.metadata("last_history_chunk"), token)
+        }
+
+        // 3. Corrupt in-window evidence row fails closed and clears any archiveCandidate match.
+        do {
+            let url = directory.appendingPathComponent("bounded-corrupt.sqlite")
+            let good = Data(frame(index: 52, unix: base + 1, subsecQ15: 4_300, heartRate: 66))
+            let sample = try XCTUnwrap(V18Decoder.decode(Array(good)))
+            let receipt = HistoryBurstReceipt(
+                device: "band-a", link: UUID(), capture: "corrupt.strapcap", end: end,
+                frameDigests: [Data(repeating: 3, count: 32)], epoch: 1,
+                gaps: [52: jitterWindow], unboundedGaps: false
+            )
+            let db = try HistoryDatabase(url: url)
+            try db.registerCaptureSource(filename: receipt.capture, source: receipt.device)
+            _ = try db.commitReportingProgress([sample], token: nil)
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 52, unix: base + 1, payload: good)
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 52, unix: base + 1, payload: Data([0xDE, 0xAD, 0xBE, 0xEF]))
+            let res = try db.commitReportingProgress(
+                [], token: token,
+                burst: .init(receipt: receipt, currentFrames: [], archiveCandidates: [good], recoveredMarker: false)
+            )
+            XCTAssertFalse(res.burstCanAcknowledge)
+            XCTAssertTrue(res.reconciledSequenceIndices.isEmpty)
+        }
+
+        // 4. Reused sequence across two timestamps and missing row both fail closed.
+        do {
+            let url = directory.appendingPathComponent("bounded-reuse.sqlite")
+            let p1 = Data(frame(index: 53, unix: base + 1, subsecQ15: 100, heartRate: 60))
+            let p2 = Data(frame(index: 53, unix: base + 2, subsecQ15: 100, heartRate: 60))
+            let s1 = try XCTUnwrap(V18Decoder.decode(Array(p1)))
+            let s2 = try XCTUnwrap(V18Decoder.decode(Array(p2)))
+            let wideWindow = HistorySequenceWindow(
+                lowerUnix: base, upperUnix: base + 3,
+                expectedArchiveUnix: nil, expectedArchiveSubsecQ15: nil,
+                lowerSubsecQ15: 0, upperSubsecQ15: 500
+            )
+            let db = try HistoryDatabase(url: url)
+            try db.registerCaptureSource(filename: "reuse.strapcap", source: "band-a")
+            _ = try db.commitReportingProgress([s1, s2], token: nil)
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 53, unix: base + 1, payload: p1)
+            try insertEvidence(dbURL: url, device: "band-a", sequence: 53, unix: base + 2, payload: p2)
+            let reuseReceipt = HistoryBurstReceipt(
+                device: "band-a", link: UUID(), capture: "reuse.strapcap", end: end,
+                frameDigests: [Data(repeating: 4, count: 32)], epoch: 1,
+                gaps: [53: wideWindow], unboundedGaps: false
+            )
+            let reuseRes = try db.commitReportingProgress(
+                [], token: token,
+                burst: .init(receipt: reuseReceipt, currentFrames: [], archiveCandidates: [], recoveredMarker: false)
+            )
+            XCTAssertFalse(reuseRes.burstCanAcknowledge)
+            XCTAssertTrue(reuseRes.reconciledSequenceIndices.isEmpty)
+
+            let missingReceipt = HistoryBurstReceipt(
+                device: "band-a", link: UUID(), capture: "reuse.strapcap", end: end,
+                frameDigests: [Data(repeating: 5, count: 32)], epoch: 1,
+                gaps: [54: wideWindow], unboundedGaps: false
+            )
+            let missingRes = try db.commitReportingProgress(
+                [], token: token,
+                burst: .init(receipt: missingReceipt, currentFrames: [], archiveCandidates: [], recoveredMarker: false)
+            )
+            XCTAssertFalse(missingRes.burstCanAcknowledge)
+        }
+    }
+
     #if DEBUG
     func testManualRetryUsesOnlyAnExactSameLinkDurableBurst() throws {
         let channel = "fd4b0005-cce1-4033-93ce-002d5875f58a"

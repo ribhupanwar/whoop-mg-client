@@ -1,0 +1,55 @@
+{
+  "schema": "re_v4_ipa_presets_and_preproc_v1",
+  "source": {
+    "artifact": "WHOOP 5.83.0 arm64 Mach-O (static disassembly & __swift5_fieldmd; zero proprietary weights)",
+    "preset_init_range": "0x106a4eda8..0x106a4f4b0",
+    "preset_axis_index_check": "0x109c051d0..0x109c05260 (all u64[0] == 2 -> pure diagonal sign-flips, axisMap=[0,1,2])",
+    "preproc_default_init": "0x106a4fad0..0x106a4fb45",
+    "classifier_shape_addr": "0x106ac0714..0x106ac0734",
+    "rep_detector_shape_addr": "0x106ac1fc4..0x106ac1ff8",
+    "rep_config_init": "0x106a4fdf0..0x106a4febc"
+  },
+  "preproc_config_defaults": {
+    "repHz": 50,
+    "repWindowSamples": 300,
+    "repStrideSamples": 10,
+    "clsWindowSamples": 100,
+    "clsHopSamples": 25,
+    "catchUpSamples": 300,
+    "resumeReplaySamples": 4500,
+    "motionSegmentGapSeconds": 0.1,
+    "inputChannels": 9,
+    "frameNative": false,
+    "repAttitudeSource": "sensorAttitude"
+  },
+  "model_input_shapes": {
+    "ActivityClassifierCoreML": [1, 100, 9],
+    "RepDetectorKernel": [1, 300, 11]
+  },
+  "motion_sample_fields": {
+    "FusedSample": ["userAcceleration", "rotationRate", "gravity", "attitude", "quaternion"],
+    "NormalizedMotion": ["timestamps", "userAcceleration", "rotationRate", "gravity", "attitudeDegrees", "sourceEndingTimestamp", "segmentBreaks"],
+    "ProcessedMotionSample": ["position", "segmentID", "timestamp", "userAcceleration", "rotationRate", "gravity", "attitudeDegrees"],
+    "v0_v1_v2_binding_status": "inferred_not_dynamically_traced (NormalizedMotion carries userAcceleration, gravity, rotationRate; 0x106ac03bc omits |v1|, consistent with unit gravity vector in v1)"
+  },
+  "sensor_frame_presets": [
+    {"name": "whoop_left_top_w", "accelSigns": [1, 1, -1], "gyroSigns": [-1, -1, 1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_left_top_m", "accelSigns": [-1, -1, -1], "gyroSigns": [1, 1, 1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_left_bottom_w", "accelSigns": [1, -1, 1], "gyroSigns": [-1, 1, -1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_left_bottom_m", "accelSigns": [-1, 1, 1], "gyroSigns": [1, -1, -1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_right_top_w", "accelSigns": [-1, 1, -1], "gyroSigns": [-1, 1, -1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_right_top_m", "accelSigns": [1, -1, -1], "gyroSigns": [1, -1, -1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_right_bottom_w", "accelSigns": [-1, -1, 1], "gyroSigns": [-1, -1, 1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]},
+    {"name": "whoop_right_bottom_m", "accelSigns": [1, 1, 1], "gyroSigns": [1, 1, 1], "accelMap": [0, 1, 2], "gyroMap": [0, 1, 2]}
+  ],
+  "rep_config_observed_constants": {
+    "pair_0x109c052b0_f32": [0.6, 0.3],
+    "pair_0x109c052b8_f32": [0.4, 0.8],
+    "pair_0x109c052e0_f32": [0.15, 0.4],
+    "pair_0x109c052e8_f32": [0.3, 0.5],
+    "ms_0x109c052c0_to_0x109c052d0": [1500, 2000, 1500],
+    "ms_0x109c052f0_to_0x109c05318": [2000, 6000, 3000, 15000, 4000, 12000],
+    "int64_0x109c05320_to_0x109c05358": [3, 6000, 6000, 2000, 2, 3000, 500, 10],
+    "scalars_0x106a4fe40_to_0x106a4feb8_f32": [0.65, 0.05, 0.01, 0.3]
+  }
+}
