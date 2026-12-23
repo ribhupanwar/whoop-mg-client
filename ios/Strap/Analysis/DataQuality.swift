@@ -84,10 +84,10 @@ enum DataQuality {
             ))
             if fw.telemetry.optical.nonzeroSpectralPeakSeconds > 0 {
                 items.append(Item(
-                    name: "PPG harmonic reference (inner[97])",
+                    name: "R18 motion spectrum (inner[97])",
                     available: fw.telemetry.optical.nonzeroSpectralPeakSeconds,
                     total: fw.telemetry.uniqueSeconds,
-                    reason: "Median \(fw.telemetry.optical.medianSpectralPeakCPM.map { String(format: "%.1f cpm", $0) } ?? "n/a") (motion-cancellation reference, not rep count)."
+                    reason: "\(fw.telemetry.optical.spectralReferenceDiagnosticLabel). Reference grid, not step cadence."
                 ))
             }
         }

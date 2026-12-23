@@ -13,6 +13,7 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
         gait: Int = 0,
         optQ: Int = 210,
         spectralBin: Int = 0,
+        includesAuxiliary: Bool = true,
         swOverride: UInt8 = 0,
         psnrA: Int = 18,
         psnrB: Int = 20,
@@ -48,7 +49,7 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
             statusWord: status0,
             statusWord1: status1,
             statusWord2: status2,
-            auxiliaryDiagnostics: aux
+            auxiliaryDiagnostics: includesAuxiliary ? aux : nil
         )
     }
 
@@ -114,6 +115,47 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(summary.optical.medianSpectralPeakCPM), 110.0 * 0.732421875, accuracy: 1e-4)
     }
 
+    func testSpectralCeilingIsSeparateFromOpticalAndNeverChangesLegacyMedian() throws {
+        let rows = [
+            sample(110, includesAuxiliary: false),
+            sample(111, spectralBin: 0, status0: 0x1000),
+            sample(112, spectralBin: 42),
+            sample(113, spectralBin: 255),
+            sample(113, spectralBin: 255),
+            sample(114, spectralBin: 254)
+        ]
+        let summary = FirmwareMotionTelemetry.analyze(rows)
+        let quality = summary.optical
+        XCTAssertEqual(summary.uniqueSeconds, 5)
+        XCTAssertEqual(quality.spectralAtCeilingSeconds, 1)
+        XCTAssertEqual(quality.saturatedSeconds, 1)
+        XCTAssertEqual(quality.nonzeroSpectralPeakSeconds, 3)
+        XCTAssertEqual(try XCTUnwrap(quality.medianSpectralPeakCPM), 254 * 0.732421875, accuracy: 1e-8)
+        XCTAssertEqual(try XCTUnwrap(quality.p90SpectralPeakCPM), 254.8 * 0.732421875, accuracy: 1e-8)
+        XCTAssertEqual(try XCTUnwrap(quality.medianInteriorSpectralCoordinateCPM), 148 * 0.732421875, accuracy: 1e-8)
+        XCTAssertTrue(quality.spectralReferenceDiagnosticLabel.contains("1 s at wire ceiling"))
+        XCTAssertTrue(quality.spectralReferenceDiagnosticLabel.contains("Interior median"))
+    }
+
+    func testSpectralSummaryCanDecodeOldReportsWithoutClaimingNoCeiling() throws {
+        typealias Optical = FirmwareMotionTelemetry.OpticalAndSpectralQualitySummary
+        let ceiling = FirmwareMotionTelemetry.analyze([sample(120, spectralBin: 255)]).optical
+        XCTAssertEqual(ceiling.spectralReferenceDiagnosticLabel, "1 s at wire ceiling")
+        XCTAssertNil(ceiling.medianInteriorSpectralCoordinateCPM)
+        let encoded = try JSONEncoder().encode(ceiling)
+        XCTAssertEqual(try JSONDecoder().decode(Optical.self, from: encoded), ceiling)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "spectralAtCeilingSeconds")
+        legacy.removeValue(forKey: "medianInteriorSpectralCoordinateCPM")
+        let old = try JSONDecoder().decode(Optical.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(old.medianSpectralPeakCPM, ceiling.medianSpectralPeakCPM)
+        XCTAssertNil(old.spectralAtCeilingSeconds)
+        XCTAssertEqual(old.spectralReferenceDiagnosticLabel, "Wire ceiling not checked")
+        let noSpectrum = FirmwareMotionTelemetry.analyze([sample(121)]).optical
+        XCTAssertEqual(noSpectrum.spectralAtCeilingSeconds, 0)
+        XCTAssertEqual(noSpectrum.spectralReferenceDiagnosticLabel, "No qualified spectrum code")
+    }
+
     func testR22Tag5DedupTag8OpacityAndDataQualityIntegration() throws {
         let header = BandRecordHeader(version: 22, flags: 0x80, recordIndex: 1, unix: 500, subsecQ15: 0)
         var tag5Body = [UInt8](repeating: 0, count: 163)
@@ -166,7 +208,7 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
     func testActivityFeatureQuerySelectsR22FallbackAndDataQualitySurfacesTelemetry() {
         let rows = [
             sample(100, gx: 0.0, gy: 0.0, steps: 10, gait: 1, spectralBin: 100, swOverride: 0),
-            sample(101, gx: 0.0, gy: 0.0, steps: 20, gait: 1, spectralBin: 120, swOverride: 0x10),
+            sample(101, gx: 0.0, gy: 0.0, steps: 20, gait: 1, spectralBin: 255, swOverride: 0x10),
         ]
         var inner = [UInt8](repeating: 0, count: 176)
         inner[0] = 0x2F; inner[1] = 22
@@ -216,7 +258,11 @@ final class FirmwareMotionTelemetryTests: XCTestCase {
         )
         let qualityItems = DataQuality.inspect(captureSummary, snapshot: snapshot)
         XCTAssertTrue(qualityItems.contains { $0.name == "Motion source provenance" })
-        XCTAssertTrue(qualityItems.contains { $0.name == "PPG harmonic reference (inner[97])" })
+        XCTAssertTrue(qualityItems.contains {
+            $0.name == "R18 motion spectrum (inner[97])"
+                && $0.reason.contains("1 s at wire ceiling")
+                && $0.reason.contains("not step cadence")
+        })
         XCTAssertTrue(qualityItems.contains { $0.name.contains("Respiration") })
         XCTAssertTrue(qualityItems.contains { $0.name.contains("SpO₂") })
     }

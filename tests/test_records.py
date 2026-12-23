@@ -989,19 +989,12 @@ class TestType5152(unittest.TestCase):
         accel_count: int = 2,
         gyro_count: int = 2,
     ) -> bytes:
-        """Build a synthetic, structurally valid Type 51/52 IMU frame."""
-        inner_len = 13 + 6 * 200
-        declared = inner_len + 4  # inner padded length + trailing CRC32
-        frame_len = 8 + declared
-        frame = bytearray(frame_len)
-        frame[0] = 0xAA
-        frame[1] = 0x01
-        frame[2] = declared & 0xFF
-        frame[3] = (declared >> 8) & 0xFF
-        frame[6] = 0xFF
-        frame[7] = 0xFF
+        """Build a CRC-valid synthetic experimental revision frame."""
+        from whoop.framing import build_frame
 
-        inner = 8
+        inner_len = 1232
+        frame = bytearray(inner_len)
+        inner = 0
 
         def put_u16(value: int, offset: int) -> None:
             if offset + 1 >= inner_len:
@@ -1033,7 +1026,7 @@ class TestType5152(unittest.TestCase):
             put_i16(-8192 + i, self.GYRO_Y_OFFSET + 2 * i)
             put_i16(32767 - i, self.GYRO_Z_OFFSET + 2 * i)
 
-        return bytes(frame)
+        return build_frame(bytes(frame))
 
     def test_decodes_type51_realtime(self):
         from whoop.type51_52 import decode_type51_frame
@@ -1099,6 +1092,32 @@ class TestType5152(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(len(result.samples), 1)
 
+    def test_crc_valid_frame_with_truncated_count_or_declared_axis_returns_none(self):
+        from whoop.framing import build_frame, parse_frame
+        from whoop.type51_52 import decode_type51_frame, decode_type52_frame
+
+        pairs = ((0x2B, 51, decode_type51_frame), (0x2F, 52, decode_type52_frame))
+        for inner_type, revision, decode in pairs:
+            inner = self._make_frame(inner_type, revision, accel_count=1, gyro_count=3)[8:-4]
+            for size in (32, 624, 1032, 1036):
+                with self.subTest(revision=revision, size=size):
+                    frame = build_frame(inner[:size])
+                    self.assertIsNotNone(parse_frame(frame))
+                    self.assertIsNone(decode(frame))
+
+    def test_experimental_decoder_rejects_crc_failures_without_changing_good_result(self):
+        from whoop.framing import build_frame
+        from whoop.type51_52 import decode_type51_frame
+
+        frame = build_frame(self._make_frame()[8:-4])
+        good = decode_type51_frame(frame)
+        self.assertIsNotNone(good)
+        for pos in (6, 28, len(frame) - 1):
+            with self.subTest(pos=pos):
+                bad = bytearray(frame)
+                bad[pos] ^= 1
+                self.assertIsNone(decode_type51_frame(bytes(bad)))
+
     def test_rejects_v21_frame_format(self):
         """Type 51/52 decoder must reject V21 1232-byte frames."""
         from whoop.type51_52 import decode_type51_52, PacketTypeRealtimeRaw
@@ -1115,29 +1134,28 @@ class TestType5152(unittest.TestCase):
         v21_result = decode_v21(bytes(v21_frame))
         self.assertIsNotNone(v21_result, "V21 decoder should accept this frame")
 
-    def test_rejects_0x33_imu_stream_format(self):
-        """Type 51/52 decoder must reject 0x33 IMU stream format."""
-        from whoop.type51_52 import decode_type51_52
+    def test_dedicated_packets_and_experimental_revisions_stay_separate(self):
+        from whoop import decode_experimental_revision_51_52_frame, decode_type51_52
+        from whoop.framing import build_frame
+        from whoop.raw_pipeline_diagnostics import decode_dedicated_imu_frame
 
-        imu_stream_frame = bytearray(84)
-        imu_stream_frame[0] = 0xAA
-        imu_stream_frame[1] = 0x01
-        imu_stream_frame[2] = 76
-        ts = 1_700_000_000
-        for i in range(4):
-            imu_stream_frame[3 + i] = (ts >> (8 * i)) & 0xFF
-        idx = 0
-        for i in range(2):
-            imu_stream_frame[7 + i] = (idx >> (8 * i)) & 0xFF
-        for i in range(10):
-            for axis in range(3):
-                val = 4096 + i
-                off = 24 + 2 * (axis * 10 + i)
-                imu_stream_frame[off] = val & 0xFF
-                imu_stream_frame[off + 1] = (val >> 8) & 0xFF
+        for packet_type in (0x33, 0x34):
+            with self.subTest(packet=packet_type):
+                inner = bytearray(32)
+                inner[0] = packet_type
+                struct.pack_into("<HH6H", inner, 16, 1, 1, 32768, 1, 65535, 101, 102, 103)
+                frame = build_frame(bytes(inner))
+                raw = decode_dedicated_imu_frame(frame)
+                self.assertIsNotNone(raw)
+                self.assertEqual(raw.accelerometer, [[32768], [1], [65535]])
+                self.assertIsNone(decode_experimental_revision_51_52_frame(frame))
+                self.assertIsNone(decode_type51_52(frame))
 
-        self.assertIsNone(decode_type51_52(bytes(imu_stream_frame)),
-                          "Type 51/52 decoder must reject 0x33 IMU stream format")
+        revision_frame = self._make_frame()
+        experimental = decode_experimental_revision_51_52_frame(revision_frame)
+        self.assertIsNotNone(experimental)
+        self.assertEqual(experimental, decode_type51_52(revision_frame))
+        self.assertIsNone(decode_dedicated_imu_frame(revision_frame))
 
     def test_treats_type43_and_type47_as_v21(self):
         """Inner[0]=0x2B/0x2F with revision!=51/52 should go to V21 decoder."""

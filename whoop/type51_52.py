@@ -1,24 +1,19 @@
-"""Python decoder for WHOOP 5.0 Type 51/52 count-dependent IMU streaming frames.
+"""Experimental decoder for **revision-tagged** Gen5 IMU candidates.
 
-WARNING: This decoder is EXPERIMENTAL and has NOT been verified against hardware
-captures. It is based on the Swift Gen5Type51IMUDecoder implementation and
-OpenStrap protocol analysis, but lacks real-world validation.
-
-Key distinctions from other Gen5 IMU formats:
-- V21 (Gen5IMUBuffer): Fixed 1232-byte format, inner[0] = 0x2B (live) or 0x2F (historical)
-- 0x33 IMU stream: Variable small frames (84+ bytes), only 10 samples from offset 24
-- Type 51/52: Variable length, inner[0] = 0x2B or 0x2F, revision 51/52
-
-This decoder handles the Type 51/52 format which uses inner packet type 0x2B/0x2F
-with revision 51/52, different from the standard V21 decoder.
-
-Hardware validation required before production use.
+This parser accepts only the research 0x2B/0x2F layout with byte-1
+revision 51 or 52. Its offsets, 100 Hz timing, and physical scales are
+unverified for those revisions. It is not the decoder for dedicated
+packet types 0x33 (51) and 0x34 (52); for those use
+`whoop.raw_pipeline_diagnostics.decode_dedicated_imu_frame`, which
+preserves unsigned words without guessing units or timing.
 """
 
 from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+
+from .framing import GEN5_PROFILE, parse_frame
 
 PacketTypeRealtimeRaw = 0x2B
 PacketTypeHistorical = 0x2F
@@ -64,7 +59,7 @@ class IMUSample:
 
 @dataclass(frozen=True)
 class Type5152Sample:
-    """Decoded Type 51/52 IMU frame."""
+    """Decoded experimental revision-51/52 IMU candidate."""
 
     header_type: int
     revision: int
@@ -98,28 +93,10 @@ def _parse_i16(data: bytes, offset: int) -> int:
     return struct.unpack_from("<h", data, offset)[0]
 
 
-def decode_type51_52(frame: bytes) -> Type5152Sample | None:
-    """Decode a Type 51 or 52 IMU frame.
-
-    Parameters:
-        frame: Complete CRC-validated transport frame including 8-byte header
-
-    Returns:
-        Decoded IMU samples, or None if frame is not valid Type 51/52
-    """
-    if not frame or len(frame) < 25:
-        return None
-
-    if frame[0] != 0xAA or frame[1] != 0x01:
-        return None
-
-    declared = _parse_u16(frame, 2)
-    expected_length = 8 + declared
-    if expected_length != len(frame):
-        return None
-
-    inner = frame[8 : len(frame) - 4]
-    if len(inner) < MIN_INNER_LEN:
+def decode_experimental_revision_51_52_frame(frame: bytes) -> Type5152Sample | None:
+    """Return a research candidate or None for an invalid or unrelated frame."""
+    inner = parse_frame(frame, GEN5_PROFILE)
+    if inner is None or len(inner) < GYRO_COUNT_OFFSET + BYTES_PER_SAMPLE:
         return None
 
     if inner[0] not in (PacketTypeRealtimeRaw, PacketTypeHistorical):
@@ -143,8 +120,13 @@ def decode_type51_52(frame: bytes) -> Type5152Sample | None:
     if not (1 <= gyro_count <= MAX_SAMPLES):
         return None
 
-    min_inner_len = MIN_INNER_LEN + 6 * max(accel_count, gyro_count)
-    if len(inner) < min_inner_len:
+    # The signed axes occupy separate fixed-offset spans. Validate every
+    # declared sample before pairing, not just the common prefix we emit.
+    required_end = max(
+        ACCEL_Z_OFFSET + BYTES_PER_SAMPLE * accel_count,
+        GYRO_Z_OFFSET + BYTES_PER_SAMPLE * gyro_count,
+    )
+    if len(inner) < required_end:
         return None
 
     paired_count = min(accel_count, gyro_count)
@@ -181,8 +163,13 @@ def decode_type51_52(frame: bytes) -> Type5152Sample | None:
     )
 
 
+def decode_type51_52(frame: bytes) -> Type5152Sample | None:
+    """Compatibility name for the experimental revision decoder (not 0x33/0x34)."""
+    return decode_experimental_revision_51_52_frame(frame)
+
+
 def decode_type51_frame(frame: bytes) -> Type5152Sample | None:
-    """Decode a Type 51 live IMU frame (packet type 0x33, inner type 0x2B)."""
+    """Compatibility helper for experimental 0x2B revision 51 only."""
     result = decode_type51_52(frame)
     if result is None:
         return None
@@ -194,7 +181,7 @@ def decode_type51_frame(frame: bytes) -> Type5152Sample | None:
 
 
 def decode_type52_frame(frame: bytes) -> Type5152Sample | None:
-    """Decode a Type 52 historical IMU frame (packet type 0x34, inner type 0x2F)."""
+    """Compatibility helper for experimental 0x2F revision 52 only."""
     result = decode_type51_52(frame)
     if result is None:
         return None
