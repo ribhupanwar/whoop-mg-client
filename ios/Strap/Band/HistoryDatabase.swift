@@ -500,12 +500,12 @@ final class HistoryDatabase {
                       window.upperSubsecQ15 != nil,
                       window.upperUnix > window.lowerUnix,
                       window.upperUnix - window.lowerUnix <= 4_096 {
-                // Sub-second jitter across a burst gap (e.g. 4259 -> 4587 Q15 ticks)
-                // leaves expectedArchiveUnix nil. Only resolve from durable sequence
-                // evidence when strictly inside the bounded (lower, upper) tuple window,
-                // every in-window row (including corrupt/mismatched rows) resolves to
-                // one identity (boundedIdentities == 1), recordIndex matches the gap key,
-                // and full 112-byte payload matches history_sample.
+                // Reconciled with PR #722 (3f007d6b): sub-second jitter across a burst gap
+                // leaves expectedArchiveUnix nil. Only resolve from durable sequence evidence
+                // when strictly inside the bounded (lower, upper) tuple window, every in-window
+                // row (including corrupt/mismatched rows) resolves to one identity
+                // (boundedIdentities == 1), recordIndex matches the gap key, and full payload
+                // matches history_sample.
                 var boundedIdentities = 0
                 var sawInWindowRow = false
                 guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
