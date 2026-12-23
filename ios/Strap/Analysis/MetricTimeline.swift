@@ -55,6 +55,8 @@ struct MetricDay: Identifiable {
     var dailyVitals: DailyMetricPresentation? = nil
     // Presentation only; never changes the recorded daily archive.
     var currentLocalStrain: Double? = nil
+    /// Deduplicated Apple Health daily step backfill used ONLY when `recorded?.steps == nil`.
+    var stepBackfill: Int? = nil
     var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
         if dailyVitals != nil && (metric == .hrv || metric == .rhr || metric == .respiration) { return false }
@@ -90,7 +92,7 @@ struct MetricDay: Identifiable {
         case .rhr: result = recorded?.restingHR ?? imported?.restingHR
         case .respiration: result = recorded?.qualifiedRespiratoryRate ?? imported?.respiratoryRate
         case .sleepPerformance: result = recorded?.sleepPerformancePct ?? (allowsImportedSleep ? imported?.performance : nil)
-        case .steps: result = recorded?.steps.map(Double.init)
+        case .steps: result = recorded?.steps.map(Double.init) ?? stepBackfill.map(Double.init)
         case .calories: result = calories ?? imported?.energyKcal
         case .strength: result = strength
         case .vo2: result = vo2
@@ -147,6 +149,7 @@ enum MetricTimeline {
                      sleepNeedHours: Double, maxHR: Double? = nil,
                      imported: [String: WhoopImportedDay] = [:],
                      runningVO2Observations: [RunningVO2Observation] = [],
+                     backfilledStepsByDay: [String: Int] = [:],
                      calendar: Calendar = .current, includeRecovery: Bool = true) -> [MetricDay] {
         let byKey = Dictionary(days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let liveByDay = Dictionary(grouping: live, by: \.dateKey)
@@ -199,7 +202,8 @@ enum MetricTimeline {
                 } : nil
             }
             return MetricDay(date: date, key: key, recorded: day, recovery: recovery,
-                             zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key])
+                             zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key],
+                             stepBackfill: day?.steps == nil ? backfilledStepsByDay[key] : nil)
         }
     }
 

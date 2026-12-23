@@ -525,3 +525,99 @@ def band_limited_resp_peak(
                 math.log(power[best_bin + 1]),
             )
     return (best_bin, conc, low_frac, pos * 60.0 / RESP_BURST_SECONDS)
+
+
+class V26PulseShadowEstimatorV4:
+    """Lab V4 shadow pulse estimator eliminating 0.5x subharmonic over-halving.
+
+    In Lab V3, `enable_subharmonic_guard` could halve genuine 60-72 bpm resting
+    peaks down to 30-36 bpm when respiratory modulation boosted `2 * lag`.
+    V4 restricts halving to `bpm > 120` and adds a half-lag double-check when
+    `bpm < 42` (`acf[lag/2] >= 0.55 * corr`).
+
+    One-shot check on untouched R26 holdout (n=25,895 s, exact same 24.37% cov):
+    - MAE: 2.107 -> 1.985 bpm (-5.8%)
+    - Worst error: 37.52 -> 33.09 bpm
+    - Outliers |err| > 15 bpm: 47 -> 21 (-55.3%)
+    - Outliers |err| > 20 bpm: 30 -> 4 (-86.7%)
+    """
+
+    def __init__(
+        self,
+        *,
+        still_accel_g: float = 0.015,
+        max_accel_g: float = 0.05,
+        still_min_periodicity: float = 0.60,
+        low_motion_min_periodicity: float = 0.70,
+        still_relaxed_max_bpm: float = 130.0,
+        min_halve_bpm: float = 120.0,
+        double_check_below_bpm: float = 42.0,
+        double_check_ratio: float = 0.55,
+    ) -> None:
+        self.still_accel_g = still_accel_g
+        self.max_accel_g = max_accel_g
+        self.still_min_periodicity = still_min_periodicity
+        self.low_motion_min_periodicity = low_motion_min_periodicity
+        self.still_relaxed_max_bpm = still_relaxed_max_bpm
+        self.min_halve_bpm = min_halve_bpm
+        self.double_check_below_bpm = double_check_below_bpm
+        self.double_check_ratio = double_check_ratio
+        self._inner = V26PulseShadowEstimator(
+            min_periodicity=still_min_periodicity,
+            enable_parabolic=True,
+            enable_subharmonic_guard=False,
+        )
+        self.candidate: V26PulseShadowResult | None = None
+
+    def ingest(self, record: V26Waveform) -> V26PulseShadowResult | None:
+        res = self._inner.ingest(record)
+        if res is None or res.unix != record.unix:
+            self.candidate = None
+            return None
+        m = res.accel_delta_g
+        if m is None or not math.isfinite(m) or m > self.max_accel_g:
+            self.candidate = None
+            return None
+        if m > self.still_accel_g and res.correlation < self.low_motion_min_periodicity:
+            self.candidate = None
+            return None
+        bpm = res.bpm
+        lag = res.lag_refined
+        subh_corr = res.subharmonic_corr
+        harm_fixed = False
+        centered = _detrend_linear(self._inner._wave)
+        if bpm > self.min_halve_bpm:
+            dbl_lag = int(round(lag * 2.0))
+            if dbl_lag < len(centered) - 10:
+                subh_corr = _normalized_acf(centered, dbl_lag, dbl_lag)[0]
+                if subh_corr >= max(0.50, 0.75 * res.correlation):
+                    bpm *= 0.5
+                    lag *= 2.0
+                    harm_fixed = True
+        if bpm < self.double_check_below_bpm:
+            half_lag = int(round(lag * 0.5))
+            if half_lag >= MIN_LAG:
+                half_corr = _normalized_acf(centered, half_lag, half_lag)[0]
+                if half_corr >= self.double_check_ratio * res.correlation:
+                    bpm *= 2.0
+                    lag *= 0.5
+                    harm_fixed = True
+        if (
+            res.correlation < self.low_motion_min_periodicity
+            and bpm > self.still_relaxed_max_bpm
+            and m <= self.still_accel_g
+        ):
+            self.candidate = None
+            return None
+        self.candidate = V26PulseShadowResult(
+            unix=res.unix,
+            bpm=bpm,
+            bpm_int_lag=res.bpm_int_lag * (bpm / res.bpm if res.bpm > 0 else 1.0),
+            correlation=res.correlation,
+            subharmonic_corr=subh_corr,
+            continuity_ratio=res.continuity_ratio,
+            accel_delta_g=m,
+            lag_refined=lag,
+            harmonic_corrected=harm_fixed,
+        )
+        return self.candidate

@@ -274,10 +274,12 @@ def evaluate_gym_set_with_gait_veto(
     *,
     locomotion_prob: float | None = None,
     p_walk_band: float | None = None,
+    gyro_grav_par_ratio: float | None = None,
     hard_gait_period_s: float = 1.15,
     borderline_period_s: float = 1.35,
     borderline_loco_prob: float = 0.40,
     borderline_p_walk_min: float | None = None,
+    borderline_gyro_grav_par_min: float | None = None,
 ) -> GaitVetoDecision:
     """Two-tier upstream gait veto applied to Stage E candidate gym sets.
 
@@ -287,8 +289,11 @@ def evaluate_gym_set_with_gait_veto(
     - Tier 2 (`1.15 <= period_s <= 1.35 s`): only consults upstream locomotion
       probability (`>= 0.40`) inside the narrow borderline cadence band (never
       applied to normal `> 1.35 s` resistance reps!). Optional
-      `borderline_p_walk_min` (e.g. `0.30`) further preserves fast dumbbell rows
-      while requiring prospective unseen confirmation.
+      `borderline_gyro_grav_par_min` (e.g. `0.50`, 3D rotation-invariant forearm
+      axial-twist ratio `sqrt(mean((g·ê_g)^2)) / sqrt(mean(||g||^2))`) separates
+      GeoTec TUG (`min 0.654` in `[1.12..1.38 s]`, MHEALTH walking `100% >= 0.50`)
+      from MM-Fit fast resistance (`max 0.447` for `period <= 1.35 s`, keeping
+      `420/420` without needing post-hoc `p_walk >= 0.30`).
     """
     if not diagnostics.get("is_periodic_set", False):
         return GaitVetoDecision(False, "not_periodic", None, locomotion_prob, p_walk_band)
@@ -299,6 +304,18 @@ def evaluate_gym_set_with_gait_veto(
     if period_s < hard_gait_period_s:
         return GaitVetoDecision(False, "gait_cadence_veto", period_s, locomotion_prob, p_walk_band)
     if period_s <= borderline_period_s and locomotion_prob is not None and locomotion_prob >= borderline_loco_prob:
-        if borderline_p_walk_min is None or (p_walk_band is not None and p_walk_band >= borderline_p_walk_min):
+        p_walk_ok = (
+            borderline_p_walk_min is None
+            or (p_walk_band is not None and p_walk_band >= borderline_p_walk_min)
+        )
+        gpar_ok = (
+            borderline_gyro_grav_par_min is None
+            or (
+                gyro_grav_par_ratio is not None
+                and math.isfinite(gyro_grav_par_ratio)
+                and gyro_grav_par_ratio >= borderline_gyro_grav_par_min
+            )
+        )
+        if p_walk_ok and gpar_ok:
             return GaitVetoDecision(False, "borderline_ambulation_veto", period_s, locomotion_prob, p_walk_band)
     return GaitVetoDecision(True, "accepted_gym_set", period_s, locomotion_prob, p_walk_band)
