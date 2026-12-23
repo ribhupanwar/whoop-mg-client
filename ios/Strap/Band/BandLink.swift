@@ -6310,6 +6310,11 @@ final class BandLink: NSObject, ObservableObject {
         guard hrBondConfirmed, drainStartedAt == nil, historyAbortReason == nil,
               !historySequenceRetryParked, historyRestartWork == nil, !isSavingHistory, !clockPreflightPendingHistoryStart,
               let peripheral, peripheral.state == .connected else { return }
+        guard !explicitOffBody else {
+            BLEDiagnosticLog.shared.log("history drain deferred: explicit off-body (wrist-off 0x0A)")
+            BackgroundSyncScheduler.shared.scheduleIfPermitted(isPaired: preferredBandID != nil && !explicitlyDisconnected)
+            return
+        }
         #if canImport(UIKit)
         if !BackgroundHistoryBudgetPolicy.canStartHistoryDrain(
             isForeground: historyForegroundActive,
