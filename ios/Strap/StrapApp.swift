@@ -47,7 +47,24 @@ struct StrapApp: App {
             } else {
                 RootView()
                     .task {
+                        WatchRunLink.shared.onStravaReceiptReceived = { receipt, legacy in
+                            Task { @MainActor in
+                                StravaDirectSyncManager.shared.markExternallyUploaded(
+                                    canonicalID: receipt.canonicalID,
+                                    externalID: receipt.externalID,
+                                    activityID: receipt.activityID,
+                                    uploadID: receipt.uploadID,
+                                    source: receipt.source,
+                                    sport: receipt.sport,
+                                    startedAtUnix: receipt.startedAtUnix,
+                                    endedAtUnix: receipt.endedAtUnix,
+                                    distanceMeters: receipt.distanceMeters,
+                                    legacyRunID: legacy
+                                )
+                            }
+                        }
                         WatchRunLink.shared.activate()
+                        await StravaDirectSyncManager.shared.handleAppBecameActive()
                         let biometricLock = AppBiometricLock.shared
                         if biometricLock.isEnabled && !biometricLock.isUnlocked {
                             await biometricLock.unlockWithDeviceAuth()
@@ -55,7 +72,12 @@ struct StrapApp: App {
                     }
                     .onChange(of: scenePhase) { _, phase in
                         let biometricLock = AppBiometricLock.shared
-                        if phase == .active { WatchRunLink.shared.flush() }
+                        if phase == .active {
+                            WatchRunLink.shared.flush()
+                            Task { @MainActor in
+                                await StravaDirectSyncManager.shared.handleAppBecameActive()
+                            }
+                        }
                         guard biometricLock.isEnabled else { return }
                         switch phase {
                         case .active:

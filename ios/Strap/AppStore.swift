@@ -589,6 +589,31 @@ final class AppStore: ObservableObject {
                 if self.settings.healthKitEnabled, self.health.state.isOn {
                     Task { [weak self] in await self?.health.export(merged) }
                 }
+                if !self.isPreview {
+                    self.queueSettledBandWorkoutsForStrava(merged)
+                }
+            }
+        }
+    }
+
+    private func queueSettledBandWorkoutsForStrava(_ sessions: [ActivitySession]) {
+        guard !sessions.isEmpty else { return }
+        let gymSets = band.persistedShadowGymSets
+        let continuous = band.persistedContinuousWorkouts
+        let now = Date()
+        for session in sessions where now.timeIntervalSince1970 - Double(session.endUnix) >= 300 {
+            let hint = continuous.first { min($0.endUnix, session.endUnix) > max($0.startUnix, session.startUnix) }
+            band.readHeartRateSamples(from: session.startUnix, through: session.endUnix) { samples in
+                guard !samples.isEmpty else { return }
+                Task { @MainActor in
+                    await StravaDirectSyncManager.shared.enqueueIfPermitted(
+                        bandSession: session,
+                        heartRates: samples,
+                        gymSets: gymSets,
+                        continuousHint: hint,
+                        now: now
+                    )
+                }
             }
         }
     }

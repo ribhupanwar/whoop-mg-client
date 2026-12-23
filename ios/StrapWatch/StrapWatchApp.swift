@@ -210,9 +210,9 @@ struct WatchRunView: View {
 
     private var stravaSettings: some View {
         Form {
-            Section("STRAP-Owned Strava App") {
+            Section("Personal Strava App (Keychain)") {
                 TextField("Client ID", text: $stravaClientId)
-                SecureField("Client Secret", text: $stravaClientSecret)
+                SecureField("Client Secret (optional)", text: $stravaClientSecret)
                 SecureField("Access Token", text: $stravaAccessToken)
                 SecureField("Refresh Token", text: $stravaRefreshToken)
                 Button("Save to Keychain") {
@@ -221,18 +221,23 @@ struct WatchRunView: View {
                         clientSecret: stravaClientSecret,
                         accessToken: stravaAccessToken,
                         refreshToken: stravaRefreshToken,
-                        expiresAtUnix: Date().timeIntervalSince1970 + 3_600
+                        expiresAtUnix: Date().timeIntervalSince1970 + 3_600,
+                        grantedScope: "activity:write,activity:read_all",
+                        consentGranted: true,
+                        consentedAtUnix: Date().timeIntervalSince1970
                     )
                     try? WatchStravaKeychain.save(creds)
                     workout.retryStravaUpload()
                 }
-                Button("Clear Credentials", role: .destructive) {
+                Button("Revoke & Clear Credentials", role: .destructive) {
                     WatchStravaKeychain.clear()
                     stravaClientId = ""
                     stravaClientSecret = ""
                     stravaAccessToken = ""
                     stravaRefreshToken = ""
                 }
+                Text("Tokens remain in Watch Keychain only. Watch and iPhone share canonical upload receipts to avoid duplicate activities.")
+                    .font(WatchTypography.caption)
             }
         }
         .navigationTitle("Strava OAuth")

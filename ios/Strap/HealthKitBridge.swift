@@ -832,6 +832,13 @@ final class RecordedRunHealthRelay: ObservableObject {
         defaults.set(ids.sorted(), forKey: key)
     }
 
+    func hasCompletedOrPartialExport(sessionID: UUID) -> Bool {
+        let id = "strap-recorded-\(sessionID.uuidString)"
+        let completed = defaults.stringArray(forKey: completedKey) ?? []
+        let partial = defaults.stringArray(forKey: partialKey) ?? []
+        return completed.contains(id) || partial.contains(id)
+    }
+
     func export(_ session: WorkoutSession) async {
         guard defaults.bool(forKey: Self.enabledKey), !busy else { return }
         guard session.phase == .saved, let end = session.endedAt, end > session.startedAt,

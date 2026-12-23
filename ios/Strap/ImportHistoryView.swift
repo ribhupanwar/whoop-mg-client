@@ -247,7 +247,11 @@ struct StravaIntegrationView: View {
     @ObservedObject private var recorder = WorkoutRecorder.shared
     @ObservedObject private var gpsRecorder = GPSRunRecorder.shared
     @ObservedObject private var relay = RecordedRunHealthRelay.shared
+    @ObservedObject private var directStrava = StravaDirectSyncManager.shared
     @AppStorage(RecordedRunHealthRelay.enabledKey) private var relayEnabled = false
+    @State private var clientIdInput = WatchStravaKeychain.load()?.clientId ?? ""
+    @State private var clientSecretInput = WatchStravaKeychain.load()?.clientSecret ?? ""
+    @State private var consentAccepted = WatchStravaKeychain.load()?.consentGranted ?? false
     @State private var selectedID: UUID?
     @State private var exported: URL?
     @State private var error: String?
@@ -293,7 +297,8 @@ struct StravaIntegrationView: View {
 
     var body: some View {
         Form {
-            Section("Method 1 · Apple Health / WorkoutPort") {
+            directStravaSection
+            Section("Method 2 · Apple Health / WorkoutPort") {
                 Toggle("Export measured band workouts to Health", isOn: Binding(
                     get: { store.settings.healthKitEnabled },
                     set: { enabled in
@@ -329,7 +334,7 @@ struct StravaIntegrationView: View {
                 Text("Choose a saved workout below for manual retry. Newly saved runs export automatically while STRAP is running. WorkoutPort handles delivery to Strava; its background timing and route availability require device testing. Do not use TCX for an already synced run.")
                     .font(.footnote)
             }
-            Section("Method 2 · Manual TCX") {
+            Section("Method 3 · Manual FIT & TCX") {
                 if recorder.savedWorkouts.isEmpty {
                     Text("Record and save a workout first.")
                 } else {
@@ -340,6 +345,14 @@ struct StravaIntegrationView: View {
                                 .tag(Optional(session.id))
                         }
                     }
+                    Button("Prepare FIT file") {
+                        exported = nil
+                        error = nil
+                        guard let session = recorder.savedWorkouts.first(where: { $0.id == selectedID }) else { return }
+                        do { exported = try StravaFITExport.write(session) }
+                        catch { self.error = error.localizedDescription }
+                    }
+                    .disabled(selectedID == nil)
                     Button("Prepare TCX file") {
                         exported = nil
                         error = nil
@@ -349,19 +362,19 @@ struct StravaIntegrationView: View {
                     }
                     .disabled(selectedID == nil)
                     if let exported {
-                        ShareLink("Save or share TCX", item: exported)
+                        ShareLink("Save or share activity file", item: exported)
                         Link("Open Strava file uploader", destination: URL(string: "https://www.strava.com/upload/select")!)
-                        Text("Save the TCX to Files, then select it in Strava. This is manual; STRAP cannot verify the upload.")
+                        Text("Save the file to Files, then select it in Strava. This is manual; STRAP cannot verify manual web uploads.")
                             .font(.footnote)
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
-                Text("Exports only recorded route and timestamped heart rate. Older indoor workouts without samples cannot be converted into a valid track. No invented measurements.")
+                Text("Exports only recorded route and qualified heart rate (including indoor non-GPS FIT/TCX). Older workouts without telemetry cannot be exported. No invented measurements.")
                     .font(.footnote)
             }
             watchRunsSection
             Section("Avoid duplicate uploads") {
-                Text("Use one method per workout. STRAP does not have access to your Strava upload history. No Strava API credentials are stored.")
+                Text("STRAP uses one canonical external ID per workout across Watch, iPhone, and settled MG sessions, and suppresses overlapping HealthKit imports/relays when enabled.")
                     .font(.footnote)
             }
         }
@@ -369,5 +382,72 @@ struct StravaIntegrationView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: selectedID) { _, _ in exported = nil; error = nil }
         .onChange(of: watchRunID) { _, _ in watchFile = nil; watchExportError = nil }
+    }
+
+    private var directStravaSection: some View {
+        Section("Method 1 · Direct Strava OAuth & Auto-Upload") {
+            Text(directStrava.state.label)
+                .font(.subheadline.weight(.semibold))
+            if let athlete = directStrava.credentials?.athleteName, !athlete.isEmpty {
+                Text("Connected athlete: \(athlete)")
+                    .font(.footnote)
+            }
+            if let msg = directStrava.lastAuthMessage {
+                Text(msg).font(.footnote).foregroundStyle(.secondary)
+            }
+            Toggle("I authorize STRAP to upload completed workouts to my Strava account", isOn: $consentAccepted)
+            TextField("Strava API Client ID", text: $clientIdInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField("Personal Client Secret (optional)", text: $clientSecretInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(directStrava.isAuthorizing ? "Connecting…" : "Connect Strava with OAuth") {
+                Task {
+                    await directStrava.startInteractiveOAuth(
+                        clientId: clientIdInput,
+                        clientSecret: clientSecretInput
+                    )
+                }
+            }
+            .disabled(!consentAccepted || clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || directStrava.isAuthorizing)
+
+            if directStrava.credentials?.isConfigured == true {
+                Toggle("Auto-upload Phone workouts", isOn: Binding(
+                    get: { directStrava.credentials?.autoUploadPhoneWorkouts ?? false },
+                    set: { value in try? directStrava.setUploadPreferences(autoPhoneWorkouts: value) }
+                ))
+                Toggle("Auto-upload Watch runs", isOn: Binding(
+                    get: { directStrava.credentials?.autoUploadWatchRuns ?? true },
+                    set: { value in try? directStrava.setUploadPreferences(autoWatchRuns: value) }
+                ))
+                Toggle("Auto-upload settled MG workouts", isOn: Binding(
+                    get: { directStrava.credentials?.autoUploadBandWorkouts ?? false },
+                    set: { value in try? directStrava.setUploadPreferences(autoBandWorkouts: value) }
+                ))
+                Toggle("Skip workouts already exported to Apple Health", isOn: Binding(
+                    get: { directStrava.credentials?.allowHealthKitOverlapSuppression ?? true },
+                    set: { value in try? directStrava.setUploadPreferences(suppressHealthKitOverlaps: value) }
+                ))
+                Button("Flush Pending Uploads (\(directStrava.pendingCount))") {
+                    Task { await directStrava.flushIfAuthorized() }
+                }
+                Button("Revoke & Disconnect Strava", role: .destructive) {
+                    Task {
+                        await directStrava.revokeAuthorization()
+                        consentAccepted = false
+                        clientSecretInput = ""
+                    }
+                }
+            }
+            if directStrava.rateLimit.isQuotaExhausted {
+                Text("Strava rate limit reached (\(directStrava.rateLimit.shortTermUsed)/\(directStrava.rateLimit.shortTermLimit) 15m). Queued uploads will retry automatically after backoff.")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            Text("Uses your own Strava API Client ID via PKCE OAuth. STRAP bundles no shared client secret. Credentials stay in Keychain.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
     }
 }
