@@ -111,13 +111,19 @@ class ReLabV2ParityTests(unittest.TestCase):
             resp = decode_command_response(inner)
             self.assertIsNotNone(resp, case["name"])
             assert resp is not None
-            # Current unmodified STRAP decoder exposes body[3] as location_raw even
-            # when body[3] == 2 or body[0] == 2; pins the documented contract gap.
+            # RE V3 preserves location_raw for backwards compatibility while adding
+            # explicit revision_supported and boolean-gated on_body fields.
             self.assertEqual(resp.decoded["location_raw"], case["strap_current_location_raw"])
             if case["name"] == "on_body_true":
                 self.assertEqual(resp.body, bytes([1, 0, 255, 1]))
+                self.assertTrue(resp.decoded["revision_supported"])
+                self.assertIs(resp.decoded["on_body"], True)
             elif case["name"] == "on_body_false":
                 self.assertEqual(resp.body, bytes([1, 0, 255, 0]))
+                self.assertTrue(resp.decoded["revision_supported"])
+                self.assertIs(resp.decoded["on_body"], False)
+            else:
+                self.assertIsNone(resp.decoded["on_body"])
 
     def test_0x22_data_range_all_zero_failure_and_revision_gap(self) -> None:
         fx = self.data["fixtures"]["get_data_range_0x22_failure_and_revision"]
@@ -165,7 +171,7 @@ class ReLabV2ParityTests(unittest.TestCase):
         assert resp is not None
         self.assertEqual(resp.decoded["pack_type_raw"], fx["pack_type_raw"])
         self.assertEqual(resp.decoded["status_raw"], fx["status_raw"])
-        self.assertNotIn("charge_raw", resp.decoded)
+        self.assertEqual(resp.decoded["charge_raw"], fx["charge_raw_u16le"])
 
     def test_v18_invalid_hr_preserves_record_and_spo2_98_status(self) -> None:
         inner = bytearray(V18_INNER_LEN)
