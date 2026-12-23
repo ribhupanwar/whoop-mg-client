@@ -451,7 +451,7 @@ final class HistoryDatabase {
             """)
         defer { sqlite3_finalize(lookup) }
         let boundedLookup = try prepare("""
-            SELECT inner FROM history_sequence_evidence
+            SELECT unix, inner FROM history_sequence_evidence
             WHERE device = ? AND sequence = ? AND unix >= ? AND unix <= ?
             """)
         defer { sqlite3_finalize(boundedLookup) }
@@ -497,11 +497,12 @@ final class HistoryDatabase {
                       window.upperSubsecQ15 != nil,
                       window.upperUnix > window.lowerUnix,
                       window.upperUnix - window.lowerUnix <= 4_096 {
-                // Reconciled with PR #722: sub-second jitter across a burst gap leaves
-                // expectedArchiveUnix nil. Only resolve from durable sequence evidence
-                // when strictly inside the bounded (lower, upper) tuple window, every
-                // in-window row resolves to one identity (boundedIdentities == 1),
-                // recordIndex matches the gap key, and full payload matches history_sample.
+                // Reconciled with PR #722 (3f007d6b): sub-second jitter across a burst gap
+                // leaves expectedArchiveUnix nil. Only resolve from durable sequence evidence
+                // when strictly inside the bounded (lower, upper) tuple window, every in-window
+                // row (including corrupt/mismatched rows) resolves to one identity
+                // (boundedIdentities == 1), recordIndex matches the gap key, and full payload
+                // matches history_sample.
                 var boundedIdentities = 0
                 var sawInWindowRow = false
                 guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
@@ -512,9 +513,23 @@ final class HistoryDatabase {
                     let status = sqlite3_step(boundedLookup)
                     if status == SQLITE_DONE { break }
                     guard status == SQLITE_ROW else { throw failure() }
-                    let payload = try blob(boundedLookup, column: 0)
-                    guard let header = V18Decoder.header(of: Array(payload)),
-                          window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false) else {
+                    let rowUnix = Int(sqlite3_column_int64(boundedLookup, 0))
+                    let payload = try blob(boundedLookup, column: 1)
+                    guard let header = V18Decoder.header(of: Array(payload)) else {
+                        // Corrupt evidence inside [lowerUnix, upperUnix] fails closed.
+                        sawInWindowRow = true
+                        boundedIdentities += 1
+                        continue
+                    }
+                    guard header.version == 18, Int(header.unix) == rowUnix else {
+                        if window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false)
+                            || (window.lowerUnix < rowUnix && rowUnix < window.upperUnix) {
+                            sawInWindowRow = true
+                            boundedIdentities += 1
+                        }
+                        continue
+                    }
+                    guard window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false) else {
                         continue
                     }
                     sawInWindowRow = true
@@ -526,7 +541,10 @@ final class HistoryDatabase {
                     }
                 }
                 reset(boundedLookup)
-                if sawInWindowRow && boundedIdentities != 1 { continue }
+                if sawInWindowRow && boundedIdentities != 1 {
+                    matches[index] = nil
+                    continue
+                }
             }
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
