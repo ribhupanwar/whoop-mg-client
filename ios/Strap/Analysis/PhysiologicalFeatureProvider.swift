@@ -590,6 +590,147 @@ enum PhysiologicalFeatureProvider {
         let ecgObservationSeconds: Int
     }
 
+    // Group already-preserved R21 payloads for the gym shadow scorer only.
+    // A gap or disputed second is never converted to quiet time or an adjacent sample.
+    struct GymR21Support {
+        let runStartTick: Int64
+        let coverage: Range<Int64>
+
+        func sharesSamples(with other: Self) -> Bool {
+            runStartTick == other.runStartTick && coverage.overlaps(other.coverage)
+        }
+    }
+
+    struct GymR21Run {
+        let runStartTick: Int64
+        let startTick: Int64
+        let blocks: [Gen5IMUBuffer]
+        let activeBlockCount: Int
+
+        var coverage: Range<Int64> {
+            startTick..<(startTick + Int64(blocks.count) * 32_768)
+        }
+
+        var support: GymR21Support {
+            GymR21Support(runStartTick: runStartTick, coverage: coverage)
+        }
+
+        var startUnix: Double { Double(startTick) / 32_768 }
+    }
+
+    // Sort lightweight positions globally, not decoded data. This resolves duplicate
+    // or conflicting timestamps even when the copies cross a 300-block boundary.
+    // Only one decoded window (at most 300 blocks) is held during inference.
+    static func forEachGymR21Window(
+        _ frames: [[UInt8]], isActive: (Int) -> Bool = { _ in false },
+        consume: (GymR21Run) -> Void
+    ) {
+        var positions: [(tick: Int64, index: Int)] = []
+        for (index, frame) in frames.enumerated() {
+            guard frame.count == 1232, frame[1] == 21,
+                  frame[0] == 0x2B || frame[0] == 0x2F else { continue }
+            let subsec = Int64(frame[11]) | (Int64(frame[12]) << 8)
+            guard subsec < 32_768 else { continue }
+            var unix: Int64 = 0
+            for n in 0..<4 { unix |= Int64(frame[7 + n]) << (8 * n) }
+            positions.append((unix * 32_768 + subsec, index))
+        }
+        positions.sort { $0.tick < $1.tick }
+
+        let capacity = 300
+        let overlap = 60
+        var window: [Gen5IMUBuffer] = []
+        window.reserveCapacity(capacity)
+        var activeWindow: [Bool] = []
+        activeWindow.reserveCapacity(capacity)
+        var startTick: Int64 = 0
+        var runStartTick: Int64 = 0
+        var lastTick: Int64?
+        var lastIndex: UInt32?
+        var unseenBlocks = 0
+        func finishRun() {
+            if unseenBlocks > 0 {
+                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window,
+                    activeBlockCount: activeWindow.filter { $0 }.count))
+            }
+            window.removeAll(keepingCapacity: true)
+            activeWindow.removeAll(keepingCapacity: true)
+            lastTick = nil
+            lastIndex = nil
+            unseenBlocks = 0
+        }
+
+        var i = 0
+        while i < positions.count {
+            let (tick, frameIndex) = positions[i]
+            let first = frames[frameIndex]
+            var j = i + 1
+            var conflict = false
+            while j < positions.count && positions[j].tick == tick {
+                let other = frames[positions[j].index]
+                // Transport 0x2B/0x2F may differ; every other byte must match.
+                if !first.dropFirst().elementsEqual(other.dropFirst()) { conflict = true }
+                j += 1
+            }
+            i = j
+
+            guard !conflict, let imu = Gen5IMUBuffer.decode(first),
+                  let meta = imu.rawMetadata, meta.writerFixedFieldsMatch == true,
+                  meta.accelFlagsRaw == 0, meta.gyroFlagsRaw == 2,
+                  imu.accelRailSampleCount == 0, imu.gyroRailSampleCount == 0,
+                  imu.accelerationG.count == 3, imu.angularVelocityDPS.count == 3,
+                  imu.accelerationG.allSatisfy({ $0.count == 100 }),
+                  imu.angularVelocityDPS.allSatisfy({ $0.count == 100 }) else {
+                finishRun()
+                continue
+            }
+            if let prev = lastTick, let seq = lastIndex,
+               tick != prev + 32_768 || imu.recordIndex != (seq &+ 1) {
+                finishRun()
+            }
+            if window.isEmpty {
+                runStartTick = tick
+                startTick = tick
+            }
+            window.append(imu)
+            activeWindow.append(isActive(frameIndex))
+            unseenBlocks += 1
+            lastTick = tick
+            lastIndex = imu.recordIndex
+            if window.count == capacity {
+                consume(GymR21Run(runStartTick: runStartTick, startTick: startTick, blocks: window,
+                    activeBlockCount: activeWindow.filter { $0 }.count))
+                window = Array(window.suffix(overlap))
+                activeWindow = Array(activeWindow.suffix(overlap))
+                startTick = tick - Int64(overlap - 1) * 32_768
+                unseenBlocks = 0
+            }
+        }
+        finishRun()
+    }
+
+    // Even adjacent or overlapping tick ranges cannot prove continuity if
+    // the packet sequence or subsecond phase caused a run boundary.
+    static func recordGymCoverage(_ support: GymR21Support, in observed: inout [Int64: Range<Int64>]) {
+        if let existing = observed[support.runStartTick] {
+            let lower = min(existing.lowerBound, support.coverage.lowerBound)
+            let upper = max(existing.upperBound, support.coverage.upperBound)
+            observed[support.runStartTick] = lower..<upper
+        } else {
+            observed[support.runStartTick] = support.coverage
+        }
+    }
+
+    static func isObservedGymRest(
+        start: Double, end: Double, priorRun: Int64, nextRun: Int64,
+        observed: [Int64: Range<Int64>]
+    ) -> Bool {
+        guard priorRun == nextRun, end - start >= 10.0, let coverage = observed[priorRun] else {
+            return false
+        }
+        return Double(coverage.lowerBound) / 32_768 <= start && end <= Double(coverage.upperBound) / 32_768
+    }
+
     struct Snapshot: Equatable {
         let deviceID: String
         let archiveRevision: Int
@@ -1272,106 +1413,75 @@ enum PhysiologicalFeatureProvider {
             rawIMU25ByUnix.removeAll(keepingCapacity: false)
             let telemetry = FirmwareMotionTelemetry.analyze(orderedV18)
 
-            // Bounded incremental chunked R21 gym analysis across active frames:
-            // skips purely resting/idle chunks (saving ~80% full-day CPU), deduplicates unix seconds,
-            // and splits on any packet gap (dt != 1s) so Stage D/E never run across stitched gaps.
+            // Gym shadows use ordered packet time, with a bounded 300-block
+            // decoded window and overlap only inside verified contiguous runs.
             var gymSummary: GymExerciseIntelligence.Summary? = nil
             if !deepFrames.isEmpty {
-                let frameEnd = deepFrames.count
-                let chunkSize = 300
-                let strideSize = 240
-                var mergedSets: [GymExerciseIntelligence.ExerciseSetSegment] = []
-                var offset = 0
-                while offset < frameEnd {
-                    let end = min(frameEnd, offset + chunkSize)
-                    var activeCount = 0
-                    for idx in offset..<end where frameIsActive[idx] { activeCount += 1 }
-                    if activeCount >= 3 {
-                        autoreleasepool {
-                            var byUnix: [Int: Gen5IMUBuffer] = [:]
-                            byUnix.reserveCapacity(end - offset)
-                            for frame in deepFrames[offset..<end] {
-                                if let decoded = Gen5IMUBuffer.decode(frame),
-                                   decoded.rawSubsecond < 32_768,
-                                   decoded.accelRailSampleCount == 0,
-                                   decoded.gyroRailSampleCount == 0,
-                                   decoded.accelerationG.count == 3,
-                                   decoded.angularVelocityDPS.count == 3 {
-                                    let ux = Int(decoded.unix)
-                                    if byUnix[ux] == nil { byUnix[ux] = decoded }
+                var mergedSets: [(set: GymExerciseIntelligence.ExerciseSetSegment, support: GymR21Support)] = []
+                var observedRanges: [Int64: Range<Int64>] = [:]
+                PhysiologicalFeatureProvider.forEachGymR21Window(deepFrames, isActive: { frameIsActive[$0] }) { run in
+                    autoreleasepool {
+                        let support = run.support
+                        PhysiologicalFeatureProvider.recordGymCoverage(support, in: &observedRanges)
+                        // Keep main's idle-chunk guard on actual unique blocks;
+                        // coverage still records every verified block for rest attribution.
+                        guard run.activeBlockCount >= 3 else { return }
+                        let cap = run.blocks.count * 100
+                        var ax: [Double] = []; ax.reserveCapacity(cap)
+                        var ay: [Double] = []; ay.reserveCapacity(cap)
+                        var az: [Double] = []; az.reserveCapacity(cap)
+                        var gx: [Double] = []; gx.reserveCapacity(cap)
+                        var gy: [Double] = []; gy.reserveCapacity(cap)
+                        var gz: [Double] = []; gz.reserveCapacity(cap)
+                        for record in run.blocks {
+                            ax.append(contentsOf: record.accelerationG[0])
+                            ay.append(contentsOf: record.accelerationG[1])
+                            az.append(contentsOf: record.accelerationG[2])
+                            gx.append(contentsOf: record.angularVelocityDPS[0])
+                            gy.append(contentsOf: record.angularVelocityDPS[1])
+                            gz.append(contentsOf: record.angularVelocityDPS[2])
+                        }
+                        let chunkSummary = GymExerciseIntelligence.analyzeSession(
+                            ax: ax, ay: ay, az: az,
+                            gxDPS: gx, gyDPS: gy, gzDPS: gz,
+                            sampleRateHz: 100.0, startUnix: run.startUnix,
+                            source: "r21_primary_100hz"
+                        )
+                        for cand in chunkSummary.sets {
+                            if let existingIdx = mergedSets.firstIndex(where: {
+                                $0.support.sharesSamples(with: support)
+                                    && (abs($0.set.startUnix - cand.startUnix) <= 2.5
+                                        || ($0.set.endUnix >= cand.startUnix - 1.0
+                                            && cand.endUnix >= $0.set.startUnix - 1.0))
+                            }) {
+                                if cand.repCount > mergedSets[existingIdx].set.repCount {
+                                    mergedSets[existingIdx] = (cand, support)
                                 }
-                            }
-                            let imuRecords = byUnix.values.sorted { $0.unix < $1.unix }
-                            byUnix.removeAll(keepingCapacity: false)
-                            var runs: [[Gen5IMUBuffer]] = []
-                            var curRun: [Gen5IMUBuffer] = []
-                            for rec in imuRecords {
-                                if let prev = curRun.last, Int(rec.unix) != Int(prev.unix) + 1 {
-                                    if !curRun.isEmpty { runs.append(curRun) }
-                                    curRun = [rec]
-                                } else {
-                                    curRun.append(rec)
-                                }
-                            }
-                            if !curRun.isEmpty { runs.append(curRun) }
-                            for run in runs where run.count >= 2 {
-                                guard let firstIMU = run.first else { continue }
-                                let cap = run.count * 100
-                                var ax: [Double] = []; ax.reserveCapacity(cap)
-                                var ay: [Double] = []; ay.reserveCapacity(cap)
-                                var az: [Double] = []; az.reserveCapacity(cap)
-                                var gx: [Double] = []; gx.reserveCapacity(cap)
-                                var gy: [Double] = []; gy.reserveCapacity(cap)
-                                var gz: [Double] = []; gz.reserveCapacity(cap)
-                                for rec in run {
-                                    let m = min(rec.accelerationG[0].count, min(rec.angularVelocityDPS[0].count, 100))
-                                    guard m > 0 else { continue }
-                                    ax.append(contentsOf: rec.accelerationG[0].prefix(m))
-                                    ay.append(contentsOf: rec.accelerationG[1].prefix(m))
-                                    az.append(contentsOf: rec.accelerationG[2].prefix(m))
-                                    gx.append(contentsOf: rec.angularVelocityDPS[0].prefix(m))
-                                    gy.append(contentsOf: rec.angularVelocityDPS[1].prefix(m))
-                                    gz.append(contentsOf: rec.angularVelocityDPS[2].prefix(m))
-                                }
-                                if ax.count >= 200 {
-                                    let chunkSummary = GymExerciseIntelligence.analyzeSession(
-                                        ax: ax, ay: ay, az: az,
-                                        gxDPS: gx, gyDPS: gy, gzDPS: gz,
-                                        sampleRateHz: 100.0,
-                                        startUnix: Double(firstIMU.unix),
-                                        source: "r21_primary_100hz"
-                                    )
-                                    for cand in chunkSummary.sets {
-                                        if let existingIdx = mergedSets.firstIndex(where: {
-                                            abs($0.startUnix - cand.startUnix) <= 2.5 || ($0.endUnix >= cand.startUnix - 1.0 && cand.endUnix >= $0.startUnix - 1.0)
-                                        }) {
-                                            if cand.repCount > mergedSets[existingIdx].repCount {
-                                                mergedSets[existingIdx] = cand
-                                            }
-                                        } else {
-                                            mergedSets.append(cand)
-                                        }
-                                    }
-                                }
+                            } else {
+                                mergedSets.append((cand, support))
                             }
                         }
                     }
-                    if end >= frameEnd { break }
-                    offset += strideSize
                 }
                 if !mergedSets.isEmpty {
-                    mergedSets.sort { $0.startUnix < $1.startUnix }
+                    let ordered = mergedSets.sorted { $0.set.startUnix < $1.set.startUnix }
+                    let sets = ordered.map { $0.set }
                     var mergedRests: [GymExerciseIntelligence.RestSegment] = []
-                    for i in 1..<mergedSets.count {
-                        let dur = mergedSets[i].startUnix - mergedSets[i - 1].endUnix
-                        if dur >= 10.0 {
-                            mergedRests.append(.init(startUnix: mergedSets[i - 1].endUnix, endUnix: mergedSets[i].startUnix, durationSeconds: dur))
+                    for i in 1..<ordered.count {
+                        let prior = ordered[i - 1]
+                        let next = ordered[i]
+                        let start = prior.set.endUnix
+                        let end = next.set.startUnix
+                        // Missing or disputed continuity is unknown, not gym rest.
+                        if PhysiologicalFeatureProvider.isObservedGymRest(
+                            start: start, end: end, priorRun: prior.support.runStartTick,
+                            nextRun: next.support.runStartTick, observed: observedRanges
+                        ) {
+                            mergedRests.append(.init(startUnix: start, endUnix: end, durationSeconds: end - start))
                         }
                     }
                     gymSummary = GymExerciseIntelligence.Summary(
-                        sets: mergedSets,
-                        rests: mergedRests,
-                        totalReps: mergedSets.reduce(0) { $0 + $1.repCount }
+                        sets: sets, rests: mergedRests, totalReps: sets.reduce(0) { $0 + $1.repCount }
                     )
                 }
             }
