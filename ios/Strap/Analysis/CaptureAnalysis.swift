@@ -624,8 +624,12 @@ enum DailyAnalysis {
             }.map(\.unix)).count
             let deepEpochs = longest?.staging.segments.filter { $0.stage == .deep }
                 .compactMap { $0.endUnix > $0.startUnix ? ($0.startUnix...($0.endUnix - 1)) : nil } ?? []
+            let lateBounds: Range<Int>? = longest.flatMap {
+                $0.isComplete && $0.endUnix > $0.startUnix ? ($0.startUnix..<$0.endUnix) : nil
+            }
             let primary = validSeconds >= 300
-                ? Hrv.windowedSleepHRV(primaryRows, deepEpochs: deepEpochs, windowSeconds: 300) : nil
+                ? Hrv.windowedSleepHRV(primaryRows, deepEpochs: deepEpochs, windowSeconds: 300,
+                                       lateWeightingBounds: lateBounds) : nil
             let resting = validSeconds >= 300 ? Hrv.restingHeartRate(primaryRows, windowS: 300) : nil
             let primaryRMSSD: Double? = {
                 guard let primary, let rmssd = primary.result.rmssdMS,
