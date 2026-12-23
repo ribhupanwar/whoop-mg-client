@@ -72,7 +72,58 @@ class TestDataRangeResponse(unittest.TestCase):
         res = decode_data_range_response(payload)
         self.assertIsNotNone(res)
         self.assertIsNone(res.newest_unix)
+        self.assertFalse(res.has_clock_anchor)
+        self.assertTrue(res.has_valid_ring_geometry)
+        self.assertTrue(res.has_backlog)
+        self.assertFalse(res.has_zero_backlog)
         self.assertTrue(res.is_empty)
+
+    def test_invalid_ring_geometry_never_negative_or_zero_backlog(self):
+        # trim_p >= total_p previously computed negative pages_behind
+        bad_trim = decode_data_range_response(
+            self._make_payload(write_p=10, trim_p=150, total_p=100, used_rec=500, newest_s=1786000000)
+        )
+        self.assertIsNotNone(bad_trim)
+        self.assertFalse(bad_trim.has_valid_ring_geometry)
+        self.assertIsNone(bad_trim.validated_pages_behind)
+        self.assertEqual(bad_trim.pages_behind, 0)
+        self.assertFalse(bad_trim.has_zero_backlog)
+        self.assertFalse(bad_trim.is_empty)
+
+        # write_p >= total_p previously overflowed past total_pages
+        bad_write = decode_data_range_response(
+            self._make_payload(write_p=250, trim_p=10, total_p=100, used_rec=500, newest_s=0xFFFFFFFF)
+        )
+        self.assertFalse(bad_write.has_valid_ring_geometry)
+        self.assertIsNone(bad_write.validated_pages_behind)
+        self.assertEqual(bad_write.pages_behind, 0)
+        self.assertFalse(bad_write.is_empty)
+
+        # total_pages == 0 is invalid ring geometry
+        zero_total = decode_data_range_response(
+            self._make_payload(write_p=5, trim_p=1, total_p=0, used_rec=100)
+        )
+        self.assertFalse(zero_total.has_valid_ring_geometry)
+        self.assertFalse(zero_total.has_zero_backlog)
+        self.assertFalse(zero_total.is_empty)
+
+    def test_partial_page_or_full_wrap_with_used_records_is_not_zero_backlog(self):
+        res = decode_data_range_response(
+            self._make_payload(write_p=100, trim_p=100, total_p=131072, used_rec=42, newest_s=1786000000)
+        )
+        self.assertTrue(res.has_valid_ring_geometry)
+        self.assertEqual(res.pages_behind, 0)
+        self.assertFalse(res.has_zero_backlog)
+        self.assertTrue(res.has_backlog)
+        self.assertFalse(res.is_empty)
+
+        truly_empty = decode_data_range_response(
+            self._make_payload(write_p=100, trim_p=100, total_p=131072, used_rec=0, newest_s=1786000000)
+        )
+        self.assertTrue(truly_empty.has_valid_ring_geometry)
+        self.assertTrue(truly_empty.has_zero_backlog)
+        self.assertFalse(truly_empty.has_backlog)
+        self.assertTrue(truly_empty.is_empty)
 
 
 class TestDataRangeCrcGate(unittest.TestCase):

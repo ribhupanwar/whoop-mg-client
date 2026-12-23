@@ -133,30 +133,36 @@ struct BandBatteryEvidence {
 struct HistoryDrainBuffer<Element> {
     let capacity: Int
     private(set) var base = 0
+    private var head = 0
     private var elements: [Element] = []
     init(capacity: Int = 32_768) { self.capacity = max(1, capacity) }
-    var count: Int { base + elements.count }
-    var retainedCount: Int { elements.count }
+    var count: Int { base + (elements.count - head) }
+    var retainedCount: Int { elements.count - head }
     mutating func append(_ element: Element) -> Bool {
-        guard elements.count < capacity else { return false }
+        guard retainedCount < capacity else { return false }
         elements.append(element)
         return true
     }
     func suffix(from absoluteOffset: Int) -> [Element] {
-        Array(elements.dropFirst(max(0, absoluteOffset - base)))
+        let dropCount = max(0, absoluteOffset - base) + head
+        guard dropCount < elements.count else { return [] }
+        return Array(elements[dropCount...])
     }
     @discardableResult
     mutating func evictDurablePrefix(through absoluteOffset: Int) -> Bool {
         guard absoluteOffset >= base, absoluteOffset <= count else { return false }
         let removed = absoluteOffset - base
         guard removed > 0 else { return true }
-        if removed == elements.count {
-            elements.removeAll(keepingCapacity: false)
-        } else {
-            // No fresh suffix array on each partial durable-prefix eviction.
-            elements.removeFirst(removed)
-        }
+        head += removed
         base = absoluteOffset
+        if head >= elements.count {
+            elements.removeAll(keepingCapacity: false)
+            head = 0
+        } else if head >= 512 && head * 2 >= elements.count {
+            // Amortize O(1) prefix evictions by compacting only once at least half is evicted.
+            elements.removeFirst(head)
+            head = 0
+        }
         return true
     }
 }
@@ -2006,6 +2012,7 @@ final class BandLink: NSObject, ObservableObject {
     private var historySawDataAfterDispatch = false
     private var historyRangePreflight: HistoryRangePreflight?
     private var historyRangePages: Int?
+    private var historyRangeUsedRecords: Int?
     private var historyAbortExchange: HistoryCommandExchange?
     private var historyAckExchange: HistoryCommandExchange?
     private var historyAckTransferGeneration: Int?
@@ -5765,6 +5772,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRequestDispatchedAt = nil
         historyRangePreflight = nil
         historyRangePages = nil
+        historyRangeUsedRecords = nil
         historyAbortExchange = nil
         historyAckExchange = nil
         historyAckTransferGeneration = nil
@@ -6926,6 +6934,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         if drainStartedAt != nil, next.opcode == BandCommand.getDataRange.rawValue {
             historyRangePages = nil
+            historyRangeUsedRecords = nil
             historyRangePreflight?.noteDispatch(sequence: commandSeq)
         }
         if clockPreflightPendingHistoryStart,
@@ -7065,6 +7074,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRequestDispatchedAt = nil
         historyRangePreflight = nil
         historyRangePages = nil
+        historyRangeUsedRecords = nil
         // Reset per-pass dedup/integrity state while preserving boot epoch across passes
         // so firmware recordIndex resets or rollovers never drop valid new history.
         recordDedupTracker.beginNewPass(deviceIdentifier: preferredBandID, preserveEpoch: true)
@@ -7421,6 +7431,7 @@ final class BandLink: NSObject, ObservableObject {
         let connection = connectionGeneration
         let clockRevision = historyClock.revision
         let reportedRangePages = historyRangePages
+        let reportedRangeUsedRecords = historyRangeUsedRecords
         let reportedStrapNewest = strapReportedNewestUnix
         let rangePreflightConfirmed = historyRangePreflight?.isConfirmed == true
         let completedRecordFrames = historicalRecordFrames
@@ -7445,6 +7456,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRequestDispatchedAt = nil
         historyRangePreflight = nil
         historyRangePages = nil
+        historyRangeUsedRecords = nil
         if captureWriter?.acceptsWrites != true { historyPersistenceStalled = true }
         if let captureWriter, let historyDecoder {
             BLEDiagnosticLog.shared.log("history pipeline peakCaptureBytes=\(captureWriter.pressure.peakBytes) peakDecodeBytes=\(historyDecoder.peakPendingBytes)")
@@ -7604,6 +7616,7 @@ final class BandLink: NSObject, ObservableObject {
                         authenticated: sameAuthenticatedDevice,
                         rangePreflightConfirmed: rangePreflightConfirmed,
                         reportedPages: reportedRangePages,
+                        reportedUsedRecords: reportedRangeUsedRecords ?? 0,
                         strapReportedNewestUnix: reportedStrapNewest,
                         durableFrontierUnix: durableFrontier
                     )
@@ -9081,11 +9094,19 @@ final class BandLink: NSObject, ObservableObject {
                 let body = Array(inner.dropFirst(5))
                 if cmdResult.isSuccess, let response = DataRangeResponse.decode(body) {
                     _ = dataRangeCrcGate.recordSuccess()
-                    historyRangePages = Int(response.pagesBehind)
                     lastDataRangeResponse = response
-                    dataRangeFallbackDater.setDataRange(response)
-                    BLEDiagnosticLog.shared.log("getDataRange decoded: write=\(response.writePage) trim=\(response.trimPage) behind=\(response.pagesBehind) newest=\(response.newestUnix ?? 0)")
-                    if let newest = response.newestUnix {
+                    if response.hasValidRingGeometry {
+                        historyRangePages = response.validatedPagesBehind
+                        historyRangeUsedRecords = Int(response.usedRecords)
+                        dataRangeFallbackDater.setDataRange(response)
+                    } else {
+                        historyRangePages = nil
+                        historyRangeUsedRecords = nil
+                        dataRangeFallbackDater.setDataRange(nil)
+                        BLEDiagnosticLog.shared.log("getDataRange invalid ring geometry write=\(response.writePage) trim=\(response.trimPage) total=\(response.totalPages)")
+                    }
+                    BLEDiagnosticLog.shared.log("getDataRange decoded: write=\(response.writePage) trim=\(response.trimPage) behind=\(response.pagesBehind) used=\(response.usedRecords) validGeometry=\(response.hasValidRingGeometry) newest=\(response.newestUnix ?? 0)")
+                    if response.hasValidRingGeometry, let newest = response.newestUnix {
                         let obs = clockDriftDetector.observe(
                             phoneUnix: Int(Date().timeIntervalSince1970),
                             strapUnix: newest,
@@ -9110,6 +9131,7 @@ final class BandLink: NSObject, ObservableObject {
                             BLEDiagnosticLog.shared.log("getDataRange ignored future/implausible strap clock newest=\(newest)")
                         }
                     } else {
+                        strapReportedNewestUnix = nil
                         _ = dataRangeFallbackDater.noteRtcFailure()
                     }
                     fallbackDatingActive = dataRangeFallbackDater.isFallbackDatingEnabled
@@ -9939,6 +9961,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRangePreflight?.noteDispatch(sequence: sequence)
         historyRangePreflight?.noteWrite(at: now)
         historyRangePages = nil
+        historyRangeUsedRecords = nil
     }
 
     func feedHistoryCommandReplyForTesting(_ inner: [UInt8], onCommandRoute: Bool = true) {

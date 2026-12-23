@@ -220,6 +220,7 @@ enum HistorySyncPolicy {
         authenticated: Bool,
         rangePreflightConfirmed: Bool,
         reportedPages: Int?,
+        reportedUsedRecords: Int = 0,
         strapReportedNewestUnix: Int?,
         durableFrontierUnix: Int?,
         maxFrontierAgeSeconds: TimeInterval = recentEmptyFrontierMaxAgeSeconds
@@ -229,7 +230,7 @@ enum HistorySyncPolicy {
               authenticated, rangePreflightConfirmed else {
             return false
         }
-        guard reportedPages == 0 else { return false }
+        guard reportedPages == 0, reportedUsedRecords == 0 else { return false }
         guard let frontier = durableFrontierUnix, frontier > 0 else { return false }
         let nowSec = now.timeIntervalSince1970
         guard ClockDrift.isAcceptable(strapClock: Double(frontier), reference: nowSec) else {

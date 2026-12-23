@@ -117,7 +117,56 @@ final class DataRangeResponseTests: XCTestCase {
             return
         }
         XCTAssertNil(res.newestUnix)
+        XCTAssertFalse(res.hasClockAnchor)
+        XCTAssertTrue(res.hasValidRingGeometry)
+        XCTAssertTrue(res.hasBacklog)
+        XCTAssertFalse(res.hasZeroBacklog)
         XCTAssertTrue(res.isEmpty)
+    }
+
+    func testInvalidRingGeometryNeverNegativeOrZeroBacklog() throws {
+        let badTrim = try XCTUnwrap(DataRangeResponse.decode(
+            makePayload(writeP: 10, trimP: 150, totalP: 100, usedRec: 500, newestS: 1786000000)
+        ))
+        XCTAssertFalse(badTrim.hasValidRingGeometry)
+        XCTAssertNil(badTrim.validatedPagesBehind)
+        XCTAssertEqual(badTrim.pagesBehind, 0)
+        XCTAssertFalse(badTrim.hasZeroBacklog)
+        XCTAssertFalse(badTrim.isEmpty)
+
+        let badWrite = try XCTUnwrap(DataRangeResponse.decode(
+            makePayload(writeP: 250, trimP: 10, totalP: 100, usedRec: 500, newestS: 0xFFFFFFFF)
+        ))
+        XCTAssertFalse(badWrite.hasValidRingGeometry)
+        XCTAssertNil(badWrite.validatedPagesBehind)
+        XCTAssertEqual(badWrite.pagesBehind, 0)
+        XCTAssertFalse(badWrite.isEmpty)
+
+        let zeroTotal = try XCTUnwrap(DataRangeResponse.decode(
+            makePayload(writeP: 5, trimP: 1, totalP: 0, usedRec: 100)
+        ))
+        XCTAssertFalse(zeroTotal.hasValidRingGeometry)
+        XCTAssertFalse(zeroTotal.hasZeroBacklog)
+        XCTAssertFalse(zeroTotal.isEmpty)
+    }
+
+    func testPartialPageOrFullWrapWithUsedRecordsNotZeroBacklog() throws {
+        let partial = try XCTUnwrap(DataRangeResponse.decode(
+            makePayload(writeP: 100, trimP: 100, totalP: 131072, usedRec: 42, newestS: 1786000000)
+        ))
+        XCTAssertTrue(partial.hasValidRingGeometry)
+        XCTAssertEqual(partial.pagesBehind, 0)
+        XCTAssertFalse(partial.hasZeroBacklog)
+        XCTAssertTrue(partial.hasBacklog)
+        XCTAssertFalse(partial.isEmpty)
+
+        let trulyEmpty = try XCTUnwrap(DataRangeResponse.decode(
+            makePayload(writeP: 100, trimP: 100, totalP: 131072, usedRec: 0, newestS: 1786000000)
+        ))
+        XCTAssertTrue(trulyEmpty.hasValidRingGeometry)
+        XCTAssertTrue(trulyEmpty.hasZeroBacklog)
+        XCTAssertFalse(trulyEmpty.hasBacklog)
+        XCTAssertTrue(trulyEmpty.isEmpty)
     }
 
     func testCrcGateMatchingValid() {

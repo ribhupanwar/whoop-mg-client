@@ -28,18 +28,55 @@ class DataRangeResponse:
     newest_unix: Optional[int]
 
     @property
-    def pages_behind(self) -> int:
-        """Calculate pages behind taking ring wrap into account."""
+    def has_valid_ring_geometry(self) -> bool:
+        """True when ring buffer cursors fall strictly inside a non-empty ring."""
         if self.total_pages <= 0:
+            return False
+        return (
+            self.write_page < self.total_pages
+            and self.trim_page < self.total_pages
+            and self.read_page < self.total_pages
+            and self.raw_old_page < self.total_pages
+        )
+
+    @property
+    def pages_behind(self) -> int:
+        """Calculate pages behind taking ring wrap into account.
+
+        Returns 0 instead of negative or overflowing counts if cursors exceed total_pages.
+        """
+        if self.total_pages <= 0 or self.write_page >= self.total_pages or self.trim_page >= self.total_pages:
             return 0
         if self.write_page >= self.trim_page:
             return self.write_page - self.trim_page
         return (self.write_page + self.total_pages) - self.trim_page
 
     @property
+    def validated_pages_behind(self) -> Optional[int]:
+        """Pages behind when ring geometry is valid, else None."""
+        return self.pages_behind if self.has_valid_ring_geometry else None
+
+    @property
+    def has_zero_backlog(self) -> bool:
+        """True only with valid ring geometry and both pages_behind == 0 and used_records == 0."""
+        return self.has_valid_ring_geometry and self.pages_behind == 0 and self.used_records == 0
+
+    @property
+    def has_backlog(self) -> bool:
+        """True when ring geometry is valid and pages or active-page records remain."""
+        return self.has_valid_ring_geometry and (self.pages_behind > 0 or self.used_records > 0)
+
+    @property
+    def has_clock_anchor(self) -> bool:
+        """True when newest_unix is a plausible synchronized timestamp."""
+        return self.newest_unix is not None
+
+    @property
     def is_empty(self) -> bool:
-        """True if the strap reports no recorded history."""
-        return self.newest_unix is None or self.pages_behind == 0
+        """True if ring geometry is valid and the strap reports no clock anchor or zero backlog."""
+        return self.has_valid_ring_geometry and (
+            self.newest_unix is None or (self.pages_behind == 0 and self.used_records == 0)
+        )
 
 
 def _parse_unix(val: int) -> Optional[int]:
