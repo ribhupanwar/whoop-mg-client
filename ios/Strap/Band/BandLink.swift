@@ -8256,12 +8256,19 @@ final class BandLink: NSObject, ObservableObject {
         // ledger, even when the analysis finishes after the history checkpoint.
         refreshRecordedTodaySteps()
         let today = JournalStore.dayKey(for: Date())
-        let batch = days.first(where: { $0.dateKey == today })?.strain
+        let batch = map[today]?.strain
+        let coverageEnd = map[today]?.zoneCoverageEndUnix
         let live = batch.flatMap {
             WhoopDerivedStrain.reconcileLive(
                 batch: $0, liveDateKey: liveDayStrainKey, todayKey: today,
                 raw: liveDayRawStrain, score: liveDayStrain,
-                authoritativeBatch: canonicalStrainDays.contains(today))
+                authoritativeBatch: canonicalStrainDays.contains(today),
+                coverageEndExclusive: coverageEnd, lastLiveUnix: lastLiveStrainSampleUnix)
+        }
+        if liveDayStrainKey == today, canonicalStrainDays.contains(today),
+           let old = liveDayStrain, let batch, batch < old, let live {
+            let decision = live.score < old ? "canonical_correction" : "deferred_live_tail"
+            BLEDiagnosticLog.shared.log("strain reconcile reason=\(decision) endExclusive=\(coverageEnd ?? -1) liveTail=\(lastLiveStrainSampleUnix ?? -1)")
         }
         if liveDayStrainKey != today {
             // A sync can cross midnight before the first live HR sample.

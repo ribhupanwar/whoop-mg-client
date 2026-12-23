@@ -202,12 +202,17 @@ enum WhoopDerivedStrain {
         todayKey: String,
         raw liveRaw: Double,
         score liveScore: Double?,
-        authoritativeBatch: Bool = false
+        authoritativeBatch: Bool = false,
+        coverageEndExclusive: Int? = nil,
+        lastLiveUnix: Int? = nil
     ) -> (raw: Double, score: Double)? {
         guard batch.isFinite, (0...21).contains(batch),
               let batchRaw = raw(forScore: batch) else { return nil }
         var mergedRaw = batchRaw
-        if liveDateKey == todayKey && !authoritativeBatch {
+        // Canonical authority is relative to the saved day. Live HR may
+        // have advanced while that snapshot was being analyzed.
+        let coversTail = lastLiveUnix.map { (coverageEndExclusive ?? Int.min) > $0 } ?? true
+        if liveDateKey == todayKey && !(authoritativeBatch && coversTail) {
             if liveRaw.isFinite, liveRaw >= 0 {
                 mergedRaw = max(mergedRaw, liveRaw)
             }

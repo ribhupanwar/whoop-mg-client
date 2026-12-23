@@ -74,4 +74,19 @@ final class LiveStrainReconcileTests: XCTestCase {
         XCTAssertEqual(aligned.raw, correctedRaw, accuracy: 1e-12)
         XCTAssertEqual(aligned.score, 8, accuracy: 1e-9)
     }
+
+    func testFourPointOneCorrectionRequiresCoverageThroughLastLiveSecond() throws {
+        let raw = try XCTUnwrap(WhoopDerivedStrain.raw(forScore: 4.1))
+        for end: Int? in [nil, 99, 100, 101] {
+            for authoritative in [false, true] {
+                let result = try XCTUnwrap(WhoopDerivedStrain.reconcileLive(
+                    batch: 3.6, liveDateKey: today, todayKey: today, raw: raw, score: 4.1,
+                    authoritativeBatch: authoritative, coverageEndExclusive: end, lastLiveUnix: 100))
+                let expected = authoritative && end == 101 ? 3.6 : 4.1
+                XCTAssertEqual(result.score, expected, accuracy: 1e-9)
+                XCTAssertEqual(MetricTimeline.localStrain(recorded: 3.6, live: result.score,
+                    liveDateKey: today, dateKey: today), expected)
+            }
+        }
+    }
 }

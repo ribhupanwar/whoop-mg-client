@@ -1198,7 +1198,9 @@ enum DailyAnalysis {
     }
 
     private struct CanonicalStrainCheckpointContext: Codable {
-        var recipe: Int = 1
+        var recipe: Int = 2
+        // Both the partial-day fallback and downward authority depend on it.
+        let previousStrain: Double?
         let dateKey: String
         let restingHR: Double
         let maxHR: Double
@@ -1358,6 +1360,7 @@ enum DailyAnalysis {
                 .filter { $0.startUnix <= dayEnd && $0.endUnix >= dayStart }
                 .map { NightSpan(startUnix: $0.startUnix, endUnix: $0.endUnix + 1) }
             let context = CanonicalStrainCheckpointContext(
+                previousStrain: previous.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil },
                 dateKey: fresh.dateKey,
                 restingHR: rhr,
                 maxHR: maxHR,
