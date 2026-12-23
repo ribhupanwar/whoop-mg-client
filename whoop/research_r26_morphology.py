@@ -115,6 +115,8 @@ class MorphologyQualityResult:
     median_template_mse: float | None
     peak_fraction_positive: float
     motion_g: float | None
+    beat_span_cv: float | None = None
+    beat_amp_cv: float | None = None
 
 
 def assess_window_morphology(
@@ -123,6 +125,8 @@ def assess_window_morphology(
     accel_g: float | None = None,
     motion_gate_g: float = DEFAULT_MOTION_GATE_G,
     max_template_mse: float = DEFAULT_MAX_TEMPLATE_MSE,
+    max_beat_span_cv: float | None = None,
+    max_beat_amp_cv: float | None = None,
     min_beats: int = 3,
     min_lag: int = MIN_LAG,
     max_lag: int = MAX_LAG,
@@ -150,6 +154,8 @@ def assess_window_morphology(
 
     raw_segments = 0
     beats: list[list[float]] = []
+    spans: list[int] = []
+    amps: list[float] = []
     for a, b in zip(peaks, peaks[1:]):
         span = b - a
         if not (min_lag <= span <= max_lag):
@@ -162,12 +168,22 @@ def assess_window_morphology(
         if normed is None:
             continue
         beats.append(normed)
+        spans.append(span)
+        amps.append(max(detrended))
 
     if raw_segments == 0:
         return MorphologyQualityResult(False, "no_in_range_beats", 0, None, 0.0, accel_g)
     pos_frac = len(beats) / raw_segments
     if len(beats) < min_beats:
         return MorphologyQualityResult(False, "insufficient_valid_beats", len(beats), None, pos_frac, accel_g)
+
+    mean_span = sum(spans) / float(len(spans))
+    span_var = sum((float(s) - mean_span) ** 2 for s in spans) / float(len(spans))
+    span_cv = math.sqrt(span_var) / mean_span if mean_span > 0.0 else None
+
+    mean_amp = sum(amps) / float(len(amps))
+    amp_var = sum((a - mean_amp) ** 2 for a in amps) / float(len(amps))
+    amp_cv = math.sqrt(amp_var) / mean_amp if mean_amp > 0.0 else None
 
     # Coordinate-wise median template (robust to a single motion-corrupted beat)
     template: list[float] = []
@@ -185,14 +201,21 @@ def assess_window_morphology(
     )
     m_mid = len(mses) // 2
     med_mse = mses[m_mid] if len(mses) % 2 == 1 else 0.5 * (mses[m_mid - 1] + mses[m_mid])
-    accepted = med_mse <= max_template_mse
+    if med_mse > max_template_mse:
+        return MorphologyQualityResult(False, "template_mse_high", len(beats), med_mse, pos_frac, accel_g, span_cv, amp_cv)
+    if max_beat_span_cv is not None and (span_cv is None or span_cv > max_beat_span_cv):
+        return MorphologyQualityResult(False, "beat_span_cv_high", len(beats), med_mse, pos_frac, accel_g, span_cv, amp_cv)
+    if max_beat_amp_cv is not None and (amp_cv is None or amp_cv > max_beat_amp_cv):
+        return MorphologyQualityResult(False, "beat_amp_cv_high", len(beats), med_mse, pos_frac, accel_g, span_cv, amp_cv)
     return MorphologyQualityResult(
-        accepted=accepted,
-        reason="accepted" if accepted else "template_mse_high",
+        accepted=True,
+        reason="accepted",
         beat_count=len(beats),
         median_template_mse=med_mse,
         peak_fraction_positive=pos_frac,
         motion_g=accel_g,
+        beat_span_cv=span_cv,
+        beat_amp_cv=amp_cv,
     )
 
 

@@ -452,7 +452,7 @@ final class HistoryDatabase {
         defer { sqlite3_finalize(lookup) }
         let boundedLookup = try prepare("""
             SELECT inner FROM history_sequence_evidence
-            WHERE device = ? AND sequence = ? AND unix > ? AND unix < ?
+            WHERE device = ? AND sequence = ? AND unix >= ? AND unix <= ?
             """)
         defer { sqlite3_finalize(boundedLookup) }
         let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
@@ -489,8 +489,11 @@ final class HistoryDatabase {
                       window.upperUnix - window.lowerUnix <= 4_096 {
                 // Sub-second jitter across a burst gap (e.g. 4259 -> 4587 Q15 ticks)
                 // leaves expectedArchiveUnix nil. Only resolve from durable sequence
-                // evidence when strictly inside the bounded (lower, upper) window,
-                // full 112-byte payload matches history_sample, and the match is unique.
+                // evidence when strictly inside the bounded (lower, upper) tuple window,
+                // every in-window row resolves to one identity (storedIdentities == 1),
+                // recordIndex matches the gap key, and full 112-byte payload matches history_sample.
+                var boundedIdentities = 0
+                var sawInWindowRow = false
                 guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
                 sqlite3_bind_int64(boundedLookup, 2, Int64(index))
                 sqlite3_bind_int64(boundedLookup, 3, Int64(window.lowerUnix))
@@ -500,12 +503,20 @@ final class HistoryDatabase {
                     if status == SQLITE_DONE { break }
                     guard status == SQLITE_ROW else { throw failure() }
                     let payload = try blob(boundedLookup, column: 0)
+                    guard let header = V18Decoder.header(of: Array(payload)),
+                          window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false) else {
+                        continue
+                    }
+                    sawInWindowRow = true
+                    boundedIdentities += 1
                     if let sample = try matchingStoredSample(payload),
+                       sample.header.recordIndex == index,
                        window.containsLive(unix: sample.unix, subsecQ15: sample.header.subsecQ15, sameSlotRetransmission: false) {
                         matches[index, default: []].insert(payload)
                     }
                 }
                 reset(boundedLookup)
+                if sawInWindowRow && boundedIdentities != 1 { continue }
             }
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
