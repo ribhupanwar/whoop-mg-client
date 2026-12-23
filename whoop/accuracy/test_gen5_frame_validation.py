@@ -43,6 +43,33 @@ class Gen5FrameValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length"):
             decode_frame(raw + bytes((0,)))
 
+    def test_maximum_aligned_format1_envelope_round_trip(self):
+        # Swift Gen5Frame.isValidDeclaredLength limits the complete envelope
+        # to 65,535 bytes. The largest word-aligned envelope is 65,532.
+        frame = Frame(0x0100, bytes(65_520))
+        raw = encode_frame(frame)
+        self.assertEqual(len(raw), 65_532)
+        self.assertEqual(decode_frame(raw), frame)
+
+    def test_oversized_format1_encoder_rejected(self):
+        for size in (65_524, 65_528):
+            with self.subTest(payload_size=size):
+                with self.assertRaises(ValueError):
+                    encode_frame(Frame(0x0100, bytes(size)))
+
+    def test_oversized_crc_valid_format1_decoder_rejected(self):
+        import binascii
+        # Independent wire fixture: the u16 declared length fits, but the
+        # complete frame exceeds the production Swift parser's bound.
+        for size in (65_524, 65_528):
+            with self.subTest(payload_size=size):
+                inner = bytes(size)
+                prefix = b"\xaa\x01" + (size + 4).to_bytes(2, "little") + b"\x00\x01"
+                raw = (prefix + crc16_modbus(prefix).to_bytes(2, "little")
+                       + inner + binascii.crc32(inner).to_bytes(4, "little"))
+                with self.assertRaises(ValueError):
+                    decode_frame(raw)
+
 
 class Format2EnvelopeObservationTests(unittest.TestCase):
     @staticmethod
@@ -101,3 +128,4 @@ class Format2EnvelopeObservationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
