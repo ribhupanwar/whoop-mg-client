@@ -59,7 +59,7 @@ struct FirmwareImageLabView: View {
                             informationRow("R22 Tag-5/R26 dedup", value: "\(summary.motionSource.r22Tag5DuplicateSuppressedCount) suppressed")
                             informationRow("Step provenance", value: "EDMP \(summary.telemetry.steps.hardwareEDMPSeconds)s · SW-MLP \(summary.telemetry.steps.softwareMLPOverrideSeconds)s")
                             informationRow("Optical quality inner[32]", value: summary.telemetry.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "Unavailable")
-                            informationRow("PPG harmonic inner[97]", value: summary.telemetry.optical.medianSpectralPeakCPM.map { String(format: "%.1f cpm", $0) } ?? "Absent")
+                            informationRow("R18 spectrum inner[97]", value: summary.telemetry.optical.spectralReferenceDiagnosticLabel)
                             informationRow("5s orient shifts (0xb2574)", value: "\(summary.telemetry.orientation.orientationChange5sCount)")
                             informationRow("Shadow vitals", value: "Resp \(summary.shadowVitals.respiratoryEligibleSeconds)s · SpO₂ \(summary.shadowVitals.spo2CandidateReadings)c")
                             if let cont = store.band.continuousActivityReport {

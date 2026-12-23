@@ -1,0 +1,14 @@
+{
+  "source_url": "https://physionet.org/files/sleep-accel/1.0.0/motion/1066528_acceleration.txt",
+  "scope": "first 65536 bytes only, not full recording",
+  "received_prefix_bytes": 65536,
+  "sha256_prefix": "2a9af997e3c7cc36fc00f688e8bbeee378ce8b2e1883004ef1f4efd520a6cfcc",
+  "complete_rows": 1426,
+  "columns": [
+    4
+  ],
+  "median_timestamp_interval_s": 0.019999990000087564,
+  "estimated_median_cadence_hz": 50.00002499979359,
+  "first_timestamp_s": -21684.846509,
+  "last_timestamp_s": -1843.70662093
+}

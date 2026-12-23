@@ -7,6 +7,10 @@ from __future__ import annotations
 import binascii
 from dataclasses import dataclass
 
+# Match the production Swift Gen5Frame total-envelope bound, not just
+# the range of the declared-length field (which excludes the header).
+MAX_FRAME_BYTES = 65_535
+
 
 @dataclass(frozen=True)
 class Frame:
@@ -27,7 +31,7 @@ def decode_frame(data: bytes) -> Frame:
     if len(data) < 16 or data[0:2] != bytes((0xAA, 0x01)):
         raise ValueError("invalid Gen5 start/version or truncated envelope")
     length = int.from_bytes(data[2:4], "little")
-    if length < 8 or length % 4 != 0 or len(data) != length + 8:
+    if length < 8 or length % 4 != 0 or len(data) != length + 8 or len(data) > MAX_FRAME_BYTES:
         raise ValueError("frame length mismatch")
     expected_header_crc = int.from_bytes(data[6:8], "little")
     if crc16_modbus(data[:6]) != expected_header_crc:
@@ -47,7 +51,7 @@ def encode_frame(frame: Frame) -> bytes:
     if len(frame.inner) < 4 or len(frame.inner) % 4 != 0:
         raise ValueError("payload must be 4-byte aligned")
     length = len(frame.inner) + 4
-    if length > 65535:
+    if length + 8 > MAX_FRAME_BYTES:
         raise ValueError("frame too large")
     prefix = bytes((0xAA, 0x01)) + length.to_bytes(2, "little") + frame.field.to_bytes(2, "little")
     return (prefix + crc16_modbus(prefix).to_bytes(2, "little") +
@@ -77,7 +81,7 @@ def inspect_format2_envelope(data: bytes) -> Format2EnvelopeObservation:
     """
     # Match the existing Swift reassembler's total-length bound. A structural
     # candidate may have no body; this does not imply a valid wire packet.
-    if not 12 <= len(data) <= 65_535 or data[:2] != b"\xaa\x02":
+    if not 12 <= len(data) <= MAX_FRAME_BYTES or data[:2] != b"\xaa\x02":
         raise ValueError("invalid format-2 candidate or envelope size")
     declared = int.from_bytes(data[2:4], "little")
     if declared < 4 or declared % 4 or len(data) != declared + 8:
@@ -93,3 +97,4 @@ def inspect_format2_envelope(data: bytes) -> Format2EnvelopeObservation:
             binascii.crc32(data[8:-4]) == int.from_bytes(data[-4:], "little")
         ),
     )
+

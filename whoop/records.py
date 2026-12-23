@@ -901,8 +901,8 @@ def diagnose_v21_rejection(inner: bytes) -> str | None:
     return None
 
 
-def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
-    """Decode a v21 six-axis IMU buffer, returning ``(buffer, None)`` or ``(None, reason)``."""
+def decode_v21_with_reason(inner: bytes, *, lossless: bool = False) -> tuple[IMUBuffer | None, str | None]:
+    """Decode R21, optionally retaining Swift-identical precision for offline replay."""
     reason = diagnose_v21_rejection(inner)
     if reason is not None:
         return None, reason
@@ -913,17 +913,12 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
     def block(
         start: int, count: int, scale: float, digits: int
     ) -> list[tuple[float, float, float]]:
+        def value(offset: int) -> float:
+            scaled = struct.unpack_from("<h", inner, offset)[0] * scale
+            return scaled if lossless else round(scaled, digits)
+
         return [
-            tuple(
-                round(
-                    struct.unpack_from(
-                        "<h", inner, start + axis * V21_AXIS_STRIDE_BYTES + 2 * i
-                    )[0]
-                    * scale,
-                    digits,
-                )
-                for axis in range(3)
-            )
+            tuple(value(start + axis * V21_AXIS_STRIDE_BYTES + 2 * i) for axis in range(3))
             for i in range(count)
         ]
 
@@ -948,7 +943,7 @@ def decode_v21_with_reason(inner: bytes) -> tuple[IMUBuffer | None, str | None]:
     )
 
 
-def decode_v21(inner: bytes) -> IMUBuffer | None:
+def decode_v21(inner: bytes, *, lossless: bool = False) -> IMUBuffer | None:
     """Decode a v21 six-axis IMU buffer (100 Hz, up to 100 samples per axis).
 
     Require revision 21, the 1232-byte layout, and a verified route (0x2F
@@ -967,7 +962,7 @@ def decode_v21(inner: bytes) -> IMUBuffer | None:
     are independent: read only declared samples, not stale capacity. The
     existing physical scale and nominal sample timing remain unchanged.
     """
-    buf, _ = decode_v21_with_reason(inner)
+    buf, _ = decode_v21_with_reason(inner, lossless=lossless)
     return buf
 
 

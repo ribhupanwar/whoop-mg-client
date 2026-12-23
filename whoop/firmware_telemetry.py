@@ -6,7 +6,7 @@ frozen Sleep V1, HRV, Recovery, Strain, BLE, or temperature/respiration paths:
   with strict gap suppression so missing timestamps cannot create phantom transitions.
 - Hardware ICM-45686 EDMP vs software 0x000bc030 MLP step provenance (inner[56] & 0x10).
 - Optical quality (inner[32]), saturation (V18OpticalStatusWord), pSNR (-128 sentinel
-  excluded), and inner[97] PPG motion-harmonic cadence ([15.38, 186.77] cpm).
+  excluded), and inner[97] nominal motion-spectrum coordinates, not step cadence.
 - R18 100 Hz peak jerk (dynamic_accel_g) and R22 Tag-6 25 Hz fallback intensity.
 """
 
@@ -18,6 +18,7 @@ import statistics
 from typing import Iterable
 
 from whoop.records import V18Sample, V22Tag6WireFields
+from whoop.reference_spectral_frequency import reference_coordinate_bounds
 
 ORIENT_DELTA_X_G = 0.20
 ORIENT_DELTA_Y_G = 0.12
@@ -61,6 +62,10 @@ class OpticalAndSpectralQualitySummary:
     nonzero_spectral_peak_seconds: int
     median_spectral_peak_cpm: float | None
     p90_spectral_peak_cpm: float | None
+    # None means an older summary did not count ceiling codes. These are
+    # spectral-grid observations, separate from the optical saturation flag.
+    spectral_at_ceiling_seconds: int | None = None
+    median_interior_spectral_coordinate_cpm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -195,6 +200,8 @@ def summarize_optical_and_spectral_quality(ordered: list[V18Sample]) -> OpticalA
     psnr_a: list[float] = []
     psnr_b: list[float] = []
     spectral: list[float] = []
+    interior: list[float] = []
+    at_ceiling = 0
 
     for sample in ordered:
         q = sample.optical_quality_raw
@@ -212,6 +219,13 @@ def summarize_optical_and_spectral_quality(ordered: list[V18Sample]) -> OpticalA
         cpm = sample.spectral_peak_cpm
         if cpm is not None and cpm > 0:
             spectral.append(cpm)
+        code = sample.spectral_peak_bin
+        if code == 255:
+            at_ceiling += 1
+        elif code is not None:
+            bounds = reference_coordinate_bounds(code)
+            if bounds is not None:
+                interior.append(float(bounds[0] * 60))
 
     spectral_sorted = sorted(spectral)
     return OpticalAndSpectralQualitySummary(
@@ -226,6 +240,8 @@ def summarize_optical_and_spectral_quality(ordered: list[V18Sample]) -> OpticalA
         nonzero_spectral_peak_seconds=len(spectral_sorted),
         median_spectral_peak_cpm=statistics.median(spectral_sorted) if spectral_sorted else None,
         p90_spectral_peak_cpm=_percentile(spectral_sorted, 0.90),
+        spectral_at_ceiling_seconds=at_ceiling,
+        median_interior_spectral_coordinate_cpm=statistics.median(interior) if interior else None,
     )
 
 

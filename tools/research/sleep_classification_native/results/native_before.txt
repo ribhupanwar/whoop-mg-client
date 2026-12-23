@@ -1,0 +1,119 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/23] Emitting module Strap
+[5/25] Compiling Strap AnalysisTypes.swift
+[6/25] Compiling Strap BandChecksums.swift
+[7/25] Compiling Strap Gen5Frame.swift
+[8/25] Compiling Strap SupportingTypes.swift
+[9/25] Compiling Strap V18Record.swift
+[10/25] Compiling Strap SleepStagerReplay.swift
+[11/25] Compiling Strap SleepStagingDiagnosticsExport.swift
+[12/25] Compiling Strap SleepStagingExportCleanup.swift
+[13/25] Compiling Strap Hrv.swift
+[14/25] Compiling Strap SleepStager.swift
+[15/25] Compiling Strap SleepStagerPersonalization.swift
+[16/28] Wrapping AST for Strap for debugging
+[18/28] Emitting module StrapTests
+[19/28] Compiling StrapTests BeforeAfterTests.swift
+[20/29] /tmp/strap-sleep-native-nyugkdog/.build/x86_64-unknown-linux-gnu/debug/StrapSleepNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[21/29] Write sources
+[22/29] Wrapping AST for StrapTests for debugging
+[24/32] Compiling StrapSleepNativePackageDiscoveredTests StrapTests.swift
+[25/32] Emitting module StrapSleepNativePackageDiscoveredTests
+[26/32] Compiling StrapSleepNativePackageDiscoveredTests all-discovered-tests.swift
+[27/33] /tmp/strap-sleep-native-nyugkdog/.build/x86_64-unknown-linux-gnu/debug/StrapSleepNativePackageTests.derived/runner.swift
+[28/33] Write sources
+[29/33] Wrapping AST for StrapSleepNativePackageDiscoveredTests for debugging
+[31/35] Emitting module StrapSleepNativePackageTests
+[32/35] Compiling StrapSleepNativePackageTests runner.swift
+[33/36] Wrapping AST for StrapSleepNativePackageTests for debugging
+[34/36] Write Objects.LinkFileList
+[35/36] Linking StrapSleepNativePackageTests.xctest
+Build complete! (18.90s)
+Test Suite 'All tests' started at 2026-12-07 19:52:47.260
+Test Suite 'debug.xctest' started at 2026-12-07 19:52:47.264
+Test Suite 'SleepClassificationCorrectnessTests' started at 2026-12-07 19:52:47.264
+Test Case 'SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions' started at 2026-12-07 19:52:47.264
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000540
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000540
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000570
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000570
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000600
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000600
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000630
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000630
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000660
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000660
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000690
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000690
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000720
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000720
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000750
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000750
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000780
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000780
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000810
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000810
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000840
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000840
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000870
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000870
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000900
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000900
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000930
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000930
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000960
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000960
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000990
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000990
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001020
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001020
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001050
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001050
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001080
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001080
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001110
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001110
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001140
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001140
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001170
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001170
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000900
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000900
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000930
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000930
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000960
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000960
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000990
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800000990
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001020
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001020
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001050
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001050
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001080
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001080
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001110
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001110
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001140
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001140
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001170
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:62: error: SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions : XCTAssertTrue failed - non-finite score at 1800001170
+Test Case 'SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions' failed (0.688 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference' started at 2026-12-07 19:52:47.953
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:93: error: SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference : XCTAssertEqual failed: ("[Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(-1.87598969589505e-308), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307), Optional(1.3882323749623378e-307)]") is not equal to ("[Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0)]") -
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:93: error: SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference : XCTAssertEqual failed: ("[Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0), Optional(-3.0)]") is not equal to ("[Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(0.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0), Optional(3.0)]") -
+Test Case 'SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference' failed (0.865 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps' started at 2026-12-07 19:52:48.818
+/tmp/strap-sleep-native-nyugkdog/Tests/StrapTests/BeforeAfterTests.swift:75: error: SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps : XCTAssertEqual failed: ("2") is not equal to ("1") -
+Test Case 'SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps' failed (0.005 seconds)
+Test Suite 'SleepClassificationCorrectnessTests' failed at 2026-12-07 19:52:48.823
+	 Executed 3 tests, with 67 failures (0 unexpected) in 1.559 (1.559) seconds
+Test Suite 'debug.xctest' failed at 2026-12-07 19:52:48.823
+	 Executed 3 tests, with 67 failures (0 unexpected) in 1.559 (1.559) seconds
+Test Suite 'All tests' failed at 2026-12-07 19:52:48.823
+	 Executed 3 tests, with 67 failures (0 unexpected) in 1.559 (1.559) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

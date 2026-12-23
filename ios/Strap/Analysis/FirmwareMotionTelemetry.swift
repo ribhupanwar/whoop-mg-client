@@ -2,7 +2,7 @@ import Foundation
 
 /// Clean-room Maverick firmware telemetry aggregation across verified R18 and R22 fields.
 /// Aggregates 5s orientation transitions (0x000b2574), hardware EDMP vs software MLP step
-/// provenance (inner[56] & 0x10), optical quality/saturation, inner[97] PPG harmonic cadence,
+/// provenance (inner[56] & 0x10), optical quality/saturation, inner[97] motion-spectrum reference coordinates,
 /// and R22 Tag-6 25 Hz acceleration fallback without altering Sleep V1, HRV, Recovery, Strain,
 /// BLE, temperature, or respiration paths.
 enum FirmwareMotionTelemetry {
@@ -44,6 +44,26 @@ enum FirmwareMotionTelemetry {
         let nonzeroSpectralPeakSeconds: Int
         let medianSpectralPeakCPM: Double?
         let p90SpectralPeakCPM: Double?
+
+        // Old Codable payloads did not qualify the wire ceiling. Keep nil
+        // distinct from a fresh report that counted zero ceiling codes.
+        var spectralAtCeilingSeconds: Int? = nil
+        var medianInteriorSpectralCoordinateCPM: Double? = nil
+
+        /// Diagnostic text only. The two legacy score inputs above are unchanged.
+        var spectralReferenceDiagnosticLabel: String {
+            guard let ceiling = spectralAtCeilingSeconds else {
+                return "Wire ceiling not checked"
+            }
+            let interior = medianInteriorSpectralCoordinateCPM.map {
+                String(format: "Interior median %.1f cpm", $0)
+            }
+            if ceiling > 0 {
+                let ceilingLabel = "\(ceiling) s at wire ceiling"
+                return interior.map { "\(ceilingLabel) · \($0)" } ?? ceilingLabel
+            }
+            return interior ?? "No qualified spectrum code"
+        }
     }
 
     struct MotionIntensityFallbackSummary: Codable, Equatable {
@@ -238,6 +258,7 @@ enum FirmwareMotionTelemetry {
         var psnrA: [Double] = []
         var psnrB: [Double] = []
         var spectral: [Double] = []
+        var atCeiling = 0
 
         for sample in ordered {
             if let q = sample.opticalQualityRaw { qualities.append(Double(q)) }
@@ -246,10 +267,25 @@ enum FirmwareMotionTelemetry {
             }
             if let a = sample.availablePSNRA { psnrA.append(Double(a)) }
             if let b = sample.availablePSNRB { psnrB.append(Double(b)) }
-            if let cpm = sample.spectralPeakCPM, cpm > 0 { spectral.append(cpm) }
+            if let cpm = sample.spectralPeakCPM, cpm > 0 {
+                spectral.append(cpm)
+                if sample.spectralPeakBinRaw == 255 { atCeiling += 1 }
+            }
         }
 
         let spectralSorted = spectral.sorted()
+        // Code 255 maps to the largest legacy coordinate. The sorted prefix
+        // is therefore the interior set; no second per-second buffer needed.
+        let interiorCount = spectralSorted.count - atCeiling
+        let interiorMedian: Double?
+        if interiorCount == 0 {
+            interiorMedian = nil
+        } else {
+            let middle = interiorCount / 2
+            interiorMedian = interiorCount.isMultiple(of: 2)
+                ? (spectralSorted[middle - 1] + spectralSorted[middle]) / 2
+                : spectralSorted[middle]
+        }
         return OpticalAndSpectralQualitySummary(
             opticalQualitySampleCount: qualities.count,
             medianOpticalQualityRaw: qualities.isEmpty ? nil : Stats.median(qualities),
@@ -261,7 +297,9 @@ enum FirmwareMotionTelemetry {
             medianPSNRB: psnrB.isEmpty ? nil : Stats.median(psnrB),
             nonzeroSpectralPeakSeconds: spectralSorted.count,
             medianSpectralPeakCPM: spectralSorted.isEmpty ? nil : Stats.median(spectralSorted),
-            p90SpectralPeakCPM: percentile(spectralSorted, 0.90)
+            p90SpectralPeakCPM: percentile(spectralSorted, 0.90),
+            spectralAtCeilingSeconds: atCeiling,
+            medianInteriorSpectralCoordinateCPM: interiorMedian
         )
     }
 
