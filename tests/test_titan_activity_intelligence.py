@@ -277,6 +277,18 @@ class TestTitanActivityIntelligence(unittest.TestCase):
         self.assertEqual(c1.cluster_id, c2.cluster_id)
         self.assertEqual(c2.count, 2)
 
+    def test_invalid_active_confidence_cannot_consume_or_confirm_a_window(self):
+        for bad in (float("nan"), float("inf"), -0.1, 1.1):
+            with self.subTest(confidence=bad):
+                fsm = TitanMultisportStateMachine()
+                window = dict(window_start_unix=123, window_end_unix=200, active=True)
+                state = fsm.step(**window, sport=TitanSportSublabel.RUNNING, confidence=bad)
+                self.assertEqual(state, LifecycleState.STATIONARY_REST)
+                fsm.step(**window, sport=TitanSportSublabel.ROWING, confidence=0.9)
+                segments = fsm.finalize()
+                self.assertEqual([(s.sport, s.confidence) for s in segments],
+                                 [(TitanSportSublabel.ROWING, 0.9)])
+
     def test_multisport_state_machine_gap_isolation_and_alternating_transition_stability(self):
         fsm = TitanMultisportStateMachine(confirm_active_s=60, pause_grace_s=60, max_gap_s=90, transition_confirm_s=60)
         # 1) Alternating elliptical/rowing labels during steady active bout must NOT force premature transition splits!
