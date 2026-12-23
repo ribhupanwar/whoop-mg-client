@@ -92,12 +92,26 @@ class TestLabV5(unittest.TestCase):
                 "values": {"value": 9500.0},
             },
         ]
-        agg = aggregate_daily_steps(records, default_tz=timezone.utc)
-        self.assertEqual(len(agg), 1)
-        day = next(iter(agg.values()))
-        # Watch 1000 + Phone uncovered 80% of 500 (400) = 1400; WHOOP excluded.
-        self.assertEqual(day.steps, 1400)
-        self.assertEqual(day.skipped_overlaps, 1)
+        # Default strict policy skips overlapping lower-precedence intervals (no uniform rate assumption)
+        agg_strict = aggregate_daily_steps(records, default_tz=timezone.utc)
+        self.assertEqual(len(agg_strict), 1)
+        day_strict = next(iter(agg_strict.values()))
+        self.assertEqual(day_strict.steps, 1000)
+        self.assertEqual(day_strict.skipped_overlaps, 1)
+        self.assertFalse(day_strict.has_estimated_partial_overlap)
+
+        # Explicit proportional policy credits uncovered 80% of 500 (400) -> 1400; WHOOP excluded.
+        agg_prop = aggregate_daily_steps(records, default_tz=timezone.utc, policy="proportional_uncovered")
+        self.assertEqual(len(agg_prop), 1)
+        day_prop = next(iter(agg_prop.values()))
+        self.assertEqual(day_prop.steps, 1400)
+        self.assertEqual(day_prop.skipped_overlaps, 1)
+        self.assertTrue(day_prop.has_estimated_partial_overlap)
+
+        from whoop.apple_health_steps import resolve_effective_steps
+        self.assertEqual(resolve_effective_steps(120, 7500, band_coverage="partial"), (7500, "apple_health_replaces_partial_band"))
+        self.assertEqual(resolve_effective_steps(7800, 7500, band_coverage="complete"), (7800, "band"))
+        self.assertEqual(resolve_effective_steps(120, 7500, band_coverage="unknown"), (120, "band"))
 
     def test_apple_health_dst_and_midnight_bucketing(self) -> None:
         # 2026-03-08 06:30 UTC == 01:30 EST; 2026-03-08 08:30 UTC == 04:30 EDT (same local day in NY)

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 /// Compact, persisted daily step totals aggregated from imported Apple Health
 /// `HKQuantityTypeIdentifierStepCount` records (`AppleHealthImport`).
@@ -7,12 +10,29 @@ import Foundation
 /// 1 Hz on-band V18 counter observations in `UserDefaults`). This ledger stores
 /// only one lightweight daily record per local calendar date (up to 366 days),
 /// deduplicates overlapping Apple Watch / iPhone / third-party intervals so
-/// steps are never double-counted, and never adds onto a band-recorded total.
+/// steps are never double-counted, and uses deterministic content-aware caching
+/// so corrections, deletions, and revised HealthKit records reconcile cleanly.
 actor AppleHealthStepHistory {
     static let defaultKey = "strap.steps.appleHealthDaily.v1"
     static let stepCountIdentifier = "HKQuantityTypeIdentifierStepCount"
     static let defaultMaxDays = 366
     static let maxSingleSampleSteps = 50_000.0
+
+    /// Policy for handling partial interval overlaps across lower-precedence sources.
+    enum OverlapResolutionPolicy: String, Codable, Equatable {
+        /// Conservative default: never assume uniform step distribution inside a sample;
+        /// skip overlapping lower-precedence intervals entirely.
+        case strictSkipOverlap = "strict_skip_overlap"
+        /// Explicit opt-in: credit only the uncovered sub-interval fraction linearly.
+        /// Records `hasEstimatedPartialOverlap = true` on the resulting `DailyRecord`.
+        case proportionalUncovered = "proportional_uncovered"
+    }
+
+    enum DayStepCoverage: String, Codable, Equatable {
+        case complete
+        case partial
+        case unknown
+    }
 
     struct DailyRecord: Codable, Equatable {
         let dateKey: String
@@ -21,14 +41,13 @@ actor AppleHealthStepHistory {
         let sampleCount: Int
         let skippedOverlaps: Int
         let provenance: String
+        var hasEstimatedPartialOverlap: Bool? = nil
     }
 
     private struct Store: Codable {
         let version: Int
-        let lastImportedCount: Int
-        let lastImportedEndUnix: Double
-        var lastImportedStartUnix: Double? = nil
-        var lastImportedValueSum: Double? = nil
+        let contentDigest: String
+        let policy: String
         let calendarTimeZoneID: String
         let days: [String: DailyRecord]
     }
@@ -42,7 +61,7 @@ actor AppleHealthStepHistory {
         self.key = key
         if let data = defaults.data(forKey: key),
            let decoded = try? JSONDecoder().decode(Store.self, from: data),
-           decoded.version == 1 {
+           decoded.version == 2 {
             store = decoded
         } else {
             store = nil
@@ -51,50 +70,58 @@ actor AppleHealthStepHistory {
 
     /// Incrementally refresh the compact daily cache from `AppleHealthImport`.
     /// Preserves previously backfilled historical days across relaunches and
-    /// partial re-imports; never fabricates missing days.
-    func syncAndLoad(calendar: Calendar = .current, maxDays: Int = AppleHealthStepHistory.defaultMaxDays) -> [String: Int] {
+    /// partial re-imports unless `isFullSnapshot == true`, which reconciles
+    /// deletions and downward revisions cleanly.
+    func syncAndLoad(calendar: Calendar = .current,
+                     maxDays: Int = AppleHealthStepHistory.defaultMaxDays,
+                     policy: OverlapResolutionPolicy = .strictSkipOverlap,
+                     isFullSnapshot: Bool = false) -> [String: Int] {
         let records = (try? AppleHealthImport.load(defaults: defaults)) ?? []
-        return sync(records: records, calendar: calendar, maxDays: maxDays)
+        return sync(records: records, calendar: calendar, maxDays: maxDays,
+                    policy: policy, isFullSnapshot: isFullSnapshot)
     }
 
-    func sync(records: [AppleHealthImport.Record], calendar: Calendar = .current,
-              maxDays: Int = AppleHealthStepHistory.defaultMaxDays) -> [String: Int] {
+    func sync(records: [AppleHealthImport.Record],
+              calendar: Calendar = .current,
+              maxDays: Int = AppleHealthStepHistory.defaultMaxDays,
+              policy: OverlapResolutionPolicy = .strictSkipOverlap,
+              isFullSnapshot: Bool = false) -> [String: Int] {
         let stepRecords = records.filter { $0.type == Self.stepCountIdentifier }
-        let watermark = stepRecords.reduce(0.0) { max($0, $1.endUnix) }
-        let minStart = stepRecords.map(\.startUnix).filter(\.isFinite).min() ?? 0.0
-        let valueSum = stepRecords.reduce(0.0) { acc, row in
-            guard let v = row.values["value"], v.isFinite, v > 0, v <= Self.maxSingleSampleSteps else { return acc }
-            return acc + v
-        }
         let tzID = calendar.timeZone.identifier
+        let digest = Self.computeContentDigest(records: stepRecords, calendarTimeZoneID: tzID, policy: policy)
 
         if let existing = store,
            existing.calendarTimeZoneID == tzID,
-           existing.lastImportedCount == stepRecords.count,
-           abs(existing.lastImportedEndUnix - watermark) < 1e-6,
-           let oldStart = existing.lastImportedStartUnix, abs(oldStart - minStart) < 1e-6,
-           let oldSum = existing.lastImportedValueSum, abs(oldSum - valueSum) < 1e-3 {
+           existing.policy == policy.rawValue,
+           existing.contentDigest == digest {
             return existing.days.mapValues(\.steps)
         }
 
-        let aggregated = Self.aggregateDailySteps(records: stepRecords, calendar: calendar, maxDays: maxDays)
-        var merged = (store?.calendarTimeZoneID == tzID) ? (store?.days ?? [:]) : [:]
-        for (dateKey, record) in aggregated {
-            if let existingDay = merged[dateKey],
-               existingDay.sampleCount > record.sampleCount,
-               existingDay.steps > record.steps {
-                // Do not let a partial incremental import overwrite a fuller historical day.
-                continue
+        let aggregated = Self.aggregateDailySteps(
+            records: stepRecords, calendar: calendar, maxDays: maxDays, policy: policy
+        )
+        var merged: [String: DailyRecord]
+        if isFullSnapshot || store?.calendarTimeZoneID != tzID || store?.policy != policy.rawValue {
+            // Full snapshot or policy/timezone change reconciles deletions and revised totals directly.
+            merged = aggregated
+        } else {
+            merged = store?.days ?? [:]
+            for (dateKey, record) in aggregated {
+                if let existingDay = merged[dateKey],
+                   existingDay.sampleCount > record.sampleCount,
+                   existingDay.steps > record.steps {
+                    // Partial incremental import must not overwrite a fuller cached historical day.
+                    continue
+                }
+                merged[dateKey] = record
             }
-            merged[dateKey] = record
         }
         if merged.count > maxDays {
             let keepKeys = Set(merged.keys.sorted().suffix(maxDays))
             merged = merged.filter { keepKeys.contains($0.key) }
         }
-        let next = Store(version: 1, lastImportedCount: stepRecords.count,
-                         lastImportedEndUnix: watermark, lastImportedStartUnix: minStart,
-                         lastImportedValueSum: valueSum, calendarTimeZoneID: tzID, days: merged)
+        let next = Store(version: 2, contentDigest: digest, policy: policy.rawValue,
+                         calendarTimeZoneID: tzID, days: merged)
         store = next
         if let data = try? JSONEncoder().encode(next) {
             defaults.set(data, forKey: key)
@@ -102,21 +129,68 @@ actor AppleHealthStepHistory {
         return merged.mapValues(\.steps)
     }
 
+    /// Resolves daily steps cleanly without ever adding Apple Health onto band totals.
+    /// - `.complete`: band steps are authoritative.
+    /// - `.partial`: Apple Health replaces partial band steps ONLY when explicitly allowed
+    ///   and Apple Health recorded strictly more steps (with explicit provenance).
+    /// - `.unknown`: conservative behavior — backfill only when `bandSteps == nil`.
+    static func resolveEffectiveSteps(
+        bandSteps: Int?,
+        bandCoverage: DayStepCoverage = .unknown,
+        appleHealthBackfill: Int?,
+        allowPartialBandReplacement: Bool = true
+    ) -> (steps: Int?, provenance: String) {
+        if let band = bandSteps, band >= 0 {
+            switch bandCoverage {
+            case .complete, .unknown:
+                return (band, "band")
+            case .partial:
+                if allowPartialBandReplacement, let ah = appleHealthBackfill, ah > band {
+                    return (ah, "apple_health_replaces_partial_band")
+                }
+                return (band, "band_partial")
+            }
+        }
+        if let ah = appleHealthBackfill, ah >= 0 {
+            return (ah, "apple_health_deduplicated")
+        }
+        return (nil, "unavailable")
+    }
+
+    /// Deterministic digest over sorted canonical step records (SHA-256 on Apple SDKs).
+    static func computeContentDigest(
+        records: [AppleHealthImport.Record],
+        calendarTimeZoneID: String,
+        policy: OverlapResolutionPolicy
+    ) -> String {
+        let canonicalRows = records.map { row -> String in
+            let v = row.values["value"].map { String(format: "%.6f", $0) } ?? "nil"
+            let tz = row.timezone ?? ""
+            return "\(row.id)|\(row.sourceBundle)|\(row.startUnix)|\(row.endUnix)|\(tz)|\(v)"
+        }.sorted()
+        let payload = ([calendarTimeZoneID, policy.rawValue] + canonicalRows).joined(separator: "\n")
+        #if canImport(CryptoKit)
+        let hash = SHA256.hash(data: Data(payload.utf8))
+        return hash.map { String(format: "%02x", $0) }.joined()
+        #else
+        // Pure-Swift deterministic FNV-1a 64-bit x2 fallback for non-Apple test builds.
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for byte in payload.utf8 {
+            h1 ^= UInt64(byte)
+            h1 = h1 &* 0x100000001b3
+            h2 ^= UInt64(byte) &+ 0x9e
+            h2 = h2 &* 0x100000001b3
+        }
+        return String(format: "%016llx%016llx", h1, h2)
+        #endif
+    }
+
     /// Pure deterministic aggregator with interval-overlap-aware source precedence.
-    ///
-    /// Rules:
-    /// 1. Filter to valid, finite, positive `HKQuantityTypeIdentifierStepCount`
-    ///    records (`<= 50,000` steps per sample, `endUnix >= startUnix`).
-    /// 2. Bucket by sample timezone when valid, else `calendar.timeZone`.
-    /// 3. If a day has any first-party HealthKit bundle (`com.apple.health.*`),
-    ///    exclude third-party app exports (e.g., `com.whoop.*`) on that day so
-    ///    external copies cannot double-count Watch/iPhone steps.
-    /// 4. Order remaining sources by descending daily step sum (deterministic
-    ///    tie-break on `sourceBundle`) and accept each interval only if it does
-    ///    not overlap an already-accepted interval from a higher-precedence source.
     static func aggregateDailySteps(records: [AppleHealthImport.Record],
                                     calendar: Calendar = .current,
-                                    maxDays: Int = defaultMaxDays) -> [String: DailyRecord] {
+                                    maxDays: Int = defaultMaxDays,
+                                    policy: OverlapResolutionPolicy = .strictSkipOverlap) -> [String: DailyRecord] {
         struct SampleInterval {
             let start: Double
             let end: Double
@@ -158,6 +232,7 @@ actor AppleHealthStepHistory {
             var sampleCount = 0
             var skippedOverlaps = 0
             var contributingSources = 0
+            var usedProportional = false
 
             for (_, rawIntervals) in orderedSources {
                 let sorted = rawIntervals.sorted { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
@@ -180,22 +255,37 @@ actor AppleHealthStepHistory {
                         continue
                     }
 
-                    // Subtract already-accepted overlapping sub-intervals so legitimate
-                    // non-overlapping portions of a longer sample are preserved without double-counting.
-                    let uncovered = Self.subtractIntervals(start: item.start, end: item.end, covered: acceptedIntervals)
-                    let uncoveredLen = uncovered.reduce(0.0) { $0 + ($1.1 - $1.0) }
-                    if uncoveredLen <= 1e-6 {
-                        skippedOverlaps += 1
-                        continue
+                    switch policy {
+                    case .strictSkipOverlap:
+                        let overlapsPrior = acceptedIntervals.contains { ea, eb in
+                            if ea == eb { return item.start <= ea && ea <= item.end }
+                            return item.start < eb && item.end > ea
+                        }
+                        if overlapsPrior {
+                            skippedOverlaps += 1
+                            continue
+                        }
+                        newAccepted.append((item.start, item.end))
+                        acceptedTotal += item.value
+                        sampleCount += 1
+                        addedFromSource += 1
+
+                    case .proportionalUncovered:
+                        let uncovered = Self.subtractIntervals(start: item.start, end: item.end, covered: acceptedIntervals)
+                        let uncoveredLen = uncovered.reduce(0.0) { $0 + ($1.1 - $1.0) }
+                        if uncoveredLen <= 1e-6 {
+                            skippedOverlaps += 1
+                            continue
+                        }
+                        if uncoveredLen < duration - 1e-6 {
+                            skippedOverlaps += 1
+                            usedProportional = true
+                        }
+                        newAccepted.append(contentsOf: uncovered)
+                        acceptedTotal += item.value * (uncoveredLen / duration)
+                        sampleCount += 1
+                        addedFromSource += 1
                     }
-                    if uncoveredLen < duration - 1e-6 {
-                        skippedOverlaps += 1
-                    }
-                    let creditSteps = item.value * (uncoveredLen / duration)
-                    newAccepted.append(contentsOf: uncovered)
-                    acceptedTotal += creditSteps
-                    sampleCount += 1
-                    addedFromSource += 1
                 }
                 if addedFromSource > 0 {
                     contributingSources += 1
@@ -210,7 +300,8 @@ actor AppleHealthStepHistory {
                 sourceCount: contributingSources,
                 sampleCount: sampleCount,
                 skippedOverlaps: skippedOverlaps,
-                provenance: "apple_health_deduplicated"
+                provenance: usedProportional ? "apple_health_deduplicated_partial_est" : "apple_health_deduplicated",
+                hasEstimatedPartialOverlap: usedProportional
             )
         }
         return output

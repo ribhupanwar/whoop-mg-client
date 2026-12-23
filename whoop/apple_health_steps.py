@@ -28,6 +28,7 @@ class DailyBackfilledSteps:
     sample_count: int
     skipped_overlaps: int
     provenance: str = "apple_health_deduplicated"
+    has_estimated_partial_overlap: bool = False
 
 
 def _day_key(unix_s: float, tz_name: str | None, default_tz: Any) -> str:
@@ -45,8 +46,16 @@ def aggregate_daily_steps(
     *,
     default_tz: Any = timezone.utc,
     max_days: int = DEFAULT_MAX_DAYS,
+    policy: str = "strict_skip_overlap",
 ) -> dict[str, DailyBackfilledSteps]:
-    """Deterministic daily step aggregator matching Swift `AppleHealthStepHistory`."""
+    """Deterministic daily step aggregator matching Swift `AppleHealthStepHistory`.
+
+    `policy="strict_skip_overlap"` (default) avoids assuming uniform step rate
+    inside overlapping intervals. `policy="proportional_uncovered"` opts into
+    linear uncovered-fraction credit and sets `has_estimated_partial_overlap=True`.
+    """
+    if policy not in ("strict_skip_overlap", "proportional_uncovered"):
+        raise ValueError(f"Unsupported overlap policy: {policy!r}")
     by_day_source: dict[str, dict[str, list[tuple[float, float, float]]]] = defaultdict(
         lambda: defaultdict(list)
     )
@@ -91,6 +100,7 @@ def aggregate_daily_steps(
         skipped_overlaps = 0
         contributing_sources = 0
 
+        used_proportional = False
         for _, raw_intervals in ordered_sources:
             sorted_iv = sorted(raw_intervals, key=lambda x: (x[0], x[1]))
             added_from_source = 0
@@ -107,17 +117,31 @@ def aggregate_daily_steps(
                     added_from_source += 1
                     continue
 
-                uncovered = _subtract_intervals(start, end, accepted_intervals)
-                uncovered_len = sum(b - a for a, b in uncovered)
-                if uncovered_len <= 1e-6:
-                    skipped_overlaps += 1
-                    continue
-                if uncovered_len < duration - 1e-6:
-                    skipped_overlaps += 1
-                new_accepted.extend(uncovered)
-                accepted_total += val * (uncovered_len / duration)
-                sample_count += 1
-                added_from_source += 1
+                if policy == "strict_skip_overlap":
+                    overlaps = any(
+                        (start <= ea <= end) if ea == eb else (start < eb and end > ea)
+                        for ea, eb in accepted_intervals
+                    )
+                    if overlaps:
+                        skipped_overlaps += 1
+                        continue
+                    new_accepted.append((start, end))
+                    accepted_total += val
+                    sample_count += 1
+                    added_from_source += 1
+                else:
+                    uncovered = _subtract_intervals(start, end, accepted_intervals)
+                    uncovered_len = sum(b - a for a, b in uncovered)
+                    if uncovered_len <= 1e-6:
+                        skipped_overlaps += 1
+                        continue
+                    if uncovered_len < duration - 1e-6:
+                        skipped_overlaps += 1
+                        used_proportional = True
+                    new_accepted.extend(uncovered)
+                    accepted_total += val * (uncovered_len / duration)
+                    sample_count += 1
+                    added_from_source += 1
             if added_from_source > 0:
                 contributing_sources += 1
                 accepted_intervals.extend(new_accepted)
@@ -129,6 +153,8 @@ def aggregate_daily_steps(
                 source_count=contributing_sources,
                 sample_count=sample_count,
                 skipped_overlaps=skipped_overlaps,
+                provenance="apple_health_deduplicated_partial_est" if used_proportional else "apple_health_deduplicated",
+                has_estimated_partial_overlap=used_proportional,
             )
     return output
 
@@ -156,6 +182,23 @@ def _subtract_intervals(
     if end > cursor + 1e-6:
         out.append((cursor, end))
     return out
+
+
+def resolve_effective_steps(
+    band_steps: int | None,
+    backfilled: int | None,
+    *,
+    band_coverage: str = "unknown",
+    allow_partial_band_replacement: bool = True,
+) -> tuple[int | None, str]:
+    """Resolve daily steps honestly without double-counting band and Apple Health."""
+    if isinstance(band_steps, int) and band_steps >= 0:
+        if band_coverage == "partial" and allow_partial_band_replacement and isinstance(backfilled, int) and backfilled > band_steps:
+            return backfilled, "apple_health_replaces_partial_band"
+        return band_steps, ("band_partial" if band_coverage == "partial" else "band")
+    if isinstance(backfilled, int) and backfilled >= 0:
+        return backfilled, "apple_health_deduplicated"
+    return None, "unavailable"
 
 
 def merge_backfill_steps(

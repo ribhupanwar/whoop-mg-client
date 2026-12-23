@@ -103,14 +103,33 @@ final class LabV5NativeParityTests: XCTestCase {
             timezone: "UTC",
             values: ["value": 500]
         )
-        let aggPartial = AppleHealthStepHistory.aggregateDailySteps(
+        let aggStrict = AppleHealthStepHistory.aggregateDailySteps(
             records: [wA, wB, pLong],
             calendar: utcCalendar
+        )
+        let strictDay = aggStrict.values.first!
+        XCTAssertEqual(strictDay.steps, 1000)
+        XCTAssertEqual(strictDay.skippedOverlaps, 1)
+        XCTAssertEqual(strictDay.hasEstimatedPartialOverlap, false)
+
+        let aggPartial = AppleHealthStepHistory.aggregateDailySteps(
+            records: [wA, wB, pLong],
+            calendar: utcCalendar,
+            policy: .proportionalUncovered
         )
         let partialDay = aggPartial.values.first!
         // Watch total 1000 + Phone uncovered 80% * 500 = 400 -> 1400 steps!
         XCTAssertEqual(partialDay.steps, 1400)
         XCTAssertEqual(partialDay.skippedOverlaps, 1)
+        XCTAssertEqual(partialDay.hasEstimatedPartialOverlap, true)
+
+        // Partial band coverage resolves cleanly without double-counting
+        let replaced = AppleHealthStepHistory.resolveEffectiveSteps(bandSteps: 120, bandCoverage: .partial, appleHealthBackfill: 7500)
+        XCTAssertEqual(replaced.steps, 7500)
+        XCTAssertEqual(replaced.provenance, "apple_health_replaces_partial_band")
+        let keptComplete = AppleHealthStepHistory.resolveEffectiveSteps(bandSteps: 7800, bandCoverage: .complete, appleHealthBackfill: 7500)
+        XCTAssertEqual(keptComplete.steps, 7800)
+        XCTAssertEqual(keptComplete.provenance, "band")
     }
 
     func testAppleHealthStepHistoryIncrementalPartialImportPreservesFullDay() async {
@@ -140,6 +159,10 @@ final class LabV5NativeParityTests: XCTestCase {
         let relaunched = AppleHealthStepHistory(defaults: defaults)
         let r2 = await relaunched.sync(records: partialImport, calendar: utcCalendar)
         XCTAssertEqual(r2[key], 2000)
+
+        // Explicit full snapshot propagates legitimate deletions & downward revisions
+        let r3 = await relaunched.sync(records: partialImport, calendar: utcCalendar, isFullSnapshot: true)
+        XCTAssertEqual(r3[key], 400)
     }
 
     // MARK: - 3. P0 TITAN 51-D Physics Features & Upstream Cardio Safeguard

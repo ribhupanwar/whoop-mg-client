@@ -1,4 +1,4 @@
-# STRAP Lab V5 — Native Parity, Partial-Overlap Step Fix, Unseen RecoFit Finding & R26 V5 Shadow Report
+# STRAP Lab V5 — Native Parity, Partial-Overlap Step Policies, Cross-Dataset Conjunctive TITAN Evaluation & RE V4 Reconciliation
 
 - **Date**: 2026-12-23
 - **Base**: PR #721 (`e43fd80a`, built on `4c4bc506` + PR #719 `d9bad87e` + `origin/main` `8d8d5ca2`).
@@ -8,29 +8,54 @@
 
 | Priority | Item | Verified Finding / Change | Status |
 |---|---|---|---|
-| **P0** | **Native HRV** (`BandLink.swift:4358`) | Confirmed `CaptureSummary.hrv` (`CaptureAnalysis.swift:211` whole-capture `restingHRV`) does **not** overwrite `Recovery`, `Health Monitor`, or `Dashboard`. Fixed `BandLink.exportRecoveryDiagnostics` (`4358`) to pass `lateWeightingBounds: session.isComplete && session.endUnix > session.startUnix ? session.startUnix..<session.endUnix : nil` so diagnostics match `CaptureAnalysis.swift:631`. Noted `StrapAICoachView.swift:54` still passes `store.lastCapture?.hrv.rmssdMS` (left untouched to avoid conflicting with open PR #710). Verified `< 1e-12` Python/Swift parity on `lateWeightedRMSSD`. | **Integrated (Swift)** — macOS CI required |
-| **P0** | **Healthspan 366-Day Step Ledger** (`AppleHealthStepHistory.swift`, `whoop/apple_health_steps.py`) | Fixed two verified defects in both Swift & Python: (1) **partial interval overlaps** previously discarded entire longer Watch/iPhone samples — now subtracts covered union intervals via `subtractIntervals`/`_subtract_intervals` and credits proportional non-overlapping steps; (2) **cache fingerprint & partial-import overwrite** — added `lastImportedStartUnix` + `lastImportedValueSum` to `Store` and prevented partial re-imports (`sampleCount` & `steps` both smaller) from overwriting fuller cached historical days. Verified DST/midnight bucketing, third-party `com.whoop.*` exclusion, and `stepBackfill` isolation (`day?.steps == nil`). | **Integrated (Swift + Python twin)** — macOS CI required |
-| **P0** | **Healthspan Contributors** | Traced all 9 contributors (`sleepDuration`, `sleepConsistency`, `steps`, `heartRateZones1To3`, `heartRateZones4To5`, `strengthActivity`, `vo2Max`, `restingHeartRate`, `leanBodyMass`). WHOOP Age & Pace of Aging remain honestly **Unavailable** because STRAP does not fabricate WHOOP's undisclosed age coefficients, multi-month aging-rate calibration, DXA/sourced lean mass, or CPET VO₂ Max. | **Verified** (zero fabrication) |
-| **P0** | **TITAN 51-D Swift Port & Unseen `RecoFit`** (`TitanLabV3.swift`, `whoop/titan_lab_v3.py`) | Ported pure-Swift 8-D gravity-aligned extra features (43-D→51-D), `HybridConformalMahalGate`, and `evaluateGymSetWithGaitVeto` with `< 1e-12` Python/Swift parity and 90° XY rotation invariance. Added explicit **`isCardioUpstream` / `is_cardio_upstream`** protection so fast rowing/cardio is never vetoed as a gym false rejection. **Critical unseen validation on `RecoFit` (`99` records, `876` 5-s windows)** disproved universal separation by `gyro_grav_par_ratio >= 0.50` alone (see table below). | **Shadow-only / disabled** |
-| **P1** | **R26 Pulse V5 & Mayer-Wave Guard** (`whoop/research_r26_shadow.py`) | Added `V26PulseShadowEstimatorV5` combining V4 subharmonic protection (`min_halve_bpm=120`, `double_check_below_bpm=42`) with clean-room RE V3 self-consistency beat morphology MSE (zero proprietary weights, rejects flat/non-positive segments). Fixed real spectral-leakage defect in `band_limited_resp_peak`: a pure `0.05 Hz` Mayer-wave drift (`low_frac=0.999993`) previously leaked into edge bin 6 and reported `9.0 rpm` (`conc=0.835`); added `max_low_drift_frac=0.85` edge-leakage guard while preserving interior breathing peaks (e.g. `15 rpm` under `10x` drift). | **Shadow-only** (needs unseen multi-subject R26 dataset) |
-| **P1** | **Recovery, Sleep & Day Strain** | Preserved `SP-C2`, production `recovery_score`, and zero Day Strain coefficient fitting on `n=16` cycles. | **Preserved** |
+| **P0** | **Native HRV & Coach Consistency** (`BandLink.swift:4358`) | Confirmed `CaptureSummary.hrv` (`CaptureAnalysis.swift:211` whole-capture `restingHRV`) does **not** overwrite `Recovery`, `Health Monitor`, or `Dashboard`. Fixed `BandLink.exportRecoveryDiagnostics` (`4358`) to pass `lateWeightingBounds` matching `CaptureAnalysis.swift:631`. `StrapAICoachView.swift:54` still passes `store.lastCapture?.hrv.rmssdMS` — left untouched to coordinate cleanly with open **PR #710** (`1635cf1b`, conflict-free). Type 40 direct `ms` semantics preserved per PR `#720`. | **Integrated (Swift)** — macOS CI required |
+| **P0** | **Healthspan 366-Day Step Ledger** (`AppleHealthStepHistory.swift`, `whoop/apple_health_steps.py`) | Added explicit `OverlapResolutionPolicy`: **`strictSkipOverlap` (default)** avoids assuming uniform step rate across overlapping intervals; opt-in `proportionalUncovered` credits uncovered fraction and flags `hasEstimatedPartialOverlap = true`. Replaced weak aggregate cache keys with deterministic **content-aware digest** (`CryptoKit.SHA256` on Apple SDKs, FNV-1a-128 fallback on non-Apple test builds) + `isFullSnapshot: Bool` for deletions/downward revisions. Added `DayStepCoverage` (`.complete`, `.partial`, `.unknown`) + `resolveEffectiveSteps(...)` so partial band totals never silently suppress complete Apple Health backfill and never double-count. All 9 Healthspan contributors traced; WHOOP Age & Pace of Aging remain honestly **Unavailable**. | **Integrated (Swift + Python twin)** — macOS CI required |
+| **P0** | **TITAN 51-D Swift Port & Cross-Dataset Conjunctive Eval** (`TitanLabV3.swift`, `whoop/titan_lab_v3.py`) | Ported pure-Swift 8-D gravity-aligned physics features (43-D→51-D), `HybridConformalMahalGate`, and `evaluateGymSetWithGaitVeto` with `< 1e-12` Python/Swift parity and 90° XY rotation invariance. Added explicit **`isCardioUpstream` / `is_cardio_upstream`** safeguard so fast rowing/cardio is never vetoed as a gym false rejection. Full conjunctive evaluation on unseen `RecoFit`, `MHEALTH`, and `DSADS` reported below. | **Shadow-only / disabled** |
+| **P1** | **R26 Pulse V5 ↔ RE V4 Morphology Reconciliation** (`whoop/research_r26_shadow.py`) | `V26PulseShadowEstimatorV5` delegates directly to PR `#722`'s canonical `whoop.research_r26_morphology.assess_window_morphology` when present (passing `max_beat_span_cv` / `max_beat_amp_cv` through — zero duplicate competing morphology implementation once `#722` merges). Fixed real spectral-leakage bug in `band_limited_resp_peak` (`max_low_drift_frac=0.85` edge-leakage rejection while preserving interior `15 rpm` peaks under `10x` drift). | **Shadow-only** (needs unseen multi-subject R26 dataset) |
+| **P0** | **Integration Safety (`#693` × `#718` × `#720` × `#722`)** | Exact hunk audit confirmed PR `#718` (`HistoryDatabase.swift:1610..1655`) is **100% disjoint** from `#693` (`464..488`, `555..699`) and `#722` (`453..520`). Only `#693 × #720/#722` conflict inside `commitBurst`: merge both by preserving PR `#693`'s `writeSyncCheckpoint(requireAdvance:)` + `mixedRevisionEvidenceUnix` alongside PR `#722`'s hardened `boundedLookup` (`unix >= ? AND unix <= ?`, `sawInWindowRow`, `boundedIdentities == 1`, `sample.header.recordIndex == index`). | **Reconciled** (zero extra competing PRs) |
+| **P1** | **Recovery, Sleep & Day Strain** | Preserved `SP-C2`, production `recovery_score`, and zero Day Strain fitting on `n=16` cycles. | **Preserved** |
 
-## Unseen Validation Finding: `gyro_grav_par_ratio >= 0.50` on `RecoFit`
+## Cross-Dataset Evaluation: Standalone Feature vs Full Conjunctive Gait Detector
 
-Read-only evaluation across **99 unseen `RecoFit` 6-axis wrist IMU recordings (`876` 5-second windows, ~25 Hz effective)**:
+### 1. Unseen `RecoFit` 6-axis Wrist IMU (`99` records, `876` 5-s windows, `671` periodic `acf >= 0.45`)
 
-| Exercise | Windows (`n`) | Median `gyro_grav_par_ratio` | p90 | `>= 0.50` |
+| Exercise | Windows (`n`) | Standalone `gpar >= 0.50` |
+|---|---:|---:|
+| `Chest Press (rack)` | 252 | `186/252` (`73.8%`, med `0.557`) |
+| `Lateral Raise` | 261 | `72/261` (`27.6%`, med `0.344`) |
+| `Squat Rack Shoulder Press` | 363 | `236/363` (`65.0%`, med `0.543`) |
+| **Total `RecoFit`** | **876** | **`494/876` (`56.4%`, med `0.522`)** |
+
+**Full conjunctive detector on `RecoFit` (even under worst-case `locomotion_prob = 0.50 >= 0.40`)**:
+- Tier 1 (`period_s < 1.15 s`) false strength-set suppression: **`1/671` (`0.1%`)**
+- Tier 2 borderline (`1.15 <= period_s <= 1.35 s`): **`0/671` (`0.0%`)**
+- Total false strength-set suppression: **`1/671` (`0.1%`)**
+
+### 2. Unseen `MHEALTH` Subjects 8/9/10 (Right Wrist, 50→25 Hz)
+
+| Activity | Windows (`n`) | Periodic (`acf >= 0.45`) | Tier 1 Veto | Tier 2 `gpar >= 0.50` Veto |
 |---|---:|---:|---:|---:|
-| `Chest Press (rack)` | 252 | `0.557` | `0.694` | **`186/252` (`73.8%`)** |
-| `Lateral Raise` | 261 | `0.344` | `0.627` | `72/261` (`27.6%`) |
-| `Squat Rack Shoulder Press` | 363 | `0.543` | `0.710` | **`236/363` (`65.0%`)** |
-| **Total `RecoFit`** | **876** | **`0.522`** | — | **`494/876` (`56.4%`)** |
+| `walking` | 36 | 36 | 1 | 5 |
+| `stairs` | 36 | 35 | 6 | 0 |
+| `front_arm_elev` | 34 | 34 | **0** | **0** |
+| `knees_bending` | 32 | 32 | **0** | **0** |
+| `cycling` / `jogging` / `running` | 36 ea | 6 / 36 / 36 | **0** | **0** *(cardio safeguard)* |
 
-Because forearm pronation/supination/pressing aligns angular velocity with gravity on **`56.4%` of unseen `RecoFit` resistance windows** (plus `62.5%` of DSADS rowing), **`gyro_grav_par_ratio >= 0.50` must NOT be enabled standalone or promoted to production** without conjunctive cadence/locomotion gating verified on unseen pressing, rowing, and gait recordings.
+### 3. Unseen `DSADS` Subjects p7/p8 (Right Arm, 25 Hz)
 
-## Validation Summary (Windows Host)
+| Activity | Windows (`n`) | Periodic | Standalone `gpar >= 0.50` | Tier 1 Veto | Tier 2 Veto |
+|---|---:|---:|---:|---:|---:|
+| `walk_flat` | 120 | 120 | `120` (`100.0%`) | 2 | 19 |
+| `walk_tread` | 120 | 115 | `99` (`82.5%`) | 7 | 18 |
+| `stairs_up` | 120 | 119 | `77` (`64.2%`) | 14 | 0 |
+| `stairs_down` | 120 | 116 | `2` (`1.7%`) | 10 | 0 |
+| `cycling_v` | 120 | 58 | `48` (`40.0%`) | **0** | **0** *(cardio safeguard)* |
+| `rowing` | 120 | 108 | **`120` (`100.0%`)** | **0** | **0** *(cardio safeguard)* |
+| `jumping` | 120 | 120 | `120` (`100.0%`) | 10 | 6 |
 
-- **Swift 6.2.3 syntax parse**: All 4 modified/new Swift files (`BandLink.swift`, `AppleHealthStepHistory.swift`, `TitanLabV3.swift`, `LabV5NativeParityTests.swift`) **PASSED**.
-- **Swift 6.2.3 cross-language parity XCTest (`LabV5WindowsParityTests.testCrossLanguageParity`)**: **PASSED (`0.008s`)** — `< 1e-12` parity on `Hrv.lateWeightedRMSSD` and `TitanLabV3.extractExtraFeatures` + 90° rotation invariance + `upstream_cardio_preserved` + `AppleHealthStepHistory` partial overlap credit (`1,400` steps) & `com.whoop.iphone` exclusion.
-- **Python tests & freeze guard**: see PR validation output below.
-- **External / hardware blockers**: native macOS/Xcode build & XCTest execution, physical WHOOP MG / iPhone / Apple Watch validation, PSG / 30-s sleep labels, independent unseen multi-subject R26 + respiratory archive (existing owner holdout errors were already inspected), clinical SpO₂ / CPET / DXA-LBM references, and > 16 paired Day Strain cycles.
+Standalone `gyro_grav_par_ratio >= 0.50` must **never** be promoted standalone (`56.4%` RecoFit strength, `100.0%` DSADS p7/p8 rowing, `1.7%` DSADS p7/p8 stairs_down). Under the conjunctive detector with `is_cardio_upstream=True`, false strength-set suppression drops to **`0.1%`** on `RecoFit` and **`0.0%`** on `MHEALTH` arm/knee exercises and `DSADS` rowing/cycling.
+
+## Remaining External / Hardware Blockers
+- Native macOS/Xcode CI build & XCTest execution for `BandLink.swift`, `AppleHealthStepHistory.swift`, `TitanLabV3.swift`, and `LabV5NativeParityTests.swift`.
+- Independent unseen multi-subject R26 + respiratory recordings (previous owner holdouts were inspected), PSG / 30-s sleep labels, clinical SpO₂ / CPET / DXA-LBM references, `> 16` paired Day Strain cycles, and physical WHOOP MG / iPhone / Apple Watch validation.
+- Local `realdisp.zip` was an invalid zip archive and could not be read.

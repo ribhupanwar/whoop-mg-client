@@ -704,7 +704,8 @@ class V26PulseShadowV5Result:
 
 class V26PulseShadowEstimatorV5:
     """Lab V5 shadow-only pulse estimator combining V4 subharmonic protection
-    with clean-room RE V3 self-consistency beat morphology evidence.
+    with RE V4's canonical clean-room morphology gate (`whoop.research_r26_morphology`)
+    when present (avoiding duplicate competing morphology implementations).
 
     Never promotes or alters production heart rate, HRV, Recovery, or Strain.
     Must be validated on an independent unseen multi-subject R26 archive before
@@ -715,13 +716,41 @@ class V26PulseShadowEstimatorV5:
         self,
         *,
         max_template_mse: float = 0.08,
+        max_beat_span_cv: float | None = None,
+        max_beat_amp_cv: float | None = None,
         min_beats: int = 2,
         **v4_kwargs,
     ) -> None:
         self.max_template_mse = max_template_mse
+        self.max_beat_span_cv = max_beat_span_cv
+        self.max_beat_amp_cv = max_beat_amp_cv
         self.min_beats = min_beats
         self._v4 = V26PulseShadowEstimatorV4(**v4_kwargs)
         self.last_result: V26PulseShadowV5Result | None = None
+
+    def _assess_morphology(
+        self, centered: Sequence[float], lag_samples: float, accel_g: float | None
+    ) -> tuple[bool, int, float | None, str | None]:
+        # Delegate directly to PR #722's canonical RE V4 morphology module when available.
+        try:
+            from .research_r26_morphology import assess_window_morphology  # type: ignore[import-not-found]
+            morph = assess_window_morphology(
+                list(centered),
+                accel_g=accel_g,
+                max_template_mse=self.max_template_mse,
+                max_beat_span_cv=self.max_beat_span_cv,
+                max_beat_amp_cv=self.max_beat_amp_cv,
+                min_beats=self.min_beats,
+                check_rails=False,
+            )
+            return morph.accepted, morph.beat_count, morph.median_template_mse, (None if morph.accepted else morph.reason)
+        except ImportError:
+            beat_count, mse = _clean_room_beat_morphology_mse(centered, lag_samples)
+            if beat_count < self.min_beats or mse is None or not math.isfinite(mse):
+                return False, beat_count, mse, "morphology_insufficient_beats"
+            if mse > self.max_template_mse:
+                return False, beat_count, mse, "morphology_mse_exceeded"
+            return True, beat_count, mse, None
 
     def ingest(self, record: V26Waveform) -> V26PulseShadowResult | None:
         res = self._v4.ingest(record)
@@ -729,33 +758,7 @@ class V26PulseShadowEstimatorV5:
             self.last_result = None
             return None
         centered = _detrend_linear(self._v4._inner._wave)
-        beat_count, mse = _clean_room_beat_morphology_mse(centered, res.lag_refined)
-        if beat_count < self.min_beats or mse is None or not math.isfinite(mse):
-            self.last_result = V26PulseShadowV5Result(
-                unix=res.unix,
-                bpm=res.bpm,
-                correlation=res.correlation,
-                subharmonic_corr=res.subharmonic_corr,
-                morphology_beat_count=beat_count,
-                morphology_mse=mse,
-                accel_delta_g=res.accel_delta_g,
-                harmonic_corrected=res.harmonic_corrected,
-                rejected_reason="morphology_insufficient_beats",
-            )
-            return None
-        if mse > self.max_template_mse:
-            self.last_result = V26PulseShadowV5Result(
-                unix=res.unix,
-                bpm=res.bpm,
-                correlation=res.correlation,
-                subharmonic_corr=res.subharmonic_corr,
-                morphology_beat_count=beat_count,
-                morphology_mse=mse,
-                accel_delta_g=res.accel_delta_g,
-                harmonic_corrected=res.harmonic_corrected,
-                rejected_reason="morphology_mse_exceeded",
-            )
-            return None
+        accepted, beat_count, mse, reason = self._assess_morphology(centered, res.lag_refined, res.accel_delta_g)
         self.last_result = V26PulseShadowV5Result(
             unix=res.unix,
             bpm=res.bpm,
@@ -765,6 +768,6 @@ class V26PulseShadowEstimatorV5:
             morphology_mse=mse,
             accel_delta_g=res.accel_delta_g,
             harmonic_corrected=res.harmonic_corrected,
-            rejected_reason=None,
+            rejected_reason=reason,
         )
-        return res
+        return res if accepted else None
