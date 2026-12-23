@@ -467,7 +467,7 @@ struct DayMetrics: Identifiable, Equatable, Codable {
         if valid >= 14 * 3600 && maxGap <= 2 * 3600 {
             return .complete
         }
-        if valid < 6 * 3600 || maxGap > 6 * 3600 {
+        if valid < 6 * 3600 {
             return .partial
         }
         return .unknown
