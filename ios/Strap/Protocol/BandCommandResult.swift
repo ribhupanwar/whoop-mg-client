@@ -30,6 +30,7 @@ struct BandCommandResult: Equatable, Codable {
         case 0x45: return "DISABLE_ALARM"
         case 0x51: return "START_RAW_DATA"
         case 0x52: return "STOP_RAW_DATA"
+        case 0x54: return "GET_BODY_LOCATION_AND_STATUS"
         case 0x6A: return "SET_IMU_STREAM"
         case 0x91: return "CLIENT_HELLO"
         case 0x93: return "GET_CLOCK_GEN5"
@@ -197,6 +198,46 @@ struct Gen5HelloInfo: Equatable {
     }
 }
 
+
+/// Decoded Gen5 `GET_BODY_LOCATION_AND_STATUS` (`0x54`) reply body.
+/// Matches Python `decode_command_response`: preserves `locationRaw` while
+/// gating `onBody` to revision 1 and boolean byte values (`0` or `1`).
+struct Gen5BodyLocationResponse: Equatable {
+    let revision: UInt8
+    let locationRaw: UInt8
+
+    var isRevisionSupported: Bool { revision == 1 }
+    var onBody: Bool? {
+        guard revision == 1, locationRaw == 0 || locationRaw == 1 else { return nil }
+        return locationRaw == 1
+    }
+
+    static func decode(body: [UInt8]) -> Gen5BodyLocationResponse? {
+        guard body.count >= 4 else { return nil }
+        return Gen5BodyLocationResponse(revision: body[0], locationRaw: body[3])
+    }
+}
+
+/// Decoded Gen5 `GET_BATTERY_PACK_INFO` (`0x97`) reply body (`>= 28` bytes).
+/// `chargeRaw` at `body[24..<26]` matches `whoop-rs@5cd06bc2` and `eid=109`
+/// field width; pending a live `0x97` wire capture for final unit confirmation.
+struct Gen5BatteryPackInfoResponse: Equatable {
+    let attached: Bool
+    let chargeRaw: UInt16
+    let packTypeRaw: UInt8
+    let statusRaw: UInt8
+
+    static func decode(body: [UInt8]) -> Gen5BatteryPackInfoResponse? {
+        guard body.count >= 28 else { return nil }
+        let charge = UInt16(body[24]) | (UInt16(body[25]) << 8)
+        return Gen5BatteryPackInfoResponse(
+            attached: body[1] == 1,
+            chargeRaw: charge,
+            packTypeRaw: body[26],
+            statusRaw: body[27]
+        )
+    }
+}
 
 /// Offline WHOOP 5.81.0 reflection candidate: PacketType table 0x109509378
 /// maps realtime steps to 0x29, metadata events to 0x31 (Phase 5 report).

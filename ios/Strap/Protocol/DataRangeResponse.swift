@@ -37,6 +37,39 @@ public struct DataRangeResponse: Equatable {
         newestUnix == nil || pagesBehind == 0
     }
 
+    /// True when the response carries the verified Gen5 revision-1 tag.
+    public var isValidRevision: Bool {
+        revision == 1
+    }
+
+    /// True for the `[1] + 64*0` failure/timeout payload documented in whoop-rs.
+    public var isAllZeroFailure: Bool {
+        revision == 1
+            && rawOldPage == 0
+            && readPage == 0
+            && writePage == 0
+            && trimPage == 0
+            && wrapCount == 0
+            && totalPages == 0
+            && usedRecords == 0
+            && freeRecords == 0
+            && oldestUnix == nil
+            && trimUnix == nil
+            && currentReadUnix == nil
+            && newestUnix == nil
+    }
+
+    /// Derived capacity formula verified 1,981/1,981 on MG wire captures.
+    public var expectedFreeRecords: Int {
+        guard totalPages > 0 else { return 0 }
+        return 15 * max(0, Int(totalPages) - pagesBehind)
+    }
+
+    /// True when `freeRecords` matches `15 * (totalPages - pagesBehind)`.
+    public var hasConsistentFreeRecords: Bool {
+        totalPages > 0 && Int(freeRecords) == expectedFreeRecords
+    }
+
     private static func parseUnix(_ val: UInt32) -> Int? {
         let v = Int(val)
         guard v >= minPlausibleUnix, v <= maxPlausibleUnix else { return nil }
