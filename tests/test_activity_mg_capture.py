@@ -3,6 +3,7 @@ import unittest
 import zlib
 
 from tools.benchmark_activity_mg_capture import crc16, reassemble, report
+from whoop.records import decode_v21
 
 KEY = "fd4b0005_data"
 
@@ -34,6 +35,19 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(r["disjoint_qualified_windows"], 2)
         self.assertEqual(r["gyro_rail_vectors"], 1)
         self.assertEqual(r["workouts_persisted"], 0)
+
+    def test_exact_decoder_preserves_lsb_and_absent_gyro(self):
+        raw = bytearray(imu(0, gyro=0))
+        struct.pack_into("<h", raw, 20, 1)
+        historical = decode_v21(bytes(raw))
+        exact = decode_v21(bytes(raw), lossless=True)
+        self.assertEqual(historical.accel_g[0][0], 0.0002)
+        self.assertEqual(exact.accel_g[0][0], 1 / 4096)
+        self.assertEqual(exact.gyro_dps, [])
+        self.assertIsNone(exact.gyro_rail_sample_count)
+        dense = decode_v21(imu(1), lossless=True)
+        self.assertEqual(dense.gyro_dps[0], (0, 0, 0))
+        self.assertEqual(dense.gyro_rail_sample_count, 0)
 
     def test_crc_failure(self):
         rows = records(imu(0))
