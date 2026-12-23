@@ -34,6 +34,20 @@ final class SleepPhase3ParityTests: XCTestCase {
         }
     }
 
+    private struct SelectorProbe: Decodable {
+        let name: String
+        let hr: Int
+        let secondSkinDeciC: Int?
+        let secondOxygen: Int?
+        let swift: UInt32
+
+        enum CodingKeys: String, CodingKey {
+            case name, hr, swift
+            case secondSkinDeciC = "second_skin_deci_c"
+            case secondOxygen = "second_oxygen"
+        }
+    }
+
     private struct Snapshot: Decodable {
         let schema: Int
         let startUnix: UInt32
@@ -42,9 +56,11 @@ final class SleepPhase3ParityTests: XCTestCase {
         let flags: Int
         let subsecQ15: Int
         let cases: [Scenario]
+        let selectorProbes: [SelectorProbe]
 
         enum CodingKeys: String, CodingKey {
             case schema, version, flags, cases
+            case selectorProbes = "selector_probes"
             case startUnix = "start_unix"
             case timezoneOffsetSeconds = "timezone_offset_seconds"
             case subsecQ15 = "subsec_q15"
@@ -68,11 +84,27 @@ final class SleepPhase3ParityTests: XCTestCase {
         let epochs: Int
     }
 
+    private struct RowReceipt: Decodable, Equatable {
+        let totals: [String: Int]
+        let orderedSHA256: String
+
+        enum CodingKeys: String, CodingKey {
+            case totals
+            case orderedSHA256 = "ordered_sha256"
+        }
+    }
+
     private struct Reference: Decodable {
         let fixedStage: StageOutput?
-        let input: [String: Int]
-        let canonical: [String: Int]
+        let input: RowReceipt
+        let canonical: RowReceipt
         let windows: [Window]
+        let trace: [String]
+    }
+
+    private struct Expectations: Decodable {
+        let windows: [String: Reference]
+        let selectors: [String: UInt32]
     }
 
     private func rows(_ snapshot: Snapshot, _ scenario: Scenario) -> [V18Sample] {
@@ -102,11 +134,12 @@ final class SleepPhase3ParityTests: XCTestCase {
         return result
     }
 
-    private func observations(_ rows: [V18Sample]) -> [String: Int] {
+    private func observations(_ rows: [V18Sample]) -> RowReceipt {
         let keys = ["rows", "versions", "flags", "recordIndices", "seconds", "q15", "hr",
                     "presentMotion", "motionMilliG", "gravityZ", "skinDeciC", "state",
                     "rrCount", "rrMilliseconds", "invalidPadding", "worn"]
         var output = Dictionary(uniqueKeysWithValues: keys.map { ($0, 0) })
+        var digest = SHA256()
         for r in rows {
             let h = r.header
             let values: [Int] = [
@@ -118,32 +151,86 @@ final class SleepPhase3ParityTests: XCTestCase {
                 r.rrPaddingValid ? 0 : 1, r.wearing ? 1 : 0
             ]
             for (key, value) in zip(keys, values) { output[key, default: 0] += value }
+            let detailed = values + [
+                r.gravityZG == nil ? 0 : 1, r.skinTempC == nil ? 0 : 1, r.sleepState == nil ? 0 : 1
+            ] + r.rrIntervalsMS
+            let words = detailed.map { Int64($0).littleEndian }
+            words.withUnsafeBufferPointer { digest.update(data: Data(UnsafeRawBufferPointer($0))) }
         }
-        return output
+        let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        return RowReceipt(totals: output, orderedSHA256: hex)
+    }
+
+    private func firstDivergence(swift: [Window], python: [Window]) -> String {
+        guard swift.count == python.count else { return "detector.sessionCount" }
+        for (i, pair) in zip(swift, python).enumerated() {
+            let (native, reference) = pair
+            if native.start != reference.start { return "detector.\(i).onset" }
+            if native.end != reference.end { return "detector.\(i).exclusiveEnd" }
+            if native.duration != reference.duration { return "detector.\(i).duration" }
+            if native.wakeEvents != reference.wakeEvents { return "detector.\(i).wakeEvents" }
+        }
+        return "noneThroughDetector"
+    }
+
+    private let snapshot = Data(#"__SLEEP_PHASE3_SNAPSHOT__"#.utf8)
+    private let reference = Data(#"__SLEEP_PHASE3_REFERENCE__"#.utf8)
+
+    func testMinimizedDuplicateSelectorDiscriminators() throws {
+        let decoder = JSONDecoder()
+        let probes = try decoder.decode(Snapshot.self, from: snapshot).selectorProbes
+        let expected = try decoder.decode(Expectations.self, from: reference).selectors
+        XCTAssertEqual(Set(probes.map(\.name)), Set(expected.keys))
+        XCTAssertEqual(probes.count, 4)
+        for p in probes {
+            func row(_ index: UInt32) -> V18Sample {
+                let oxygen = index == 2 ? p.secondOxygen : nil
+                return V18Sample(
+                    header: BandRecordHeader(version: 18, flags: 128, recordIndex: index,
+                                             unix: 1_577_916_000, subsecQ15: 8192),
+                    heartRate: p.hr,
+                    skinTempC: index == 2 ? p.secondSkinDeciC.map { Double($0) / 10 } : nil,
+                    spo2CandidatePct: oxygen, spo2CandidateKind: oxygen == nil ? .absent : .pct)
+            }
+            let rows = [row(1), row(2)]
+            let python = try XCTUnwrap(expected[p.name])
+            var choices: [UInt32] = []
+            for order in [rows, Array(rows.reversed())] {
+                let selected = try XCTUnwrap(HistoricalCaptureRecovery.merged(order).values.first)
+                choices.append(selected.header.recordIndex)
+                XCTAssertEqual(selected.header.recordIndex, p.swift, p.name)
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+                XCTAssertTrue(SleepDetect.detect(order, calendar: calendar).isEmpty)
+            }
+            let actual = try XCTUnwrap(choices.first)
+            print("SLEEP_PHASE4_SELECTOR \(p.name) firstDivergence=\(actual == python ? "none" : "canonical")" +
+                  " python=\(python) swift=\(actual) reversedSwift=\(choices.last ?? 0)")
+        }
     }
 
     func testPythonAndNativeUseSameSyntheticSnapshot() throws {
-        let snapshot = Data(#"__SLEEP_PHASE3_SNAPSHOT__"#.utf8)
-        let reference = Data(#"__SLEEP_PHASE3_REFERENCE__"#.utf8)
         let digest = "__SLEEP_PHASE3_SHA256__"
         XCTAssertEqual(SHA256.hash(data: snapshot).map { String(format: "%02x", $0) }.joined(), digest)
         let decoder = JSONDecoder()
         let input = try decoder.decode(Snapshot.self, from: snapshot)
-        let expected = try decoder.decode([String: Reference].self, from: reference)
+        let expected = try decoder.decode(Expectations.self, from: reference)
         XCTAssertEqual(input.schema, 1)
-        XCTAssertEqual(input.cases.count, 5)
-        XCTAssertEqual(Set(input.cases.map(\.name)), Set(expected.keys))
+        XCTAssertEqual(input.cases.count, 6)
+        XCTAssertEqual(Set(input.cases.map(\.name)), Set(expected.windows.keys))
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: input.timezoneOffsetSeconds))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
 
         for scenario in input.cases {
-            let ref = try XCTUnwrap(expected[scenario.name])
+            let ref = try XCTUnwrap(expected.windows[scenario.name])
             let samples = rows(input, scenario)
-            XCTAssertEqual(observations(samples), ref.input, "\(scenario.name) input mapping")
-            let canonical = Array(HistoricalCaptureRecovery.merged(samples).values)
-            XCTAssertEqual(observations(canonical), ref.canonical, "\(scenario.name) duplicate selection")
+            let inputMatched = observations(samples) == ref.input
+            XCTAssertTrue(inputMatched, "\(scenario.name) ordered input mapping")
+            let canonical = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+            let canonicalMatched = observations(canonical) == ref.canonical
+            XCTAssertTrue(canonicalMatched, "\(scenario.name) ordered duplicate selection")
             var trace: [String] = []
             let periods = SleepDetect.detect(samples, calendar: calendar) { event in
                 if let gate = event["gate"] as? String, let verdict = event["verdict"] as? String {
@@ -162,7 +249,9 @@ final class SleepPhase3ParityTests: XCTestCase {
             let appOutput = published.map { "[\($0.startUnix),\($0.endUnix)]" }.joined(separator: ",")
             print("SLEEP_PHASE3_PARITY \(scenario.name) \(scenario.arm) sha256=\(digest)" +
                   " swift=\(nativeOutput) python=\(pythonOutput) published=[\(appOutput)]" +
-                  " nativeGates=\(trace.prefix(100).joined(separator: ","))")
+                  " firstDivergence=\(!inputMatched ? "input" : !canonicalMatched ? "canonical" : firstDivergence(swift: swift, python: ref.windows))" +
+                  " nativeGates=\(trace.prefix(100).joined(separator: ","))" +
+                  " pythonGates=\(ref.trace.joined(separator: ","))")
             if let fixed = ref.fixedStage {
                 // Compare staging only after pinning both implementations to
                 // the same half-open boundary, independent of detector output.
