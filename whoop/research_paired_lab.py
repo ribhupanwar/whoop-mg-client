@@ -960,29 +960,47 @@ def healthspan_dependence_audit(
     vif: dict[str, float | None] = {}
     variance_inflation_ratio = None
     if len(complete_rows) >= max(15, len(present) + 5) and len(present) >= 2:
-        try:
-            import numpy as np  # optional accelerator already available in lab environment
+        # Normalize the complete-case columns to unit Euclidean norm. This
+        # gives the same Pearson correlation matrix as sample-standardization,
+        # without a third-party dependency in protocol CI.
+        keep_idx = []
+        columns = []
+        for i, column in enumerate(zip(*complete_rows)):
+            mean = statistics.mean(column)
+            centered = [x - mean for x in column]
+            norm = math.hypot(*centered)
+            if norm / math.sqrt(len(complete_rows) - 1) > 1e-12 and math.isfinite(norm):
+                keep_idx.append(i)
+                columns.append([x / norm for x in centered])
 
-            mat = np.asarray(complete_rows, dtype=np.float64)
-            std = mat.std(axis=0, ddof=1)
-            keep_idx = [i for i, s in enumerate(std) if s > 1e-12]
-            if len(keep_idx) >= 2:
-                z = (mat[:, keep_idx] - mat[:, keep_idx].mean(axis=0)) / std[keep_idx]
-                R = np.corrcoef(z, rowvar=False)
-                eigvals = np.linalg.eigvalsh(R)
-                eigvals = np.maximum(eigvals, 0.0)
-                # Cheverud / Meff = (sum lambda)^2 / sum(lambda^2) (effective independent traits)
-                s1 = float(eigvals.sum())
-                s2 = float((eigvals ** 2).sum())
-                eff_dim = (s1 * s1) / s2 if s2 > 0 else None
-                # Dependence magnitude regardless of sign: sum(|R_ij|) / k (1.0 when orthogonal, k when collinear).
-                variance_inflation_ratio = float(np.abs(R).sum() / len(keep_idx))
-                # Ridge-guarded VIF = diag((R + 1e-6 I)^-1)
-                Rinv = np.linalg.inv(R + 1e-6 * np.eye(len(keep_idx)))
-                for pos, orig_i in enumerate(keep_idx):
-                    vif[present[orig_i]] = _r(float(Rinv[pos, pos]), 3)
-        except Exception:
-            pass
+        k = len(columns)
+        if k >= 2:
+            R = [[0.0] * k for _ in range(k)]
+            for i in range(k):
+                R[i][i] = 1.0
+                for j in range(i):
+                    r = math.fsum(a * b for a, b in zip(columns[i], columns[j]))
+                    R[i][j] = R[j][i] = max(-1.0, min(1.0, r))
+
+            # For a symmetric correlation matrix, sum(lambda) = trace(R) = k
+            # and sum(lambda**2) = sum(R_ij**2). No eigensolver is needed.
+            eff_dim = k * k / math.fsum(r * r for row in R for r in row)
+            variance_inflation_ratio = math.fsum(abs(r) for row in R for r in row) / k
+
+            # The original 1e-6 ridge makes R positive definite even with
+            # perfectly collinear contributors. Cholesky R+ridge = L L^T;
+            # diag(inv(R+ridge))_i = ||L^-1 e_i||^2.
+            L = [[0.0] * k for _ in range(k)]
+            for i in range(k):
+                for j in range(i + 1):
+                    residual = R[i][j] - math.fsum(L[i][m] * L[j][m] for m in range(j))
+                    L[i][j] = math.sqrt(residual + 1e-6) if i == j else residual / L[j][j]
+            for pos, orig_i in enumerate(keep_idx):
+                y = [0.0] * k
+                for i in range(pos, k):
+                    rhs = float(i == pos) - math.fsum(L[i][j] * y[j] for j in range(pos, i))
+                    y[i] = rhs / L[i][i]
+                vif[present[orig_i]] = _r(math.fsum(v * v for v in y), 3)
 
     overlap_days = min(window_short_days, window_long_days)
     return {

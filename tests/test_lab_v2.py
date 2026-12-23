@@ -184,6 +184,48 @@ class TestPairedLabPrimitives(unittest.TestCase):
         self.assertLess(audit["effective_independent_contributors"], 1.5)
         self.assertGreater(audit["naive_additive_variance_inflation_ratio"], 2.5)
 
+    def test_healthspan_dependence_analytical_correlation(self) -> None:
+        # Two zero-mean orthogonal vectors of equal magnitude; combining
+        # half the first and sqrt(3)/2 of the second gives exact rho=0.5.
+        x = [-1.0, -1.0, 1.0, 1.0] * 10
+        z = [-1.0, 1.0, -1.0, 1.0] * 10
+        y = [0.5 * a + math.sqrt(0.75) * b for a, b in zip(x, z)]
+        audit = healthspan_dependence_audit({
+            "sleep_duration": x,
+            "steps": y,
+            "resting_heart_rate": [70.0] * 40,
+        })
+        self.assertEqual(audit["effective_independent_contributors"], 1.6)
+        self.assertEqual(audit["naive_additive_variance_inflation_ratio"], 1.5)
+        expected = (1.0 + 1e-6) / ((1.0 + 1e-6) ** 2 - 0.25)
+        self.assertEqual(audit["vif"], {
+            "sleep_duration": round(expected, 3),
+            "steps": round(expected, 3),
+        })
+
+    def test_healthspan_dependence_missing_and_collinear(self) -> None:
+        x = [float(i) for i in range(40)]
+        audit = healthspan_dependence_audit({
+            "sleep_duration": x,
+            "steps": [-v if i != 2 else None for i, v in enumerate(x)],
+        })
+        self.assertEqual(audit["complete_case_days"], 39)
+        self.assertEqual(audit["effective_independent_contributors"], 1.0)
+        self.assertEqual(audit["naive_additive_variance_inflation_ratio"], 2.0)
+        expected = (1.0 + 1e-6) / ((1.0 + 1e-6) ** 2 - 1.0)
+        self.assertEqual(audit["vif"], {
+            "sleep_duration": round(expected, 3),
+            "steps": round(expected, 3),
+        })
+        missing = healthspan_dependence_audit({
+            "sleep_duration": x[:20] + [None] * 20,
+            "steps": [None] * 20 + x[20:],
+        })
+        self.assertEqual(missing["complete_case_days"], 0)
+        self.assertIsNone(missing["effective_independent_contributors"])
+        self.assertIsNone(missing["naive_additive_variance_inflation_ratio"])
+        self.assertEqual(missing["vif"], {})
+
 
 class TestR26Shadow(unittest.TestCase):
     def test_parabolic_refinement_beats_integer_lag(self) -> None:
