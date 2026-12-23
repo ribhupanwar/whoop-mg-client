@@ -195,7 +195,7 @@ enum MetricTimeline {
                 vo2 = Stats.mean(runningVO2Values)
             } else {
                 vo2 = day?.state == "sleep" ? maxHR.flatMap { maximum in
-                    day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
+                    day.flatMap(DailyMetricPresentation.qualifiedRHR).flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
                 } : nil
             }
             return MetricDay(date: date, key: key, recorded: day, recovery: recovery,

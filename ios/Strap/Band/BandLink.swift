@@ -11145,7 +11145,7 @@ extension BandLink: CBPeripheralDelegate {
             case .success(let rows):
                 let pairs = rows.compactMap { row -> (unix: Int, bpm: Int)? in
                     let bpm = Int(row.heartRate)
-                    guard (40...230).contains(bpm) else { return nil }
+                    guard row.wearing, (40...230).contains(bpm) else { return nil }
                     return (unix: row.unix, bpm: bpm)
                 }
                 completion(pairs)

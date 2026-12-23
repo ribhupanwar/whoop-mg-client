@@ -72,6 +72,7 @@ final class AppStore: ObservableObject {
     }
     private var fitnessCancellable: AnyCancellable?
     private var runningVO2Cancellable: AnyCancellable?
+    private var runningVO2Expiry: DispatchWorkItem?
     private var evaluatingRunningVO2RunIDs: Set<UUID> = []
     @Published private(set) var fitnessSnapshot: FitnessAgeSnapshot?
     @Published private(set) var runningVO2Trend: RunningVO2TrendSnapshot?
@@ -159,6 +160,7 @@ final class AppStore: ObservableObject {
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.band.refreshRecordedTodaySteps()
+                self.refreshRunningVO2(runs: GPSRunRecorder.shared.savedRuns)
                 self.syncSleepLifecycle(self.band.summary)
                 self.scheduleDailyMetricPublication()
             }
@@ -239,8 +241,8 @@ final class AppStore: ObservableObject {
             }
         runningVO2Cancellable = Publishers.CombineLatest3(GPSRunRecorder.shared.$savedRuns, band.$days, $settings)
             .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
-            .sink { [weak self] runs, _, _ in
-                self?.refreshRunningVO2(runs: runs)
+            .sink { [weak self] _, _, _ in
+                self?.refreshRunningVO2(runs: GPSRunRecorder.shared.savedRuns)
             }
         if settings.healthKitEnabled {
             Task { [weak self] in
@@ -1075,8 +1077,15 @@ final class AppStore: ObservableObject {
     /// Use a dated night-associated resting measurement for fitness trends.
     /// A transient quiet daytime window is not an overnight resting HR.
     private var latestOvernightRestingHR: Double? {
-        band.days.lazy.filter { $0.state == "sleep" && $0.restingHR != nil }
-            .max { $0.dateKey < $1.dateKey }?.restingHR
+        overnightRestingHR(asOf: Date())
+    }
+
+    private func overnightRestingHR(asOf date: Date) -> Double? {
+        let key = JournalStore.dayKey(for: date)
+        return band.days.lazy.filter {
+            $0.dateKey <= key && DailyMetricPresentation.qualifiedRHR($0) != nil &&
+                ($0.sleepEndUnix.map { Double($0) <= date.timeIntervalSince1970 } ?? ($0.dateKey <= key))
+        }.max { $0.dateKey < $1.dateKey }?.restingHR
     }
 
     /// Provenance caption for the active VO₂max estimate.
@@ -1088,12 +1097,13 @@ final class AppStore: ObservableObject {
         }
         return settings.maxHROverride == nil
             ? "Uth 2004 · age-predicted max HR"
-            : "Uth 2004 · your measured max HR"
+            : "Uth 2004 · configured max HR"
     }
 
     private func refreshRunningVO2(runs: [GPSRunRecord]) {
         let nowUnix = Int(Date().timeIntervalSince1970)
-        let persisted = runs.compactMap(\.vo2Observation).sorted { $0.unix > $1.unix }
+        let persisted = RunningVO2Evaluator.qualifiedObservations(from: runs, nowUnix: nowUnix)
+            .sorted { $0.unix == $1.unix ? $0.runID.uuidString < $1.runID.uuidString : $0.unix > $1.unix }
         if qualifiedRunningVO2Observations != persisted {
             qualifiedRunningVO2Observations = persisted
         }
@@ -1102,24 +1112,40 @@ final class AppStore: ObservableObject {
             runningVO2Trend = trend
         }
 
-        guard let maxHR = settings.profileMaxHeartRate(),
-              let restingHR = settings.restingHROverride ?? latestOvernightRestingHR else {
-            return
+        let cutoff = nowUnix - 30 * 86_400
+        runningVO2Expiry?.cancel()
+        if let oldest = persisted.last(where: { $0.unix >= cutoff }) {
+            let expiry = DispatchWorkItem { [weak self] in
+                self?.refreshRunningVO2(runs: GPSRunRecorder.shared.savedRuns)
+            }
+            runningVO2Expiry = expiry
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(oldest.unix - cutoff + 1), execute: expiry)
         }
-        let cutoff = Date(timeIntervalSince1970: TimeInterval(nowUnix - 30 * 86_400))
-        for run in runs where run.vo2Observation == nil && run.endedAt >= cutoff {
-            guard !evaluatingRunningVO2RunIDs.contains(run.id) else { continue }
-            evaluatingRunningVO2RunIDs.insert(run.id)
+
+        let published = Set(persisted.map(\.runID))
+        for run in runs where !published.contains(run.id) {
+            guard run.endedAt.timeIntervalSince1970 >= Double(cutoff),
+                  run.endedAt.timeIntervalSince1970 <= Double(nowUnix),
+                  run.startedAt.timeIntervalSince1970 > 0, run.startedAt < run.endedAt,
+                  let maxHR = settings.profileMaxHeartRate(on: run.startedAt),
+                  let restingHR = settings.restingHROverride ?? overnightRestingHR(asOf: run.startedAt),
+                  maxHR.isFinite, restingHR.isFinite,
+                  Double(run.movingSeconds) / run.endedAt.timeIntervalSince(run.startedAt) >= RunningVO2Evaluator.minMovingFraction,
+                  evaluatingRunningVO2RunIDs.insert(run.id).inserted else { continue }
             let startUnix = Int(run.startedAt.timeIntervalSince1970.rounded(.down))
             let endUnix = Int(run.endedAt.timeIntervalSince1970.rounded(.up))
             band.readHeartRateSamples(from: startUnix, through: endUnix) { [weak self] bandHR in
                 guard let self else { return }
                 self.evaluatingRunningVO2RunIDs.remove(run.id)
+                let current = GPSRunRecorder.shared.savedRuns
+                guard current.first(where: { $0.id == run.id }) == run,
+                      self.settings.profileMaxHeartRate(on: run.startedAt) == maxHR,
+                      (self.settings.restingHROverride ?? self.overnightRestingHR(asOf: run.startedAt)) == restingHR else {
+                    self.refreshRunningVO2(runs: current)
+                    return
+                }
                 let evaluation = RunningVO2Evaluator.evaluate(
-                    run: run,
-                    bandHeartRates: bandHR,
-                    restingHR: restingHR,
-                    maxHR: maxHR
+                    run: run, bandHeartRates: bandHR, restingHR: restingHR, maxHR: maxHR
                 )
                 guard let obs = evaluation.observation else { return }
                 var updated = run
