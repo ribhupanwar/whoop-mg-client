@@ -284,6 +284,15 @@ final class StravaDirectIntegrationTests: XCTestCase {
         XCTAssertTrue(probe.read(\.sawDeauth))
         let clearedCreds = await MainActor.run { manager.credentials }
         XCTAssertNil(clearedCreds)
+
+        // Credential description & error sanitization must never leak secrets/tokens
+        XCTAssertFalse(directCreds.description.contains("owner_personal_secret"))
+        XCTAssertFalse(directCreds.description.contains("tok_1"))
+        XCTAssertFalse(directCreds.description.contains("ref_1"))
+        XCTAssertTrue(directCreds.description.contains("[REDACTED]"))
+        let redacted = WatchStravaCredentials.redact("bad token tok_1 secret owner_personal_secret", secrets: ["tok_1", "owner_personal_secret"])
+        XCTAssertFalse(redacted.contains("tok_1"))
+        XCTAssertFalse(redacted.contains("owner_personal_secret"))
     }
 
     // MARK: - 2. Multi-Sport FIT & TCX Encoding, Indoor Support, Hybrid/Strength & Anti-Fabrication

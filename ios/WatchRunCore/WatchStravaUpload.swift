@@ -126,6 +126,23 @@ struct WatchStravaCredentials: Codable, Equatable {
     func needsRefresh(now: Date = Date()) -> Bool {
         canRefresh && now.timeIntervalSince1970 >= expiresAtUnix - 300
     }
+
+    static func redact(_ message: String, secrets: [String?]) -> String {
+        var out = String(message.prefix(240))
+        for secret in secrets {
+            guard let s = secret?.trimmingCharacters(in: .whitespacesAndNewlines), s.count >= 4 else { continue }
+            out = out.replacingOccurrences(of: s, with: "[REDACTED]")
+        }
+        return out
+    }
+}
+
+extension WatchStravaCredentials: CustomStringConvertible, CustomDebugStringConvertible {
+    var description: String {
+        "WatchStravaCredentials(clientId: \(clientId), athleteID: \(athleteID.map(String.init) ?? "nil"), broker: \(usesCustomTokenBroker), secret: \(clientSecret.isEmpty ? "none" : "[REDACTED]"), accessToken: \(accessToken.isEmpty ? "empty" : "[REDACTED]"), refreshToken: \(refreshToken.isEmpty ? "empty" : "[REDACTED]"))"
+    }
+
+    var debugDescription: String { description }
 }
 
 enum WatchStravaKeychain {

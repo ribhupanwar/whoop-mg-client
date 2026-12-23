@@ -164,8 +164,12 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             throw StravaOAuthError.tokenExchangeFailed(-1, "Invalid network response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw StravaOAuthError.tokenExchangeFailed(http.statusCode, msg)
+            let raw = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            let sanitized = WatchStravaCredentials.redact(
+                raw,
+                secrets: [clientSecret, codeVerifier, auth.code]
+            )
+            throw StravaOAuthError.tokenExchangeFailed(http.statusCode, sanitized)
         }
         struct ExchangeResp: Decodable {
             struct Athlete: Decodable {
@@ -322,7 +326,10 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         }
         let sortedSamples = samplesByUnix.values.sorted { $0.unix < $1.unix }
         let summaryHR = session.metrics.averageHeartRate.flatMap {
-            $0.isFinite && (30...240).contains(Int($0.rounded())) ? Int($0.rounded()) : nil
+            (30...240).contains($0) ? $0 : nil
+        }
+        let summaryMaxHR = session.metrics.maximumHeartRate.flatMap {
+            (30...240).contains($0) ? $0 : nil
         }
 
         // Split workout into active lap segments around recorded pauses when available.
@@ -364,13 +371,13 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             endedAtUnix: endU,
             movingSeconds: session.metrics.elapsedSeconds,
             distanceMeters: max(0, session.metrics.distanceMeters),
-            totalCalories: session.metrics.activeCalories > 0 ? session.metrics.activeCalories : nil,
+            totalCalories: session.metrics.calories.flatMap { $0 > 0 ? Double($0) : nil },
             isIndoor: isIndoor,
             savedToHealthKit: savedToHealthKit,
             samples: sortedSamples,
             segments: lapSegments,
             summaryAvgHeartRateBPM: summaryHR,
-            summaryMaxHeartRateBPM: nil,
+            summaryMaxHeartRateBPM: summaryMaxHR,
             summaryHeartRateSampleCount: session.exportHeartRate?.count ?? sortedSamples.filter { $0.heartRateBPM != nil }.count
         )
     }
