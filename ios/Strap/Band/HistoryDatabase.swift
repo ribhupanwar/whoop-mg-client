@@ -26,6 +26,10 @@ final class HistoryDatabase {
     enum IdleMaintenanceOutcome: Equatable {
         case skippedSyncActive
         case skippedBelowThreshold(StorageMetrics)
+        case skippedReadOnly(StorageMetrics)
+        case walCheckpointBusy(StorageMetrics)
+        case walCheckpointUnavailable(StorageMetrics)
+        case walCheckpointPartial(before: StorageMetrics, logFrames: Int32, checkpointedFrames: Int32)
         case completed(
             before: StorageMetrics,
             walLogFrames: Int32,
@@ -845,8 +849,8 @@ final class HistoryDatabase {
         )
     }
 
-    /// Safe idle/charging maintenance. Never runs during active sync, never deletes
-    /// raw physiological records, and avoids blocking full VACUUM rewrites.
+    /// Call only from the serialized archive writer while sync is idle. Passive
+    /// checkpointing never deletes raw records or guarantees file-size savings.
     func performIdleMaintenance(
         isSyncActive: Bool,
         isCharging: Bool,
@@ -864,11 +868,23 @@ final class HistoryDatabase {
         guard shouldCheckpoint || shouldVacuum else {
             return .skippedBelowThreshold(before)
         }
+        guard let db else { return .walCheckpointUnavailable(before) }
+        guard sqlite3_db_readonly(db, "main") == 0 else { return .skippedReadOnly(before) }
         var logFrames: Int32 = 0
         var checkpointedFrames: Int32 = 0
-        if shouldCheckpoint, let db {
-            let rc = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointedFrames)
-            guard rc == SQLITE_OK || rc == SQLITE_BUSY else { throw failure() }
+        if shouldCheckpoint {
+            // Explicitly name main; SQLite leaves the counts undefined for nil.
+            let rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointedFrames)
+            if rc == SQLITE_BUSY { return .walCheckpointBusy(before) }
+            guard rc == SQLITE_OK else { throw failure() }
+            guard checkpointedFrames >= 0, logFrames >= checkpointedFrames else {
+                return .walCheckpointUnavailable(before)
+            }
+            if checkpointedFrames < logFrames {
+                return .walCheckpointPartial(
+                    before: before, logFrames: logFrames, checkpointedFrames: checkpointedFrames
+                )
+            }
         }
         if shouldVacuum {
             try execute("PRAGMA incremental_vacuum(\(incrementalVacuumMaxPages))")

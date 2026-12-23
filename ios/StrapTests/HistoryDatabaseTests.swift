@@ -120,6 +120,57 @@ final class HistoryDatabaseTests: XCTestCase {
         XCTAssertEqual(try db.samples(from: 2000, through: 2001).count, 2)
     }
 
+    func testIdleMaintenanceReportsPartialCheckpointWhileReaderPinsWAL() throws {
+        let db = try HistoryDatabase(url: url)
+        XCTAssertEqual(try db.commit([historySample(2000)]), 1)
+
+        var reader: OpaquePointer?
+        let openResult = sqlite3_open_v2(url.path, &reader, SQLITE_OPEN_READONLY, nil)
+        defer { sqlite3_close(reader) }
+        guard openResult == SQLITE_OK, let reader else {
+            return XCTFail("Could not open a separate archive reader")
+        }
+        // BEGIN alone is deferred; the SELECT pins the pre-write WAL snapshot.
+        guard sqlite3_exec(reader, "BEGIN; SELECT COUNT(*) FROM history_sample", nil, nil, nil) == SQLITE_OK else {
+            return XCTFail("Could not pin the reader snapshot")
+        }
+        defer { _ = sqlite3_exec(reader, "ROLLBACK", nil, nil, nil) }
+        XCTAssertEqual(try db.commit([historySample(2001)]), 1)
+
+        if case .walCheckpointPartial(_, let logFrames, let checkpointedFrames) =
+            try db.performIdleMaintenance(isSyncActive: false, isCharging: false, walCheckpointThresholdBytes: 0) {
+            XCTAssertGreaterThan(logFrames, checkpointedFrames)
+            XCTAssertGreaterThanOrEqual(checkpointedFrames, 0)
+        } else {
+            XCTFail("Expected a partial checkpoint for the pinned reader")
+        }
+        XCTAssertEqual(sqlite3_exec(reader, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+
+        if case .completed(_, let logFrames, let checkpointedFrames, let vacuumed) =
+            try db.performIdleMaintenance(isSyncActive: false, isCharging: false, walCheckpointThresholdBytes: 0) {
+            XCTAssertGreaterThan(logFrames, 0)
+            XCTAssertEqual(checkpointedFrames, logFrames)
+            XCTAssertFalse(vacuumed)
+        } else {
+            XCTFail("Expected a complete checkpoint after releasing the reader")
+        }
+        XCTAssertEqual(try db.samples(from: 2000, through: 2001).count, 2)
+    }
+
+    func testIdleMaintenanceDoesNotWriteThroughReadOnlyArchive() throws {
+        let writer = try HistoryDatabase(url: url)
+        XCTAssertEqual(try writer.commit([historySample(2000)]), 1)
+        let reader = try HistoryDatabase(url: url, readOnly: true)
+
+        if case .skippedReadOnly = try reader.performIdleMaintenance(
+            isSyncActive: false, isCharging: true, walCheckpointThresholdBytes: 0
+        ) {
+            XCTAssertEqual(try writer.samples(from: 2000, through: 2000).count, 1)
+        } else {
+            XCTFail("Expected maintenance to skip the read-only archive")
+        }
+    }
+
     private var directory: URL!
     private var url: URL { directory.appendingPathComponent("history.sqlite") }
     override func setUpWithError() throws {
