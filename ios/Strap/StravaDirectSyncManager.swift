@@ -551,8 +551,10 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     private func enqueueAndFlush(_ workout: StravaCanonicalWorkout, format: StravaUploadFormat) async -> Bool {
         do {
             if let creds = credentials, creds.allowHealthKitOverlapSuppression {
-                if (workout.source == .phoneWorkout && workout.savedToHealthKit)
-                    || (await externalHealthOverlapProvider?(workout) == true) {
+                if workout.source == .phoneWorkout && workout.savedToHealthKit {
+                    return false
+                }
+                if await externalHealthOverlapProvider?(workout) == true {
                     return false
                 }
             }
