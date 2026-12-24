@@ -271,7 +271,8 @@ final class WatchEliteNavigationTests: XCTestCase {
     }
 
     func testStravaIndoorWatchRunCanonicalIdentityAndPhoneReceiptDedup() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let files = StrapWatch.WatchRunFiles(root: dir)
         let queue = WatchStravaUploadQueue(files: files)
