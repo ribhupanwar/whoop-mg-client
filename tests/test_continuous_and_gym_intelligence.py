@@ -16,17 +16,23 @@ from whoop.continuous_activity_intelligence import (
     detect_continuous_workouts,
 )
 from whoop.gym_exercise_intelligence import (
+    BiomechanicalFamily,
     ExerciseFamily,
     ExerciseKind,
     RepEvent,
+    StationaryHandState,
     analyze_gym_session,
+    biomechanical_family,
     build_temporal_rep_window_11ch,
     classify_canonical_shadow_56d,
     classify_exercise_window,
     classify_hierarchical_shadow_65d,
     classify_shadow_70d,
+    classify_stationary_vs_rest,
+    count_low_amplitude_reps,
     count_reps_causal,
     detect_rep_events,
+    embed_biomech_hybrid_79d,
     embed_canonical_hierarchical_62d,
     embed_canonical_hierarchical_78d,
     embed_canonical_temporal_56d,
@@ -36,8 +42,10 @@ from whoop.gym_exercise_intelligence import (
     embed_motion_window_64d,
     embed_motion_window_70d,
     exercise_family,
+    extract_stationary_hand_features,
     fit_canonical_multi_centroid,
     fit_fisher_centered_multi_centroid,
+    score_biomech_hierarchical,
     score_canonical_multi_centroid,
     score_fisher_centered_multi_centroid,
 )
@@ -1299,6 +1307,57 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(len(summary.rests), 1)
         self.assertAlmostEqual(summary.rests[0].start_unix, summary.sets[0].end_unix, places=2)
         self.assertAlmostEqual(summary.rests[0].end_unix, summary.sets[1].start_unix, places=2)
+
+    def test_v8_stationary_hand_low_amp_reps_and_biomech_hierarchy(self):
+        # 1. Stationary dead-still rest must NOT trigger isometric hold without HR elevation
+        rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        f_rest = extract_stationary_hand_features(*rest, sample_rate_hz=50.0)
+        self.assertEqual(classify_stationary_vs_rest(f_rest), StationaryHandState.STATIONARY_REST)
+        self.assertEqual(count_low_amplitude_reps(*rest, sample_rate_hz=50.0), 0)
+
+        # 2. Same still posture WITH elevated HR delta (>=25 bpm) classifies as isometric static hold with 0 invented reps
+        f_iso = extract_stationary_hand_features(*rest, sample_rate_hz=50.0, hr_bpm=108.0, resting_hr_bpm=62.0)
+        self.assertEqual(classify_stationary_vs_rest(f_iso), StationaryHandState.ISOMETRIC_STATIC_HOLD)
+        self.assertEqual(count_low_amplitude_reps(*rest, sample_rate_hz=50.0), 0)
+
+        # 3. Periodic low-amplitude wave (~0.04 g RMS) yields low_amp_periodic and positive rep count
+        low = _synth_gym_wave(12.0, 50.0, 0.5, 0.0, 0.98, 0.10, 0.0, 0.056, 0.0, 6.0)
+        f_low = extract_stationary_hand_features(*low, sample_rate_hz=50.0)
+        self.assertGreaterEqual(f_low.dyn_rms_g, 0.025)
+        self.assertLess(f_low.dyn_rms_g, 0.06)
+        self.assertEqual(classify_stationary_vs_rest(f_low), StationaryHandState.LOW_AMP_PERIODIC)
+        low_reps = count_low_amplitude_reps(*low, sample_rate_hz=50.0)
+        self.assertGreaterEqual(low_reps, 4)
+        self.assertLessEqual(low_reps, 7)
+
+        # 4. High-amplitude dynamic cardio (>0.06 g) must return 0 from low-amplitude rep counter
+        dyn = _synth_gym_wave(10.0, 50.0, 1.0, 0.0, 0.9, 0.2, 0.3, 0.5, 0.3, 90.0)
+        self.assertEqual(classify_stationary_vs_rest(extract_stationary_hand_features(*dyn, sample_rate_hz=50.0)), StationaryHandState.DYNAMIC_EXERCISE)
+        self.assertEqual(count_low_amplitude_reps(*dyn, sample_rate_hz=50.0), 0)
+
+        # 5. Biomechanical family taxonomy separates chest vs shoulder press and curl vs row
+        self.assertEqual(biomechanical_family(ExerciseKind.BENCH_PRESS), BiomechanicalFamily.HORIZONTAL_PUSH)
+        self.assertEqual(biomechanical_family(ExerciseKind.CHEST_PRESS), BiomechanicalFamily.HORIZONTAL_PUSH)
+        self.assertEqual(biomechanical_family(ExerciseKind.SHOULDER_PRESS), BiomechanicalFamily.VERTICAL_PUSH)
+        self.assertEqual(biomechanical_family(ExerciseKind.BICEP_CURL), BiomechanicalFamily.ELBOW_FLEXION_EXTENSION)
+        self.assertEqual(biomechanical_family(ExerciseKind.DUMBBELL_ROW), BiomechanicalFamily.HORIZONTAL_PULL)
+        self.assertEqual(biomechanical_family(ExerciseKind.PULL_UP), BiomechanicalFamily.VERTICAL_PULL)
+
+        # 6. 79-D embedding dimension and hierarchical family fallback when exact margin is tied
+        e79 = embed_biomech_hybrid_79d(*low, sample_rate_hz=50.0)
+        self.assertEqual(len(e79), 79)
+        fam_map = {"bench_press": "horizontal_push", "chest_press": "horizontal_push"}
+        mu = [0.0] * 4
+        sd = [1.0] * 4
+        fw = [1.0] * 4
+        wg = [0.0] * 4
+        centroids = {"bench_press": [[1.0, 0.0, 0.0, 0.0]], "chest_press": [[1.0, 0.0, 0.0, 0.0]]}
+        fam, exact, fam_sim, _ = score_biomech_hierarchical(
+            [1.0, 0.0, 0.0, 0.0], mu, sd, fw, wg, centroids, fam_map, fam_min_sim=0.5, exact_min_margin=0.05
+        )
+        self.assertEqual(fam, "horizontal_push")
+        self.assertIsNone(exact)
+        self.assertAlmostEqual(fam_sim, 1.0, places=6)
 
 
 if __name__ == "__main__":

@@ -2198,3 +2198,402 @@ def query_shadow_gym_sets(
     out = [_decode_shadow_set_payload(r[0]) for r in rows]
     out.reverse()
     return out
+
+
+# ---------------------------------------------------------------------------
+# Lab V8 — Stationary-Hand Features & Independent Biomechanical Hierarchy
+# (Additive shadow-ready API; existing production classifiers unchanged.)
+# ---------------------------------------------------------------------------
+
+
+class BiomechanicalFamily(str, Enum):
+    HORIZONTAL_PUSH = "horizontal_push"
+    VERTICAL_PUSH = "vertical_push"
+    HORIZONTAL_PULL = "horizontal_pull"
+    VERTICAL_PULL = "vertical_pull"
+    ELBOW_FLEXION_EXTENSION = "elbow_flexion_extension"
+    SHOULDER_ISOLATION = "shoulder_isolation"
+    LOWER_BODY_COMPOUND = "lower_body_compound"
+    ISOMETRIC_STATIC = "isometric_static"
+    STATIONARY_REST = "stationary_rest"
+    UNKNOWN = "unknown"
+
+
+_BIOMECH_FAMILY_MAP: dict[ExerciseKind, BiomechanicalFamily] = {
+    ExerciseKind.BENCH_PRESS: BiomechanicalFamily.HORIZONTAL_PUSH,
+    ExerciseKind.CHEST_PRESS: BiomechanicalFamily.HORIZONTAL_PUSH,
+    ExerciseKind.PUSH_UP: BiomechanicalFamily.HORIZONTAL_PUSH,
+    ExerciseKind.SHOULDER_PRESS: BiomechanicalFamily.VERTICAL_PUSH,
+    ExerciseKind.DUMBBELL_ROW: BiomechanicalFamily.HORIZONTAL_PULL,
+    ExerciseKind.PULL_UP: BiomechanicalFamily.VERTICAL_PULL,
+    ExerciseKind.BICEP_CURL: BiomechanicalFamily.ELBOW_FLEXION_EXTENSION,
+    ExerciseKind.TRICEP_EXTENSION: BiomechanicalFamily.ELBOW_FLEXION_EXTENSION,
+    ExerciseKind.LATERAL_RAISE: BiomechanicalFamily.SHOULDER_ISOLATION,
+    ExerciseKind.SQUAT: BiomechanicalFamily.LOWER_BODY_COMPOUND,
+    ExerciseKind.DEADLIFT: BiomechanicalFamily.LOWER_BODY_COMPOUND,
+    ExerciseKind.LUNGE: BiomechanicalFamily.LOWER_BODY_COMPOUND,
+    ExerciseKind.UNKNOWN: BiomechanicalFamily.UNKNOWN,
+}
+
+
+def biomechanical_family(kind: ExerciseKind) -> BiomechanicalFamily:
+    return _BIOMECH_FAMILY_MAP.get(kind, BiomechanicalFamily.UNKNOWN)
+
+
+class StationaryHandState(str, Enum):
+    DYNAMIC_EXERCISE = "dynamic_exercise"
+    LOW_AMP_PERIODIC = "low_amp_periodic"
+    ISOMETRIC_STATIC_HOLD = "isometric_static_hold"
+    STATIONARY_REST = "stationary_rest"
+
+
+@dataclass(frozen=True)
+class StationaryHandFeatures:
+    dyn_rms_g: float
+    p95_dyn_g: float
+    jerk_rms_g_per_s: float
+    tilt_std: float
+    pca_linearity_1d: float
+    gyro_rms_dps: float
+    gyro_dispersion_ratio: float
+    micro_tremor_ratio: float
+    low_amp_acf_peak: float
+    low_amp_period_s: float
+    low_amp_snr: float
+    par_perp_diff: float
+    u1_grav_align: float
+    rot_lin_ratio: float
+    hr_delta_bpm: float | None
+    has_gyro: bool
+
+    def as_vector(self) -> list[float]:
+        return [
+            self.dyn_rms_g,
+            self.p95_dyn_g,
+            self.jerk_rms_g_per_s,
+            self.tilt_std,
+            self.pca_linearity_1d,
+            self.gyro_rms_dps / 140.0,
+            min(6.0, self.gyro_dispersion_ratio),
+            min(4.0, self.micro_tremor_ratio),
+            self.low_amp_acf_peak,
+            self.low_amp_period_s / 4.5,
+            min(8.0, self.low_amp_snr),
+            self.par_perp_diff,
+            self.u1_grav_align,
+            min(4.0, self.rot_lin_ratio),
+        ]
+
+
+def _goertzel_band_power(sig: Sequence[float], hz: float, f_lo: float, f_hi: float) -> float:
+    n = len(sig)
+    if n < 12 or f_hi >= 0.48 * hz or f_hi <= f_lo:
+        return 0.0
+    m = statistics.fmean(sig)
+    c = [v - m for v in sig]
+    power = 0.0
+    for k in range(4):
+        f = f_lo + (f_hi - f_lo) * (k / 3.0)
+        w = 2.0 * math.pi * f / hz
+        coeff = 2.0 * math.cos(w)
+        s1 = 0.0
+        s2 = 0.0
+        for x in c:
+            s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+        power += s1 * s1 + s2 * s2 - coeff * s1 * s2
+    return max(0.0, power / (4.0 * max(1, n)))
+
+
+def extract_stationary_hand_features(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+    hr_bpm: float | None = None,
+    resting_hr_bpm: float | None = None,
+) -> StationaryHandFeatures:
+    """Extract 14-D stationary-hand, machine-linearity, micro-tremor, and biomechanical orientation features."""
+    hr_delta = (hr_bpm - resting_hr_bpm) if (hr_bpm is not None and resting_hr_bpm is not None) else None
+    n = min(len(ax), len(ay), len(az))
+    if n < 12 or sample_rate_hz <= 0.0:
+        return StationaryHandFeatures(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, hr_delta, False
+        )
+
+    mx = statistics.fmean(ax[:n])
+    my = statistics.fmean(ay[:n])
+    mz = statistics.fmean(az[:n])
+    gm = max(1e-6, math.sqrt(mx * mx + my * my + mz * mz))
+    eg = (mx / gm, my / gm, mz / gm)
+
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+
+    mags = sorted(math.sqrt(dx[i] ** 2 + dy[i] ** 2 + dz[i] ** 2) for i in range(n))
+    dyn_rms = math.sqrt(statistics.fmean(v * v for v in mags))
+    p95_dyn = mags[min(n - 1, int(0.95 * n))]
+
+    jerk_sq = [
+        (dx[i] - dx[i - 1]) ** 2 + (dy[i] - dy[i - 1]) ** 2 + (dz[i] - dz[i - 1]) ** 2
+        for i in range(1, n)
+    ]
+    jerk_rms = math.sqrt(statistics.fmean(jerk_sq)) * sample_rate_hz
+    dmags = [math.sqrt(v) for v in jerk_sq]
+    noise_floor = max(1e-4, statistics.median(dmags) / 0.6745)
+    low_amp_snr = min(20.0, dyn_rms / noise_floor)
+
+    w_box = max(4, int(round(1.0 * sample_rate_hz)))
+    ps_x, ps_y, ps_z = [0.0] * (n + 1), [0.0] * (n + 1), [0.0] * (n + 1)
+    for i in range(n):
+        ps_x[i + 1] = ps_x[i] + ax[i]
+        ps_y[i + 1] = ps_y[i] + ay[i]
+        ps_z[i + 1] = ps_z[i] + az[i]
+    bx = [(ps_x[i + 1] - ps_x[max(0, i + 1 - w_box)]) / min(w_box, i + 1) for i in range(n)]
+    by = [(ps_y[i + 1] - ps_y[max(0, i + 1 - w_box)]) / min(w_box, i + 1) for i in range(n)]
+    bz = [(ps_z[i + 1] - ps_z[max(0, i + 1 - w_box)]) / min(w_box, i + 1) for i in range(n)]
+    unit_b: list[tuple[float, float, float]] = []
+    for i in range(n):
+        bm = max(1e-6, math.sqrt(bx[i] ** 2 + by[i] ** 2 + bz[i] ** 2))
+        unit_b.append((bx[i] / bm, by[i] / bm, bz[i] / bm))
+    mbx = statistics.fmean(u[0] for u in unit_b)
+    mby = statistics.fmean(u[1] for u in unit_b)
+    mbz = statistics.fmean(u[2] for u in unit_b)
+    tilt_std = math.sqrt(
+        statistics.fmean((u[0] - mbx) ** 2 + (u[1] - mby) ** 2 + (u[2] - mbz) ** 2 for u in unit_b)
+    )
+
+    cxx = statistics.fmean(v * v for v in dx)
+    cyy = statistics.fmean(v * v for v in dy)
+    czz = statistics.fmean(v * v for v in dz)
+    cxy = statistics.fmean(dx[i] * dy[i] for i in range(n))
+    cxz = statistics.fmean(dx[i] * dz[i] for i in range(n))
+    cyz = statistics.fmean(dy[i] * dz[i] for i in range(n))
+    tr_a = max(1e-9, cxx + cyy + czz)
+    ux, uy, uz = 1.0, 0.5, 0.25
+    for _ in range(18):
+        nx = cxx * ux + cxy * uy + cxz * uz
+        ny = cxy * ux + cyy * uy + cyz * uz
+        nz = cxz * ux + cyz * uy + czz * uz
+        nm = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nm <= 1e-12:
+            break
+        ux, uy, uz = nx / nm, ny / nm, nz / nm
+    lam1 = max(
+        0.0,
+        ux * (cxx * ux + cxy * uy + cxz * uz)
+        + uy * (cxy * ux + cyy * uy + cyz * uz)
+        + uz * (cxz * ux + cyz * uy + czz * uz),
+    )
+    pca_lin = min(1.0, lam1 / tr_a)
+    u1_grav = abs(ux * eg[0] + uy * eg[1] + uz * eg[2])
+
+    par_sq = statistics.fmean((dx[i] * eg[0] + dy[i] * eg[1] + dz[i] * eg[2]) ** 2 for i in range(n))
+    par_frac = par_sq / tr_a
+    perp_frac = max(0.0, 1.0 - par_frac)
+    par_perp_diff = par_frac - perp_frac
+
+    amag_raw = [math.sqrt(ax[i] ** 2 + ay[i] ** 2 + az[i] ** 2) for i in range(n)]
+    p_hi = _goertzel_band_power(amag_raw, sample_rate_hz, 3.0, min(8.0, 0.45 * sample_rate_hz))
+    p_lo = _goertzel_band_power(amag_raw, sample_rate_hz, 0.2, 1.5)
+    tremor_ratio = (p_hi / p_lo) if p_lo > 1e-9 else 0.0
+
+    u1_sig = [dx[i] * ux + dy[i] * uy + dz[i] * uz for i in range(n)]
+    step = max(1, int(round(sample_rate_hz / 10.0)))
+    s10 = u1_sig[::step]
+    best_acf = 0.0
+    best_per = 0.0
+    if len(s10) >= 30:
+        m10 = statistics.fmean(s10)
+        c10 = [v - m10 for v in s10]
+        e10 = sum(v * v for v in c10)
+        if e10 > 1e-9:
+            max_lag = min(45, len(c10) // 2)
+            for lag in range(7, max_lag + 1):
+                r = sum(c10[i] * c10[i - lag] for i in range(lag, len(c10))) / e10
+                if r > best_acf:
+                    best_acf = r
+                    best_per = lag / 10.0
+
+    has_gyro = bool(gx_dps and gy_dps and gz_dps and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n)
+    gyro_rms = 0.0
+    gyro_disp = 0.0
+    if has_gyro:
+        assert gx_dps is not None and gy_dps is not None and gz_dps is not None
+        gmags = sorted(math.sqrt(gx_dps[i] ** 2 + gy_dps[i] ** 2 + gz_dps[i] ** 2) for i in range(n))
+        gyro_rms = math.sqrt(statistics.fmean(v * v for v in gmags))
+        p10 = gmags[int(0.10 * n)]
+        p50 = gmags[n // 2]
+        p90 = gmags[min(n - 1, int(0.90 * n))]
+        gyro_disp = (p90 - p10) / max(1.0, p50)
+    rot_lin = (gyro_rms / max(0.05, dyn_rms * 140.0)) if has_gyro else 0.0
+
+    return StationaryHandFeatures(
+        dyn_rms_g=dyn_rms,
+        p95_dyn_g=p95_dyn,
+        jerk_rms_g_per_s=jerk_rms,
+        tilt_std=tilt_std,
+        pca_linearity_1d=pca_lin,
+        gyro_rms_dps=gyro_rms,
+        gyro_dispersion_ratio=gyro_disp,
+        micro_tremor_ratio=tremor_ratio,
+        low_amp_acf_peak=max(0.0, best_acf),
+        low_amp_period_s=best_per,
+        low_amp_snr=low_amp_snr,
+        par_perp_diff=par_perp_diff,
+        u1_grav_align=u1_grav,
+        rot_lin_ratio=rot_lin,
+        hr_delta_bpm=hr_delta,
+        has_gyro=has_gyro,
+    )
+
+
+def classify_stationary_vs_rest(features: StationaryHandFeatures) -> StationaryHandState:
+    """Separate dynamic exercise, low-amplitude periodic reps, HR-supported isometric hold, and rest.
+
+    Lab V8 validation on DSADS (64 rest windows) and MHEALTH (90 rest windows) showed raw white-noise
+    3-8 Hz / 0.2-1.5 Hz tremor ratio stays elevated during dead-still rest (median 1.11-2.14), so
+    isometric hold requires elevated HR delta (>=25 bpm) rather than tremor ratio alone.
+    """
+    if features.dyn_rms_g >= 0.06:
+        return StationaryHandState.DYNAMIC_EXERCISE
+    if features.dyn_rms_g >= 0.025 and features.low_amp_acf_peak >= 0.50 and features.low_amp_snr >= 2.2:
+        return StationaryHandState.LOW_AMP_PERIODIC
+    if features.tilt_std < 0.08 and features.hr_delta_bpm is not None and features.hr_delta_bpm >= 25.0:
+        return StationaryHandState.ISOMETRIC_STATIC_HOLD
+    return StationaryHandState.STATIONARY_REST
+
+
+def count_low_amplitude_reps(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> int:
+    """Count periodic low-amplitude reps strictly within [0.025g, 0.06g); returns 0 otherwise."""
+    f = extract_stationary_hand_features(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    if f.dyn_rms_g < 0.025 or f.dyn_rms_g >= 0.06 or f.low_amp_acf_peak < 0.50 or f.low_amp_snr < 2.2:
+        return 0
+    n = min(len(ax), len(ay), len(az))
+    mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
+    dx = [ax[i] - mx for i in range(n)]
+    dy = [ay[i] - my for i in range(n)]
+    dz = [az[i] - mz for i in range(n)]
+    vars_ = [statistics.fmean(v * v for v in arr) for arr in (dx, dy, dz)]
+    sig = (dx, dy, dz)[vars_.index(max(vars_))]
+    win = max(3, int(round(0.28 * sample_rate_hz)))
+    ps = [0.0] * (n + 1)
+    for i, v in enumerate(sig):
+        ps[i + 1] = ps[i] + v
+    sm = [(ps[i + 1] - ps[max(0, i + 1 - win)]) / min(win, i + 1) for i in range(n)]
+    srt = sorted(sm)
+    span = srt[min(n - 1, int(0.95 * n))] - srt[int(0.05 * n)]
+    if span < 0.035:
+        return 0
+    min_gap = max(
+        int(round(0.70 * sample_rate_hz)),
+        int(round(0.60 * max(0.7, f.low_amp_period_s) * sample_rate_hz)),
+    )
+    prom = 0.35 * span
+    peaks: list[int] = []
+    cur_min = sm[0]
+    cur_max = sm[0]
+    looking_peak = True
+    last_p = -min_gap
+    for i in range(1, n):
+        v = sm[i]
+        if looking_peak:
+            if v > cur_max:
+                cur_max = v
+            if v < cur_min:
+                cur_min = v
+            if (cur_max - cur_min) >= prom and (cur_max - v) >= 0.45 * prom and (i - last_p) >= min_gap:
+                peaks.append(i)
+                last_p = i
+                looking_peak = False
+                cur_min = v
+        else:
+            if v < cur_min:
+                cur_min = v
+            if v > cur_max:
+                cur_max = v
+            if (v - cur_min) >= 0.45 * prom:
+                looking_peak = True
+                cur_max = v
+    if len(peaks) < 2:
+        return 0
+    ibis = [(peaks[k] - peaks[k - 1]) / sample_rate_hz for k in range(1, len(peaks))]
+    if len(ibis) >= 2:
+        mean_i = statistics.fmean(ibis)
+        cv = math.sqrt(statistics.fmean((x - mean_i) ** 2 for x in ibis)) / max(1e-6, mean_i)
+        if cv > 0.35:
+            return 0
+    return len(peaks)
+
+
+def embed_biomech_hybrid_79d(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    sample_rate_hz: float = 50.0,
+) -> list[float]:
+    """79-D feature vector: hybrid 65-D canonical + 14-D V8 stationary/biomechanical descriptors."""
+    return embed_hybrid_65d(
+        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
+    ) + extract_stationary_hand_features(
+        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
+    ).as_vector()
+
+
+def score_biomech_hierarchical(
+    feats: Sequence[float],
+    mu: Sequence[float],
+    sd: Sequence[float],
+    fw: Sequence[float],
+    wg: Sequence[float],
+    centroids: dict[str, Sequence[Sequence[float]]],
+    family_by_label: dict[str, str],
+    *,
+    fam_min_sim: float = 0.25,
+    exact_min_margin: float = 0.015,
+) -> tuple[str | None, str | None, float, float]:
+    """Score Fisher-centered embeddings hierarchically: returns (family, exact_or_None, fam_sim, exact_sim)."""
+    d = len(mu)
+    if not centroids or len(feats) < d:
+        return None, None, 0.0, 0.0
+    raw = [((feats[i] - mu[i]) / max(1e-6, sd[i])) * fw[i] - wg[i] for i in range(d)]
+    norm = math.sqrt(sum(x * x for x in raw))
+    if norm <= 1e-12:
+        return None, None, 0.0, 0.0
+    e = [x / norm for x in raw]
+    ex_scores = sorted(
+        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    fam_scores: dict[str, float] = {}
+    for cls, sc in ex_scores:
+        fm = family_by_label.get(cls, "unknown")
+        if fm not in fam_scores or sc > fam_scores[fm]:
+            fam_scores[fm] = sc
+    top_fam, fam_sim = sorted(fam_scores.items(), key=lambda kv: kv[1], reverse=True)[0]
+    in_fam = [(cls, sc) for cls, sc in ex_scores if family_by_label.get(cls) == top_fam]
+    best_cls, best_sim = in_fam[0]
+    margin = best_sim - (in_fam[1][1] if len(in_fam) > 1 else 0.0)
+    fam_ok = fam_sim >= fam_min_sim
+    exact_ok = fam_ok and margin >= exact_min_margin
+    return (top_fam if fam_ok else None), (best_cls if exact_ok else None), fam_sim, best_sim

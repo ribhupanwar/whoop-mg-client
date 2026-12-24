@@ -1840,4 +1840,383 @@ enum GymExerciseIntelligence {
         }
         return owned
     }
+
+    // MARK: - Lab V8 Stationary-Hand Features & Independent Biomechanical Hierarchy
+    // Additive shadow-ready API matching whoop/gym_exercise_intelligence.py deterministically.
+
+    enum BiomechanicalFamily: String, Codable, Equatable, CaseIterable {
+        case horizontalPush = "horizontal_push"
+        case verticalPush = "vertical_push"
+        case horizontalPull = "horizontal_pull"
+        case verticalPull = "vertical_pull"
+        case elbowFlexionExtension = "elbow_flexion_extension"
+        case shoulderIsolation = "shoulder_isolation"
+        case lowerBodyCompound = "lower_body_compound"
+        case isometricStatic = "isometric_static"
+        case stationaryRest = "stationary_rest"
+        case unknown
+    }
+
+    static func biomechanicalFamily(for kind: ExerciseKind) -> BiomechanicalFamily {
+        switch kind {
+        case .benchPress, .chestPress, .pushUp: return .horizontalPush
+        case .shoulderPress: return .verticalPush
+        case .dumbbellRow: return .horizontalPull
+        case .pullUp: return .verticalPull
+        case .bicepCurl, .tricepExtension: return .elbowFlexionExtension
+        case .lateralRaise: return .shoulderIsolation
+        case .squat, .deadlift, .lunge: return .lowerBodyCompound
+        case .unknown: return .unknown
+        }
+    }
+
+    enum StationaryHandState: String, Codable, Equatable, CaseIterable {
+        case dynamicExercise = "dynamic_exercise"
+        case lowAmpPeriodic = "low_amp_periodic"
+        case isometricStaticHold = "isometric_static_hold"
+        case stationaryRest = "stationary_rest"
+    }
+
+    struct StationaryHandFeatures: Codable, Equatable {
+        let dynRMSG: Double
+        let p95DynG: Double
+        let jerkRMSGPerS: Double
+        let tiltStd: Double
+        let pcaLinearity1D: Double
+        let gyroRMSDPS: Double
+        let gyroDispersionRatio: Double
+        let microTremorRatio: Double
+        let lowAmpACFPeak: Double
+        let lowAmpPeriodS: Double
+        let lowAmpSNR: Double
+        let parPerpDiff: Double
+        let u1GravAlign: Double
+        let rotLinRatio: Double
+        let hrDeltaBPM: Double?
+        let hasGyro: Bool
+
+        var asVector: [Double] {
+            [
+                dynRMSG,
+                p95DynG,
+                jerkRMSGPerS,
+                tiltStd,
+                pcaLinearity1D,
+                gyroRMSDPS / 140.0,
+                min(6.0, gyroDispersionRatio),
+                min(4.0, microTremorRatio),
+                lowAmpACFPeak,
+                lowAmpPeriodS / 4.5,
+                min(8.0, lowAmpSNR),
+                parPerpDiff,
+                u1GravAlign,
+                min(4.0, rotLinRatio),
+            ]
+        }
+    }
+
+    private static func goertzelBandPower(_ sig: [Double], hz: Double, fLo: Double, fHi: Double) -> Double {
+        let n = sig.count
+        guard n >= 12, fHi < 0.48 * hz, fHi > fLo else { return 0.0 }
+        let m = Stats.mean(sig)
+        var power = 0.0
+        for k in 0..<4 {
+            let f = fLo + (fHi - fLo) * (Double(k) / 3.0)
+            let w = 2.0 * Double.pi * f / hz
+            let coeff = 2.0 * cos(w)
+            var s1 = 0.0
+            var s2 = 0.0
+            for v in sig {
+                let s0 = (v - m) + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            }
+            power += s1 * s1 + s2 * s2 - coeff * s1 * s2
+        }
+        return max(0.0, power / (4.0 * Double(max(1, n))))
+    }
+
+    static func extractStationaryHandFeatures(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0,
+        hrBPM: Double? = nil,
+        restingHRBPM: Double? = nil
+    ) -> StationaryHandFeatures {
+        let hrDelta: Double? = (hrBPM != nil && restingHRBPM != nil) ? (hrBPM! - restingHRBPM!) : nil
+        let n = min(ax.count, min(ay.count, az.count))
+        guard n >= 12, sampleRateHz > 0.0 else {
+            return StationaryHandFeatures(
+                dynRMSG: 0, p95DynG: 0, jerkRMSGPerS: 0, tiltStd: 0, pcaLinearity1D: 0,
+                gyroRMSDPS: 0, gyroDispersionRatio: 0, microTremorRatio: 0,
+                lowAmpACFPeak: 0, lowAmpPeriodS: 0, lowAmpSNR: 0,
+                parPerpDiff: 0, u1GravAlign: 0, rotLinRatio: 0,
+                hrDeltaBPM: hrDelta, hasGyro: false
+            )
+        }
+        let mx = Stats.mean(Array(ax.prefix(n)))
+        let my = Stats.mean(Array(ay.prefix(n)))
+        let mz = Stats.mean(Array(az.prefix(n)))
+        let gm = max(1e-6, (mx * mx + my * my + mz * mz).squareRoot())
+        let eg = (mx / gm, my / gm, mz / gm)
+
+        var dx = [Double](); dx.reserveCapacity(n)
+        var dy = [Double](); dy.reserveCapacity(n)
+        var dz = [Double](); dz.reserveCapacity(n)
+        var mags = [Double](); mags.reserveCapacity(n)
+        for i in 0..<n {
+            let ux = ax[i] - mx, uy = ay[i] - my, uz = az[i] - mz
+            dx.append(ux); dy.append(uy); dz.append(uz)
+            mags.append((ux * ux + uy * uy + uz * uz).squareRoot())
+        }
+        let sortedMags = mags.sorted()
+        let dynRMS = Stats.mean(sortedMags.map { $0 * $0 }).squareRoot()
+        let p95Dyn = sortedMags[min(n - 1, Int(0.95 * Double(n)))]
+
+        var jerkSq = [Double](); jerkSq.reserveCapacity(max(0, n - 1))
+        for i in 1..<n {
+            let jx = dx[i] - dx[i - 1], jy = dy[i] - dy[i - 1], jz = dz[i] - dz[i - 1]
+            jerkSq.append(jx * jx + jy * jy + jz * jz)
+        }
+        let jerkRMS = Stats.mean(jerkSq).squareRoot() * sampleRateHz
+        let noiseFloor = max(1e-4, Stats.median(jerkSq.map { $0.squareRoot() }) / 0.6745)
+        let lowAmpSNR = min(20.0, dynRMS / noiseFloor)
+
+        let wBox = max(4, Int((1.0 * sampleRateHz).rounded()))
+        var psX = [Double](repeating: 0.0, count: n + 1)
+        var psY = [Double](repeating: 0.0, count: n + 1)
+        var psZ = [Double](repeating: 0.0, count: n + 1)
+        for i in 0..<n {
+            psX[i + 1] = psX[i] + ax[i]
+            psY[i + 1] = psY[i] + ay[i]
+            psZ[i + 1] = psZ[i] + az[i]
+        }
+        let bx = trailingWindowMeans(prefix: psX, count: n, width: wBox)
+        let by = trailingWindowMeans(prefix: psY, count: n, width: wBox)
+        let bz = trailingWindowMeans(prefix: psZ, count: n, width: wBox)
+        var ubx = [Double](); ubx.reserveCapacity(n)
+        var uby = [Double](); uby.reserveCapacity(n)
+        var ubz = [Double](); ubz.reserveCapacity(n)
+        for i in 0..<n {
+            let bm = max(1e-6, (bx[i] * bx[i] + by[i] * by[i] + bz[i] * bz[i]).squareRoot())
+            ubx.append(bx[i] / bm); uby.append(by[i] / bm); ubz.append(bz[i] / bm)
+        }
+        let mbx = Stats.mean(ubx), mby = Stats.mean(uby), mbz = Stats.mean(ubz)
+        let tiltStd = Stats.mean((0..<n).map { i in
+            let ex = ubx[i] - mbx, ey = uby[i] - mby, ez = ubz[i] - mbz
+            return ex * ex + ey * ey + ez * ez
+        }).squareRoot()
+
+        let cxx = Stats.mean(dx.map { $0 * $0 })
+        let cyy = Stats.mean(dy.map { $0 * $0 })
+        let czz = Stats.mean(dz.map { $0 * $0 })
+        let cxy = Stats.mean((0..<n).map { dx[$0] * dy[$0] })
+        let cxz = Stats.mean((0..<n).map { dx[$0] * dz[$0] })
+        let cyz = Stats.mean((0..<n).map { dy[$0] * dz[$0] })
+        let trA = max(1e-9, cxx + cyy + czz)
+        var ux = 1.0, uy = 0.5, uz = 0.25
+        for _ in 0..<18 {
+            let nx = cxx * ux + cxy * uy + cxz * uz
+            let ny = cxy * ux + cyy * uy + cyz * uz
+            let nz = cxz * ux + cyz * uy + czz * uz
+            let nm = (nx * nx + ny * ny + nz * nz).squareRoot()
+            if nm <= 1e-12 { break }
+            ux = nx / nm; uy = ny / nm; uz = nz / nm
+        }
+        let lam1 = max(
+            0.0,
+            ux * (cxx * ux + cxy * uy + cxz * uz)
+                + uy * (cxy * ux + cyy * uy + cyz * uz)
+                + uz * (cxz * ux + cyz * uy + czz * uz)
+        )
+        let pcaLin = min(1.0, lam1 / trA)
+        let u1Grav = abs(ux * eg.0 + uy * eg.1 + uz * eg.2)
+
+        let parSq = Stats.mean((0..<n).map { i in
+            let p = dx[i] * eg.0 + dy[i] * eg.1 + dz[i] * eg.2
+            return p * p
+        })
+        let parFrac = parSq / trA
+        let perpFrac = max(0.0, 1.0 - parFrac)
+        let parPerpDiff = parFrac - perpFrac
+
+        let amagRaw = (0..<n).map { (ax[$0] * ax[$0] + ay[$0] * ay[$0] + az[$0] * az[$0]).squareRoot() }
+        let pHi = goertzelBandPower(amagRaw, hz: sampleRateHz, fLo: 3.0, fHi: min(8.0, 0.45 * sampleRateHz))
+        let pLo = goertzelBandPower(amagRaw, hz: sampleRateHz, fLo: 0.2, fHi: 1.5)
+        let tremorRatio = pLo > 1e-9 ? (pHi / pLo) : 0.0
+
+        let u1Sig = (0..<n).map { dx[$0] * ux + dy[$0] * uy + dz[$0] * uz }
+        let step = max(1, Int((sampleRateHz / 10.0).rounded()))
+        var s10 = [Double]()
+        var si = 0
+        while si < n { s10.append(u1Sig[si]); si += step }
+        var bestACF = 0.0
+        var bestPer = 0.0
+        if s10.count >= 30 {
+            let m10 = Stats.mean(s10)
+            let c10 = s10.map { $0 - m10 }
+            let e10 = c10.reduce(0.0) { $0 + $1 * $1 }
+            if e10 > 1e-9 {
+                let maxLag = min(45, c10.count / 2)
+                if maxLag >= 7 {
+                    for lag in 7...maxLag {
+                        var sum = 0.0
+                        for i in lag..<c10.count { sum += c10[i] * c10[i - lag] }
+                        let r = sum / e10
+                        if r > bestACF {
+                            bestACF = r
+                            bestPer = Double(lag) / 10.0
+                        }
+                    }
+                }
+            }
+        }
+
+        let hasGyro: Bool
+        if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+            hasGyro = min(gx.count, min(gy.count, gz.count)) >= n
+        } else {
+            hasGyro = false
+        }
+        var gyroRMS = 0.0
+        var gyroDisp = 0.0
+        if hasGyro, let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
+            let gmags = (0..<n).map { (gx[$0] * gx[$0] + gy[$0] * gy[$0] + gz[$0] * gz[$0]).squareRoot() }.sorted()
+            gyroRMS = Stats.mean(gmags.map { $0 * $0 }).squareRoot()
+            let p10 = gmags[Int(0.10 * Double(n))]
+            let p50 = gmags[n / 2]
+            let p90 = gmags[min(n - 1, Int(0.90 * Double(n)))]
+            gyroDisp = (p90 - p10) / max(1.0, p50)
+        }
+        let rotLin = hasGyro ? (gyroRMS / max(0.05, dynRMS * 140.0)) : 0.0
+
+        return StationaryHandFeatures(
+            dynRMSG: dynRMS, p95DynG: p95Dyn, jerkRMSGPerS: jerkRMS, tiltStd: tiltStd,
+            pcaLinearity1D: pcaLin, gyroRMSDPS: gyroRMS, gyroDispersionRatio: gyroDisp,
+            microTremorRatio: tremorRatio, lowAmpACFPeak: max(0.0, bestACF), lowAmpPeriodS: bestPer,
+            lowAmpSNR: lowAmpSNR, parPerpDiff: parPerpDiff, u1GravAlign: u1Grav, rotLinRatio: rotLin,
+            hrDeltaBPM: hrDelta, hasGyro: hasGyro
+        )
+    }
+
+    static func classifyStationaryVsRest(_ features: StationaryHandFeatures) -> StationaryHandState {
+        if features.dynRMSG >= 0.06 {
+            return .dynamicExercise
+        }
+        if features.dynRMSG >= 0.025 && features.lowAmpACFPeak >= 0.50 && features.lowAmpSNR >= 2.2 {
+            return .lowAmpPeriodic
+        }
+        if features.tiltStd < 0.08, let hrDelta = features.hrDeltaBPM, hrDelta >= 25.0 {
+            return .isometricStaticHold
+        }
+        return .stationaryRest
+    }
+
+    static func countLowAmplitudeReps(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> Int {
+        let f = extractStationaryHandFeatures(
+            ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz
+        )
+        guard f.dynRMSG >= 0.025, f.dynRMSG < 0.06, f.lowAmpACFPeak >= 0.50, f.lowAmpSNR >= 2.2 else {
+            return 0
+        }
+        let n = min(ax.count, min(ay.count, az.count))
+        let mx = Stats.mean(Array(ax.prefix(n))), my = Stats.mean(Array(ay.prefix(n))), mz = Stats.mean(Array(az.prefix(n)))
+        let dx = (0..<n).map { ax[$0] - mx }, dy = (0..<n).map { ay[$0] - my }, dz = (0..<n).map { az[$0] - mz }
+        let vx = Stats.mean(dx.map { $0 * $0 }), vy = Stats.mean(dy.map { $0 * $0 }), vz = Stats.mean(dz.map { $0 * $0 })
+        let sig = (vx >= vy && vx >= vz) ? dx : (vy >= vz ? dy : dz)
+        let win = max(3, Int((0.28 * sampleRateHz).rounded()))
+        var ps = [Double](repeating: 0.0, count: n + 1)
+        for i in 0..<n { ps[i + 1] = ps[i] + sig[i] }
+        let sm = trailingWindowMeans(prefix: ps, count: n, width: win)
+        let srt = sm.sorted()
+        let span = srt[min(n - 1, Int(0.95 * Double(n)))] - srt[Int(0.05 * Double(n))]
+        guard span >= 0.035 else { return 0 }
+        let minGap = max(
+            Int((0.70 * sampleRateHz).rounded()),
+            Int((0.60 * max(0.7, f.lowAmpPeriodS) * sampleRateHz).rounded())
+        )
+        let prom = 0.35 * span
+        var peaks: [Int] = []
+        var curMin = sm[0], curMax = sm[0]
+        var lookingPeak = true
+        var lastP = -minGap
+        for i in 1..<n {
+            let v = sm[i]
+            if lookingPeak {
+                if v > curMax { curMax = v }
+                if v < curMin { curMin = v }
+                if (curMax - curMin) >= prom && (curMax - v) >= 0.45 * prom && (i - lastP) >= minGap {
+                    peaks.append(i)
+                    lastP = i
+                    lookingPeak = false
+                    curMin = v
+                }
+            } else {
+                if v < curMin { curMin = v }
+                if v > curMax { curMax = v }
+                if (v - curMin) >= 0.45 * prom {
+                    lookingPeak = true
+                    curMax = v
+                }
+            }
+        }
+        guard peaks.count >= 2 else { return 0 }
+        let ibis = (1..<peaks.count).map { Double(peaks[$0] - peaks[$0 - 1]) / sampleRateHz }
+        if ibis.count >= 2 {
+            let meanI = Stats.mean(ibis)
+            let cv = Stats.mean(ibis.map { ($0 - meanI) * ($0 - meanI) }).squareRoot() / max(1e-6, meanI)
+            if cv > 0.35 { return 0 }
+        }
+        return peaks.count
+    }
+
+    static func embedBiomechHybrid79D(
+        ax: [Double], ay: [Double], az: [Double],
+        gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
+        sampleRateHz: Double = 50.0
+    ) -> [Double] {
+        embedHybrid65D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
+            + extractStationaryHandFeatures(
+                ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz
+            ).asVector
+    }
+
+    static func scoreBiomechHierarchical(
+        feats: [Double],
+        mu: [Double],
+        sd: [Double],
+        fw: [Double],
+        wg: [Double],
+        centroids: [String: [[Double]]],
+        familyByLabel: [String: String],
+        famMinSim: Double = 0.25,
+        exactMinMargin: Double = 0.015
+    ) -> (family: String?, label: String?, familySim: Double, exactSim: Double) {
+        let d = mu.count
+        guard !centroids.isEmpty, feats.count >= d else { return (nil, nil, 0.0, 0.0) }
+        let raw = (0..<d).map { ((feats[$0] - mu[$0]) / max(1e-6, sd[$0])) * fw[$0] - wg[$0] }
+        let norm = raw.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
+        guard norm > 1e-12 else { return (nil, nil, 0.0, 0.0) }
+        let e = raw.map { $0 / norm }
+        let exScores = centroids.map { cls, cts -> (String, Double) in
+            let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
+            return (cls, s)
+        }.sorted { $0.1 > $1.1 }
+        var famScores: [String: Double] = [:]
+        for (cls, sc) in exScores {
+            let fm = familyByLabel[cls] ?? "unknown"
+            if famScores[fm] == nil || sc > famScores[fm]! { famScores[fm] = sc }
+        }
+        let topFam = famScores.sorted { $0.value > $1.value }[0]
+        let inFam = exScores.filter { familyByLabel[$0.0] == topFam.key }
+        let best = inFam[0]
+        let margin = best.1 - (inFam.count > 1 ? inFam[1].1 : 0.0)
+        let famOK = topFam.value >= famMinSim
+        let exactOK = famOK && margin >= exactMinMargin
+        return (famOK ? topFam.key : nil, exactOK ? best.0 : nil, topFam.value, best.1)
+    }
 }

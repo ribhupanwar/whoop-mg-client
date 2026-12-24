@@ -1074,4 +1074,53 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: nil, ledger: 320), 320)
         XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: 500, ledger: nil), 500)
     }
+
+    func testV8StationaryHandLowAmpRepsAndBiomechHierarchy() {
+        typealias Gym = GymExerciseIntelligence
+
+        let rest = synthGymWave(seconds: 8.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.002, ayAmp: 0.002, azAmp: 0.002, gyroAmpDPS: 0.5)
+        let fRest = Gym.extractStationaryHandFeatures(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(fRest), .stationaryRest)
+        XCTAssertEqual(Gym.countLowAmplitudeReps(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, sampleRateHz: 50.0), 0)
+
+        let fIso = Gym.extractStationaryHandFeatures(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, sampleRateHz: 50.0, hrBPM: 108.0, restingHRBPM: 62.0)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(fIso), .isometricStaticHold)
+
+        let low = synthGymWave(seconds: 12.0, hz: 50.0, repHz: 0.5, gxDC: 0.0, gyDC: 0.98, gzDC: 0.10, axAmp: 0.0, ayAmp: 0.056, azAmp: 0.0, gyroAmpDPS: 6.0)
+        let fLow = Gym.extractStationaryHandFeatures(ax: low.ax, ay: low.ay, az: low.az, gxDPS: low.gx, gyDPS: low.gy, gzDPS: low.gz, sampleRateHz: 50.0)
+        XCTAssertGreaterThanOrEqual(fLow.dynRMSG, 0.025)
+        XCTAssertLessThan(fLow.dynRMSG, 0.06)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(fLow), .lowAmpPeriodic)
+        let lowReps = Gym.countLowAmplitudeReps(ax: low.ax, ay: low.ay, az: low.az, gxDPS: low.gx, gyDPS: low.gy, gzDPS: low.gz, sampleRateHz: 50.0)
+        XCTAssertTrue((4...7).contains(lowReps), "Expected 4...7 low-amp reps, got \(lowReps)")
+
+        let dyn = synthGymWave(seconds: 10.0, hz: 50.0, repHz: 1.0, gxDC: 0.0, gyDC: 0.9, gzDC: 0.2, axAmp: 0.3, ayAmp: 0.5, azAmp: 0.3, gyroAmpDPS: 90.0)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(Gym.extractStationaryHandFeatures(ax: dyn.ax, ay: dyn.ay, az: dyn.az, gxDPS: dyn.gx, gyDPS: dyn.gy, gzDPS: dyn.gz, sampleRateHz: 50.0)), .dynamicExercise)
+        XCTAssertEqual(Gym.countLowAmplitudeReps(ax: dyn.ax, ay: dyn.ay, az: dyn.az, gxDPS: dyn.gx, gyDPS: dyn.gy, gzDPS: dyn.gz, sampleRateHz: 50.0), 0)
+
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .benchPress), .horizontalPush)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .chestPress), .horizontalPush)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .shoulderPress), .verticalPush)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .bicepCurl), .elbowFlexionExtension)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .dumbbellRow), .horizontalPull)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .pullUp), .verticalPull)
+
+        let e79 = Gym.embedBiomechHybrid79D(ax: low.ax, ay: low.ay, az: low.az, gxDPS: low.gx, gyDPS: low.gy, gzDPS: low.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e79.count, 79)
+
+        let scored = Gym.scoreBiomechHierarchical(
+            feats: [1.0, 0.0, 0.0, 0.0],
+            mu: [0.0, 0.0, 0.0, 0.0],
+            sd: [1.0, 1.0, 1.0, 1.0],
+            fw: [1.0, 1.0, 1.0, 1.0],
+            wg: [0.0, 0.0, 0.0, 0.0],
+            centroids: ["bench_press": [[1.0, 0.0, 0.0, 0.0]], "chest_press": [[1.0, 0.0, 0.0, 0.0]]],
+            familyByLabel: ["bench_press": "horizontal_push", "chest_press": "horizontal_push"],
+            famMinSim: 0.5,
+            exactMinMargin: 0.05
+        )
+        XCTAssertEqual(scored.family, "horizontal_push")
+        XCTAssertNil(scored.label)
+        XCTAssertEqual(scored.familySim, 1.0, accuracy: 1e-6)
+    }
 }
