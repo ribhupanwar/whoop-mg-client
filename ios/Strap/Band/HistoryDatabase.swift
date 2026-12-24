@@ -161,6 +161,7 @@ final class HistoryDatabase {
                 try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '', PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
                 try migrateShadowGymSetSchemaIfNeeded()
                 try execute("CREATE INDEX IF NOT EXISTS shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)")
+                try execute("CREATE TABLE IF NOT EXISTS shadow_commit_fence (source TEXT NOT NULL, lane TEXT NOT NULL, archive_revision INTEGER NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(source, lane)) WITHOUT ROWID")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -2654,14 +2655,47 @@ final class HistoryDatabase {
     /// Incremental O(new) durable persistence of continuous automatic workouts.
     /// Queries & deduplicates only the overlapping time window [minStart-600, maxEnd+600]
     /// so historical workouts older than 72h are preserved without unbounded RAM growth.
+    struct ShadowWriteFence: Equatable {
+        let archiveRevision: Int
+        let generation: Int
+    }
+
+    private func acceptShadowWriteFence(source: String, lane: String, fence: ShadowWriteFence?) throws -> Bool {
+        guard let fence else { return true }
+        let q = try prepare("SELECT archive_revision, generation FROM shadow_commit_fence WHERE source = ? AND lane = ?")
+        defer { sqlite3_finalize(q) }
+        guard sqlite3_bind_text(q, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_text(q, 2, lane, -1, transient) == SQLITE_OK else { throw failure() }
+        let st = sqlite3_step(q)
+        if st == SQLITE_ROW {
+            let exArchive = Int(sqlite3_column_int64(q, 0))
+            let exGen = Int(sqlite3_column_int64(q, 1))
+            if fence.archiveRevision < exArchive || (fence.archiveRevision == exArchive && fence.generation < exGen) {
+                return false
+            }
+        } else if st != SQLITE_DONE {
+            throw failure()
+        }
+        let upd = try prepare("INSERT OR REPLACE INTO shadow_commit_fence (source, lane, archive_revision, generation) VALUES (?, ?, ?, ?)")
+        defer { sqlite3_finalize(upd) }
+        guard sqlite3_bind_text(upd, 1, source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_text(upd, 2, lane, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(upd, 3, Int64(fence.archiveRevision)) == SQLITE_OK,
+              sqlite3_bind_int64(upd, 4, Int64(fence.generation)) == SQLITE_OK,
+              sqlite3_step(upd) == SQLITE_DONE else { throw failure() }
+        return true
+    }
+
     func persistContinuousWorkouts(
         source: String,
-        sessions: [ContinuousActivityIntelligence.ContinuousSession]
+        sessions: [ContinuousActivityIntelligence.ContinuousSession],
+        fence: ShadowWriteFence? = nil
     ) throws {
         guard !source.isEmpty, !sessions.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
         let minWin = (sessions.map(\.startUnix).min() ?? 0) - 600
         let maxWin = (sessions.map(\.endUnix).max() ?? 0) + 600
         try transaction {
+            guard try acceptShadowWriteFence(source: source, lane: "continuous", fence: fence) else { return }
             let existingSt = try prepare("""
                 SELECT payload FROM continuous_activity_session
                 WHERE source = ? AND start_unix BETWEEN ? AND ?
@@ -2958,7 +2992,8 @@ final class HistoryDatabase {
     func persistShadowGymSets(
         source: String,
         sets: [GymExerciseIntelligence.ExerciseSetSegment],
-        authoritative: Bool = false
+        authoritative: Bool = false,
+        fence: ShadowWriteFence? = nil
     ) throws {
         guard !source.isEmpty, !sets.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
         let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
@@ -2975,6 +3010,7 @@ final class HistoryDatabase {
             }
         }
         try transaction {
+            guard try acceptShadowWriteFence(source: source, lane: "shadow_gym", fence: fence) else { return }
             var seenPKs: Set<String> = []
             var existingRows: [GymExerciseIntelligence.ExerciseSetSegment] = []
             do {

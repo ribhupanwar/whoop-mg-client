@@ -1603,4 +1603,106 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(parity.totalReps, 11)
         XCTAssertEqual(parity.rests.count, 1)
     }
+
+    func testShadowPersistenceWriteGenerationFenceRejectsStaleRevisionAfterPause() throws {
+        // 1. SQLite monotonic ShadowWriteFence rejects stale (archiveRevision, generation) commits
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("strap-shadow-fence-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let dbURL = tmp.appendingPathComponent("fence.sqlite")
+        let deviceID = "fence-device-1"
+
+        let sessionB = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 1_798_200_000, endUnix: 1_798_200_300, sport: .running, confidence: 0.92,
+            provenance: .r21Primary, meanHRBPM: 152, meanDynAccelG: 0.30,
+            pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil
+        )
+        let sessionAStale = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 1_798_200_000, endUnix: 1_798_200_300, sport: .walking, confidence: 0.85,
+            provenance: .v18Only, meanHRBPM: 112, meanDynAccelG: 0.14,
+            pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil
+        )
+        let setB = GymExerciseIntelligence.ExerciseSetSegment(
+            startUnix: 1_798_200_010, endUnix: 1_798_200_022, exercise: .shoulderPress, repCount: 5,
+            confidence: 0.94, source: "r21_primary_100hz", setID: "set-fence-1", sessionID: "sess-fence", revision: 2, provenance: "r21_primary_100hz"
+        )
+        let setAStale = GymExerciseIntelligence.ExerciseSetSegment(
+            startUnix: 1_798_200_010, endUnix: 1_798_200_022, exercise: .benchPress, repCount: 6,
+            confidence: 0.65, source: "r21_primary_100hz", setID: "set-fence-1", sessionID: "sess-fence", revision: 1, provenance: "r21_primary_100hz"
+        )
+
+        do {
+            let db = try HistoryDatabase(url: dbURL)
+            try db.persistContinuousWorkouts(
+                source: deviceID, sessions: [sessionB],
+                fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 2, generation: 2)
+            )
+            try db.persistShadowGymSets(
+                source: deviceID, sets: [setB],
+                fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 2, generation: 2)
+            )
+            // Stale archiveRevision=1 must be rejected with zero durable mutation even if called later
+            try db.persistContinuousWorkouts(
+                source: deviceID, sessions: [sessionAStale],
+                fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 1, generation: 99)
+            )
+            try db.persistShadowGymSets(
+                source: deviceID, sets: [setAStale], authoritative: true,
+                fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 1, generation: 99)
+            )
+        }
+        let reopened = try HistoryDatabase(url: dbURL)
+        let persistedCont = try reopened.queryContinuousWorkouts(source: deviceID)
+        XCTAssertEqual(persistedCont.count, 1)
+        XCTAssertEqual(persistedCont[0].sport, .running)
+        let persistedSets = try reopened.queryShadowGymSets(source: deviceID)
+        XCTAssertEqual(persistedSets.count, 1)
+        XCTAssertEqual(persistedSets[0].exercise, .shoulderPress)
+        XCTAssertEqual(persistedSets[0].repCount, 5)
+
+        // 2. BandLink pause-after-calculation reproduction: stale A invalidated while B advances & commits -> A makes zero SQLite mutation
+        let captureDir = tmp.appendingPathComponent("captures")
+        try FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captureDir, archiveURL: tmp.appendingPathComponent("band.sqlite"))
+        let samplesA = (0..<240).map { i in sample(1_798_300_000 + i, hr: 112, dyn: 0.14, steps: i * 2, gait: 1) }
+        let samplesB = (0..<240).map { i in sample(1_798_301_000 + i, hr: 156, dyn: 0.34, steps: i * 3, gait: 1) }
+
+        let aPaused = expectation(description: "Run A paused after calculation")
+        let aResumed = expectation(description: "Run A resumed past hook")
+        let releaseA = DispatchSemaphore(value: 0)
+        var runARevision = -1
+        band.deepReportBeforePersistHookForTesting = { rev in
+            if runARevision < 0 {
+                runARevision = rev
+                aPaused.fulfill()
+                releaseA.wait()
+                aResumed.fulfill()
+            }
+        }
+        band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesA)
+        wait(for: [aPaused], timeout: 10.0)
+
+        // Invalidate A and advance B for the same device while A is paused before commit
+        band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesB)
+        band.drainShadowCommitQueueForTesting()
+        let mainDoneB = expectation(description: "Run B main publication settled")
+        DispatchQueue.main.async { mainDoneB.fulfill() }
+        wait(for: [mainDoneB], timeout: 5.0)
+        band.drainShadowCommitQueueForTesting()
+
+        // Resume A and drain all queues
+        releaseA.signal()
+        wait(for: [aResumed], timeout: 5.0)
+        let mainDoneA = expectation(description: "Run A post-resume settled")
+        DispatchQueue.main.async { mainDoneA.fulfill() }
+        wait(for: [mainDoneA], timeout: 5.0)
+        band.drainShadowCommitQueueForTesting()
+
+        let finalDB = try HistoryDatabase(url: band.databaseURLForTesting)
+        let dbWorkouts = try finalDB.queryContinuousWorkouts(source: deviceID)
+        XCTAssertEqual(dbWorkouts.count, 1)
+        XCTAssertEqual(dbWorkouts[0].startUnix, 1_798_301_000)
+        XCTAssertEqual(band.persistedContinuousWorkouts.map(\.startUnix), [1_798_301_000])
+    }
 }
