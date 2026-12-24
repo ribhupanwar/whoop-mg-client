@@ -1191,6 +1191,31 @@ final class HistoryDatabase {
         }
     }
 
+    /// Bounded header-time research read. Keep archive tiers and capture identities
+    /// separate so a live row and an imported copy cannot be stitched together.
+    func visitRecordedSensorEvidence(startUnix: Int, endUnix: Int,
+                                     _ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        guard startUnix >= 0, endUnix > startUnix, endUnix - startUnix <= 26 * 3600 else {
+            throw Failure(message: "Invalid recorded sensor window")
+        }
+        func read(_ table: String, prefix: String) throws -> Bool {
+            let st = try prepare("SELECT source, payload FROM \(table) WHERE revision != 18 AND epoch >= ? AND epoch < ? ORDER BY source, revision, epoch, subsec, sequence, payload")
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_int64(st, 1, Int64(startUnix)) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, Int64(endUnix)) == SQLITE_OK else { throw failure() }
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { return true }
+                guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                      (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else { throw failure() }
+                if try !visit(prefix + String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+            }
+        }
+        guard try read("revision_evidence", prefix: "band/") else { return false }
+        guard try researchTableExists() else { return true }
+        return try read("research_revision_evidence", prefix: "research/")
+    }
+
     /// Dedicated routes do not have a verified shared historical clock.
     /// Preserve CRC-verified payloads in capture order, never as V18 samples.
     func prepareSupplementalRoutes() throws {
