@@ -158,7 +158,10 @@ class TestReV3ProtocolSchemasAndBurstMirror(unittest.TestCase):
         assert dr is not None
         self.assertTrue(dr.is_valid_revision)
         self.assertTrue(dr.is_all_zero_failure)
-        self.assertTrue(dr.is_empty)
+        self.assertFalse(dr.is_empty)
+        self.assertFalse(dr.has_valid_ring_geometry)
+        self.assertFalse(dr.has_zero_backlog)
+        self.assertIsNone(dr.validated_pages_behind)
         self.assertFalse(dr.has_consistent_free_records)
 
         # Matches real MG wire shape: total=131072, wr-tr=12, used=180, free=1965900
