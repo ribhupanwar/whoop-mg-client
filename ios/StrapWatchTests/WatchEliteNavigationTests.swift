@@ -2,7 +2,7 @@ import XCTest
 @testable import StrapWatch
 
 final class WatchEliteNavigationTests: XCTestCase {
-    private let start = Date(timeIntervalSince1970: 1_000)
+    private let start = Date(timeIntervalSince1970: 1_700_000_000)
 
     private func fix(_ lat: Double, _ lon: Double = 0, at seconds: Double = 0,
                      accuracy: Double = 4, ele: Double? = nil) -> StrapWatch.WatchFix {
@@ -268,5 +268,43 @@ final class WatchEliteNavigationTests: XCTestCase {
         guard case .failed = state else { return XCTFail("Invalid upload ID must fail closed") }
         XCTAssertEqual(queue.pendingRuns().count, 1)
         XCTAssertTrue(queue.uploadedIDs().isEmpty)
+    }
+
+    func testStravaIndoorWatchRunCanonicalIdentityAndPhoneReceiptDedup() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = StrapWatch.WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+
+        var indoorRun = StrapWatch.WatchRun(at: start)
+        indoorRun.distance = 2500
+        indoorRun.meanHeartRate = 151
+        indoorRun.heartRateSampleCount = 600
+        indoorRun.finish(at: start.addingTimeInterval(900))
+
+        let canonical = WatchStravaGPXEncoder.canonicalWorkout(from: indoorRun)
+        XCTAssertTrue(canonical.isIndoor)
+        XCTAssertEqual(canonical.canonicalID, StravaCanonicalWorkout.canonicalRunID(for: indoorRun.id))
+        let fit = try StravaActivityFileEncoder.encodeFIT(canonical)
+        XCTAssertEqual(fit[0], 14)
+        XCTAssertEqual(String(data: fit[8..<12], encoding: .ascii), ".FIT")
+
+        try queue.enqueue(indoorRun)
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+
+        // Simulate iPhone sending back an upload receipt for this same Watch run ID
+        try queue.markExternallyUploaded(
+            canonicalID: canonical.canonicalID,
+            activityID: 444555,
+            source: .phoneGPSRun,
+            sport: .indoorRun,
+            startedAtUnix: canonical.startedAtUnix,
+            endedAtUnix: canonical.endedAtUnix,
+            distanceMeters: canonical.distanceMeters,
+            legacyRunID: indoorRun.id.uuidString
+        )
+        XCTAssertTrue(queue.pendingRuns().isEmpty)
+        XCTAssertTrue(queue.uploadedIDs().contains(canonical.canonicalID))
+        XCTAssertTrue(queue.uploadedIDs().contains(indoorRun.id.uuidString))
     }
 }
