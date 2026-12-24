@@ -97,7 +97,7 @@ struct HealthHubView: View {
                     if !demo && fitnessSnapshot == nil {
                         Text("Building your baseline")
                             .font(StrapTypography.body(16, weight: .semibold))
-                        Text("Collect qualifying resting heart rate and activity data to reveal your fitness-age estimate.")
+                        Text(fitnessStatus)
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                             .multilineTextAlignment(.center)
@@ -148,6 +148,11 @@ struct HealthHubView: View {
             .accessibilityIdentifier("healthHub.pace")
         }
         .padding(.bottom, AppLayout.cardSpacing)
+    }
+
+    private var fitnessStatus: String {
+        if case let .blocked(reason)? = store.fitnessEvaluation { return reason.detail }
+        return "Checking the last seven days of recorded data."
     }
 
     private var fitnessSnapshot: FitnessAgeSnapshot? { store.fitnessSnapshot }

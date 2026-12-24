@@ -73,7 +73,9 @@ final class AppStore: ObservableObject {
     private var fitnessCancellable: AnyCancellable?
     private var runningVO2Cancellable: AnyCancellable?
     private var evaluatingRunningVO2RunIDs: Set<UUID> = []
-    @Published private(set) var fitnessSnapshot: FitnessAgeSnapshot?
+    @Published private(set) var fitnessEvaluation: FitnessAgeModel.Evaluation?
+    var fitnessSnapshot: FitnessAgeSnapshot? { fitnessEvaluation?.snapshot }
+    private var fitnessGeneration = UUID()
     @Published private(set) var runningVO2Trend: RunningVO2TrendSnapshot?
     @Published private(set) var qualifiedRunningVO2Observations: [RunningVO2Observation] = []
     private let activityQueue = DispatchQueue(label: "strap.activities.merge", qos: .utility)
@@ -227,15 +229,23 @@ final class AppStore: ObservableObject {
             .removeDuplicates()
             .combineLatest(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
                 .merge(with: NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange))
+                .merge(with: NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification))
                 .map { _ in () }.prepend(()))
+            .receive(on: RunLoop.main)
+            .map { [weak self] input, _ in
+                let generation = UUID()
+                self?.fitnessGeneration = generation
+                return (input, generation)
+            }
             .debounce(for: .milliseconds(200), scheduler: fitnessQueue)
-            .map { input, _ in
-                FitnessAgeModel.snapshot(age: input.age, sex: input.sex, ageConfirmed: input.confirmed,
-                    days: input.days, detected: input.detected, live: input.live, birthDate: input.birthDate)
+            .map { input, generation in
+                (generation, FitnessAgeModel.evaluate(age: input.age, sex: input.sex, ageConfirmed: input.confirmed,
+                    days: input.days, detected: input.detected, live: input.live, asOf: Date(), birthDate: input.birthDate))
             }
             .receive(on: RunLoop.main)
-            .sink { [weak self] value in
-                if self?.fitnessSnapshot != value { self?.fitnessSnapshot = value }
+            .sink { [weak self] generation, value in
+                guard let self, self.fitnessGeneration == generation else { return }
+                if self.fitnessEvaluation != value { self.fitnessEvaluation = value }
             }
         runningVO2Cancellable = Publishers.CombineLatest3(GPSRunRecorder.shared.$savedRuns, band.$days, $settings)
             .debounce(for: .milliseconds(250), scheduler: RunLoop.main)

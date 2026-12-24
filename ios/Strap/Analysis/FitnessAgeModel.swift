@@ -181,12 +181,20 @@ enum FitnessAgeModel {
         let predictedMaxHR = 208.0 - 0.7 * comparisonAge
         guard predictedMaxHR > medianRHR + 30 else { return .blocked(.heartRateOutsideModel) }
         let cutoff = Int(window.firstDay.timeIntervalSince1970)
-        let end = Int((Calendar.current.date(byAdding: .day, value: 1, to: window.today)
-                       ?? asOf).timeIntervalSince1970)
+        let end = min(Int(Date().timeIntervalSince1970) + 1,
+                      Int((Calendar.current.date(byAdding: .day, value: 1, to: window.today)
+                           ?? asOf).timeIntervalSince1970))
+        var unusable = false
         var sessions: [(start: Int, minutes: Double, highMinutes: Double)] = []
-        let acceptedDetected = detected.filter {
-            $0.startUnix >= cutoff && $0.startUnix < end
-                && $0.durationS >= 600 && $0.meanHR != nil
+        let acceptedDetected = detected.filter { item in
+            guard item.startUnix >= cutoff, item.startUnix < end,
+                  item.endUnix >= item.startUnix, item.endUnix < end,
+                  item.durationS >= 600, let hr = item.meanHR else { return false }
+            guard (35...220).contains(hr) else {
+                unusable = true
+                return false
+            }
+            return true
         }
         for item in acceptedDetected {
             guard let hr = item.meanHR else { continue }
@@ -195,7 +203,16 @@ enum FitnessAgeModel {
         }
         for item in live {
             guard item.startedUnix >= cutoff, item.startedUnix < end,
+                  item.endedUnix >= item.startedUnix, item.endedUnix < end,
                   item.seconds >= 600, let hr = item.meanHR else { continue }
+            // LiveZones counts the final HR second. Empty buckets mean no zone data.
+            let zones = item.zoneSeconds
+            guard (35...220).contains(hr),
+                  zones.isEmpty || (zones.count == 5 && zones.allSatisfy { $0 >= 0 }
+                    && zones.reduce(0.0) { $0 + Double($1) } <= Double(item.seconds) + 1) else {
+                unusable = true
+                continue
+            }
             // Live recording and stored-band detection can describe the same
             // workout. Never count both in the weekly activity index.
             let duplicated = acceptedDetected.contains { detected in
@@ -214,7 +231,7 @@ enum FitnessAgeModel {
             }
             sessions.append((item.startedUnix, item.minutes, highMinutes))
         }
-        guard !sessions.isEmpty else { return .blocked(.missingWorkout) }
+        guard !sessions.isEmpty else { return .blocked(unusable ? .unusableWorkoutData : .missingWorkout) }
         let exerciseDays = Set(sessions.map {
             window.formatter.string(from: Date(timeIntervalSince1970: TimeInterval($0.start)))
         }).count
@@ -241,5 +258,33 @@ enum FitnessAgeModel {
             impact: impact,
             fractionalChronologicalAge: fractionalAge
         ))
+    }
+}
+
+extension FitnessAgeModel.Blocker {
+    var detail: String {
+        switch self {
+        case .missingProfile:
+            return "Confirm your age or date of birth and select your sex in Profile."
+        case .unsupportedAge:
+            return "The STRAP Fitness Age model currently supports ages 20 through 80."
+        case let .insufficientCoverage(nights, steps):
+            var missing: [String] = []
+            if nights < FitnessAgeModel.minRestingNights {
+                missing.append("resting heart rate on \(nights) of \(FitnessAgeModel.minRestingNights) required nights")
+            }
+            if steps < FitnessAgeModel.minCapturedDays {
+                missing.append("steps on \(steps) of \(FitnessAgeModel.minCapturedDays) required days")
+            }
+            return "In the selected seven days, STRAP recorded " + missing.joined(separator: " and ") + "."
+        case .missingWorkout:
+            return "No detected or live workout of at least 10 minutes with recorded heart rate started in the selected seven days."
+        case .heartRateOutsideModel:
+            return "The recorded resting heart rate is outside the model’s usable range for this profile."
+        case .unusableWorkoutData:
+            return "Check workout heart rate and zone durations for the selected seven days."
+        case .invalidWindow:
+            return "STRAP could not read the selected date range."
+        }
     }
 }
