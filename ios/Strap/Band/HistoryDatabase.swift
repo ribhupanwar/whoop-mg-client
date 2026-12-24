@@ -450,6 +450,11 @@ final class HistoryDatabase {
             WHERE device = ? AND sequence = ? AND unix = ?
             """)
         defer { sqlite3_finalize(lookup) }
+        let boundedLookup = try prepare("""
+            SELECT unix, inner FROM history_sequence_evidence
+            WHERE device = ? AND sequence = ? AND unix >= ? AND unix <= ?
+            """)
+        defer { sqlite3_finalize(boundedLookup) }
         let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
         defer { sqlite3_finalize(insert) }
 
@@ -461,21 +466,89 @@ final class HistoryDatabase {
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
-            guard let unix = window.expectedArchiveUnix, window.contains(unix) else { continue }
-            guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
-            sqlite3_bind_int64(lookup, 2, Int64(index))
-            sqlite3_bind_int64(lookup, 3, Int64(unix))
-            while true {
-                let status = sqlite3_step(lookup)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw failure() }
-                let payload = try blob(lookup, column: 0)
-                if let sample = try matchingStoredSample(payload),
-                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
-                    matches[index, default: []].insert(payload)
+            if let unix = window.expectedArchiveUnix ?? window.mixedRevisionEvidenceUnix,
+               window.contains(unix) {
+                guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(lookup, 2, Int64(index))
+                sqlite3_bind_int64(lookup, 3, Int64(unix))
+                var storedIdentities = 0
+                while true {
+                    let status = sqlite3_step(lookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    storedIdentities += 1
+                    let payload = try blob(lookup, column: 0)
+                    // The primary key alone is insufficient. Re-decode the raw
+                    // evidence and compare the entire sample with history_sample.
+                    guard let sample = try matchingStoredSample(payload),
+                          sample.header.recordIndex == index, sample.unix == unix else { continue }
+                    let phase = sample.header.subsecQ15
+                    if window.matchesArchive(unix: unix, subsecQ15: phase)
+                        || (window.mixedRevisionEvidenceUnix == unix
+                            && (phase == window.lowerSubsecQ15 || phase == window.upperSubsecQ15)) {
+                        matches[index, default: []].insert(payload)
+                    }
+                }
+                reset(lookup)
+                if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 {
+                    matches[index] = nil
+                    continue
+                }
+            } else if window.expectedArchiveUnix == nil,
+                      window.expectedArchiveSubsecQ15 == nil,
+                      window.lowerSubsecQ15 != nil,
+                      window.upperSubsecQ15 != nil,
+                      window.upperUnix > window.lowerUnix,
+                      window.upperUnix - window.lowerUnix <= 4_096 {
+                // Reconciled with PR #722 (3f007d6b): sub-second jitter across a burst gap
+                // leaves expectedArchiveUnix nil. Only resolve from durable sequence evidence
+                // when strictly inside the bounded (lower, upper) tuple window, every in-window
+                // row (including corrupt/mismatched rows) resolves to one identity
+                // (boundedIdentities == 1), recordIndex matches the gap key, and full payload
+                // matches history_sample.
+                var boundedIdentities = 0
+                var sawInWindowRow = false
+                guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(boundedLookup, 2, Int64(index))
+                sqlite3_bind_int64(boundedLookup, 3, Int64(window.lowerUnix))
+                sqlite3_bind_int64(boundedLookup, 4, Int64(window.upperUnix))
+                while true {
+                    let status = sqlite3_step(boundedLookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let rowUnix = Int(sqlite3_column_int64(boundedLookup, 0))
+                    let payload = try blob(boundedLookup, column: 1)
+                    guard let header = V18Decoder.header(of: Array(payload)) else {
+                        // Corrupt evidence inside [lowerUnix, upperUnix] fails closed.
+                        sawInWindowRow = true
+                        boundedIdentities += 1
+                        continue
+                    }
+                    guard header.version == 18, Int(header.unix) == rowUnix else {
+                        if window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false)
+                            || (window.lowerUnix < rowUnix && rowUnix < window.upperUnix) {
+                            sawInWindowRow = true
+                            boundedIdentities += 1
+                        }
+                        continue
+                    }
+                    guard window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false) else {
+                        continue
+                    }
+                    sawInWindowRow = true
+                    boundedIdentities += 1
+                    if let sample = try matchingStoredSample(payload),
+                       sample.header.recordIndex == index,
+                       window.containsLive(unix: sample.unix, subsecQ15: sample.header.subsecQ15, sameSlotRetransmission: false) {
+                        matches[index, default: []].insert(payload)
+                    }
+                }
+                reset(boundedLookup)
+                if sawInWindowRow && boundedIdentities != 1 {
+                    matches[index] = nil
+                    continue
                 }
             }
-            reset(lookup)
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
         let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
@@ -552,7 +625,7 @@ final class HistoryDatabase {
                             checkpoint.missingRangesSummary = nil
                         }
                     }
-                    try writeSyncCheckpoint(checkpoint)
+                    try writeSyncCheckpoint(checkpoint, requireAdvance: burst != nil)
                 }
                 return progress
             }
@@ -630,7 +703,7 @@ final class HistoryDatabase {
         )
     }
 
-    private func writeSyncCheckpoint(_ cp: SyncCheckpoint) throws {
+    private func writeSyncCheckpoint(_ cp: SyncCheckpoint, requireAdvance: Bool = false) throws {
         let s = try prepare("""
             INSERT INTO history_sync_checkpoint (
                 id, last_token, checkpoint_sequence, device_identifier, firmware_revision,
@@ -660,7 +733,8 @@ final class HistoryDatabase {
                 missing_ranges_summary = excluded.missing_ranges_summary,
                 incomplete_reason = excluded.incomplete_reason,
                 updated_unix = excluded.updated_unix
-            WHERE excluded.checkpoint_sequence >= history_sync_checkpoint.checkpoint_sequence
+            WHERE excluded.checkpoint_sequence > history_sync_checkpoint.checkpoint_sequence
+               OR (? = 0 AND excluded.checkpoint_sequence = history_sync_checkpoint.checkpoint_sequence)
             """)
         defer { sqlite3_finalize(s) }
         if let token = cp.lastToken { sqlite3_bind_text(s, 1, token, -1, transient) } else { sqlite3_bind_null(s, 1) }
@@ -683,7 +757,13 @@ final class HistoryDatabase {
         if let ranges = cp.missingRangesSummary { sqlite3_bind_text(s, 18, ranges, -1, transient) } else { sqlite3_bind_null(s, 18) }
         if let reason = cp.incompleteReason { sqlite3_bind_text(s, 19, reason, -1, transient) } else { sqlite3_bind_null(s, 19) }
         sqlite3_bind_int64(s, 20, Int64(cp.updatedUnix))
+        guard sqlite3_bind_int(s, 21, requireAdvance ? 1 : 0) == SQLITE_OK else { throw failure() }
         guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }
+        // SQLITE_DONE also describes a no-op UPSERT. Never publish a token
+        // or authorize trim if this transaction lost the checkpoint race.
+        if requireAdvance && sqlite3_changes(db) != 1 {
+            throw Failure(message: "History burst did not advance the durable checkpoint")
+        }
     }
 
     /// Distinguishes transient SQLITE_BUSY/LOCKED from actual SQLITE_CORRUPT (11) /

@@ -191,6 +191,10 @@ struct HistorySequenceWindow: Equatable, Codable {
     var expectedArchiveSubsecQ15: Int? = nil
     var lowerSubsecQ15: Int? = nil
     var upperSubsecQ15: Int? = nil
+    // A mixed R26 -> R18 gap can span two observed subsecond values.
+    // This second is only a lookup key for previously committed evidence.
+    // It cannot qualify a loose capture or predict the missing sample's phase.
+    var mixedRevisionEvidenceUnix: Int? = nil
 
     func matchesArchive(unix: Int, subsecQ15: Int) -> Bool {
         expectedArchiveUnix == unix && expectedArchiveSubsecQ15 == subsecQ15 && contains(unix)
@@ -263,6 +267,7 @@ struct HistoryRecordDedupTracker: Equatable {
     private var lastObservedTime: TimeSlotKey?
     private var sequenceEpochStart: TimeSlotKey?
     private var frontierTime: TimeSlotKey?
+    private var frontierRevision: Int?
     private var revisionFrontiers: [Int: UInt32] = [:]
     private static let maximumTrackedGaps = 8192
 
@@ -305,6 +310,7 @@ struct HistoryRecordDedupTracker: Equatable {
         gapWindows.removeAll(keepingCapacity: false)
         revisionFrontiers.removeAll(keepingCapacity: false)
         frontierTime = nil
+        frontierRevision = nil
         slotsByTime.removeAll(keepingCapacity: false)
         ringKeys = [TimeSlotKey?](repeating: nil, count: maxTrackedSlots)
         ringCursor = 0
@@ -338,6 +344,7 @@ struct HistoryRecordDedupTracker: Equatable {
             sequenceEpochStart = time
             highestRecordIndexInEpoch = nil
             frontierTime = nil
+            frontierRevision = nil
             revisionFrontiers.removeAll(keepingCapacity: true)
         }
 
@@ -358,14 +365,18 @@ struct HistoryRecordDedupTracker: Equatable {
                     let key = GapKey(epoch: currentEpoch, recordIndex: index)
                     openSequenceGaps.insert(key)
                     if let frontierTime, frontierTime < time {
-                        let sameCadence = unix - frontierTime.unix == Int(idx - high)
-                            && frontierTime.subsecQ15 == time.subsecQ15
+                        let alignedSeconds = unix - frontierTime.unix == Int(idx - high)
+                        let sameCadence = alignedSeconds && frontierTime.subsecQ15 == time.subsecQ15
+                        let mixedPhase = alignedSeconds && !sameCadence
+                            && frontierRevision == 26 && revision == 18
+                        let second = frontierTime.unix + Int(index - high)
                         gapWindows[key] = HistorySequenceWindow(
                             lowerUnix: frontierTime.unix, upperUnix: unix,
-                            expectedArchiveUnix: sameCadence ? frontierTime.unix + Int(index - high) : nil,
+                            expectedArchiveUnix: sameCadence ? second : nil,
                             expectedArchiveSubsecQ15: sameCadence ? Int(time.subsecQ15) : nil,
                             lowerSubsecQ15: Int(frontierTime.subsecQ15),
-                            upperSubsecQ15: Int(time.subsecQ15)
+                            upperSubsecQ15: Int(time.subsecQ15),
+                            mixedRevisionEvidenceUnix: mixedPhase ? second : nil
                         )
                     }
                 }
@@ -374,6 +385,7 @@ struct HistoryRecordDedupTracker: Equatable {
         if highestRecordIndexInEpoch.map({ idx > $0 }) ?? true {
             highestRecordIndexInEpoch = idx
             frontierTime = time
+            frontierRevision = revision
         }
         revisionFrontiers[revision] = max(revisionFrontiers[revision] ?? idx, idx)
         lastObservedTime = max(lastObservedTime ?? time, time)
