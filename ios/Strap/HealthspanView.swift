@@ -576,10 +576,13 @@ struct HealthspanView: View {
                 ? HealthspanInsights.comparisonRanges(endingOn: input.date, calendar: calendar)?.referenceDays
                 : nil
             let measuredVO2 = input.runningVO2.filter { Date(timeIntervalSince1970: Double($0.unix)) <= now }
+            let stepHistory = AppleHealthStepHistory(defaults: .standard)
+            let backfilledSteps = await stepHistory.syncAndLoad(calendar: calendar)
             let days = MetricTimeline.make(days: input.days, live: input.live, manual: input.manual,
                 caloriesByDay: [:], ending: input.date, count: historicalCount ?? 14, sleepNeedHours: input.settings.sleepNeedHours,
                 maxHR: input.settings.profileMaxHeartRate(on: input.date),
                 runningVO2Observations: measuredVO2,
+                backfilledStepsByDay: backfilledSteps,
                 calendar: calendar, includeRecovery: false)
             let leanMass = HealthspanInsights.recentLeanMass(input.settings.leanMass,
                                                               endingOn: input.date, now: now, calendar: calendar)

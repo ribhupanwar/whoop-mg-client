@@ -23,6 +23,69 @@ enum StepCounter {
     static let maxStepsPerSecond = 6
     static let wrapFloor = 0xF000
     static let wrapCeiling = 0x0FFF
+    static let sourceIdentifier = "band_v18_step_counter"
+
+    /// Evidence-backed daily coverage summary derived strictly from actual
+    /// valid on-wrist step-counter seconds and internal gaps (never HR endpoint span).
+    struct CoverageSummary: Equatable {
+        let steps: Int?
+        let validSeconds: Int
+        let maxGapSeconds: Int
+        let conflictSeconds: Int
+        let source: String
+    }
+
+    /// Computes step total and dense sensor coverage evidence in a single pass.
+    static func summarize(_ samples: [V18Sample]) -> CoverageSummary {
+        var total = 0
+        var previous: (unix: Int, value: Int)?
+        var lastValidUnix: Int?
+        var validSeconds = 0
+        var maxGapSeconds = 0
+        var conflictSeconds = 0
+        var sawCounter = false
+
+        let grouped = Dictionary(grouping: samples.filter { $0.stepCounter != nil }, by: { $0.unix })
+        for second in grouped.keys.sorted() {
+            guard let records = grouped[second], let sample = records.first else { continue }
+            if records.contains(where: { !$0.wearing }) {
+                sawCounter = true
+                previous = nil
+                continue
+            }
+            if Set(records.compactMap({ $0.stepCounter })).count > 1 {
+                sawCounter = true
+                conflictSeconds += 1
+                previous = nil
+                continue
+            }
+            guard let value = sample.stepCounter else { continue }
+            sawCounter = true
+            validSeconds += 1
+            if let prevValid = lastValidUnix, sample.unix > prevValid {
+                maxGapSeconds = max(maxGapSeconds, sample.unix - prevValid - 1)
+            }
+            lastValidUnix = sample.unix
+            guard let before = previous else {
+                previous = (sample.unix, value)
+                continue
+            }
+            guard sample.unix > before.unix else { continue }
+            let seconds = sample.unix - before.unix
+            let change = delta(from: before.value, to: value, seconds: seconds)
+            if seconds <= 10 && change <= maxStepsPerSecond * seconds {
+                total += change
+            }
+            previous = (sample.unix, value)
+        }
+        return CoverageSummary(
+            steps: sawCounter ? total : nil,
+            validSeconds: validSeconds,
+            maxGapSeconds: maxGapSeconds,
+            conflictSeconds: conflictSeconds,
+            source: sawCounter ? sourceIdentifier : "unavailable"
+        )
+    }
 
     /// Captured steps within the current local calendar day, not a verified all-day total.
     /// The preceding sample is intentionally excluded at midnight: carrying a
