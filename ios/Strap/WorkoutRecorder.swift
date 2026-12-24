@@ -327,6 +327,14 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             currentSession = session
             phase = .saved
             status = String(format: "Saved · %.2f km · %d:%02d", distanceMeters / 1000, elapsedSeconds / 60, elapsedSeconds % 60)
+            Task { @MainActor [session] in
+                var savedSession = session
+                savedSession.phase = .saved
+                await StravaDirectSyncManager.shared.enqueueIfPermitted(
+                    workoutSession: savedSession,
+                    savedToHealthKit: exportRunToHealth && RecordedRunHealthRelay.shared.hasCompletedOrPartialExport(sessionID: savedSession.id)
+                )
+            }
         } else {
             if let discardedID = currentSession?.id {
                 _ = liveStepSessionFinalizer?(discardedID, false, endDate)

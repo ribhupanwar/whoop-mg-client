@@ -37,6 +37,17 @@ final class GPSRunExportTests: XCTestCase {
         attachment.name = "STRAP-synthetic-recorded-route.fit"; attachment.lifetime = .keepAlways
         add(attachment)
     }
+    func testCanonicalFITExportFromRecordedGPSIsSynchronous() throws {
+        let original = run
+        let canonical = StravaDirectSyncManager.canonicalWorkout(from: original)
+        XCTAssertEqual(canonical.canonicalID, StravaCanonicalWorkout.canonicalRunID(for: original.id))
+        XCTAssertEqual(canonical.samples.map(\.unix), original.route.map(\.unix))
+        XCTAssertTrue(canonical.samples.allSatisfy { $0.heartRateBPM == nil })
+        let bytes = try StravaFITExport.render(original)
+        XCTAssertEqual(bytes, try StravaActivityFileEncoder.encodeFIT(canonical))
+        XCTAssertEqual(String(data: bytes[8..<12], encoding: .ascii), ".FIT")
+    }
+
     func testInvalidOrUnorderedCoordinatesNeverBecomeInventedRoutePoints() {
         var invalid = run
         invalid = GPSRunRecord(id: invalid.id, startedAt: invalid.startedAt, endedAt: invalid.endedAt,
@@ -101,6 +112,22 @@ final class StravaTCXExportTests: XCTestCase {
         XCTAssertTrue(xml.contains("<HeartRateBpm><Value>135</Value></HeartRateBpm>"))
         XCTAssertFalse(xml.contains("<Position>"))
         XCTAssertFalse(xml.contains("<Calories>"))
+    }
+
+    func testCanonicalFITExportFromSavedIndoorWorkoutIsSynchronous() throws {
+        var w = workout()
+        XCTAssertThrowsError(try StravaFITExport.render(w))
+        let measuredTime = w.startedAt.timeIntervalSince1970 + 1
+        w.exportHeartRate = [.init(unix: measuredTime, bpm: 135)]
+        let canonical = try XCTUnwrap(StravaDirectSyncManager.canonicalWorkout(from: w))
+        XCTAssertEqual(canonical.samples.map(\.unix), [measuredTime])
+        XCTAssertEqual(canonical.samples.compactMap(\.heartRateBPM), [135])
+        XCTAssertTrue(canonical.samples.allSatisfy { $0.latitude == nil && $0.longitude == nil })
+        let bytes = try StravaFITExport.render(w)
+        XCTAssertEqual(bytes, try StravaActivityFileEncoder.encodeFIT(canonical))
+        XCTAssertEqual(String(data: bytes[8..<12], encoding: .ascii), ".FIT")
+        w.phase = .recording
+        XCTAssertThrowsError(try StravaFITExport.render(w))
     }
 
     func testOldWorkoutWithoutTrackIsRejected() {
