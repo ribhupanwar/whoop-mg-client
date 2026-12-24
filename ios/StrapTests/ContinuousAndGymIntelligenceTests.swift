@@ -1075,6 +1075,75 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: 500, ledger: nil), 500)
     }
 
+    func testV8UnavailableMotionDoesNotBecomeAHoldOrEmbedding() {
+        typealias Gym = GymExerciseIntelligence
+        let zeros = [Double](repeating: 0, count: 12)
+        let ones = [Double](repeating: 1, count: 12)
+        let invalid: [([Double], [Double], [Double], Double)] = [
+            ([], [], [], 50),
+            (zeros, Array(zeros.dropLast()), ones, 50),
+            (zeros, zeros, ones, 0),
+            (zeros, zeros, ones, .infinity),
+            (Array(zeros.dropLast()) + [.nan], zeros, ones, 50),
+            (zeros, zeros, zeros, 50),
+        ]
+        for (ax, ay, az, hz) in invalid {
+            let f = Gym.extractStationaryHandFeatures(ax: ax, ay: ay, az: az, sampleRateHz: hz,
+                                                       hrBPM: 108, restingHRBPM: 62)
+            XCTAssertEqual(Gym.classifyStationaryVsRest(f), .unavailable)
+            XCTAssertFalse(f.hasUsableMotion)
+            XCTAssertTrue(f.asVector.isEmpty)
+            XCTAssertTrue(Gym.embedBiomechHybrid79D(ax: ax, ay: ay, az: az, sampleRateHz: hz).isEmpty)
+            XCTAssertEqual(Gym.countLowAmplitudeReps(ax: ax, ay: ay, az: az, sampleRateHz: hz), 0)
+        }
+        let rest = synthGymWave(seconds: 8.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.002, ayAmp: 0.002, azAmp: 0.002, gyroAmpDPS: 0.5)
+        let badGyro = [Double](repeating: .nan, count: rest.ax.count)
+        let f = Gym.extractStationaryHandFeatures(ax: rest.ax, ay: rest.ay, az: rest.az,
+                                                   gxDPS: badGyro, gyDPS: rest.gy, gzDPS: rest.gz,
+                                                   hrBPM: .infinity, restingHRBPM: 62)
+        XCTAssertTrue(f.hasUsableMotion)
+        XCTAssertFalse(f.hasGyro)
+        XCTAssertNil(f.hrDeltaBPM)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(f), .stationaryRest)
+        XCTAssertEqual(Gym.embedBiomechHybrid79D(ax: rest.ax, ay: rest.ay, az: rest.az,
+                                                 gxDPS: badGyro, gyDPS: rest.gy, gzDPS: rest.gz),
+                       Gym.embedBiomechHybrid79D(ax: rest.ax, ay: rest.ay, az: rest.az))
+    }
+
+    func testV8HierarchyAbstainsOnIncompleteModelAndCrossFamilyTie() {
+        typealias Gym = GymExerciseIntelligence
+        func score(_ centroids: [String: [[Double]]], _ families: [String: String])
+            -> (family: String?, label: String?, familySim: Double, exactSim: Double) {
+            Gym.scoreBiomechHierarchical(feats: [1], mu: [0], sd: [1], fw: [1], wg: [0],
+                                         centroids: centroids, familyByLabel: families)
+        }
+        let invalid: [([String: [[Double]]], [String: String])] = [
+            (["triband": [[1]]], [:]),
+            (["row": []], ["row": "horizontal_pull"]),
+            (["row": [[1, 0]]], ["row": "horizontal_pull"]),
+            (["row": [[.nan]]], ["row": "horizontal_pull"]),
+            (["row": [[1]]], ["row": "unknown"]),
+        ]
+        for (centroids, families) in invalid {
+            let result = score(centroids, families)
+            XCTAssertNil(result.family)
+            XCTAssertNil(result.label)
+        }
+        let badShape = Gym.scoreBiomechHierarchical(feats: [1], mu: [0], sd: [], fw: [1], wg: [0],
+                                                     centroids: ["row": [[1]]], familyByLabel: ["row": "horizontal_pull"])
+        XCTAssertNil(badShape.family)
+        XCTAssertNil(badShape.label)
+        let families = ["row": "horizontal_pull", "press": "horizontal_push"]
+        for centroids in [["row": [[1.0]], "press": [[1.0]]], ["press": [[1.0]], "row": [[1.0]]]] {
+            let result = score(centroids, families)
+            XCTAssertNil(result.family)
+            XCTAssertNil(result.label)
+        }
+        let valid = score(["row": [[1]], "press": [[0.5]]], families)
+        XCTAssertEqual(valid.family, "horizontal_pull")
+        XCTAssertEqual(valid.label, "row")
+    }
+
     func testV8StationaryHandLowAmpRepsAndBiomechHierarchy() {
         typealias Gym = GymExerciseIntelligence
 

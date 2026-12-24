@@ -1308,6 +1308,54 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertAlmostEqual(summary.rests[0].start_unix, summary.sets[0].end_unix, places=2)
         self.assertAlmostEqual(summary.rests[0].end_unix, summary.sets[1].start_unix, places=2)
 
+    def test_v8_unavailable_motion_does_not_become_a_hold_or_embedding(self):
+        for ax, ay, az, hz in (
+            ([], [], [], 50.0),
+            ([0.0] * 12, [0.0] * 11, [1.0] * 12, 50.0),
+            ([0.0] * 12, [0.0] * 12, [1.0] * 12, 0.0),
+            ([0.0] * 12, [0.0] * 12, [1.0] * 12, float("inf")),
+            ([0.0] * 11 + [float("nan")], [0.0] * 12, [1.0] * 12, 50.0),
+            ([0.0] * 12, [0.0] * 12, [0.0] * 12, 50.0),
+        ):
+            with self.subTest(hz=hz, samples=len(ax)):
+                f = extract_stationary_hand_features(ax, ay, az, sample_rate_hz=hz,
+                                                     hr_bpm=108, resting_hr_bpm=62)
+                self.assertEqual(classify_stationary_vs_rest(f).value, "unavailable")
+                self.assertEqual(f.as_vector(), [])
+                self.assertEqual(embed_biomech_hybrid_79d(ax, ay, az, sample_rate_hz=hz), [])
+                self.assertEqual(count_low_amplitude_reps(ax, ay, az, sample_rate_hz=hz), 0)
+        rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        bad_gyro = [float("nan")] * len(rest[0])
+        f = extract_stationary_hand_features(*rest[:3], bad_gyro, rest[4], rest[5],
+                                             hr_bpm=float("inf"), resting_hr_bpm=62)
+        self.assertTrue(f.has_usable_motion)
+        self.assertFalse(f.has_gyro)
+        self.assertIsNone(f.hr_delta_bpm)
+        self.assertEqual(classify_stationary_vs_rest(f), StationaryHandState.STATIONARY_REST)
+        self.assertEqual(embed_biomech_hybrid_79d(*rest[:3], bad_gyro, rest[4], rest[5]),
+                         embed_biomech_hybrid_79d(*rest[:3]))
+
+    def test_v8_hierarchy_abstains_on_incomplete_model_and_cross_family_tie(self):
+        def score(centroids, families, **kw):
+            return score_biomech_hierarchical([1.0], [0.0], [1.0], [1.0], [0.0], centroids, families, **kw)
+        for centroids, families in (
+            ({"triband": [[1.0]]}, {}),
+            ({"row": []}, {"row": "horizontal_pull"}),
+            ({"row": [[1.0, 0.0]]}, {"row": "horizontal_pull"}),
+            ({"row": [[float("nan")]]}, {"row": "horizontal_pull"}),
+            ({"row": [[1.0]]}, {"row": "unknown"}),
+        ):
+            with self.subTest(centroids=centroids, families=families):
+                self.assertEqual(score(centroids, families)[:2], (None, None))
+        self.assertEqual(score_biomech_hierarchical([1.0], [0.0], [], [1.0], [0.0],
+                                                  {"row": [[1.0]]}, {"row": "horizontal_pull"})[:2], (None, None))
+        for labels in (("row", "press"), ("press", "row")):
+            self.assertEqual(score({label: [[1.0]] for label in labels},
+                                   {"row": "horizontal_pull", "press": "horizontal_push"})[:2], (None, None))
+        self.assertEqual(score({"row": [[1.0]], "press": [[0.5]]},
+                               {"row": "horizontal_pull", "press": "horizontal_push"})[:2],
+                         ("horizontal_pull", "row"))
+
     def test_v8_stationary_hand_low_amp_reps_and_biomech_hierarchy(self):
         # 1. Stationary dead-still rest must NOT trigger isometric hold without HR elevation
         rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)

@@ -1875,6 +1875,7 @@ enum GymExerciseIntelligence {
         case lowAmpPeriodic = "low_amp_periodic"
         case isometricStaticHold = "isometric_static_hold"
         case stationaryRest = "stationary_rest"
+        case unavailable
     }
 
     struct StationaryHandFeatures: Codable, Equatable {
@@ -1894,9 +1895,12 @@ enum GymExerciseIntelligence {
         let rotLinRatio: Double
         let hrDeltaBPM: Double?
         let hasGyro: Bool
+        let hasUsableMotion: Bool
 
         var asVector: [Double] {
-            [
+            // An unavailable window is not a zero-filled model observation.
+            guard hasUsableMotion else { return [] }
+            return [
                 dynRMSG,
                 p95DynG,
                 jerkRMSGPerS,
@@ -1943,15 +1947,20 @@ enum GymExerciseIntelligence {
         hrBPM: Double? = nil,
         restingHRBPM: Double? = nil
     ) -> StationaryHandFeatures {
-        let hrDelta: Double? = (hrBPM != nil && restingHRBPM != nil) ? (hrBPM! - restingHRBPM!) : nil
+        let rawHRDelta: Double? = (hrBPM != nil && restingHRBPM != nil) ? (hrBPM! - restingHRBPM!) : nil
+        let hrDelta: Double? = rawHRDelta.flatMap { $0.isFinite ? $0 : nil }
         let n = min(ax.count, min(ay.count, az.count))
-        guard n >= 12, sampleRateHz > 0.0 else {
+        let axes = [ax, ay, az]
+        guard n >= 12, sampleRateHz.isFinite, sampleRateHz > 0.0,
+              sampleRateHz < Double(Int.max),
+              axes.allSatisfy({ $0.prefix(n).allSatisfy { $0.isFinite } }),
+              axes.contains(where: { $0.prefix(n).contains { $0 != 0.0 } }) else {
             return StationaryHandFeatures(
                 dynRMSG: 0, p95DynG: 0, jerkRMSGPerS: 0, tiltStd: 0, pcaLinearity1D: 0,
                 gyroRMSDPS: 0, gyroDispersionRatio: 0, microTremorRatio: 0,
                 lowAmpACFPeak: 0, lowAmpPeriodS: 0, lowAmpSNR: 0,
                 parPerpDiff: 0, u1GravAlign: 0, rotLinRatio: 0,
-                hrDeltaBPM: hrDelta, hasGyro: false
+                hrDeltaBPM: hrDelta, hasGyro: false, hasUsableMotion: false
             )
         }
         let mx = Stats.mean(Array(ax.prefix(n)))
@@ -2074,7 +2083,9 @@ enum GymExerciseIntelligence {
 
         let hasGyro: Bool
         if let gx = gxDPS, let gy = gyDPS, let gz = gzDPS {
-            hasGyro = min(gx.count, min(gy.count, gz.count)) >= n
+            hasGyro = [gx, gy, gz].allSatisfy { axis in
+                axis.count >= n && axis.prefix(n).allSatisfy { $0.isFinite }
+            }
         } else {
             hasGyro = false
         }
@@ -2095,11 +2106,12 @@ enum GymExerciseIntelligence {
             pcaLinearity1D: pcaLin, gyroRMSDPS: gyroRMS, gyroDispersionRatio: gyroDisp,
             microTremorRatio: tremorRatio, lowAmpACFPeak: max(0.0, bestACF), lowAmpPeriodS: bestPer,
             lowAmpSNR: lowAmpSNR, parPerpDiff: parPerpDiff, u1GravAlign: u1Grav, rotLinRatio: rotLin,
-            hrDeltaBPM: hrDelta, hasGyro: hasGyro
+            hrDeltaBPM: hrDelta, hasGyro: hasGyro, hasUsableMotion: true
         )
     }
 
     static func classifyStationaryVsRest(_ features: StationaryHandFeatures) -> StationaryHandState {
+        guard features.hasUsableMotion else { return .unavailable }
         if features.dynRMSG >= 0.06 {
             return .dynamicExercise
         }
@@ -2120,7 +2132,7 @@ enum GymExerciseIntelligence {
         let f = extractStationaryHandFeatures(
             ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz
         )
-        guard f.dynRMSG >= 0.025, f.dynRMSG < 0.06, f.lowAmpACFPeak >= 0.50, f.lowAmpSNR >= 2.2 else {
+        guard f.hasUsableMotion, f.dynRMSG >= 0.025, f.dynRMSG < 0.06, f.lowAmpACFPeak >= 0.50, f.lowAmpSNR >= 2.2 else {
             return 0
         }
         let n = min(ax.count, min(ay.count, az.count))
@@ -2179,10 +2191,15 @@ enum GymExerciseIntelligence {
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
         sampleRateHz: Double = 50.0
     ) -> [Double] {
-        embedHybrid65D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
-            + extractStationaryHandFeatures(
-                ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz
-            ).asVector
+        let f = extractStationaryHandFeatures(
+            ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz
+        )
+        guard f.hasUsableMotion else { return [] }
+        return embedHybrid65D(
+            ax: ax, ay: ay, az: az,
+            gxDPS: f.hasGyro ? gxDPS : nil, gyDPS: f.hasGyro ? gyDPS : nil, gzDPS: f.hasGyro ? gzDPS : nil,
+            sampleRateHz: sampleRateHz
+        ) + f.asVector
     }
 
     static func scoreBiomechHierarchical(
@@ -2197,23 +2214,36 @@ enum GymExerciseIntelligence {
         exactMinMargin: Double = 0.015
     ) -> (family: String?, label: String?, familySim: Double, exactSim: Double) {
         let d = mu.count
-        guard !centroids.isEmpty, feats.count >= d else { return (nil, nil, 0.0, 0.0) }
+        guard !centroids.isEmpty, d > 0, feats.count >= d,
+              [sd, fw, wg].allSatisfy({ $0.count == d }),
+              [Array(feats.prefix(d)), mu, sd, fw, wg].allSatisfy({ $0.allSatisfy { $0.isFinite } }),
+              sd.allSatisfy({ $0 >= 0.0 }),
+              centroids.allSatisfy({ entry in
+                  guard let family = familyByLabel[entry.key], !family.isEmpty, !entry.value.isEmpty else { return false }
+                  return entry.value.allSatisfy { $0.count == d && $0.allSatisfy { $0.isFinite } }
+              }) else { return (nil, nil, 0.0, 0.0) }
         let raw = (0..<d).map { ((feats[$0] - mu[$0]) / max(1e-6, sd[$0])) * fw[$0] - wg[$0] }
         let norm = raw.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
-        guard norm > 1e-12 else { return (nil, nil, 0.0, 0.0) }
+        guard norm.isFinite, norm > 1e-12 else { return (nil, nil, 0.0, 0.0) }
         let e = raw.map { $0 / norm }
         let exScores = centroids.map { cls, cts -> (String, Double) in
             let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
             return (cls, s)
-        }.sorted { $0.1 > $1.1 }
+        }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
+        guard exScores.allSatisfy({ $0.1.isFinite }) else { return (nil, nil, 0.0, 0.0) }
         var famScores: [String: Double] = [:]
         for (cls, sc) in exScores {
-            let fm = familyByLabel[cls] ?? "unknown"
+            guard let fm = familyByLabel[cls] else { return (nil, nil, 0.0, 0.0) }
             if famScores[fm] == nil || sc > famScores[fm]! { famScores[fm] = sc }
         }
-        let topFam = famScores.sorted { $0.value > $1.value }[0]
+        let ranked = famScores.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        guard let topFam = ranked.first else { return (nil, nil, 0.0, 0.0) }
+        // A cross-family tie contains no evidence for choosing either family.
+        if topFam.key == "unknown" || (ranked.count > 1 && ranked[1].value == topFam.value) {
+            return (nil, nil, topFam.value, topFam.value)
+        }
         let inFam = exScores.filter { familyByLabel[$0.0] == topFam.key }
-        let best = inFam[0]
+        guard let best = inFam.first else { return (nil, nil, 0.0, 0.0) }
         let margin = best.1 - (inFam.count > 1 ? inFam[1].1 : 0.0)
         let famOK = topFam.value >= famMinSim
         let exactOK = famOK && margin >= exactMinMargin
