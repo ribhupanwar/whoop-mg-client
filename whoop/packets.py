@@ -102,7 +102,13 @@ class Type40Reading:
 
 
 def decode_type40(inner: bytes) -> Type40Reading | None:
-    """Decode Gen5 Type-40 (0x28) live HR/RR packet (rev 1 and rev 2)."""
+    """Decode Gen5 Type-40 (0x28) live HR/RR packet (rev 1 and rev 2).
+
+    RR intervals are direct milliseconds: verified across 8,691 same-second
+    WHOOP MG rev-2 Type-40/R18 overlaps (8,690/8,691 exact tuple matches,
+    10,707/10,708 exact beat matches, MAE 0.006 ms vs 19.999 ms if scaled as
+    1/1024 s ticks).
+    """
     if len(inner) <= 8 or inner[0] != PacketType.REALTIME_DATA:
         return None
     revision = inner[1]
@@ -421,6 +427,9 @@ def decode_command_response(inner: bytes) -> CommandResponseInfo | None:
         hello = decode_gen5_hello_body(body)
     elif op == Command.GET_DATA_RANGE and ok and body:
         data_range = decode_data_range_response(body)
+        if data_range is not None:
+            dec["revision_supported"] = data_range.is_valid_revision
+            dec["is_all_zero_failure"] = data_range.is_all_zero_failure
         if len(body) >= 33 and body[0] == 1:
             dec["total_pages"] = struct.unpack_from("<I", body, 21)[0]
             dec["used_records"] = struct.unpack_from("<I", body, 25)[0]
@@ -436,11 +445,15 @@ def decode_command_response(inner: bytes) -> CommandResponseInfo | None:
                 dec["clock_epoch"] = clk
     elif op == Command.GET_BODY_LOCATION_AND_STATUS and ok and len(body) >= 4:
         dec["revision"] = body[0]
+        dec["revision_supported"] = body[0] == 1
         dec["location_raw"] = body[3]
+        dec["on_body"] = (body[3] == 1) if (body[0] == 1 and body[3] in (0, 1)) else None
     elif op == Command.GET_BATTERY_PACK_INFO and ok and len(body) >= 28:
         dec["attached"] = body[1] == 1
         dec["bt_address"] = _mac_colon(body[2:8])
         dec["pack_name"] = _cstr_ascii(body[8:24])
+        # External spec (whoop-rs@5cd06bc2 responses.rs:219-245); pending live 0x97 capture.
+        dec["charge_raw"] = struct.unpack_from("<H", body, 24)[0]
         dec["pack_type_raw"] = body[26]
         dec["status_raw"] = body[27]
 

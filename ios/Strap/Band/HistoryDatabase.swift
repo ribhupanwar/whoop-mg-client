@@ -450,6 +450,11 @@ final class HistoryDatabase {
             WHERE device = ? AND sequence = ? AND unix = ?
             """)
         defer { sqlite3_finalize(lookup) }
+        let boundedLookup = try prepare("""
+            SELECT inner FROM history_sequence_evidence
+            WHERE device = ? AND sequence = ? AND unix > ? AND unix < ?
+            """)
+        defer { sqlite3_finalize(boundedLookup) }
         let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
         defer { sqlite3_finalize(insert) }
 
@@ -461,21 +466,47 @@ final class HistoryDatabase {
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
-            guard let unix = window.expectedArchiveUnix, window.contains(unix) else { continue }
-            guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
-            sqlite3_bind_int64(lookup, 2, Int64(index))
-            sqlite3_bind_int64(lookup, 3, Int64(unix))
-            while true {
-                let status = sqlite3_step(lookup)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw failure() }
-                let payload = try blob(lookup, column: 0)
-                if let sample = try matchingStoredSample(payload),
-                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
-                    matches[index, default: []].insert(payload)
+            if let unix = window.expectedArchiveUnix, window.contains(unix) {
+                guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(lookup, 2, Int64(index))
+                sqlite3_bind_int64(lookup, 3, Int64(unix))
+                while true {
+                    let status = sqlite3_step(lookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let payload = try blob(lookup, column: 0)
+                    if let sample = try matchingStoredSample(payload),
+                       window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
+                        matches[index, default: []].insert(payload)
+                    }
                 }
+                reset(lookup)
+            } else if window.expectedArchiveUnix == nil,
+                      window.expectedArchiveSubsecQ15 == nil,
+                      window.lowerSubsecQ15 != nil,
+                      window.upperSubsecQ15 != nil,
+                      window.upperUnix > window.lowerUnix,
+                      window.upperUnix - window.lowerUnix <= 4_096 {
+                // Sub-second jitter across a burst gap (e.g. 4259 -> 4587 Q15 ticks)
+                // leaves expectedArchiveUnix nil. Only resolve from durable sequence
+                // evidence when strictly inside the bounded (lower, upper) window,
+                // full 112-byte payload matches history_sample, and the match is unique.
+                guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(boundedLookup, 2, Int64(index))
+                sqlite3_bind_int64(boundedLookup, 3, Int64(window.lowerUnix))
+                sqlite3_bind_int64(boundedLookup, 4, Int64(window.upperUnix))
+                while true {
+                    let status = sqlite3_step(boundedLookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let payload = try blob(boundedLookup, column: 0)
+                    if let sample = try matchingStoredSample(payload),
+                       window.containsLive(unix: sample.unix, subsecQ15: sample.header.subsecQ15, sameSlotRetransmission: false) {
+                        matches[index, default: []].insert(payload)
+                    }
+                }
+                reset(boundedLookup)
             }
-            reset(lookup)
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
         let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
