@@ -253,16 +253,17 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         )
         XCTAssertTrue(HealthKitBridge.sleepSamples(for: unconfirmed, sleepType: sleepType).isEmpty)
 
-        // Boundary refinements +/- 30m keep the exact same logical export identity.
+        // Boundary refinements preserving sourceStartUnix keep the exact same logical export identity.
         let refinedOvernight = SleepSession(
             version: SleepSession.algorithmVersion,
-            sourceStartUnix: nightStart - 900,
+            sourceStartUnix: nightStart,
             startUnix: nightStart - 900,
             endUnix: nightStart + 8 * 3600 + 1800,
             staging: overnight.staging,
             heartRate: [],
             movementBouts: 0,
             isEdited: true,
+            sourceEndUnix: nightStart + 8 * 3600,
             bandSleepConfirmed: true,
             timezoneIdentifier: "UTC"
         )
@@ -272,13 +273,14 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         )
         let refinedNap = SleepSession(
             version: SleepSession.algorithmVersion,
-            sourceStartUnix: napStart + 600,
+            sourceStartUnix: napStart,
             startUnix: napStart + 600,
             endUnix: napStart + 4500,
             staging: nap.staging,
             heartRate: [],
             movementBouts: 0,
             isEdited: false,
+            sourceEndUnix: napStart + 3600,
             bandSleepConfirmed: true,
             timezoneIdentifier: "UTC"
         )
