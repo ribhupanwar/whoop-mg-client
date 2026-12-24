@@ -1373,6 +1373,22 @@ final class BandLink: NSObject, ObservableObject {
         else { UserDefaults.standard.removeObject(forKey: key) }
     }
 
+    private func isBondRecoveryPauseActive(at now: Date = Date()) -> Bool {
+        ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: bondRecoveryPausedAt, now: now)
+    }
+
+    /// Consumes an expired recovery pause once and persists a fresh cooldown
+    /// floor so app relaunch cannot turn one bounded probe into unlimited probes.
+    private func beginBoundedRecoveryProbeIfPaused(now: Date = Date(), for id: String) -> Bool {
+        guard let paused = bondRecoveryPausedAt else { return true }
+        guard !ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: paused, now: now) else { return false }
+        bondRecoveryPausedAt = nil
+        persistRecoveryPause(now, for: id)
+        handshakeFailures = 2 // one bounded retry before pausing again
+        lastConnectionRepair = "Bounded bond recovery probe"
+        return true
+    }
+
     private func noteHandshakeFailure() {
         guard !handshakeFailureCountedOnLink else { return }
         handshakeFailureCountedOnLink = true
@@ -2295,7 +2311,7 @@ final class BandLink: NSObject, ObservableObject {
             BackgroundSyncScheduler.shared.setSyncHandler(
                 isEligible: { [weak self] in
                     guard let self else { return false }
-                    return self.preferredBandID != nil && !self.explicitlyDisconnected && self.bondRecoveryPausedAt == nil
+                    return self.preferredBandID != nil && !self.explicitlyDisconnected && !self.isBondRecoveryPauseActive()
                 },
                 onExpiration: { [weak self] in
                     DispatchQueue.main.async {
@@ -4726,8 +4742,12 @@ final class BandLink: NSObject, ObservableObject {
     /// Drop the saved choice without touching the current link; the next
     /// Connect picks whichever strap answers first.
     func forgetPreferredBand() {
+        let forgottenID = preferredBandID
         clearHistoryOffloadIncident()
         preferredBandID = nil
+        if let forgottenID {
+            persistRecoveryPause(nil, for: forgottenID)
+        }
         lastBandBatteryReading = nil
         UserDefaults.standard.removeObject(forKey: LastBandBatteryReading.storageKey)
         preferredBandName = nil
@@ -4801,27 +4821,29 @@ final class BandLink: NSObject, ObservableObject {
     /// Automatically restore and maintain connection to the saved WHOOP band without manual taps.
     func autoConnectIfNeeded() {
         guard !explicitlyDisconnected, !pickerMode, pendingPairID == nil else { return }
-        if let notBefore = reconnectNotBefore, Date() < notBefore { return }
-        if let paused = bondRecoveryPausedAt {
-            guard ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: Date().timeIntervalSince(paused)) else { return }
-            bondRecoveryPausedAt = nil
-            // Persist a fresh cooldown while the bounded probe is in flight.
-            // Relaunching must not turn one recovery probe into unlimited probes.
-            if let id = preferredBandID { persistRecoveryPause(Date(), for: id) }
-            handshakeFailures = 2 // one bounded retry before pausing again
-            lastConnectionRepair = "Bounded bond recovery probe"
-        }
+        let now = Date()
+        if let notBefore = reconnectNotBefore, now < notBefore { return }
         guard let id = preferredBandID, !id.isEmpty else {
             if peripheral == nil && status != .scanning {
                 status = .unpaired
             }
             return
         }
-        wantsConnection = true
+        guard !isBondRecoveryPauseActive(at: now) else { return }
 
-        // 1. If already connected, refresh telemetry, ensure streams, and prevent duplicate sessions
+        // 1. If already connected, refresh telemetry, ensure streams, or advance
+        // an unauthenticated link instead of silently consuming the recovery probe.
         if let peripheral, peripheral.state == .connected {
-            guard hrBondConfirmed else { return }
+            guard hrBondConfirmed else {
+                if !handshakeStarted {
+                    guard beginBoundedRecoveryProbeIfPaused(now: now, for: id) else { return }
+                    wantsConnection = true
+                    advanceInitialNotificationRegistration()
+                    maybeBeginHandshake()
+                }
+                return
+            }
+            wantsConnection = true
             refreshBattery()
             ensureHeartRateStream()
             if status != .draining && status != .authenticating {
@@ -4844,13 +4866,17 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
 
-        // 3. Central check
+        // 3. Central check before consuming an expired recovery cooldown
         guard central.state == .poweredOn else {
             if central.state == .poweredOff { status = .poweredOff }
             return
         }
 
-        // 4. Reset retry counter and attempt immediate reconnect
+        // 4. Consume expired recovery pause atomically now that a probe can run
+        guard beginBoundedRecoveryProbeIfPaused(now: now, for: id) else { return }
+        wantsConnection = true
+
+        // 5. Reset retry counter and attempt immediate reconnect
         reconnectWork?.cancel()
         reconnectWork = nil
         reconnectAttempt = 0
@@ -10315,17 +10341,22 @@ extension BandLink: CBCentralManagerDelegate {
         let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
         guard let restored = peripherals.first(where: { $0.identifier.uuidString == preferredBandID }) else { return }
         let generation = connectionGeneration
+        let now = Date()
+        let recoveryPaused = isBondRecoveryPauseActive(at: now)
         let action = restorationCoordinator.receiveRestoredPeripheral(
             identifier: restored.identifier,
             name: restored.name,
             state: restored.state,
             preferredBandID: preferredBandID,
             explicitlyDisconnected: explicitlyDisconnected,
-            bondRecoveryPaused: bondRecoveryPausedAt != nil,
+            bondRecoveryPaused: recoveryPaused,
             centralPoweredOn: central.state == .poweredOn,
             generation: generation
         )
         if case .ignored = action {} else if case .cancelUnwanted = action {} else {
+            if let id = preferredBandID {
+                _ = beginBoundedRecoveryProbeIfPaused(now: now, for: id)
+            }
             performanceMetrics.restorationResumeCount += 1
             restoredRearmPeer = (restored.state == .connected || restored.state == .connecting)
                 ? restored.identifier : nil
@@ -10338,8 +10369,8 @@ extension BandLink: CBCentralManagerDelegate {
             return
         case .cancelUnwanted:
             wantsConnection = false
-            lastDisconnectionReason = bondRecoveryPausedAt != nil ? .authenticationLost : .explicitDisconnect
-            lastConnectionRepair = bondRecoveryPausedAt != nil
+            lastDisconnectionReason = recoveryPaused ? .authenticationLost : .explicitDisconnect
+            lastConnectionRepair = recoveryPaused
                 ? "Restoration held during bond recovery cooldown"
                 : "Cancelled unwanted restored peripheral"
             central.cancelPeripheralConnection(restored)
@@ -10409,8 +10440,16 @@ extension BandLink: CBCentralManagerDelegate {
             } else {
                 restorationCoordinator.clear()
             }
-            if !explicitlyDisconnected, !pickerMode, pendingPairID == nil, bondRecoveryPausedAt == nil,
+            let now = Date()
+            if !explicitlyDisconnected, !pickerMode, pendingPairID == nil,
+               !isBondRecoveryPauseActive(at: now),
                wantsConnection || preferredBandID != nil {
+                if let id = preferredBandID,
+                   !beginBoundedRecoveryProbeIfPaused(now: now, for: id) {
+                    status = .idle
+                    transportLifecycle = .disconnected(lastDisconnectionReason)
+                    return
+                }
                 wantsConnection = true
                 reconnectSavedPeripheralOrScan()
             } else {

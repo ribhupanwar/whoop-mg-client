@@ -54,6 +54,7 @@ enum BandDeviceHealthDiagnostic: String, Equatable, CaseIterable {
     case unpaired = "Unpaired"
     case bluetoothUnavailable = "Bluetooth unavailable"
     case connectedProtocolNotReady = "Connected (protocol not ready)"
+    case liveHeartRateOnly = "Connected (live HR only)"
     case readyNoSensorPackets = "Ready (awaiting sensor packets)"
     case stalledHistoricalTransfer = "Historical transfer stalled"
     case offWrist = "Off-wrist"
@@ -228,7 +229,7 @@ struct BandConnectionUIStateContract: Equatable {
         } else if isStrapStuck {
             health = .stalledHistoricalTransfer
         } else if status.isConnected && !handshakeConfirmed {
-            health = .connectedProtocolNotReady
+            health = livePacketCount > 0 ? .liveHeartRateOnly : .connectedProtocolNotReady
         } else if wristState == .offWrist {
             health = .offWrist
         } else if handshakeConfirmed && livePacketCount == 0 && !drainActive {
