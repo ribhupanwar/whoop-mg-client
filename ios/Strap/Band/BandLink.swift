@@ -1003,6 +1003,8 @@ final class BandLink: NSObject, ObservableObject {
     private var persistedStressDayKey: String?
     private var persistedStressTimezoneID: String?
     private var persistedStressDeviceID: String?
+    private var stressHydrationPending = true
+    private var stressWriteGeneration = 0
     private var foregroundObserver: NSObjectProtocol?
     private var dayChangeObserver: NSObjectProtocol?
     private var timezoneChangeObserver: NSObjectProtocol?
@@ -2482,37 +2484,88 @@ final class BandLink: NSObject, ObservableObject {
         activeRevisionDeviceID
     }
 
+    // Resolve identity at read time as well as at hydration. A pending pair
+    // must not see live-derived rows from a previously verified band.
+    func stressPresentation(now: Date) -> StressMonitorPresentation {
+        let rows = persistedStressDeviceID == stressDeviceID ? persistedStressMinutes
+            : persistedStressMinutes.filter { !$0.usesLiveTransport }
+        let verified = verifiedV2StressToken != nil && hrBondConfirmed
+            && verifiedV2StressToken == LiveRRRecord.stressDeviceToken(stressDeviceID)
+        return StressMonitorPresentation(v2: stressEngineV2, persistedMinutes: rows,
+            legacy: stress, legacySeries: summary?.stressSeries ?? [], now: now,
+            provisionalLive: liveStressConnected && verified ? liveStressEstimate : nil)
+    }
+
     func hydratePersistedStressMinutesIfNeeded(force: Bool = false, now: Date = Date(), calendar: Calendar = .current) {
         let dayKey = JournalStore.dayKey(for: now, calendar: calendar)
         let tzID = calendar.timeZone.identifier
         let deviceSnapshot = stressDeviceID
-        if !force,
+        if !force, !stressHydrationPending,
            persistedStressDayKey == dayKey,
            persistedStressTimezoneID == tzID,
            persistedStressDeviceID == deviceSnapshot {
             return
         }
-        persistedStressDayKey = dayKey
-        persistedStressTimezoneID = tzID
-        persistedStressDeviceID = deviceSnapshot
-        guard let roDB = try? HistoryDatabase(url: archiveWriter.databaseURL, readOnly: true) else {
-            persistedStressMinutes = []
+        let stamp = Int(now.timeIntervalSince1970)
+        if deviceSnapshot != persistedStressDeviceID {
+            persistedStressMinutes.removeAll { $0.usesLiveTransport }
+        }
+        do {
+            let db = try HistoryDatabase(url: archiveWriter.databaseURL, readOnly: true)
+            let loaded = try db.stressHistoryForDisplay(from: stamp - 86_400, through: stamp,
+                                                        deviceID: deviceSnapshot)
+            persistedStressMinutes = StressEngineV2.StressMinute.history(
+                [loaded, persistedStressMinutes], through: stamp)
+            persistedStressDayKey = dayKey
+            persistedStressTimezoneID = tzID
+            persistedStressDeviceID = deviceSnapshot
+            stressHydrationPending = false
+        } catch {
+            // A locked or not-yet-migrated DB is not a successful empty read.
+            // The next foreground activation or accepted analysis retries.
+            stressHydrationPending = true
+            if !force {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    guard let self, self.stressHydrationPending else { return }
+                    self.hydratePersistedStressMinutesIfNeeded(force: true)
+                }
+            }
+            BLEDiagnosticLog.shared.log("stress hydration deferred: \(error.localizedDescription)")
+        }
+    }
+
+    /// Called only after the request, sync, device, edit, sleep and tail fences.
+    /// Serialize accepted writes without doing SQLite writes on the UI thread.
+    private func persistAcceptedStress(_ result: StressEngineV2.Result?, deviceID: String?) {
+        guard let result, !result.minutes.isEmpty else {
+            hydratePersistedStressMinutesIfNeeded()
             return
         }
-        let nowUnix = Int(now.timeIntervalSince1970)
-        // Hydrate up to 24h so midnight rollover keeps the immediately preceding valid
-        // stress minute available for freshness continuity while charting only today.
-        let windowStart = nowUnix - 86_400
-        let loaded = StressStore.replayPersonalArchive(database: roDB,
-                                                        from: windowStart, through: nowUnix)
-        persistedStressMinutes = loaded
+        let url = archiveWriter.databaseURL
+        stressWriteGeneration += 1
+        let generation = stressWriteGeneration
+        analysisQueue.async { [weak self] in
+            do {
+                let db = try HistoryDatabase(url: url)
+                let changed = try db.commitStressArchive(result, deviceID: deviceID)
+                BLEDiagnosticLog.shared.log("stress persist changed=\(changed) total=\(result.minutes.count)")
+            } catch {
+                BLEDiagnosticLog.shared.log("stress persist failed: \(error.localizedDescription)")
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.stressWriteGeneration == generation,
+                      self.stressDeviceID == deviceID else { return }
+                self.hydratePersistedStressMinutesIfNeeded(force: true)
+            }
+        }
     }
 
     func handleStressDayOrTimezoneChange(now: Date = Date(), calendar: Calendar = .current) {
         let dayKey = JournalStore.dayKey(for: now, calendar: calendar)
         let tzID = calendar.timeZone.identifier
         let deviceSnapshot = stressDeviceID
-        let changed = persistedStressDayKey != dayKey
+        let changed = stressHydrationPending || persistedStressDayKey != dayKey
             || persistedStressTimezoneID != tzID
             || persistedStressDeviceID != deviceSnapshot
         if changed {
@@ -2684,6 +2737,7 @@ final class BandLink: NSObject, ObservableObject {
     func historyForegroundDidBecomeActive() {
         let now = Date()
         guard foregroundHistoryIntent.activate(at: now) else { return }
+        hydratePersistedStressMinutesIfNeeded(force: persistedStressMinutes.isEmpty, now: now)
         foregroundMaintenanceWork?.cancel()
         foregroundMaintenanceWork = nil
         if !isConnected { autoConnectIfNeeded() }
@@ -3152,8 +3206,9 @@ final class BandLink: NSObject, ObservableObject {
             guard !cancellation.isCancelled else { return }
             fresh.stressEngineV2 = StressEngineV2.buildPersonalArchive(
                 samples: samples, liveRecords: retainedLiveRecords, sleepWindows: sleepWindows,
-                workoutWindows: sleepWindows + workoutWindows, priorDays: allDays,
-                nowUnix: nowUnix, calendar: calendar, liveEvidenceDeviceID: stressDeviceSnapshot)
+                workoutWindows: workoutWindows, priorDays: allDays,
+                nowUnix: nowUnix, calendar: calendar, liveEvidenceDeviceID: stressDeviceSnapshot,
+                deferCalibrationWrite: true)
             let workoutSpans = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
             // V3 research uses the retained, corrected sleep sessions plus a cached 14-day
             // calibration reference so bounded 72h rolling windows still unlock V3 scoring.
@@ -3182,23 +3237,6 @@ final class BandLink: NSObject, ObservableObject {
                 cachedReference: resolvedV3Ref
             )
             guard !cancellation.isCancelled else { return }
-            // V2 was built once above with reconciled days; persist that same result.
-            // Durable stress persistence: store the freshly scored minutes so the
-            // live and historical continuity path can replay them without a full
-            // recompute. Idempotent per (modelVersion, unix); a model-version bump
-            // invalidates only the affected minutes. Failure to persist is logged
-            // but never blocks publishing the in-memory result.
-            if let stressResult = fresh.stressEngineV2, !stressResult.minutes.isEmpty {
-                do {
-                    let stressDB = try HistoryDatabase(url: databaseURL)
-                    let inserted = try StressStore.persistPersonalArchive(stressResult, to: stressDB)
-                    if inserted > 0 {
-                        BLEDiagnosticLog.shared.log("stress persist model=\(StressEngineV2.modelVersion) inserted=\(inserted) total=\(stressResult.minutes.count)")
-                    }
-                } catch {
-                    BLEDiagnosticLog.shared.log("stress persist failed: \(error.localizedDescription)")
-                }
-            }
             // Use the newly analyzed nights for sleep consistency. The
             // previously persisted day can still describe the pre-edit bounds.
             let nights = Array(allDays.map { day in
@@ -3377,7 +3415,21 @@ final class BandLink: NSObject, ObservableObject {
                            repairedHistoricalSleepDays: repairedOlderSleepKeys,
                            canonicalStrainDays: authoritativeStrainKeys,
                            daysWithCompleteOxygenCoverage: verifiedOxygenDays)
-                self.summary = finalFresh
+                var accepted = finalFresh
+                if var stress = accepted.stressEngineV2 {
+                    StressEngineV2.acceptPersonalCalibration(&stress)
+                    accepted.stressEngineV2 = stress
+                }
+                // Keep the previous qualified window even when a partial
+                // build finishes before its predecessor's SQLite write.
+                if let previous = self.stressEngineV2 {
+                    let sameDevice = self.persistedStressDeviceID == stressDeviceSnapshot
+                    let prior = sameDevice ? previous.minutes : previous.minutes.filter { !$0.usesLiveTransport }
+                    let retained = StressEngineV2.StressMinute.history(
+                        [self.persistedStressMinutes, prior], through: nowUnix)
+                    if retained != self.persistedStressMinutes { self.persistedStressMinutes = retained }
+                }
+                self.summary = accepted
                 if let result = finalFresh.stressEngineV2, let reference = result.reference {
                     self.personalStressReferenceSnapshot = (reference, result.diagnostics.modelVersion)
                 } else {
@@ -3424,7 +3476,7 @@ final class BandLink: NSObject, ObservableObject {
                     self.historySyncError = "Results updated, but analysis checkpoints could not be saved: \(checkpointError)"
                 }
                 self.consecutiveForegroundRecoverySlices = 0
-                self.hydratePersistedStressMinutesIfNeeded(force: true)
+                self.persistAcceptedStress(accepted.stressEngineV2, deviceID: stressDeviceSnapshot)
                 if self.metricsRefreshPending {
                     self.metricsRefreshPending = false
                     self.recalculateRetainedMetrics()
@@ -3541,7 +3593,16 @@ final class BandLink: NSObject, ObservableObject {
     /// Hybrid HRV + HR estimator with confidence tiers, motion gating,
     /// and EMA smoothing. Runs alongside the protected StressWindows path.
     var stressEngineV2: StressEngineV2.Result? {
-        summary?.stressEngineV2
+        guard let result = summary?.stressEngineV2,
+              result.diagnostics.modelVersion == StressEngineV2.modelVersion else { return nil }
+        // Mixed summaries cannot safely replay another device's live evidence.
+        // Device-independent R18 remains available from personal SQLite history.
+        if let token = result.liveEvidenceToken {
+            guard token == LiveRRRecord.stressDeviceToken(stressDeviceID) else { return nil }
+        } else if result.minutes.contains(where: { $0.usesLiveTransport }) {
+            return nil
+        }
+        return result
     }
 
     /// Corrected bounds select the sensor samples used for nightly metrics;
@@ -4911,6 +4972,8 @@ final class BandLink: NSObject, ObservableObject {
             liveRRSourceWindows.ingest(received)
             if verifiedV2StressToken != stressToken {
                 verifiedV2StressWindows = LiveRRSourceWindows()
+                liveStressEstimate = nil
+                lastLiveStressAttemptUnix = nil
                 verifiedV2StressToken = stressToken
             }
             if stressToken != nil { verifiedV2StressWindows.ingest(received) }

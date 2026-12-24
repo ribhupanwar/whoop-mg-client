@@ -4509,10 +4509,6 @@ final class HistoryDatabase {
 
     // MARK: - Stress minute persistence
 
-    /// Persist scored stress minutes for a model version. Idempotent: a minute
-    /// already stored for `(modelVersion, unix)` is left untouched, so replaying
-    /// the same capture never duplicates or mutates durable history. Returns the
-    /// number of newly inserted minutes.
     private func migrateStressMinuteDeviceColumnIfNeeded() throws {
         let ddl: String? = try {
             let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'stress_minute'")
@@ -4561,10 +4557,29 @@ final class HistoryDatabase {
         guard !minutes.isEmpty else { return 0 }
         let normalizedDevice = Self.normalizedStressDeviceID(deviceID) ?? ""
         return try transaction {
-            let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload, device_id) VALUES (?, ?, ?, ?)")
+            // BEGIN IMMEDIATE serializes the comparison and write. Read only
+            // the exact key, never the wildcard device view or an unbounded range.
+            let existing = try prepare("SELECT payload FROM stress_minute WHERE model_version = ? AND unix = ? AND device_id = ?")
+            defer { sqlite3_finalize(existing) }
+            let statement = try prepare("""
+                INSERT INTO stress_minute (model_version, unix, payload, device_id) VALUES (?, ?, ?, ?)
+                ON CONFLICT(model_version, device_id, unix) DO UPDATE SET payload = excluded.payload
+                """)
             defer { sqlite3_finalize(statement) }
             var changed = 0
             for minute in minutes {
+                sqlite3_reset(existing)
+                sqlite3_bind_int64(existing, 1, Int64(modelVersion))
+                sqlite3_bind_int64(existing, 2, Int64(minute.unix))
+                sqlite3_bind_text(existing, 3, normalizedDevice, -1, transient)
+                let status = sqlite3_step(existing)
+                if status == SQLITE_ROW {
+                    let old = try decoder.decode(StressEngineV2.StressMinute.self, from: blob(existing, column: 0))
+                    guard minute.improves(on: old) else { continue }
+                } else if status != SQLITE_DONE {
+                    throw failure()
+                }
+                sqlite3_reset(existing)
                 sqlite3_reset(statement); sqlite3_clear_bindings(statement)
                 sqlite3_bind_int64(statement, 1, Int64(modelVersion))
                 sqlite3_bind_int64(statement, 2, Int64(minute.unix))
@@ -4583,6 +4598,37 @@ final class HistoryDatabase {
                        deviceID: String? = nil) throws -> [StressEngineV2.StressMinute] {
         try stressMinutes(inDeviceScope: Self.normalizedStressDeviceID(deviceID),
                           modelVersion: modelVersion, from: start, through: end)
+    }
+
+    func commitStressArchive(_ result: StressEngineV2.Result, deviceID: String?) throws -> Int {
+        guard result.diagnostics.modelVersion == StressEngineV2.modelVersion else { return 0 }
+        return try transaction {
+            let personal = try StressStore.persistPersonalArchive(result, to: self)
+            guard let device = Self.normalizedStressDeviceID(deviceID),
+                  let token = result.liveEvidenceToken,
+                  token == LiveRRRecord.stressDeviceToken(device) else { return personal }
+            return try personal + commitStressMinutes(result.minutes.filter { $0.usesLiveTransport },
+                modelVersion: StressEngineV2.modelVersion, deviceID: device)
+        }
+    }
+
+    /// Shared R18 rows have no provable band identity. Only retained live RR
+    /// minutes from the matching device namespace can supplement them.
+    func stressHistoryForDisplay(from start: Int, through end: Int, deviceID: String?) throws
+        -> [StressEngineV2.StressMinute] {
+        let version = StressEngineV2.modelVersion
+        let personal = try personalStressMinutes(modelVersion: version, from: start, through: end)
+            .filter { !$0.usesLiveTransport && $0.qualifiesForHistory }
+        guard let device = Self.normalizedStressDeviceID(deviceID),
+              try hasTable("stress_minute") else { return personal }
+        let columns = try prepare("SELECT 1 FROM pragma_table_info('stress_minute') WHERE name = 'device_id'")
+        defer { sqlite3_finalize(columns) }
+        let status = sqlite3_step(columns)
+        if status == SQLITE_DONE { return personal }
+        guard status == SQLITE_ROW else { throw failure() }
+        let live = try stressMinutes(inDeviceScope: device, modelVersion: version, from: start, through: end)
+            .filter { $0.usesLiveTransport && $0.qualifiesForHistory }
+        return personal + live
     }
 
     /// Personal/legacy account history uses the empty scope, not all scopes.

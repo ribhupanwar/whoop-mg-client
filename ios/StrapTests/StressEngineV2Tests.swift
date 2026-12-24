@@ -194,6 +194,10 @@ final class StressEngineV2Tests: XCTestCase {
         let result = StressEngineV2.build(samples: samples, nowUnix: sparseStart + 59, calendar: utc)
         let minute = try XCTUnwrap(result.minutes.last)
         XCTAssertEqual(minute.method, .hrOnly)
+        let single = StressEngineV2.build(samples: Array(samples.dropLast(2)),
+            nowUnix: sparseStart + 59, calendar: utc)
+        XCTAssertEqual(single.minutes.last?.method, .unavailable)
+        XCTAssertNil(single.live)
         XCTAssertEqual(minute.measuredDurationSeconds, 3)
         XCTAssertEqual(result.awakeSplit.measuredDurationSeconds, 3)
         XCTAssertEqual(result.awakeSplit.estimatedDurationSeconds, 0)
@@ -853,6 +857,10 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(active.minutes.first?.unix, target)
         XCTAssertEqual(active.minutes.first?.method, .hrv)
         XCTAssertEqual(active.reference, personalReference)
+        XCTAssertEqual(try db.commitStressArchive(active, deviceID: deviceB), 1)
+        XCTAssertEqual(try db.stressHistoryForDisplay(from: target, through: end, deviceID: deviceB), active.minutes)
+        XCTAssertTrue(try db.stressHistoryForDisplay(from: target, through: end, deviceID: deviceA).isEmpty)
+        XCTAssertTrue(try db.stressHistoryForDisplay(from: target, through: end, deviceID: nil).isEmpty)
         XCTAssertEqual(StressEngineV2.personalArchiveReferenceForVerifiedLive(personalReference: nil,
             personalModelVersion: nil, nowUnix: end, verifiedDeviceID: deviceB), personalReference)
         XCTAssertEqual(defaults.data(forKey: bKey), oldBBytes)
@@ -920,6 +928,7 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertTrue(presentation.isRecent)
         XCTAssertEqual(presentation.index, 1.42)
         XCTAssertEqual(presentation.lastUnix, midnight - 60)
+        XCTAssertEqual(presentation.rollingSeries.map(\.unix), [preMidnightMinute.unix])
         XCTAssertTrue(presentation.series.isEmpty, "Today's chart series must remain scoped to today's calendar day")
 
         let staleTime = Date(timeIntervalSince1970: Double(midnight - 60 + StressEngineV2.freshnessSeconds + 30))
@@ -934,5 +943,98 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertTrue(expired.usesV2)
         XCTAssertFalse(expired.isRecent)
         XCTAssertEqual(expired.band, "LAST ESTIMATE")
+    }
+
+    func testStressConflictPolicySurvivesRelaunchInBothOrders() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let t = 1_800_000_000
+        let good = StressEngineV2.StressMinute(unix: t, index: 0, unclampedScore: 0, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 60, hr: 60,
+            measuredDurationSeconds: 60, estimated: false, provenance: "qualified zero")
+        let rejected = StressEngineV2.StressMinute(unix: t, index: 0, unclampedScore: nil, method: .unavailable,
+            confidence: .none, source: .none, rrBeats: 0, hr: nil,
+            measuredDurationSeconds: 0, estimated: false, provenance: "off wrist")
+        let weak = StressEngineV2.StressMinute(unix: t, index: 2, unclampedScore: nil, method: .hrOnly,
+            confidence: .medium, source: .none, rrBeats: 0, hr: 80,
+            measuredDurationSeconds: 3, estimated: false, provenance: "partial")
+        do {
+            let db = try HistoryDatabase(url: url)
+            XCTAssertEqual(try db.commitStressMinutes([rejected], modelVersion: 2), 1)
+            XCTAssertEqual(try db.commitStressMinutes([weak], modelVersion: 2), 1)
+            XCTAssertEqual(try db.commitStressMinutes([good], modelVersion: 2), 1)
+            XCTAssertEqual(try db.commitStressMinutes([weak, rejected, good], modelVersion: 2), 0)
+        }
+        let db = try HistoryDatabase(url: url, readOnly: true)
+        let replay = try db.stressHistoryForDisplay(from: t, through: t, deviceID: nil)
+        XCTAssertEqual(replay, [good])
+        let legacy = StressResult(index: nil, reason: nil, diagnostics: nil)
+        func show(_ age: Int, live: StressEngineV2.StressMinute? = nil) -> StressMonitorPresentation {
+            StressMonitorPresentation(v2: nil, persistedMinutes: replay + [weak, rejected],
+                legacy: legacy, legacySeries: [], now: Date(timeIntervalSince1970: Double(t + age)),
+                calendar: utc, provisionalLive: live)
+        }
+        XCTAssertNil(show(-1).index)
+        XCTAssertTrue(show(599).isRecent)
+        XCTAssertFalse(show(600).isRecent)
+        XCTAssertEqual(show(86_400).index, 0)
+        XCTAssertNil(show(86_401).index)
+        XCTAssertTrue(show(86_401).rollingSeries.isEmpty)
+        let live = StressEngineV2.StressMinute(unix: t + 719, index: 1.3, unclampedScore: 1.3,
+            method: .hrv, confidence: .low, source: .type40, rrBeats: 100, hr: 64,
+            measuredDurationSeconds: 0, estimated: true, provenance: "verified RR")
+        XCTAssertFalse(show(718, live: live).isRecent)
+        XCTAssertEqual(show(719, live: live).index, 1.3)
+        XCTAssertTrue(show(808, live: live).isProvisionalLive)
+        XCTAssertEqual(show(809, live: live).band, "LAST ESTIMATE")
+        XCTAssertEqual(show(809, live: live).lastUnix, t)
+        XCTAssertEqual(show(809, live: live).rollingSeries.count, 1)
+        XCTAssertFalse(show(720).isRecent, "disconnected")
+        XCTAssertTrue(show(721, live: live).isRecent, "qualified input returned")
+    }
+
+    func testPartialBuildCannotMaskSameTimestampPersistedMinute() throws {
+        let start = 1_700_049_600
+        let t = start + 3 * 86_400
+        let partial = StressEngineV2.build(samples: quietAwakeDays(dayCount: 3) +
+            [quietMinute(unix: t)[0]], nowUnix: t + 1, calendar: utc)
+        XCTAssertEqual(partial.minutes.last?.method, .unavailable)
+        let saved = StressEngineV2.StressMinute(unix: t, index: 1.25, unclampedScore: nil, method: .hrv,
+            confidence: .high, source: .historical, rrBeats: 60, hr: 60,
+            measuredDurationSeconds: 60, estimated: false, provenance: "saved")
+        let display = StressMonitorPresentation(v2: partial, persistedMinutes: [saved],
+            legacy: StressResult(index: nil, reason: nil, diagnostics: nil), legacySeries: [],
+            now: Date(timeIntervalSince1970: Double(t + 1)), calendar: utc)
+        XCTAssertEqual(display.index, saved.index)
+        XCTAssertEqual(display.rollingSeries.last?.unix, t)
+    }
+
+    func testDailyStressSplitsKeepWorkoutAndSleepBoundariesSeparate() {
+        let t = 1_700_049_600 + 3 * 86_400
+        let samples = quietAwakeDays(dayCount: 3) + quietMinute(unix: t)
+            + quietMinute(unix: t + 60) + quietMinute(unix: t + 120)
+        let result = StressEngineV2.build(samples: samples,
+            sleepWindows: [(start: t, end: t + 59)],
+            workoutWindows: [(start: t + 60, end: t + 119)], nowUnix: t + 179, calendar: utc)
+        XCTAssertEqual(result.sleepSplit.windows, 1)
+        XCTAssertEqual(result.awakeSplit.windows, 2)
+        XCTAssertEqual(result.outsideWorkoutSplit.windows, 1)
+    }
+
+    func testCancelledBuildDoesNotChangePersonalCalibration() throws {
+        let key = StressEngineV2.calibrationDefaultsKey()
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+        defaults.removeObject(forKey: key)
+        let samples = quietAwakeDays(dayCount: 3)
+        var pending = StressEngineV2.buildPersonalArchive(samples: samples,
+            nowUnix: try XCTUnwrap(samples.last).unix, calendar: utc, liveEvidenceDeviceID: nil,
+            deferCalibrationWrite: true)
+        XCTAssertNotNil(pending.calibrationToSave)
+        XCTAssertNil(defaults.data(forKey: key))
+        StressEngineV2.acceptPersonalCalibration(&pending)
+        XCTAssertNil(pending.calibrationToSave)
+        XCTAssertNotNil(defaults.data(forKey: key))
     }
 }
