@@ -49,6 +49,7 @@ struct StrapAICoachView: View {
         let recovery = store.band.recoveryNight?.dateKey == today ? store.band.recovery.score : nil
         return CoachBiometricSnapshotBuilder.build(
             days: store.band.days,
+            runningObservations: store.qualifiedRunningVO2Observations,
             recoveryScore: recovery,
             dayStrain: dayStrain,
             lastCaptureHRV: store.lastCapture?.hrv.rmssdMS,
@@ -102,7 +103,7 @@ struct StrapAICoachView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Personal metrics are not shared")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("Cloud Coach cannot read your saved HRV, RHR, recovery, sleep or strain until you opt in. General coaching still works.")
+                        Text("Cloud Coach cannot read your saved vitals, recovery, sleep, strain, running estimates or workouts until you opt in. General coaching still works.")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                         Button("Review health sharing") {
@@ -500,7 +501,9 @@ struct StrapAICoachView: View {
             Answer in the user's language (including Hinglish).
             Use STRAP measurements only when relevant to the current question. General knowledge questions must be answered even when personal data is unavailable.\n            Prioritize the latest user question. Never repeat unrelated advice from previous turns.
             When asked about recovery, sleep, or training:
-            - Interpret metrics in context (e.g. explain why HRV changed, or why recovery is green/yellow/red).
+            Separate observations, estimates and recommendations. Avoid causal or diagnostic claims.
+            For training, distinguish completed days from today. Offer an easy or rest option when readiness is uncertain.
+            For HYROX, separate running from station work. Never infer reps, station identity or pace gains from heart rate.
             - Compare today's in-progress values against yesterday and 7-day baselines.
             - For training questions ("Should I run?", "What should I do?"), provide 2-3 specific, actionable suggestions.
             - Do not merely recite numbers; explain what they mean for the athlete's day.
