@@ -165,7 +165,12 @@ ATT_DEFAULT_MTU = 23
 
 def mtu_report(client):
     """Report the initial and negotiated ATT MTU separately."""
-    negotiated = getattr(client, "mtu_size", None)
+    try:
+        negotiated = getattr(client, "mtu_size", None)
+    except AssertionError:
+        # WinRT can clear its GATT session before the diagnostic property read.
+        # MTU is then unknown; never substitute a negotiated value.
+        negotiated = None
     return {
         "initial_mtu": ATT_DEFAULT_MTU,
         "negotiated_mtu": negotiated,
@@ -1411,6 +1416,23 @@ class WhoopWindowsBridgeSession:
 
         return handler
 
+    def _require_initialization_link(self, stage: str) -> None:
+        if not self.client.is_connected:
+            self.state.marker("initialization_link_lost", stage=stage)
+            raise RuntimeError(f"BLE link disconnected at {stage}; reconnect before sending commands")
+
+    async def _read_dis_value(self, uuid: str, key: str) -> bytes:
+        stage = f"device_info:{key}"
+        self._require_initialization_link(stage + ":before")
+        self.state.marker("dis_read_start", field=key)
+        try:
+            raw = await self.client.read_gatt_char(uuid)
+        except Exception as exc:
+            self.state.marker("dis_read_error", field=key, error_type=type(exc).__name__, connected=bool(self.client.is_connected))
+            raise
+        self.state.marker("dis_read_end", field=key, connected=bool(self.client.is_connected))
+        return raw
+
     async def read_device_info(self) -> dict[str, Any]:
         info: dict[str, Any] = {}
         services = getattr(self.client, "services", None)
@@ -1425,22 +1447,24 @@ class WhoopWindowsBridgeSession:
                     props = {str(p).lower() for p in getattr(char, "properties", ())}
                     if key and "read" in props:
                         try:
-                            raw = await self.client.read_gatt_char(char.uuid)
+                            raw = await self._read_dis_value(char.uuid, key)
                             val = sanitize_dis_string(bytes(raw))
                             info[key] = redact_serial(val) if key == "serial" else val
                         except Exception as exc:
                             info[f"{key}_error"] = type(exc).__name__
+                        self._require_initialization_link(f"device_info:{key}:after")
             elif suuid == BATTERY_SERVICE:
                 for char in service.characteristics:
                     cuuid = str(char.uuid).lower()
                     props = {str(p).lower() for p in getattr(char, "properties", ())}
                     if cuuid == BATTERY_LEVEL_UUID and "read" in props:
                         try:
-                            raw = await self.client.read_gatt_char(char.uuid)
+                            raw = await self._read_dis_value(char.uuid, "battery")
                             if raw:
                                 info["battery_pct"] = int(raw[0])
                         except Exception as exc:
                             info["battery_error"] = type(exc).__name__
+                        self._require_initialization_link("device_info:battery:after")
         self.dis_info = info
         return info
 
@@ -1519,12 +1543,15 @@ class WhoopWindowsBridgeSession:
             self.state.ack_tracker.cancel(waiter)
             return None
 
-    async def initialize(self) -> CommandAck | None:
-        """Safe initialization: DIS read, subscribe, CLIENT_HELLO (0x91) + verified ACK."""
-        dis = await self.read_device_info()
+    async def initialize(self, *, hello_first: bool = False) -> CommandAck | None:
+        """Default DIS-first; opt-in diagnostic may defer DIS until successful HELLO."""
+        self._require_initialization_link("before_initialize")
+        dis = {} if hello_first else await self.read_device_info()
         mtu = mtu_report(self.client)
+        self._require_initialization_link("device_info_mtu")
         self.state.marker(
             "session_start",
+            device_info_deferred=hello_first,
             firmware=dis.get("firmware_revision", "unknown"),
             hardware=dis.get("hardware_revision", "unknown"),
             model=dis.get("model", "unknown"),
@@ -1532,13 +1559,17 @@ class WhoopWindowsBridgeSession:
             initial_mtu=mtu["initial_mtu"],
             negotiated_mtu=mtu["negotiated_mtu"],
         )
-        print("=== Device Info ===")
-        for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
-            if key in dis:
-                print(f"  {key}: {dis[key]}")
+        if hello_first:
+            print("=== Diagnostic: device information deferred until positive CLIENT_HELLO ===")
+        else:
+            print("=== Device Info ===")
+            for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
+                if key in dis:
+                    print(f"  {key}: {dis[key]}")
 
         print("\n=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===")
         subscribed, auth_blocked = await self.subscribe_channels()
+        self._require_initialization_link("initial_subscriptions")
         print(f"  subscribed ({len(subscribed)}): {[short_char_name(u) for u in subscribed]}")
 
         if auth_blocked or GEN5.cmd_from not in self.subscribed_uuids:
@@ -1552,6 +1583,7 @@ class WhoopWindowsBridgeSession:
             )
             await asyncio.sleep(0.8)
             subscribed, auth_blocked = await self.subscribe_channels()
+            self._require_initialization_link("post_bond_subscriptions")
             print(f"  post-bond subscribed ({len(subscribed)}): {[short_char_name(u) for u in subscribed]}")
             if auth_blocked or GEN5.cmd_from not in self.subscribed_uuids:
                 raise AuthRequired("fd4b0003 notify subscription failed; pair strap in Windows Settings and retry")
@@ -1575,6 +1607,15 @@ class WhoopWindowsBridgeSession:
                 f"wrist_on={hi['wrist_on']} charging={hi['charging']} "
                 f"hr_broadcast={hi['hr_broadcast']} batt={hi['battery_pct']}%"
             )
+        if hello_first and ack.is_success:
+            self._require_initialization_link("after_hello")
+            dis = await self.read_device_info()
+            self._require_initialization_link("after_deferred_device_info")
+            self.state.marker("device_info_after_hello", firmware=dis.get("firmware_revision", "unknown"), hardware=dis.get("hardware_revision", "unknown"), model=dis.get("model", "unknown"))
+            print("=== Device Info (after HELLO) ===")
+            for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
+                if key in dis:
+                    print(f"  {key}: {dis[key]}")
         await self._renew_standard_hr_after_hello()
         return ack
 
@@ -1795,6 +1836,7 @@ async def run_windows_bridge(
     hello_only: bool = False,
     probe_modes: bool = False,
     r22_readback_only: bool = False,
+    hello_first: bool = False,
     history_peek_seconds: float = 0.0,
     verbose: bool = False,
     connect_timeout: float = 45.0,
@@ -1803,6 +1845,9 @@ async def run_windows_bridge(
     """Run the full bounded Windows WHOOP 5/MG BLE bridge session."""
     from bleak import BleakClient
     from bleak.exc import BleakError
+
+    if hello_first and not r22_readback_only:
+        raise ValueError("HELLO-first is restricted to R22 readback-only diagnostics")
 
     resolved_out = resolve_non_clobber_out_path(out_path)
     if resolved_out != Path(out_path):
@@ -1841,7 +1886,7 @@ async def run_windows_bridge(
                     client, state, ack_timeout=ack_timeout, verbose=verbose
                 )
                 try:
-                    hello_ack = await session.initialize()
+                    hello_ack = await session.initialize(hello_first=hello_first)
                     if hello_ack is None or not hello_ack.is_success:
                         print(
                             "\nAborting capture: CLIENT_HELLO was not positively acknowledged on fd4b0003."
