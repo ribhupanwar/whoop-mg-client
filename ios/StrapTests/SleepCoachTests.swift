@@ -313,4 +313,164 @@ final class SleepCoachTests: XCTestCase {
         XCTAssertEqual(SleepReport.experimentalPerformance(
             sufficiency: 0, consistency: 0, efficiency: 0, highStress: 100), 0)
     }
+
+    // MARK: - Live Sleep Plan Integration (Strain, Naps, Midnight, DST, Late Data)
+
+    @MainActor
+    func testAppStoreSleepPlanHandlesMissingStrainAndPreviewModeWithoutFabricating() {
+        let suite = "strap.sleepplan.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(defaults: defaults)
+        store.settings.designPreview = false
+        store.settings.sleepNeedHours = 8.0
+        store.settings.wakeTimeMinutes = 7 * 60
+        let liveEmpty = store.sleepPlan(nextWake: nil)
+        XCTAssertEqual(liveEmpty.needHours, 8.0 + SleepCoach.strainAdditionalHours(dayStrain: store.currentLocalStrain() ?? 0), accuracy: 0.0001)
+        if store.currentLocalStrain() == nil {
+            XCTAssertEqual(liveEmpty.additionalHours, 0, accuracy: 0.0001)
+        }
+
+        store.settings.designPreview = true
+        let preview = store.sleepPlan(nextWake: nil)
+        XCTAssertEqual(preview.needHours, 9.0, accuracy: 0.0001)
+        XCTAssertEqual(preview.additionalHours, 0, accuracy: 0.0001)
+    }
+
+    func testLivePlanWiresQualifiedTodayStrainAndLeavesMissingOrImportedStrainUnapplied() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let now = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 11, day: 10, hour: 21)))
+        let todayKey = JournalStore.dayKey(for: now, calendar: cal)
+        let priorDays = (7...9).map { d in
+            DayMetrics(dateKey: String(format: "2026-11-%02d", d),
+                       state: "sleep", restingHR: 56, lnRMSSD: log(55),
+                       hrvWindowSeconds: 300, sleepHours: 8.0,
+                       sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: 6.0, steps: 7000, sleepDurationReliable: true,
+                       restingHRWindowSeconds: 300)
+        }
+        var imported = WhoopImportedDay(dateKey: todayKey)
+        imported.strain = 20.0
+
+        // Missing local strain must keep additionalHours == 0 (never fabricated or borrowed from WHOOP CSV).
+        let missingStrain = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: priorDays, sessions: [],
+            imported: [todayKey: imported], liveDayStrain: nil, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, now: now, calendar: cal
+        )
+        XCTAssertEqual(missingStrain.additionalHours, 0, accuracy: 0.0001)
+        XCTAssertEqual(missingStrain.needHours, 8.0, accuracy: 0.0001)
+
+        // Two independently qualified today strains produce distinct sleep targets & bedtimes.
+        let lowToday = DayMetrics(dateKey: todayKey, state: "awake", restingHR: nil, lnRMSSD: nil,
+                                  hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+                                  strain: 7.0, steps: 5000)
+        let lowPlan = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: priorDays + [lowToday], sessions: [],
+            liveDayStrain: nil, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, now: now, calendar: cal
+        )
+        XCTAssertEqual(lowPlan.additionalHours, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(lowPlan.needHours, 8.25, accuracy: 0.0001)
+
+        let highToday = DayMetrics(dateKey: todayKey, state: "awake", restingHR: nil, lnRMSSD: nil,
+                                   hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+                                   strain: 21.0, steps: 14000)
+        let highPlan = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: priorDays + [highToday], sessions: [],
+            liveDayStrain: nil, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, now: now, calendar: cal
+        )
+        XCTAssertEqual(highPlan.additionalHours, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(highPlan.needHours, 8.75, accuracy: 0.0001)
+        XCTAssertLessThan(highPlan.bedtimeMinutes, lowPlan.bedtimeMinutes)
+
+        // Live strain arriving later on the same day updates the target even before `days` archives it.
+        let liveUpdated = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: priorDays, sessions: [],
+            liveDayStrain: 14.0, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, now: now, calendar: cal
+        )
+        XCTAssertEqual(liveUpdated.additionalHours, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(liveUpdated.needHours, 8.5, accuracy: 0.0001)
+    }
+
+    func testLivePlanRespectsPhysiologicalDayMidnightNapsDSTAndCorrections() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let now = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 0, minute: 15)))
+        let scheduledWake = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 7, minute: 0)))
+        let yesterdayKey = "2026-10-31"
+        let todayKey = "2026-11-01"
+
+        // 3 recent short nights -> 3 * 1h = 3h debt (capped at 2h before nap credit).
+        let prior = (29...31).map { dayNum in
+            DayMetrics(dateKey: String(format: "2026-10-%02d", dayNum), state: "sleep",
+                       restingHR: 56, lnRMSSD: log(55), hrvWindowSeconds: 300,
+                       sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: 18.0, steps: 8000, sleepDurationReliable: true,
+                       restingHRWindowSeconds: 300)
+        }
+        // Yesterday's live strain key is stale at 00:15 after midnight -> must NOT leak into today.
+        let staleStrainPlan = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: prior, sessions: [],
+            liveDayStrain: 21.0, liveDayStrainDateKey: yesterdayKey,
+            wakeMinutes: 420, scheduledWake: scheduledWake, now: now, calendar: cal
+        )
+        XCTAssertEqual(staleStrainPlan.additionalHours, 0, accuracy: 0.0001)
+        // America/New_York 2026-11-01 falls back at 02:00 (25h civil day): 10h before 07:00 EDT->EST is 22:00!
+        XCTAssertEqual(staleStrainPlan.needHours, 10.0, accuracy: 0.0001)
+        XCTAssertEqual(CoachFormat.clock(staleStrainPlan.bedtimeMinutes), "22:00")
+
+        // Today's qualified strain + unrepresented afternoon nap (no double-counting when represented).
+        let evening = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 21, minute: 0)))
+        let napStart = Int(try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 11, day: 1, hour: 13, minute: 0))).timeIntervalSince1970)
+        let napEnd = napStart + 3600
+        let napStaging = SleepStaging(
+            segments: [SleepStageSegment(startUnix: napStart, endUnix: napEnd, stage: .light)],
+            deepMinutes: 0, lightMinutes: 60, remMinutes: 0, wakeMinutes: 0,
+            epochs: 120, hrCoverage: 1, reason: nil
+        )
+        let nap = SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: napStart,
+                               startUnix: napStart, endUnix: napEnd, staging: napStaging,
+                               heartRate: [], movementBouts: 0, isEdited: false,
+                               sourceEndUnix: napEnd, bandSleepConfirmed: true,
+                               timezoneIdentifier: "America/New_York")
+        XCTAssertEqual(nap.classification, .nap)
+        XCTAssertEqual(nap.asleepHours ?? 0, 1.0, accuracy: 0.0001)
+
+        let unrepresented = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: prior, sessions: [nap, nap],
+            liveDayStrain: 14.0, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, scheduledWake: nil, now: evening, calendar: cal
+        )
+        // 3h debt - 1h deduplicated nap = 2h applied debt + 0.5h strain -> 10.5h need.
+        XCTAssertEqual(unrepresented.debtHours ?? -1, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(unrepresented.additionalHours, 0.5, accuracy: 0.0001)
+
+        // When a correction key invalidates the nap's stored window, stale nap must not credit debt.
+        let napKey = SleepCorrectionStore.key(for: nap.sourcePeriod)
+        let invalidated = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: prior, sessions: [nap],
+            corrections: [napKey: [napStart, napEnd - 900]],
+            liveDayStrain: 14.0, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, scheduledWake: nil, now: evening, calendar: cal
+        )
+        XCTAssertEqual(invalidated.debtHours ?? -1, 3.0, accuracy: 0.0001)
+
+        // When today already appears in `days`, `sleepHours` already reflects the nap -> never credit twice.
+        let todayRepresented = DayMetrics(dateKey: todayKey, state: "sleep", restingHR: 56, lnRMSSD: log(55),
+                                          hrvWindowSeconds: 300, sleepHours: 8.0,
+                                          sleepStartUnix: napStart - 10 * 3600, sleepEndUnix: napStart - 2 * 3600 - 1,
+                                          strain: 14.0, steps: 8000, sleepDurationReliable: true,
+                                          restingHRWindowSeconds: 300)
+        let represented = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: prior + [todayRepresented], sessions: [nap],
+            liveDayStrain: 14.0, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, scheduledWake: nil, now: evening, calendar: cal
+        )
+        XCTAssertEqual(represented.debtHours ?? -1, 3.0, accuracy: 0.0001)
+    }
 }

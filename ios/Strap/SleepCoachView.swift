@@ -26,7 +26,7 @@ struct SleepCoachView: View {
                 DisclosureGroup("How the plan is calculated") {
                     Text("Sleep need is the estimated time asleep. Time in bed divides that need by your estimated sleep efficiency.")
                     Text("Sleep debt and efficiency each require at least three qualifying nights in the last 14 days. With no usable efficiency, the bedtime allows exactly the estimated sleep need.")
-                    Text("Hard, Easy, and Rest describe your goal. Each adds zero minutes in this planning model.")
+                    Text("Hard, Easy, and Rest describe your goal. Each adds zero minutes in this planning model. Measured local daytime strain adds up to 45 minutes when available.")
                 }
                 .font(StrapTypography.body(13))
                 .foregroundStyle(Color.appMuted)

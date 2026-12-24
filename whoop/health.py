@@ -2028,12 +2028,20 @@ def sleep_debt(night_sleep_h: list[float], base_need_h: float) -> float:
     return debt
 
 
+def strain_additional_hours(day_strain: float) -> float:
+    """Additional sleep need from measured daytime strain (up to +0.75 h at 21.0)."""
+    if not math.isfinite(day_strain) or day_strain <= 0:
+        return 0.0
+    return (min(STRAIN_MAX, day_strain) / STRAIN_MAX) * 0.75
+
+
 def sleep_coach(
     night_sleep_h: list[float],
     wake_min: int | None,
     base_need_h: float = 8.0,
     tomorrow: str = "easy",
     efficiency: float = SLEEP_EFFICIENCY,
+    day_strain: float | None = None,
 ) -> SleepCoach:
     """Suggested bedtime from wake time, sleep debt and tomorrow's plan.
 
@@ -2050,7 +2058,8 @@ def sleep_coach(
         raise ValueError("efficiency must be in (0, 1]")
     recent = night_sleep_h[-SLEEP_DEBT_WINDOW_NIGHTS:]
     debt = sleep_debt(recent, base_need_h) if recent else None
-    need = base_need_h + TOMORROW_EXTRA_H[tomorrow] + (
+    strain_extra = strain_additional_hours(day_strain) if day_strain is not None else 0.0
+    need = base_need_h + TOMORROW_EXTRA_H[tomorrow] + strain_extra + (
         min(debt, SLEEP_DEBT_CAP_H) if debt is not None else 0.0
     )
     in_bed = need / efficiency + SLEEP_LATENCY_H
