@@ -1735,6 +1735,88 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
             finally:
                 reopened.close()
 
+            # 7b. Distinct set identities sharing the exact same legacy SQLite key (source, start_unix, exercise)
+            # must all survive without clobbering, support 4-tuple cursor pagination, late-arriving boundary changes,
+            # stale boundary rejection, and atomic overflow rollback.
+            shared_path = os.path.join(tmpdir, "shared_legacy_key.sqlite")
+            conn_shared = sqlite3.connect(shared_path)
+            try:
+                shared_a = ExerciseSetSegment(
+                    1000.1, 1012.0, ExerciseKind.BENCH_PRESS, 6, 0.90, "r21_primary_100hz",
+                    set_id="set-shared-a", session_id="sess-01", revision=1, provenance="r21_primary_100hz",
+                )
+                shared_b = ExerciseSetSegment(
+                    1000.4, 1014.0, ExerciseKind.BENCH_PRESS, 5, 0.91, "r21_primary_100hz",
+                    set_id="set-shared-b", session_id="sess-01", revision=1, provenance="r21_primary_100hz",
+                )
+                shared_other_sess = ExerciseSetSegment(
+                    1000.0, 1011.0, ExerciseKind.BENCH_PRESS, 7, 0.92, "r21_primary_100hz",
+                    set_id="set-shared-a", session_id="sess-02", revision=1, provenance="r21_primary_100hz",
+                )
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_a, shared_b])
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_other_sess])
+                loaded_shared = query_shadow_gym_sets(conn_shared, "dev-shared")
+                self.assertEqual(len(loaded_shared), 3)
+                self.assertEqual(
+                    {(r.session_id, r.set_id, r.rep_count) for r in loaded_shared},
+                    {("sess-01", "set-shared-a", 6), ("sess-01", "set-shared-b", 5), ("sess-02", "set-shared-a", 7)},
+                )
+
+                # 4-tuple keyset pagination across shared legacy key returns every item with limit=1
+                paged_ids: list[tuple[str | None, str | None]] = []
+                cu: int | None = None
+                cex: ExerciseKind | None = None
+                csess: str | None = None
+                csid: str | None = None
+                while True:
+                    pg = query_shadow_gym_sets(
+                        conn_shared, "dev-shared", limit=1,
+                        before_start_unix=cu, before_exercise=cex,
+                        before_session_id=csess, before_set_id=csid,
+                    )
+                    if not pg:
+                        break
+                    paged_ids.append((pg[0].session_id, pg[0].set_id))
+                    cu = int(round(pg[0].start_unix))
+                    cex = pg[0].exercise
+                    csess = pg[0].session_id
+                    csid = pg[0].set_id
+                self.assertEqual(
+                    paged_ids,
+                    [("sess-02", "set-shared-a"), ("sess-01", "set-shared-b"), ("sess-01", "set-shared-a")],
+                )
+
+                # Late-arriving boundary change + relabel moves shared_a to 1120s (outside 60s window) without dropping shared_b
+                moved_a = replace(
+                    shared_a, start_unix=1120.0, end_unix=1130.0,
+                    exercise=ExerciseKind.SHOULDER_PRESS, rep_count=4, revision=2,
+                )
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [moved_a], authoritative=True)
+                # Stale rev=1 at old boundary 1000.1 must be rejected and must not resurrect or overwrite rev=2
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_a], authoritative=True)
+                after_move = query_shadow_gym_sets(conn_shared, "dev-shared")
+                self.assertEqual(
+                    {(r.session_id, r.set_id, r.exercise, r.start_unix, r.rep_count, r.revision) for r in after_move},
+                    {
+                        ("sess-01", "set-shared-b", ExerciseKind.BENCH_PRESS, 1000.4, 5, 1),
+                        ("sess-02", "set-shared-a", ExerciseKind.BENCH_PRESS, 1000.0, 7, 1),
+                        ("sess-01", "set-shared-a", ExerciseKind.SHOULDER_PRESS, 1120.0, 4, 2),
+                    },
+                )
+
+                # Rollback on overflow write failure preserves all prior rows atomically
+                conn_shared.execute(
+                    "CREATE TEMP TRIGGER abort_overflow BEFORE INSERT ON shadow_gym_set_overflow "
+                    "BEGIN SELECT RAISE(ABORT, 'simulated overflow interrupt'); END;"
+                )
+                shared_c = replace(shared_b, set_id="set-shared-c", rep_count=8)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_c])
+                conn_shared.execute("DROP TRIGGER temp.abort_overflow")
+                self.assertEqual(len(query_shadow_gym_sets(conn_shared, "dev-shared")), 3)
+            finally:
+                conn_shared.close()
+
         # 8. Identical-input Python/Swift parity waveform emits deterministic set_id, session_id, revision, provenance
         n = int(6 * 1.5 * 100)
         wave = [0.5 * math.sin(2.0 * math.pi * i / (1.5 * 100.0)) for i in range(n)]

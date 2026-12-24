@@ -506,9 +506,11 @@ final class BandLink: NSObject, ObservableObject {
     private var archiveRevisionCounter = 0 {
         didSet { syncShadowFenceSnapshot() }
     }
+    private var shadowCommitEpoch: Int? = nil
     private let shadowCommitQueue = DispatchQueue(label: "strap.shadow.commit", qos: .utility)
     private let shadowFenceLock = NSLock()
     private struct ShadowFenceSnapshot: Equatable {
+        var epoch: Int = 0
         var hydrationGeneration: Int = 0
         var deviceID: String? = nil
         var archiveRevision: Int = 0
@@ -517,9 +519,11 @@ final class BandLink: NSObject, ObservableObject {
     }
     private var shadowFenceSnapshot = ShadowFenceSnapshot()
     var deepReportBeforePersistHookForTesting: ((Int) -> Void)?
+    var shadowCommitBeforePersistHookForTesting: ((Int) -> Void)?
 
     private func syncShadowFenceSnapshot() {
         let next = ShadowFenceSnapshot(
+            epoch: shadowCommitEpoch ?? 0,
             hydrationGeneration: revisionHydrationGeneration,
             deviceID: activeRevisionDeviceID,
             archiveRevision: archiveRevisionCounter,
@@ -534,6 +538,7 @@ final class BandLink: NSObject, ObservableObject {
     private func matchesShadowCommitFence(
         cancellation: HistoryAnalysisCancellation,
         testing: Bool,
+        epochAtStart: Int,
         generationAtStart: Int,
         expectedDeviceID: String,
         archiveRevAtStart: Int,
@@ -541,7 +546,8 @@ final class BandLink: NSObject, ObservableObject {
         expectedSessionID: String?
     ) -> Bool {
         guard !cancellation.isCancelled, (testing || allowsHistoryResearch) else { return false }
-        return revisionHydrationGeneration == generationAtStart
+        return (shadowCommitEpoch ?? 0) == epochAtStart
+            && revisionHydrationGeneration == generationAtStart
             && activeRevisionDeviceID == expectedDeviceID
             && archiveRevisionCounter == archiveRevAtStart
             && canonicalSleepGeneration == canonicalSleepGenAtStart
@@ -550,6 +556,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func matchesLockedShadowFence(
         cancellation: HistoryAnalysisCancellation,
+        epochAtStart: Int,
         generationAtStart: Int,
         expectedDeviceID: String,
         archiveRevAtStart: Int,
@@ -560,7 +567,8 @@ final class BandLink: NSObject, ObservableObject {
         shadowFenceLock.lock()
         let snap = shadowFenceSnapshot
         shadowFenceLock.unlock()
-        return snap.hydrationGeneration == generationAtStart
+        return snap.epoch == epochAtStart
+            && snap.hydrationGeneration == generationAtStart
             && snap.deviceID == expectedDeviceID
             && snap.archiveRevision == archiveRevAtStart
             && snap.canonicalSleepGeneration == canonicalSleepGenAtStart
@@ -9492,6 +9500,11 @@ final class BandLink: NSObject, ObservableObject {
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
         let workoutDatabaseURL = archiveWriter.databaseURL
+        if shadowCommitEpoch == nil {
+            shadowCommitEpoch = (try? HistoryDatabase(url: workoutDatabaseURL).allocateShadowCommitEpoch()) ?? 1
+            syncShadowFenceSnapshot()
+        }
+        let epochAtStart = shadowCommitEpoch ?? 1
         let horizonSeconds = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
         let sleepEndUnix = (summary?.sleepSessions ?? []).map { $0.endUnix }.max() ?? 0
         let activityEndUnix = (summary?.activities ?? []).map { $0.endUnix }.max() ?? 0
@@ -9679,6 +9692,11 @@ final class BandLink: NSObject, ObservableObject {
         let framesCopy = deepFrames
         let imuSummariesCopy = retainedIMUSummariesDeviceID == expectedDeviceID ? retainedIMUSummaries : []
         let workoutDatabaseURL = archiveWriter.databaseURL
+        if shadowCommitEpoch == nil {
+            shadowCommitEpoch = (try? HistoryDatabase(url: workoutDatabaseURL).allocateShadowCommitEpoch()) ?? 1
+            syncShadowFenceSnapshot()
+        }
+        let epochAtStart = shadowCommitEpoch ?? 1
 
         analysisQueue.async(qos: .utility) { [weak self] in
             var delivered = false
@@ -9770,6 +9788,7 @@ final class BandLink: NSObject, ObservableObject {
                     guard self.matchesShadowCommitFence(
                         cancellation: cancellation,
                         testing: testing,
+                        epochAtStart: epochAtStart,
                         generationAtStart: generationAtStart,
                         expectedDeviceID: expectedDeviceID,
                         archiveRevAtStart: archiveRevAtStart,
@@ -9798,8 +9817,10 @@ final class BandLink: NSObject, ObservableObject {
 
                     self.shadowCommitQueue.async { [weak self] in
                         guard let self else { return }
+                        self.shadowCommitBeforePersistHookForTesting?(archiveRevAtStart)
                         guard self.matchesLockedShadowFence(
                             cancellation: cancellation,
+                            epochAtStart: epochAtStart,
                             generationAtStart: generationAtStart,
                             expectedDeviceID: expectedDeviceID,
                             archiveRevAtStart: archiveRevAtStart,
@@ -9809,30 +9830,36 @@ final class BandLink: NSObject, ObservableObject {
                             return
                         }
                         let fence = HistoryDatabase.ShadowWriteFence(
+                            epoch: epochAtStart,
                             archiveRevision: archiveRevAtStart,
                             generation: generationAtStart
                         )
                         var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
                         var allPersistedGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = continuousReport?.gymSummary?.sets ?? []
+                        var committed = false
                         if let db = try? HistoryDatabase(url: workoutDatabaseURL) {
-                            if let continuousReport, !continuousReport.continuousSessions.isEmpty {
-                                try? db.persistContinuousWorkouts(
+                            let cSessions = continuousReport?.continuousSessions ?? []
+                            let gSets = continuousReport?.gymSummary?.sets ?? []
+                            if !cSessions.isEmpty || !gSets.isEmpty {
+                                committed = (try? db.persistDeepShadowOutputs(
                                     source: expectedDeviceID,
-                                    sessions: continuousReport.continuousSessions,
+                                    continuousSessions: cSessions,
+                                    gymSets: gSets,
                                     fence: fence
-                                )
+                                )) ?? false
+                            } else {
+                                committed = true
                             }
-                            allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.continuousSessions ?? [])
-                            if let sets = continuousReport?.gymSummary?.sets, !sets.isEmpty {
-                                try? db.persistShadowGymSets(source: expectedDeviceID, sets: sets, fence: fence)
-                            }
-                            allPersistedGymSets = (try? db.queryShadowGymSets(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.gymSummary?.sets ?? [])
+                            guard committed else { return }
+                            allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? cSessions
+                            allPersistedGymSets = (try? db.queryShadowGymSets(source: expectedDeviceID, limit: 128)) ?? gSets
                         }
                         DispatchQueue.main.async { [weak self] in
                             guard let self else { return }
                             guard self.matchesShadowCommitFence(
                                 cancellation: cancellation,
                                 testing: testing,
+                                epochAtStart: epochAtStart,
                                 generationAtStart: generationAtStart,
                                 expectedDeviceID: expectedDeviceID,
                                 archiveRevAtStart: archiveRevAtStart,

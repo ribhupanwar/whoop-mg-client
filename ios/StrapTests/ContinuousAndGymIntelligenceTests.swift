@@ -1504,6 +1504,68 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(afterMig.count, 3)
         XCTAssertEqual(afterMig.map(\.exercise), [.benchPress, .squat, .shoulderPress])
         XCTAssertEqual(afterMig.map(\.repCount), [6, 5, 5])
+
+        // 5. Distinct set identities sharing the exact same legacy SQLite key (source, start_unix, exercise)
+        let sharedURL = tmp.appendingPathComponent("shared-legacy-key.sqlite")
+        let sharedDB = try HistoryDatabase(url: sharedURL)
+        let sharedA = Gym.ExerciseSetSegment(
+            startUnix: 1000.1, endUnix: 1012.0, exercise: .benchPress, repCount: 6, confidence: 0.90,
+            source: "r21_primary_100hz", setID: "set-shared-a", sessionID: "sess-01", revision: 1, provenance: "r21_primary_100hz"
+        )
+        let sharedB = Gym.ExerciseSetSegment(
+            startUnix: 1000.4, endUnix: 1014.0, exercise: .benchPress, repCount: 5, confidence: 0.91,
+            source: "r21_primary_100hz", setID: "set-shared-b", sessionID: "sess-01", revision: 1, provenance: "r21_primary_100hz"
+        )
+        let sharedOtherSess = Gym.ExerciseSetSegment(
+            startUnix: 1000.0, endUnix: 1011.0, exercise: .benchPress, repCount: 7, confidence: 0.92,
+            source: "r21_primary_100hz", setID: "set-shared-a", sessionID: "sess-02", revision: 1, provenance: "r21_primary_100hz"
+        )
+        try sharedDB.persistShadowGymSets(source: "dev-shared", sets: [sharedA, sharedB])
+        try sharedDB.persistShadowGymSets(source: "dev-shared", sets: [sharedOtherSess])
+        let reopenedShared = try HistoryDatabase(url: sharedURL)
+        let loadedShared = try reopenedShared.queryShadowGymSets(source: "dev-shared")
+        XCTAssertEqual(loadedShared.count, 3)
+        XCTAssertEqual(Set(loadedShared.map { "\($0.sessionID ?? ""):\($0.setID ?? ""):\($0.repCount)" }), [
+            "sess-01:set-shared-a:6",
+            "sess-01:set-shared-b:5",
+            "sess-02:set-shared-a:7",
+        ])
+
+        // 4-tuple cursor pagination traverses all rows in shared bucket with limit=1
+        var pagedKeys: [String] = []
+        var cu: Int? = nil
+        var cex: Gym.ExerciseKind? = nil
+        var csess: String? = nil
+        var csid: String? = nil
+        while true {
+            let pg = try reopenedShared.queryShadowGymSets(
+                source: "dev-shared", limit: 1,
+                beforeStartUnix: cu, beforeExercise: cex,
+                beforeSessionID: csess, beforeSetID: csid
+            )
+            if pg.isEmpty { break }
+            pagedKeys.append("\(pg[0].sessionID ?? ""):\(pg[0].setID ?? "")")
+            cu = Int(pg[0].startUnix.rounded())
+            cex = pg[0].exercise
+            csess = pg[0].sessionID
+            csid = pg[0].setID
+        }
+        XCTAssertEqual(pagedKeys, ["sess-02:set-shared-a", "sess-01:set-shared-b", "sess-01:set-shared-a"])
+
+        // Late-arriving boundary change moves sharedA to 1120s without losing sharedB, and rejects stale rev=1
+        let movedA = Gym.ExerciseSetSegment(
+            startUnix: 1120.0, endUnix: 1130.0, exercise: .shoulderPress, repCount: 4, confidence: 0.96,
+            source: "r21_primary_100hz", setID: "set-shared-a", sessionID: "sess-01", revision: 2, provenance: "r21_primary_100hz"
+        )
+        try reopenedShared.persistShadowGymSets(source: "dev-shared", sets: [movedA], authoritative: true)
+        try reopenedShared.persistShadowGymSets(source: "dev-shared", sets: [sharedA], authoritative: true)
+        let afterMove = try reopenedShared.queryShadowGymSets(source: "dev-shared")
+        XCTAssertEqual(afterMove.count, 3)
+        XCTAssertEqual(Set(afterMove.map { "\($0.sessionID ?? ""):\($0.setID ?? ""):\($0.exercise.rawValue):\(Int($0.startUnix)):\($0.repCount):\($0.revision ?? 0)" }), [
+            "sess-01:set-shared-b:bench_press:1000:5:1",
+            "sess-02:set-shared-a:bench_press:1000:7:1",
+            "sess-01:set-shared-a:shoulder_press:1120:4:2",
+        ])
     }
 
     func testGymRejectedCandidateOwnershipAndPythonParity() {
@@ -1704,5 +1766,54 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(dbWorkouts.count, 1)
         XCTAssertEqual(dbWorkouts[0].startUnix, 1_798_301_000)
         XCTAssertEqual(band.persistedContinuousWorkouts.map(\.startUnix), [1_798_301_000])
+
+        // 3. Stale callback rejection across the SQLite commit boundary (after main fence already passed)
+        band.deepReportBeforePersistHookForTesting = nil
+        band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        let commitPaused = expectation(description: "Run C paused inside shadowCommitQueue before DB write")
+        let commitResumed = expectation(description: "Run C resumed past commit hook")
+        let releaseCommit = DispatchSemaphore(value: 0)
+        var interceptedCommit = false
+        band.shadowCommitBeforePersistHookForTesting = { _ in
+            if !interceptedCommit {
+                interceptedCommit = true
+                commitPaused.fulfill()
+                releaseCommit.wait()
+                commitResumed.fulfill()
+            }
+        }
+        let samplesCStale = (0..<240).map { i in sample(1_798_302_000 + i, hr: 112, dyn: 0.14, steps: i * 2, gait: 1) }
+        band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesCStale)
+        wait(for: [commitPaused], timeout: 10.0)
+
+        // Advance fence on main while Run C is paused right before SQLite write
+        band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        releaseCommit.signal()
+        wait(for: [commitResumed], timeout: 5.0)
+        let mainDoneC = expectation(description: "Run C post-commit-fence settled")
+        DispatchQueue.main.async { mainDoneC.fulfill() }
+        wait(for: [mainDoneC], timeout: 5.0)
+        band.drainShadowCommitQueueForTesting()
+        band.shadowCommitBeforePersistHookForTesting = nil
+
+        let afterCrossBoundary = try HistoryDatabase(url: band.databaseURLForTesting).queryContinuousWorkouts(source: deviceID)
+        XCTAssertEqual(afterCrossBoundary.map(\.startUnix), [1_798_301_000])
+
+        // 4. Relaunch with persisted higher fence: fresh BandLink starts at archiveRevision=0, generation=1
+        // and MUST allocate a strictly higher monotonic epoch so fresh valid analysis succeeds!
+        let bandRelaunched = BandLink(restoreIdentifier: nil, captureDirectory: captureDir, archiveURL: band.databaseURLForTesting)
+        let samplesD = (0..<240).map { i in sample(1_798_305_000 + i, hr: 158, dyn: 0.35, steps: i * 3, gait: 1) }
+        bandRelaunched.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesD)
+        bandRelaunched.drainShadowCommitQueueForTesting()
+        let mainDoneD = expectation(description: "Relaunched BandLink main publication settled")
+        DispatchQueue.main.async { mainDoneD.fulfill() }
+        wait(for: [mainDoneD], timeout: 5.0)
+        bandRelaunched.drainShadowCommitQueueForTesting()
+
+        let relaunchedDB = try HistoryDatabase(url: band.databaseURLForTesting)
+        let afterRelaunch = try relaunchedDB.queryContinuousWorkouts(source: deviceID)
+        XCTAssertEqual(afterRelaunch.map(\.startUnix), [1_798_301_000, 1_798_305_000])
+        XCTAssertEqual(bandRelaunched.persistedContinuousWorkouts.map(\.startUnix), [1_798_301_000, 1_798_305_000])
     }
 }
