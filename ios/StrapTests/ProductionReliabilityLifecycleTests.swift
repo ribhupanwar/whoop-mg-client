@@ -280,7 +280,7 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
             ending: nextDay, count: 2, sleepNeedHours: 8, maxHR: 192,
             runningVO2Observations: [obs], calendar: cal
         )
-        XCTAssertEqual(pointsTimeline[0].vo2, obs.value, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(pointsTimeline[0].vo2), obs.value, accuracy: 0.0001)
         XCTAssertNotNil(pointsTimeline[1].vo2)
 
         // 30-day expiry removes outdated VO2 trend points across >= 3 distinct days
