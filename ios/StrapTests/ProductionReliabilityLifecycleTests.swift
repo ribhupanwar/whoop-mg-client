@@ -116,17 +116,39 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
         )
 
         XCTAssertFalse(result.minutes.isEmpty)
-        // Workout window and off-wrist minutes must NOT appear as scored outside-workout stress minutes
-        let workoutScored = result.minutes.filter {
+        // Workout minutes remain available in the full stress timeline, but are
+        // excluded from the outside-workout aggregate. Evaluate the workout's day,
+        // not the post-midnight day (which contains no workout minutes).
+        let beforeMidnight = StressEngineV2.build(
+            samples: samples,
+            workoutWindows: workoutWindow,
+            nowUnix: midnightMinus10m + 599,
+            calendar: cal,
+            deferCalibrationWrite: true
+        )
+        let workoutScored = beforeMidnight.minutes.filter {
             $0.unix >= midnightMinus10m + 300 && $0.unix < midnightMinus10m + 600 && $0.method != .unavailable
         }
-        XCTAssertTrue(workoutScored.isEmpty, "Workout interval must remain excluded after continuity build")
+        XCTAssertEqual(workoutScored.count, 5, "Workout evidence must remain in the full timeline")
+        XCTAssertEqual(beforeMidnight.awakeSplit.windows, 10)
+        XCTAssertEqual(beforeMidnight.outsideWorkoutSplit.windows, 5)
+        XCTAssertEqual(beforeMidnight.awakeSplit.measuredDurationSeconds - beforeMidnight.outsideWorkoutSplit.measuredDurationSeconds, 300)
+        XCTAssertEqual(beforeMidnight.outsideWorkoutSplit.dateKey, "2026-06-10")
         let offWristScored = result.minutes.filter {
             $0.unix >= midnightMinus10m + 600 && $0.unix < midnightMinus10m + 900 && $0.method != .unavailable
         }
         XCTAssertTrue(offWristScored.isEmpty, "Off-wrist gap must not be scored")
 
-        // Persist and relaunch replay: must preserve exact personal archive minutes without recomputing
+        // Only the matching verified band's live evidence can enter this result.
+        let verifiedLiveMinutes = result.minutes.filter { $0.usesLiveTransport }
+        XCTAssertEqual(verifiedLiveMinutes.count, 5)
+        XCTAssertTrue(verifiedLiveMinutes.allSatisfy {
+            $0.source == .type40 && $0.hr == 64 && $0.method != .unavailable
+        })
+        XCTAssertEqual(result.liveEvidenceToken, tokenA)
+
+        // Personal rows replay exactly, while device-scoped transport minutes
+        // must never leak into the unscoped personal archive.
         let persisted = try StressStore.persistPersonalArchive(result, to: db)
         XCTAssertGreaterThan(persisted, 0)
         let replayed = StressStore.replayPersonalArchive(
@@ -134,7 +156,12 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
             from: midnightMinus10m,
             through: nowUnix
         )
-        XCTAssertEqual(replayed, result.minutes.filter { $0.unix >= midnightMinus10m && $0.unix <= nowUnix })
+        let expectedPersonal = result.minutes.filter {
+            $0.unix >= midnightMinus10m && $0.unix <= nowUnix && !$0.usesLiveTransport
+        }
+        XCTAssertEqual(expectedPersonal.count, 15)
+        XCTAssertEqual(replayed, expectedPersonal)
+        XCTAssertFalse(replayed.contains { $0.usesLiveTransport })
 
         let latestAfterMidnight = StressStore.latest(database: db, deviceID: nil, atOrBefore: nowUnix)
         XCTAssertNotNil(latestAfterMidnight)
