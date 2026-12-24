@@ -14,6 +14,7 @@ from whoop.continuous_activity_intelligence import (
     _rowing_signature_score,
     _score_window,
     detect_continuous_workouts,
+    evaluate_shadow_gym_ood,
 )
 from whoop.gym_exercise_intelligence import (
     BiomechanicalFamily,
@@ -45,11 +46,14 @@ from whoop.gym_exercise_intelligence import (
     extract_stationary_hand_features,
     fit_canonical_multi_centroid,
     fit_fisher_centered_multi_centroid,
+    load_default_v9_subspace_ood_model,
     score_biomech_hierarchical,
     score_canonical_multi_centroid,
     score_fisher_centered_multi_centroid,
+    score_pca_subspace_ood,
+    score_subspace_ood_gate,
 )
-from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
+from whoop.records import IMUBuffer, RecordHeader, V18Sample, V22Tag6WireFields
 
 AUX_OFFSETS = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
 
@@ -1358,6 +1362,87 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(fam, "horizontal_push")
         self.assertIsNone(exact)
         self.assertAlmostEqual(fam_sim, 1.0, places=6)
+
+    def test_v9_subspace_ood_gate_and_continuous_shadow_integration(self):
+        model = load_default_v9_subspace_ood_model()
+        self.assertEqual(len(model.pca_proj), 20)
+        self.assertEqual(len(model.fisher_mu), 79)
+
+        # 1. Stationary rest & chaotic OOD bursts must reject with no false reps
+        rest = _synth_gym_wave(4.0, 25.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        dec_rest = score_subspace_ood_gate(*rest, model=model, sample_rate_hz=25.0)
+        self.assertFalse(dec_rest.accepted)
+        self.assertEqual(dec_rest.rejected_reason, "low_motion")
+
+        # High-frequency asymmetric gait/jumping-like burst far from 79-D gym manifold
+        ood_n = 100
+        ood_ax = [0.45 * math.sin(2.0 * math.pi * 2.4 * (i / 25.0)) + 0.35 * ((-1) ** (i % 3)) for i in range(ood_n)]
+        ood_ay = [-0.2 + 0.55 * math.cos(2.0 * math.pi * 2.2 * (i / 25.0)) for i in range(ood_n)]
+        ood_az = [0.8 + 0.40 * math.sin(2.0 * math.pi * 2.7 * (i / 25.0)) for i in range(ood_n)]
+        ood_gx = [140.0 * math.sin(2.0 * math.pi * 2.6 * (i / 25.0)) for i in range(ood_n)]
+        ood_gy = [110.0 * math.cos(2.0 * math.pi * 2.4 * (i / 25.0)) for i in range(ood_n)]
+        ood_gz = [95.0 * math.sin(2.0 * math.pi * 2.9 * (i / 25.0)) for i in range(ood_n)]
+        dec_ood = score_subspace_ood_gate(ood_ax, ood_ay, ood_az, ood_gx, ood_gy, ood_gz, model=model, sample_rate_hz=25.0)
+        self.assertFalse(dec_ood.accepted)
+        self.assertEqual(dec_ood.rejected_reason, "subspace_ood")
+        self.assertGreater(dec_ood.dffs, 0.0)
+
+        # 2. Continuous strength workout with between-set rest & walking transition:
+        #    evaluate_shadow_gym_ood rejects rest & chaotic/walking windows without changing primary sport
+        t0 = 20_000
+        samples = []
+        r21_sums = []
+        raw_imu = {}
+        for u in range(300):
+            ux = t0 + u
+            # 0..119s: strength set 1; 120..159s: stationary rest; 160..199s: walking between machines; 200..299s: strength set 2
+            in_rest = 120 <= u < 160
+            in_walk = 160 <= u < 200
+            dyn = 0.005 if in_rest else (0.14 if in_walk else (0.22 if (u % 4 != 0) else 0.04))
+            hr = 98 if in_rest else (112 if in_walk else 128)
+            steps = (u - 160) * 2 if in_walk else 0
+            gait = 1 if in_walk else 0
+            samples.append(
+                _v18(
+                    ux,
+                    hr=hr,
+                    dyn=dyn,
+                    gx=(0.8 if (not in_rest and (u // 6) % 2 == 1) else 0.0),
+                    gz=(0.2 if (not in_rest and (u // 6) % 2 == 1) else 1.0),
+                    steps=steps,
+                    gait=gait,
+                    spectral_bin=45,
+                )
+            )
+            r21_sums.append(R21SecondSummary(unix=ux, accel_rms_g=dyn, gyro_rms_dps=(4.0 if in_rest else 42.0)))
+            acc_25 = []
+            gyr_25 = []
+            for j in range(25):
+                t = u + j / 25.0
+                if in_rest:
+                    acc_25.append((0.0, 0.0, 1.0))
+                    gyr_25.append((0.5, 0.5, 0.5))
+                elif in_walk:
+                    acc_25.append((0.45 * math.sin(2.0 * math.pi * 2.4 * t), 0.50 * math.cos(2.0 * math.pi * 2.2 * t), 0.85 + 0.35 * math.sin(2.0 * math.pi * 2.6 * t)))
+                    gyr_25.append((130.0 * math.sin(2.0 * math.pi * 2.5 * t), 95.0 * math.cos(2.0 * math.pi * 2.3 * t), 85.0 * math.sin(2.0 * math.pi * 2.8 * t)))
+                else:
+                    acc_25.append((0.15 + 0.05 * math.sin(2.0 * math.pi * 0.45 * t), 0.90 + 0.55 * math.sin(2.0 * math.pi * 0.45 * t), 0.25 + 0.05 * math.sin(2.0 * math.pi * 0.45 * t)))
+                    gyr_25.append((22.0 * math.cos(2.0 * math.pi * 0.45 * t), 6.0 * math.sin(2.0 * math.pi * 0.45 * t), 4.0 * math.cos(2.0 * math.pi * 0.45 * t)))
+            raw_imu[ux] = IMUBuffer(
+                header=RecordHeader(version=21, flags=0x80, record_index=ux, unix=ux, subsec_q15=0),
+                accel_g=acc_25,
+                gyro_dps=gyr_25,
+            )
+        sg_acc, sg_rej, _, _ = evaluate_shadow_gym_ood(samples, raw_imu, ood_model=model)
+        self.assertGreaterEqual(sg_rej, 20)  # both 40s rest (10w) + 40s OOD gait/bursts (10w) rejected
+        self.assertGreaterEqual(sg_acc + sg_rej, 70)
+
+        sessions = detect_continuous_workouts(
+            samples, r21_sums, resting_hr=62.0, r21_raw_by_unix=raw_imu, enable_titan_v2=False, shadow_gym_ood_model=model
+        )
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].sport, SportKind.STRENGTH_TRAINING)
+        self.assertGreaterEqual(sessions[0].shadow_gym_ood_rejected_windows, 15)
 
 
 if __name__ == "__main__":

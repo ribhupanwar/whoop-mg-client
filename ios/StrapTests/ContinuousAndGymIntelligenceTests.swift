@@ -1123,4 +1123,48 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertNil(scored.label)
         XCTAssertEqual(scored.familySim, 1.0, accuracy: 1e-6)
     }
+
+    func testV9SubspaceOODGateAndShadowContinuousIntegration() throws {
+        typealias Gym = GymExerciseIntelligence
+        let model = try XCTUnwrap(Gym.defaultV9SubspaceOODModel)
+        XCTAssertEqual(model.pcaProj.count, 20)
+        XCTAssertEqual(model.fisherMu.count, 79)
+
+        let rest = synthGymWave(seconds: 4.0, hz: 25.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.002, ayAmp: 0.002, azAmp: 0.002, gyroAmpDPS: 0.5)
+        let decRest = Gym.scoreSubspaceOODGate(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, model: model, sampleRateHz: 25.0)
+        XCTAssertFalse(decRest.accepted)
+        XCTAssertEqual(decRest.rejectedReason, "low_motion")
+
+        let oodN = 100
+        let oodAx = (0..<oodN).map { i in 0.45 * sin(2.0 * .pi * 2.4 * (Double(i) / 25.0)) + 0.35 * ((i % 3 == 0) ? 1.0 : -1.0) }
+        let oodAy = (0..<oodN).map { i in -0.2 + 0.55 * cos(2.0 * .pi * 2.2 * (Double(i) / 25.0)) }
+        let oodAz = (0..<oodN).map { i in 0.8 + 0.40 * sin(2.0 * .pi * 2.7 * (Double(i) / 25.0)) }
+        let oodGx = (0..<oodN).map { i in 140.0 * sin(2.0 * .pi * 2.6 * (Double(i) / 25.0)) }
+        let oodGy = (0..<oodN).map { i in 110.0 * cos(2.0 * .pi * 2.4 * (Double(i) / 25.0)) }
+        let oodGz = (0..<oodN).map { i in 95.0 * sin(2.0 * .pi * 2.9 * (Double(i) / 25.0)) }
+        let decOOD = Gym.scoreSubspaceOODGate(ax: oodAx, ay: oodAy, az: oodAz, gxDPS: oodGx, gyDPS: oodGy, gzDPS: oodGz, model: model, sampleRateHz: 25.0)
+        XCTAssertFalse(decOOD.accepted)
+        XCTAssertEqual(decOOD.rejectedReason, "subspace_ood")
+        XCTAssertGreaterThan(decOOD.dffs, 0.0)
+
+        // Legacy ContinuousSession JSON without V9 shadow fields still decodes cleanly.
+        let legacyJSON = """
+        {
+          "startUnix": 1770000000,
+          "endUnix": 1770000300,
+          "sport": "strength_training",
+          "confidence": 0.88,
+          "provenance": "r21_primary_100hz",
+          "meanHRBPM": 120.0,
+          "meanDynAccelG": 0.16,
+          "pausedSeconds": 0,
+          "orientationChanges": 4
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(ContinuousActivityIntelligence.ContinuousSession.self, from: legacyJSON)
+        XCTAssertEqual(decoded.shadowGymOODAcceptedWindows, 0)
+        XCTAssertEqual(decoded.shadowGymOODRejectedWindows, 0)
+        XCTAssertEqual(decoded.shadowGymSetCount, 0)
+        XCTAssertEqual(decoded.shadowGymRepCount, 0)
+    }
 }
