@@ -76,6 +76,10 @@ enum ContinuousActivityIntelligence {
         var topCandidates: [RankedCandidate] = []
         var titanV2Sport: String? = nil
         var titanV2Confidence: Double? = nil
+        var shadowGymOODAcceptedWindows: Int = 0
+        var shadowGymOODRejectedWindows: Int = 0
+        var shadowGymSetCount: Int = 0
+        var shadowGymRepCount: Int = 0
 
         var id: Int { startUnix }
         var durationS: Int { max(0, endUnix - startUnix + 1) }
@@ -96,7 +100,11 @@ enum ContinuousActivityIntelligence {
             stepDelta: Int = 0,
             topCandidates: [RankedCandidate] = [],
             titanV2Sport: String? = nil,
-            titanV2Confidence: Double? = nil
+            titanV2Confidence: Double? = nil,
+            shadowGymOODAcceptedWindows: Int = 0,
+            shadowGymOODRejectedWindows: Int = 0,
+            shadowGymSetCount: Int = 0,
+            shadowGymRepCount: Int = 0
         ) {
             self.startUnix = startUnix
             self.endUnix = endUnix
@@ -114,6 +122,10 @@ enum ContinuousActivityIntelligence {
             self.topCandidates = topCandidates
             self.titanV2Sport = titanV2Sport
             self.titanV2Confidence = titanV2Confidence
+            self.shadowGymOODAcceptedWindows = shadowGymOODAcceptedWindows
+            self.shadowGymOODRejectedWindows = shadowGymOODRejectedWindows
+            self.shadowGymSetCount = shadowGymSetCount
+            self.shadowGymRepCount = shadowGymRepCount
         }
 
         private enum CodingKeys: String, CodingKey {
@@ -121,6 +133,7 @@ enum ContinuousActivityIntelligence {
             case meanDynAccelG, pausedSeconds, orientationChanges, spectralConsistencyCPM
             case confirmedUnix, detectionLatencyS, stepDelta
             case topCandidates, titanV2Sport, titanV2Confidence
+            case shadowGymOODAcceptedWindows, shadowGymOODRejectedWindows, shadowGymSetCount, shadowGymRepCount
         }
 
         init(from decoder: Decoder) throws {
@@ -141,6 +154,10 @@ enum ContinuousActivityIntelligence {
             topCandidates = try c.decodeIfPresent([RankedCandidate].self, forKey: .topCandidates) ?? []
             titanV2Sport = try c.decodeIfPresent(String.self, forKey: .titanV2Sport)
             titanV2Confidence = try c.decodeIfPresent(Double.self, forKey: .titanV2Confidence)
+            shadowGymOODAcceptedWindows = try c.decodeIfPresent(Int.self, forKey: .shadowGymOODAcceptedWindows) ?? 0
+            shadowGymOODRejectedWindows = try c.decodeIfPresent(Int.self, forKey: .shadowGymOODRejectedWindows) ?? 0
+            shadowGymSetCount = try c.decodeIfPresent(Int.self, forKey: .shadowGymSetCount) ?? 0
+            shadowGymRepCount = try c.decodeIfPresent(Int.self, forKey: .shadowGymRepCount) ?? 0
         }
     }
 
@@ -157,6 +174,10 @@ enum ContinuousActivityIntelligence {
         var topCandidates: [RankedCandidate] = []
         var titanV2Sport: String? = nil
         var titanV2Confidence: Double? = nil
+        var shadowGymOODAcceptedWindows: Int = 0
+        var shadowGymOODRejectedWindows: Int = 0
+        var shadowGymSetCount: Int = 0
+        var shadowGymRepCount: Int = 0
     }
 
     /// Sums positive step increments without bridging provenance switches or transient counter wraps.
@@ -597,6 +618,107 @@ enum ContinuousActivityIntelligence {
         "stair_climbing": .walking,
     ]
 
+    static func evaluateShadowGymOOD(
+        spanSamples: [V18Sample],
+        rawIMUByUnix: [Int: RawIMUSecondWindow],
+        oodModel: GymExerciseIntelligence.SubspaceOODModel? = nil
+    ) -> (acceptedWindows: Int, rejectedWindows: Int, setCount: Int, repCount: Int) {
+        guard !rawIMUByUnix.isEmpty, spanSamples.count >= 4 else { return (0, 0, 0, 0) }
+        var totalAcc = 0
+        var totalRej = 0
+        var totalSets = 0
+        var totalReps = 0
+
+        func flushChunk(_ recs: [RawIMUSecondWindow]) {
+            guard recs.count >= 4 else { return }
+            var axL: [Double] = [], ayL: [Double] = [], azL: [Double] = []
+            var gxL: [Double] = [], gyL: [Double] = [], gzL: [Double] = []
+            var hasG = true
+            for rec in recs {
+                let na = rec.ax.count
+                let stride = max(1, Int((Double(na) / 25.0).rounded()))
+                var j = 0
+                while j <= na - stride {
+                    let sInv = 1.0 / Double(stride)
+                    var sx = 0.0, sy = 0.0, sz = 0.0
+                    for k in 0..<stride { sx += rec.ax[j + k]; sy += rec.ay[j + k]; sz += rec.az[j + k] }
+                    axL.append(sx * sInv); ayL.append(sy * sInv); azL.append(sz * sInv)
+                    j += stride
+                }
+                if hasG, let rx = rec.gxDPS, let ry = rec.gyDPS, let rz = rec.gzDPS,
+                   rx.count == na, ry.count == na, rz.count == na,
+                   [rx, ry, rz].allSatisfy({ $0.allSatisfy { $0.isFinite } }) {
+                    var jg = 0
+                    while jg <= na - stride {
+                        let sInv = 1.0 / Double(stride)
+                        var sx = 0.0, sy = 0.0, sz = 0.0
+                        for k in 0..<stride { sx += rx[jg + k]; sy += ry[jg + k]; sz += rz[jg + k] }
+                        gxL.append(sx * sInv); gyL.append(sy * sInv); gzL.append(sz * sInv)
+                        jg += stride
+                    }
+                } else {
+                    hasG = false
+                }
+            }
+            let winN = 100
+            let nSamp = axL.count
+            var acceptedRanges: [(Int, Int)] = []
+            var s0 = 0
+            while s0 + winN <= nSamp {
+                let s1 = s0 + winN
+                let dec = GymExerciseIntelligence.scoreSubspaceOODGate(
+                    ax: Array(axL[s0..<s1]), ay: Array(ayL[s0..<s1]), az: Array(azL[s0..<s1]),
+                    gxDPS: hasG ? Array(gxL[s0..<s1]) : nil,
+                    gyDPS: hasG ? Array(gyL[s0..<s1]) : nil,
+                    gzDPS: hasG ? Array(gzL[s0..<s1]) : nil,
+                    model: oodModel,
+                    sampleRateHz: 25.0
+                )
+                if dec.accepted {
+                    totalAcc += 1
+                    if let last = acceptedRanges.last, last.1 == s0 {
+                        acceptedRanges[acceptedRanges.count - 1] = (last.0, s1)
+                    } else {
+                        acceptedRanges.append((s0, s1))
+                    }
+                } else {
+                    totalRej += 1
+                }
+                s0 += winN
+            }
+            for (a0, a1) in acceptedRanges {
+                let p0 = max(0, a0 - 25)
+                let p1 = min(nSamp, a1 + 25)
+                let gs = GymExerciseIntelligence.analyzeSession(
+                    ax: Array(axL[p0..<p1]), ay: Array(ayL[p0..<p1]), az: Array(azL[p0..<p1]),
+                    gxDPS: hasG ? Array(gxL[p0..<p1]) : nil,
+                    gyDPS: hasG ? Array(gyL[p0..<p1]) : nil,
+                    gzDPS: hasG ? Array(gzL[p0..<p1]) : nil,
+                    sampleRateHz: 25.0
+                )
+                totalSets += gs.sets.count
+                totalReps += gs.totalReps
+            }
+        }
+
+        var run: [RawIMUSecondWindow] = []
+        for s in spanSamples {
+            let su = Int(s.unix)
+            guard let rec = rawIMUByUnix[su], rec.unix == su,
+                  (rec.ax.count == 25 || rec.ax.count == 100),
+                  rec.ay.count == rec.ax.count, rec.az.count == rec.ax.count,
+                  [rec.ax, rec.ay, rec.az].allSatisfy({ $0.allSatisfy { $0.isFinite } }) else {
+                flushChunk(run); run.removeAll(keepingCapacity: true); continue
+            }
+            if let last = run.last, rec.unix != last.unix + 1 {
+                flushChunk(run); run.removeAll(keepingCapacity: true)
+            }
+            run.append(rec)
+        }
+        flushChunk(run)
+        return (totalAcc, totalRej, totalSets, totalReps)
+    }
+
     static func detect(
         samples: [V18Sample],
         imuByUnix: [Int: PhysiologicalFeatureProvider.V21SecondSummary] = [:],
@@ -606,7 +728,9 @@ enum ContinuousActivityIntelligence {
         maxPauseS: Int = 90,
         rawIMUByUnix: [Int: RawIMUSecondWindow] = [:],
         enableTitanV2: Bool = true,
-        reconnectUnix: Set<Int> = []
+        reconnectUnix: Set<Int> = [],
+        enableV9GymShadow: Bool = true,
+        shadowGymOODModel: GymExerciseIntelligence.SubspaceOODModel? = nil
     ) -> [ContinuousSession] {
         var dedup: [Int: V18Sample] = [:]
         for s in samples {
@@ -941,6 +1065,12 @@ enum ContinuousActivityIntelligence {
             let tSports = active.compactMap(\.eval.titanV2Sport)
             let tConfs = active.compactMap(\.eval.titanV2Confidence)
             let domTitan = Dictionary(grouping: tSports, by: { $0 }).max { $0.value.count < $1.value.count }?.key
+            let shadowGym: (acceptedWindows: Int, rejectedWindows: Int, setCount: Int, repCount: Int)
+            if enableV9GymShadow && !rawIMUByUnix.isEmpty && (finalSport == .strengthTraining || finalSport == .mixedHIIT || shadowGymOODModel != nil) {
+                shadowGym = evaluateShadowGymOOD(spanSamples: spanSamples, rawIMUByUnix: rawIMUByUnix, oodModel: shadowGymOODModel)
+            } else {
+                shadowGym = (0, 0, 0, 0)
+            }
             sessions.append(ContinuousSession(
                 startUnix: refStart,
                 endUnix: refEnd,
@@ -957,7 +1087,11 @@ enum ContinuousActivityIntelligence {
                 stepDelta: max(0, stepDeltaVal),
                 topCandidates: Array(sessCands),
                 titanV2Sport: domTitan,
-                titanV2Confidence: tConfs.isEmpty ? nil : (Stats.mean(tConfs) * 10000).rounded() / 10000
+                titanV2Confidence: tConfs.isEmpty ? nil : (Stats.mean(tConfs) * 10000).rounded() / 10000,
+                shadowGymOODAcceptedWindows: shadowGym.acceptedWindows,
+                shadowGymOODRejectedWindows: shadowGym.rejectedWindows,
+                shadowGymSetCount: shadowGym.setCount,
+                shadowGymRepCount: shadowGym.repCount
             ))
             lastEmittedEnd = refEnd
         }

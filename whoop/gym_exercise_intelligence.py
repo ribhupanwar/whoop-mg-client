@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import json
 import math
+from pathlib import Path
 import sqlite3
 import statistics
 from typing import Sequence
@@ -2634,3 +2635,222 @@ def score_biomech_hierarchical(
     fam_ok = fam_sim >= fam_min_sim
     exact_ok = fam_ok and margin >= exact_min_margin
     return (top_fam if fam_ok else None), (best_cls if exact_ok else None), fam_sim, best_sim
+
+
+# ---------------------------------------------------------------------------
+# Lab V9 — PCA-Subspace + Diagonal-Mahalanobis OOD Rejection (Shadow Mode)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SubspaceOODClassStats:
+    mu: tuple[float, ...]
+    sd: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class SubspaceOODModel:
+    fisher_mu: tuple[float, ...]
+    fisher_sd: tuple[float, ...]
+    fisher_fw: tuple[float, ...]
+    fisher_wg: tuple[float, ...]
+    fisher_centroids: dict[str, tuple[tuple[float, ...], ...]]
+    diag_g_mu: tuple[float, ...]
+    diag_g_sd: tuple[float, ...]
+    diag_cls_stats: dict[str, SubspaceOODClassStats]
+    pca_mu: tuple[float, ...]
+    pca_sd: tuple[float, ...]
+    pca_proj: tuple[tuple[float, ...], ...]
+    pca_evals: tuple[float, ...]
+    pca_tail_var: float
+    gate_weights: tuple[float, ...]
+    gate_bias: float
+    gate_threshold: float
+    family_by_label: dict[str, str]
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> SubspaceOODModel:
+        return cls(
+            fisher_mu=tuple(float(x) for x in raw["fisher_mu"]),
+            fisher_sd=tuple(float(x) for x in raw["fisher_sd"]),
+            fisher_fw=tuple(float(x) for x in raw["fisher_fw"]),
+            fisher_wg=tuple(float(x) for x in raw["fisher_wg"]),
+            fisher_centroids={
+                str(k): tuple(tuple(float(v) for v in vec) for vec in vecs)
+                for k, vecs in raw["fisher_centroids"].items()
+            },
+            diag_g_mu=tuple(float(x) for x in raw["diag_g_mu"]),
+            diag_g_sd=tuple(float(x) for x in raw["diag_g_sd"]),
+            diag_cls_stats={
+                str(k): SubspaceOODClassStats(
+                    mu=tuple(float(v) for v in st["mu"]),
+                    sd=tuple(float(v) for v in st["sd"]),
+                )
+                for k, st in raw["diag_cls_stats"].items()
+            },
+            pca_mu=tuple(float(x) for x in raw["pca_mu"]),
+            pca_sd=tuple(float(x) for x in raw["pca_sd"]),
+            pca_proj=tuple(tuple(float(v) for v in row) for row in raw["pca_proj"]),
+            pca_evals=tuple(float(x) for x in raw["pca_evals"]),
+            pca_tail_var=float(raw["pca_tail_var"]),
+            gate_weights=tuple(float(x) for x in raw["gate_weights"]),
+            gate_bias=float(raw["gate_bias"]),
+            gate_threshold=float(raw.get("gate_threshold", 0.60)),
+            family_by_label={str(k): str(v) for k, v in raw.get("family_by_label", {}).items()},
+        )
+
+
+@dataclass(frozen=True)
+class SubspaceOODDecision:
+    accepted: bool
+    ood_prob: float
+    top_exercise: str | None
+    top_family: str | None
+    hierarchical_exercise: str | None
+    cos_sim: float
+    margin: float
+    diag_mahal: float
+    difs: float
+    dffs: float
+    rejected_reason: str | None = None
+
+
+_DEFAULT_V9_SUBSPACE_OOD_MODEL: SubspaceOODModel | None = None
+
+
+def load_default_v9_subspace_ood_model() -> SubspaceOODModel:
+    """Lazily load STRAP V9 79-D PCA-subspace OOD gate trained strictly on MM-Fit TRAIN={0,1,5,6}."""
+    global _DEFAULT_V9_SUBSPACE_OOD_MODEL
+    if _DEFAULT_V9_SUBSPACE_OOD_MODEL is not None:
+        return _DEFAULT_V9_SUBSPACE_OOD_MODEL
+    bundle_path = Path(__file__).with_name("v9_subspace_ood_bundle.json")
+    raw = json.loads(bundle_path.read_text(encoding="utf-8"))
+    _DEFAULT_V9_SUBSPACE_OOD_MODEL = SubspaceOODModel.from_dict(raw)
+    return _DEFAULT_V9_SUBSPACE_OOD_MODEL
+
+
+def score_pca_subspace_ood(feats: Sequence[float], model: SubspaceOODModel) -> tuple[float, float, float]:
+    """Compute low-rank subspace Mahalanobis DIFS, orthogonal residual DFFS, and combined norm."""
+    d = len(model.pca_mu)
+    if d == 0 or len(feats) < d:
+        return 0.0, 0.0, 0.0
+    z = [(feats[i] - model.pca_mu[i]) / max(1e-6, model.pca_sd[i]) for i in range(d)]
+    k_modes = len(model.pca_proj)
+    proj = [sum(model.pca_proj[m][i] * z[i] for i in range(d)) for m in range(k_modes)]
+    difs = math.sqrt(sum((proj[m] * proj[m]) / max(1e-6, model.pca_evals[m]) for m in range(k_modes)) / d)
+    z_rec = [sum(model.pca_proj[m][i] * proj[m] for m in range(k_modes)) for i in range(d)]
+    res_sq = sum((z[i] - z_rec[i]) ** 2 for i in range(d))
+    dffs = math.sqrt((res_sq / max(1e-6, model.pca_tail_var)) / d)
+    return difs, dffs, math.hypot(difs, dffs)
+
+
+def _valid_v9_ood_model(m: SubspaceOODModel) -> bool:
+    """Check the complete fixed 79-D gate contract before any indexing or evidence use."""
+    d = 79
+
+    def vector(v: Sequence[float], count: int = d) -> bool:
+        return len(v) == count and all(math.isfinite(x) for x in v)
+
+    return (
+        all(vector(v) for v in (m.fisher_mu, m.fisher_sd, m.fisher_fw, m.fisher_wg,
+                                m.diag_g_mu, m.diag_g_sd, m.pca_mu, m.pca_sd))
+        and all(x >= 0.0 for v in (m.fisher_sd, m.diag_g_sd, m.pca_sd) for x in v)
+        and bool(m.fisher_centroids)
+        and all(
+            bool(label) and bool(m.family_by_label.get(label)) and m.family_by_label[label] != "unknown"
+            and bool(cts) and all(vector(c) for c in cts)
+            and (st := m.diag_cls_stats.get(label)) is not None
+            and vector(st.mu) and vector(st.sd) and all(x >= 0.0 for x in st.sd)
+            for label, cts in m.fisher_centroids.items()
+        )
+        and 0 < len(m.pca_proj) <= d and all(vector(row) for row in m.pca_proj)
+        and vector(m.pca_evals, len(m.pca_proj)) and all(x > 0.0 for x in m.pca_evals)
+        and math.isfinite(m.pca_tail_var) and m.pca_tail_var > 0.0
+        and vector(m.gate_weights, 11) and math.isfinite(m.gate_bias)
+        and math.isfinite(m.gate_threshold) and 0.0 <= m.gate_threshold <= 1.0
+    )
+
+
+def score_subspace_ood_gate(
+    ax: Sequence[float],
+    ay: Sequence[float],
+    az: Sequence[float],
+    gx_dps: Sequence[float] | None = None,
+    gy_dps: Sequence[float] | None = None,
+    gz_dps: Sequence[float] | None = None,
+    *,
+    model: SubspaceOODModel | None = None,
+    sample_rate_hz: float = 50.0,
+    fam_min_sim: float = 0.25,
+    exact_min_margin: float = 0.015,
+) -> SubspaceOODDecision:
+    """Evaluate 79-D Fisher + PCA-20 subspace OOD rejection gate without touching production gating."""
+    n = min(len(ax), len(ay), len(az))
+    if n < 20 or not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0.0:
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_samples")
+    sf = extract_stationary_hand_features(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    if not sf.has_usable_motion:
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "unavailable_motion")
+    if sf.dyn_rms_g < 0.06:
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "low_motion")
+
+    try:
+        m = model if model is not None else load_default_v9_subspace_ood_model()
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
+    if not _valid_v9_ood_model(m):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
+    f79 = embed_biomech_hybrid_79d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    d = len(m.fisher_mu)
+    if len(f79) != d or not all(math.isfinite(x) for x in f79):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
+
+    e = _l2_normalize([((f79[i] - m.fisher_mu[i]) / max(1e-6, m.fisher_sd[i])) * m.fisher_fw[i] - m.fisher_wg[i] for i in range(d)])
+    ex_scores = sorted(
+        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in m.fisher_centroids.items()),
+        key=lambda item: (-item[1], item[0]),
+    )
+    top_ex, cos1 = ex_scores[0]
+    margin = cos1 - (ex_scores[1][1] if len(ex_scores) > 1 else 0.0)
+
+    cls_st = m.diag_cls_stats[top_ex]
+    dd = math.sqrt(
+        statistics.fmean(
+            ((((f79[i] - m.diag_g_mu[i]) / max(1e-6, m.diag_g_sd[i])) - cls_st.mu[i]) / max(1e-6, cls_st.sd[i])) ** 2
+            for i in range(d)
+        )
+    )
+
+    difs, dffs, dm_approx = score_pca_subspace_ood(f79, m)
+    gate_vec = (cos1, margin, dd, difs, dffs, dm_approx, sf.dyn_rms_g, f79[30], f79[33], f79[36], sf.pca_linearity_1d)
+    logit = sum(w * x for w, x in zip(m.gate_weights, gate_vec)) + m.gate_bias
+    if not math.isfinite(logit) or not all(math.isfinite(x) for x in gate_vec):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
+    ood_prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
+    accepted = ood_prob >= m.gate_threshold
+
+    fam_scores: dict[str, float] = {}
+    for cls, sc in ex_scores:
+        fm = m.family_by_label[cls]
+        if fm not in fam_scores or sc > fam_scores[fm]:
+            fam_scores[fm] = sc
+    ranked = sorted(fam_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_fam_s, fam_sim = ranked[0]
+    in_fam = [(cls, sc) for cls, sc in ex_scores if m.family_by_label[cls] == top_fam_s]
+    tied_families = len(ranked) > 1 and ranked[1][1] == fam_sim
+    fam_out = top_fam_s if (accepted and not tied_families and fam_sim >= fam_min_sim) else None
+    in_fam_margin = in_fam[0][1] - (in_fam[1][1] if len(in_fam) > 1 else 0.0)
+    hier_ex = in_fam[0][0] if (fam_out is not None and in_fam_margin >= exact_min_margin) else None
+    return SubspaceOODDecision(
+        accepted=accepted,
+        ood_prob=ood_prob,
+        top_exercise=(top_ex if accepted and (len(ex_scores) == 1 or margin > 0.0) else None),
+        top_family=fam_out,
+        hierarchical_exercise=hier_ex,
+        cos_sim=cos1,
+        margin=margin,
+        diag_mahal=dd,
+        difs=difs,
+        dffs=dffs,
+        rejected_reason=(None if accepted else "subspace_ood"),
+    )
