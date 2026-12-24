@@ -34,7 +34,8 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
             sleepStateByte: nil, sleepState: 0,
             cardiacFlags: nil, hrQualityFlags: 5,
             spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
-            signalQualityLogVariance: nil, psnrB: nil, psnrA: nil
+            signalQualityLogVariance: nil, psnrB: nil, psnrA: nil,
+            rrPaddingValid: true
         )
     }
 
@@ -62,11 +63,11 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
         let midnightMinus10m = Int(baseDate.timeIntervalSince1970)
         var samples: [V18Sample] = []
 
-        // Prior 3 days: 30 minutes of quiet awake samples per day
+        // Prior 3 days: 60 qualified quiet-awake minutes per calendar day
         for dayBack in 1...3 {
-            let dayStart = midnightMinus10m - dayBack * 86_400
-            for sec in stride(from: 0, to: 1_800, by: 1) {
-                samples.append(makeV18(unix: dayStart + sec, hr: 60, rr: [1000, 1020], wearing: true, motion: 0.005))
+            let dayStart = midnightMinus10m - dayBack * 86_400 - 12 * 3600
+            for sec in stride(from: 0, to: 3_600, by: 1) {
+                samples.append(makeV18(unix: dayStart + sec, hr: 60, rr: [sec.isMultiple(of: 2) ? 980 : 1020], wearing: true, motion: 0.005))
             }
         }
 
@@ -396,7 +397,7 @@ final class ProductionReliabilityLifecycleTests: XCTestCase {
         )
         XCTAssertTrue(snapUnavailable.contains("Recovery: Pending"))
         XCTAssertTrue(snapUnavailable.contains("Live Day Strain: Unavailable"))
-        XCTAssertTrue(snapUnavailable.contains("Latest recorded HRV: Unavailable"))
+        XCTAssertTrue(snapUnavailable.contains("Latest qualified nightly HRV: Unavailable"))
         XCTAssertFalse(snapUnavailable.contains("NaN"))
     }
 }
