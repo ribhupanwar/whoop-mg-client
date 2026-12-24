@@ -296,7 +296,9 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
 
     // MARK: - Canonical Converters & Auto-Queue Hooks
 
-    static func canonicalWorkout(from session: WorkoutSession, savedToHealthKit: Bool = false) -> StravaCanonicalWorkout? {
+    // Pure value conversion also used by the synchronous manual FIT exporter.
+    // Keep the OAuth, queue and published state on the main actor.
+    nonisolated static func canonicalWorkout(from session: WorkoutSession, savedToHealthKit: Bool = false) -> StravaCanonicalWorkout? {
         guard session.phase == .saved, let end = session.endedAt, end > session.startedAt else { return nil }
         let sport = StravaSportKind(strapActivityKind: session.activityKind, hasGPS: session.hasGPS && !session.route.isEmpty)
         let startU = session.startedAt.timeIntervalSince1970
@@ -382,7 +384,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         )
     }
 
-    static func canonicalWorkout(
+    nonisolated static func canonicalWorkout(
         from run: GPSRunRecord,
         bandHeartRates: [(unix: Int, bpm: Int)] = []
     ) -> StravaCanonicalWorkout {
