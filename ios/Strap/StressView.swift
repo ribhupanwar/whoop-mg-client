@@ -4,7 +4,9 @@ import SwiftUI
 /// A V2 minute is an estimate, not a direct measurement of psychological stress.
 struct StressMonitorPresentation {
     let usesV2: Bool
-    let series: [StressPoint]
+    let series: [StressPoint]  // Calendar-day callers retain the daily contract.
+    let rollingSeries: [StressPoint]
+    let missingState: String
     let index: Double?
     let isRecent: Bool
     let lastUnix: Int?
@@ -19,75 +21,62 @@ struct StressMonitorPresentation {
          now: Date, calendar: Calendar = .current,
          provisionalLive: StressEngineV2.StressMinute? = nil) {
         let stamp = Int(now.timeIntervalSince1970)
-        var mergedByUnix: [Int: StressEngineV2.StressMinute] = [:]
-        for minute in persistedMinutes {
-            mergedByUnix[minute.unix] = minute
-        }
-        for minute in v2?.minutes ?? [] {
-            mergedByUnix[minute.unix] = minute
-        }
-        let valid = mergedByUnix.values.filter {
-            $0.method != .unavailable && $0.confidence != .none
-                && $0.index.isFinite && (0...3).contains($0.index) && $0.unix <= stamp
-        }.sorted { $0.unix < $1.unix }
-        let today = valid.filter {
-            calendar.isDate(Date(timeIntervalSince1970: Double($0.unix)), inSameDayAs: now)
-        }
-        let fresh = v2?.live.flatMap { minute -> StressEngineV2.StressMinute? in
-            guard minute.method != .unavailable, minute.confidence != .none,
-                  minute.index.isFinite, (0...3).contains(minute.index),
-                  (0...StressEngineV2.freshnessSeconds).contains(stamp - minute.unix)
-            else { return nil }
-            return minute
-        } ?? valid.last.flatMap { minute -> StressEngineV2.StressMinute? in
-            guard (0...StressEngineV2.freshnessSeconds).contains(stamp - minute.unix) else { return nil }
-            return minute
-        }
+        let v2 = v2.flatMap { $0.diagnostics.modelVersion == StressEngineV2.modelVersion ? $0 : nil }
+        let lower = stamp - 86_400
+        let valid = StressEngineV2.StressMinute.history([persistedMinutes, v2?.minutes ?? []], through: stamp)
+        let latest = valid.last
         let live = provisionalLive.flatMap { point -> StressEngineV2.StressMinute? in
-            guard point.method != .unavailable, point.confidence == .low,
+            guard point.unix > 0, point.method == .hrv, point.estimated, point.confidence == .low,
+                  point.usesLiveTransport, point.rrBeats >= 60,
                   point.index.isFinite, (0...3).contains(point.index),
-                  (0...90).contains(stamp - point.unix) else { return nil }
+                  point.unix > (latest?.unix ?? 0), point.unix <= stamp, stamp - point.unix < 90
+            else { return nil }
             return point
         }
-        let selectedLive = live.flatMap { point in
-            fresh.map { $0.unix > point.unix } == true ? nil : point
-        }
-        isProvisionalLive = selectedLive != nil
-        let recentPersisted: StressEngineV2.StressMinute?
-        if today.isEmpty, fresh == nil, selectedLive == nil,
-           let lastValid = valid.last,
-           (0...86_400).contains(stamp - lastValid.unix),
-           (v2 != nil ? (v2?.reference != nil || !persistedMinutes.isEmpty) : !persistedMinutes.isEmpty) {
-            recentPersisted = lastValid
-        } else {
-            recentPersisted = nil
-        }
-        // Use one engine for the entire awake presentation, not a V1 gauge
-        // beside a V2 graph. A stale V2 estimate remains explicitly historical.
-        usesV2 = selectedLive != nil || fresh != nil || !today.isEmpty || recentPersisted != nil
-        if usesV2 {
-            let point = selectedLive ?? fresh ?? today.last ?? recentPersisted
-            series = today.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.unclampedScore) }
-            index = point?.index
-            isRecent = selectedLive != nil || fresh != nil
-            lastUnix = point?.unix
-            method = point?.method
-            confidence = point?.confidence
+        isProvisionalLive = live != nil
+        usesV2 = live != nil || latest != nil
+        if let point = live ?? latest {
+            rollingSeries = valid.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.unclampedScore) }
+            index = point.index
+            isRecent = live != nil || stamp - point.unix < StressEngineV2.freshnessSeconds
+            lastUnix = point.unix
+            method = point.method
+            confidence = point.confidence
             reason = v2?.reason
         } else {
-            series = legacySeries
-            let historical = legacy.lastMeasuredPoint(in: legacySeries, now: now, calendar: calendar)
-            index = legacy.index ?? historical?.index
-            isRecent = legacy.index != nil
-            lastUnix = legacy.index != nil ? legacy.diagnostics?.lastUpdateUnix : historical?.unix
+            rollingSeries = legacySeries.filter {
+                $0.unix > 0 && $0.unix >= lower && $0.unix <= stamp
+                    && $0.index.isFinite && (0...3).contains($0.index)
+            }.sorted { $0.unix < $1.unix }
+            let observed = legacy.diagnostics?.lastUpdateUnix ?? (legacy.index == nil ? nil : legacySeries.last?.unix)
+            let point = rollingSeries.last.flatMap { $0.unix == observed ? $0 : nil }
+            index = point?.index
+            isRecent = legacy.index != nil && point.map { stamp - $0.unix < StressEngineV2.freshnessSeconds } == true
+            lastUnix = point?.unix
             method = nil
             confidence = nil
             reason = index == nil ? (v2?.reason ?? legacy.reason) : legacy.reason
         }
+        series = StressDayChart.todayPoints(rollingSeries, now: now, calendar: calendar)
+        if let v2, !v2.diagnostics.baselineAdmission && v2.diagnostics.totalMinutes > 0 {
+            missingState = "CALIBRATING"
+        } else if v2 != nil || !persistedMinutes.isEmpty {
+            missingState = "INSUFFICIENT EVIDENCE"
+        } else {
+            missingState = "UNAVAILABLE"
+        }
+    }
+
+    @MainActor func chart(now: Date, height: CGFloat) -> StressDayChart {
+        StressDayChart(points: rollingSeries, height: height,
+            cadenceSeconds: usesV2 ? StressEngineV2.scoringCadenceSeconds : StressWindows.windowSeconds,
+            mediumThreshold: usesV2 ? StressEngineV2.lowBandMax : Recovery.stressElevatedSD,
+            highThreshold: usesV2 ? StressEngineV2.mediumBandMax : Recovery.stressHighSD,
+            rolling24Hours: true, now: now)
     }
 
     var band: String {
-        guard let index else { return "UNAVAILABLE" }
+        guard let index else { return missingState }
         if !isRecent { return "LAST ESTIMATE" }
         if isProvisionalLive { return "LIVE ESTIMATE" }
         let medium = usesV2 ? StressEngineV2.lowBandMax : Recovery.stressElevatedSD
@@ -97,11 +86,14 @@ struct StressMonitorPresentation {
 
     var status: String {
         guard index != nil else { return reason ?? "No qualifying stress estimate yet." }
-        if isProvisionalLive { return "Live RR · low confidence · motion unverified" }
+        if isProvisionalLive, let lastUnix {
+            let time = Date(timeIntervalSince1970: Double(lastUnix)).formatted(date: .omitted, time: .shortened)
+            return "Live RR at \(time) · low confidence · motion unverified"
+        }
         let source = usesV2 ? "V2 · \(confidence?.rawValue.capitalized ?? "Unknown") confidence" : "Legacy R-R fallback"
         let evidence = method.map { " · \($0.rawValue)" } ?? ""
         if let lastUnix {
-            let time = Date(timeIntervalSince1970: Double(lastUnix)).formatted(date: .omitted, time: .shortened)
+            let time = Date(timeIntervalSince1970: Double(lastUnix)).formatted(date: .abbreviated, time: .shortened)
             return "\(source)\(evidence) · \(isRecent ? "Recent" : "Last estimate") at \(time)"
         }
         return "\(source)\(evidence)"
@@ -116,19 +108,15 @@ struct StressView: View {
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 30)) { context in
             let v2 = store.band.stressEngineV2
-            let display = StressMonitorPresentation(v2: v2,
-                persistedMinutes: store.band.persistedStressMinutes,
-                legacy: store.band.stress,
-                legacySeries: store.band.summary?.stressSeries ?? [], now: context.date,
-                provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
+            let display = store.band.stressPresentation(now: context.date)
             Screen {
                 VStack(alignment: .leading, spacing: 0) {
                     gaugePanel(display)
                     seriesPanel(display, now: context.date)
-                    distributionPanel("Awake (outside workouts)", display: display,
+                    distributionPanel("Awake (including workouts)", display: display,
                         v2: v2?.awakeSplit, legacy: store.band.summary?.awakeStress,
                         demoFractions: [0.47, 0.27, 0.26])
-                    distributionPanel("Outside workouts", display: display,
+                    distributionPanel("Awake outside workouts", display: display,
                         v2: v2?.outsideWorkoutSplit, legacy: store.band.summary?.outsideWorkoutStress,
                         demoFractions: [0.30, 0.40, 0.30])
                     nocturnalStressPanel(v2?.sleepSplit)
@@ -301,29 +289,26 @@ struct StressView: View {
 
     private func seriesPanel(_ display: StressMonitorPresentation, now: Date) -> some View {
         Panel {
-            SectionTitle("Stress through the day")
+            SectionTitle(demo ? "Stress through the day" : "Stress · past 24 hours")
             if demo {
                 LineChart(values: SampleData.stressDaySeries, color: .appGood, minY: 0, maxY: 3,
                     height: 130, yLabels: ["3.0", "1.5", "0.0"], xLabels: ["00:00", "12:00", "24:00"])
-            } else if !StressDayChart.todayPoints(display.series, now: now).isEmpty {
-                StressDayChart(points: display.series, height: 130,
-                    cadenceSeconds: display.usesV2 ? StressEngineV2.scoringCadenceSeconds : StressWindows.windowSeconds,
-                    mediumThreshold: display.usesV2 ? StressEngineV2.lowBandMax : Recovery.stressElevatedSD,
-                    highThreshold: display.usesV2 ? StressEngineV2.mediumBandMax : Recovery.stressHighSD)
+            } else if !display.rollingSeries.isEmpty {
+                display.chart(now: now, height: 130)
                 HStack {
-                    Text("00:00")
+                    Text("24h ago")
                     Spacer()
-                    Text("12:00")
+                    Text("12h ago")
                     Spacer()
-                    Text("24:00")
+                    Text("Now")
                 }
                 .font(StrapTypography.body(10))
                 .foregroundStyle(Color.appMuted)
                 Hint(display.usesV2
-                     ? "V2 qualifying minute estimates on the local calendar day, including sleep and activity when scored. Missing intervals remain gaps."
+                     ? "V2 qualifying minute estimates over the past 24 hours, including sleep and activity when scored. Missing intervals remain gaps."
                      : "Legacy qualifying awake R-R windows only. Missing intervals are not measured.")
             } else {
-                EmptyState(title: "No stress series yet", detail: display.reason ?? "No qualifying points for today.")
+                EmptyState(title: "No stress series yet", detail: display.reason ?? "No qualifying points in the past 24 hours.")
             }
         }
     }
@@ -484,8 +469,9 @@ struct StressDayChart: View {
     var mediumThreshold: Double = Recovery.stressElevatedSD
     var highThreshold: Double = Recovery.stressHighSD
     var rolling24Hours = false
+    var now = Date()
 
-    static func todayPoints(_ points: [StressPoint], now: Date = Date(),
+    nonisolated static func todayPoints(_ points: [StressPoint], now: Date = Date(),
                             calendar: Calendar = .current) -> [StressPoint] {
         guard let day = calendar.dateInterval(of: .day, for: now) else { return [] }
         return points.filter {
@@ -498,9 +484,9 @@ struct StressDayChart: View {
 
     var body: some View {
         Canvas { context, size in
-            let now = Date()
             guard let localDay = Calendar.current.dateInterval(of: .day, for: now) else { return }
-            let day = rolling24Hours ? DateInterval(start: now.addingTimeInterval(-86400), end: now) : localDay
+            let end = Date(timeIntervalSince1970: now.timeIntervalSince1970.rounded(.down))
+            let day = rolling24Hours ? DateInterval(start: end.addingTimeInterval(-86400), end: end) : localDay
             let visible = rolling24Hours ? points.filter {
                 let t = Double($0.unix)
                 return t >= day.start.timeIntervalSince1970 && t <= now.timeIntervalSince1970 &&

@@ -950,6 +950,9 @@ class TitanMultisportStateMachine:
         confidence: float,
         reconnected: bool = False,
     ) -> LifecycleState:
+        # Reject before advancing the cursor so a corrected replay can qualify.
+        if active and not (0.0 <= confidence <= 1.0):
+            return self.state
         if window_end_unix < window_start_unix:
             return self.state
         # The reconnect marker belongs to the window's first second. An

@@ -153,6 +153,31 @@ final class FitnessAgeModelTests: XCTestCase {
                        .blocked(.insufficientCoverage(restingNights: 0, stepDays: 0)))
     }
 
+    func testMalformedWorkoutCannotUnlockFitnessAgeOrMaskValidLiveEvidence() {
+        let run = runningSession()
+        func detected(_ hr: Double) -> ActivitySession {
+            ActivitySession(startUnix: run.startUnix, endUnix: run.endUnix, kind: "run",
+                            steps: 4500, meanHR: hr, walkTicks: 0, runTicks: 1800)
+        }
+        func live(_ hr: Double, zones: [Int] = []) -> LiveActivityRecord {
+            LiveActivityRecord(dateKey: "2026-11-10", startedUnix: run.startUnix, endedUnix: run.endUnix,
+                               meanHR: hr, maxHR: 165, beats: 1800, hrv: .empty, zoneSeconds: zones)
+        }
+        func evaluate(_ history: [ActivitySession], _ sessions: [LiveActivityRecord]) -> FitnessAgeModel.Evaluation {
+            FitnessAgeModel.evaluate(age: 35, sex: .male, ageConfirmed: true, days: recordedDays(),
+                                     detected: history, live: sessions, asOf: referenceDate())
+        }
+        for bad in [Double.nan, .infinity, 0, -1, 221] {
+            XCTAssertEqual(evaluate([detected(bad)], []), .blocked(.unusableWorkoutData))
+            XCTAssertEqual(evaluate([], [live(bad)]), .blocked(.unusableWorkoutData))
+            XCTAssertEqual(evaluate([detected(bad)], [live(165)]), evaluate([], [live(165)]))
+        }
+        for zones in [[0, 0, 0, -1, 10], [0, 0, 0, 950, 950], [0, 0, 0, Int.max, Int.max]] {
+            XCTAssertEqual(evaluate([], [live(150, zones: zones)]), .blocked(.unusableWorkoutData))
+        }
+        XCTAssertNotNil(evaluate([], [live(150, zones: [0, 0, 0, 900, 900])]).snapshot)
+    }
+
     func testSameSessionFromLiveAndHistoryIsCountedOnce() {
         let run = runningSession()
         let live = LiveActivityRecord(

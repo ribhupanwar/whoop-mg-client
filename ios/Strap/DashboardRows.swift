@@ -218,17 +218,6 @@ struct DashboardRows: View {
         return "Max HR comes from the override you entered; resting HR is your measured quiet value. A population formula with wide error — not a lab test, and never a strap reading."
     }
 
-    private func stressDisplay(now: Date) -> StressMonitorPresentation {
-        StressMonitorPresentation(
-            v2: store.band.stressEngineV2,
-            persistedMinutes: store.band.persistedStressMinutes,
-            legacy: store.band.stress,
-            legacySeries: store.band.summary?.stressSeries ?? [],
-            now: now,
-            provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil
-        )
-    }
-
     private func stressValue(_ display: StressMonitorPresentation) -> String {
         guard let index = display.index else { return "—" }
         return "\(display.band) \(String(format: "%.1f", index))"
@@ -238,7 +227,7 @@ struct DashboardRows: View {
         guard let stamp = display.lastUnix else { return display.reason ?? "No recent reading" }
         let date = Date(timeIntervalSince1970: Double(stamp))
         let prefix = display.isRecent ? "Last updated " : "Last estimate "
-        return prefix + date.formatted(date: .omitted, time: .shortened)
+        return prefix + date.formatted(date: .abbreviated, time: .shortened)
     }
 
     // MARK: VO₂ max — published estimate, never a strap reading
@@ -254,38 +243,45 @@ struct DashboardRows: View {
     // MARK: Stress monitor row
 
     private var stressRow: some View {
-        let display = stressDisplay(now: Date())
-        return NavigationLink(value: Route.stress) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    Text("STRESS MONITOR")
-                        .font(StrapTypography.body(12, weight: .bold))
-                        .tracking(0.8)
-                        .foregroundStyle(Color.appFG)
-                    Spacer()
-                    Text("›").font(StrapTypography.body(15)).foregroundStyle(Color.appMuted)
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let display = store.band.stressPresentation(now: context.date)
+            NavigationLink(value: Route.stress) {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("STRESS MONITOR")
+                            .font(StrapTypography.body(12, weight: .bold))
+                            .tracking(0.8)
+                            .foregroundStyle(Color.appFG)
+                        Spacer()
+                        Text("›").font(StrapTypography.body(15)).foregroundStyle(Color.appMuted)
+                    }
+                    HStack {
+                        Text(demo ? "Last updated 11:49 · sample" : stressCaption(display))
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                        Spacer()
+                        Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue(display))
+                            .font(StrapTypography.metric(13, compactFallback: true))
+                            .foregroundStyle(demo ? Color.appAccent : Color.appFG)
+                    }
+                    if demo {
+                        LineChart(values: SampleData.stressMiniSeries, color: .appAccent, minY: 0, maxY: 3,
+                                  height: 150, yLabels: ["3.0", "2.0", "1.0", "0.0"])
+                    } else {
+                        if display.rollingSeries.isEmpty {
+                            Hint("No qualifying stress windows in the past 24 hours.")
+                        } else {
+                            display.chart(now: context.date, height: 150)
+                            Hint("Past 24 hours · gaps indicate missing estimates")
+                        }
+                    }
                 }
-                HStack {
-                    Text(demo ? "Last updated 11:49 · sample" : stressCaption(display))
-                        .font(StrapTypography.body(11))
-                        .foregroundStyle(Color.appMuted)
-                    Spacer()
-                    Text(demo ? "LOW \(String(format: "%.1f", SampleData.stressHome))" : stressValue(display))
-                        .font(StrapTypography.metric(13, compactFallback: true))
-                        .foregroundStyle(demo ? Color.appAccent : Color.appFG)
-                }
-                if demo {
-                    LineChart(values: SampleData.stressMiniSeries, color: .appAccent, minY: 0, maxY: 3,
-                              height: 150, yLabels: ["3.0", "2.0", "1.0", "0.0"])
-                } else {
-                    RecordedStressChart(points: display.series)
-                }
+                .padding(14)
+                .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 13))
+                .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
             }
-            .padding(14)
-            .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 13))
-            .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+            .buttonStyle(.plain)
+            .padding(.bottom, 8)
         }
-        .buttonStyle(.plain)
-        .padding(.bottom, 8)
     }
 }

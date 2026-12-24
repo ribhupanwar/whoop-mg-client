@@ -54,7 +54,8 @@ struct MetricHistoryView: View {
             count: window,
             sleepNeedHours: store.settings.sleepNeedHours,
             maxHR: store.settings.profileMaxHeartRate(on: ending),
-            imported: store.whoopImportedDays
+            imported: store.whoopImportedDays,
+            runningVO2Observations: store.qualifiedRunningVO2Observations
         ))
     }
 

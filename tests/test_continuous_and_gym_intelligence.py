@@ -3,6 +3,7 @@
 import math
 import statistics
 import unittest
+from dataclasses import replace
 
 from whoop.accuracy.quality import SensorQualityMonitor
 from whoop.continuous_activity_intelligence import (
@@ -14,19 +15,26 @@ from whoop.continuous_activity_intelligence import (
     _rowing_signature_score,
     _score_window,
     detect_continuous_workouts,
+    evaluate_shadow_gym_ood,
 )
 from whoop.gym_exercise_intelligence import (
+    BiomechanicalFamily,
     ExerciseFamily,
     ExerciseKind,
     RepEvent,
+    StationaryHandState,
     analyze_gym_session,
+    biomechanical_family,
     build_temporal_rep_window_11ch,
     classify_canonical_shadow_56d,
     classify_exercise_window,
     classify_hierarchical_shadow_65d,
     classify_shadow_70d,
+    classify_stationary_vs_rest,
+    count_low_amplitude_reps,
     count_reps_causal,
     detect_rep_events,
+    embed_biomech_hybrid_79d,
     embed_canonical_hierarchical_62d,
     embed_canonical_hierarchical_78d,
     embed_canonical_temporal_56d,
@@ -36,12 +44,17 @@ from whoop.gym_exercise_intelligence import (
     embed_motion_window_64d,
     embed_motion_window_70d,
     exercise_family,
+    extract_stationary_hand_features,
     fit_canonical_multi_centroid,
     fit_fisher_centered_multi_centroid,
+    load_default_v9_subspace_ood_model,
+    score_biomech_hierarchical,
     score_canonical_multi_centroid,
     score_fisher_centered_multi_centroid,
+    score_pca_subspace_ood,
+    score_subspace_ood_gate,
 )
-from whoop.records import RecordHeader, V18Sample, V22Tag6WireFields
+from whoop.records import IMUBuffer, RecordHeader, V18Sample, V22Tag6WireFields
 
 AUX_OFFSETS = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
 
@@ -1299,6 +1312,234 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(len(summary.rests), 1)
         self.assertAlmostEqual(summary.rests[0].start_unix, summary.sets[0].end_unix, places=2)
         self.assertAlmostEqual(summary.rests[0].end_unix, summary.sets[1].start_unix, places=2)
+
+    def test_v8_unavailable_motion_does_not_become_a_hold_or_embedding(self):
+        for ax, ay, az, hz in (
+            ([], [], [], 50.0),
+            ([0.0] * 12, [0.0] * 11, [1.0] * 12, 50.0),
+            ([0.0] * 12, [0.0] * 12, [1.0] * 12, 0.0),
+            ([0.0] * 12, [0.0] * 12, [1.0] * 12, float("inf")),
+            ([0.0] * 11 + [float("nan")], [0.0] * 12, [1.0] * 12, 50.0),
+            ([0.0] * 12, [0.0] * 12, [0.0] * 12, 50.0),
+        ):
+            with self.subTest(hz=hz, samples=len(ax)):
+                f = extract_stationary_hand_features(ax, ay, az, sample_rate_hz=hz,
+                                                     hr_bpm=108, resting_hr_bpm=62)
+                self.assertEqual(classify_stationary_vs_rest(f).value, "unavailable")
+                self.assertEqual(f.as_vector(), [])
+                self.assertEqual(embed_biomech_hybrid_79d(ax, ay, az, sample_rate_hz=hz), [])
+                self.assertEqual(count_low_amplitude_reps(ax, ay, az, sample_rate_hz=hz), 0)
+        rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        bad_gyro = [float("nan")] * len(rest[0])
+        f = extract_stationary_hand_features(*rest[:3], bad_gyro, rest[4], rest[5],
+                                             hr_bpm=float("inf"), resting_hr_bpm=62)
+        self.assertTrue(f.has_usable_motion)
+        self.assertFalse(f.has_gyro)
+        self.assertIsNone(f.hr_delta_bpm)
+        self.assertEqual(classify_stationary_vs_rest(f), StationaryHandState.STATIONARY_REST)
+        self.assertEqual(embed_biomech_hybrid_79d(*rest[:3], bad_gyro, rest[4], rest[5]),
+                         embed_biomech_hybrid_79d(*rest[:3]))
+
+    def test_v8_hierarchy_abstains_on_incomplete_model_and_cross_family_tie(self):
+        def score(centroids, families, **kw):
+            return score_biomech_hierarchical([1.0], [0.0], [1.0], [1.0], [0.0], centroids, families, **kw)
+        for centroids, families in (
+            ({"triband": [[1.0]]}, {}),
+            ({"row": []}, {"row": "horizontal_pull"}),
+            ({"row": [[1.0, 0.0]]}, {"row": "horizontal_pull"}),
+            ({"row": [[float("nan")]]}, {"row": "horizontal_pull"}),
+            ({"row": [[1.0]]}, {"row": "unknown"}),
+        ):
+            with self.subTest(centroids=centroids, families=families):
+                self.assertEqual(score(centroids, families)[:2], (None, None))
+        self.assertEqual(score_biomech_hierarchical([1.0], [0.0], [], [1.0], [0.0],
+                                                  {"row": [[1.0]]}, {"row": "horizontal_pull"})[:2], (None, None))
+        for labels in (("row", "press"), ("press", "row")):
+            self.assertEqual(score({label: [[1.0]] for label in labels},
+                                   {"row": "horizontal_pull", "press": "horizontal_push"})[:2], (None, None))
+        self.assertEqual(score({"row": [[1.0]], "press": [[0.5]]},
+                               {"row": "horizontal_pull", "press": "horizontal_push"})[:2],
+                         ("horizontal_pull", "row"))
+
+    def test_v8_stationary_hand_low_amp_reps_and_biomech_hierarchy(self):
+        # 1. Stationary dead-still rest must NOT trigger isometric hold without HR elevation
+        rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        f_rest = extract_stationary_hand_features(*rest, sample_rate_hz=50.0)
+        self.assertEqual(classify_stationary_vs_rest(f_rest), StationaryHandState.STATIONARY_REST)
+        self.assertEqual(count_low_amplitude_reps(*rest, sample_rate_hz=50.0), 0)
+
+        # 2. Same still posture WITH elevated HR delta (>=25 bpm) classifies as isometric static hold with 0 invented reps
+        f_iso = extract_stationary_hand_features(*rest, sample_rate_hz=50.0, hr_bpm=108.0, resting_hr_bpm=62.0)
+        self.assertEqual(classify_stationary_vs_rest(f_iso), StationaryHandState.ISOMETRIC_STATIC_HOLD)
+        self.assertEqual(count_low_amplitude_reps(*rest, sample_rate_hz=50.0), 0)
+
+        # 3. Periodic low-amplitude wave (~0.04 g RMS) yields low_amp_periodic and positive rep count
+        low = _synth_gym_wave(12.0, 50.0, 0.5, 0.0, 0.98, 0.10, 0.0, 0.056, 0.0, 6.0)
+        f_low = extract_stationary_hand_features(*low, sample_rate_hz=50.0)
+        self.assertGreaterEqual(f_low.dyn_rms_g, 0.025)
+        self.assertLess(f_low.dyn_rms_g, 0.06)
+        self.assertEqual(classify_stationary_vs_rest(f_low), StationaryHandState.LOW_AMP_PERIODIC)
+        low_reps = count_low_amplitude_reps(*low, sample_rate_hz=50.0)
+        self.assertGreaterEqual(low_reps, 4)
+        self.assertLessEqual(low_reps, 7)
+
+        # 4. High-amplitude dynamic cardio (>0.06 g) must return 0 from low-amplitude rep counter
+        dyn = _synth_gym_wave(10.0, 50.0, 1.0, 0.0, 0.9, 0.2, 0.3, 0.5, 0.3, 90.0)
+        self.assertEqual(classify_stationary_vs_rest(extract_stationary_hand_features(*dyn, sample_rate_hz=50.0)), StationaryHandState.DYNAMIC_EXERCISE)
+        self.assertEqual(count_low_amplitude_reps(*dyn, sample_rate_hz=50.0), 0)
+
+        # 5. Biomechanical family taxonomy separates chest vs shoulder press and curl vs row
+        self.assertEqual(biomechanical_family(ExerciseKind.BENCH_PRESS), BiomechanicalFamily.HORIZONTAL_PUSH)
+        self.assertEqual(biomechanical_family(ExerciseKind.CHEST_PRESS), BiomechanicalFamily.HORIZONTAL_PUSH)
+        self.assertEqual(biomechanical_family(ExerciseKind.SHOULDER_PRESS), BiomechanicalFamily.VERTICAL_PUSH)
+        self.assertEqual(biomechanical_family(ExerciseKind.BICEP_CURL), BiomechanicalFamily.ELBOW_FLEXION_EXTENSION)
+        self.assertEqual(biomechanical_family(ExerciseKind.DUMBBELL_ROW), BiomechanicalFamily.HORIZONTAL_PULL)
+        self.assertEqual(biomechanical_family(ExerciseKind.PULL_UP), BiomechanicalFamily.VERTICAL_PULL)
+
+        # 6. 79-D embedding dimension and hierarchical family fallback when exact margin is tied
+        e79 = embed_biomech_hybrid_79d(*low, sample_rate_hz=50.0)
+        self.assertEqual(len(e79), 79)
+        fam_map = {"bench_press": "horizontal_push", "chest_press": "horizontal_push"}
+        mu = [0.0] * 4
+        sd = [1.0] * 4
+        fw = [1.0] * 4
+        wg = [0.0] * 4
+        centroids = {"bench_press": [[1.0, 0.0, 0.0, 0.0]], "chest_press": [[1.0, 0.0, 0.0, 0.0]]}
+        fam, exact, fam_sim, _ = score_biomech_hierarchical(
+            [1.0, 0.0, 0.0, 0.0], mu, sd, fw, wg, centroids, fam_map, fam_min_sim=0.5, exact_min_margin=0.05
+        )
+        self.assertEqual(fam, "horizontal_push")
+        self.assertIsNone(exact)
+        self.assertAlmostEqual(fam_sim, 1.0, places=6)
+
+    def test_v9_invalid_model_rejects_without_scoring_or_labels(self):
+        m = load_default_v9_subspace_ood_model()
+        wave = _synth_gym_wave(4.0, 25, 0.45, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22)
+        for changes in (
+            {"family_by_label": {}},
+            {"fisher_sd": ()},
+            {"pca_proj": ((),)},
+            {"diag_cls_stats": {}},
+            {"gate_weights": ()},
+            {"fisher_centroids": {"bad": ()}},
+            {"gate_threshold": float("nan")},
+        ):
+            with self.subTest(changes=list(changes)):
+                dec = score_subspace_ood_gate(*wave, model=replace(m, **changes), sample_rate_hz=25)
+                self.assertFalse(dec.accepted)
+                self.assertEqual(dec.rejected_reason, "invalid_model")
+                self.assertIsNone(dec.top_exercise)
+                self.assertIsNone(dec.top_family)
+                self.assertIsNone(dec.hierarchical_exercise)
+        # A valid bundle and valid movement must retain the original result.
+        valid = score_subspace_ood_gate(*wave, model=m, sample_rate_hz=25)
+        self.assertEqual(valid.rejected_reason, "subspace_ood")
+        self.assertAlmostEqual(valid.ood_prob, 0.22358764354387986, places=6)
+        self.assertAlmostEqual(valid.dffs, 1.2334263555039622, places=6)
+        zero = [0.0] * 100
+        missing = score_subspace_ood_gate(zero, zero, zero, model=m, sample_rate_hz=25)
+        self.assertFalse(missing.accepted)
+        self.assertEqual(missing.rejected_reason, "unavailable_motion")
+        tie = replace(m, fisher_centroids={label: (m.fisher_centroids["pushups"][0],)
+                                           for label in ("pushups", "dumbbell_rows")},
+                      gate_weights=(0.0,) * 11, gate_bias=30.0)
+        tied = score_subspace_ood_gate(*wave, model=tie, sample_rate_hz=25)
+        self.assertTrue(tied.accepted)  # OOD acceptance is distinct from exercise identity.
+        self.assertIsNone(tied.top_exercise)
+        self.assertIsNone(tied.top_family)
+        self.assertIsNone(tied.hierarchical_exercise)
+
+    def test_v9_shadow_discards_malformed_accel_records(self):
+        raw_imu = {}
+        samples = [_v18(1000 + i) for i in range(4)]
+        for i in range(4):
+            raw_imu[1000 + i] = IMUBuffer(
+                header=RecordHeader(version=21, flags=0x80, record_index=i, unix=1000 + i, subsec_q15=0),
+                accel_g=[(0.0, 1.0, 0.0)] * 24 + [(0.0, 1.0)] if i == 1 else [(0.0, 1.0, 0.0)] * 25,
+                gyro_dps=[],
+            )
+        self.assertEqual(evaluate_shadow_gym_ood(samples, raw_imu), (0, 0, 0, 0))
+
+    def test_v9_subspace_ood_gate_and_continuous_shadow_integration(self):
+        model = load_default_v9_subspace_ood_model()
+        self.assertEqual(len(model.pca_proj), 20)
+        self.assertEqual(len(model.fisher_mu), 79)
+
+        # 1. Stationary rest & chaotic OOD bursts must reject with no false reps
+        rest = _synth_gym_wave(4.0, 25.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        dec_rest = score_subspace_ood_gate(*rest, model=model, sample_rate_hz=25.0)
+        self.assertFalse(dec_rest.accepted)
+        self.assertEqual(dec_rest.rejected_reason, "low_motion")
+
+        # High-frequency asymmetric gait/jumping-like burst far from 79-D gym manifold
+        ood_n = 100
+        ood_ax = [0.45 * math.sin(2.0 * math.pi * 2.4 * (i / 25.0)) + 0.35 * ((-1) ** (i % 3)) for i in range(ood_n)]
+        ood_ay = [-0.2 + 0.55 * math.cos(2.0 * math.pi * 2.2 * (i / 25.0)) for i in range(ood_n)]
+        ood_az = [0.8 + 0.40 * math.sin(2.0 * math.pi * 2.7 * (i / 25.0)) for i in range(ood_n)]
+        ood_gx = [140.0 * math.sin(2.0 * math.pi * 2.6 * (i / 25.0)) for i in range(ood_n)]
+        ood_gy = [110.0 * math.cos(2.0 * math.pi * 2.4 * (i / 25.0)) for i in range(ood_n)]
+        ood_gz = [95.0 * math.sin(2.0 * math.pi * 2.9 * (i / 25.0)) for i in range(ood_n)]
+        dec_ood = score_subspace_ood_gate(ood_ax, ood_ay, ood_az, ood_gx, ood_gy, ood_gz, model=model, sample_rate_hz=25.0)
+        self.assertFalse(dec_ood.accepted)
+        self.assertEqual(dec_ood.rejected_reason, "subspace_ood")
+        self.assertGreater(dec_ood.dffs, 0.0)
+
+        # 2. Continuous strength workout with between-set rest & walking transition:
+        #    evaluate_shadow_gym_ood rejects rest & chaotic/walking windows without changing primary sport
+        t0 = 20_000
+        samples = []
+        r21_sums = []
+        raw_imu = {}
+        for u in range(300):
+            ux = t0 + u
+            # 0..119s: strength set 1; 120..159s: stationary rest; 160..199s: walking between machines; 200..299s: strength set 2
+            in_rest = 120 <= u < 160
+            in_walk = 160 <= u < 200
+            dyn = 0.005 if in_rest else (0.14 if in_walk else (0.22 if (u % 4 != 0) else 0.04))
+            hr = 98 if in_rest else (112 if in_walk else 128)
+            steps = (u - 160) * 2 if in_walk else 0
+            gait = 1 if in_walk else 0
+            samples.append(
+                _v18(
+                    ux,
+                    hr=hr,
+                    dyn=dyn,
+                    gx=(0.8 if (not in_rest and (u // 6) % 2 == 1) else 0.0),
+                    gz=(0.2 if (not in_rest and (u // 6) % 2 == 1) else 1.0),
+                    steps=steps,
+                    gait=gait,
+                    spectral_bin=45,
+                )
+            )
+            r21_sums.append(R21SecondSummary(unix=ux, accel_rms_g=dyn, gyro_rms_dps=(4.0 if in_rest else 42.0)))
+            acc_25 = []
+            gyr_25 = []
+            for j in range(25):
+                t = u + j / 25.0
+                if in_rest:
+                    acc_25.append((0.0, 0.0, 1.0))
+                    gyr_25.append((0.5, 0.5, 0.5))
+                elif in_walk:
+                    acc_25.append((0.45 * math.sin(2.0 * math.pi * 2.4 * t), 0.50 * math.cos(2.0 * math.pi * 2.2 * t), 0.85 + 0.35 * math.sin(2.0 * math.pi * 2.6 * t)))
+                    gyr_25.append((130.0 * math.sin(2.0 * math.pi * 2.5 * t), 95.0 * math.cos(2.0 * math.pi * 2.3 * t), 85.0 * math.sin(2.0 * math.pi * 2.8 * t)))
+                else:
+                    acc_25.append((0.15 + 0.05 * math.sin(2.0 * math.pi * 0.45 * t), 0.90 + 0.55 * math.sin(2.0 * math.pi * 0.45 * t), 0.25 + 0.05 * math.sin(2.0 * math.pi * 0.45 * t)))
+                    gyr_25.append((22.0 * math.cos(2.0 * math.pi * 0.45 * t), 6.0 * math.sin(2.0 * math.pi * 0.45 * t), 4.0 * math.cos(2.0 * math.pi * 0.45 * t)))
+            raw_imu[ux] = IMUBuffer(
+                header=RecordHeader(version=21, flags=0x80, record_index=ux, unix=ux, subsec_q15=0),
+                accel_g=acc_25,
+                gyro_dps=gyr_25,
+            )
+        sg_acc, sg_rej, _, _ = evaluate_shadow_gym_ood(samples, raw_imu, ood_model=model)
+        self.assertGreaterEqual(sg_rej, 20)  # both 40s rest (10w) + 40s OOD gait/bursts (10w) rejected
+        self.assertGreaterEqual(sg_acc + sg_rej, 70)
+
+        sessions = detect_continuous_workouts(
+            samples, r21_sums, resting_hr=62.0, r21_raw_by_unix=raw_imu, enable_titan_v2=False, shadow_gym_ood_model=model
+        )
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].sport, SportKind.STRENGTH_TRAINING)
+        self.assertGreaterEqual(sessions[0].shadow_gym_ood_rejected_windows, 15)
 
 
 if __name__ == "__main__":

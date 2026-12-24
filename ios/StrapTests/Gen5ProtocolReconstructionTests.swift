@@ -245,6 +245,93 @@ extension Gen5ProtocolReconstructionTests {
         body[0] = 2
         XCTAssertNil(Gen5HelloInfo.decode(body: body))
     }
+
+    func testHelloRevision3LockFlagsAndCertCounterParity() throws {
+        var body = [UInt8](repeating: 0, count: 111)
+        body[0] = 3
+        body[103] = 0x40 // locked
+        body[107] = 0x80; body[108] = 0x51; body[109] = 0x01; body[110] = 0x00 // 86400s
+        let locked = try XCTUnwrap(Gen5HelloInfo.decode(body: body))
+        XCTAssertEqual(locked.helloRevision, 3)
+        XCTAssertEqual(locked.lockFlags, 0x40)
+        XCTAssertEqual(locked.certCounterSeconds, 86_400)
+        XCTAssertEqual(locked.isDataLocked, true)
+        XCTAssertFalse(locked.isMaverick)
+
+        body[103] = 0xC0 // bit 0x80 uninitialized overrides 0x40
+        XCTAssertNil(Gen5HelloInfo.decode(body: body)?.isDataLocked)
+
+        body[103] = 0x00
+        XCTAssertEqual(Gen5HelloInfo.decode(body: body)?.isDataLocked, false)
+
+        XCTAssertNil(Gen5HelloInfo.decode(body: Array(body.prefix(110))))
+    }
+
+    func testOpenHoopVerifiedEventDiagnosticsAndOpacityParity() throws {
+        func makeEvent(_ eid: UInt16, _ body: [UInt8]) -> BandHardwareEventPacket? {
+            var inner: [UInt8] = [
+                0x30, 0x01,
+                UInt8(eid & 0xFF), UInt8(eid >> 8),
+                0x00, 0x90, 0xFB, 0x6A,
+                0x00, 0x40,
+                UInt8(body.count & 0xFF), UInt8(body.count >> 8),
+            ]
+            inner.append(contentsOf: body)
+            return BandHardwareEventPacket.decode(inner)
+        }
+
+        // Event 61: BOOT_DEVICE_INFO
+        var b61 = [UInt8](repeating: 0, count: 40)
+        b61[0] = 2; b61[26] = 50; b61[27] = 43; b61[28] = 2; b61[29] = 0
+        b61[33] = 12; b61[34] = 0; b61[35] = 6
+        XCTAssertEqual(makeEvent(61, b61)?.decodeDetail(), .bootDeviceInfo(firmwareVersion: "50.43.2.0", sigprocVersion: "12.0.6"))
+
+        // Event 62: BOOT_COUNTER
+        var b62 = [UInt8](repeating: 0, count: 28)
+        b62[0] = 2; b62[20] = 31
+        XCTAssertEqual(makeEvent(62, b62)?.decodeDetail(), .bootCounter(bootCount: 31))
+
+        // Event 63: EXTENDED_BATTERY_INFORMATION (signed negative discharge currents)
+        let cur = UInt16(bitPattern: Int16(-1234))
+        let avg = UInt16(bitPattern: Int16(-450))
+        let b63: [UInt8] = [
+            3,
+            UInt8(cur & 0xFF), UInt8(cur >> 8),
+            UInt8(avg & 0xFF), UInt8(avg >> 8),
+            0x27, 0x01, // 295 -> 29.5 C
+            0x38, 0x01, // 312 -> 31.2 C
+            0x9F, 0x01, // 415 -> 41.5 mAh
+            0,
+        ]
+        XCTAssertEqual(
+            makeEvent(63, b63)?.decodeDetail(),
+            .extendedFuelGauge(currentMA: -12.34, averageCurrentMA: -4.5, tempAC: 29.5, tempBC: 31.2, remainingMAH: 41.5)
+        )
+
+        // Events 110, 112, 117
+        XCTAssertEqual(makeEvent(110, [1, 0, 1, 2, 0, 3, 0, 0])?.decodeDetail(), .chargerStatusReport(charging: true, chargerStatus: 2))
+        var b112 = [UInt8](repeating: 0, count: 20)
+        b112[0] = 1; b112[12] = 0x01; b112[13] = 0x10
+        XCTAssertEqual(makeEvent(112, b112)?.decodeDetail(), .rebootReason(preRebootReason: 0x1001))
+        XCTAssertEqual(makeEvent(117, [1, 2, 0, 0])?.decodeDetail(), .chargerStatusChanged(chargerStatus: 2, charging: true))
+
+        // Event 120: WEAR_DETECT_STATE
+        var b120 = [UInt8](repeating: 0, count: 32)
+        b120[0] = 1; b120[1] = 3; b120[2] = 1; b120[3] = 7
+        b120[4] = 0xFF; b120[5] = 0xFF
+        b120[28] = 0 // clamped <= 10C -> nil
+        if case .wearDetect(let wd) = makeEvent(120, b120)?.decodeDetail() {
+            XCTAssertEqual(wd.fromState, .offWrist)
+            XCTAssertEqual(wd.toState, .onWristUnconfirmed)
+            XCTAssertTrue(wd.secondsCapped)
+            XCTAssertNil(wd.skinTempC)
+        } else {
+            XCTFail("Expected decoded Event 120 detail")
+        }
+
+        // Event 124: RAW_SESSION_STATE must remain opaque
+        XCTAssertNil(makeEvent(124, [0x01, 0x01, 0x01, 0x03, 0xD9, 0x02, 0, 0, 0, 0, 0, 0x3F])?.decodeDetail())
+    }
 }
 
 

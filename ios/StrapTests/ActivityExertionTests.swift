@@ -65,6 +65,17 @@ final class ActivityExertionTests: XCTestCase {
             return
         }
         XCTAssertEqual(cardio.kind, "cardio")
+        for (rest, maximum) in [(nil, nil), (65.0, nil), (nil, 190.0)] as [(Double?, Double?)] {
+            let unanchored = ActivityDetect.detect(samples, restingHR: rest, maxHR: maximum)
+            XCTAssertEqual(unanchored.count, 1)
+            XCTAssertEqual(unanchored.first?.startUnix, cardio.startUnix)
+            XCTAssertEqual(unanchored.first?.endUnix, cardio.endUnix)
+            XCTAssertEqual(unanchored.first?.meanHR, cardio.meanHR)
+            XCTAssertNil(unanchored.first?.strain)
+            XCTAssertNil(unanchored.first?.strainInputs)
+        }
+        XCTAssertEqual(cardio.strainInputs, .init(version: 1, restingHR: 65, maximumHR: 190))
+        XCTAssertEqual(cardio.maxHR, 145)
         XCTAssertNotNil(cardio.strain, "Cardio session must calculate strain")
         if let strain = cardio.strain {
             XCTAssertGreaterThan(strain, 3.0, "15 minutes of cardio at 145 bpm must produce non-trivial strain")

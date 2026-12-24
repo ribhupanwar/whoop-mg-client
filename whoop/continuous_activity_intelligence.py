@@ -19,6 +19,11 @@ import statistics
 from typing import Iterable, Sequence
 
 from whoop.firmware_telemetry import evaluate_orientation_and_stillness
+from whoop.gym_exercise_intelligence import (
+    SubspaceOODModel,
+    analyze_gym_session,
+    score_subspace_ood_gate,
+)
 from whoop.records import IMUBuffer, V18Sample, V22Tag6WireFields
 from whoop.titan_activity_intelligence import (
     OrientationMode,
@@ -84,6 +89,10 @@ class ContinuousWorkoutSession:
     top_candidates: tuple[tuple[str, float], ...] = ()
     titan_v2_sport: str | None = None
     titan_v2_confidence: float | None = None
+    shadow_gym_ood_accepted_windows: int = 0
+    shadow_gym_ood_rejected_windows: int = 0
+    shadow_gym_set_count: int = 0
+    shadow_gym_rep_count: int = 0
 
 
 def _provenance_step_delta(samples: Sequence[V18Sample]) -> int:
@@ -576,6 +585,106 @@ def _extract_window_raw_imu(
     return (ax, ay, az, gx if has_g else None, gy if has_g else None, gz if has_g else None, a_rail, g_rail)
 
 
+def evaluate_shadow_gym_ood(
+    span_samples: Sequence[V18Sample],
+    r21_raw_by_unix: dict[int, IMUBuffer] | None,
+    *,
+    ood_model: SubspaceOODModel | None = None,
+) -> tuple[int, int, int, int]:
+    """Shadow V9 gym OOD gate + set/rep counter across contiguous 25 Hz 4s IMU windows.
+
+    Returns (accepted_windows, rejected_windows, shadow_set_count, shadow_rep_count).
+    Does not affect ContinuousWorkoutSession sport, timing boundaries, or confidence.
+    """
+    if not r21_raw_by_unix or len(span_samples) < 4:
+        return 0, 0, 0, 0
+
+    def _flush_chunk(
+        recs: Sequence[IMUBuffer],
+        acc_total: list[int],
+    ) -> None:
+        if len(recs) < 4:
+            return
+        ax_l: list[float] = []
+        ay_l: list[float] = []
+        az_l: list[float] = []
+        gx_l: list[float] = []
+        gy_l: list[float] = []
+        gz_l: list[float] = []
+        has_g = True
+        for rec in recs:
+            na = len(rec.accel_g)
+            stride = max(1, int(round(na / 25.0)))
+            for j in range(0, na - stride + 1, stride):
+                blk_a = rec.accel_g[j : j + stride]
+                ax_l.append(sum(v[0] for v in blk_a) / stride)
+                ay_l.append(sum(v[1] for v in blk_a) / stride)
+                az_l.append(sum(v[2] for v in blk_a) / stride)
+            if has_g and rec.gyro_count == na and all(
+                len(v) == 3 and all(math.isfinite(x) for x in v) for v in rec.gyro_dps
+            ):
+                for j in range(0, na - stride + 1, stride):
+                    blk_g = rec.gyro_dps[j : j + stride]
+                    gx_l.append(sum(v[0] for v in blk_g) / stride)
+                    gy_l.append(sum(v[1] for v in blk_g) / stride)
+                    gz_l.append(sum(v[2] for v in blk_g) / stride)
+            else:
+                has_g = False
+
+        win_n = 100  # 4s @ 25 Hz
+        n_samp = len(ax_l)
+        accepted_ranges: list[tuple[int, int]] = []
+        for s0 in range(0, n_samp - win_n + 1, win_n):
+            s1 = s0 + win_n
+            dec = score_subspace_ood_gate(
+                ax_l[s0:s1], ay_l[s0:s1], az_l[s0:s1],
+                gx_l[s0:s1] if has_g else None,
+                gy_l[s0:s1] if has_g else None,
+                gz_l[s0:s1] if has_g else None,
+                model=ood_model,
+                sample_rate_hz=25.0,
+            )
+            if dec.accepted:
+                acc_total[0] += 1
+                if accepted_ranges and accepted_ranges[-1][1] == s0:
+                    accepted_ranges[-1] = (accepted_ranges[-1][0], s1)
+                else:
+                    accepted_ranges.append((s0, s1))
+            else:
+                acc_total[1] += 1
+        for a0, a1 in accepted_ranges:
+            # Analyze only OOD-accepted continuous sub-segments; pad context left/right when contiguous
+            p0 = max(0, a0 - 25)
+            p1 = min(n_samp, a1 + 25)
+            gs = analyze_gym_session(
+                ax_l[p0:p1], ay_l[p0:p1], az_l[p0:p1],
+                gx_l[p0:p1] if has_g else None,
+                gy_l[p0:p1] if has_g else None,
+                gz_l[p0:p1] if has_g else None,
+                sample_rate_hz=25.0,
+            )
+            acc_total[2] += len(gs.sets)
+            acc_total[3] += gs.total_reps
+
+    totals = [0, 0, 0, 0]
+    run: list[IMUBuffer] = []
+    for sample in span_samples:
+        rec = r21_raw_by_unix.get(sample.unix)
+        if (
+            rec is None or rec.unix != sample.unix or rec.accel_count not in (25, 100)
+            or not all(len(v) == 3 and all(math.isfinite(x) for x in v) for v in rec.accel_g)
+        ):
+            _flush_chunk(run, totals)
+            run = []
+            continue
+        if run and rec.unix != run[-1].unix + 1:
+            _flush_chunk(run, totals)
+            run = []
+        run.append(rec)
+    _flush_chunk(run, totals)
+    return totals[0], totals[1], totals[2], totals[3]
+
+
 def detect_continuous_workouts(
     samples: Iterable[V18Sample],
     r21_summaries: Iterable[R21SecondSummary] = (),
@@ -588,6 +697,8 @@ def detect_continuous_workouts(
     enable_titan_v2: bool = True,
     titan_bundle: TitanV2Bundle | None = None,
     reconnect_unix: frozenset[int] | set[int] = frozenset(),
+    enable_v9_gym_shadow: bool = True,
+    shadow_gym_ood_model: SubspaceOODModel | None = None,
 ) -> list[ContinuousWorkoutSession]:
     """Stateful continuous workout onset, pause/resume, transition, and end detector."""
     by_unix: dict[int, V18Sample] = {}
@@ -934,6 +1045,14 @@ def detect_continuous_workouts(
                         t_sports = [row[14] for row in active if len(row) > 14 and row[14] is not None]
                         t_confs = [row[15] for row in active if len(row) > 15 and row[15] is not None]
                         dom_titan = max(set(t_sports), key=t_sports.count) if t_sports else None
+                        sg_acc = sg_rej = sg_sets = sg_reps = 0
+                        if enable_v9_gym_shadow and r21_raw_by_unix and (
+                            final_sport in (SportKind.STRENGTH_TRAINING, SportKind.MIXED_HIIT)
+                            or shadow_gym_ood_model is not None
+                        ):
+                            sg_acc, sg_rej, sg_sets, sg_reps = evaluate_shadow_gym_ood(
+                                span_samples, r21_raw_by_unix, ood_model=shadow_gym_ood_model
+                            )
                         sessions.append(
                             ContinuousWorkoutSession(
                                 start_unix=refined_start,
@@ -956,6 +1075,10 @@ def detect_continuous_workouts(
                                 top_candidates=sess_cands,
                                 titan_v2_sport=dom_titan,
                                 titan_v2_confidence=(round(statistics.fmean(t_confs), 4) if t_confs else None),
+                                shadow_gym_ood_accepted_windows=sg_acc,
+                                shadow_gym_ood_rejected_windows=sg_rej,
+                                shadow_gym_set_count=sg_sets,
+                                shadow_gym_rep_count=sg_reps,
                             )
                         )
                         last_emitted_end = refined_end

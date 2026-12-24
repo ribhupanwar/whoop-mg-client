@@ -113,7 +113,9 @@ struct MetricDetailView: View {
         return store.applyingLatestNight(to: MetricTimelineMemoizer.shared.timeline(
             days: store.band.days, live: store.liveActivities, manual: store.manualActivities,
             caloriesByDay: energy, ending: endDate, sleepNeedHours: store.settings.sleepNeedHours,
-            imported: store.whoopImportedDays))
+            maxHR: store.settings.profileMaxHeartRate(on: endDate),
+            imported: store.whoopImportedDays,
+            runningVO2Observations: store.qualifiedRunningVO2Observations))
     }
 
     var body: some View {

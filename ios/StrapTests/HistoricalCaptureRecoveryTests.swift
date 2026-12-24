@@ -225,6 +225,110 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         XCTAssertThrowsError(try database.validateOwnerLegacyBackfillSource(source))
     }
 
+    /// The PC backup emits chunk-only JSONL (one complete CRC envelope per
+    /// row). Constructed fixtures exercise the real recovery/SQLite path;
+    /// this does not assert that physical R22 records have been acquired.
+    func testPCBackupWireExportReplaysIntoNativeSQLite() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let captures = root.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = captures.appendingPathComponent("verified-history.jsonl")
+        let source = "SYNTHETIC-PC-MG"
+        let epoch: UInt32 = 1796000000
+        let dbURL = root.appendingPathComponent("history.sqlite")
+        let database = try HistoryDatabase(url: dbURL)
+
+        var content = Data()
+        func appendWire(_ inner: [UInt8]) throws {
+            var wire = Gen5Frame.build(inner)
+            // Reproduce the band-to-host direction of the PC export.
+            wire[4] = 1
+            wire[5] = 0
+            var crc: UInt16 = 0xffff
+            for byte in wire.prefix(6) {
+                crc ^= UInt16(byte)
+                for _ in 0..<8 {
+                    crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xa001 : crc >> 1
+                }
+            }
+            wire[6] = UInt8(truncatingIfNeeded: crc)
+            wire[7] = UInt8(truncatingIfNeeded: crc >> 8)
+            let line = try JSONSerialization.data(withJSONObject: [
+                "uuid": "fd4b0005-cce1-4033-93ce-002d5875f58a",
+                "chunk": wire.map { String(format: "%02x", $0) }.joined()
+            ])
+            content.append(line)
+            content.append(0x0A)
+        }
+        func record(revision: UInt8, length: Int, index: UInt32, unix: UInt32) -> [UInt8] {
+            var inner = [UInt8](repeating: 0, count: length)
+            inner[0] = 0x2F
+            inner[1] = revision
+            for i in 0..<4 {
+                inner[3+i] = UInt8(truncatingIfNeeded: index >> (8*i))
+                inner[7+i] = UInt8(truncatingIfNeeded: unix >> (8*i))
+            }
+            return inner
+        }
+        try appendWire([0x31, 0, 1] + [UInt8](repeating: 0, count: 37))
+        for i in 0..<14 {
+            var inner = record(revision: 18, length: 112, index: UInt32(i+1), unix: epoch + UInt32(i))
+            inner[14] = 67
+            inner[15] = 1
+            inner[16] = 0x84
+            inner[17] = 0x03
+            try appendWire(inner)
+        }
+        for i in 0..<11 {
+            try appendWire([0x30, UInt8(i), 10, 0] + [UInt8](repeating: 0, count: 8))
+        }
+        for i in 0..<26 {
+            try appendWire([0x32, UInt8(i), 2] + [UInt8](repeating: 0, count: 61))
+        }
+        var end = [UInt8](repeating: 0, count: 24)
+        end[0] = 0x31; end[2] = 2; end[9] = 51
+        end[13] = 1
+        try appendWire(end)
+
+        // A separate synthetic R22 burst checks archival compatibility only.
+        try appendWire([0x31, 1, 1] + [UInt8](repeating: 0, count: 37))
+        var v22 = record(revision: 22, length: 176, index: 15, unix: epoch + 14)
+        v22[13] = 4
+        try appendWire(v22)
+        end[9] = 1
+        end[13] = 2
+        try appendWire(end)
+        try content.write(to: file, options: .atomic)
+
+        let resolver: (String) -> String? = { name in
+            name == file.lastPathComponent ? source : nil
+        }
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, batchSize: 4,
+            rebuildOpticalBeforeReturn: false, sourceResolver: resolver)
+        XCTAssertTrue(audit.completed)
+        XCTAssertTrue(audit.errors.isEmpty)
+        XCTAssertEqual(audit.recoveredSamples, 14)
+        XCTAssertEqual(audit.newlyInsertedRevisionRecords, 1)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source), [22: 1])
+        let entry = try XCTUnwrap(database.captureInventoryEntry(filename: file.lastPathComponent))
+        XCTAssertEqual(entry.source, source)
+        XCTAssertTrue(entry.v18Complete)
+        XCTAssertTrue(entry.revisionComplete)
+        let reader = try HistoryDatabase(url: dbURL, readOnly: true)
+        let samples = try reader.samples(from: Int(epoch), through: Int(epoch)+14)
+        XCTAssertEqual(samples.map(\.unix), (0..<14).map { Int(epoch)+$0 })
+        XCTAssertTrue(samples.allSatisfy { $0.heartRate == 67 && $0.rrIntervalsMS == [900] })
+        let again = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, batchSize: 4,
+            rebuildOpticalBeforeReturn: false, sourceResolver: resolver)
+        XCTAssertTrue(again.completed)
+        XCTAssertEqual(again.newlyInsertedRevisionRecords, 0)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source), [22: 1])
+        XCTAssertEqual(try Data(contentsOf: file), content)
+    }
+
     func testMalformedRowsNeverInventSamples() {
         for text in ["{}", "{", "{\"frame\":{\"inner\":\"xyz\"}}", "{\"frame\":{\"inner\":\"2f12\"}}"] {
             XCTAssertNil(HistoricalCaptureRecovery.decodeLine(Data(text.utf8)))

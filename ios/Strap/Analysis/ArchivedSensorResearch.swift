@@ -313,10 +313,46 @@ enum ArchivedSensorResearch {
         }
     }
 
+    /// Exact canonical sleep or activity window. Archive records are selected
+    /// by their verified outer historical header, not by inferred optical
+    /// sample time (e.g. an embedded V22 timestamp). No score substitution.
+    struct WindowReport: Codable, Equatable, Sendable {
+        let startUnix: Int
+        let endUnix: Int
+        let archive: Report
+        // A single, strongest-coverage source of complete, nonconflicting
+        // 100 Hz accel + gyro blocks. Never aggregate duplicate captures.
+        let motion: ArchivedSleepMotion?
+    }
+
+    static func runWindow(database: HistoryDatabase, startUnix: Int, endUnix: Int,
+                          recordLimit: Int = 250_000, groupLimit: Int = 512,
+                          shouldContinue: () -> Bool = { true }) throws -> WindowReport {
+        guard startUnix >= 0, endUnix > startUnix, endUnix - startUnix <= 26 * 3600 else {
+            throw HistoryDatabase.Failure(message: "Invalid recorded sensor window")
+        }
+        var motion = ArchivedSleepMotion.Accumulator(startUnix: startUnix, endUnix: endUnix)
+        let report = try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit,
+            shouldContinue: shouldContinue, window: startUnix..<endUnix,
+            observeRecord: { source, bytes in
+                motion.ingest(source: source, bytes: bytes)
+            })
+        // A budget or cancellation can stop before conflicting payloads
+        // are read. Do not publish an incomplete motion result.
+        return WindowReport(startUnix: startUnix, endUnix: endUnix, archive: report,
+                            motion: report.complete ? motion.finish() : nil)
+    }
+
     /// One stream at a time. No raw sample arrays retained beyond the existing
     /// bounded estimators. Explicit budget and incomplete reporting.
     static func run(database: HistoryDatabase, recordLimit: Int = 250_000,
                     groupLimit: Int = 512, shouldContinue: () -> Bool = { true }) throws -> Report {
+        try scan(database: database, recordLimit: recordLimit, groupLimit: groupLimit, shouldContinue: shouldContinue)
+    }
+
+    private static func scan(database: HistoryDatabase, recordLimit: Int, groupLimit: Int,
+                             shouldContinue: () -> Bool, window: Range<Int>? = nil,
+                             observeRecord: ((String, [UInt8]) -> Void)? = nil) throws -> Report {
         var report = Report()
         var stream: Stream?
         func finish() {
@@ -326,7 +362,7 @@ enum ArchivedSensorResearch {
                 stream = nil
             }
         }
-        let complete = try database.visitRevisionEvidence { source, bytes in
+        func visit(_ source: String, _ bytes: [UInt8]) throws -> Bool {
             guard shouldContinue(), report.scannedRecords < max(1, recordLimit) else { return false }
             guard let header = V18Decoder.header(of: bytes) else { return true }
             if stream?.summary.source != source || stream?.summary.revision != header.version {
@@ -335,8 +371,16 @@ enum ArchivedSensorResearch {
                 stream = Stream(summary: CaptureSummary(source: source, revision: header.version))
             }
             stream?.accept(bytes, unix: Int(header.unix))
+            observeRecord?(source, bytes)
             report.scannedRecords += 1
             return true
+        }
+        let complete: Bool
+        if let window {
+            complete = try database.visitRecordedSensorEvidence(startUnix: window.lowerBound,
+                endUnix: window.upperBound, visit)
+        } else {
+            complete = try database.visitRevisionEvidence(visit)
         }
         // At a budget/cancellation boundary an unfinished second may have a
         // conflicting record immediately after the stop; do not analyze it.
@@ -348,5 +392,102 @@ enum ArchivedSensorResearch {
         finish()
         report.complete = complete
         return report
+    }
+}
+
+/// Direct high-rate motion observations within one canonical sleep window.
+/// Never joins capture identities, fills missing seconds, or changes staging,
+/// wake-bout detection, steps or Recovery. Coverage is part of the result.
+struct ArchivedSleepMotion: Codable, Equatable, Sendable {
+    let source: String
+    let startUnix: Int
+    let endUnix: Int
+    let observedSeconds: Int
+    let meanAccelerationVariationG: Double
+    let meanAngularSpeedDPS: Double
+
+    struct Accumulator {
+        private var source: String?
+        private var best: ArchivedSleepMotion?
+        private var lastSecond: Int?
+        private var lastPayload: [UInt8]?
+        private var conflict = false
+        private var pending: NativeIMUClassifierEvidence.Second?
+        private var count = 0
+        private var accelerationSum = 0.0
+        private var rotationSum = 0.0
+        let startUnix: Int
+        let endUnix: Int
+
+        init(startUnix: Int, endUnix: Int) {
+            self.startUnix = startUnix
+            self.endUnix = endUnix
+        }
+
+        // SQL supplies rows ordered by source, second and payload. Conflicting
+        // payloads for a second are excluded entirely; identical replays count once.
+        mutating func ingest(source newSource: String, bytes: [UInt8]) {
+            // Group by raw historical header before strict decoding. A malformed
+            // competing payload must not leave a valid-looking second behind.
+            guard let header = V18Decoder.header(of: bytes), header.version == 21,
+                  header.subsecQ15 < 32768 else { return }
+            let unix = Int(header.unix)
+            guard unix >= startUnix, unix < endUnix else { return }
+            if source != newSource {
+                finishSource()
+                source = newSource
+            }
+            if lastSecond != unix {
+                finishSecond()
+                lastSecond = unix
+                lastPayload = bytes
+                conflict = false
+                // Full independent 100 Hz accel/gyro blocks, fully contained
+                // within the selected session; rail hits are not used.
+                if let record = Gen5IMUBuffer.decode(bytes),
+                   record.timestampSeconds >= Double(startUnix),
+                   record.timestampSeconds + 1 <= Double(endUnix),
+                   record.accelerationG.allSatisfy({ axis in
+                       axis.allSatisfy { $0 > -8 && $0 < Double(32767) / 4096 }
+                   }),
+                   record.angularVelocityDPS.allSatisfy({ axis in
+                       axis.allSatisfy { $0 > -2000 && $0 < Double(32767) * 2000 / 32768 }
+                   }) {
+                    pending = NativeIMUClassifierEvidence.Second(record)
+                }
+            } else if lastPayload != bytes {
+                conflict = true
+            }
+        }
+
+        private mutating func finishSecond() {
+            if !conflict, let row = pending, let rotation = row.meanRotation {
+                count += 1
+                accelerationSum += row.magnitudeVariation
+                rotationSum += rotation
+            }
+            pending = nil
+        }
+
+        private mutating func finishSource() {
+            finishSecond()
+            if let source, count > 0, count > (best?.observedSeconds ?? 0) {
+                best = ArchivedSleepMotion(source: source, startUnix: startUnix, endUnix: endUnix,
+                    observedSeconds: count,
+                    meanAccelerationVariationG: accelerationSum / Double(count),
+                    meanAngularSpeedDPS: rotationSum / Double(count))
+            }
+            count = 0
+            accelerationSum = 0
+            rotationSum = 0
+            lastSecond = nil
+            lastPayload = nil
+            conflict = false
+        }
+
+        mutating func finish() -> ArchivedSleepMotion? {
+            finishSource()
+            return best
+        }
     }
 }

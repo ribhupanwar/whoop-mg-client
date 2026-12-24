@@ -12,6 +12,33 @@ final class HistoryDatabase {
     // Recipe 6 includes the independent fourth-block header routing flag.
     static let opticalRespiratoryBurstRecipe = 6
 
+    struct StorageMetrics: Equatable {
+        let pageCount: Int64
+        let pageSize: Int64
+        let freelistCount: Int64
+        let autoVacuumMode: Int
+        let walBytes: Int64
+
+        var databaseBytes: Int64 { pageCount * pageSize }
+        var freelistBytes: Int64 { freelistCount * pageSize }
+    }
+
+    enum IdleMaintenanceOutcome: Equatable {
+        case skippedSyncActive
+        case skippedBelowThreshold(StorageMetrics)
+        case skippedReadOnly(StorageMetrics)
+        case walCheckpointBusy(StorageMetrics)
+        case walCheckpointUnavailable(StorageMetrics)
+        case walCheckpointPartial(before: StorageMetrics, logFrames: Int32, checkpointedFrames: Int32)
+        case completed(
+            before: StorageMetrics,
+            walLogFrames: Int32,
+            walCheckpointedFrames: Int32,
+            ranIncrementalVacuum: Bool
+        )
+    }
+
+    private let databaseURL: URL
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
     private var transactionDepth = 0
@@ -35,6 +62,7 @@ final class HistoryDatabase {
     /// A priority reader must never wait behind the archive writer's serial
     /// queue or perform schema migrations. WAL exposes committed rows only.
     init(url: URL, readOnly: Bool = false) throws {
+        self.databaseURL = url
         if readOnly {
             guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
                 let error = failure(); sqlite3_close(db); db = nil; throw error
@@ -450,6 +478,11 @@ final class HistoryDatabase {
             WHERE device = ? AND sequence = ? AND unix = ?
             """)
         defer { sqlite3_finalize(lookup) }
+        let boundedLookup = try prepare("""
+            SELECT unix, inner FROM history_sequence_evidence
+            WHERE device = ? AND sequence = ? AND unix >= ? AND unix <= ?
+            """)
+        defer { sqlite3_finalize(boundedLookup) }
         let insert = try prepare("INSERT OR IGNORE INTO history_sequence_evidence VALUES (?, ?, ?, ?)")
         defer { sqlite3_finalize(insert) }
 
@@ -461,21 +494,89 @@ final class HistoryDatabase {
             matches[sample.header.recordIndex, default: []].insert(payload)
         }
         for (index, window) in receipt.gaps {
-            guard let unix = window.expectedArchiveUnix, window.contains(unix) else { continue }
-            guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
-            sqlite3_bind_int64(lookup, 2, Int64(index))
-            sqlite3_bind_int64(lookup, 3, Int64(unix))
-            while true {
-                let status = sqlite3_step(lookup)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw failure() }
-                let payload = try blob(lookup, column: 0)
-                if let sample = try matchingStoredSample(payload),
-                   window.matchesArchive(unix: sample.unix, subsecQ15: sample.header.subsecQ15) {
-                    matches[index, default: []].insert(payload)
+            if let unix = window.expectedArchiveUnix ?? window.mixedRevisionEvidenceUnix,
+               window.contains(unix) {
+                guard sqlite3_bind_text(lookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(lookup, 2, Int64(index))
+                sqlite3_bind_int64(lookup, 3, Int64(unix))
+                var storedIdentities = 0
+                while true {
+                    let status = sqlite3_step(lookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    storedIdentities += 1
+                    let payload = try blob(lookup, column: 0)
+                    // The primary key alone is insufficient. Re-decode the raw
+                    // evidence and compare the entire sample with history_sample.
+                    guard let sample = try matchingStoredSample(payload),
+                          sample.header.recordIndex == index, sample.unix == unix else { continue }
+                    let phase = sample.header.subsecQ15
+                    if window.matchesArchive(unix: unix, subsecQ15: phase)
+                        || (window.mixedRevisionEvidenceUnix == unix
+                            && (phase == window.lowerSubsecQ15 || phase == window.upperSubsecQ15)) {
+                        matches[index, default: []].insert(payload)
+                    }
+                }
+                reset(lookup)
+                if window.mixedRevisionEvidenceUnix != nil && storedIdentities != 1 {
+                    matches[index] = nil
+                    continue
+                }
+            } else if window.expectedArchiveUnix == nil,
+                      window.expectedArchiveSubsecQ15 == nil,
+                      window.lowerSubsecQ15 != nil,
+                      window.upperSubsecQ15 != nil,
+                      window.upperUnix > window.lowerUnix,
+                      window.upperUnix - window.lowerUnix <= 4_096 {
+                // Reconciled with PR #722 (3f007d6b): sub-second jitter across a burst gap
+                // leaves expectedArchiveUnix nil. Only resolve from durable sequence evidence
+                // when strictly inside the bounded (lower, upper) tuple window, every in-window
+                // row (including corrupt/mismatched rows) resolves to one identity
+                // (boundedIdentities == 1), recordIndex matches the gap key, and full payload
+                // matches history_sample.
+                var boundedIdentities = 0
+                var sawInWindowRow = false
+                guard sqlite3_bind_text(boundedLookup, 1, receipt.device, -1, transient) == SQLITE_OK else { throw failure() }
+                sqlite3_bind_int64(boundedLookup, 2, Int64(index))
+                sqlite3_bind_int64(boundedLookup, 3, Int64(window.lowerUnix))
+                sqlite3_bind_int64(boundedLookup, 4, Int64(window.upperUnix))
+                while true {
+                    let status = sqlite3_step(boundedLookup)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let rowUnix = Int(sqlite3_column_int64(boundedLookup, 0))
+                    let payload = try blob(boundedLookup, column: 1)
+                    guard let header = V18Decoder.header(of: Array(payload)) else {
+                        // Corrupt evidence inside [lowerUnix, upperUnix] fails closed.
+                        sawInWindowRow = true
+                        boundedIdentities += 1
+                        continue
+                    }
+                    guard header.version == 18, Int(header.unix) == rowUnix else {
+                        if window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false)
+                            || (window.lowerUnix < rowUnix && rowUnix < window.upperUnix) {
+                            sawInWindowRow = true
+                            boundedIdentities += 1
+                        }
+                        continue
+                    }
+                    guard window.containsLive(unix: Int(header.unix), subsecQ15: header.subsecQ15, sameSlotRetransmission: false) else {
+                        continue
+                    }
+                    sawInWindowRow = true
+                    boundedIdentities += 1
+                    if let sample = try matchingStoredSample(payload),
+                       sample.header.recordIndex == index,
+                       window.containsLive(unix: sample.unix, subsecQ15: sample.header.subsecQ15, sameSlotRetransmission: false) {
+                        matches[index, default: []].insert(payload)
+                    }
+                }
+                reset(boundedLookup)
+                if sawInWindowRow && boundedIdentities != 1 {
+                    matches[index] = nil
+                    continue
                 }
             }
-            reset(lookup)
             if matches[index]?.count == 1 { progress.reconciledSequenceIndices.insert(index) }
         }
         let verifiedCandidates = progress.reconciledSequenceIndices.compactMap { matches[$0]?.first }
@@ -552,7 +653,7 @@ final class HistoryDatabase {
                             checkpoint.missingRangesSummary = nil
                         }
                     }
-                    try writeSyncCheckpoint(checkpoint)
+                    try writeSyncCheckpoint(checkpoint, requireAdvance: burst != nil)
                 }
                 return progress
             }
@@ -630,7 +731,7 @@ final class HistoryDatabase {
         )
     }
 
-    private func writeSyncCheckpoint(_ cp: SyncCheckpoint) throws {
+    private func writeSyncCheckpoint(_ cp: SyncCheckpoint, requireAdvance: Bool = false) throws {
         let s = try prepare("""
             INSERT INTO history_sync_checkpoint (
                 id, last_token, checkpoint_sequence, device_identifier, firmware_revision,
@@ -660,7 +761,8 @@ final class HistoryDatabase {
                 missing_ranges_summary = excluded.missing_ranges_summary,
                 incomplete_reason = excluded.incomplete_reason,
                 updated_unix = excluded.updated_unix
-            WHERE excluded.checkpoint_sequence >= history_sync_checkpoint.checkpoint_sequence
+            WHERE excluded.checkpoint_sequence > history_sync_checkpoint.checkpoint_sequence
+               OR (? = 0 AND excluded.checkpoint_sequence = history_sync_checkpoint.checkpoint_sequence)
             """)
         defer { sqlite3_finalize(s) }
         if let token = cp.lastToken { sqlite3_bind_text(s, 1, token, -1, transient) } else { sqlite3_bind_null(s, 1) }
@@ -683,7 +785,13 @@ final class HistoryDatabase {
         if let ranges = cp.missingRangesSummary { sqlite3_bind_text(s, 18, ranges, -1, transient) } else { sqlite3_bind_null(s, 18) }
         if let reason = cp.incompleteReason { sqlite3_bind_text(s, 19, reason, -1, transient) } else { sqlite3_bind_null(s, 19) }
         sqlite3_bind_int64(s, 20, Int64(cp.updatedUnix))
+        guard sqlite3_bind_int(s, 21, requireAdvance ? 1 : 0) == SQLITE_OK else { throw failure() }
         guard sqlite3_step(s) == SQLITE_DONE else { throw failure() }
+        // SQLITE_DONE also describes a no-op UPSERT. Never publish a token
+        // or authorize trim if this transaction lost the checkpoint race.
+        if requireAdvance && sqlite3_changes(db) != 1 {
+            throw Failure(message: "History burst did not advance the durable checkpoint")
+        }
     }
 
     /// Distinguishes transient SQLITE_BUSY/LOCKED from actual SQLITE_CORRUPT (11) /
@@ -800,6 +908,73 @@ final class HistoryDatabase {
         try transaction {
             try execute("DELETE FROM analysis_checkpoint")
         }
+    }
+
+    /// Read-only storage telemetry (zero mutation, safe while inspecting backups/diagnostics).
+    func storageMetrics() throws -> StorageMetrics {
+        func int64Pragma(_ sql: String) throws -> Int64 {
+            let st = try prepare(sql)
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_step(st) == SQLITE_ROW else { return 0 }
+            return sqlite3_column_int64(st, 0)
+        }
+        let walPath = databaseURL.path + "-wal"
+        let walSize = ((try? FileManager.default.attributesOfItem(atPath: walPath)[.size]) as? NSNumber)?.int64Value ?? 0
+        return StorageMetrics(
+            pageCount: try int64Pragma("PRAGMA page_count"),
+            pageSize: try int64Pragma("PRAGMA page_size"),
+            freelistCount: try int64Pragma("PRAGMA freelist_count"),
+            autoVacuumMode: Int(try int64Pragma("PRAGMA auto_vacuum")),
+            walBytes: walSize
+        )
+    }
+
+    /// Call only from the serialized archive writer while sync is idle. Passive
+    /// checkpointing never deletes raw records or guarantees file-size savings.
+    func performIdleMaintenance(
+        isSyncActive: Bool,
+        isCharging: Bool,
+        walCheckpointThresholdBytes: Int64 = 8 * 1024 * 1024,
+        incrementalVacuumFreelistThresholdBytes: Int64 = 4 * 1024 * 1024,
+        incrementalVacuumMaxPages: Int = 256
+    ) throws -> IdleMaintenanceOutcome {
+        guard !isSyncActive else { return .skippedSyncActive }
+        let before = try storageMetrics()
+        let shouldCheckpoint = before.walBytes >= walCheckpointThresholdBytes
+        let shouldVacuum = isCharging
+            && before.autoVacuumMode == 2
+            && before.freelistBytes >= incrementalVacuumFreelistThresholdBytes
+            && incrementalVacuumMaxPages > 0
+        guard shouldCheckpoint || shouldVacuum else {
+            return .skippedBelowThreshold(before)
+        }
+        guard let db else { return .walCheckpointUnavailable(before) }
+        guard sqlite3_db_readonly(db, "main") == 0 else { return .skippedReadOnly(before) }
+        var logFrames: Int32 = 0
+        var checkpointedFrames: Int32 = 0
+        if shouldCheckpoint {
+            // Explicitly name main; SQLite leaves the counts undefined for nil.
+            let rc = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE, &logFrames, &checkpointedFrames)
+            if rc == SQLITE_BUSY { return .walCheckpointBusy(before) }
+            guard rc == SQLITE_OK else { throw failure() }
+            guard checkpointedFrames >= 0, logFrames >= checkpointedFrames else {
+                return .walCheckpointUnavailable(before)
+            }
+            if checkpointedFrames < logFrames {
+                return .walCheckpointPartial(
+                    before: before, logFrames: logFrames, checkpointedFrames: checkpointedFrames
+                )
+            }
+        }
+        if shouldVacuum {
+            try execute("PRAGMA incremental_vacuum(\(incrementalVacuumMaxPages))")
+        }
+        return .completed(
+            before: before,
+            walLogFrames: logFrames,
+            walCheckpointedFrames: checkpointedFrames,
+            ranIncrementalVacuum: shouldVacuum
+        )
     }
 
     /// Keep the original JSON intact. The migration marker commits with its
@@ -1014,6 +1189,31 @@ final class HistoryDatabase {
                   (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else { throw failure() }
             if try !visit(String(cString: source), [UInt8](blob(st, column: 1))) { return false }
         }
+    }
+
+    /// Bounded header-time research read. Keep archive tiers and capture identities
+    /// separate so a live row and an imported copy cannot be stitched together.
+    func visitRecordedSensorEvidence(startUnix: Int, endUnix: Int,
+                                     _ visit: (String, [UInt8]) throws -> Bool) throws -> Bool {
+        guard startUnix >= 0, endUnix > startUnix, endUnix - startUnix <= 26 * 3600 else {
+            throw Failure(message: "Invalid recorded sensor window")
+        }
+        func read(_ table: String, prefix: String) throws -> Bool {
+            let st = try prepare("SELECT source, payload FROM \(table) WHERE revision != 18 AND epoch >= ? AND epoch < ? ORDER BY source, revision, epoch, subsec, sequence, payload")
+            defer { sqlite3_finalize(st) }
+            guard sqlite3_bind_int64(st, 1, Int64(startUnix)) == SQLITE_OK,
+                  sqlite3_bind_int64(st, 2, Int64(endUnix)) == SQLITE_OK else { throw failure() }
+            while true {
+                let status = sqlite3_step(st)
+                if status == SQLITE_DONE { return true }
+                guard status == SQLITE_ROW, let source = sqlite3_column_text(st, 0),
+                      (13...4096).contains(Int(sqlite3_column_bytes(st, 1))) else { throw failure() }
+                if try !visit(prefix + String(cString: source), [UInt8](blob(st, column: 1))) { return false }
+            }
+        }
+        guard try read("revision_evidence", prefix: "band/") else { return false }
+        guard try researchTableExists() else { return true }
+        return try read("research_revision_evidence", prefix: "research/")
     }
 
     /// Dedicated routes do not have a verified shared historical clock.
@@ -1607,46 +1807,52 @@ final class HistoryDatabase {
         let update = try historyStatement(.update)
         defer { reset(update) }
         var progress = CommitProgress()
-        for row in rows {
-            let data = try autoreleasepool { try encoder.encode(row) }
-            sqlite3_reset(tryInsert); sqlite3_clear_bindings(tryInsert)
-            sqlite3_bind_int64(tryInsert, 1, Int64(row.unix))
-            bind(data, to: tryInsert, column: 2)
-            guard sqlite3_step(tryInsert) == SQLITE_DONE else { throw failure() }
-            if sqlite3_changes(db) > 0 {
-                progress.changed += 1
-                progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
-                progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
-                continue
-            }
-            // Conflict encountered: evaluate HistoricalRecordSelection preference
-            sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
-            sqlite3_bind_int64(lookup, 1, Int64(row.unix))
-            let status = sqlite3_step(lookup)
-            if status == SQLITE_ROW {
-                // Exact replay is common after reconnect. Compare the existing
-                // blob directly and decode only when its selection could change.
-                if let stored = sqlite3_column_blob(lookup, 0),
-                   Int(sqlite3_column_bytes(lookup, 0)) == data.count,
-                   data.withUnsafeBytes({ bytes in
-                       bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
-                   }) {
-                    continue
+        let poolBatchSize = 256
+        for batchStart in stride(from: 0, to: rows.count, by: poolBatchSize) {
+            let batchEnd = min(rows.count, batchStart + poolBatchSize)
+            try autoreleasepool {
+                for row in rows[batchStart..<batchEnd] {
+                    let data = try encoder.encode(row)
+                    sqlite3_reset(tryInsert); sqlite3_clear_bindings(tryInsert)
+                    sqlite3_bind_int64(tryInsert, 1, Int64(row.unix))
+                    bind(data, to: tryInsert, column: 2)
+                    guard sqlite3_step(tryInsert) == SQLITE_DONE else { throw failure() }
+                    if sqlite3_changes(db) > 0 {
+                        progress.changed += 1
+                        progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
+                        progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
+                        continue
+                    }
+                    // Conflict encountered: evaluate HistoricalRecordSelection preference
+                    sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
+                    sqlite3_bind_int64(lookup, 1, Int64(row.unix))
+                    let status = sqlite3_step(lookup)
+                    if status == SQLITE_ROW {
+                        // Exact replay is common after reconnect. Compare the existing
+                        // blob directly and decode only when its selection could change.
+                        if let stored = sqlite3_column_blob(lookup, 0),
+                           Int(sqlite3_column_bytes(lookup, 0)) == data.count,
+                           data.withUnsafeBytes({ bytes in
+                               bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
+                           }) {
+                            continue
+                        }
+                        let old = try? decoder.decode(V18Sample.self, from: blob(lookup, column: 0))
+                        // A stored row that cannot be decoded holds no usable history, so the
+                        // valid incoming row replaces it. Skipping it would let the commit
+                        // succeed and the band be acknowledged for a second that is not stored.
+                        if old.map({ HistoricalRecordSelection.prefers(row, over: $0) }) ?? true {
+                            sqlite3_reset(update); sqlite3_clear_bindings(update)
+                            bind(data, to: update, column: 1)
+                            sqlite3_bind_int64(update, 2, Int64(row.unix))
+                            guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
+                            progress.changed += 1
+                            progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
+                        }
+                    } else if status != SQLITE_DONE {
+                        throw failure()
+                    }
                 }
-                let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) })
-                // A stored row that cannot be decoded holds no usable history, so the
-                // valid incoming row replaces it. Skipping it would let the commit
-                // succeed and the band be acknowledged for a second that is not stored.
-                if old.map({ HistoricalRecordSelection.prefers(row, over: $0) }) ?? true {
-                    sqlite3_reset(update); sqlite3_clear_bindings(update)
-                    bind(data, to: update, column: 1)
-                    sqlite3_bind_int64(update, 2, Int64(row.unix))
-                    guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
-                    progress.changed += 1
-                    progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
-                }
-            } else if status != SQLITE_DONE {
-                throw failure()
             }
         }
         return progress
@@ -4423,10 +4629,6 @@ final class HistoryDatabase {
 
     // MARK: - Stress minute persistence
 
-    /// Persist scored stress minutes for a model version. Idempotent: a minute
-    /// already stored for `(modelVersion, unix)` is left untouched, so replaying
-    /// the same capture never duplicates or mutates durable history. Returns the
-    /// number of newly inserted minutes.
     private func migrateStressMinuteDeviceColumnIfNeeded() throws {
         let ddl: String? = try {
             let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'stress_minute'")
@@ -4475,10 +4677,29 @@ final class HistoryDatabase {
         guard !minutes.isEmpty else { return 0 }
         let normalizedDevice = Self.normalizedStressDeviceID(deviceID) ?? ""
         return try transaction {
-            let statement = try prepare("INSERT OR IGNORE INTO stress_minute (model_version, unix, payload, device_id) VALUES (?, ?, ?, ?)")
+            // BEGIN IMMEDIATE serializes the comparison and write. Read only
+            // the exact key, never the wildcard device view or an unbounded range.
+            let existing = try prepare("SELECT payload FROM stress_minute WHERE model_version = ? AND unix = ? AND device_id = ?")
+            defer { sqlite3_finalize(existing) }
+            let statement = try prepare("""
+                INSERT INTO stress_minute (model_version, unix, payload, device_id) VALUES (?, ?, ?, ?)
+                ON CONFLICT(model_version, device_id, unix) DO UPDATE SET payload = excluded.payload
+                """)
             defer { sqlite3_finalize(statement) }
             var changed = 0
             for minute in minutes {
+                sqlite3_reset(existing)
+                sqlite3_bind_int64(existing, 1, Int64(modelVersion))
+                sqlite3_bind_int64(existing, 2, Int64(minute.unix))
+                sqlite3_bind_text(existing, 3, normalizedDevice, -1, transient)
+                let status = sqlite3_step(existing)
+                if status == SQLITE_ROW {
+                    let old = try decoder.decode(StressEngineV2.StressMinute.self, from: blob(existing, column: 0))
+                    guard minute.improves(on: old) else { continue }
+                } else if status != SQLITE_DONE {
+                    throw failure()
+                }
+                sqlite3_reset(existing)
                 sqlite3_reset(statement); sqlite3_clear_bindings(statement)
                 sqlite3_bind_int64(statement, 1, Int64(modelVersion))
                 sqlite3_bind_int64(statement, 2, Int64(minute.unix))
@@ -4497,6 +4718,37 @@ final class HistoryDatabase {
                        deviceID: String? = nil) throws -> [StressEngineV2.StressMinute] {
         try stressMinutes(inDeviceScope: Self.normalizedStressDeviceID(deviceID),
                           modelVersion: modelVersion, from: start, through: end)
+    }
+
+    func commitStressArchive(_ result: StressEngineV2.Result, deviceID: String?) throws -> Int {
+        guard result.diagnostics.modelVersion == StressEngineV2.modelVersion else { return 0 }
+        return try transaction {
+            let personal = try StressStore.persistPersonalArchive(result, to: self)
+            guard let device = Self.normalizedStressDeviceID(deviceID),
+                  let token = result.liveEvidenceToken,
+                  token == LiveRRRecord.stressDeviceToken(device) else { return personal }
+            return try personal + commitStressMinutes(result.minutes.filter { $0.usesLiveTransport },
+                modelVersion: StressEngineV2.modelVersion, deviceID: device)
+        }
+    }
+
+    /// Shared R18 rows have no provable band identity. Only retained live RR
+    /// minutes from the matching device namespace can supplement them.
+    func stressHistoryForDisplay(from start: Int, through end: Int, deviceID: String?) throws
+        -> [StressEngineV2.StressMinute] {
+        let version = StressEngineV2.modelVersion
+        let personal = try personalStressMinutes(modelVersion: version, from: start, through: end)
+            .filter { !$0.usesLiveTransport && $0.qualifiesForHistory }
+        guard let device = Self.normalizedStressDeviceID(deviceID),
+              try hasTable("stress_minute") else { return personal }
+        let columns = try prepare("SELECT 1 FROM pragma_table_info('stress_minute') WHERE name = 'device_id'")
+        defer { sqlite3_finalize(columns) }
+        let status = sqlite3_step(columns)
+        if status == SQLITE_DONE { return personal }
+        guard status == SQLITE_ROW else { throw failure() }
+        let live = try stressMinutes(inDeviceScope: device, modelVersion: version, from: start, through: end)
+            .filter { $0.usesLiveTransport && $0.qualifiesForHistory }
+        return personal + live
     }
 
     /// Personal/legacy account history uses the empty scope, not all scopes.

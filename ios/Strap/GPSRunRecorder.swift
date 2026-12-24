@@ -115,6 +115,9 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
                 return
             }
             savedRuns = history.all()
+            Task { @MainActor in
+                await StravaDirectSyncManager.shared.enqueueIfPermitted(gpsRun: record)
+            }
         }
         status = String(format: "Finished · %.2f km · %d seconds", distanceMeters / 1000, elapsedSeconds)
     }
@@ -122,6 +125,9 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
     func acceptWatchRun(_ record: GPSRunRecord) -> Bool {
         guard history.save(record) else { return false }
         savedRuns = history.all()
+        Task { @MainActor in
+            await StravaDirectSyncManager.shared.enqueueIfPermitted(gpsRun: record)
+        }
         return true
     }
 
