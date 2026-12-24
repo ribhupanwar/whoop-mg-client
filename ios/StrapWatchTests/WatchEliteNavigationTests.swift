@@ -2,7 +2,7 @@ import XCTest
 @testable import StrapWatch
 
 final class WatchEliteNavigationTests: XCTestCase {
-    private let start = Date(timeIntervalSince1970: 1_000)
+    private let start = Date(timeIntervalSince1970: 1_700_000_000)
 
     private func fix(_ lat: Double, _ lon: Double = 0, at seconds: Double = 0,
                      accuracy: Double = 4, ele: Double? = nil) -> StrapWatch.WatchFix {
