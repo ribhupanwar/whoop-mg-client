@@ -90,7 +90,10 @@ actor AppleHealthStepHistory {
         let tzID = calendar.timeZone.identifier
         let digest = Self.computeContentDigest(records: stepRecords, calendarTimeZoneID: tzID, policy: policy)
 
-        if let existing = store,
+        // A partial import can retain fuller saved days even when its digest
+        // matches a later authoritative snapshot. A full snapshot must reconcile
+        // those days instead of reusing the incremental merge result.
+        if !isFullSnapshot, let existing = store,
            existing.calendarTimeZoneID == tzID,
            existing.policy == policy.rawValue,
            existing.contentDigest == digest {

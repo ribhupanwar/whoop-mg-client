@@ -9,6 +9,11 @@ final class LabV5NativeParityTests: XCTestCase {
         return cal
     }
 
+    // Match HealthKit's UUID identity and count units with deterministic fixtures.
+    private func stepID(_ value: Int) -> UUID {
+        UUID(uuidString: String(format: "00000000-0000-0000-0000-%012lld", Int64(value)))!
+    }
+
     // MARK: - 1. P0 Native HRV Late-Weighting Parity
 
     func testLateWeightedRMSSDMatchesPythonParityFixture() throws {
@@ -36,32 +41,32 @@ final class LabV5NativeParityTests: XCTestCase {
     func testAppleHealthStepHistoryPartialOverlapAndPartialReimportProtection() {
         let base = 1_780_000_000.0
         let watch = AppleHealthImport.Record(
-            id: "w1",
+            id: stepID(1),
             type: AppleHealthStepHistory.stepCountIdentifier,
             sourceBundle: "com.apple.health.watch",
             startUnix: base,
             endUnix: base + 60,
             timezone: "UTC",
-            values: ["value": 120]
+            values: ["value": 120], unit: "count"
         )
         let phone = AppleHealthImport.Record(
-            id: "p1",
+            id: stepID(2),
             type: AppleHealthStepHistory.stepCountIdentifier,
             sourceBundle: "com.apple.health.iphone",
             startUnix: base,
             endUnix: base + 600,
             timezone: "UTC",
-            values: ["value": 1000]
+            values: ["value": 1000], unit: "count"
         )
         // Third-party WHOOP app summary on the same day must be excluded when first-party exists
         let whoop = AppleHealthImport.Record(
-            id: "wh1",
+            id: stepID(3),
             type: AppleHealthStepHistory.stepCountIdentifier,
             sourceBundle: "com.whoop.iphone",
             startUnix: base,
             endUnix: base + 86_400,
             timezone: "UTC",
-            values: ["value": 9500]
+            values: ["value": 9500], unit: "count"
         )
 
         let agg = AppleHealthStepHistory.aggregateDailySteps(
@@ -75,33 +80,33 @@ final class LabV5NativeParityTests: XCTestCase {
         XCTAssertEqual(day.skippedOverlaps, 1)
 
         // Reverse precedence test: two disjoint Watch segments inside a 10-min Phone interval
-        // leaving 80% uncovered -> Phone contributes 800, NOT dropped to 0!
+        // leaving 80% uncovered -> Phone contributes 400, NOT dropped to 0!
         let wA = AppleHealthImport.Record(
-            id: "wa",
+            id: stepID(4),
             type: AppleHealthStepHistory.stepCountIdentifier,
             sourceBundle: "com.apple.health.watch",
             startUnix: base + 1000,
             endUnix: base + 1060,
             timezone: "UTC",
-            values: ["value": 500]
+            values: ["value": 500], unit: "count"
         )
         let wB = AppleHealthImport.Record(
-            id: "wb",
+            id: stepID(5),
             type: AppleHealthStepHistory.stepCountIdentifier,
             sourceBundle: "com.apple.health.watch",
             startUnix: base + 1300,
             endUnix: base + 1360,
             timezone: "UTC",
-            values: ["value": 500]
+            values: ["value": 500], unit: "count"
         )
         let pLong = AppleHealthImport.Record(
-            id: "pl",
+            id: stepID(6),
             type: AppleHealthStepHistory.stepCountIdentifier,
             sourceBundle: "com.apple.health.iphone",
             startUnix: base + 1000,
             endUnix: base + 1600, // 600s, 120s covered by wA+wB -> 480s uncovered (80%)
             timezone: "UTC",
-            values: ["value": 500]
+            values: ["value": 500], unit: "count"
         )
         let aggStrict = AppleHealthStepHistory.aggregateDailySteps(
             records: [wA, wB, pLong],
@@ -149,13 +154,13 @@ final class LabV5NativeParityTests: XCTestCase {
         let base = 1_780_000_000.0
         let fullImport = (0..<10).map { i in
             AppleHealthImport.Record(
-                id: "f-\(i)",
+                id: stepID(100 + i),
                 type: AppleHealthStepHistory.stepCountIdentifier,
                 sourceBundle: "com.apple.health.watch",
                 startUnix: base + Double(i * 120),
                 endUnix: base + Double(i * 120 + 60),
                 timezone: "UTC",
-                values: ["value": 200]
+                values: ["value": 200], unit: "count"
             )
         }
         let history = AppleHealthStepHistory(defaults: defaults)
@@ -172,6 +177,9 @@ final class LabV5NativeParityTests: XCTestCase {
         // Explicit full snapshot propagates legitimate deletions & downward revisions
         let r3 = await relaunched.sync(records: partialImport, calendar: utcCalendar, isFullSnapshot: true)
         XCTAssertEqual(r3[key], 400)
+        let afterFull = AppleHealthStepHistory(defaults: defaults)
+        let r4 = await afterFull.sync(records: partialImport, calendar: utcCalendar, isFullSnapshot: true)
+        XCTAssertEqual(r4[key], 400)
     }
 
     // MARK: - 3. P0 TITAN 51-D Physics Features & Upstream Cardio Safeguard
