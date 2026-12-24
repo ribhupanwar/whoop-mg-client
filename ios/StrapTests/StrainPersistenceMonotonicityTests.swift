@@ -137,5 +137,19 @@ final class StrainPersistenceMonotonicityTests: XCTestCase {
             calendar: calendar
         ) { _, _ in morning + afternoon }
         XCTAssertEqual(reconciled.first?.strain ?? 0, sCombined, accuracy: 1e-6)
+
+        // Identical short archive, changed prior score. The cached fallback
+        // must not replay a decision made against a different saved day.
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cache = try HistoryAnalysisCache(url: url)
+        let partial = (0..<300).map { makeHR(baseUnix + $0, bpm: 60) }
+        for score in [4.1, 3.6, 4.1] {
+            let prior = makeDay(dateKey: dayKey, strain: score)
+            let replay = DailyAnalysis.reconcileCanonicalStrain([freshWithKey], against: [prior],
+                sleepSessions: [], maxHR: 185, calendar: calendar, analysisCache: cache) { _, _ in partial }
+            XCTAssertTrue(replay.authoritativeKeys.isEmpty)
+            XCTAssertEqual(replay.days.first?.strain, score)
+        }
     }
 }
