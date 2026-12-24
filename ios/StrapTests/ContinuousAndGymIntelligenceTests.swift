@@ -1275,7 +1275,13 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(decRest.rejectedReason, "low_motion")
 
         let oodN = 100
-        let oodAx = (0..<oodN).map { i in 0.45 * sin(2.0 * .pi * 2.4 * (Double(i) / 25.0)) + 0.35 * ((i % 3 == 0) ? 1.0 : -1.0) }
+        let oodAx: [Double] = (0..<oodN).map { i -> Double in
+            let time = Double(i) / 25.0
+            let phase = 2.0 * Double.pi * 2.4 * time
+            let wave = 0.45 * sin(phase)
+            let sign: Double = i % 3 == 0 ? 1.0 : -1.0
+            return wave + 0.35 * sign
+        }
         let oodAy = (0..<oodN).map { i in -0.2 + 0.55 * cos(2.0 * .pi * 2.2 * (Double(i) / 25.0)) }
         let oodAz = (0..<oodN).map { i in 0.8 + 0.40 * sin(2.0 * .pi * 2.7 * (Double(i) / 25.0)) }
         let oodGx = (0..<oodN).map { i in 140.0 * sin(2.0 * .pi * 2.6 * (Double(i) / 25.0)) }
