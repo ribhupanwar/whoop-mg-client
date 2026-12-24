@@ -26,3 +26,4 @@ STRAP **never embeds a shared `client_secret`** and **introduces no default/unau
 - Athlete-scoped ledger isolation (`switchAccount(to:)` archives/restores per-athlete ledgers without discarding pending queued workouts).
 - Permanent failure of one workout never discards its file or starves subsequent valid queued workouts.
 - Real Strava account authorization and live upload verification remain pending macOS Xcode build and physical iPhone / Apple Watch / Strava account testing.
+- Unsigned simulator OAuth/queue tests use an explicitly injected synthetic credential store, never the real app Keychain. Save, reload, revocation, refresh, and rejected storage are tested without weakening production Keychain access. Real Keychain persistence and revocation must still be validated on a signed physical installation.

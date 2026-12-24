@@ -217,6 +217,18 @@ enum WatchStravaKeychain {
     }
 }
 
+/// Explicit persistence boundary for OAuth and token refresh. Production callers
+/// use only the Keychain; tests may inject an isolated synthetic store.
+struct WatchStravaCredentialStore {
+    let load: () -> WatchStravaCredentials?
+    let save: (WatchStravaCredentials) throws -> Void
+    let clear: () -> Void
+
+    static var keychain: Self {
+        Self(load: WatchStravaKeychain.load, save: WatchStravaKeychain.save, clear: WatchStravaKeychain.clear)
+    }
+}
+
 enum WatchStravaUploadState: Codable, Equatable {
     case idle
     case notConfigured
@@ -404,6 +416,7 @@ final class WatchStravaUploadQueue {
     private let maxPollAttempts: Int
     private let healthOverlapCheck: ((StravaCanonicalWorkout) async -> Bool)?
     private let onUploadedReceipt: ((StravaUploadedReceipt) -> Void)?
+    private let credentialStore: WatchStravaCredentialStore
     private let onCredentialsUpdated: ((WatchStravaCredentials) -> Void)?
     private var isFlushing = false
 
@@ -493,6 +506,7 @@ final class WatchStravaUploadQueue {
 
     init(
         files: WatchRunFiles = WatchRunFiles(),
+        credentialStore: WatchStravaCredentialStore = .keychain,
         session: URLSession = .shared,
         transport: (any StravaHTTPTransport)? = nil,
         nowProvider: @escaping () -> Date = Date.init,
@@ -504,6 +518,7 @@ final class WatchStravaUploadQueue {
         onCredentialsUpdated: ((WatchStravaCredentials) -> Void)? = nil
     ) {
         self.files = files
+        self.credentialStore = credentialStore
         self.transport = transport ?? session
         self.nowProvider = nowProvider
         self.sleepNanoseconds = sleepNanoseconds
@@ -896,7 +911,7 @@ final class WatchStravaUploadQueue {
         if activeCreds.needsRefresh(now: now) {
             do {
                 activeCreds = try await refreshToken(activeCreds)
-                try? WatchStravaKeychain.save(activeCreds)
+                try? credentialStore.save(activeCreds)
                 onCredentialsUpdated?(activeCreds)
             } catch let oauthErr as StravaOAuthError {
                 if case .revokedOrExpiredToken = oauthErr {
@@ -1131,7 +1146,7 @@ final class WatchStravaUploadQueue {
         creds.accessToken = ""
         creds.refreshToken = ""
         creds.expiresAtUnix = 0
-        try? WatchStravaKeychain.save(creds)
+        try? credentialStore.save(creds)
         onCredentialsUpdated?(creds)
     }
 
@@ -1247,7 +1262,7 @@ final class WatchStravaUploadQueue {
         } catch StravaTransportError.unauthorized {
             guard creds.canRefresh else { throw StravaTransportError.unauthorized }
             creds = try await refreshToken(creds)
-            try? WatchStravaKeychain.save(creds)
+            try? credentialStore.save(creds)
             onCredentialsUpdated?(creds)
             return try await uploadPayload(payload: payload, job: job, accessToken: creds.accessToken, rateLimit: &rateLimit)
         }
@@ -1345,7 +1360,7 @@ final class WatchStravaUploadQueue {
         } catch StravaTransportError.unauthorized {
             guard creds.canRefresh else { throw StravaTransportError.unauthorized }
             creds = try await refreshToken(creds)
-            try? WatchStravaKeychain.save(creds)
+            try? credentialStore.save(creds)
             onCredentialsUpdated?(creds)
             return try await confirmUpload(id: id, accessToken: creds.accessToken, rateLimit: &rateLimit)
         }

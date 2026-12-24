@@ -96,6 +96,39 @@ private enum FITInspector {
     }
 }
 
+/// Never write synthetic OAuth tokens into the application's real Keychain.
+/// Each test owns a separate store, and relaunch tests reuse that store explicitly.
+private final class TestStravaCredentialStore {
+    private let lock = NSLock()
+    private var value: WatchStravaCredentials?
+    private let rejectsSave: Bool
+
+    init(rejectsSave: Bool = false) { self.rejectsSave = rejectsSave }
+
+    func load() -> WatchStravaCredentials? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func save(_ credentials: WatchStravaCredentials) throws {
+        if rejectsSave { throw NSError(domain: "TestStravaCredentialStore", code: 1, userInfo: nil) }
+        lock.lock()
+        defer { lock.unlock() }
+        value = credentials
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        value = nil
+    }
+
+    var store: WatchStravaCredentialStore {
+        WatchStravaCredentialStore(load: load, save: save, clear: clear)
+    }
+}
+
 // MARK: - Direct Strava Test Suite
 
 final class StravaDirectIntegrationTests: XCTestCase {
@@ -233,8 +266,9 @@ final class StravaDirectIntegrationTests: XCTestCase {
 
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
+        let storage = TestStravaCredentialStore()
         let manager = await MainActor.run {
-            StravaDirectSyncManager(storageRoot: dir, transport: transport, loadCredentials: false)
+            StravaDirectSyncManager(storageRoot: dir, transport: transport, loadCredentials: false, credentialStore: storage.store)
         }
         let goodURL = URL(string: "strap-strava://localhost/oauth/callback?code=authcode99&scope=read,activity:write,activity:read_all&state=\(pkce.state)")!
 
@@ -270,6 +304,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         XCTAssertTrue(brokerCreds.isConfigured)
         XCTAssertEqual(brokerCreds.athleteName, "Ribhu P")
         XCTAssertTrue(brokerCreds.consentGranted)
+        XCTAssertEqual(storage.load()?.accessToken, brokerCreds.accessToken)
 
         // Direct personal-app mode WITH owner's Keychain client_secret succeeds
         let directCreds = try await manager.handleOAuthCallback(
@@ -280,10 +315,17 @@ final class StravaDirectIntegrationTests: XCTestCase {
         XCTAssertFalse(directCreds.usesCustomTokenBroker)
         XCTAssertTrue(directCreds.canRefresh)
 
+        XCTAssertEqual(storage.load()?.clientSecret, directCreds.clientSecret)
+        let restored = await MainActor.run {
+            StravaDirectSyncManager(storageRoot: dir, transport: transport, credentialStore: storage.store)
+        }
+        let restoredCredentials = await MainActor.run { restored.credentials }
+        XCTAssertEqual(restoredCredentials?.accessToken, directCreds.accessToken)
         await manager.revokeAuthorization()
         XCTAssertTrue(probe.read(\.sawDeauth))
         let clearedCreds = await MainActor.run { manager.credentials }
         XCTAssertNil(clearedCreds)
+        XCTAssertNil(storage.load())
 
         // Credential description & error sanitization must never leak secrets/tokens
         XCTAssertFalse(directCreds.description.contains("owner_personal_secret"))
@@ -293,6 +335,33 @@ final class StravaDirectIntegrationTests: XCTestCase {
         let redacted = WatchStravaCredentials.redact("bad token tok_1 secret owner_personal_secret", secrets: ["tok_1", "owner_personal_secret"])
         XCTAssertFalse(redacted.contains("tok_1"))
         XCTAssertFalse(redacted.contains("owner_personal_secret"))
+    }
+
+    func testOAuthStorageFailureDoesNotPublishCredentials() async throws {
+        let pkce = StravaPKCE.generate()
+        let url = URL(string: "strap-strava://localhost/oauth/callback?code=abc&scope=activity:write&state=\(pkce.state)")!
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storage = TestStravaCredentialStore(rejectsSave: true)
+        let transport = MockStravaTransport { req in
+            let payload = Data(#"{"access_token":"synthetic","refresh_token":"synthetic-refresh","expires_at":4102444800}"#.utf8)
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        let manager = await MainActor.run {
+            StravaDirectSyncManager(storageRoot: dir, transport: transport, loadCredentials: false, credentialStore: storage.store)
+        }
+        do {
+            _ = try await manager.handleOAuthCallback(
+                url, expectedState: pkce.state, codeVerifier: pkce.codeVerifier, clientId: "123456",
+                tokenEndpointOverride: "https://broker.example.com/oauth/token"
+            )
+            XCTFail("Storage errors must not authorize the manager")
+        } catch {
+            XCTAssertEqual((error as NSError).domain, "TestStravaCredentialStore")
+        }
+        let credentials = await MainActor.run { manager.credentials }
+        XCTAssertNil(credentials)
+        XCTAssertNil(storage.load())
     }
 
     // MARK: - 2. Multi-Sport FIT & TCX Encoding, Indoor Support, Hybrid/Strength & Anti-Fabrication
@@ -424,7 +493,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         }
 
         let queue = WatchStravaUploadQueue(
-            files: files,
+            files: files, credentialStore: TestStravaCredentialStore().store,
             transport: transport,
             pollIntervalSeconds: 0,
             maxPollAttempts: 2,
@@ -540,8 +609,9 @@ final class StravaDirectIntegrationTests: XCTestCase {
         )
 
         var refreshedCredsSaved: WatchStravaCredentials?
+        let storage = TestStravaCredentialStore()
         let q1 = WatchStravaUploadQueue(
-            files: files,
+            files: files, credentialStore: storage.store,
             transport: transport,
             nowProvider: { clockNow },
             sleepNanoseconds: { _ in },
@@ -553,16 +623,17 @@ final class StravaDirectIntegrationTests: XCTestCase {
         let state1 = await q1.flush(credentials: expiredCreds)
         XCTAssertNotNil(refreshedCredsSaved)
         XCTAssertEqual(refreshedCredsSaved?.accessToken, "fresh_tok")
+        XCTAssertEqual(storage.load()?.accessToken, "fresh_tok")
         guard case .failed(let rateMsg) = state1 else { return XCTFail("Expected 429 rate-limit failure") }
         XCTAssertTrue(rateMsg.contains("429") || rateMsg.contains("rate"))
 
         // Relaunch within rate-limit window: must stay queued without hammering network
         let stepBeforeRelaunch = probe.read(\.step)
         let q2 = WatchStravaUploadQueue(
-            files: files, transport: transport, nowProvider: { clockNow.addingTimeInterval(30) },
+            files: files, credentialStore: storage.store, transport: transport, nowProvider: { clockNow.addingTimeInterval(30) },
             sleepNanoseconds: { _ in }, pollIntervalSeconds: 0, maxPollAttempts: 2
         )
-        let state2 = await q2.flush(credentials: refreshedCredsSaved)
+        let state2 = await q2.flush(credentials: storage.load())
         guard case .failed(let blockedMsg) = state2 else { return XCTFail("Expected persisted rate-limit window") }
         XCTAssertTrue(blockedMsg.contains("rate limit"))
         XCTAssertEqual(probe.read(\.step), stepBeforeRelaunch, "Must not send HTTP traffic before Retry-After expires")
@@ -581,10 +652,10 @@ final class StravaDirectIntegrationTests: XCTestCase {
         )
         try files.write(inFlight, to: dir.appendingPathComponent("strava_inflight.json"))
         let q3 = WatchStravaUploadQueue(
-            files: files, transport: transport, nowProvider: { clockNow },
+            files: files, credentialStore: storage.store, transport: transport, nowProvider: { clockNow },
             sleepNanoseconds: { _ in }, pollIntervalSeconds: 0, maxPollAttempts: 2
         )
-        let state3 = await q3.flush(credentials: refreshedCredsSaved)
+        let state3 = await q3.flush(credentials: storage.load())
         XCTAssertEqual(state3, .uploaded)
         XCTAssertEqual(try q3.uploadedReceipts()[workout.canonicalID]?.activityID, 777888)
         XCTAssertEqual(q3.pendingJobsCount(), 0)
@@ -594,7 +665,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let files = WatchRunFiles(root: dir)
-        let q = WatchStravaUploadQueue(files: files)
+        let q = WatchStravaUploadQueue(files: files, credentialStore: TestStravaCredentialStore().store)
         let workout = makeGPSWorkout(startOffset: 20_000)
         XCTAssertTrue(try q.enqueue(workout))
 
@@ -636,7 +707,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         }
 
         let queue = WatchStravaUploadQueue(
-            files: files,
+            files: files, credentialStore: TestStravaCredentialStore().store,
             transport: transport,
             pollIntervalSeconds: 0,
             maxPollAttempts: 2
@@ -699,7 +770,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
         }
 
         let queue = WatchStravaUploadQueue(
-            files: files,
+            files: files, credentialStore: TestStravaCredentialStore().store,
             transport: transport,
             pollIntervalSeconds: 0,
             maxPollAttempts: 2

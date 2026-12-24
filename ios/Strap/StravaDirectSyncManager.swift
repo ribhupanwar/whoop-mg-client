@@ -32,6 +32,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     @Published private(set) var lastAuthMessage: String?
 
     private let files: WatchRunFiles
+    private let credentialStore: WatchStravaCredentialStore
     private let transport: any StravaHTTPTransport
     private let queue: WatchStravaUploadQueue
     private let externalHealthOverlapProvider: ((StravaCanonicalWorkout) async -> Bool)?
@@ -42,6 +43,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         session: URLSession = .shared,
         transport: (any StravaHTTPTransport)? = nil,
         loadCredentials: Bool = true,
+        credentialStore: WatchStravaCredentialStore = .keychain,
         nowProvider: @escaping () -> Date = Date.init,
         sleepNanoseconds: @escaping (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
         pollIntervalSeconds: TimeInterval = 2,
@@ -56,6 +58,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         }()
         let resolvedTransport = transport ?? session
         self.files = WatchRunFiles(root: root)
+        self.credentialStore = credentialStore
         self.transport = resolvedTransport
         self.externalHealthOverlapProvider = externalHealthOverlapProvider
         self.watchReceiptSender = watchReceiptSender
@@ -64,6 +67,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         var credsCallback: ((WatchStravaCredentials) -> Void)?
         self.queue = WatchStravaUploadQueue(
             files: files,
+            credentialStore: credentialStore,
             session: session,
             transport: resolvedTransport,
             nowProvider: nowProvider,
@@ -99,7 +103,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         }
 
         if loadCredentials {
-            self.credentials = WatchStravaKeychain.load()
+            self.credentials = credentialStore.load()
         }
         refreshCounters()
         refreshStateSummary()
@@ -111,7 +115,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         if let aid = credentials.athleteID {
             try queue.switchAccount(to: aid)
         }
-        try WatchStravaKeychain.save(credentials)
+        try credentialStore.save(credentials)
         self.credentials = credentials
         self.lastAuthMessage = credentials.isConfigured ? "Strava authorized." : "Strava authorization incomplete."
         refreshStateSummary()
@@ -188,7 +192,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
-        let prior = credentials ?? WatchStravaKeychain.load()
+        let prior = credentials ?? credentialStore.load()
         let saved = WatchStravaCredentials(
             clientId: clientId.trimmingCharacters(in: .whitespacesAndNewlines),
             clientSecret: clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -209,7 +213,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         if let newAthleteID = saved.athleteID {
             try queue.switchAccount(to: newAthleteID)
         }
-        try WatchStravaKeychain.save(saved)
+        try credentialStore.save(saved)
         self.credentials = saved
         self.lastAuthMessage = athleteFullName.isEmpty
             ? "Connected to Strava."
@@ -219,12 +223,12 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     }
 
     func revokeAuthorization(deauthorizeURL: URL = StravaOAuthProtocol.deauthorizeEndpoint) async {
-        let token = credentials?.accessToken ?? WatchStravaKeychain.load()?.accessToken
+        let token = credentials?.accessToken ?? credentialStore.load()?.accessToken
         if let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let req = StravaOAuthProtocol.deauthorizeRequest(accessToken: token, deauthorizeURL: deauthorizeURL)
             _ = try? await transport.data(for: req)
         }
-        WatchStravaKeychain.clear()
+        credentialStore.clear()
         queue.clearTransientAuthState()
         credentials = nil
         lastAuthMessage = "Strava authorization revoked and Keychain cleared."
@@ -603,7 +607,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     }
 
     func flushIfAuthorized() async {
-        let activeCreds = credentials ?? WatchStravaKeychain.load()
+        let activeCreds = credentials ?? credentialStore.load()
         if let activeCreds { credentials = activeCreds }
         state = .uploading
         state = await queue.flush(credentials: activeCreds)
@@ -611,7 +615,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     }
 
     func handleAppBecameActive() async {
-        credentials = WatchStravaKeychain.load()
+        credentials = credentialStore.load()
         refreshCounters()
         if pendingCount > 0 || queue.hasUnreconciledUploads() {
             await flushIfAuthorized()
