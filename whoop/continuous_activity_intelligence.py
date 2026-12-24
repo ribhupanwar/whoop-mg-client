@@ -620,7 +620,9 @@ def evaluate_shadow_gym_ood(
                 ax_l.append(sum(v[0] for v in blk_a) / stride)
                 ay_l.append(sum(v[1] for v in blk_a) / stride)
                 az_l.append(sum(v[2] for v in blk_a) / stride)
-            if has_g and rec.gyro_count == na:
+            if has_g and rec.gyro_count == na and all(
+                len(v) == 3 and all(math.isfinite(x) for x in v) for v in rec.gyro_dps
+            ):
                 for j in range(0, na - stride + 1, stride):
                     blk_g = rec.gyro_dps[j : j + stride]
                     gx_l.append(sum(v[0] for v in blk_g) / stride)
@@ -668,7 +670,10 @@ def evaluate_shadow_gym_ood(
     run: list[IMUBuffer] = []
     for sample in span_samples:
         rec = r21_raw_by_unix.get(sample.unix)
-        if rec is None or rec.unix != sample.unix or rec.accel_count not in (25, 100):
+        if (
+            rec is None or rec.unix != sample.unix or rec.accel_count not in (25, 100)
+            or not all(len(v) == 3 and all(math.isfinite(x) for x in v) for v in rec.accel_g)
+        ):
             _flush_chunk(run, totals)
             run = []
             continue

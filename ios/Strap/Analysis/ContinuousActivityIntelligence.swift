@@ -646,7 +646,8 @@ enum ContinuousActivityIntelligence {
                     j += stride
                 }
                 if hasG, let rx = rec.gxDPS, let ry = rec.gyDPS, let rz = rec.gzDPS,
-                   rx.count == na, ry.count == na, rz.count == na {
+                   rx.count == na, ry.count == na, rz.count == na,
+                   [rx, ry, rz].allSatisfy({ $0.allSatisfy { $0.isFinite } }) {
                     var jg = 0
                     while jg <= na - stride {
                         let sInv = 1.0 / Double(stride)
@@ -704,7 +705,9 @@ enum ContinuousActivityIntelligence {
         for s in spanSamples {
             let su = Int(s.unix)
             guard let rec = rawIMUByUnix[su], rec.unix == su,
-                  (rec.ax.count == 25 || rec.ax.count == 100) else {
+                  (rec.ax.count == 25 || rec.ax.count == 100),
+                  rec.ay.count == rec.ax.count, rec.az.count == rec.ax.count,
+                  [rec.ax, rec.ay, rec.az].allSatisfy({ $0.allSatisfy { $0.isFinite } }) else {
                 flushChunk(run); run.removeAll(keepingCapacity: true); continue
             }
             if let last = run.last, rec.unix != last.unix + 1 {

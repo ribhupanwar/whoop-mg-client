@@ -2246,6 +2246,7 @@ class StationaryHandState(str, Enum):
     LOW_AMP_PERIODIC = "low_amp_periodic"
     ISOMETRIC_STATIC_HOLD = "isometric_static_hold"
     STATIONARY_REST = "stationary_rest"
+    UNAVAILABLE = "unavailable"
 
 
 @dataclass(frozen=True)
@@ -2266,8 +2267,12 @@ class StationaryHandFeatures:
     rot_lin_ratio: float
     hr_delta_bpm: float | None
     has_gyro: bool
+    has_usable_motion: bool
 
     def as_vector(self) -> list[float]:
+        # An unavailable window is not a zero-filled model observation.
+        if not self.has_usable_motion:
+            return []
         return [
             self.dyn_rms_g,
             self.p95_dyn_g,
@@ -2322,9 +2327,17 @@ def extract_stationary_hand_features(
     """Extract 14-D stationary-hand, machine-linearity, micro-tremor, and biomechanical orientation features."""
     hr_delta = (hr_bpm - resting_hr_bpm) if (hr_bpm is not None and resting_hr_bpm is not None) else None
     n = min(len(ax), len(ay), len(az))
-    if n < 12 or sample_rate_hz <= 0.0:
+    if hr_delta is not None and not math.isfinite(hr_delta):
+        hr_delta = None
+    if (
+        n < 12
+        or not math.isfinite(sample_rate_hz)
+        or not 0.0 < sample_rate_hz < 2**63
+        or not all(math.isfinite(v) for axis in (ax, ay, az) for v in axis[:n])
+        or not any(v != 0.0 for axis in (ax, ay, az) for v in axis[:n])
+    ):
         return StationaryHandFeatures(
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, hr_delta, False
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, hr_delta, False, False
         )
 
     mx = statistics.fmean(ax[:n])
@@ -2422,7 +2435,10 @@ def extract_stationary_hand_features(
                     best_acf = r
                     best_per = lag / 10.0
 
-    has_gyro = bool(gx_dps and gy_dps and gz_dps and min(len(gx_dps), len(gy_dps), len(gz_dps)) >= n)
+    has_gyro = all(
+        axis is not None and len(axis) >= n and all(math.isfinite(v) for v in axis[:n])
+        for axis in (gx_dps, gy_dps, gz_dps)
+    )
     gyro_rms = 0.0
     gyro_disp = 0.0
     if has_gyro:
@@ -2452,6 +2468,7 @@ def extract_stationary_hand_features(
         rot_lin_ratio=rot_lin,
         hr_delta_bpm=hr_delta,
         has_gyro=has_gyro,
+        has_usable_motion=True,
     )
 
 
@@ -2462,6 +2479,8 @@ def classify_stationary_vs_rest(features: StationaryHandFeatures) -> StationaryH
     3-8 Hz / 0.2-1.5 Hz tremor ratio stays elevated during dead-still rest (median 1.11-2.14), so
     isometric hold requires elevated HR delta (>=25 bpm) rather than tremor ratio alone.
     """
+    if not features.has_usable_motion:
+        return StationaryHandState.UNAVAILABLE
     if features.dyn_rms_g >= 0.06:
         return StationaryHandState.DYNAMIC_EXERCISE
     if features.dyn_rms_g >= 0.025 and features.low_amp_acf_peak >= 0.50 and features.low_amp_snr >= 2.2:
@@ -2483,7 +2502,7 @@ def count_low_amplitude_reps(
 ) -> int:
     """Count periodic low-amplitude reps strictly within [0.025g, 0.06g); returns 0 otherwise."""
     f = extract_stationary_hand_features(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
-    if f.dyn_rms_g < 0.025 or f.dyn_rms_g >= 0.06 or f.low_amp_acf_peak < 0.50 or f.low_amp_snr < 2.2:
+    if not f.has_usable_motion or f.dyn_rms_g < 0.025 or f.dyn_rms_g >= 0.06 or f.low_amp_acf_peak < 0.50 or f.low_amp_snr < 2.2:
         return 0
     n = min(len(ax), len(ay), len(az))
     mx, my, mz = statistics.fmean(ax[:n]), statistics.fmean(ay[:n]), statistics.fmean(az[:n])
@@ -2553,11 +2572,14 @@ def embed_biomech_hybrid_79d(
     sample_rate_hz: float = 50.0,
 ) -> list[float]:
     """79-D feature vector: hybrid 65-D canonical + 14-D V8 stationary/biomechanical descriptors."""
+    f = extract_stationary_hand_features(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    if not f.has_usable_motion:
+        return []
+    # The legacy embedding must receive the same valid gyro availability.
+    gyro = (gx_dps, gy_dps, gz_dps) if f.has_gyro else (None, None, None)
     return embed_hybrid_65d(
-        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
-    ) + extract_stationary_hand_features(
-        ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz
-    ).as_vector()
+        ax, ay, az, *gyro, sample_rate_hz=sample_rate_hz
+    ) + f.as_vector()
 
 
 def score_biomech_hierarchical(
@@ -2574,25 +2596,40 @@ def score_biomech_hierarchical(
 ) -> tuple[str | None, str | None, float, float]:
     """Score Fisher-centered embeddings hierarchically: returns (family, exact_or_None, fam_sim, exact_sim)."""
     d = len(mu)
-    if not centroids or len(feats) < d:
+    if (
+        not centroids or d == 0 or len(feats) < d
+        or any(len(v) != d for v in (sd, fw, wg))
+        or not all(math.isfinite(x) for v in (feats[:d], mu, sd, fw, wg) for x in v)
+        or any(x < 0.0 for x in sd)
+        or any(
+            label not in family_by_label or not family_by_label[label] or not cts
+            or any(len(c) != d or not all(math.isfinite(x) for x in c) for c in cts)
+            for label, cts in centroids.items()
+        )
+    ):
         return None, None, 0.0, 0.0
     raw = [((feats[i] - mu[i]) / max(1e-6, sd[i])) * fw[i] - wg[i] for i in range(d)]
     norm = math.sqrt(sum(x * x for x in raw))
-    if norm <= 1e-12:
+    if not math.isfinite(norm) or norm <= 1e-12:
         return None, None, 0.0, 0.0
     e = [x / norm for x in raw]
     ex_scores = sorted(
         ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
-        key=lambda item: item[1],
-        reverse=True,
+        key=lambda item: (-item[1], item[0]),
     )
+    if not all(math.isfinite(sc) for _, sc in ex_scores):
+        return None, None, 0.0, 0.0
     fam_scores: dict[str, float] = {}
     for cls, sc in ex_scores:
-        fm = family_by_label.get(cls, "unknown")
+        fm = family_by_label[cls]
         if fm not in fam_scores or sc > fam_scores[fm]:
             fam_scores[fm] = sc
-    top_fam, fam_sim = sorted(fam_scores.items(), key=lambda kv: kv[1], reverse=True)[0]
-    in_fam = [(cls, sc) for cls, sc in ex_scores if family_by_label.get(cls) == top_fam]
+    ranked = sorted(fam_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_fam, fam_sim = ranked[0]
+    # A cross-family tie contains no evidence for choosing either family.
+    if top_fam == "unknown" or (len(ranked) > 1 and ranked[1][1] == fam_sim):
+        return None, None, fam_sim, fam_sim
+    in_fam = [(cls, sc) for cls, sc in ex_scores if family_by_label[cls] == top_fam]
     best_cls, best_sim = in_fam[0]
     margin = best_sim - (in_fam[1][1] if len(in_fam) > 1 else 0.0)
     fam_ok = fam_sim >= fam_min_sim
@@ -2707,6 +2744,33 @@ def score_pca_subspace_ood(feats: Sequence[float], model: SubspaceOODModel) -> t
     return difs, dffs, math.hypot(difs, dffs)
 
 
+def _valid_v9_ood_model(m: SubspaceOODModel) -> bool:
+    """Check the complete fixed 79-D gate contract before any indexing or evidence use."""
+    d = 79
+
+    def vector(v: Sequence[float], count: int = d) -> bool:
+        return len(v) == count and all(math.isfinite(x) for x in v)
+
+    return (
+        all(vector(v) for v in (m.fisher_mu, m.fisher_sd, m.fisher_fw, m.fisher_wg,
+                                m.diag_g_mu, m.diag_g_sd, m.pca_mu, m.pca_sd))
+        and all(x >= 0.0 for v in (m.fisher_sd, m.diag_g_sd, m.pca_sd) for x in v)
+        and bool(m.fisher_centroids)
+        and all(
+            bool(label) and bool(m.family_by_label.get(label)) and m.family_by_label[label] != "unknown"
+            and bool(cts) and all(vector(c) for c in cts)
+            and (st := m.diag_cls_stats.get(label)) is not None
+            and vector(st.mu) and vector(st.sd) and all(x >= 0.0 for x in st.sd)
+            for label, cts in m.fisher_centroids.items()
+        )
+        and 0 < len(m.pca_proj) <= d and all(vector(row) for row in m.pca_proj)
+        and vector(m.pca_evals, len(m.pca_proj)) and all(x > 0.0 for x in m.pca_evals)
+        and math.isfinite(m.pca_tail_var) and m.pca_tail_var > 0.0
+        and vector(m.gate_weights, 11) and math.isfinite(m.gate_bias)
+        and math.isfinite(m.gate_threshold) and 0.0 <= m.gate_threshold <= 1.0
+    )
+
+
 def score_subspace_ood_gate(
     ax: Sequence[float],
     ay: Sequence[float],
@@ -2722,58 +2786,65 @@ def score_subspace_ood_gate(
 ) -> SubspaceOODDecision:
     """Evaluate 79-D Fisher + PCA-20 subspace OOD rejection gate without touching production gating."""
     n = min(len(ax), len(ay), len(az))
-    if n < 20 or sample_rate_hz <= 0.0:
+    if n < 20 or not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0.0:
         return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "insufficient_samples")
     sf = extract_stationary_hand_features(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
+    if not sf.has_usable_motion:
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "unavailable_motion")
     if sf.dyn_rms_g < 0.06:
         return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "low_motion")
 
-    m = model if model is not None else load_default_v9_subspace_ood_model()
+    try:
+        m = model if model is not None else load_default_v9_subspace_ood_model()
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
+    if not _valid_v9_ood_model(m):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
     f79 = embed_biomech_hybrid_79d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
     d = len(m.fisher_mu)
-    if len(f79) < d or not m.fisher_centroids:
+    if len(f79) != d or not all(math.isfinite(x) for x in f79):
         return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
 
     e = _l2_normalize([((f79[i] - m.fisher_mu[i]) / max(1e-6, m.fisher_sd[i])) * m.fisher_fw[i] - m.fisher_wg[i] for i in range(d)])
     ex_scores = sorted(
         ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in m.fisher_centroids.items()),
-        key=lambda item: item[1],
-        reverse=True,
+        key=lambda item: (-item[1], item[0]),
     )
     top_ex, cos1 = ex_scores[0]
     margin = cos1 - (ex_scores[1][1] if len(ex_scores) > 1 else 0.0)
 
-    cls_st = m.diag_cls_stats.get(top_ex)
-    if cls_st is not None:
-        dd = math.sqrt(
-            statistics.fmean(
-                ((((f79[i] - m.diag_g_mu[i]) / max(1e-6, m.diag_g_sd[i])) - cls_st.mu[i]) / max(1e-6, cls_st.sd[i])) ** 2
-                for i in range(d)
-            )
+    cls_st = m.diag_cls_stats[top_ex]
+    dd = math.sqrt(
+        statistics.fmean(
+            ((((f79[i] - m.diag_g_mu[i]) / max(1e-6, m.diag_g_sd[i])) - cls_st.mu[i]) / max(1e-6, cls_st.sd[i])) ** 2
+            for i in range(d)
         )
-    else:
-        dd = 0.0
+    )
 
     difs, dffs, dm_approx = score_pca_subspace_ood(f79, m)
     gate_vec = (cos1, margin, dd, difs, dffs, dm_approx, sf.dyn_rms_g, f79[30], f79[33], f79[36], sf.pca_linearity_1d)
     logit = sum(w * x for w, x in zip(m.gate_weights, gate_vec)) + m.gate_bias
+    if not math.isfinite(logit) or not all(math.isfinite(x) for x in gate_vec):
+        return SubspaceOODDecision(False, 0.0, None, None, None, 0.0, 0.0, 0.0, 0.0, 0.0, "invalid_model")
     ood_prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
     accepted = ood_prob >= m.gate_threshold
 
     fam_scores: dict[str, float] = {}
     for cls, sc in ex_scores:
-        fm = m.family_by_label.get(cls, "unknown")
+        fm = m.family_by_label[cls]
         if fm not in fam_scores or sc > fam_scores[fm]:
             fam_scores[fm] = sc
-    top_fam_s, fam_sim = sorted(fam_scores.items(), key=lambda kv: kv[1], reverse=True)[0]
-    in_fam = [(cls, sc) for cls, sc in ex_scores if m.family_by_label.get(cls) == top_fam_s]
-    fam_out = top_fam_s if (accepted and fam_sim >= fam_min_sim) else None
+    ranked = sorted(fam_scores.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_fam_s, fam_sim = ranked[0]
+    in_fam = [(cls, sc) for cls, sc in ex_scores if m.family_by_label[cls] == top_fam_s]
+    tied_families = len(ranked) > 1 and ranked[1][1] == fam_sim
+    fam_out = top_fam_s if (accepted and not tied_families and fam_sim >= fam_min_sim) else None
     in_fam_margin = in_fam[0][1] - (in_fam[1][1] if len(in_fam) > 1 else 0.0)
     hier_ex = in_fam[0][0] if (fam_out is not None and in_fam_margin >= exact_min_margin) else None
     return SubspaceOODDecision(
         accepted=accepted,
         ood_prob=ood_prob,
-        top_exercise=(top_ex if accepted else None),
+        top_exercise=(top_ex if accepted and (len(ex_scores) == 1 or margin > 0.0) else None),
         top_family=fam_out,
         hierarchical_exercise=hier_ex,
         cos_sim=cos1,

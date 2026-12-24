@@ -3,6 +3,7 @@
 import math
 import statistics
 import unittest
+from dataclasses import replace
 
 from whoop.accuracy.quality import SensorQualityMonitor
 from whoop.continuous_activity_intelligence import (
@@ -1312,6 +1313,54 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertAlmostEqual(summary.rests[0].start_unix, summary.sets[0].end_unix, places=2)
         self.assertAlmostEqual(summary.rests[0].end_unix, summary.sets[1].start_unix, places=2)
 
+    def test_v8_unavailable_motion_does_not_become_a_hold_or_embedding(self):
+        for ax, ay, az, hz in (
+            ([], [], [], 50.0),
+            ([0.0] * 12, [0.0] * 11, [1.0] * 12, 50.0),
+            ([0.0] * 12, [0.0] * 12, [1.0] * 12, 0.0),
+            ([0.0] * 12, [0.0] * 12, [1.0] * 12, float("inf")),
+            ([0.0] * 11 + [float("nan")], [0.0] * 12, [1.0] * 12, 50.0),
+            ([0.0] * 12, [0.0] * 12, [0.0] * 12, 50.0),
+        ):
+            with self.subTest(hz=hz, samples=len(ax)):
+                f = extract_stationary_hand_features(ax, ay, az, sample_rate_hz=hz,
+                                                     hr_bpm=108, resting_hr_bpm=62)
+                self.assertEqual(classify_stationary_vs_rest(f).value, "unavailable")
+                self.assertEqual(f.as_vector(), [])
+                self.assertEqual(embed_biomech_hybrid_79d(ax, ay, az, sample_rate_hz=hz), [])
+                self.assertEqual(count_low_amplitude_reps(ax, ay, az, sample_rate_hz=hz), 0)
+        rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
+        bad_gyro = [float("nan")] * len(rest[0])
+        f = extract_stationary_hand_features(*rest[:3], bad_gyro, rest[4], rest[5],
+                                             hr_bpm=float("inf"), resting_hr_bpm=62)
+        self.assertTrue(f.has_usable_motion)
+        self.assertFalse(f.has_gyro)
+        self.assertIsNone(f.hr_delta_bpm)
+        self.assertEqual(classify_stationary_vs_rest(f), StationaryHandState.STATIONARY_REST)
+        self.assertEqual(embed_biomech_hybrid_79d(*rest[:3], bad_gyro, rest[4], rest[5]),
+                         embed_biomech_hybrid_79d(*rest[:3]))
+
+    def test_v8_hierarchy_abstains_on_incomplete_model_and_cross_family_tie(self):
+        def score(centroids, families, **kw):
+            return score_biomech_hierarchical([1.0], [0.0], [1.0], [1.0], [0.0], centroids, families, **kw)
+        for centroids, families in (
+            ({"triband": [[1.0]]}, {}),
+            ({"row": []}, {"row": "horizontal_pull"}),
+            ({"row": [[1.0, 0.0]]}, {"row": "horizontal_pull"}),
+            ({"row": [[float("nan")]]}, {"row": "horizontal_pull"}),
+            ({"row": [[1.0]]}, {"row": "unknown"}),
+        ):
+            with self.subTest(centroids=centroids, families=families):
+                self.assertEqual(score(centroids, families)[:2], (None, None))
+        self.assertEqual(score_biomech_hierarchical([1.0], [0.0], [], [1.0], [0.0],
+                                                  {"row": [[1.0]]}, {"row": "horizontal_pull"})[:2], (None, None))
+        for labels in (("row", "press"), ("press", "row")):
+            self.assertEqual(score({label: [[1.0]] for label in labels},
+                                   {"row": "horizontal_pull", "press": "horizontal_push"})[:2], (None, None))
+        self.assertEqual(score({"row": [[1.0]], "press": [[0.5]]},
+                               {"row": "horizontal_pull", "press": "horizontal_push"})[:2],
+                         ("horizontal_pull", "row"))
+
     def test_v8_stationary_hand_low_amp_reps_and_biomech_hierarchy(self):
         # 1. Stationary dead-still rest must NOT trigger isometric hold without HR elevation
         rest = _synth_gym_wave(8.0, 50.0, 0.4, 0.0, 0.0, 1.0, 0.002, 0.002, 0.002, 0.5)
@@ -1362,6 +1411,54 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(fam, "horizontal_push")
         self.assertIsNone(exact)
         self.assertAlmostEqual(fam_sim, 1.0, places=6)
+
+    def test_v9_invalid_model_rejects_without_scoring_or_labels(self):
+        m = load_default_v9_subspace_ood_model()
+        wave = _synth_gym_wave(4.0, 25, 0.45, 0.15, 0.90, 0.25, 0.05, 0.55, 0.05, 22)
+        for changes in (
+            {"family_by_label": {}},
+            {"fisher_sd": ()},
+            {"pca_proj": ((),)},
+            {"diag_cls_stats": {}},
+            {"gate_weights": ()},
+            {"fisher_centroids": {"bad": ()}},
+            {"gate_threshold": float("nan")},
+        ):
+            with self.subTest(changes=list(changes)):
+                dec = score_subspace_ood_gate(*wave, model=replace(m, **changes), sample_rate_hz=25)
+                self.assertFalse(dec.accepted)
+                self.assertEqual(dec.rejected_reason, "invalid_model")
+                self.assertIsNone(dec.top_exercise)
+                self.assertIsNone(dec.top_family)
+                self.assertIsNone(dec.hierarchical_exercise)
+        # A valid bundle and valid movement must retain the original result.
+        valid = score_subspace_ood_gate(*wave, model=m, sample_rate_hz=25)
+        self.assertEqual(valid.rejected_reason, "subspace_ood")
+        self.assertAlmostEqual(valid.ood_prob, 0.22358764354387986, places=6)
+        self.assertAlmostEqual(valid.dffs, 1.2334263555039622, places=6)
+        zero = [0.0] * 100
+        missing = score_subspace_ood_gate(zero, zero, zero, model=m, sample_rate_hz=25)
+        self.assertFalse(missing.accepted)
+        self.assertEqual(missing.rejected_reason, "unavailable_motion")
+        tie = replace(m, fisher_centroids={label: (m.fisher_centroids["pushups"][0],)
+                                           for label in ("pushups", "dumbbell_rows")},
+                      gate_weights=(0.0,) * 11, gate_bias=30.0)
+        tied = score_subspace_ood_gate(*wave, model=tie, sample_rate_hz=25)
+        self.assertTrue(tied.accepted)  # OOD acceptance is distinct from exercise identity.
+        self.assertIsNone(tied.top_exercise)
+        self.assertIsNone(tied.top_family)
+        self.assertIsNone(tied.hierarchical_exercise)
+
+    def test_v9_shadow_discards_malformed_accel_records(self):
+        raw_imu = {}
+        samples = [_v18(1000 + i) for i in range(4)]
+        for i in range(4):
+            raw_imu[1000 + i] = IMUBuffer(
+                header=RecordHeader(version=21, flags=0x80, record_index=i, unix=1000 + i, subsec_q15=0),
+                accel_g=[(0.0, 1.0, 0.0)] * 24 + [(0.0, 1.0)] if i == 1 else [(0.0, 1.0, 0.0)] * 25,
+                gyro_dps=[],
+            )
+        self.assertEqual(evaluate_shadow_gym_ood(samples, raw_imu), (0, 0, 0, 0))
 
     def test_v9_subspace_ood_gate_and_continuous_shadow_integration(self):
         model = load_default_v9_subspace_ood_model()
