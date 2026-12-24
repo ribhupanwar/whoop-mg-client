@@ -1687,46 +1687,52 @@ final class HistoryDatabase {
         let update = try historyStatement(.update)
         defer { reset(update) }
         var progress = CommitProgress()
-        for row in rows {
-            let data = try autoreleasepool { try encoder.encode(row) }
-            sqlite3_reset(tryInsert); sqlite3_clear_bindings(tryInsert)
-            sqlite3_bind_int64(tryInsert, 1, Int64(row.unix))
-            bind(data, to: tryInsert, column: 2)
-            guard sqlite3_step(tryInsert) == SQLITE_DONE else { throw failure() }
-            if sqlite3_changes(db) > 0 {
-                progress.changed += 1
-                progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
-                progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
-                continue
-            }
-            // Conflict encountered: evaluate HistoricalRecordSelection preference
-            sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
-            sqlite3_bind_int64(lookup, 1, Int64(row.unix))
-            let status = sqlite3_step(lookup)
-            if status == SQLITE_ROW {
-                // Exact replay is common after reconnect. Compare the existing
-                // blob directly and decode only when its selection could change.
-                if let stored = sqlite3_column_blob(lookup, 0),
-                   Int(sqlite3_column_bytes(lookup, 0)) == data.count,
-                   data.withUnsafeBytes({ bytes in
-                       bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
-                   }) {
-                    continue
+        let poolBatchSize = 256
+        for batchStart in stride(from: 0, to: rows.count, by: poolBatchSize) {
+            let batchEnd = min(rows.count, batchStart + poolBatchSize)
+            try autoreleasepool {
+                for row in rows[batchStart..<batchEnd] {
+                    let data = try encoder.encode(row)
+                    sqlite3_reset(tryInsert); sqlite3_clear_bindings(tryInsert)
+                    sqlite3_bind_int64(tryInsert, 1, Int64(row.unix))
+                    bind(data, to: tryInsert, column: 2)
+                    guard sqlite3_step(tryInsert) == SQLITE_DONE else { throw failure() }
+                    if sqlite3_changes(db) > 0 {
+                        progress.changed += 1
+                        progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
+                        progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
+                        continue
+                    }
+                    // Conflict encountered: evaluate HistoricalRecordSelection preference
+                    sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
+                    sqlite3_bind_int64(lookup, 1, Int64(row.unix))
+                    let status = sqlite3_step(lookup)
+                    if status == SQLITE_ROW {
+                        // Exact replay is common after reconnect. Compare the existing
+                        // blob directly and decode only when its selection could change.
+                        if let stored = sqlite3_column_blob(lookup, 0),
+                           Int(sqlite3_column_bytes(lookup, 0)) == data.count,
+                           data.withUnsafeBytes({ bytes in
+                               bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
+                           }) {
+                            continue
+                        }
+                        let old = try? decoder.decode(V18Sample.self, from: blob(lookup, column: 0))
+                        // A stored row that cannot be decoded holds no usable history, so the
+                        // valid incoming row replaces it. Skipping it would let the commit
+                        // succeed and the band be acknowledged for a second that is not stored.
+                        if old.map({ HistoricalRecordSelection.prefers(row, over: $0) }) ?? true {
+                            sqlite3_reset(update); sqlite3_clear_bindings(update)
+                            bind(data, to: update, column: 1)
+                            sqlite3_bind_int64(update, 2, Int64(row.unix))
+                            guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
+                            progress.changed += 1
+                            progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
+                        }
+                    } else if status != SQLITE_DONE {
+                        throw failure()
+                    }
                 }
-                let old = try? autoreleasepool(invoking: { try decoder.decode(V18Sample.self, from: blob(lookup, column: 0)) })
-                // A stored row that cannot be decoded holds no usable history, so the
-                // valid incoming row replaces it. Skipping it would let the commit
-                // succeed and the band be acknowledged for a second that is not stored.
-                if old.map({ HistoricalRecordSelection.prefers(row, over: $0) }) ?? true {
-                    sqlite3_reset(update); sqlite3_clear_bindings(update)
-                    bind(data, to: update, column: 1)
-                    sqlite3_bind_int64(update, 2, Int64(row.unix))
-                    guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
-                    progress.changed += 1
-                    progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
-                }
-            } else if status != SQLITE_DONE {
-                throw failure()
             }
         }
         return progress

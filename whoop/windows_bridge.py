@@ -942,6 +942,8 @@ class BridgeState:
                             "current_read_unix": dr.current_read_unix,
                             "newest_unix": dr.newest_unix,
                             "is_empty": dr.is_empty,
+                            "has_valid_ring_geometry": dr.has_valid_ring_geometry,
+                            "has_zero_backlog": dr.has_zero_backlog,
                         }
                         extra_ack["data_range"] = self.data_range_info
                 elif ack.opcode == CMD_GET_CLOCK and ack.is_success and len(ack.payload) >= 4:
