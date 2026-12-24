@@ -1306,4 +1306,301 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(decoded.shadowGymSetCount, 0)
         XCTAssertEqual(decoded.shadowGymRepCount, 0)
     }
+
+    func testGymSetIdentityRelabelStaleConflictingInterruptedAndMigration() throws {
+        typealias Gym = GymExerciseIntelligence
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("strap-gym-identity-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let baseT = 1_798_100_000.0
+        let reps6 = (0..<6).map { i in
+            Gym.RepEvent(
+                onsetS: baseT + Double(i) * 2.0,
+                peakS: baseT + Double(i) * 2.0 + 0.5,
+                returnS: baseT + Double(i) * 2.0 + 1.0,
+                completionS: baseT + Double(i) * 2.0 + 1.5,
+                rom: 0.3
+            )
+        }
+        let orig = Gym.ExerciseSetSegment(
+            startUnix: baseT,
+            endUnix: baseT + 12.0,
+            exercise: .benchPress,
+            repCount: 6,
+            confidence: 0.65,
+            source: "r21_primary_100hz",
+            observedSingleWristReps: 6,
+            repEvents: reps6,
+            setID: "set-01",
+            sessionID: "sess-01",
+            revision: 1,
+            provenance: "r21_primary_100hz"
+        )
+        let relabeled = Gym.ExerciseSetSegment(
+            startUnix: baseT,
+            endUnix: baseT + 12.0,
+            exercise: .shoulderPress,
+            repCount: 5,
+            confidence: 0.93,
+            source: "r21_primary_100hz",
+            observedSingleWristReps: 5,
+            repEvents: Array(reps6.dropLast()),
+            setID: "set-01",
+            sessionID: "sess-01",
+            revision: 2,
+            provenance: "r21_primary_100hz"
+        )
+
+        // 1. Known-to-known relabel replaces rather than duplicating (5 reps, not 6+5=11) + repeated/stale/conflicting rejection
+        for (idx, auth) in [false, true].enumerated() {
+            let dbURL = tmp.appendingPathComponent("relabel-\(idx).sqlite")
+            let db = try HistoryDatabase(url: dbURL)
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [orig])
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [relabeled], authoritative: auth)
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [relabeled], authoritative: auth)
+            let rows = try db.queryShadowGymSets(source: "synthetic_device_A")
+            XCTAssertEqual(rows.count, 1)
+            XCTAssertEqual(rows[0].exercise, .shoulderPress)
+            XCTAssertEqual(rows[0].repCount, 5)
+            XCTAssertEqual(rows[0].repEvents.count, 5)
+            XCTAssertEqual(rows[0].revision, 2)
+            XCTAssertEqual(rows[0].setID, "set-01")
+            XCTAssertEqual(rows[0].sessionID, "sess-01")
+
+            let stale = Gym.ExerciseSetSegment(
+                startUnix: baseT, endUnix: baseT + 12.0, exercise: .benchPress, repCount: 6, confidence: 0.65,
+                source: "r21_primary_100hz", observedSingleWristReps: 6, repEvents: reps6,
+                setID: "set-01", sessionID: "sess-01", revision: 1, provenance: "r21_primary_100hz"
+            )
+            let conflicting = Gym.ExerciseSetSegment(
+                startUnix: baseT, endUnix: baseT + 12.0, exercise: .squat, repCount: 4, confidence: 0.95,
+                source: "r21_primary_100hz", observedSingleWristReps: 4, repEvents: Array(reps6.prefix(4)),
+                setID: "set-01", sessionID: "sess-01", revision: 2, provenance: "r21_primary_100hz"
+            )
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [stale, conflicting], authoritative: true)
+            let afterReject = try db.queryShadowGymSets(source: "synthetic_device_A")
+            XCTAssertEqual(afterReject.count, 1)
+            XCTAssertEqual(afterReject[0].exercise, .shoulderPress)
+            XCTAssertEqual(afterReject[0].repCount, 5)
+
+            let lowProv = Gym.ExerciseSetSegment(
+                startUnix: baseT, endUnix: baseT + 12.0, exercise: .squat, repCount: 7, confidence: 0.99,
+                source: "r22_tag6_fallback", setID: "set-01", sessionID: "sess-01", revision: 3, provenance: "r22_tag6_fallback"
+            )
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [lowProv], authoritative: false)
+            XCTAssertEqual(try db.queryShadowGymSets(source: "synthetic_device_A").first?.exercise, .shoulderPress)
+
+            let userV2 = Gym.ExerciseSetSegment(
+                startUnix: baseT, endUnix: baseT + 12.0, exercise: .chestPress, repCount: 5, confidence: 1.0,
+                source: "r21_primary_100hz", observedSingleWristReps: 5, repEvents: Array(reps6.dropLast()),
+                setID: "set-01", sessionID: "sess-01", revision: 2, provenance: "user_correction"
+            )
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [userV2])
+            let r21V3 = Gym.ExerciseSetSegment(
+                startUnix: baseT, endUnix: baseT + 12.0, exercise: .benchPress, repCount: 6, confidence: 0.98,
+                source: "r21_primary_100hz", setID: "set-01", sessionID: "sess-01", revision: 3, provenance: "r21_primary_100hz"
+            )
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [r21V3], authoritative: false)
+            let cur = try db.queryShadowGymSets(source: "synthetic_device_A")[0]
+            XCTAssertEqual(cur.exercise, .chestPress)
+            XCTAssertEqual(cur.provenance, "user_correction")
+
+            let userV3Shifted = Gym.ExerciseSetSegment(
+                startUnix: baseT + 120.0, endUnix: baseT + 130.0, exercise: .benchPress, repCount: 4, confidence: 1.0,
+                source: "r21_primary_100hz", observedSingleWristReps: 4, repEvents: Array(reps6.prefix(4)),
+                setID: "set-01", sessionID: "sess-01", revision: 3, provenance: "user_correction"
+            )
+            try db.persistShadowGymSets(source: "synthetic_device_A", sets: [userV3Shifted], authoritative: true)
+            let shiftedRows = try db.queryShadowGymSets(source: "synthetic_device_A")
+            XCTAssertEqual(shiftedRows.count, 1)
+            XCTAssertEqual(shiftedRows[0].exercise, .benchPress)
+            XCTAssertEqual(shiftedRows[0].repCount, 4)
+            XCTAssertEqual(shiftedRows[0].startUnix, baseT + 120.0)
+        }
+
+        // 2. Adjacent sets, distinct sessions (never dedup by overlap alone), and device isolation
+        let adjB = Gym.ExerciseSetSegment(
+            startUnix: baseT + 12.0, endUnix: baseT + 24.0, exercise: .benchPress, repCount: 6, confidence: 0.65,
+            source: "r21_primary_100hz", setID: "set-02", sessionID: "sess-01", revision: 1, provenance: "r21_primary_100hz"
+        )
+        let overlapDistinctID = Gym.ExerciseSetSegment(
+            startUnix: baseT + 1.0, endUnix: baseT + 11.0, exercise: .benchPress, repCount: 6, confidence: 0.65,
+            source: "r21_primary_100hz", setID: "set-03", sessionID: "sess-01", revision: 1, provenance: "r21_primary_100hz"
+        )
+        let distinctSess = Gym.ExerciseSetSegment(
+            startUnix: baseT + 50.0, endUnix: baseT + 62.0, exercise: .benchPress, repCount: 6, confidence: 0.65,
+            source: "r21_primary_100hz", setID: "set-01", sessionID: "sess-02", revision: 1, provenance: "r21_primary_100hz"
+        )
+        let mergedAdj = HistoryDatabase.mergeShadowGymSets([orig], candidates: [adjB, overlapDistinctID, distinctSess])
+        XCTAssertEqual(mergedAdj.count, 4)
+
+        let isoURL = tmp.appendingPathComponent("device-isolation.sqlite")
+        let isoDB = try HistoryDatabase(url: isoURL)
+        try isoDB.persistShadowGymSets(source: "synthetic_device_A", sets: [orig, adjB])
+        try isoDB.persistShadowGymSets(source: "synthetic_device_B", sets: [relabeled])
+        XCTAssertEqual(try isoDB.queryShadowGymSets(source: "synthetic_device_A").count, 2)
+        let devBRows = try isoDB.queryShadowGymSets(source: "synthetic_device_B")
+        XCTAssertEqual(devBRows.count, 1)
+        XCTAssertEqual(devBRows[0].exercise, .shoulderPress)
+
+        // 3. Interrupted persistence rolls back atomically leaving prior committed rows intact
+        let intURL = tmp.appendingPathComponent("interrupted.sqlite")
+        do {
+            let intDB = try HistoryDatabase(url: intURL)
+            try intDB.persistShadowGymSets(source: "dev_int", sets: [orig])
+        }
+        var rawInt: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(intURL.path, &rawInt), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(
+                rawInt,
+                "CREATE TRIGGER abort_relabel_write BEFORE INSERT ON shadow_gym_set WHEN NEW.exercise = 'shoulder_press' BEGIN SELECT RAISE(ABORT, 'simulated interrupt'); END;",
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
+        sqlite3_close(rawInt)
+        let intDB2 = try HistoryDatabase(url: intURL)
+        XCTAssertThrowsError(try intDB2.persistShadowGymSets(source: "dev_int", sets: [relabeled], authoritative: true))
+        var rawClean: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(intURL.path, &rawClean), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(rawClean, "DROP TRIGGER abort_relabel_write;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawClean)
+        let intPreserved = try intDB2.queryShadowGymSets(source: "dev_int")
+        XCTAssertEqual(intPreserved.count, 1)
+        XCTAssertEqual(intPreserved[0].exercise, .benchPress)
+        XCTAssertEqual(intPreserved[0].repCount, 6)
+
+        // 4. Backward-compatible migration from 4-column v2 schema with legacy ambiguous & identified rows
+        let v2URL = tmp.appendingPathComponent("legacy-v2.sqlite")
+        var rawV2: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(v2URL.path, &rawV2), SQLITE_OK)
+        let createV2SQL = """
+            CREATE TABLE shadow_gym_set (
+                source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL,
+                PRIMARY KEY(source, start_unix, exercise)
+            ) WITHOUT ROWID;
+            """
+        XCTAssertEqual(sqlite3_exec(rawV2, createV2SQL, nil, nil, nil), SQLITE_OK)
+        let j1 = #"{"startUnix":1000,"endUnix":1015,"exercise":"bench_press","repCount":6,"confidence":0.91,"source":"r21_primary_100hz"}"#
+        let j2 = #"{"startUnix":1000,"endUnix":1015,"exercise":"squat","repCount":5,"confidence":0.89,"source":"r21_primary_100hz"}"#
+        let j3 = #"{"startUnix":2000,"endUnix":2012,"exercise":"bench_press","repCount":6,"confidence":0.70,"source":"r21_primary_100hz","setID":"set-2000","sessionID":"sess-mig","revision":1,"provenance":"r21_primary_100hz"}"#
+        for (su, ex, payload) in [(1000, "bench_press", j1), (1000, "squat", j2), (2000, "bench_press", j3)] {
+            let insSQL = "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES ('mig-dev', \(su), '\(ex)', CAST('\(payload)' AS BLOB));"
+            XCTAssertEqual(sqlite3_exec(rawV2, insSQL, nil, nil, nil), SQLITE_OK)
+        }
+        sqlite3_close(rawV2)
+
+        let migDB = try HistoryDatabase(url: v2URL)
+        let migDB2 = try HistoryDatabase(url: v2URL)
+        XCTAssertEqual(try migDB2.queryShadowGymSets(source: "mig-dev").count, 3)
+        let migRelabel = Gym.ExerciseSetSegment(
+            startUnix: 2000, endUnix: 2012, exercise: .shoulderPress, repCount: 5, confidence: 0.94,
+            source: "r21_primary_100hz", setID: "set-2000", sessionID: "sess-mig", revision: 2, provenance: "r21_primary_100hz"
+        )
+        try migDB.persistShadowGymSets(source: "mig-dev", sets: [migRelabel], authoritative: true)
+        let afterMig = try migDB.queryShadowGymSets(source: "mig-dev")
+        XCTAssertEqual(afterMig.count, 3)
+        XCTAssertEqual(afterMig.map(\.exercise), [.benchPress, .squat, .shoulderPress])
+        XCTAssertEqual(afterMig.map(\.repCount), [6, 5, 5])
+    }
+
+    func testGymRejectedCandidateOwnershipAndPythonParity() {
+        typealias Gym = GymExerciseIntelligence
+        let seed = [1.0, 2.0, 3.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]
+        let labels: [(Gym.ExerciseKind, Double)] = [
+            (.benchPress, 0.9), (.benchPress, 0.9), (.benchPress, 0.9),
+            (.shoulderPress, 0.9), (.shoulderPress, 0.9), (.shoulderPress, 0.9),
+            (.benchPress, 0.9), (.benchPress, 0.9), (.shoulderPress, 0.9),
+        ]
+        let ccGlobal: [[Double]] = [[0.3, 1.1, 1.9, 2.7, 3.5], [11.0, 12.0, 13.2, 14.4], [14.6, 16.0, 17.0]]
+        let origins: [Double] = [0.0, 9.5, 12.5]
+        func runCase(rejectIndex: Int?) -> [(Double, Double, Gym.ExerciseKind, Int, Int, [Double])] {
+            var labelIdx = 0
+            var ccIdx = 0
+            var gateIdx = 0
+            let good = (count: 5, isPeriodicSet: true, acf: 0.8, ibiCV: 0.05, dynRMS: 0.2, angROMDeg: 30.0, channel: Optional("accel"))
+            let bad = (count: 0, isPeriodicSet: false, acf: 0.1, ibiCV: 1.0, dynRMS: 0.01, angROMDeg: 0.0, channel: Optional("accel"))
+            let hooks = Gym.SessionAnalysisHooks(
+                countRepsDetailed: { _, _, _, _, _, _, _ in (seed, 0) },
+                classifyWindow: { _, _, _, _, _, _ in
+                    defer { labelIdx += 1 }
+                    return labels[labelIdx]
+                },
+                classifyShadow70D: { _, _, _, _, _, _, _ in (.benchPress, 0.9) },
+                detectRepEventsInternal: { _, _, _, _, _, _, _, _ in
+                    defer { ccIdx += 1 }
+                    let base = origins[ccIdx]
+                    let rel = ccGlobal[ccIdx].map { $0 - base }
+                    let evs = rel.map { t in Gym.RepEvent(onsetS: max(0.0, t - 0.5), peakS: max(0.0, t - 0.2), returnS: t, completionS: t + 0.1, rom: 0.3) }
+                    return (rel, 0, evs)
+                },
+                classifyCanonicalShadow56D: { _, _, _, _, _, _, _ in (.benchPress, 0.9) },
+                classifyHierarchicalShadow65D: { _, _, _, _, _, _, _ in (.press, .benchPress, 0.9) },
+                assessWindowQualityV2: { _, _, _, _, _, _ in true },
+                countRepsPhysicsV2: { _, _, _, _, _, _, _, _ in
+                    defer { gateIdx += 1 }
+                    if let rIdx = rejectIndex, gateIdx == 2 * rIdx + 1 { return bad }
+                    return good
+                },
+                titanBundle: nil
+            )
+            let summary = Gym.analyzeSessionWithHooks(
+                ax: [Double](repeating: 0.0, count: 2200),
+                ay: [Double](repeating: 0.0, count: 2200),
+                az: [Double](repeating: 1.0, count: 2200),
+                sampleRateHz: 100.0,
+                strictPeriodicGate: true,
+                hooks: hooks
+            )
+            XCTAssertEqual(gateIdx, 6)
+            return summary.sets.map { ($0.startUnix, $0.endUnix, $0.exercise, $0.repCount, $0.repEvents.count, $0.repEvents.map(\.returnS)) }
+        }
+
+        let cNone = runCase(rejectIndex: nil)
+        XCTAssertEqual(cNone.count, 3)
+        XCTAssertEqual(cNone.map { $0.3 }, [5, 3, 3])
+        XCTAssertEqual(cNone.map { $0.4 }, [5, 3, 3])
+
+        let cFirst = runCase(rejectIndex: 0)
+        XCTAssertEqual(cFirst.count, 2)
+        XCTAssertEqual(cFirst.map { $0.3 }, [3, 3])
+        XCTAssertEqual(cFirst.map { $0.4 }, [3, 3])
+
+        let cMiddle = runCase(rejectIndex: 1)
+        XCTAssertEqual(cMiddle.count, 2)
+        XCTAssertEqual(cMiddle[0].2, .benchPress)
+        XCTAssertEqual(cMiddle[0].3, 5)
+        XCTAssertEqual(cMiddle[0].4, 5)
+        XCTAssertEqual(cMiddle[0].5, [0.3, 1.1, 1.9, 2.7, 3.5])
+        XCTAssertEqual(cMiddle[1].2, .shoulderPress)
+        XCTAssertEqual(cMiddle[1].3, 3)
+
+        let cFinal = runCase(rejectIndex: 2)
+        XCTAssertEqual(cFinal.count, 2)
+        XCTAssertEqual(cFinal[1].2, .benchPress)
+        XCTAssertEqual(cFinal[1].3, 4)
+        XCTAssertEqual(cFinal[1].4, 4)
+        XCTAssertEqual(cFinal[1].5, [11.0, 12.0, 13.2, 14.4])
+
+        // Identical-input Python/Swift parity waveform
+        let baseT = 1_798_100_000.0
+        let n = Int((6.0 * 1.5 * 100.0).rounded())
+        let wave = (0..<n).map { i in 0.5 * sin(2.0 * .pi * Double(i) / (1.5 * 100.0)) }
+        let ax = wave + [Double](repeating: 0.0, count: 1100) + wave
+        let ay = [Double](repeating: 0.0, count: ax.count)
+        let az = [Double](repeating: 1.0, count: ax.count)
+        let parity = Gym.analyzeSession(ax: ax, ay: ay, az: az, sampleRateHz: 100.0, startUnix: baseT, strictPeriodicGate: true)
+        XCTAssertEqual(parity.sets.count, 2)
+        XCTAssertEqual(parity.sets.map(\.setID), ["set-1798100001440-1798100008430", "set-1798100019890-1798100028430"])
+        XCTAssertEqual(parity.sets.map(\.sessionID), ["gym-1798100000000", "gym-1798100000000"])
+        XCTAssertEqual(parity.sets.map(\.revision), [1, 1])
+        XCTAssertEqual(parity.sets.map(\.provenance), ["r21_primary_100hz", "r21_primary_100hz"])
+        XCTAssertEqual(parity.sets.map(\.exercise), [.dumbbellRow, .dumbbellRow])
+        XCTAssertEqual(parity.sets.map(\.repCount), [5, 6])
+        XCTAssertEqual(parity.sets.map { $0.repEvents.count }, [5, 6])
+        XCTAssertEqual(parity.totalReps, 11)
+        XCTAssertEqual(parity.rests.count, 1)
+    }
 }

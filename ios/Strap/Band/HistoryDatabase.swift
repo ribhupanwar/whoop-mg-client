@@ -158,8 +158,9 @@ final class HistoryDatabase {
                 try execute("CREATE TABLE IF NOT EXISTS firmware_second_summary (source TEXT NOT NULL, unix INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, unix)) WITHOUT ROWID")
                 // Bounded automatic continuous-activity & shadow gym-set persistence keyed per source and start unix.
                 try execute("CREATE TABLE IF NOT EXISTS continuous_activity_session (source TEXT NOT NULL, start_unix INTEGER NOT NULL, sport TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix)) WITHOUT ROWID")
-                try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
+                try execute("CREATE TABLE IF NOT EXISTS shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '', PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
                 try migrateShadowGymSetSchemaIfNeeded()
+                try execute("CREATE INDEX IF NOT EXISTS shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)")
                 try execute("CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 try execute("CREATE TABLE IF NOT EXISTS analysis_checkpoint (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result BLOB NOT NULL)")
                 // Durable per-minute stress records. Keyed by (model_version, unix)
@@ -2761,6 +2762,10 @@ final class HistoryDatabase {
         return out
     }
 
+    static func normalizedGymIdentityToken(_ value: String?) -> String {
+        value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     private func migrateShadowGymSetSchemaIfNeeded() throws {
         let ddl: String? = try {
             let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
@@ -2768,27 +2773,109 @@ final class HistoryDatabase {
             guard sqlite3_step(st) == SQLITE_ROW, let sqlPtr = sqlite3_column_text(st, 0) else { return nil }
             return String(cString: sqlPtr).lowercased().replacingOccurrences(of: " ", with: "")
         }()
-        guard let ddl, !ddl.contains("primarykey(source,start_unix,exercise)") else { return }
-        try execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
-        try execute("CREATE TABLE shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
-        try execute("""
-            INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload)
-            SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy
-            """)
-        try execute("DROP TABLE shadow_gym_set_legacy")
+        guard let ddl else { return }
+        if !ddl.contains("primarykey(source,start_unix,exercise)") {
+            try execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
+            try execute("CREATE TABLE shadow_gym_set (source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '', PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID")
+            try execute("""
+                INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload)
+                SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy
+                """)
+            try execute("DROP TABLE shadow_gym_set_legacy")
+        }
+        var existingCols: Set<String> = []
+        do {
+            let colSt = try prepare("PRAGMA table_info(shadow_gym_set)")
+            defer { sqlite3_finalize(colSt) }
+            while true {
+                let s = sqlite3_step(colSt)
+                if s == SQLITE_DONE { break }
+                guard s == SQLITE_ROW else { throw failure() }
+                if let namePtr = sqlite3_column_text(colSt, 1) {
+                    existingCols.insert(String(cString: namePtr).lowercased())
+                }
+            }
+        }
+        var addedIdentityCols = false
+        for (colName, colDef) in [
+            ("session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("set_id", "TEXT NOT NULL DEFAULT ''"),
+            ("revision", "INTEGER NOT NULL DEFAULT 0"),
+            ("provenance", "TEXT NOT NULL DEFAULT ''"),
+        ] where !existingCols.contains(colName) {
+            try execute("ALTER TABLE shadow_gym_set ADD COLUMN \(colName) \(colDef)")
+            addedIdentityCols = true
+        }
+        if addedIdentityCols {
+            var backfill: [(source: String, startUnix: Int64, exercise: String, sessionID: String, setID: String, revision: Int, provenance: String)] = []
+            do {
+                let q = try prepare("SELECT source, start_unix, exercise, payload FROM shadow_gym_set")
+                defer { sqlite3_finalize(q) }
+                while true {
+                    let s = sqlite3_step(q)
+                    if s == SQLITE_DONE { break }
+                    guard s == SQLITE_ROW else { throw failure() }
+                    guard let srcPtr = sqlite3_column_text(q, 0),
+                          let exPtr = sqlite3_column_text(q, 2) else { throw failure() }
+                    let srcVal = String(cString: srcPtr)
+                    let suVal = sqlite3_column_int64(q, 1)
+                    let exVal = String(cString: exPtr)
+                    let seg = try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(q, column: 3))
+                    let sessVal = Self.normalizedGymIdentityToken(seg.sessionID)
+                    let sidVal = Self.normalizedGymIdentityToken(seg.setID)
+                    let revVal = seg.revision ?? 0
+                    let provVal = Self.normalizedGymIdentityToken(seg.provenance).isEmpty ? seg.source : Self.normalizedGymIdentityToken(seg.provenance)
+                    if !sessVal.isEmpty || !sidVal.isEmpty || revVal != 0 || !provVal.isEmpty {
+                        backfill.append((srcVal, suVal, exVal, sessVal, sidVal, revVal, provVal))
+                    }
+                }
+            }
+            if !backfill.isEmpty {
+                let upd = try prepare("UPDATE shadow_gym_set SET session_id = ?, set_id = ?, revision = ?, provenance = ? WHERE source = ? AND start_unix = ? AND exercise = ?")
+                defer { sqlite3_finalize(upd) }
+                for item in backfill {
+                    sqlite3_reset(upd); sqlite3_clear_bindings(upd)
+                    guard sqlite3_bind_text(upd, 1, item.sessionID, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(upd, 2, item.setID, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_int64(upd, 3, Int64(item.revision)) == SQLITE_OK,
+                          sqlite3_bind_text(upd, 4, item.provenance, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(upd, 5, item.source, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_int64(upd, 6, item.startUnix) == SQLITE_OK,
+                          sqlite3_bind_text(upd, 7, item.exercise, -1, transient) == SQLITE_OK,
+                          sqlite3_step(upd) == SQLITE_DONE else { throw failure() }
+                }
+            }
+        }
+        try execute("CREATE INDEX IF NOT EXISTS shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)")
     }
 
     private static func shadowSetSourcePriority(_ source: String) -> Int {
-        let low = source.lowercased()
-        if low.contains("r21") { return 2 }
-        if low.contains("r22") { return 1 }
+        shadowSetProvenancePriority(provenance: nil, source: source)
+    }
+
+    static func shadowSetProvenancePriority(provenance: String?, source: String) -> Int {
+        let trimmedProv = normalizedGymIdentityToken(provenance)
+        let raw = (trimmedProv.isEmpty ? normalizedGymIdentityToken(source) : trimmedProv).lowercased()
+        if raw.contains("user") || raw.contains("manual") || raw.contains("authoritative") { return 3 }
+        if raw.contains("r21") { return 2 }
+        if raw.contains("r22") { return 1 }
         return 0
     }
 
-    private static func shadowSetsMatch(
+    static func shadowSetsMatch(
         _ existing: GymExerciseIntelligence.ExerciseSetSegment,
         _ cand: GymExerciseIntelligence.ExerciseSetSegment
     ) -> Bool {
+        let exID = normalizedGymIdentityToken(existing.setID)
+        let candID = normalizedGymIdentityToken(cand.setID)
+        let exSess = normalizedGymIdentityToken(existing.sessionID)
+        let candSess = normalizedGymIdentityToken(cand.sessionID)
+        if !exID.isEmpty && !candID.isEmpty {
+            return exSess == candSess && exID == candID
+        }
+        if !exSess.isEmpty && !candSess.isEmpty && exSess != candSess {
+            return false
+        }
         guard abs(existing.startUnix - cand.startUnix) <= 3.0 else { return false }
         if existing.exercise != cand.exercise && existing.exercise != .unknown && cand.exercise != .unknown {
             return false
@@ -2801,27 +2888,73 @@ final class HistoryDatabase {
         return abs(existing.startUnix - cand.startUnix) <= 1.0 && abs(existing.endUnix - cand.endUnix) <= 1.0
     }
 
-    private static func shouldReplaceShadowSet(
+    static func shouldReplaceShadowSet(
         existing: GymExerciseIntelligence.ExerciseSetSegment,
         cand: GymExerciseIntelligence.ExerciseSetSegment,
         authoritative: Bool
     ) -> Bool {
+        let exID = normalizedGymIdentityToken(existing.setID)
+        let candID = normalizedGymIdentityToken(cand.setID)
+        let exProv = shadowSetProvenancePriority(provenance: existing.provenance, source: existing.source)
+        let candProv = shadowSetProvenancePriority(provenance: cand.provenance, source: cand.source)
+
+        if !exID.isEmpty && candID.isEmpty && existing.revision != nil {
+            return false
+        }
+
+        if existing.revision != nil || cand.revision != nil {
+            if let exRev = existing.revision {
+                guard let candRev = cand.revision else { return false }
+                if candRev < exRev { return false }
+                if candRev == exRev { return candProv > exProv }
+                if !authoritative && candProv < exProv { return false }
+                return true
+            } else if let candRev = cand.revision {
+                if candRev <= 0 && !authoritative { return false }
+                if !authoritative && candProv < exProv { return false }
+                return true
+            }
+        }
+
         if authoritative { return true }
         if existing.exercise == .unknown && cand.exercise != .unknown { return true }
         if existing.exercise != .unknown && cand.exercise == .unknown { return false }
-        let candPri = shadowSetSourcePriority(cand.source)
-        let exPri = shadowSetSourcePriority(existing.source)
-        if candPri != exPri { return candPri > exPri }
+        if candProv != exProv { return candProv > exProv }
         if cand.confidence > existing.confidence + 1e-6 { return true }
         if cand.confidence < existing.confidence - 1e-6 { return false }
         let candDur = max(0.0, cand.endUnix - cand.startUnix)
         let exDur = max(0.0, existing.endUnix - existing.startUnix)
         if candDur > exDur + 0.5 { return true }
         if candDur < exDur - 0.5 { return false }
-        return true
+        return false
     }
 
-    /// Persists shadow-only gym exercise sets with exercise-aware dedup and authoritative correction support (`O(new)` memory).
+    static func mergeShadowGymSets(
+        _ existing: [GymExerciseIntelligence.ExerciseSetSegment],
+        candidates: [GymExerciseIntelligence.ExerciseSetSegment],
+        authoritative: Bool = false
+    ) -> [GymExerciseIntelligence.ExerciseSetSegment] {
+        var merged = existing
+        for cand in candidates {
+            if let idx = merged.firstIndex(where: { shadowSetsMatch($0, cand) }) {
+                if shouldReplaceShadowSet(existing: merged[idx], cand: cand, authoritative: authoritative) {
+                    merged[idx] = cand
+                }
+            } else {
+                merged.append(cand)
+            }
+        }
+        return merged.sorted {
+            if $0.startUnix != $1.startUnix { return $0.startUnix < $1.startUnix }
+            if $0.exercise.rawValue != $1.exercise.rawValue { return $0.exercise.rawValue < $1.exercise.rawValue }
+            let lSess = normalizedGymIdentityToken($0.sessionID)
+            let rSess = normalizedGymIdentityToken($1.sessionID)
+            if lSess != rSess { return lSess < rSess }
+            return normalizedGymIdentityToken($0.setID) < normalizedGymIdentityToken($1.setID)
+        }
+    }
+
+    /// Persists shadow-only gym exercise sets with stable set identity, revision/provenance guards, and transactional rollback (`O(new)` memory).
     func persistShadowGymSets(
         source: String,
         sets: [GymExerciseIntelligence.ExerciseSetSegment],
@@ -2830,31 +2963,62 @@ final class HistoryDatabase {
         guard !source.isEmpty, !sets.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
         let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
         let maxWin = Int64((sets.map(\.endUnix).max() ?? 0.0) + 60.0)
+        var identitySet: Set<String> = []
+        var identityKeys: [(sessionID: String, setID: String)] = []
+        for s in sets {
+            let sid = Self.normalizedGymIdentityToken(s.setID)
+            guard !sid.isEmpty else { continue }
+            let sess = Self.normalizedGymIdentityToken(s.sessionID)
+            let token = "\(sess)\u{0}\(sid)"
+            if identitySet.insert(token).inserted {
+                identityKeys.append((sess, sid))
+            }
+        }
         try transaction {
-            var merged: [GymExerciseIntelligence.ExerciseSetSegment] = try {
-                let exSt = try prepare("SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC")
+            var seenPKs: Set<String> = []
+            var existingRows: [GymExerciseIntelligence.ExerciseSetSegment] = []
+            do {
+                let exSt = try prepare("SELECT start_unix, exercise, payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC")
                 defer { sqlite3_finalize(exSt) }
                 guard sqlite3_bind_text(exSt, 1, source, -1, transient) == SQLITE_OK,
                       sqlite3_bind_int64(exSt, 2, minWin) == SQLITE_OK,
                       sqlite3_bind_int64(exSt, 3, maxWin) == SQLITE_OK else { throw failure() }
-                var existingRows: [GymExerciseIntelligence.ExerciseSetSegment] = []
                 while true {
                     let st = sqlite3_step(exSt)
                     if st == SQLITE_DONE { break }
                     guard st == SQLITE_ROW else { throw failure() }
-                    existingRows.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 0)))
-                }
-                return existingRows
-            }()
-            for cand in sets {
-                if let idx = merged.firstIndex(where: { Self.shadowSetsMatch($0, cand) }) {
-                    if Self.shouldReplaceShadowSet(existing: merged[idx], cand: cand, authoritative: authoritative) {
-                        merged[idx] = cand
+                    let suVal = sqlite3_column_int64(exSt, 0)
+                    guard let exPtr = sqlite3_column_text(exSt, 1) else { throw failure() }
+                    let exVal = String(cString: exPtr)
+                    let pk = "\(suVal)\u{0}\(exVal)"
+                    if seenPKs.insert(pk).inserted {
+                        existingRows.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(exSt, column: 2)))
                     }
-                } else {
-                    merged.append(cand)
                 }
             }
+            if !identityKeys.isEmpty {
+                let idSt = try prepare("SELECT start_unix, exercise, payload FROM shadow_gym_set WHERE source = ? AND session_id = ? AND set_id = ?")
+                defer { sqlite3_finalize(idSt) }
+                for key in identityKeys {
+                    sqlite3_reset(idSt); sqlite3_clear_bindings(idSt)
+                    guard sqlite3_bind_text(idSt, 1, source, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(idSt, 2, key.sessionID, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(idSt, 3, key.setID, -1, transient) == SQLITE_OK else { throw failure() }
+                    while true {
+                        let st = sqlite3_step(idSt)
+                        if st == SQLITE_DONE { break }
+                        guard st == SQLITE_ROW else { throw failure() }
+                        let suVal = sqlite3_column_int64(idSt, 0)
+                        guard let exPtr = sqlite3_column_text(idSt, 1) else { throw failure() }
+                        let exVal = String(cString: exPtr)
+                        let pk = "\(suVal)\u{0}\(exVal)"
+                        if seenPKs.insert(pk).inserted {
+                            existingRows.append(try decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: blob(idSt, column: 2)))
+                        }
+                    }
+                }
+            }
+            let merged = Self.mergeShadowGymSets(existingRows, candidates: sets, authoritative: authoritative)
             try {
                 let del = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?")
                 defer { sqlite3_finalize(del) }
@@ -2863,19 +3027,37 @@ final class HistoryDatabase {
                       sqlite3_bind_int64(del, 3, maxWin) == SQLITE_OK,
                       sqlite3_step(del) == SQLITE_DONE else { throw failure() }
             }()
-            let ins = try prepare("INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)")
+            if !identityKeys.isEmpty {
+                let delID = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND session_id = ? AND set_id = ?")
+                defer { sqlite3_finalize(delID) }
+                for key in identityKeys {
+                    sqlite3_reset(delID); sqlite3_clear_bindings(delID)
+                    guard sqlite3_bind_text(delID, 1, source, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(delID, 2, key.sessionID, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(delID, 3, key.setID, -1, transient) == SQLITE_OK,
+                          sqlite3_step(delID) == SQLITE_DONE else { throw failure() }
+                }
+            }
+            let ins = try prepare("INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload, session_id, set_id, revision, provenance) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
             defer { sqlite3_finalize(ins) }
-            for row in merged.sorted(by: {
-                if $0.startUnix != $1.startUnix { return $0.startUnix < $1.startUnix }
-                return $0.exercise.rawValue < $1.exercise.rawValue
-            }) {
+            for row in merged {
                 let encoded = try encoder.encode(row)
+                let sessVal = Self.normalizedGymIdentityToken(row.sessionID)
+                let sidVal = Self.normalizedGymIdentityToken(row.setID)
+                let revVal = row.revision ?? 0
+                let provRaw = Self.normalizedGymIdentityToken(row.provenance)
+                let provVal = provRaw.isEmpty ? row.source : provRaw
                 sqlite3_reset(ins); sqlite3_clear_bindings(ins)
                 guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
                       sqlite3_bind_int64(ins, 2, Int64(row.startUnix.rounded())) == SQLITE_OK,
                       sqlite3_bind_text(ins, 3, row.exercise.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
                 let bs = encoded.withUnsafeBytes { sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient) }
-                guard bs == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+                guard bs == SQLITE_OK,
+                      sqlite3_bind_text(ins, 5, sessVal, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 6, sidVal, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(ins, 7, Int64(revVal)) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 8, provVal, -1, transient) == SQLITE_OK,
+                      sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
             }
         }
     }
