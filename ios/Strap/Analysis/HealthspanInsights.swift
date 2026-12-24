@@ -123,7 +123,10 @@ struct HealthspanInsights {
             reading("HR zones 1–3", timeUnit, "Recorded awake HR and nonoverlapping live sessions", sum: !compareObservedDayMeans) { $0.value(.zonesLow) },
             reading("HR zones 4–5", timeUnit, "Recorded awake HR and nonoverlapping live sessions", sum: !compareObservedDayMeans) { $0.value(.zonesHigh) },
             reading("Strength activity", timeUnit, "Dated strength logs with known duration", sum: !compareObservedDayMeans) { $0.value(.strength) },
-            reading("Daily steps", "steps", "Mean across available recorded days") { $0.value(.steps) }
+            reading("Daily steps", "steps",
+                    current.contains(where: { $0.recorded?.steps == nil && $0.stepBackfill != nil })
+                        ? "Mean across recorded days (band + deduplicated Apple Health)"
+                        : "Mean across available recorded days") { $0.value(.steps) }
         ]
         let currentKeys = Set(current.map(\.key))
         let windowRunningVO2Count = runningVO2Observations.filter { obs in

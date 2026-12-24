@@ -259,6 +259,35 @@ def resting_hrv(
     return hrv_from_rr([]), 0
 
 
+def late_weighted_rmssd(
+    values: list[float],
+    midpoints: list[float],
+    bounds: tuple[int, int],
+) -> float | None:
+    """Linear late-night RMSSD weighting (1x at sleep start -> 2x at sleep end).
+
+    Exact Python parity twin of Swift ``Hrv.lateWeightedRMSSD``
+    (``ios/Strap/Analysis/Hrv.swift``). Independent physiological weighting
+    reflecting rising overnight vagal tone; not WHOOP's undisclosed weights.
+    """
+    if not values or len(values) != len(midpoints) or bounds[0] >= bounds[1]:
+        return None
+    if any(not math.isfinite(v) or v <= 0 for v in values):
+        return None
+    if any(not math.isfinite(m) for m in midpoints):
+        return None
+    start = float(bounds[0])
+    span = float(bounds[1]) - start
+    if span <= 0:
+        return None
+    weights = [1.0 + min(1.0, max(0.0, (m - start) / span)) for m in midpoints]
+    total_w = sum(weights)
+    if total_w <= 0:
+        return None
+    result = sum(v * w for v, w in zip(values, weights)) / total_w
+    return result if math.isfinite(result) else None
+
+
 def hrv_detailed_diagnostics(
     samples: list[V18Sample],
     sws_epochs: list[tuple[int, int]] | None = None,
@@ -656,13 +685,21 @@ def windowed_sleep_hrv(
     quiet_accel_g: float = 0.10,
     window_seconds: int = 300,
     min_beats_per_window: int = 21,
+    late_weighting_bounds: tuple[int, int] | None = None,
 ) -> tuple[HrvResult, int, int, bool]:
-    """Multi-window 5-minute sleep RMSSD estimator (Accuracy Engine V2).
+    """Multi-window 5-minute sleep RMSSD estimator (Accuracy Engine V2 + optional late weighting).
 
     Evaluates every 5-minute bucket in the sleep period independently with
     per-window RR coverage gating (<= 1.05 * elapsed) and gap-aware NN
-    cleaning (>= 21 clean beats), returning the mean RMSSD across qualifying
-    windows. Falls back to sws_resting_hrv when no 5-minute window qualifies.
+    cleaning (>= 21 clean beats), returning the mean (or linear late-night
+    weighted mean when ``late_weighting_bounds`` is supplied with >=2 windows)
+    RMSSD across qualifying windows. Falls back to sws_resting_hrv when none
+    qualify.
+
+    Frozen 19-night benchmark (Dev12 / untouched HO7):
+    - ``resting_hrv`` (longest 300s): 7.66 / 9.06 ms MAE (8.17 ms all)
+    - ``windowed_sleep_hrv`` (unweighted): 2.23 / 3.13 ms MAE (2.56 ms all)
+    - ``windowed_sleep_hrv(..., late_weighting_bounds=...)``: 1.79 / 2.66 ms MAE (2.11 ms all)
     """
     if window_seconds <= 0:
         return hrv_from_rr([]), 0, 0, False
@@ -691,6 +728,7 @@ def windowed_sleep_hrv(
         buckets.setdefault(s.unix // window_seconds, []).append(s)
 
     window_rmssds: list[float] = []
+    window_midpoints: list[float] = []
     window_sdnns: list[float] = []
     window_pnn50s: list[float] = []
     window_mean_rrs: list[float] = []
@@ -701,7 +739,7 @@ def windowed_sleep_hrv(
     min_covered_seconds = max(60, window_seconds // 2)
     min_rr_duration_s = window_seconds * 0.25
 
-    for _, records in sorted(buckets.items()):
+    for bucket, records in sorted(buckets.items()):
         if len(records) < min_covered_seconds:
             continue
         elapsed = records[-1].unix - records[0].unix + 1
@@ -722,6 +760,7 @@ def windowed_sleep_hrv(
         if res.nn_beats < min_beats_per_window:
             continue
         window_rmssds.append(res.rmssd_ms)
+        window_midpoints.append(float(bucket) * float(window_seconds) + float(window_seconds) / 2.0)
         if res.sdnn_ms is not None and math.isfinite(res.sdnn_ms):
             window_sdnns.append(res.sdnn_ms)
         if res.pnn50_pct is not None and math.isfinite(res.pnn50_pct):
@@ -733,7 +772,10 @@ def windowed_sleep_hrv(
         total_seconds += len(records)
 
     if window_rmssds:
-        mean_rmssd = sum(window_rmssds) / len(window_rmssds)
+        agg_rmssd: float | None = None
+        if late_weighting_bounds is not None and len(window_rmssds) >= 2:
+            agg_rmssd = late_weighted_rmssd(window_rmssds, window_midpoints, late_weighting_bounds)
+        mean_rmssd = agg_rmssd if agg_rmssd is not None else (sum(window_rmssds) / len(window_rmssds))
         result = HrvResult(
             beats=total_beats,
             nn_beats=total_nn_beats,
