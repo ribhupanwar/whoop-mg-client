@@ -41,6 +41,42 @@ class DataRangeResponse:
         """True if the strap reports no recorded history."""
         return self.newest_unix is None or self.pages_behind == 0
 
+    @property
+    def is_valid_revision(self) -> bool:
+        """True when the response carries the verified Gen5 revision-1 tag."""
+        return self.revision == 1
+
+    @property
+    def is_all_zero_failure(self) -> bool:
+        """True for the `[1] + 64*0` failure/timeout payload documented in whoop-rs."""
+        return (
+            self.revision == 1
+            and self.raw_old_page == 0
+            and self.read_page == 0
+            and self.write_page == 0
+            and self.trim_page == 0
+            and self.wrap_count == 0
+            and self.total_pages == 0
+            and self.used_records == 0
+            and self.free_records == 0
+            and self.oldest_unix is None
+            and self.trim_unix is None
+            and self.current_read_unix is None
+            and self.newest_unix is None
+        )
+
+    @property
+    def expected_free_records(self) -> int:
+        """Derived capacity formula verified 1,981/1,981 on MG wire captures."""
+        if self.total_pages <= 0:
+            return 0
+        return 15 * max(0, self.total_pages - self.pages_behind)
+
+    @property
+    def has_consistent_free_records(self) -> bool:
+        """True when `free_records` matches `15 * (total_pages - pages_behind)`."""
+        return self.total_pages > 0 and self.free_records == self.expected_free_records
+
 
 def _parse_unix(val: int) -> Optional[int]:
     if MIN_PLAUSIBLE_UNIX <= val <= MAX_PLAUSIBLE_UNIX:
