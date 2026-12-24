@@ -56,14 +56,21 @@ EVENT_NAMES: dict[int, str] = {
     58: "APP_DRIVEN_ALARM_EXECUTED",
     59: "STRAP_DRIVEN_ALARM_DISABLED",
     60: "HAPTICS_FIRED",
+    61: "BOOT_DEVICE_INFO",
+    62: "BOOT_COUNTER",
     63: "EXTENDED_BATTERY_INFORMATION",
     96: "HIGH_FREQ_SYNC_PROMPT",
     97: "HIGH_FREQ_SYNC_ENABLED",
     98: "HIGH_FREQ_SYNC_DISABLED",
     100: "HAPTICS_TERMINATED",
     109: "BATTERY_PACK_INFO",
+    110: "CHARGER_STATUS_REPORT",
     111: "TEMPERATURE_LEVEL",
+    112: "REBOOT_REASON",
+    117: "CHARGER_STATUS_CHANGED",
+    120: "WEAR_DETECT_STATE",
     123: "GENERIC_FIRMWARE_EVENT",
+    124: "RAW_SESSION_STATE",
 }
 
 
@@ -158,6 +165,15 @@ class Gen5HelloInfo:
     hr_broadcast: bool
     wrist_on: bool
     error_byte: int
+    lock_flags: int | None = None
+    cert_counter_s: int | None = None
+
+    @property
+    def is_data_locked(self) -> bool | None:
+        """Return lock state for rev 3 HELLO, or None if unavailable/uninitialized (bit 0x80)."""
+        if self.hello_revision != 3 or self.lock_flags is None or (self.lock_flags & 0x80):
+            return None
+        return bool(self.lock_flags & 0x40)
 
     @property
     def firmware_version(self) -> str:
@@ -182,9 +198,14 @@ def decode_gen5_hello_body(body: bytes) -> Gen5HelloInfo | None:
         return None
     batt_raw = struct.unpack_from("<I", body, 1)[0]
     batt_pct = round(batt_raw / 10.0, 1) if batt_raw <= 1000 else None
+    rev = body[0]
+    if rev == 3 and len(body) < 111:
+        return None
     err = struct.unpack_from("<b", body, 103)[0]
+    lock_flags = body[103] if rev == 3 else None
+    cert_counter_s = struct.unpack_from("<I", body, 107)[0] if rev == 3 else None
     return Gen5HelloInfo(
-        hello_revision=body[0],
+        hello_revision=rev,
         battery_pct=batt_pct,
         charging=(body[5] & 0x01) != 0,
         ts_seconds=struct.unpack_from("<I", body, 6)[0],
@@ -205,6 +226,8 @@ def decode_gen5_hello_body(body: bytes) -> Gen5HelloInfo | None:
         hr_broadcast=body[101] != 0,
         wrist_on=body[102] == 1,
         error_byte=err,
+        lock_flags=lock_flags,
+        cert_counter_s=cert_counter_s,
     )
 
 
@@ -271,8 +294,23 @@ def decode_event(inner: bytes) -> EventInfo | None:
             dec["condition_charging"] = body[9] != 0
         if len(body) >= 11:
             dec["condition_wrist_state"] = body[10]
-    elif eid == 63 and len(body) >= 12 and body[0] == 3:
+    elif eid == 61 and len(body) == 40 and body[0] == 2:
+        # Bytes 1-10 (serial) and 11-18 (chip id) are device identity and intentionally not decoded.
+        dec["fw_version"] = f"{body[26]}.{body[27]}.{body[28]}.{body[29]}"
+        dec["sigproc_version"] = f"{body[33]}.{body[34]}.{body[35]}"
+    elif eid == 62 and len(body) == 28 and body[0] == 2:
+        dec["boot_count"] = struct.unpack_from("<I", body, 20)[0]
+    elif eid == 63 and len(body) == 12 and body[0] == 3:
+        # Retain unsigned raw words for backward compatibility while fixing signed fuel-gauge currents.
         dec["extended_battery_words"] = struct.unpack_from("<5H", body, 1)
+        cur_raw, avg_cur_raw = struct.unpack_from("<2h", body, 1)
+        temp_a_raw, temp_b_raw, rem_raw = struct.unpack_from("<3H", body, 5)
+        dec["current_ma"] = round(cur_raw * 0.01, 2)
+        dec["average_current_ma"] = round(avg_cur_raw * 0.01, 2)
+        # Note: ambient vs battery-cell sensor labeling comes from owner-supplied spec; keep neutral keys.
+        dec["temp_a_c"] = round(temp_a_raw * 0.1, 1)
+        dec["temp_b_c"] = round(temp_b_raw * 0.1, 1)
+        dec["remaining_mah"] = round(rem_raw * 0.1, 1)
     elif eid == 100 and len(body) >= 2:
         dec["haptics_revision"] = body[0]
         dec["haptics_termination_code"] = body[1]
@@ -285,9 +323,44 @@ def decode_event(inner: bytes) -> EventInfo | None:
         dec["pack_battery_raw"] = struct.unpack_from("<H", body, 23)[0]
         dec["pack_colorway"] = body[25]
         dec["pack_hardware_family"] = body[26]
+    elif eid == 110 and len(body) == 8 and body[0] == 1:
+        dec["charging"] = body[2] != 0
+        dec["charger_status"] = body[3]
+    elif eid == 112 and len(body) == 20 and body[0] == 1:
+        dec["pre_reboot_reason"] = struct.unpack_from("<H", body, 12)[0]
+    elif eid == 117 and len(body) == 4 and body[0] == 1:
+        dec["charger_status"] = body[1]
+        dec["charging"] = body[1] != 0
+    elif eid == 120 and len(body) == 32 and body[0] == 1:
+        state_names = {0: "boot", 1: "onWristUnconfirmed", 2: "onWrist", 3: "offWrist"}
+        sec = struct.unpack_from("<H", body, 4)[0]
+        skin_above = body[28] * 0.125
+        dec["from_code"] = body[1]
+        dec["to_code"] = body[2]
+        dec["from_state"] = state_names.get(body[1], "unknown")
+        dec["to_state"] = state_names.get(body[2], "unknown")
+        dec["reason"] = body[3]
+        dec["seconds_in_state"] = sec
+        dec["seconds_capped"] = sec == 0xFFFF
+        dec["opt_ir_near"] = body[6] * 0.125
+        dec["opt_ir_ratio"] = body[7] * 0.25
+        dec["opt_ambient"] = body[8] * 0.0625
+        dec["sleep_flag"] = body[9]
+        dec["record_count"] = body[10]
+        dec["range_stability"] = struct.unpack_from("<f", body, 11)[0]
+        dec["orient_changes_60"] = body[16]
+        dec["accel_x"] = body[19] * 0.015625
+        dec["accel_y"] = body[20] * 0.015625
+        dec["hr_window_count"] = body[22]
+        dec["hr_peak"] = body[23] * 0.5
+        dec["hr_peak_deviation"] = body[24] * 0.5
+        dec["harmonic_share"] = body[25] * 0.0078125
+        dec["skin_temp_c"] = None if body[28] == 0 else round(10.0 + skin_above, 3)
+        dec["hr_count"] = body[30]
     elif eid == 123 and len(body) >= 3:
         dec["fw_event_revision"] = body[0]
         dec["fw_event_id"] = struct.unpack_from("<H", body, 1)[0]
+    # Event 124 (RAW_SESSION_STATE) 12-byte payload intentionally kept opaque.
 
     return EventInfo(
         event_id=eid,

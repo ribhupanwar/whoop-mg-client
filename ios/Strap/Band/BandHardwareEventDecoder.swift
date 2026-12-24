@@ -105,6 +105,134 @@ struct BandHardwareEventPacket: Equatable {
             )
         }
     }
+
+    /// Diagnostic-only structured decode for verified framed `0x30` firmware events.
+    /// Does not mutate wear state, sleep staging, or history synchronization state.
+    /// Event 124 (`RAW_SESSION_STATE`) payload remains intentionally opaque.
+    func decodeDetail() -> BandHardwareEventDetail? {
+        guard timestamp != nil else { return nil }
+        func u16(_ i: Int) -> UInt16 { UInt16(payload[i]) | (UInt16(payload[i + 1]) << 8) }
+        func i16(_ i: Int) -> Int16 { Int16(bitPattern: u16(i)) }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(payload[i]) | (UInt32(payload[i + 1]) << 8)
+                | (UInt32(payload[i + 2]) << 16) | (UInt32(payload[i + 3]) << 24)
+        }
+        func f32(_ i: Int) -> Float { Float(bitPattern: u32(i)) }
+
+        switch rawEventID {
+        case 61 where payload.count == 40 && payload[0] == 2:
+            return .bootDeviceInfo(
+                firmwareVersion: "\(payload[26]).\(payload[27]).\(payload[28]).\(payload[29])",
+                sigprocVersion: "\(payload[33]).\(payload[34]).\(payload[35])"
+            )
+        case 62 where payload.count == 28 && payload[0] == 2:
+            return .bootCounter(bootCount: u32(20))
+        case 63 where payload.count == 12 && payload[0] == 3:
+            return .extendedFuelGauge(
+                currentMA: (Double(i16(1)) * 0.01 * 100).rounded() / 100,
+                averageCurrentMA: (Double(i16(3)) * 0.01 * 100).rounded() / 100,
+                tempAC: (Double(u16(5)) * 0.1 * 10).rounded() / 10,
+                tempBC: (Double(u16(7)) * 0.1 * 10).rounded() / 10,
+                remainingMAH: (Double(u16(9)) * 0.1 * 10).rounded() / 10
+            )
+        case 110 where payload.count == 8 && payload[0] == 1:
+            return .chargerStatusReport(charging: payload[2] != 0, chargerStatus: payload[3])
+        case 112 where payload.count == 20 && payload[0] == 1:
+            return .rebootReason(preRebootReason: u16(12))
+        case 117 where payload.count == 4 && payload[0] == 1:
+            return .chargerStatusChanged(chargerStatus: payload[1], charging: payload[1] != 0)
+        case 120 where payload.count == 32 && payload[0] == 1:
+            let sec = u16(4)
+            let rawSkin = payload[28]
+            return .wearDetect(BandWearDetectDiagnostic(
+                fromCode: payload[1],
+                toCode: payload[2],
+                reason: payload[3],
+                secondsInState: sec,
+                secondsCapped: sec == UInt16.max,
+                optIRNear: Double(payload[6]) * 0.125,
+                optIRRatio: Double(payload[7]) * 0.25,
+                optAmbient: Double(payload[8]) * 0.0625,
+                sleepFlag: payload[9],
+                recordCount: payload[10],
+                rangeStability: f32(11),
+                orientChanges60: payload[16],
+                accelX: Double(payload[19]) * 0.015625,
+                accelY: Double(payload[20]) * 0.015625,
+                hrWindowCount: payload[22],
+                hrPeak: Double(payload[23]) * 0.5,
+                hrPeakDeviation: Double(payload[24]) * 0.5,
+                harmonicShare: Double(payload[25]) * 0.0078125,
+                skinTempC: rawSkin == 0 ? nil : ((10.0 + Double(rawSkin) * 0.125) * 1000).rounded() / 1000,
+                hrCount: payload[30]
+            ))
+        default:
+            return nil
+        }
+    }
+}
+
+/// Diagnostic-only structured details for verified Gen5/MG `0x30` hardware events.
+/// Provenance: cross-checked against public OpenHoop MG 50.43.2.0 console-matched evidence.
+/// Ambient vs cell temperature labels (Event 63) are owner-supplied only and kept neutral.
+struct BandWearDetectDiagnostic: Equatable {
+    enum StateLabel: String, Equatable {
+        case boot
+        case onWristUnconfirmed
+        case onWrist
+        case offWrist
+        case unknown
+
+        init(code: UInt8) {
+            switch code {
+            case 0: self = .boot
+            case 1: self = .onWristUnconfirmed
+            case 2: self = .onWrist
+            case 3: self = .offWrist
+            default: self = .unknown
+            }
+        }
+    }
+
+    let fromCode: UInt8
+    let toCode: UInt8
+    let reason: UInt8
+    let secondsInState: UInt16
+    let secondsCapped: Bool
+    let optIRNear: Double
+    let optIRRatio: Double
+    let optAmbient: Double
+    let sleepFlag: UInt8
+    let recordCount: UInt8
+    let rangeStability: Float
+    let orientChanges60: UInt8
+    let accelX: Double
+    let accelY: Double
+    let hrWindowCount: UInt8
+    let hrPeak: Double
+    let hrPeakDeviation: Double
+    let harmonicShare: Double
+    let skinTempC: Double?
+    let hrCount: UInt8
+
+    var fromState: StateLabel { StateLabel(code: fromCode) }
+    var toState: StateLabel { StateLabel(code: toCode) }
+}
+
+enum BandHardwareEventDetail: Equatable {
+    case bootDeviceInfo(firmwareVersion: String, sigprocVersion: String)
+    case bootCounter(bootCount: UInt32)
+    case extendedFuelGauge(
+        currentMA: Double,
+        averageCurrentMA: Double,
+        tempAC: Double,
+        tempBC: Double,
+        remainingMAH: Double
+    )
+    case chargerStatusReport(charging: Bool, chargerStatus: UInt8)
+    case rebootReason(preRebootReason: UInt16)
+    case chargerStatusChanged(chargerStatus: UInt8, charging: Bool)
+    case wearDetect(BandWearDetectDiagnostic)
 }
 
 /// Decoded Puffin battery-pack telemetry event (`inner[0] == 0x36 / 54`).

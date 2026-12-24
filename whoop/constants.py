@@ -93,10 +93,17 @@ class HardwareEvent(IntEnum):
     BLE_HR_PROFILE_ENABLE = 0x18  # 0x180D broadcast enabled
     HAPTICS_FIRED = 0x3C
     EXTENDED_BATTERY_INFORMATION = 0x3F
+    BOOT_DEVICE_INFO = 0x3D       # 61: Boot firmware / sigproc identity (rev 2, 40B)
+    BOOT_COUNTER = 0x3E           # 62: Persistent boot counter (rev 2, 28B)
     HAPTICS_TERMINATED = 0x64
     BATTERY_PACK_INFO = 0x6D
+    CHARGER_STATUS_REPORT = 0x6E  # 110: Periodic charger status report (rev 1, 8B)
     TEMPERATURE_LEVEL = 0x6F      # Skin temperature update (not 17)
+    REBOOT_REASON = 0x70          # 112: Pre-reboot reason code (rev 1, 20B)
+    CHARGER_STATUS_CHANGED = 0x75 # 117: Charger state transition (rev 1, 4B)
+    WEAR_DETECT_STATE = 0x78      # 120: Wear-detection state transition (rev 1, 32B)
     GENERIC_FIRMWARE_EVENT = 0x7B
+    RAW_SESSION_STATE = 0x7C      # 124: Opaque raw-session lifecycle event (12B)
 
 
 # Never transmit these. FORGET_BONDS drops link; FORCE_TRIM deletes on-band records;
