@@ -253,6 +253,15 @@ struct ActivitySession: Codable, Equatable, Identifiable {
     var confidence: Double? = nil
     var correctionID: String? = nil
 
+    // Optional for backward decoding. The observed session peak (maxHR)
+    // and configured maximum used for estimating strain are different.
+    struct StrainInputs: Codable, Equatable {
+        let version: Int
+        let restingHR: Double
+        let maximumHR: Double
+    }
+    var strainInputs: StrainInputs? = nil
+
     var id: Int { startUnix }
     var durationS: Int { endUnix - startUnix + 1 }
     var minutes: Double { Double(durationS) / 60.0 }
