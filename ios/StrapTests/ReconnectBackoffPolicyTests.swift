@@ -15,6 +15,26 @@ final class ReconnectBackoffPolicyTests: XCTestCase {
         XCTAssertTrue(ReconnectBackoffPolicy.permitsRecovery(secondsSincePause: 600))
     }
 
+    func testRecoveryPauseExpirationPreventsIndefiniteStarvation() {
+        let base = Date(timeIntervalSince1970: 10_000)
+        XCTAssertFalse(ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: nil, now: base))
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsAutomaticRecovery(pausedAt: nil, now: base))
+
+        // Inside 600s cooldown window: pause stays active.
+        XCTAssertTrue(ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: base, now: base.addingTimeInterval(599)))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsAutomaticRecovery(pausedAt: base, now: base.addingTimeInterval(599)))
+
+        // Backward clock skew fails closed until full cooldown elapses.
+        XCTAssertTrue(ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: base, now: base.addingTimeInterval(-30)))
+        XCTAssertFalse(ReconnectBackoffPolicy.permitsAutomaticRecovery(pausedAt: base, now: base.addingTimeInterval(-30)))
+
+        // At and past 600s: automatic recovery (foreground/background/restoration) is eligible again.
+        XCTAssertFalse(ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: base, now: base.addingTimeInterval(600)))
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsAutomaticRecovery(pausedAt: base, now: base.addingTimeInterval(600)))
+        XCTAssertFalse(ReconnectBackoffPolicy.isRecoveryPauseActive(pausedAt: base, now: base.addingTimeInterval(3_600)))
+        XCTAssertTrue(ReconnectBackoffPolicy.permitsAutomaticRecovery(pausedAt: base, now: base.addingTimeInterval(3_600)))
+    }
+
     func testHealingProtectsOffBodyChargingAndBusyLink() {
         XCTAssertTrue(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: true, explicitlyOffBody: false, charging: false, linkBusy: false))
         XCTAssertFalse(ReconnectBackoffPolicy.permitsStreamHealing(authenticated: true, explicitlyOffBody: true, charging: false, linkBusy: false))

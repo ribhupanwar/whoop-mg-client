@@ -1058,6 +1058,8 @@ final class TitanMultisportStateMachine {
     @discardableResult
     func step(windowStartUnix: Int, windowEndUnix: Int, active: Bool, sport: TitanSportSublabel,
               confidence: Double, reconnected: Bool = false) -> LifecycleState {
+        // Reject before advancing the cursor so a corrected replay can qualify.
+        guard !active || (0...1).contains(confidence) else { return state }
         guard windowEndUnix >= windowStartUnix else { return state }
         var start = windowStartUnix
         // The reconnect marker belongs to the window's first second. An

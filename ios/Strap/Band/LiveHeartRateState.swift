@@ -70,6 +70,7 @@ enum Type40HeartRate {
         if count <= 4, inner.count >= 10 + count * 2 {
             for index in 0..<count {
                 let offset = 10 + 2 * index
+                // Direct ms (verified 8,690/8,691 exact tuple matches vs same-second R18).
                 let ms = Int(inner[offset]) | (Int(inner[offset + 1]) << 8)
                 if (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains(ms) { rr.append(ms) }
             }

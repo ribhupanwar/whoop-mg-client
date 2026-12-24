@@ -145,9 +145,10 @@ enum HistoricalCaptureRecovery {
     }
 
     private static let sequenceReplayByteLimit = 16 * 1024 * 1024
-    // END-only retries can create many short captures ahead of the original
-    // complete bursts. Retain the byte budget while looking past those files.
-    private static let sequenceReplayCaptureLimit = 256
+    // Keep both I/O bounds even when a directory contains only retry markers.
+    // Only files with a verified V18 burst consume the evidence search budget.
+    private static let sequenceReplayFileLimit = 1024
+    private static let sequenceReplayEvidenceLimit = 256
 
     private static func readSequenceCapture(
         directory: URL, filename: String, maxBytes: Int, registeredSize: Int64? = nil
@@ -172,17 +173,24 @@ enum HistoricalCaptureRecovery {
         receipt: HistoryBurstReceipt
     ) throws -> Set<Data> {
         var remaining = sequenceReplayByteLimit
+        var evidenceFiles = 0
         var candidates = Set<Data>()
         for entry in inventory.lazy.filter({
             $0.source == receipt.device && $0.sourceConfidence == "explicit_runtime" &&
             $0.filename != receipt.capture && $0.filename.hasSuffix("." + CaptureRecord.fileExtension)
-        }).prefix(sequenceReplayCaptureLimit) {
-            guard remaining > 0 else { break }
+        }).prefix(sequenceReplayFileLimit) {
+            guard remaining > 0, evidenceFiles < sequenceReplayEvidenceLimit else { break }
             guard let bytes = try readSequenceCapture(directory: directory, filename: entry.filename,
                                                       maxBytes: remaining, registeredSize: entry.fileSize)
             else { continue }
             remaining -= bytes.count
-            candidates.formUnion(sequenceCandidates(in: bytes, gaps: receipt.gaps))
+            var hasEvidence = false
+            scanVerifiedBursts(in: bytes) { _, transport in
+                if !transport.v18Frames.isEmpty { hasEvidence = true }
+                collectSequenceCandidates(transport, gaps: receipt.gaps, into: &candidates)
+                return true
+            }
+            if hasEvidence { evidenceFiles += 1 }
         }
         return candidates
     }
@@ -205,14 +213,21 @@ enum HistoricalCaptureRecovery {
     static func sequenceCandidates(in bytes: Data, gaps: [UInt32: HistorySequenceWindow]) -> Set<Data> {
         var candidates = Set<Data>()
         scanVerifiedBursts(in: bytes) { _, transport in
-            for payload in transport.v18Frames {
-                guard let header = V18Decoder.header(of: Array(payload)),
-                      gaps[header.recordIndex]?.matchesArchive(unix: Int(header.unix), subsecQ15: header.subsecQ15) == true else { continue }
-                candidates.insert(payload)
-            }
+            collectSequenceCandidates(transport, gaps: gaps, into: &candidates)
             return true
         }
         return candidates
+    }
+
+    private static func collectSequenceCandidates(
+        _ transport: HistoryBurstFrameAccounting.Evidence, gaps: [UInt32: HistorySequenceWindow],
+        into candidates: inout Set<Data>
+    ) {
+        for payload in transport.v18Frames {
+            guard let header = V18Decoder.header(of: Array(payload)),
+                  gaps[header.recordIndex]?.matchesArchive(unix: Int(header.unix), subsecQ15: header.subsecQ15) == true else { continue }
+            candidates.insert(payload)
+        }
     }
 
     private static func scanVerifiedBursts(

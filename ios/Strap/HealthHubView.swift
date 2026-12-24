@@ -97,7 +97,7 @@ struct HealthHubView: View {
                     if !demo && fitnessSnapshot == nil {
                         Text("Building your baseline")
                             .font(StrapTypography.body(16, weight: .semibold))
-                        Text("Collect qualifying resting heart rate and activity data to reveal your fitness-age estimate.")
+                        Text(fitnessStatus)
                             .font(StrapTypography.body(12))
                             .foregroundStyle(Color.appMuted)
                             .multilineTextAlignment(.center)
@@ -148,6 +148,11 @@ struct HealthHubView: View {
             .accessibilityIdentifier("healthHub.pace")
         }
         .padding(.bottom, AppLayout.cardSpacing)
+    }
+
+    private var fitnessStatus: String {
+        if case let .blocked(reason)? = store.fitnessEvaluation { return reason.detail }
+        return "Checking the last seven days of recorded data."
     }
 
     private var fitnessSnapshot: FitnessAgeSnapshot? { store.fitnessSnapshot }
@@ -240,64 +245,55 @@ struct HealthHubView: View {
 
     // MARK: Stress Monitor card (drill-in)
 
-    private var stressDisplay: StressMonitorPresentation {
-        StressMonitorPresentation(
-            v2: store.band.stressEngineV2,
-            persistedMinutes: store.band.persistedStressMinutes,
-            legacy: store.band.stress,
-            legacySeries: store.band.summary?.stressSeries ?? [],
-            now: Date(),
-            provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil
-        )
-    }
-
     private var stressMonitorCard: some View {
-        let display = stressDisplay
-        return NavigationLink(value: Route.stress) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("STRESS MONITOR")
-                        .font(StrapTypography.body(11, weight: .bold)).tracking(0.8)
-                        .foregroundStyle(Color.appFG)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Color.appMuted)
-                }
-                HStack(alignment: .bottom, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("TODAY'S STRESS INDEX")
-                            .font(StrapTypography.body(9.5)).tracking(0.6)
-                            .foregroundStyle(Color.appMuted)
-                        HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text(demo ? String(format: "%.1f", SampleData.stressGauge) : stressText(display))
-                                .font(StrapTypography.metric(26, weight: .bold))
-                                .foregroundStyle(Color.appFG)
-                            Text("/ 3")
-                                .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let display = store.band.stressPresentation(now: context.date)
+            NavigationLink(value: Route.stress) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("STRESS MONITOR")
+                            .font(StrapTypography.body(11, weight: .bold)).tracking(0.8)
+                            .foregroundStyle(Color.appFG)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Color.appMuted)
+                    }
+                    HStack(alignment: .bottom, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("STRESS INDEX")
+                                .font(StrapTypography.body(9.5)).tracking(0.6)
+                                .foregroundStyle(Color.appMuted)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text(demo ? String(format: "%.1f", SampleData.stressGauge) : stressText(display))
+                                    .font(StrapTypography.metric(26, weight: .bold))
+                                    .foregroundStyle(Color.appFG)
+                                Text("/ 3")
+                                    .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                            }
+                        }
+                        Spacer()
+                        if demo {
+                            LineChart(values: SampleData.stressMiniSeries, color: .appGood,
+                                      minY: 0, maxY: 3, height: 60)
+                                .frame(width: 150)
+                        } else if !display.rollingSeries.isEmpty {
+                            display.chart(now: context.date, height: 60)
+                                .frame(width: 120)
                         }
                     }
-                    Spacer()
-                    if demo {
-                        LineChart(values: SampleData.stressMiniSeries, color: .appGood,
-                                  minY: 0, maxY: 3, height: 60)
-                            .frame(width: 150)
-                    } else if !StressDayChart.todayPoints(display.series).isEmpty {
-                        StressDayChart(points: display.series)
-                            .frame(width: 120)
+                    if !demo {
+                        Text(display.status)
+                            .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
                     }
                 }
-                if !demo {
-                    Text(display.status)
-                        .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
-                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
+                .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine, lineWidth: AppLayout.cardStroke))
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
-            .overlay(RoundedRectangle(cornerRadius: AppLayout.cardRadius).strokeBorder(Color.appLine, lineWidth: AppLayout.cardStroke))
+            .accessibilityIdentifier("healthHub.stress")
+            .buttonStyle(.plain)
+            .padding(.bottom, 11)
         }
-        .accessibilityIdentifier("healthHub.stress")
-        .buttonStyle(.plain)
-        .padding(.bottom, 11)
     }
 
     private func stressText(_ display: StressMonitorPresentation) -> String {

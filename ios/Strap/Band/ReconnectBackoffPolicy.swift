@@ -44,9 +44,27 @@ public enum ReconnectBackoffPolicy {
         lastRequest.map { now.timeIntervalSince($0) >= 60 } ?? true
     }
 
-    /// A paused handshake is eligible for one foreground recovery attempt per floor.
+    /// Cooldown floor (seconds) before a paused handshake recovery may attempt
+    /// one bounded retry probe.
+    public static let recoveryCooldownSeconds: TimeInterval = 600
+
+    /// A paused handshake is eligible for one bounded recovery attempt per floor.
     public static func permitsRecovery(secondsSincePause: TimeInterval) -> Bool {
-        secondsSincePause >= 600
+        secondsSincePause >= recoveryCooldownSeconds
+    }
+
+    /// Returns whether a persisted handshake/bond recovery pause is still inside
+    /// its cooldown window. Backward clock skew fails closed (remains paused)
+    /// until the elapsed interval reaches `recoveryCooldownSeconds`.
+    public static func isRecoveryPauseActive(pausedAt: Date?, now: Date = Date()) -> Bool {
+        guard let pausedAt else { return false }
+        return !permitsRecovery(secondsSincePause: now.timeIntervalSince(pausedAt))
+    }
+
+    /// Returns whether automatic foreground, background, or CoreBluetooth
+    /// restoration recovery is permitted right now.
+    public static func permitsAutomaticRecovery(pausedAt: Date?, now: Date = Date()) -> Bool {
+        !isRecoveryPauseActive(pausedAt: pausedAt, now: now)
     }
 
     /// Returns the delay with up to ±10% jitter applied to prevent connection storming.

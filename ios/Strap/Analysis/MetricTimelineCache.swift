@@ -16,6 +16,7 @@ final class MetricTimelineMemoizer {
         let manual: [ManualActivity]
         let caloriesByDay: [String: Double]
         let imported: [String: WhoopImportedDay]
+        let runningVO2: [RunningVO2Observation]
     }
 
     private struct QueryKey: Equatable {
@@ -65,11 +66,13 @@ final class MetricTimelineMemoizer {
                   sleepNeedHours: Double,
                   maxHR: Double? = nil,
                   imported: [String: WhoopImportedDay] = [:],
+                  runningVO2Observations: [RunningVO2Observation] = [],
                   calendar: Calendar = .current) -> [MetricDay] {
         let end = calendar.startOfDay(for: ending)
         let endingDayKey = JournalStore.dayKey(for: end, calendar: calendar)
         let incoming = Inputs(days: days, live: live, manual: manual,
-                              caloriesByDay: caloriesByDay, imported: imported)
+                              caloriesByDay: caloriesByDay, imported: imported,
+                              runningVO2: runningVO2Observations)
         let key = QueryKey(endingDayKey: endingDayKey, calendar: calendar,
                            count: count, sleepNeedHours: sleepNeedHours, maxHR: maxHR)
 
@@ -101,6 +104,7 @@ final class MetricTimelineMemoizer {
             sleepNeedHours: sleepNeedHours,
             maxHR: maxHR,
             imported: imported,
+            runningVO2Observations: runningVO2Observations,
             calendar: calendar
         )
 

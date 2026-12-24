@@ -64,6 +64,8 @@ struct HealthWidgetSnapshot: Codable, Equatable {
     let savedAt: Date
     var stress: Double? = nil
     var stressObservedAt: Date? = nil
+    var stressProvisional: Bool? = nil
+    var stressLifetime: TimeInterval { stressProvisional == true ? 90 : HealthWidgetMetric.freshnessSeconds }
     // Unknown in legacy snapshots; saving does not prove a battery observation.
     var batteryObservedAt: Date? = nil
     var hrv: Double? = nil
@@ -88,7 +90,7 @@ struct HealthWidgetSnapshot: Codable, Equatable {
             boundaries.insert(batteryObservedAt.addingTimeInterval(HealthWidgetMetric.freshnessSeconds))
         }
         if stress != nil, let stressObservedAt {
-            boundaries.insert(stressObservedAt.addingTimeInterval(HealthWidgetMetric.freshnessSeconds))
+            boundaries.insert(stressObservedAt.addingTimeInterval(stressLifetime))
         }
         return boundaries.filter { $0 > now && $0 < end }.sorted()
     }
@@ -130,7 +132,7 @@ enum HealthWidgetMetric: String, CaseIterable {
             value = snapshot.battery.map(Double.init)
         case .stress:
             guard let observed = snapshot.stressObservedAt,
-                  (0..<Self.freshnessSeconds).contains(date.timeIntervalSince(observed)) else { return nil }
+                  (0..<snapshot.stressLifetime).contains(date.timeIntervalSince(observed)) else { return nil }
             value = snapshot.stress
         }
         guard let value, value.isFinite, (0...maximum).contains(value) else { return nil }

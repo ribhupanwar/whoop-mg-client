@@ -214,3 +214,35 @@ enum StravaTCXExport {
         return url
     }
 }
+
+/// Unified FIT & TCX exporter supporting GPS runs, indoor non-GPS workouts,
+/// and settled MG band hybrid/strength sessions without inventing telemetry.
+enum StravaFITExport {
+    static func render(_ session: WorkoutSession) throws -> Data {
+        guard let canonical = StravaDirectSyncManager.canonicalWorkout(from: session) else {
+            throw GPSRunExport.Failure(message: "A completed recorded workout with verified telemetry is required.")
+        }
+        return try StravaActivityFileEncoder.encodeFIT(canonical)
+    }
+
+    static func render(_ run: GPSRunRecord, bandHeartRates: [(unix: Int, bpm: Int)] = []) throws -> Data {
+        let canonical = StravaDirectSyncManager.canonicalWorkout(from: run, bandHeartRates: bandHeartRates)
+        return try StravaActivityFileEncoder.encodeFIT(canonical)
+    }
+
+    static func write(_ session: WorkoutSession, directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let data = try render(session)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("STRAP-\(session.id.uuidString).fit")
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        return url
+    }
+
+    static func write(_ run: GPSRunRecord, bandHeartRates: [(unix: Int, bpm: Int)] = [], directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let data = try render(run, bandHeartRates: bandHeartRates)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("STRAP-run-\(run.id.uuidString).fit")
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        return url
+    }
+}

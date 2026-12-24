@@ -816,10 +816,7 @@ struct HomeView: View {
             healthColor = .appMuted
         }
 
-        let stress = StressMonitorPresentation(v2: store.band.stressEngineV2,
-            persistedMinutes: store.band.persistedStressMinutes,
-            legacy: store.band.stress, legacySeries: store.band.summary?.stressSeries ?? [],
-            now: now, provisionalLive: store.band.liveStressConnected ? store.band.liveStressEstimate : nil)
+        let stress = store.band.stressPresentation(now: now)
         let stressColor: Color
         switch demo ? "LOW" : stress.band {
         case "LOW": stressColor = .appSleep
@@ -829,7 +826,7 @@ struct HomeView: View {
         }
 
         let stressTime = stress.lastUnix.map {
-            Date(timeIntervalSince1970: Double($0)).formatted(date: .omitted, time: .shortened)
+            Date(timeIntervalSince1970: Double($0)).formatted(date: stress.isRecent ? .omitted : .abbreviated, time: .shortened)
         }
 
         return HStack(alignment: .top, spacing: 10) {

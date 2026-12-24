@@ -2,6 +2,19 @@ import XCTest
 @testable import Strap
 
 final class TitanActivityIntelligenceTests: XCTestCase {
+    func testInvalidActiveConfidenceCannotConsumeOrConfirmAWindow() {
+        for bad in [Double.nan, .infinity, -0.1, 1.1] {
+            let machine = TitanMultisportStateMachine()
+            XCTAssertEqual(machine.step(windowStartUnix: 123, windowEndUnix: 200, active: true,
+                                        sport: .running, confidence: bad), .stationaryRest)
+            _ = machine.step(windowStartUnix: 123, windowEndUnix: 200, active: true,
+                             sport: .rowing, confidence: 0.9)
+            let segments = machine.finalize()
+            XCTAssertEqual(segments.map(\.sport), [.rowing])
+            XCTAssertEqual(segments.map(\.confidence), [0.9])
+        }
+    }
+
     private func schemaFixture(_ x: Double, size: Int = 1) -> TitanFeatureVector {
         TitanFeatureVector(features: Array(repeating: x, count: size), postureEg: (0, 0, 1),
                            hasGyro: size == 37, orientationMode: .wristStandard)

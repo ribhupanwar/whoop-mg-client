@@ -21,9 +21,39 @@ public struct DataRangeResponse: Equatable {
     public let currentReadUnix: Int?
     public let newestUnix: Int?
 
+    /// True when ring page cursors lie strictly within a non-empty circular buffer.
+    public var hasValidRingGeometry: Bool {
+        guard totalPages > 0 else { return false }
+        return writePage < totalPages
+            && trimPage < totalPages
+            && readPage < totalPages
+            && rawOldPage < totalPages
+    }
+
+    /// Validated pages behind, or nil when ring geometry is invalid.
+    public var validatedPagesBehind: Int? {
+        hasValidRingGeometry ? pagesBehind : nil
+    }
+
+    /// True only when ring geometry is valid and both pages-behind and used-records are zero.
+    public var hasZeroBacklog: Bool {
+        hasValidRingGeometry && pagesBehind == 0 && usedRecords == 0
+    }
+
+    /// True when ring geometry is valid and either wrapped pages or active-page records remain.
+    public var hasBacklog: Bool {
+        hasValidRingGeometry && (pagesBehind > 0 || usedRecords > 0)
+    }
+
+    /// True when the strap reported a plausible RTC clock anchor for newest record.
+    public var hasClockAnchor: Bool {
+        newestUnix != nil
+    }
+
     /// Number of pages between trim pointer and write pointer, accounting for ring buffer wrap.
+    /// Returns 0 instead of negative or out-of-range values when ring cursors are invalid.
     public var pagesBehind: Int {
-        guard totalPages > 0 else { return 0 }
+        guard totalPages > 0, writePage < totalPages, trimPage < totalPages else { return 0 }
         let w = Int(writePage)
         let t = Int(trimPage)
         if w >= t {
@@ -34,7 +64,40 @@ public struct DataRangeResponse: Equatable {
     }
 
     public var isEmpty: Bool {
-        newestUnix == nil || pagesBehind == 0
+        hasValidRingGeometry && (newestUnix == nil || (pagesBehind == 0 && usedRecords == 0))
+    }
+
+    /// True when the response carries the verified Gen5 revision-1 tag.
+    public var isValidRevision: Bool {
+        revision == 1
+    }
+
+    /// True for the `[1] + 64*0` failure/timeout payload documented in whoop-rs.
+    public var isAllZeroFailure: Bool {
+        revision == 1
+            && rawOldPage == 0
+            && readPage == 0
+            && writePage == 0
+            && trimPage == 0
+            && wrapCount == 0
+            && totalPages == 0
+            && usedRecords == 0
+            && freeRecords == 0
+            && oldestUnix == nil
+            && trimUnix == nil
+            && currentReadUnix == nil
+            && newestUnix == nil
+    }
+
+    /// Derived capacity formula verified 1,981/1,981 on MG wire captures.
+    public var expectedFreeRecords: Int {
+        guard totalPages > 0 else { return 0 }
+        return 15 * max(0, Int(totalPages) - pagesBehind)
+    }
+
+    /// True when `freeRecords` matches `15 * (totalPages - pagesBehind)`.
+    public var hasConsistentFreeRecords: Bool {
+        totalPages > 0 && Int(freeRecords) == expectedFreeRecords
     }
 
     private static func parseUnix(_ val: UInt32) -> Int? {

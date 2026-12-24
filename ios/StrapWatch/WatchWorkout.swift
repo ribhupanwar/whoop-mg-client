@@ -80,8 +80,30 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     var canResume: Bool { session != nil && !busy }
 
     private override init() {
-        self.stravaQueue = WatchStravaUploadQueue(files: files)
+        self.stravaQueue = WatchStravaUploadQueue(
+            files: files,
+            onUploadedReceipt: { receipt in
+                let legacy = receipt.canonicalID.hasPrefix("run-")
+                    ? String(receipt.canonicalID.dropFirst(4)).uppercased()
+                    : nil
+                WatchRunLink.shared.sendStravaReceipt(receipt, legacyRunID: legacy)
+            }
+        )
         super.init()
+        WatchRunLink.shared.onStravaReceiptReceived = { [weak self] receipt, legacy in
+            try? self?.stravaQueue.markExternallyUploaded(
+                canonicalID: receipt.canonicalID,
+                externalID: receipt.externalID,
+                activityID: receipt.activityID,
+                uploadID: receipt.uploadID,
+                source: receipt.source,
+                sport: receipt.sport,
+                startedAtUnix: receipt.startedAtUnix,
+                endedAtUnix: receipt.endedAtUnix,
+                distanceMeters: receipt.distanceMeters,
+                legacyRunID: legacy
+            )
+        }
         location.delegate = self
         location.activityType = .fitness
         location.desiredAccuracy = kCLLocationAccuracyBest

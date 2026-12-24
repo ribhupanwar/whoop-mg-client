@@ -204,6 +204,51 @@ final class RunningVO2IntegrationTests: XCTestCase {
 
     // MARK: - 30-Day Trend, Persistence & Healthspan Integration
 
+    func testEvidenceMustBeDistinctAndInsideTheRun() {
+        let start = 1_795_000_000
+        let run = makeSteadyRun(startUnix: start)
+        let hr = makeBandHR(startUnix: start, durationSeconds: 1500, bpm: 160)
+        func evaluate(_ run: GPSRunRecord, _ samples: [(unix: Int, bpm: Int)]) -> RunningVO2Observation? {
+            RunningVO2Evaluator.evaluate(run: run, bandHeartRates: samples, restingHR: 55,
+                                         maxHR: 190, nowUnix: start + 1600).observation
+        }
+        XCTAssertNil(evaluate(run, Array(repeating: hr[0], count: 1500)))
+        XCTAssertNil(evaluate(run, hr + makeBandHR(startUnix: start, durationSeconds: 500, bpm: 154)))
+        XCTAssertNil(evaluate(run, Array(hr.prefix(1124)) + [(start + 1500, 160)]))
+        XCTAssertEqual(evaluate(run, hr + hr)?.hrSampleCount, 1500)
+        func withRoute(_ fixes: [GPSRunPoint]) -> GPSRunRecord {
+            GPSRunRecord(id: run.id, startedAt: run.startedAt, endedAt: run.endedAt,
+                         movingSeconds: run.movingSeconds, distanceMeters: run.distanceMeters,
+                         splitSeconds: run.splitSeconds, route: fixes)
+        }
+        XCTAssertNil(evaluate(withRoute(makeSteadyRun(startUnix: start + 2000).route), hr))
+        let pair = makeSteadyRun(fixCount: 2).route
+        XCTAssertNil(evaluate(withRoute(Array(repeating: pair, count: 6).flatMap { $0 }), hr))
+        XCTAssertNil(evaluate(makeSteadyRun(wallClockSeconds: 1400), hr))
+        XCTAssertNil(RunningVO2Evaluator.evaluate(run: run, bandHeartRates: hr, restingHR: 55,
+                                                  maxHR: 190, nowUnix: start + 1499).observation)
+    }
+
+    func testPersistedEvidenceMustMatchTheRunAndCurrentMethod() throws {
+        let start = 1_795_000_000
+        let now = start + 1600
+        var run = makeSteadyRun(startUnix: start)
+        let samples = makeBandHR(startUnix: start, durationSeconds: 1500, bpm: 160)
+        let obs = try XCTUnwrap(RunningVO2Evaluator.evaluate(run: run, bandHeartRates: samples,
+            restingHR: 55, maxHR: 190, nowUnix: now).observation)
+        run.vo2Observation = obs
+        XCTAssertEqual(RunningVO2Evaluator.qualifiedObservations(from: [run, run], nowUnix: now), [obs])
+        var other = run
+        other.id = UUID()
+        XCTAssertTrue(RunningVO2Evaluator.qualifiedObservations(from: [other], nowUnix: now).isEmpty)
+        let data = try JSONEncoder().encode(obs)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json["method"] = "acsm_hrr_steady_run_v1"
+        run.vo2Observation = try JSONDecoder().decode(RunningVO2Observation.self,
+            from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(RunningVO2Evaluator.qualifiedObservations(from: [run], nowUnix: now).isEmpty)
+    }
+
     func testRunningVO2TrendRequiresThreeDistinctDaysIn30DayWindow() throws {
         let now = 1_795_500_000
         func makeObs(daysAgo: Int, value: Double) -> RunningVO2Observation {
@@ -243,6 +288,8 @@ final class RunningVO2IntegrationTests: XCTestCase {
         XCTAssertEqual(trend.value, 54.0, accuracy: 0.001)
         XCTAssertEqual(trend.qualifiedRuns, 3)
         XCTAssertEqual(trend.distinctDays, 3)
+        let contaminated = obs + [obs[0], makeObs(daysAgo: 0, value: 999)]
+        XCTAssertEqual(RunningVO2Evaluator.trend(from: contaminated, nowUnix: now), trend)
     }
 
     func testGPSRunHistoryPersistsElevationWatchHRAndVO2ObservationBackwardCompatibly() throws {
@@ -313,6 +360,16 @@ final class RunningVO2IntegrationTests: XCTestCase {
             calendar: calendar
         )
         XCTAssertEqual(days.last?.value(.vo2) ?? 0, 55.4, accuracy: 0.001)
+
+        let cache = MetricTimelineMemoizer()
+        func cached(_ runs: [RunningVO2Observation]) -> Double? {
+            cache.timeline(days: [], live: [], manual: [], caloriesByDay: [:], ending: dayDate,
+                           count: 7, sleepNeedHours: 8, maxHR: 190, runningVO2Observations: runs,
+                           calendar: calendar).last?.value(.vo2)
+        }
+        XCTAssertNil(cached([]))
+        XCTAssertEqual(cached([obs]), 55.4)
+        XCTAssertNil(cached([]))
 
         let insights = HealthspanInsights(days: days, leanMass: nil, runningVO2Observations: [obs], calendar: calendar)
         let vo2Reading = try XCTUnwrap(insights.fitness.first { $0.id == "VO₂ max estimate" })

@@ -310,10 +310,13 @@ enum ActivityDetect {
             }
 
             var sessionStrain: Double? = nil
-            let resting = restingHR ?? baselines[start] ?? 60.0
-            let maxHeart = maxHR ?? 190.0
-            if maxHeart > resting {
-                sessionStrain = WhoopDerivedStrain.score(run, restingHR: resting, maxHR: maxHeart)
+            var strainInputs: ActivitySession.StrainInputs?
+            // The detector's activity baseline is not a resting HR measurement.
+            // Match CaptureAnalysis's strain gate while retaining the session.
+            if let restingHR, let maxHR, maxHR > restingHR,
+               let score = WhoopDerivedStrain.score(run, restingHR: restingHR, maxHR: maxHR) {
+                sessionStrain = score
+                strainInputs = .init(version: 1, restingHR: restingHR, maximumHR: maxHR)
             }
 
             decision("Confirmed in retained samples before overlap and persistence checks")
@@ -327,7 +330,7 @@ enum ActivityDetect {
                     walkTicks: walkTicks,
                     runTicks: runTicks,
                     maxHR: run.map(\.heartRate).max(),
-                    strain: sessionStrain
+                    strain: sessionStrain, strainInputs: strainInputs
                 )
             )
         }

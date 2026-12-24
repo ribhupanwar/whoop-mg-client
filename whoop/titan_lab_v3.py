@@ -274,22 +274,33 @@ def evaluate_gym_set_with_gait_veto(
     *,
     locomotion_prob: float | None = None,
     p_walk_band: float | None = None,
+    gyro_grav_par_ratio: float | None = None,
     hard_gait_period_s: float = 1.15,
     borderline_period_s: float = 1.35,
     borderline_loco_prob: float = 0.40,
     borderline_p_walk_min: float | None = None,
+    borderline_gyro_grav_par_min: float | None = None,
+    is_cardio_upstream: bool = False,
 ) -> GaitVetoDecision:
     """Two-tier upstream gait veto applied to Stage E candidate gym sets.
 
     Does NOT raise Stage E's RMS energy floor.
+    - Upstream cardio protection (`is_cardio_upstream=True`): never apply the
+      gym gait veto to already-classified cyclic cardio (e.g. rowing, where
+      62.5% of DSADS windows meet `gyro_grav_par_ratio >= 0.50`).
     - Tier 1 (`period_s < 1.15 s`): biomechanical walking/gait cadence veto
       (verified 14/16 GeoTec TUG vetoed, 0/420 MM-Fit resistance sets vetoed).
     - Tier 2 (`1.15 <= period_s <= 1.35 s`): only consults upstream locomotion
       probability (`>= 0.40`) inside the narrow borderline cadence band (never
       applied to normal `> 1.35 s` resistance reps!). Optional
-      `borderline_p_walk_min` (e.g. `0.30`) further preserves fast dumbbell rows
-      while requiring prospective unseen confirmation.
+      `borderline_gyro_grav_par_min` (e.g. `0.50`, 3D rotation-invariant forearm
+      axial-twist ratio `sqrt(mean((g·ê_g)^2)) / sqrt(mean(||g||^2))`) separates
+      GeoTec TUG (`min 0.654` in `[1.12..1.38 s]`, MHEALTH walking `100% >= 0.50`)
+      from MM-Fit fast resistance (`max 0.447` for `period <= 1.35 s`, keeping
+      `420/420` without needing post-hoc `p_walk >= 0.30`).
     """
+    if is_cardio_upstream:
+        return GaitVetoDecision(False, "upstream_cardio_preserved", None, locomotion_prob, p_walk_band)
     if not diagnostics.get("is_periodic_set", False):
         return GaitVetoDecision(False, "not_periodic", None, locomotion_prob, p_walk_band)
     raw_p = diagnostics.get("period_s")
@@ -299,6 +310,46 @@ def evaluate_gym_set_with_gait_veto(
     if period_s < hard_gait_period_s:
         return GaitVetoDecision(False, "gait_cadence_veto", period_s, locomotion_prob, p_walk_band)
     if period_s <= borderline_period_s and locomotion_prob is not None and locomotion_prob >= borderline_loco_prob:
-        if borderline_p_walk_min is None or (p_walk_band is not None and p_walk_band >= borderline_p_walk_min):
+        p_walk_ok = (
+            borderline_p_walk_min is None
+            or (p_walk_band is not None and p_walk_band >= borderline_p_walk_min)
+        )
+        gpar_ok = (
+            borderline_gyro_grav_par_min is None
+            or (
+                gyro_grav_par_ratio is not None
+                and math.isfinite(gyro_grav_par_ratio)
+                and gyro_grav_par_ratio >= borderline_gyro_grav_par_min
+            )
+        )
+        if p_walk_ok and gpar_ok:
             return GaitVetoDecision(False, "borderline_ambulation_veto", period_s, locomotion_prob, p_walk_band)
     return GaitVetoDecision(True, "accepted_gym_set", period_s, locomotion_prob, p_walk_band)
+
+
+def evaluate_temporal_gym_gait_veto(
+    diagnostics: dict,
+    *,
+    trailing_locomotion_probs: Sequence[float],
+    gyro_grav_par_ratio: float | None = None,
+    borderline_loco_prob: float = 0.40,
+    borderline_gyro_grav_par_min: float | None = 0.50,
+    min_context_windows: int = 2,
+    is_cardio_upstream: bool = False,
+) -> GaitVetoDecision:
+    """Temporal multi-window gait veto requiring sustained locomotion context.
+
+    Averages finite trailing locomotion probabilities (requiring at least
+    `min_context_windows` windows) before firing the borderline veto so
+    single-window motion spikes do not suppress genuine resistance sets.
+    """
+    valid = [float(p) for p in trailing_locomotion_probs if math.isfinite(p)]
+    sustained = (sum(valid) / len(valid)) if len(valid) >= max(1, min_context_windows) else None
+    return evaluate_gym_set_with_gait_veto(
+        diagnostics,
+        locomotion_prob=sustained,
+        gyro_grav_par_ratio=gyro_grav_par_ratio,
+        borderline_loco_prob=borderline_loco_prob,
+        borderline_gyro_grav_par_min=borderline_gyro_grav_par_min,
+        is_cardio_upstream=is_cardio_upstream,
+    )

@@ -67,7 +67,7 @@ struct RunningVO2TrendSnapshot: Equatable {
 /// `Hrv.runningVO2Estimate` (ACSM metabolic equation + %HRR extrapolation)
 /// and `Hrv.runningVO2Trend` (30-day median across >= 3 distinct days).
 enum RunningVO2Evaluator {
-    static let methodID = "acsm_hrr_steady_run_v1"
+    static let methodID = "acsm_hrr_steady_run_v2"
 
     static let minDurationSeconds = 360
     static let minDistanceMeters = 1000.0
@@ -104,16 +104,22 @@ enum RunningVO2Evaluator {
         }
 
         let wallClockSeconds = run.endedAt.timeIntervalSince(run.startedAt)
-        guard wallClockSeconds > 0,
+        let start = run.startedAt.timeIntervalSince1970
+        let end = run.endedAt.timeIntervalSince1970
+        guard start > 0, end.rounded(.down) <= Double(nowUnix),
+              Int(exactly: end.rounded(.up)) != nil,
+              wallClockSeconds > 0, Double(run.movingSeconds) <= wallClockSeconds.rounded(.up),
               Double(run.movingSeconds) / wallClockSeconds >= minMovingFraction else {
             return RunningVO2Evaluation(observation: nil, rejectionReason: .nonSteadyPauses)
         }
 
         // GPS track quality gates.
-        let validFixes = run.route.filter {
-            $0.latitude.isFinite && $0.longitude.isFinite
-                && $0.unix.isFinite && $0.accuracyMeters.isFinite && $0.accuracyMeters > 0
-        }.sorted { $0.unix < $1.unix }
+        let fixes = run.route.filter {
+            (-90...90).contains($0.latitude) && (-180...180).contains($0.longitude)
+                && $0.unix >= start && $0.unix <= end
+                && $0.accuracyMeters.isFinite && $0.accuracyMeters > 0
+        }
+        let validFixes = consistentValues(fixes, by: \.unix).sorted { $0.unix < $1.unix }
 
         guard validFixes.count >= minGPSFixes else {
             return RunningVO2Evaluation(observation: nil, rejectionReason: .insufficientGPSFixes)
@@ -217,7 +223,7 @@ enum RunningVO2Evaluator {
         nowUnix: Int = Int(Date().timeIntervalSince1970),
         windowDays: Int = 30
     ) -> RunningVO2TrendSnapshot? {
-        let observations = runs.compactMap(\.vo2Observation)
+        let observations = qualifiedObservations(from: runs, nowUnix: nowUnix)
         return trend(from: observations, nowUnix: nowUnix, windowDays: windowDays)
     }
 
@@ -226,8 +232,9 @@ enum RunningVO2Evaluator {
         nowUnix: Int = Int(Date().timeIntervalSince1970),
         windowDays: Int = 30
     ) -> RunningVO2TrendSnapshot? {
+        guard nowUnix > 0, windowDays > 0, windowDays <= Int.max / 86_400 else { return nil }
         let cutoff = nowUnix - windowDays * 86_400
-        let inWindow = observations.filter { $0.unix >= cutoff && $0.unix <= nowUnix && $0.value.isFinite }
+        let inWindow = qualified(observations, nowUnix: nowUnix).filter { $0.unix >= cutoff }
         let pairs = inWindow.map { (unix: $0.unix, value: $0.value) }
         guard let value = Hrv.runningVO2Trend(pairs, nowUnix: nowUnix, windowDays: windowDays),
               let latestUnix = inWindow.map(\.unix).max() else {
@@ -240,6 +247,32 @@ enum RunningVO2Evaluator {
             distinctDays: distinctDays,
             latestUnix: latestUnix
         )
+    }
+
+    static func qualifiedObservations(from runs: [GPSRunRecord], nowUnix: Int) -> [RunningVO2Observation] {
+        let matching = runs.compactMap { run -> RunningVO2Observation? in
+            guard let obs = run.vo2Observation, obs.runID == run.id,
+                  obs.durationSeconds == run.movingSeconds, obs.distanceMeters == run.distanceMeters,
+                  Double(obs.unix) == run.endedAt.timeIntervalSince1970.rounded() else { return nil }
+            return obs
+        }
+        return qualified(matching, nowUnix: nowUnix)
+    }
+
+    private static func qualified(_ observations: [RunningVO2Observation], nowUnix: Int) -> [RunningVO2Observation] {
+        consistentValues(observations, by: \.runID).filter {
+            $0.method == methodID && $0.unix > 0 && $0.unix <= nowUnix && (20...85).contains($0.value)
+        }
+    }
+
+    // Replays contribute once. Contradictions have no deterministic winner.
+    private static func consistentValues<T: Equatable, Key: Hashable>(
+        _ items: [T], by key: KeyPath<T, Key>
+    ) -> [T] {
+        Dictionary(grouping: items, by: { $0[keyPath: key] }).values.compactMap { group in
+            guard let first = group.first, group.allSatisfy({ $0 == first }) else { return nil }
+            return first
+        }
     }
 
     // MARK: - Private helpers
@@ -255,11 +288,16 @@ enum RunningVO2Evaluator {
         run: GPSRunRecord,
         bandHeartRates: [(unix: Int, bpm: Int)]
     ) -> (resolved: ResolvedHR?, rejection: RunningVO2RejectionReason) {
-        let startUnix = Int(run.startedAt.timeIntervalSince1970.rounded(.down))
+        let startUnix = Int(run.startedAt.timeIntervalSince1970.rounded(.up))
         let endUnix = Int(run.endedAt.timeIntervalSince1970.rounded(.up))
-        let validBand = bandHeartRates
-            .filter { $0.unix >= startUnix && $0.unix <= endUnix && (40...230).contains($0.bpm) }
-            .sorted { $0.unix < $1.unix }
+        var seconds: [Int: Int] = [:]
+        for (unix, bpm) in bandHeartRates where unix >= startUnix && unix < endUnix && (40...230).contains(bpm) {
+            // Zero marks disputed seconds permanently, even on a third replay.
+            seconds[unix] = seconds[unix].map { $0 == bpm ? bpm : 0 } ?? bpm
+        }
+        let validBand = seconds.compactMap { unix, bpm -> (unix: Int, bpm: Int)? in
+            bpm == 0 ? nil : (unix, bpm)
+        }
 
         if !validBand.isEmpty {
             let coverage = min(1.0, Double(validBand.count) / Double(run.movingSeconds))
@@ -290,7 +328,7 @@ enum RunningVO2Evaluator {
            meanHR.isFinite, (40...230).contains(meanHR),
            let count = watch.heartRateSampleCount,
            let coverageSeconds = watch.heartRateCoverageSeconds,
-           coverageSeconds.isFinite {
+           coverageSeconds.isFinite, coverageSeconds <= run.endedAt.timeIntervalSince(run.startedAt).rounded(.up) {
             let coverage = min(1.0, max(0, coverageSeconds) / Double(run.movingSeconds))
             if count >= minWatchHRSamples && coverage >= minHRCoverageFraction {
                 return (

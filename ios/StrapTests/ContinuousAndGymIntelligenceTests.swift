@@ -1074,4 +1074,236 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: nil, ledger: 320), 320)
         XCTAssertEqual(DailyStepLedger.bestRecordedMinimum(archive: 500, ledger: nil), 500)
     }
+
+    func testV8UnavailableMotionDoesNotBecomeAHoldOrEmbedding() {
+        typealias Gym = GymExerciseIntelligence
+        let zeros = [Double](repeating: 0, count: 12)
+        let ones = [Double](repeating: 1, count: 12)
+        let invalid: [([Double], [Double], [Double], Double)] = [
+            ([], [], [], 50),
+            (zeros, Array(zeros.dropLast()), ones, 50),
+            (zeros, zeros, ones, 0),
+            (zeros, zeros, ones, .infinity),
+            (Array(zeros.dropLast()) + [.nan], zeros, ones, 50),
+            (zeros, zeros, zeros, 50),
+        ]
+        for (ax, ay, az, hz) in invalid {
+            let f = Gym.extractStationaryHandFeatures(ax: ax, ay: ay, az: az, sampleRateHz: hz,
+                                                       hrBPM: 108, restingHRBPM: 62)
+            XCTAssertEqual(Gym.classifyStationaryVsRest(f), .unavailable)
+            XCTAssertFalse(f.hasUsableMotion)
+            XCTAssertTrue(f.asVector.isEmpty)
+            XCTAssertTrue(Gym.embedBiomechHybrid79D(ax: ax, ay: ay, az: az, sampleRateHz: hz).isEmpty)
+            XCTAssertEqual(Gym.countLowAmplitudeReps(ax: ax, ay: ay, az: az, sampleRateHz: hz), 0)
+        }
+        let rest = synthGymWave(seconds: 8.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.002, ayAmp: 0.002, azAmp: 0.002, gyroAmpDPS: 0.5)
+        let badGyro = [Double](repeating: .nan, count: rest.ax.count)
+        let f = Gym.extractStationaryHandFeatures(ax: rest.ax, ay: rest.ay, az: rest.az,
+                                                   gxDPS: badGyro, gyDPS: rest.gy, gzDPS: rest.gz,
+                                                   hrBPM: .infinity, restingHRBPM: 62)
+        XCTAssertTrue(f.hasUsableMotion)
+        XCTAssertFalse(f.hasGyro)
+        XCTAssertNil(f.hrDeltaBPM)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(f), .stationaryRest)
+        XCTAssertEqual(Gym.embedBiomechHybrid79D(ax: rest.ax, ay: rest.ay, az: rest.az,
+                                                 gxDPS: badGyro, gyDPS: rest.gy, gzDPS: rest.gz),
+                       Gym.embedBiomechHybrid79D(ax: rest.ax, ay: rest.ay, az: rest.az))
+    }
+
+    func testV8HierarchyAbstainsOnIncompleteModelAndCrossFamilyTie() {
+        typealias Gym = GymExerciseIntelligence
+        func score(_ centroids: [String: [[Double]]], _ families: [String: String])
+            -> (family: String?, label: String?, familySim: Double, exactSim: Double) {
+            Gym.scoreBiomechHierarchical(feats: [1], mu: [0], sd: [1], fw: [1], wg: [0],
+                                         centroids: centroids, familyByLabel: families)
+        }
+        let invalid: [([String: [[Double]]], [String: String])] = [
+            (["triband": [[1]]], [:]),
+            (["row": []], ["row": "horizontal_pull"]),
+            (["row": [[1, 0]]], ["row": "horizontal_pull"]),
+            (["row": [[.nan]]], ["row": "horizontal_pull"]),
+            (["row": [[1]]], ["row": "unknown"]),
+        ]
+        for (centroids, families) in invalid {
+            let result = score(centroids, families)
+            XCTAssertNil(result.family)
+            XCTAssertNil(result.label)
+        }
+        let badShape = Gym.scoreBiomechHierarchical(feats: [1], mu: [0], sd: [], fw: [1], wg: [0],
+                                                     centroids: ["row": [[1]]], familyByLabel: ["row": "horizontal_pull"])
+        XCTAssertNil(badShape.family)
+        XCTAssertNil(badShape.label)
+        let families = ["row": "horizontal_pull", "press": "horizontal_push"]
+        for centroids in [["row": [[1.0]], "press": [[1.0]]], ["press": [[1.0]], "row": [[1.0]]]] {
+            let result = score(centroids, families)
+            XCTAssertNil(result.family)
+            XCTAssertNil(result.label)
+        }
+        let valid = score(["row": [[1]], "press": [[0.5]]], families)
+        XCTAssertEqual(valid.family, "horizontal_pull")
+        XCTAssertEqual(valid.label, "row")
+    }
+
+    func testV8StationaryHandLowAmpRepsAndBiomechHierarchy() {
+        typealias Gym = GymExerciseIntelligence
+
+        let rest = synthGymWave(seconds: 8.0, hz: 50.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.002, ayAmp: 0.002, azAmp: 0.002, gyroAmpDPS: 0.5)
+        let fRest = Gym.extractStationaryHandFeatures(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(fRest), .stationaryRest)
+        XCTAssertEqual(Gym.countLowAmplitudeReps(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, sampleRateHz: 50.0), 0)
+
+        let fIso = Gym.extractStationaryHandFeatures(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, sampleRateHz: 50.0, hrBPM: 108.0, restingHRBPM: 62.0)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(fIso), .isometricStaticHold)
+
+        let low = synthGymWave(seconds: 12.0, hz: 50.0, repHz: 0.5, gxDC: 0.0, gyDC: 0.98, gzDC: 0.10, axAmp: 0.0, ayAmp: 0.056, azAmp: 0.0, gyroAmpDPS: 6.0)
+        let fLow = Gym.extractStationaryHandFeatures(ax: low.ax, ay: low.ay, az: low.az, gxDPS: low.gx, gyDPS: low.gy, gzDPS: low.gz, sampleRateHz: 50.0)
+        XCTAssertGreaterThanOrEqual(fLow.dynRMSG, 0.025)
+        XCTAssertLessThan(fLow.dynRMSG, 0.06)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(fLow), .lowAmpPeriodic)
+        let lowReps = Gym.countLowAmplitudeReps(ax: low.ax, ay: low.ay, az: low.az, gxDPS: low.gx, gyDPS: low.gy, gzDPS: low.gz, sampleRateHz: 50.0)
+        XCTAssertTrue((4...7).contains(lowReps), "Expected 4...7 low-amp reps, got \(lowReps)")
+
+        let dyn = synthGymWave(seconds: 10.0, hz: 50.0, repHz: 1.0, gxDC: 0.0, gyDC: 0.9, gzDC: 0.2, axAmp: 0.3, ayAmp: 0.5, azAmp: 0.3, gyroAmpDPS: 90.0)
+        XCTAssertEqual(Gym.classifyStationaryVsRest(Gym.extractStationaryHandFeatures(ax: dyn.ax, ay: dyn.ay, az: dyn.az, gxDPS: dyn.gx, gyDPS: dyn.gy, gzDPS: dyn.gz, sampleRateHz: 50.0)), .dynamicExercise)
+        XCTAssertEqual(Gym.countLowAmplitudeReps(ax: dyn.ax, ay: dyn.ay, az: dyn.az, gxDPS: dyn.gx, gyDPS: dyn.gy, gzDPS: dyn.gz, sampleRateHz: 50.0), 0)
+
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .benchPress), .horizontalPush)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .chestPress), .horizontalPush)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .shoulderPress), .verticalPush)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .bicepCurl), .elbowFlexionExtension)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .dumbbellRow), .horizontalPull)
+        XCTAssertEqual(Gym.biomechanicalFamily(for: .pullUp), .verticalPull)
+
+        let e79 = Gym.embedBiomechHybrid79D(ax: low.ax, ay: low.ay, az: low.az, gxDPS: low.gx, gyDPS: low.gy, gzDPS: low.gz, sampleRateHz: 50.0)
+        XCTAssertEqual(e79.count, 79)
+
+        let scored = Gym.scoreBiomechHierarchical(
+            feats: [1.0, 0.0, 0.0, 0.0],
+            mu: [0.0, 0.0, 0.0, 0.0],
+            sd: [1.0, 1.0, 1.0, 1.0],
+            fw: [1.0, 1.0, 1.0, 1.0],
+            wg: [0.0, 0.0, 0.0, 0.0],
+            centroids: ["bench_press": [[1.0, 0.0, 0.0, 0.0]], "chest_press": [[1.0, 0.0, 0.0, 0.0]]],
+            familyByLabel: ["bench_press": "horizontal_push", "chest_press": "horizontal_push"],
+            famMinSim: 0.5,
+            exactMinMargin: 0.05
+        )
+        XCTAssertEqual(scored.family, "horizontal_push")
+        XCTAssertNil(scored.label)
+        XCTAssertEqual(scored.familySim, 1.0, accuracy: 1e-6)
+    }
+
+    func testV9InvalidModelRejectsWithoutScoringOrLabels() throws {
+        typealias Gym = GymExerciseIntelligence
+        let model = try XCTUnwrap(Gym.defaultV9SubspaceOODModel)
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(model)) as? [String: Any])
+        let wave = synthGymWave(seconds: 4, hz: 25, repHz: 0.45, gxDC: 0.15, gyDC: 0.90, gzDC: 0.25,
+                                axAmp: 0.05, ayAmp: 0.55, azAmp: 0.05, gyroAmpDPS: 22)
+        func score(_ m: Gym.SubspaceOODModel) -> Gym.SubspaceOODDecision {
+            Gym.scoreSubspaceOODGate(ax: wave.ax, ay: wave.ay, az: wave.az,
+                                      gxDPS: wave.gx, gyDPS: wave.gy, gzDPS: wave.gz, model: m, sampleRateHz: 25)
+        }
+        let invalid: [String: Any] = [
+            "family_by_label": [String: String](),
+            "fisher_sd": [Double](),
+            "pca_proj": [[Double]()],
+            "diag_cls_stats": [String: Any](),
+            "gate_weights": [Double](),
+            "fisher_centroids": ["bad": [[Double]]()],
+            "gate_threshold": "NaN",
+        ]
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "Infinity", negativeInfinity: "-Infinity", nan: "NaN")
+        for (field, value) in invalid {
+            var json = original
+            json[field] = value
+            let decoded = try decoder.decode(Gym.SubspaceOODModel.self, from: JSONSerialization.data(withJSONObject: json))
+            let result = score(decoded)
+            XCTAssertFalse(result.accepted, field)
+            XCTAssertEqual(result.rejectedReason, "invalid_model", field)
+            XCTAssertNil(result.topExercise, field)
+            XCTAssertNil(result.topFamily, field)
+            XCTAssertNil(result.hierarchicalExercise, field)
+        }
+        let valid = score(model)
+        XCTAssertTrue(valid.oodProb.isFinite)
+        XCTAssertEqual(valid.rejectedReason, "subspace_ood")
+        let zero = [Double](repeating: 0, count: 100)
+        let missing = Gym.scoreSubspaceOODGate(ax: zero, ay: zero, az: zero, model: model, sampleRateHz: 25)
+        XCTAssertFalse(missing.accepted)
+        XCTAssertEqual(missing.rejectedReason, "unavailable_motion")
+
+        var tie = original
+        let center = try XCTUnwrap(model.fisherCentroids["pushups"]?.first)
+        tie["fisher_centroids"] = ["pushups": [center], "dumbbell_rows": [center]]
+        tie["gate_weights"] = [Double](repeating: 0, count: 11)
+        tie["gate_bias"] = 30.0
+        let tied = score(try decoder.decode(Gym.SubspaceOODModel.self, from: JSONSerialization.data(withJSONObject: tie)))
+        XCTAssertTrue(tied.accepted)
+        XCTAssertNil(tied.topExercise)
+        XCTAssertNil(tied.topFamily)
+        XCTAssertNil(tied.hierarchicalExercise)
+    }
+
+    func testV9ShadowDiscardsMalformedAccelRecords() {
+        typealias Detector = ContinuousActivityIntelligence
+        let axis = [Double](repeating: 1, count: 25)
+        let rows = (1000..<1004).map { sample($0) }
+        var raw: [Int: Detector.RawIMUSecondWindow] = [:]
+        for i in 1000..<1004 {
+            raw[i] = Detector.RawIMUSecondWindow(
+                unix: i, ax: axis, ay: i == 1001 ? Array(axis.dropLast()) : axis, az: axis,
+                gxDPS: nil, gyDPS: nil, gzDPS: nil, accelRailSamples: 0, gyroRailSamples: 0
+            )
+        }
+        let result = Detector.evaluateShadowGymOOD(spanSamples: rows, rawIMUByUnix: raw)
+        XCTAssertEqual(result.acceptedWindows, 0)
+        XCTAssertEqual(result.rejectedWindows, 0)
+        XCTAssertEqual(result.setCount, 0)
+        XCTAssertEqual(result.repCount, 0)
+    }
+
+    func testV9SubspaceOODGateAndShadowContinuousIntegration() throws {
+        typealias Gym = GymExerciseIntelligence
+        let model = try XCTUnwrap(Gym.defaultV9SubspaceOODModel)
+        XCTAssertEqual(model.pcaProj.count, 20)
+        XCTAssertEqual(model.fisherMu.count, 79)
+
+        let rest = synthGymWave(seconds: 4.0, hz: 25.0, repHz: 0.4, gxDC: 0.0, gyDC: 0.0, gzDC: 1.0, axAmp: 0.002, ayAmp: 0.002, azAmp: 0.002, gyroAmpDPS: 0.5)
+        let decRest = Gym.scoreSubspaceOODGate(ax: rest.ax, ay: rest.ay, az: rest.az, gxDPS: rest.gx, gyDPS: rest.gy, gzDPS: rest.gz, model: model, sampleRateHz: 25.0)
+        XCTAssertFalse(decRest.accepted)
+        XCTAssertEqual(decRest.rejectedReason, "low_motion")
+
+        let oodN = 100
+        let oodAx = (0..<oodN).map { i in 0.45 * sin(2.0 * .pi * 2.4 * (Double(i) / 25.0)) + 0.35 * ((i % 3 == 0) ? 1.0 : -1.0) }
+        let oodAy = (0..<oodN).map { i in -0.2 + 0.55 * cos(2.0 * .pi * 2.2 * (Double(i) / 25.0)) }
+        let oodAz = (0..<oodN).map { i in 0.8 + 0.40 * sin(2.0 * .pi * 2.7 * (Double(i) / 25.0)) }
+        let oodGx = (0..<oodN).map { i in 140.0 * sin(2.0 * .pi * 2.6 * (Double(i) / 25.0)) }
+        let oodGy = (0..<oodN).map { i in 110.0 * cos(2.0 * .pi * 2.4 * (Double(i) / 25.0)) }
+        let oodGz = (0..<oodN).map { i in 95.0 * sin(2.0 * .pi * 2.9 * (Double(i) / 25.0)) }
+        let decOOD = Gym.scoreSubspaceOODGate(ax: oodAx, ay: oodAy, az: oodAz, gxDPS: oodGx, gyDPS: oodGy, gzDPS: oodGz, model: model, sampleRateHz: 25.0)
+        XCTAssertFalse(decOOD.accepted)
+        XCTAssertEqual(decOOD.rejectedReason, "subspace_ood")
+        XCTAssertGreaterThan(decOOD.dffs, 0.0)
+
+        // Legacy ContinuousSession JSON without V9 shadow fields still decodes cleanly.
+        let legacyJSON = """
+        {
+          "startUnix": 1770000000,
+          "endUnix": 1770000300,
+          "sport": "strength_training",
+          "confidence": 0.88,
+          "provenance": "r21_primary_100hz",
+          "meanHRBPM": 120.0,
+          "meanDynAccelG": 0.16,
+          "pausedSeconds": 0,
+          "orientationChanges": 4
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(ContinuousActivityIntelligence.ContinuousSession.self, from: legacyJSON)
+        XCTAssertEqual(decoded.shadowGymOODAcceptedWindows, 0)
+        XCTAssertEqual(decoded.shadowGymOODRejectedWindows, 0)
+        XCTAssertEqual(decoded.shadowGymSetCount, 0)
+        XCTAssertEqual(decoded.shadowGymRepCount, 0)
+    }
 }

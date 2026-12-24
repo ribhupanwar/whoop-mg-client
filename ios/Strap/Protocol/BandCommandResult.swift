@@ -30,6 +30,7 @@ struct BandCommandResult: Equatable, Codable {
         case 0x45: return "DISABLE_ALARM"
         case 0x51: return "START_RAW_DATA"
         case 0x52: return "STOP_RAW_DATA"
+        case 0x54: return "GET_BODY_LOCATION_AND_STATUS"
         case 0x6A: return "SET_IMU_STREAM"
         case 0x91: return "CLIENT_HELLO"
         case 0x93: return "GET_CLOCK_GEN5"
@@ -120,6 +121,61 @@ struct Gen5HelloInfo: Equatable {
     let hrBroadcast: Bool
     let wristOn: Bool
     let errorByte: Int8
+    let lockFlags: UInt8?
+    let certCounterSeconds: UInt32?
+
+    init(
+        helloRevision: UInt8,
+        batteryPercent: Double?,
+        isCharging: Bool,
+        tsSeconds: UInt32,
+        tsSubseconds: UInt32,
+        serial: String,
+        hardwareFamily: UInt32,
+        pcbaRevision: UInt32,
+        opticalDiscriminator: UInt32,
+        firmwareMajor: UInt8,
+        firmwareMinor: UInt8,
+        firmwareBuild: UInt8,
+        firmwareUnreleased: UInt32,
+        sigprocMajor: UInt8,
+        sigprocMinor: UInt8,
+        sigprocPatch: UInt8,
+        hrBroadcast: Bool,
+        wristOn: Bool,
+        errorByte: Int8,
+        lockFlags: UInt8? = nil,
+        certCounterSeconds: UInt32? = nil
+    ) {
+        self.helloRevision = helloRevision
+        self.batteryPercent = batteryPercent
+        self.isCharging = isCharging
+        self.tsSeconds = tsSeconds
+        self.tsSubseconds = tsSubseconds
+        self.serial = serial
+        self.hardwareFamily = hardwareFamily
+        self.pcbaRevision = pcbaRevision
+        self.opticalDiscriminator = opticalDiscriminator
+        self.firmwareMajor = firmwareMajor
+        self.firmwareMinor = firmwareMinor
+        self.firmwareBuild = firmwareBuild
+        self.firmwareUnreleased = firmwareUnreleased
+        self.sigprocMajor = sigprocMajor
+        self.sigprocMinor = sigprocMinor
+        self.sigprocPatch = sigprocPatch
+        self.hrBroadcast = hrBroadcast
+        self.wristOn = wristOn
+        self.errorByte = errorByte
+        self.lockFlags = lockFlags
+        self.certCounterSeconds = certCounterSeconds
+    }
+
+    /// Returns revision-3 lock status when initialized, or `nil` for revision 1
+    /// or when bit `0x80` reports uninitialized/timed-out lock state.
+    var isDataLocked: Bool? {
+        guard helloRevision == 3, let lockFlags, (lockFlags & 0x80) == 0 else { return nil }
+        return (lockFlags & 0x40) != 0
+    }
 
     var firmwareVersion: String {
         "\(firmwareMajor).\(firmwareMinor).\(firmwareBuild).\(firmwareUnreleased)"
@@ -150,7 +206,8 @@ struct Gen5HelloInfo: Equatable {
 
     /// Decode from the response body starting right after the 5-byte command-response header.
     static func decode(body: [UInt8]) -> Gen5HelloInfo? {
-        guard body.count >= semanticBodyLength, body[0] == 1 else { return nil }
+        guard body.count >= semanticBodyLength, body[0] == 1 || body[0] == 3 else { return nil }
+        if body[0] == 3, body.count < 111 { return nil }
         func u32(_ off: Int) -> UInt32 {
             UInt32(body[off])
                 | (UInt32(body[off + 1]) << 8)
@@ -192,11 +249,53 @@ struct Gen5HelloInfo: Equatable {
             sigprocPatch: body[100],
             hrBroadcast: body[101] != 0,
             wristOn: body[102] == 1,
-            errorByte: Int8(bitPattern: body[103])
+            errorByte: Int8(bitPattern: body[103]),
+            lockFlags: body[0] == 3 ? body[103] : nil,
+            certCounterSeconds: body[0] == 3 ? u32(107) : nil
         )
     }
 }
 
+
+/// Decoded Gen5 `GET_BODY_LOCATION_AND_STATUS` (`0x54`) reply body.
+/// Matches Python `decode_command_response`: preserves `locationRaw` while
+/// gating `onBody` to revision 1 and boolean byte values (`0` or `1`).
+struct Gen5BodyLocationResponse: Equatable {
+    let revision: UInt8
+    let locationRaw: UInt8
+
+    var isRevisionSupported: Bool { revision == 1 }
+    var onBody: Bool? {
+        guard revision == 1, locationRaw == 0 || locationRaw == 1 else { return nil }
+        return locationRaw == 1
+    }
+
+    static func decode(body: [UInt8]) -> Gen5BodyLocationResponse? {
+        guard body.count >= 4 else { return nil }
+        return Gen5BodyLocationResponse(revision: body[0], locationRaw: body[3])
+    }
+}
+
+/// Decoded Gen5 `GET_BATTERY_PACK_INFO` (`0x97`) reply body (`>= 28` bytes).
+/// `chargeRaw` at `body[24..<26]` matches `whoop-rs@5cd06bc2` and `eid=109`
+/// field width; pending a live `0x97` wire capture for final unit confirmation.
+struct Gen5BatteryPackInfoResponse: Equatable {
+    let attached: Bool
+    let chargeRaw: UInt16
+    let packTypeRaw: UInt8
+    let statusRaw: UInt8
+
+    static func decode(body: [UInt8]) -> Gen5BatteryPackInfoResponse? {
+        guard body.count >= 28 else { return nil }
+        let charge = UInt16(body[24]) | (UInt16(body[25]) << 8)
+        return Gen5BatteryPackInfoResponse(
+            attached: body[1] == 1,
+            chargeRaw: charge,
+            packTypeRaw: body[26],
+            statusRaw: body[27]
+        )
+    }
+}
 
 /// Offline WHOOP 5.81.0 reflection candidate: PacketType table 0x109509378
 /// maps realtime steps to 0x29, metadata events to 0x31 (Phase 5 report).

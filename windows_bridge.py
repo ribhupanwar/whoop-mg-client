@@ -63,6 +63,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Opt-in read-only R22/R26 named feature queries; no raw collection or history drain",
     )
     parser.add_argument(
+        "--hello-first",
+        action="store_true",
+        help="Diagnostic only: defer DIS until a positive HELLO ACK (requires --r22-readback-only)",
+    )
+    parser.add_argument(
         "--probe-modes",
         action="store_true",
         help="Send read-only GET_CLOCK (0x0B) & GET_DATA_RANGE (0x22) control queries",
@@ -77,6 +82,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.r22_readback_only and (args.hello_only or args.probe_modes or args.history_peek_seconds != 0):
         parser.error("--r22-readback-only cannot be combined with other probe modes")
+    if args.hello_first and not args.r22_readback_only:
+        parser.error("--hello-first requires --r22-readback-only")
     return args
 
 
@@ -96,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                 hello_only=args.hello_only,
                 probe_modes=args.probe_modes,
                 r22_readback_only=args.r22_readback_only,
+                hello_first=args.hello_first,
                 history_peek_seconds=args.history_peek_seconds,
                 verbose=args.verbose,
             )

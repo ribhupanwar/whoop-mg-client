@@ -253,6 +253,15 @@ struct ActivitySession: Codable, Equatable, Identifiable {
     var confidence: Double? = nil
     var correctionID: String? = nil
 
+    // Optional for backward decoding. The observed session peak (maxHR)
+    // and configured maximum used for estimating strain are different.
+    struct StrainInputs: Codable, Equatable {
+        let version: Int
+        let restingHR: Double
+        let maximumHR: Double
+    }
+    var strainInputs: StrainInputs? = nil
+
     var id: Int { startUnix }
     var durationS: Int { endUnix - startUnix + 1 }
     var minutes: Double { Double(durationS) / 60.0 }
@@ -450,6 +459,28 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var oxygenCandidateRecipe: String? = nil
     var zoneCoverageStartUnix: Int? = nil
     var zoneCoverageEndUnix: Int? = nil
+    /// Evidence-backed step-sensor coverage seconds (actual valid on-wrist
+    /// non-conflicting counter seconds, largest internal gap, and provenance).
+    /// Optional on legacy persisted snapshots (`nil` = unmeasured -> `.unknown`).
+    var stepValidSeconds: Int? = nil
+    var stepMaxGapSeconds: Int? = nil
+    var stepCoverageSource: String? = nil
+
+    /// Classifies step completeness strictly from dense counter observations and
+    /// internal gaps — never from awake HR endpoint timestamps.
+    var stepCoverageClassification: AppleHealthStepHistory.DayStepCoverage {
+        guard steps != nil, let valid = stepValidSeconds, let maxGap = stepMaxGapSeconds,
+              valid >= 0, maxGap >= 0 else {
+            return .unknown
+        }
+        if valid >= 14 * 3600 && maxGap <= 2 * 3600 {
+            return .complete
+        }
+        if valid < 6 * 3600 {
+            return .partial
+        }
+        return .unknown
+    }
 
     var id: String { dateKey }
 

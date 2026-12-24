@@ -624,8 +624,12 @@ enum DailyAnalysis {
             }.map(\.unix)).count
             let deepEpochs = longest?.staging.segments.filter { $0.stage == .deep }
                 .compactMap { $0.endUnix > $0.startUnix ? ($0.startUnix...($0.endUnix - 1)) : nil } ?? []
+            let lateBounds: Range<Int>? = longest.flatMap {
+                $0.isComplete && $0.endUnix > $0.startUnix ? ($0.startUnix..<$0.endUnix) : nil
+            }
             let primary = validSeconds >= 300
-                ? Hrv.windowedSleepHRV(primaryRows, deepEpochs: deepEpochs, windowSeconds: 300) : nil
+                ? Hrv.windowedSleepHRV(primaryRows, deepEpochs: deepEpochs, windowSeconds: 300,
+                                       lateWeightingBounds: lateBounds) : nil
             let resting = validSeconds >= 300 ? Hrv.restingHeartRate(primaryRows, windowS: 300) : nil
             let primaryRMSSD: Double? = {
                 guard let primary, let rmssd = primary.result.rmssdMS,
@@ -679,7 +683,8 @@ enum DailyAnalysis {
             if let maxHR, let strainResting, maxHR > strainResting {
                 strain = WhoopDerivedStrain.score(awakeDaySamples, restingHR: strainResting, maxHR: maxHR)
             }
-            let steps = StepCounter.total(daySamples)
+            let stepSummary = StepCounter.summarize(daySamples)
+            let steps = stepSummary.steps
             result.append(
                 DayMetrics(
                     dateKey: key,
@@ -707,7 +712,10 @@ enum DailyAnalysis {
                     oxygenCandidatePct: oxygenCandidate,
                     oxygenCandidateRecipe: oxygenCandidate.map { _ in OxygenHighSignalEvidence.recipe },
                     zoneCoverageStartUnix: zoneSeconds == nil ? nil : zoneSamples.first?.unix,
-                    zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 }
+                    zoneCoverageEndUnix: zoneSeconds == nil ? nil : zoneSamples.last.map { $0.unix + 1 },
+                    stepValidSeconds: steps == nil ? nil : stepSummary.validSeconds,
+                    stepMaxGapSeconds: steps == nil ? nil : stepSummary.maxGapSeconds,
+                    stepCoverageSource: steps == nil ? nil : stepSummary.source
                 )
             )
             mark("daily metrics; saving checkpoint")
@@ -903,7 +911,16 @@ enum DailyAnalysis {
                     : (useFreshZones ? fresh.zoneCoverageStartUnix : previous.zoneCoverageStartUnix),
                 zoneCoverageEndUnix: canonicalStrainIsAuthoritative
                     ? (fresh.zoneCoverageEndUnix ?? previous.zoneCoverageEndUnix)
-                    : (useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix)
+                    : (useFreshZones ? fresh.zoneCoverageEndUnix : previous.zoneCoverageEndUnix),
+                stepValidSeconds: (fresh.stepValidSeconds ?? -1) >= (previous.stepValidSeconds ?? -1)
+                    ? (fresh.stepValidSeconds ?? previous.stepValidSeconds)
+                    : previous.stepValidSeconds,
+                stepMaxGapSeconds: (fresh.stepValidSeconds ?? -1) >= (previous.stepValidSeconds ?? -1)
+                    ? (fresh.stepMaxGapSeconds ?? previous.stepMaxGapSeconds)
+                    : previous.stepMaxGapSeconds,
+                stepCoverageSource: (fresh.stepValidSeconds ?? -1) >= (previous.stepValidSeconds ?? -1)
+                    ? (fresh.stepCoverageSource ?? previous.stepCoverageSource)
+                    : previous.stepCoverageSource
             )
         merged.sleepPerformancePct = useFreshSleepPerformance ? fresh.sleepPerformancePct : previous.sleepPerformancePct
         return merged
@@ -1198,7 +1215,9 @@ enum DailyAnalysis {
     }
 
     private struct CanonicalStrainCheckpointContext: Codable {
-        var recipe: Int = 1
+        var recipe: Int = 2
+        // Both the partial-day fallback and downward authority depend on it.
+        let previousStrain: Double?
         let dateKey: String
         let restingHR: Double
         let maxHR: Double
@@ -1358,6 +1377,7 @@ enum DailyAnalysis {
                 .filter { $0.startUnix <= dayEnd && $0.endUnix >= dayStart }
                 .map { NightSpan(startUnix: $0.startUnix, endUnix: $0.endUnix + 1) }
             let context = CanonicalStrainCheckpointContext(
+                previousStrain: previous.strain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil },
                 dateKey: fresh.dateKey,
                 restingHR: rhr,
                 maxHR: maxHR,

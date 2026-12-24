@@ -1,4 +1,5 @@
 import math
+from statistics import median
 import time
 import unittest
 
@@ -51,18 +52,32 @@ class OpenStrapIncrementalAnalyticsTests(unittest.TestCase):
             t += v / 1000.0
         freqs = [0.15 + i * (0.35 / 140.0) for i in range(141)]
 
-        t0 = time.perf_counter()
+        # Warm both paths with the same fixture used for the parity assertion.
         exact = _exact_lomb_scargle(times, values, freqs)
-        dt_exact = time.perf_counter() - t0
-
-        t1 = time.perf_counter()
         fast = lomb_scargle_recurrence(times, values, freqs)
-        dt_fast = time.perf_counter() - t1
-
         self.assertEqual(len(fast), len(exact))
         max_err = max(abs(a[1] - b[1]) for a, b in zip(exact, fast))
         self.assertLess(max_err, 1e-11)
-        self.assertGreater(dt_exact, dt_fast)
+
+        def elapsed_ns(compute):
+            start = time.perf_counter_ns()
+            _ = compute(times, values, freqs)
+            return time.perf_counter_ns() - start
+
+        # Compare adjacent trials with each path first equally often.
+        paired_advantages_ns = []
+        for pair_index in range(8):
+            if pair_index % 2:
+                recurrence_ns = elapsed_ns(lomb_scargle_recurrence)
+                exact_ns = elapsed_ns(_exact_lomb_scargle)
+            else:
+                exact_ns = elapsed_ns(_exact_lomb_scargle)
+                recurrence_ns = elapsed_ns(lomb_scargle_recurrence)
+            paired_advantages_ns.append(exact_ns - recurrence_ns)
+        self.assertGreater(
+            median(paired_advantages_ns), 0,
+            f"Recurrence must be faster (exact − recurrence per pair, ns: {paired_advantages_ns})",
+        )
 
     def test_running_moments_and_incremental_hrv_monoid(self):
         beats = [860.0 + (i % 5) * 15.0 for i in range(200)]
