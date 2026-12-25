@@ -1574,6 +1574,65 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         ])
     }
 
+    func testGymOverflowNULSafeIdentityLegacyPrefixAndAtomicRewrite() throws {
+        typealias Gym = GymExerciseIntelligence
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("gym-overflow-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: url)
+        func set(_ session: String, _ id: String, _ start: Double, _ reps: Int, _ revision: Int = 1) -> Gym.ExerciseSetSegment {
+            .init(startUnix: start, endUnix: start + 12, exercise: .benchPress,
+                  repCount: reps, confidence: 0.9, source: "r21_primary_100hz",
+                  setID: id, sessionID: session, revision: revision, provenance: "r21_primary_100hz")
+        }
+        let primary = set("primary", "first", 1000.0, 3)
+        let a = set("a", "b\u{0}c", 1000.1, 4)
+        let b = set("a\u{0}b", "c", 1000.2, 5)
+        let c = set("a:b", "c", 1000.3, 6)
+        let d = set("a", "b:c", 1000.4, 7)
+        let keys = [a, b, c, d].map { HistoryDatabase.shadowGymIdentityKey(sessionID: $0.sessionID!, setID: $0.setID!) }
+        XCTAssertEqual(Set(keys).count, 4)
+        XCTAssertTrue(keys.allSatisfy { !$0.utf8.contains(0) })
+        try db.persistShadowGymSets(source: "device", sets: [primary, a, b, c, d])
+        XCTAssertEqual(try db.queryShadowGymSets(source: "device").count, 5)
+
+        // Model remaining old overflow metadata exactly: truncated identity
+        // and set metadata, plus a legacy key with an embedded NUL. Keep
+        // original JSON payloads unchanged.
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        let keyA = keys[0]
+        let keyB = keys[1]
+        XCTAssertEqual(sqlite3_exec(raw, "UPDATE shadow_gym_set_overflow SET identity_key='a', set_id='b' WHERE source='device' AND identity_key='\(keyA)'", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_changes(raw), 1)
+        XCTAssertEqual(sqlite3_exec(raw, "UPDATE shadow_gym_set_overflow SET identity_key=CAST(x'61006c6567616379' AS TEXT), session_id='a' WHERE source='device' AND identity_key='\(keyB)'", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_changes(raw), 1)
+        XCTAssertEqual(try db.queryShadowGymSets(source: "device").count, 5)
+
+        let moved = set("a", "b\u{0}c", 3000.0, 8, 2)
+        try db.persistShadowGymSets(source: "device", sets: [moved], authoritative: true)
+        try db.persistShadowGymSets(source: "device", sets: [a], authoritative: true)
+        let reopened = try HistoryDatabase(url: url)
+        let retained = try reopened.queryShadowGymSets(source: "device")
+        XCTAssertEqual(retained.count, 5)
+        let movedRows = retained.filter { $0.sessionID == a.sessionID && $0.setID == a.setID }
+        XCTAssertEqual(movedRows.map(\.startUnix), [3000.0])
+        XCTAssertEqual(movedRows.map(\.repCount), [8])
+        XCTAssertEqual(Set(retained.map(\.repCount)), [3, 5, 6, 7, 8])
+
+        // An overflow insert failure after scoped deletion rolls back the
+        // entire bucket rewrite, preserving every prior committed identity.
+        XCTAssertEqual(sqlite3_exec(raw, "CREATE TRIGGER abort_overflow_rewrite BEFORE INSERT ON shadow_gym_set_overflow BEGIN SELECT RAISE(ABORT,'synthetic interrupt'); END", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try reopened.persistShadowGymSets(source: "device", sets: [set("other", "new", 1000.25, 10)]))
+        XCTAssertEqual(sqlite3_exec(raw, "DROP TRIGGER abort_overflow_rewrite", nil, nil, nil), SQLITE_OK)
+        let afterAbort = try reopened.queryShadowGymSets(source: "device")
+        XCTAssertEqual(afterAbort.map(\.repCount), retained.map(\.repCount))
+        XCTAssertEqual(afterAbort.map(\.sessionID), retained.map(\.sessionID))
+        XCTAssertEqual(afterAbort.map(\.setID), retained.map(\.setID))
+    }
+
     func testGymRejectedCandidateOwnershipAndPythonParity() {
         typealias Gym = GymExerciseIntelligence
         let seed = [1.0, 2.0, 3.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]
@@ -1672,6 +1731,22 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(parity.rests.count, 1)
     }
 
+    func testContinuousWorkoutReadbackDistinguishesEmptyFromSQLiteStepFailure() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("strap-continuous-readback-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: url)
+        XCTAssertTrue(try db.queryContinuousWorkouts(source: "device").isEmpty)
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        // This disposable replacement view prepares successfully but MAX's
+        // evaluation fails at sqlite3_step (integer overflow), not NULL.
+        XCTAssertEqual(sqlite3_exec(raw, "DROP TABLE continuous_activity_session; CREATE VIEW continuous_activity_session AS SELECT 'device' AS source, abs(-9223372036854775808) AS start_unix", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try db.queryContinuousWorkouts(source: "device"))
+    }
+
     func testShadowPersistenceWriteGenerationFenceRejectsStaleRevisionAfterPause() throws {
         // 1. SQLite monotonic ShadowWriteFence rejects stale (archiveRevision, generation) commits
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("strap-shadow-fence-\(UUID().uuidString)")
@@ -1751,98 +1826,193 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(try mixedReopened.queryShadowGymSets(source: mixedSource).map(\.repCount), [5])
         XCTAssertEqual(try mixedReopened.queryContinuousWorkouts(source: deviceID).map(\.sport), [.running])
 
-        // 2. BandLink pause-after-calculation reproduction: stale A invalidated while B advances & commits -> A makes zero SQLite mutation
+        // The actual SQLite COMMIT hook must veto after *both* lanes and
+        // all three fences have been written, not merely before opening DB.
+        let authorizedSource = "fence-commit-authorization"
+        XCTAssertTrue(try reopened.persistDeepShadowOutputs(
+            source: authorizedSource, continuousSessions: [sessionB], gymSets: [setB],
+            fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 1, generation: 1),
+            stillCurrent: { true }
+        ))
+        var current = true
+        var authorizationCalls = 0
+        let futureSet = GymExerciseIntelligence.ExerciseSetSegment(
+            startUnix: 1_798_201_010, endUnix: 1_798_201_022, exercise: .benchPress, repCount: 7,
+            confidence: 0.94, source: "r21_primary_100hz", setID: "set-future", sessionID: "sess-fence", revision: 3, provenance: "r21_primary_100hz"
+        )
+        let futureSession = ContinuousActivityIntelligence.ContinuousSession(
+            startUnix: 1_798_201_000, endUnix: 1_798_201_300, sport: .running, confidence: 0.92,
+            provenance: .r21Primary, meanHRBPM: 152, meanDynAccelG: 0.30,
+            pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil
+        )
+        XCTAssertFalse(try reopened.persistDeepShadowOutputs(
+            source: authorizedSource, continuousSessions: [futureSession], gymSets: [futureSet],
+            fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 3, generation: 1),
+            stillCurrent: { authorizationCalls += 1; return current },
+            beforeCommitAuthorizationForTesting: { current = false }
+        ))
+        XCTAssertEqual(authorizationCalls, 1)
+        let afterVeto = try HistoryDatabase(url: dbURL)
+        XCTAssertEqual(try afterVeto.queryContinuousWorkouts(source: authorizedSource).map(\.startUnix), [sessionB.startUnix])
+        XCTAssertEqual(try afterVeto.queryShadowGymSets(source: authorizedSource).map(\.setID), [setB.setID])
+        // The rejected revision 3 must not poison any lane's durable fence.
+        // Reusing the same connection also proves the old hook was removed.
+        XCTAssertTrue(try reopened.persistDeepShadowOutputs(
+            source: authorizedSource, continuousSessions: [futureSession], gymSets: [futureSet],
+            fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 2, generation: 1)
+        ))
+        XCTAssertEqual(authorizationCalls, 1)
+        XCTAssertEqual(try reopened.queryContinuousWorkouts(source: authorizedSource).map(\.startUnix),
+                       [sessionB.startUnix, futureSession.startUnix])
+        XCTAssertEqual(try reopened.queryShadowGymSets(source: authorizedSource).map(\.setID), [setB.setID, futureSet.setID])
+
+        // 2. BandLink pause-after-calculation reproduction: use actual
+        // historically plausible fixture times, never weaken the future guard.
         let captureDir = tmp.appendingPathComponent("captures")
         try FileManager.default.createDirectory(at: captureDir, withIntermediateDirectories: true)
         let band = BandLink(restoreIdentifier: nil, captureDirectory: captureDir, archiveURL: tmp.appendingPathComponent("band.sqlite"))
-        let samplesA = (0..<240).map { i in sample(1_798_300_000 + i, hr: 112, dyn: 0.14, steps: i * 2, gait: 1) }
-        let samplesB = (0..<240).map { i in sample(1_798_301_000 + i, hr: 156, dyn: 0.34, steps: i * 3, gait: 1) }
+        let fixtureNow = Date()
+        let anchor = Int(fixtureNow.timeIntervalSince1970) - 10_000
+        let startA = anchor
+        let startB = anchor + 1_000
+        let startC = anchor + 2_000
+        let startD = anchor + 5_000
+        let samplesA = (0..<240).map { i in sample(startA + i, hr: 112, dyn: 0.14, steps: i * 2, gait: 1) }
+        let samplesB = (0..<240).map { i in sample(startB + i, hr: 156, dyn: 0.34, steps: i * 3, gait: 1) }
+        let qualifyingB = PhysiologicalFeatureProvider.build(
+            deviceID: deviceID, archiveRevision: 0, hydrationGeneration: 0,
+            samples: samplesB, deepFrames: [], now: fixtureNow
+        ).evaluateContinuousActivityAndGym(expectedDeviceID: deviceID)
+        XCTAssertEqual(try XCTUnwrap(qualifyingB).continuousSessions.map(\.startUnix), [startB])
 
+        let aRev = band.shadowArchiveRevisionForTesting
+        let bRev = aRev + 1
         let aPaused = expectation(description: "Run A paused after calculation")
-        let aResumed = expectation(description: "Run A resumed past hook")
+        let bPaused = expectation(description: "Run B paused while owning the calculation lane")
+        let aRejected = expectation(description: "Run A rejected before stale publication")
+        let bPublished = expectation(description: "Run B durably committed and published")
         let releaseA = DispatchSemaphore(value: 0)
-        var runARevision = -1
+        let releaseB = DispatchSemaphore(value: 0)
+        defer { releaseA.signal(); releaseB.signal() }
         band.deepReportBeforePersistHookForTesting = { rev in
-            if runARevision < 0 {
-                runARevision = rev
+            if rev == aRev {
                 aPaused.fulfill()
                 releaseA.wait()
-                aResumed.fulfill()
+            } else if rev == bRev {
+                bPaused.fulfill()
+                releaseB.wait()
+            }
+        }
+        band.deepReportCompletionHookForTesting = { rev, published in
+            if rev == aRev {
+                XCTAssertFalse(published)
+                aRejected.fulfill()
+            } else if rev == bRev {
+                XCTAssertTrue(published)
+                bPublished.fulfill()
+            } else {
+                XCTFail("Unexpected report completion revision \(rev)")
             }
         }
         band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesA)
         wait(for: [aPaused], timeout: 10.0)
 
-        // Invalidate A and advance B for the same device while A is paused before commit
         band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        XCTAssertEqual(band.shadowArchiveRevisionForTesting, bRev)
         band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesB)
-        band.drainShadowCommitQueueForTesting()
-        let mainDoneB = expectation(description: "Run B main publication settled")
-        DispatchQueue.main.async { mainDoneB.fulfill() }
-        wait(for: [mainDoneB], timeout: 5.0)
-        band.drainShadowCommitQueueForTesting()
-
-        // Resume A and drain all queues
+        wait(for: [bPaused], timeout: 10.0)
         releaseA.signal()
-        wait(for: [aResumed], timeout: 5.0)
-        let mainDoneA = expectation(description: "Run A post-resume settled")
-        DispatchQueue.main.async { mainDoneA.fulfill() }
-        wait(for: [mainDoneA], timeout: 5.0)
-        band.drainShadowCommitQueueForTesting()
+        wait(for: [aRejected], timeout: 5.0)
+        // A finished late while B still owns the lane. It must not clear B's
+        // running flag or cancellation token, then B must durably publish.
+        XCTAssertTrue(band.shadowReportOwnsLaneForTesting)
+        releaseB.signal()
+        wait(for: [bPublished], timeout: 10.0)
 
         let finalDB = try HistoryDatabase(url: band.databaseURLForTesting)
         let dbWorkouts = try finalDB.queryContinuousWorkouts(source: deviceID)
         XCTAssertEqual(dbWorkouts.count, 1)
-        XCTAssertEqual(dbWorkouts[0].startUnix, 1_798_301_000)
-        XCTAssertEqual(band.persistedContinuousWorkouts.map(\.startUnix), [1_798_301_000])
+        XCTAssertEqual(try XCTUnwrap(dbWorkouts.first).startUnix, startB)
+        XCTAssertEqual(band.persistedContinuousWorkouts.map(\.startUnix), [startB])
 
-        // 3. Stale callback rejection across the SQLite commit boundary (after main fence already passed)
+        // 3. Stale callback rejection across the SQLite commit boundary (after main fence already passed).
         band.deepReportBeforePersistHookForTesting = nil
         band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
         band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        let cRev = band.shadowArchiveRevisionForTesting
         let commitPaused = expectation(description: "Run C paused inside shadowCommitQueue before DB write")
-        let commitResumed = expectation(description: "Run C resumed past commit hook")
+        let cRejected = expectation(description: "Run C rejected by locked fence")
         let releaseCommit = DispatchSemaphore(value: 0)
-        var interceptedCommit = false
-        band.shadowCommitBeforePersistHookForTesting = { _ in
-            if !interceptedCommit {
-                interceptedCommit = true
+        defer { releaseCommit.signal() }
+        band.shadowCommitBeforePersistHookForTesting = { rev in
+            if rev == cRev {
                 commitPaused.fulfill()
                 releaseCommit.wait()
-                commitResumed.fulfill()
             }
         }
-        let samplesCStale = (0..<240).map { i in sample(1_798_302_000 + i, hr: 112, dyn: 0.14, steps: i * 2, gait: 1) }
+        band.deepReportCompletionHookForTesting = { rev, published in
+            XCTAssertEqual(rev, cRev)
+            XCTAssertFalse(published)
+            cRejected.fulfill()
+        }
+        let samplesCStale = (0..<240).map { i in sample(startC + i, hr: 112, dyn: 0.14, steps: i * 2, gait: 1) }
         band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesCStale)
         wait(for: [commitPaused], timeout: 10.0)
 
-        // Advance fence on main while Run C is paused right before SQLite write
         band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
         releaseCommit.signal()
-        wait(for: [commitResumed], timeout: 5.0)
-        let mainDoneC = expectation(description: "Run C post-commit-fence settled")
-        DispatchQueue.main.async { mainDoneC.fulfill() }
-        wait(for: [mainDoneC], timeout: 5.0)
-        band.drainShadowCommitQueueForTesting()
+        wait(for: [cRejected], timeout: 5.0)
         band.shadowCommitBeforePersistHookForTesting = nil
 
         let afterCrossBoundary = try HistoryDatabase(url: band.databaseURLForTesting).queryContinuousWorkouts(source: deviceID)
-        XCTAssertEqual(afterCrossBoundary.map(\.startUnix), [1_798_301_000])
+        XCTAssertEqual(afterCrossBoundary.map(\.startUnix), [startB])
 
-        // 4. Relaunch with persisted higher fence: fresh BandLink starts at archiveRevision=0, generation=1
-        // and MUST allocate a strictly higher monotonic epoch so fresh valid analysis succeeds!
+        // Run E crosses the old last-check-to-commit gap: pause after
+        // transactional writes, invalidate on main, reject at SQLite COMMIT.
+        let eRev = band.shadowArchiveRevisionForTesting
+        let beforeAuthorize = expectation(description: "Run E wrote transaction, waiting for commit authorization")
+        let eRejected = expectation(description: "Run E rejected at actual SQLite COMMIT")
+        let releaseAuthorization = DispatchSemaphore(value: 0)
+        defer { releaseAuthorization.signal() }
+        band.shadowCommitBeforeAuthorizationHookForTesting = { rev in
+            if rev == eRev {
+                beforeAuthorize.fulfill()
+                releaseAuthorization.wait()
+            }
+        }
+        band.deepReportCompletionHookForTesting = { rev, published in
+            XCTAssertEqual(rev, eRev)
+            XCTAssertFalse(published)
+            eRejected.fulfill()
+        }
+        let samplesE = (0..<240).map { i in sample(anchor + 3_000 + i, hr: 158, dyn: 0.35, steps: i * 3, gait: 1) }
+        band.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesE)
+        wait(for: [beforeAuthorize], timeout: 10.0)
+        band.advanceArchiveRevisionAndInvalidateDeepReportForTesting()
+        releaseAuthorization.signal()
+        wait(for: [eRejected], timeout: 5.0)
+        band.shadowCommitBeforeAuthorizationHookForTesting = nil
+        XCTAssertEqual(try HistoryDatabase(url: band.databaseURLForTesting)
+            .queryContinuousWorkouts(source: deviceID).map(\.startUnix), [startB])
+        XCTAssertEqual(band.persistedContinuousWorkouts.map(\.startUnix), [startB])
+
+        // 4. Relaunch must allocate a higher monotonic epoch. Wait for actual
+        // commit/readback/publication, not an unrelated main-queue marker.
         let bandRelaunched = BandLink(restoreIdentifier: nil, captureDirectory: captureDir, archiveURL: band.databaseURLForTesting)
-        let samplesD = (0..<240).map { i in sample(1_798_305_000 + i, hr: 158, dyn: 0.35, steps: i * 3, gait: 1) }
+        let samplesD = (0..<240).map { i in sample(startD + i, hr: 158, dyn: 0.35, steps: i * 3, gait: 1) }
+        let dRev = bandRelaunched.shadowArchiveRevisionForTesting
+        let dPublished = expectation(description: "Relaunched BandLink durably committed and published")
+        bandRelaunched.deepReportCompletionHookForTesting = { rev, published in
+            XCTAssertEqual(rev, dRev)
+            XCTAssertTrue(published)
+            dPublished.fulfill()
+        }
         bandRelaunched.setRetainedDeepFramesForTesting([], deviceID: deviceID, samples: samplesD)
-        bandRelaunched.drainShadowCommitQueueForTesting()
-        let mainDoneD = expectation(description: "Relaunched BandLink main publication settled")
-        DispatchQueue.main.async { mainDoneD.fulfill() }
-        wait(for: [mainDoneD], timeout: 5.0)
-        bandRelaunched.drainShadowCommitQueueForTesting()
+        wait(for: [dPublished], timeout: 10.0)
 
         let relaunchedDB = try HistoryDatabase(url: band.databaseURLForTesting)
         let afterRelaunch = try relaunchedDB.queryContinuousWorkouts(source: deviceID)
-        XCTAssertEqual(afterRelaunch.map(\.startUnix), [1_798_301_000, 1_798_305_000])
-        XCTAssertEqual(bandRelaunched.persistedContinuousWorkouts.map(\.startUnix), [1_798_301_000, 1_798_305_000])
+        XCTAssertEqual(afterRelaunch.map(\.startUnix), [startB, startD])
+        XCTAssertEqual(bandRelaunched.persistedContinuousWorkouts.map(\.startUnix), [startB, startD])
     }
 }

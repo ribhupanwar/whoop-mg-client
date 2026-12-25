@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+import base64
 import json
 import math
 from pathlib import Path
@@ -1994,6 +1995,14 @@ def _normalized_identity_token(value: str | None) -> str:
     return value.strip() if value else ""
 
 
+def _shadow_gym_identity_key(session_id: str, set_id: str) -> str:
+    # Match the Swift writer. NUL concatenation is ambiguous even when
+    # Python's SQLite bind does preserve every byte.
+    session = base64.b64encode(session_id.encode("utf-8")).decode("ascii")
+    identity = base64.b64encode(set_id.encode("utf-8")).decode("ascii")
+    return f"id:v1:{session}:{identity}"
+
+
 def _shadow_source_priority(source: str) -> int:
     low = source.lower()
     if "r21" in low:
@@ -2311,16 +2320,18 @@ def persist_shadow_gym_sets(
             _append_row("o", su_val, ex_val, str(ident_key), blob)
 
         for sess_id, sid in identity_keys:
-            for su_val, ex_val in conn.execute(
-                "SELECT start_unix, exercise FROM shadow_gym_set WHERE source = ? AND session_id = ? AND set_id = ?",
-                (source, sess_id, sid),
-            ).fetchall():
-                extra_buckets.add((int(su_val), str(ex_val)))
-            for su_val, ex_val in conn.execute(
-                "SELECT start_unix, exercise FROM shadow_gym_set_overflow WHERE source = ? AND session_id = ? AND set_id = ?",
-                (source, sess_id, sid),
-            ).fetchall():
-                extra_buckets.add((int(su_val), str(ex_val)))
+            # Older Swift metadata used C-string binds. A legacy prefix hit
+            # is only a candidate; qualify against the original JSON identity.
+            lookups = {(sess_id, sid), (sess_id.split("\0", 1)[0], sid.split("\0", 1)[0])}
+            for lookup_session, lookup_set in sorted(lookups):
+                for table in ("shadow_gym_set", "shadow_gym_set_overflow"):
+                    for su_val, ex_val, blob in conn.execute(
+                        f"SELECT start_unix, exercise, payload FROM {table} WHERE source = ? AND session_id = ? AND set_id = ?",
+                        (source, lookup_session, lookup_set),
+                    ).fetchall():
+                        row = _decode_shadow_set_payload(blob)
+                        if (_normalized_identity_token(row.session_id), _normalized_identity_token(row.set_id)) == (sess_id, sid):
+                            extra_buckets.add((int(su_val), str(ex_val)))
 
         for su_val, ex_val in sorted(extra_buckets):
             for row_su, row_ex, blob in conn.execute(
@@ -2369,19 +2380,19 @@ def persist_shadow_gym_sets(
                 seen_buckets.add(bucket)
                 primary_rows.append((source, su_int, ex_str, payload_blob, sess_val, sid_val, rev_val, prov_val))
             else:
-                ident_key = f"{sess_val}\x00{sid_val}" if sid_val else f"anon:{idx}"
+                ident_key = _shadow_gym_identity_key(sess_val, sid_val) if sid_val else f"anon:{idx}"
                 overflow_rows.append((source, su_int, ex_str, ident_key, payload_blob, sess_val, sid_val, rev_val, prov_val))
 
         if primary_rows:
             conn.executemany(
-                "INSERT OR REPLACE INTO shadow_gym_set "
+                "INSERT INTO shadow_gym_set "
                 "(source, start_unix, exercise, payload, session_id, set_id, revision, provenance) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 primary_rows,
             )
         if overflow_rows:
             conn.executemany(
-                "INSERT OR REPLACE INTO shadow_gym_set_overflow "
+                "INSERT INTO shadow_gym_set_overflow "
                 "(source, start_unix, exercise, identity_key, payload, session_id, set_id, revision, provenance) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 overflow_rows,
