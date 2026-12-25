@@ -262,6 +262,92 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
     }
 
     @MainActor
+    func testEditedDisjointNapsWithOverlappingSourceEnvelopesDoNotSupersedeActiveIdentity() async {
+        let noonUTC = 1_796_904_000
+        let first = sleepSession(
+            startUnix: noonUTC + 30 * 60, endUnix: noonUTC + 48 * 60,
+            sourceStartUnix: noonUTC + 30 * 60, sourceEndUnix: noonUTC + 62 * 60, isEdited: true
+        )
+        let second = sleepSession(
+            startUnix: noonUTC + 50 * 60, endUnix: noonUTC + 70 * 60,
+            sourceStartUnix: noonUTC + 42 * 60, sourceEndUnix: noonUTC + 70 * 60, isEdited: true
+        )
+        XCTAssertEqual(first.classification, .nap)
+        XCTAssertEqual(second.classification, .nap)
+        let firstID = HealthKitBridge.sleepExternalUUID(for: first)
+        let secondID = HealthKitBridge.sleepExternalUUID(for: second)
+        XCTAssertNotEqual(firstID, secondID)
+
+        let store = StatefulSleepStore()
+        let bridge = HealthKitBridge()
+        bridge.configureExportBackendForTesting(store.backend())
+        await bridge.exportNightlyMetrics(days: [], sessions: [first, second])
+        XCTAssertEqual(store.records.filter { $0.externalUUID == firstID }.count, 2)
+        XCTAssertEqual(store.records.filter { $0.externalUUID == secondID }.count, 2)
+        let priorSaves = store.saveCalls
+        let priorDeletes = store.deleteCalls
+
+        let relaunched = HealthKitBridge()
+        relaunched.configureExportBackendForTesting(store.backend())
+        await relaunched.exportNightlyMetrics(days: [], sessions: [second, first])
+        XCTAssertEqual(store.saveCalls, priorSaves)
+        XCTAssertEqual(store.deleteCalls, priorDeletes)
+        XCTAssertEqual(store.records.count, 4)
+
+        // Active identity outside the 14-item export suffix still needs
+        // protection when a later session's source envelope overlaps it.
+        let later = (1...13).map { offset in
+            sleepSession(startUnix: noonUTC + offset * 86_400 + 30 * 60,
+                         endUnix: noonUTC + offset * 86_400 + 50 * 60)
+        }
+        await relaunched.exportNightlyMetrics(days: [], sessions: [first, second] + later)
+        XCTAssertEqual(store.records.filter { $0.externalUUID == firstID }.count, 2)
+        XCTAssertEqual(store.records.filter { $0.externalUUID == secondID }.count, 2)
+    }
+
+    @MainActor
+    func testLiveWorkoutLookupFailsClosedAndDoesNotDuplicateOwnedRecords() async {
+        let start = 1_796_900_000
+        let id = HealthKitBridge.externalID(startUnix: start)
+        let record = LiveActivityRecord(
+            dateKey: "2026-12-10", startedUnix: start, endedUnix: start + 1200,
+            meanHR: 132, maxHR: 150, beats: 2000, hrv: HrvResult.empty, zoneSeconds: []
+        )
+        let bridge = HealthKitBridge()
+        var stored: [HealthKitBridge.ExportWorkoutRecord] = []
+        var queryFails = true
+        var saves = 0
+        bridge.configureWorkoutBackendForTesting(.init(
+            isHealthDataAvailable: { true },
+            workoutAuthorized: { true },
+            existingWorkouts: { predicate in
+                XCTAssertEqual(predicate, HealthKitBridge.workoutLookupPredicate(
+                    id: id, sourcePredicate: NSPredicate(value: true)
+                ))
+                return queryFails ? nil : stored
+            },
+            saveWorkout: { startDate, endDate, type, metadata in
+                saves += 1
+                XCTAssertEqual(type, .other)
+                XCTAssertEqual(metadata[HealthKitBridge.sourceKey] as? String, "strap-live")
+                stored.append(HealthKitBridge.ExportWorkoutRecord(
+                    externalUUID: id, syncIdentifier: id, syncVersion: 1,
+                    sourceTag: "strap-live", startDate: startDate, endDate: endDate, activityType: type
+                ))
+                return true
+            },
+            deleteRecords: { _ in XCTFail("Live workout export must not delete"); return false }
+        ))
+        await bridge.export(live: record)
+        XCTAssertEqual(saves, 0, "Query failure must not be treated as absence")
+        queryFails = false
+        await bridge.export(live: record)
+        XCTAssertEqual(saves, 1)
+        await bridge.export(live: record)
+        XCTAssertEqual(saves, 1, "Replayed live record must not duplicate an existing owned workout")
+    }
+
+    @MainActor
     func testSleepExportQuerySaveDeleteFailuresCancellationAndSourceIsolation() async {
         let noonUTC = 1_796_904_000
         let nap = sleepSession(startUnix: noonUTC + 30 * 60, endUnix: noonUTC + 50 * 60)

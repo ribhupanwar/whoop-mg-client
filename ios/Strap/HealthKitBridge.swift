@@ -547,7 +547,13 @@ final class HealthKitBridge: ObservableObject {
         let id = Self.externalID(startUnix: record.startedUnix)
         guard workoutsInFlight.insert(id).inserted else { return }
         defer { workoutsInFlight.remove(id) }
-        guard let alreadySaved = await exists(id), !alreadySaved, state == .ready else { return }
+        let backend = resolvedWorkoutBackend()
+        guard backend.isHealthDataAvailable(), backend.workoutAuthorized() else { return }
+        let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: backend.ownedSourcePredicate())
+        // Preserve the old duplicate policy across all app-owned workout sources.
+        // A failed query is not evidence that the workout is absent.
+        guard let existing = await backend.existingWorkouts(predicate),
+              existing.isEmpty, state == .ready, !Task.isCancelled else { return }
         let start = Date(timeIntervalSince1970: TimeInterval(record.startedUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(record.endedUnix))
         guard end > start else { return }
@@ -562,33 +568,7 @@ final class HealthKitBridge: ObservableObject {
         }
         // Live records do not currently preserve a verified sport classification.
         // Export as .other rather than mislabeling them as runs for WHOOP/Strava.
-        await save(start: start, end: end, type: .other, metadata: metadata)
-    }
-
-    @MainActor
-    private func save(
-        start: Date,
-        end: Date,
-        type: HKWorkoutActivityType,
-        metadata: [String: Any]
-    ) async {
-        guard end > start else { return }
-        let configuration = HKWorkoutConfiguration()
-        configuration.activityType = type
-        configuration.locationType = .unknown
-        let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: .local())
-        do {
-            try await builder.beginCollection(at: start)
-            try await builder.addMetadata(metadata)
-            try await builder.endCollection(at: end)
-            guard state == .ready, !Task.isCancelled else {
-                builder.discardWorkout()
-                return
-            }
-            _ = try await builder.finishWorkout()
-        } catch {
-            if state == .ready { state = .failed(error.localizedDescription) }
-        }
+        _ = await backend.saveWorkout(start, end, .other, metadata)
     }
 
     static func workoutLookupPredicate(id: String, sourcePredicate: NSPredicate) -> NSPredicate {
@@ -902,6 +882,9 @@ final class HealthKitBridge: ObservableObject {
                     && $0.endUnix > $0.startUnix
                     && ($0.bandSleepConfirmed == true || $0.isEdited)
             }
+            // Protect every active identity, not just the suffix being exported.
+            // Distinct edited sessions may have overlapping source envelopes.
+            let activeExternalUUIDs = Set(qualified.map { Self.sleepExternalUUID(for: $0) })
             for session in qualified.suffix(14) {
                 if Task.isCancelled || state != .ready {
                     outcomes.append(.cancelled)
@@ -914,6 +897,7 @@ final class HealthKitBridge: ObservableObject {
                     session: session,
                     sleepType: sleepType,
                     externalUUID: extUUID,
+                    activeExternalUUIDs: activeExternalUUIDs,
                     with: samples,
                     backend: backend
                 )
@@ -971,6 +955,7 @@ final class HealthKitBridge: ObservableObject {
         session: SleepSession,
         sleepType: HKCategoryType,
         externalUUID: String,
+        activeExternalUUIDs: Set<String>,
         with samples: [HKCategorySample],
         backend: NightlyExportBackend
     ) async -> ExportItemOutcome {
@@ -1017,9 +1002,14 @@ final class HealthKitBridge: ObservableObject {
         guard state == .ready, !Task.isCancelled else { return .cancelled }
 
         let matchingOwned = queried.filter { record in
-            record.sourceTag == expectedSourceTag
-                && (record.externalUUID == externalUUID
-                    || (record.startDate < overlapEnd && record.endDate > overlapStart))
+            guard record.sourceTag == expectedSourceTag else { return false }
+            if record.externalUUID == externalUUID { return true }
+            // Overlap can identify obsolete records, but it cannot supersede
+            // a distinct identity still present in the current snapshot.
+            if let otherID = record.externalUUID, activeExternalUUIDs.contains(otherID) {
+                return false
+            }
+            return record.startDate < overlapEnd && record.endDate > overlapStart
         }
         return await reconcileMatchedRecords(
             matchingOwned: matchingOwned,

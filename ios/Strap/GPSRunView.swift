@@ -122,7 +122,10 @@ struct GPSRunView: View {
         .interactiveDismissDisabled(request != nil)
         .sheet(item: $activitySheet) { sheet in
             switch sheet {
-            case .history: savedActivities
+            case .history:
+                savedActivities
+                    .onAppear { traceActivitySheet("history.appeared") }
+                    .onDisappear { traceActivitySheet("history.disappeared") }
             case .strainTarget: strainTargetSheet
             case .workoutOptions: workoutCoachingSheet
             }
@@ -147,6 +150,7 @@ struct GPSRunView: View {
             updateIdleTimer()
             reconcilePrestartLease()
         }
+        .onChange(of: activitySheet) { _, _ in traceActivitySheet("selection.changed") }
         .onChange(of: keepScreenOn) { _, _ in updateIdleTimer() }
         .onChange(of: recorder.phase) { _, _ in
             updateIdleTimer()
@@ -231,9 +235,20 @@ struct GPSRunView: View {
         .foregroundStyle(.white)
     }
 
+    // Fixture-only diagnostics distinguish an undelivered touch from a
+    // delivered selection that never reaches SwiftUI sheet presentation.
+    private func traceActivitySheet(_ event: String) {
+        #if DEBUG && targetEnvironment(simulator)
+        guard StrapMotion.capturingFixture else { return }
+        print("STRAP_ACTIVITY_SHEET event=\(event) selection=\(activitySheet?.rawValue ?? "none") picker=\(showPicker)")
+        #endif
+    }
+
     private var savedActivitiesButton: some View {
         Button {
+            traceActivitySheet("history.tap.before")
             activitySheet = .history
+            traceActivitySheet("history.tap.after")
         } label: {
             Image(systemName: "clock.arrow.circlepath")
                 .font(.system(size: 21, weight: .medium))

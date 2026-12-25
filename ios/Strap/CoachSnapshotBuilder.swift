@@ -16,7 +16,8 @@ struct CoachBiometricSnapshotBuilder {
         manualActivities: [ManualActivity] = [],
         healthMonitor: HealthMonitorSnapshot? = nil,
         now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        dailyVitals: DailyMetricPresentation? = nil
     ) -> String {
         let todayKey = JournalStore.dayKey(for: now, calendar: calendar)
         let yesterdayKey = calendar.date(byAdding: .day, value: -1, to: now)
@@ -37,10 +38,10 @@ struct CoachBiometricSnapshotBuilder {
         // 1. TODAY's In-Progress Metrics
         let recText = recoveryScore.flatMap { (0...100).contains($0) ? $0 : nil }.map { "\(Int($0.rounded()))%" } ?? "Pending"
         let strainText = strain(dayStrain).map { String(format: "%.1f / 21.0", $0) } ?? "Unavailable"
-        let todayNightlyHRV = sortedDays.last(where: { $0.dateKey == todayKey })
+        let todayNightlyHRV = dailyVitals != nil ? dailyVitals?.hrv : sortedDays.last(where: { $0.dateKey == todayKey })
             .flatMap(DailyMetricPresentation.qualifiedHRV)
         let latestNightlyDay = sortedDays.last(where: {
-            $0.dateKey <= todayKey && DailyMetricPresentation.qualifiedHRV($0) != nil
+            $0.dateKey < todayKey && DailyMetricPresentation.qualifiedHRV($0) != nil
         })
         let latestNightlyText: String = {
             if let v = todayNightlyHRV {
