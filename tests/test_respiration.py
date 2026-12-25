@@ -229,6 +229,44 @@ class TestNightSkinTemperatureAccuracy(unittest.TestCase):
             skin_temp_c=temp_c,
         )
 
+    def test_whole_second_duplicate_selection_is_not_first_arrival(self):
+        from dataclasses import replace
+        from whoop.health import night_skin_temperature
+
+        good = [self._temp_sample(i) for i in range(300)]
+        dropout = [replace(r, heart_rate=0) for r in good]
+        for rows in (dropout + good, good + dropout):
+            self.assertEqual(night_skin_temperature(rows, 0, 3600), (34.2, 300))
+
+        # More valid RR words outrank having a temperature; never assemble
+        # a synthetic row using one duplicate's RR and another's temperature.
+        missing = [replace(r, rr_intervals_ms=[810, 820], skin_temp_c=None) for r in good]
+        for rows in (good + missing, missing + good):
+            self.assertEqual(night_skin_temperature(rows, 0, 3600), (None, 0))
+
+    def test_temperature_duplicate_tiebreaks_use_only_native_priorities(self):
+        from dataclasses import replace
+        from whoop.health import night_skin_temperature
+
+        base = [self._temp_sample(i) for i in range(300)]
+        oxygen = [replace(r, skin_temp_c=33.0, spo2_candidate_status="pct", spo2_candidate_pct=97)
+                  for r in base]
+        index = [replace(r, skin_temp_c=33.5, header=replace(r.header, record_index=9999))
+                 for r in base]
+        invalid_rr = [replace(r, skin_temp_c=33.5, rr_intervals_ms=[950, 10]) for r in base]
+        for other, expected in [(oxygen, 33.0), (index, 34.2), (invalid_rr, 34.2)]:
+            for rows in (other + base, base + other):
+                self.assertEqual(night_skin_temperature(rows, 0, 3600), (expected, 300))
+
+    def test_half_second_coverage_rounds_like_swift(self):
+        from whoop.health import night_skin_temperature
+
+        # 7202 / 4 = 1800.5: nearest, ties away from zero. Straddle thirds.
+        rows = [self._temp_sample(i * 4) for i in range(1800)]
+        self.assertEqual(night_skin_temperature(rows, 0, 7202), (None, 1800))
+        rows.append(self._temp_sample(7200))
+        self.assertEqual(night_skin_temperature(rows, 0, 7202), (34.2, 1801))
+
     def test_sparse_300s_inside_8h_sleep_is_rejected(self):
         from whoop.health import night_skin_temperature
 
