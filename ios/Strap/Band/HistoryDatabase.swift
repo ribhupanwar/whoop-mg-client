@@ -2690,7 +2690,7 @@ final class HistoryDatabase {
     func allocateShadowCommitEpoch() throws -> Int {
         guard sqlite3_db_readonly(db, "main") == 0 else { return 1 }
         return try transaction {
-            let metaEpoch = Int(try metadata(forKey: "shadow_commit_epoch") ?? "") ?? 0
+            let metaEpoch = Int(try metadata("shadow_commit_epoch") ?? "") ?? 0
             let maxFenceEpoch: Int = try {
                 let st = try prepare("SELECT COALESCE(MAX(epoch), 0) FROM shadow_commit_fence")
                 defer { sqlite3_finalize(st) }
@@ -2811,6 +2811,10 @@ final class HistoryDatabase {
         try setMetadata("continuous_activity_backfill_v1:" + source, value: String(maxEnd))
     }
 
+    private enum ShadowCommitAbort: Error {
+        case staleFence
+    }
+
     @discardableResult
     func persistDeepShadowOutputs(
         source: String,
@@ -2820,23 +2824,34 @@ final class HistoryDatabase {
     ) throws -> Bool {
         guard !source.isEmpty, (!continuousSessions.isEmpty || !gymSets.isEmpty),
               sqlite3_db_readonly(db, "main") == 0 else { return false }
-        return try transaction {
-            guard try acceptShadowWriteFence(source: source, lane: "deep_shadow", fence: fence) else {
-                return false
-            }
-            if !continuousSessions.isEmpty {
-                guard try acceptShadowWriteFence(source: source, lane: "continuous", fence: fence) else {
-                    return false
+        do {
+            return try transaction {
+                // Every lane must accept before any result becomes durable. A
+                // normal false return from transaction would commit previously
+                // accepted fence rows and any preceding lane's writes.
+                guard try acceptShadowWriteFence(source: source, lane: "deep_shadow", fence: fence) else {
+                    throw ShadowCommitAbort.staleFence
                 }
-                try persistContinuousWorkoutsInTransaction(source: source, sessions: continuousSessions)
-            }
-            if !gymSets.isEmpty {
-                guard try acceptShadowWriteFence(source: source, lane: "shadow_gym", fence: fence) else {
-                    return false
+                if !continuousSessions.isEmpty {
+                    guard try acceptShadowWriteFence(source: source, lane: "continuous", fence: fence) else {
+                        throw ShadowCommitAbort.staleFence
+                    }
                 }
-                try persistShadowGymSetsInTransaction(source: source, sets: gymSets, authoritative: false)
+                if !gymSets.isEmpty {
+                    guard try acceptShadowWriteFence(source: source, lane: "shadow_gym", fence: fence) else {
+                        throw ShadowCommitAbort.staleFence
+                    }
+                }
+                if !continuousSessions.isEmpty {
+                    try persistContinuousWorkoutsInTransaction(source: source, sessions: continuousSessions)
+                }
+                if !gymSets.isEmpty {
+                    try persistShadowGymSetsInTransaction(source: source, sets: gymSets, authoritative: false)
+                }
+                return true
             }
-            return true
+        } catch ShadowCommitAbort.staleFence {
+            return false
         }
     }
 

@@ -202,8 +202,9 @@ final class MetricTimelineTests: XCTestCase {
         let coach = CoachBiometricSnapshotBuilder.build(days: [stale],
             recoveryScore: upgrading.latestNight?.value(.recovery), dayStrain: nil,
             lastCaptureHRV: upgrading.byDate[today]?.hrv, measuredRHR: upgrading.byDate[today]?.rhr,
-            recordedNights: [], detectedActivities: [], now: date(10), calendar: calendar)
-        XCTAssertTrue(coach.contains("Latest recorded HRV: Unavailable"))
+            recordedNights: [], detectedActivities: [], now: date(10), calendar: calendar,
+            dailyVitals: upgrading.byDate[today])
+        XCTAssertTrue(coach.contains("Latest qualified nightly HRV: Unavailable"))
         XCTAssertTrue(coach.contains("Current Resting HR: Unavailable"))
         XCTAssertTrue(coach.contains("Recovery: Pending"))
     }

@@ -271,16 +271,18 @@ final class WatchEliteNavigationTests: XCTestCase {
     }
 
     func testStravaIndoorWatchRunCanonicalIdentityAndPhoneReceiptDedup() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let files = StrapWatch.WatchRunFiles(root: dir)
         let queue = WatchStravaUploadQueue(files: files)
 
-        var indoorRun = StrapWatch.WatchRun(at: start)
+        let fitStart = Date(timeIntervalSince1970: 1_700_000_000)
+        var indoorRun = StrapWatch.WatchRun(at: fitStart)
         indoorRun.distance = 2500
         indoorRun.meanHeartRate = 151
         indoorRun.heartRateSampleCount = 600
-        indoorRun.finish(at: start.addingTimeInterval(900))
+        indoorRun.finish(at: fitStart.addingTimeInterval(900))
 
         let canonical = WatchStravaGPXEncoder.canonicalWorkout(from: indoorRun)
         XCTAssertTrue(canonical.isIndoor)

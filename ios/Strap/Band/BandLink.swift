@@ -9770,7 +9770,7 @@ final class BandLink: NSObject, ObservableObject {
                 rhythmCandidate: rhythmCandidate,
                 minArchiveRevision: archiveRevAtStart
             )
-        let continuousReport = provider.evaluateContinuousActivityAndGym(
+            let continuousReport = provider.evaluateContinuousActivityAndGym(
                 expectedDeviceID: expectedDeviceID,
                 restingHR: matchedDay?.restingHR ?? 62.0,
                 minArchiveRevision: archiveRevAtStart,
@@ -9879,7 +9879,7 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
             }
-            if let hook = self.deepReportBeforePersistHookForTesting {
+            if let hook = self?.deepReportBeforePersistHookForTesting {
                 DispatchQueue.global(qos: .userInitiated).async {
                     hook(archiveRevAtStart)
                     proceedToCommit()

@@ -1275,7 +1275,13 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(decRest.rejectedReason, "low_motion")
 
         let oodN = 100
-        let oodAx = (0..<oodN).map { i in 0.45 * sin(2.0 * .pi * 2.4 * (Double(i) / 25.0)) + 0.35 * ((i % 3 == 0) ? 1.0 : -1.0) }
+        let oodAx: [Double] = (0..<oodN).map { i -> Double in
+            let time = Double(i) / 25.0
+            let phase = 2.0 * Double.pi * 2.4 * time
+            let wave = 0.45 * sin(phase)
+            let sign: Double = i % 3 == 0 ? 1.0 : -1.0
+            return wave + 0.35 * sign
+        }
         let oodAy = (0..<oodN).map { i in -0.2 + 0.55 * cos(2.0 * .pi * 2.2 * (Double(i) / 25.0)) }
         let oodAz = (0..<oodN).map { i in 0.8 + 0.40 * sin(2.0 * .pi * 2.7 * (Double(i) / 25.0)) }
         let oodGx = (0..<oodN).map { i in 140.0 * sin(2.0 * .pi * 2.6 * (Double(i) / 25.0)) }
@@ -1721,6 +1727,29 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(persistedSets.count, 1)
         XCTAssertEqual(persistedSets[0].exercise, .shoulderPress)
         XCTAssertEqual(persistedSets[0].repCount, 5)
+
+        // A newer standalone gym lane must veto the entire mixed-lane
+        // transaction, including any earlier continuous/fence writes.
+        let mixedSource = "fence-mixed-lanes"
+        let freshGymFence = HistoryDatabase.ShadowWriteFence(archiveRevision: 3, generation: 1)
+        let rejectedMixedFence = HistoryDatabase.ShadowWriteFence(archiveRevision: 2, generation: 99)
+        try reopened.persistShadowGymSets(source: mixedSource, sets: [setB], fence: freshGymFence)
+        XCTAssertFalse(try reopened.persistDeepShadowOutputs(
+            source: mixedSource, continuousSessions: [sessionAStale], gymSets: [setAStale],
+            fence: rejectedMixedFence
+        ))
+        let mixedReopened = try HistoryDatabase(url: dbURL)
+        XCTAssertTrue(try mixedReopened.queryContinuousWorkouts(source: mixedSource).isEmpty)
+        XCTAssertEqual(try mixedReopened.queryShadowGymSets(source: mixedSource).map(\.exercise), [.shoulderPress])
+        // A lower-revision independent continuous-only transaction still
+        // succeeds: the rejected mixed transaction must not poison fences.
+        XCTAssertTrue(try mixedReopened.persistDeepShadowOutputs(
+            source: mixedSource, continuousSessions: [sessionB], gymSets: [],
+            fence: HistoryDatabase.ShadowWriteFence(archiveRevision: 1, generation: 1)
+        ))
+        XCTAssertEqual(try mixedReopened.queryContinuousWorkouts(source: mixedSource).map(\.sport), [.running])
+        XCTAssertEqual(try mixedReopened.queryShadowGymSets(source: mixedSource).map(\.repCount), [5])
+        XCTAssertEqual(try mixedReopened.queryContinuousWorkouts(source: deviceID).map(\.sport), [.running])
 
         // 2. BandLink pause-after-calculation reproduction: stale A invalidated while B advances & commits -> A makes zero SQLite mutation
         let captureDir = tmp.appendingPathComponent("captures")
