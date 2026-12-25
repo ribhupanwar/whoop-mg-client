@@ -173,6 +173,8 @@ final class HistoryAnalysisCache {
             traceSink?(["gate": "exactWindowCheckpoint", "verdict": "reused", "periodCount": periods.count])
             return (periods, true)
         }
+        // A begin line with no matching end line locates a kill or a stall.
+        BLEDiagnosticLog.shared.log("analysis stage=sleepDetect event=begin rows=\(samples.count)")
         let detectStartNs = DispatchTime.now().uptimeNanoseconds
         let periods = SleepDetect.detect(samples, calendar: calendar, traceSink: traceSink)
         let detectMs = (DispatchTime.now().uptimeNanoseconds &- detectStartNs) / 1_000_000
@@ -181,7 +183,7 @@ final class HistoryAnalysisCache {
         // it ran; otherwise every restarted pass repeats the same detection.
         save(periods, ticket: ticket)
         BLEDiagnosticLog.shared.log(
-            "analysis stage=sleepDetect rows=\(samples.count) elapsedMs=\(detectMs) cancelled=\(!shouldContinue())")
+            "analysis stage=sleepDetect event=end rows=\(samples.count) elapsedMs=\(detectMs) cancelled=\(!shouldContinue())")
         return (periods, false)
     }
 
@@ -296,6 +298,7 @@ final class HistoryAnalysisCache {
         let fresh = SleepSession.make(samples: rows, period: period, correctedTimes: times, timezoneIdentifier: timezoneIdentifier)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startMs) / 1_000_000.0
         PerformanceProfiler.recordAnalysisDurationMs(elapsedMs)
+        BLEDiagnosticLog.shared.log("analysis stage=stageNight rows=\(rows.count) elapsedMs=\(Int(elapsedMs))")
         save(fresh, ticket: ticket)
         return (fresh, false)
     }
