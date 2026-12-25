@@ -60,3 +60,26 @@ class CanonicalProjectionFreshnessTests(unittest.TestCase):
             self.assertIn(gate,probe)
         self.assertIn('completion(false)',probe); self.assertIn('continueAfterHydratedArchive(outcome)',link)
         self.assertIn('failed/no-record foreground drain',link)
+
+    def test_one_coalesced_external_request_after_stale_callback(self):
+        # Independent behavioral model of request/consume, including a denied
+        # callback and a genuinely new intent while A is active.
+        class Probe:
+            def __init__(self): self.pending=None; self.running=False; self.started=0
+            def resume(self, owner, eligible=True):
+                if self.pending is not None and self.pending != owner: self.pending=None
+                if not self.running and eligible and self.pending == owner:
+                    self.pending=None; self.running=True; self.started+=1
+            def request(self, owner, eligible=True): self.pending=owner; self.resume(owner,eligible)
+            def complete(self, owner, eligible=True): self.running=False; self.resume(owner,eligible)
+        p=Probe(); p.request('A'); p.request('A'); self.assertEqual(p.started,1)
+        p.complete('A'); self.assertEqual(p.started,2)
+        p.complete('A'); self.assertEqual(p.started,2)
+        p.request('A'); p.request('A'); p.complete('B'); self.assertEqual(p.started,3); self.assertIsNone(p.pending)
+        p.request('B',False); self.assertEqual(p.pending,'B'); p.resume('B'); self.assertEqual(p.started,4)
+        link=(ROOT/'ios/Strap/Band/BandLink.swift').read_text()
+        self.assertIn('pendingCanonicalProjectionOwner = canonicalProjectionOwner',link)
+        self.assertIn('guard requestedOwner == canonicalProjectionOwner else',link)
+        self.assertIn('pendingCanonicalProjectionOwner = nil // consume exactly one external intent',link)
+        self.assertIn('defer { self.resumePendingCanonicalProjectionProbe() }',link)
+        self.assertNotIn('canonicalActive: isAnalyzingHistory || historyNeedsHydration',link)

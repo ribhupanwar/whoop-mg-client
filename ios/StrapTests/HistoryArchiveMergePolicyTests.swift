@@ -74,6 +74,13 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
             switched.fulfill()
         }
         wait(for: [switched], timeout: 5)
+        let coalesced = expectation(description: "Second external request is retained through stale A")
+        band.probeCoalescedCanonicalProjectionForTesting(saved: saved) { receipts, pending in
+            XCTAssertEqual(receipts, [false, true])
+            XCTAssertTrue(pending)
+            coalesced.fulfill()
+        }
+        wait(for: [coalesced], timeout: 5)
         #endif
         let current = CaptureSummary.make(samples: [old, fresh], sex: .unspecified, maxHR: nil,
                                           deferStressV2: true, deferStressWindows: true)

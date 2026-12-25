@@ -380,7 +380,7 @@ final class BandLink: NSObject, ObservableObject {
         HistoryResearchAdmission.allowsOptional(
             foregroundOrForegroundOnly: historyForegroundActive || !backgroundSyncEnabled,
             drainActive: drainStartedAt != nil, pressureActive: memoryPressureRelief != nil,
-            canonicalActive: isAnalyzingHistory || historyNeedsHydration, morningActive: morningPassRunning,
+            canonicalActive: isAnalyzingHistory, morningActive: morningPassRunning,
             recoveryActive: historyRecoveryRunning || canonicalProjectionProbeInFlight, savingActive: isSavingHistory)
     }
 
@@ -1148,6 +1148,18 @@ final class BandLink: NSObject, ObservableObject {
     private var historyRecoveryRunning = false
     private var historyNeedsHydration = false
     private var canonicalProjectionProbeInFlight = false
+    // Coalesce only a real new foreground/recovery/drain request. A failed
+    // attempt never re-arms itself. Pending work cannot cross source identity.
+    private struct CanonicalProjectionOwner: Equatable {
+        let preferred: String?
+        let pendingPair: String?
+        let active: String?
+    }
+    private var canonicalProjectionOwner: CanonicalProjectionOwner {
+        CanonicalProjectionOwner(preferred: preferredBandID, pendingPair: pendingPairID,
+                                  active: activeRevisionDeviceID)
+    }
+    private var pendingCanonicalProjectionOwner: CanonicalProjectionOwner?
     // Bound same-tail repair hints, not genuine new raw tails or pending work.
     private struct CanonicalSameTailRepair: Equatable {
         let tail: Int
@@ -1160,6 +1172,7 @@ final class BandLink: NSObject, ObservableObject {
     private var lastSameTailRepair: CanonicalSameTailRepair?
     #if DEBUG
     private var advanceProjectionProbeGenerationForTesting = false
+    private var canonicalProjectionProbeObserverForTesting: ((Bool) -> Void)?
     #endif
     private var consecutiveForegroundRecoverySlices = 0
     private static let maxForegroundRecoverySlicesPerCycle = 2
@@ -1903,6 +1916,7 @@ final class BandLink: NSObject, ObservableObject {
                 // Let the merge callback schedule canonical/morning work first.
                 DispatchQueue.main.async { [weak owner] in
                     owner?.updateHistoryResearchAvailability()
+                    owner?.resumePendingCanonicalProjectionProbe()
                 }
             }
         }
@@ -2967,8 +2981,34 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func refreshCanonicalProjectionAndContinue() {
+        guard historyForegroundActive else { return }
+        // A second external request during the first read must not be lost.
+        pendingCanonicalProjectionOwner = canonicalProjectionOwner
+        resumePendingCanonicalProjectionProbe()
+    }
+
+    private func resumePendingCanonicalProjectionProbe() {
+        guard let requestedOwner = pendingCanonicalProjectionOwner else { return }
+        guard requestedOwner == canonicalProjectionOwner else {
+            pendingCanonicalProjectionOwner = nil
+            return
+        }
+        guard !canonicalProjectionProbeInFlight, historyForegroundActive,
+              drainStartedAt == nil, !isSavingHistory else { return }
+        pendingCanonicalProjectionOwner = nil // consume exactly one external intent
         inspectCanonicalProjectionFreshness { [weak self] admitted in
-            guard let self, admitted else { return } // no immediate retry loop
+            guard let self else { return }
+            // Retry only a separately queued external request, not this
+            // result's failure or stale-generation decision. Writer/drain
+            // completion may service it later if the lane is still blocked.
+            defer { self.resumePendingCanonicalProjectionProbe() }
+            #if DEBUG
+            if let observer = self.canonicalProjectionProbeObserverForTesting {
+                observer(admitted)
+                return
+            }
+            #endif
+            guard admitted else { return }
             if self.historyNeedsHydration || self.metricsRefreshPending ||
                 (self.summary == nil && !self.retainedHistoricalSamples.isEmpty) {
                 self.recalculateRetainedMetrics()
@@ -10045,6 +10085,30 @@ final class BandLink: NSObject, ObservableObject {
             completion(admitted, self?.archiveHydrationPendingForTesting == true)
         }
     }
+
+    #if DEBUG
+    func probeCoalescedCanonicalProjectionForTesting(saved: CaptureSummary?,
+        completion: @escaping ([Bool], Bool) -> Void) {
+        _ = foregroundHistoryIntent.activate(at: Date())
+        historyRecoveryPending = false
+        summary = saved
+        days = []
+        historyNeedsHydration = false
+        metricsRefreshPending = false
+        advanceProjectionProbeGenerationForTesting = true
+        var results: [Bool] = []
+        canonicalProjectionProbeObserverForTesting = { [weak self] admitted in
+            guard let self else { return }
+            results.append(admitted)
+            if results.count == 2 {
+                self.canonicalProjectionProbeObserverForTesting = nil
+                completion(results, self.archiveHydrationPendingForTesting)
+            }
+        }
+        refreshCanonicalProjectionAndContinue() // A queued; invalidate its generation at callback
+        refreshCanonicalProjectionAndContinue() // B external intent must survive A
+    }
+    #endif
 
     func retryArchivePersistenceForTesting(completion: @escaping () -> Void) {
         mergeHistoricalArchive([]) { _ in completion() }
