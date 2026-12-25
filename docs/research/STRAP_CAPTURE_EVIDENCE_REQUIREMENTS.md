@@ -80,10 +80,11 @@ Important control-flow details:
   sends `HISTORICAL_DATA_RESULT` (`0x17`). A first chunk or a successful ACK does
   **not** establish complete overnight coverage. Repeating a peek may show the
   same unacknowledged chunk.
-- The existing `session.py` performs an ACKing history drain. Its supported
-  `--seconds`/`--out` options are a different workflow and advance offload;
-  they are not equivalent to the bridge peek. Prefer the already-retained
-  affected-night archive over starting another drain to recover old data.
+- The previous legacy `session.py` ACKing drain did not have a durable
+  exact-burst receipt and is now disabled. Its explicit `--hello-only`
+  and `--realtime` workflows remain; use the non-trimming bridge peek for
+  diagnostic history access, or the verified native STRAP pipeline for
+  normal offload. Prefer the already-retained affected-night archive.
 - Existing bridge output paths are preserved by choosing a new filename. Keep
   console output too: the final summary identifies the actual path and exit code.
   Cleanup attempts to stop streams/unsubscribe/disconnect and closes the file;
@@ -91,7 +92,7 @@ Important control-flow details:
 
 Source: `windows_bridge.py:28–77`,
 `whoop/windows_bridge.py:396–410,1322–1425,1515–1648`,
-`session.py:171–178,241–257`. No bridge/protocol code is changed by this document.
+`session.py` history-send guard. No bridge/protocol code is changed by this document.
 
 ## Fields to retain and what they resolve
 
