@@ -24,6 +24,7 @@ class ArchiveHydrationRetryContract(unittest.TestCase):
         self.assertIn('guard outcome.didHydrate else', link)
         self.assertIn('guard !recoveryFailed else', link)
         self.assertIn('outcome.durablyClean && !self.hasUnsavedArchiveRecords', link)
+        self.assertIn('if outcome.didHydrate {\n                    self.scheduleMorningMetrics(reason: \"archive_hydrated\")', link)
         # Independent old/typed policy truth table; failure never recurses.
         self.assertEqual([state == 'hydrated' for state in ('hydrated','persistedOnly','failed')],[True,False,False])
 

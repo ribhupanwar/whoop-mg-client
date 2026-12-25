@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Strap
 
@@ -66,12 +67,14 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
             stale.fulfill()
         }
         wait(for: [stale], timeout: 5)
+        #if DEBUG
         let switched = expectation(description: "New generation rejects old read")
         band.probeCanonicalProjectionFreshnessForTesting(saved: saved, advanceGeneration: true) { admitted, pending in
             XCTAssertFalse(admitted); XCTAssertTrue(pending); XCTAssertEqual(band.summary?.lastUnix, base)
             switched.fulfill()
         }
         wait(for: [switched], timeout: 5)
+        #endif
         let current = CaptureSummary.make(samples: [old, fresh], sex: .unspecified, maxHR: nil,
                                           deferStressV2: true, deferStressWindows: true)
         let same = expectation(description: "Current full snapshot does not force redundant refresh")
@@ -122,6 +125,23 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
                             archiveURL: directory.appendingPathComponent("typed.sqlite"))
         let db = try HistoryDatabase(url: band.databaseURLForTesting)
         let base = 1_800_000_000, good = fixture(base)
+        let deferred = expectation(description: "Clean persistence without a frontier is not hydration")
+        band.probeArchiveHydrationContinuationForTesting([], foreground: false) { outcome, continued in
+            XCTAssertEqual(outcome, .persistedOnly(verifiedEmptyDrainFrontierUnix: nil))
+            XCTAssertTrue(outcome.durablyClean)
+            XCTAssertFalse(continued)
+            deferred.fulfill()
+        }
+        wait(for: [deferred], timeout: 5)
+        XCTAssertTrue(band.archiveHydrationPendingForTesting)
+        let empty = expectation(description: "Legitimate empty hydrated archive")
+        band.probeArchiveHydrationContinuationForTesting([], foreground: true) { outcome, continued in
+            XCTAssertEqual(outcome, .hydrated)
+            XCTAssertTrue(continued)
+            empty.fulfill()
+        }
+        wait(for: [empty], timeout: 5)
+        XCTAssertTrue(try db.recentSamples().isEmpty)
         var raw: OpaquePointer?
         XCTAssertEqual(sqlite3_open(band.databaseURLForTesting.path, &raw), SQLITE_OK)
         defer { sqlite3_close(raw) }

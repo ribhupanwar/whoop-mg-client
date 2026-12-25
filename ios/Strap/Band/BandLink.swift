@@ -2055,11 +2055,15 @@ final class BandLink: NSObject, ObservableObject {
                         deepFrames: cachedFrames
                     )
                 }
-                self.scheduleMorningMetrics(reason: "archive_hydrated")
                 if retryFailedRevisionHandoff(self) { return }
                 releaseWriterSlot(self)
                 let outcome: HistoryArchiveMergeOutcome = self.revisionPersistenceFailed ? .failed : .hydrated
-                if !outcome.didHydrate { self.historyNeedsHydration = true; self.metricsRefreshPending = true }
+                if outcome.didHydrate {
+                    self.scheduleMorningMetrics(reason: "archive_hydrated")
+                } else {
+                    self.historyNeedsHydration = true
+                    self.metricsRefreshPending = true
+                }
                 completion(outcome)
                 if outcome.didHydrate && !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
                     self.recalculateRetainedMetrics()
@@ -10034,7 +10038,9 @@ final class BandLink: NSObject, ObservableObject {
         days = savedDays
         historyNeedsHydration = false
         metricsRefreshPending = false
+        #if DEBUG
         advanceProjectionProbeGenerationForTesting = advanceGeneration
+        #endif
         inspectCanonicalProjectionFreshness { [weak self] admitted in
             completion(admitted, self?.archiveHydrationPendingForTesting == true)
         }
