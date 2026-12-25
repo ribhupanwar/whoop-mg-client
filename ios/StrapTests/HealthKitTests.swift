@@ -52,6 +52,13 @@ final class HealthKitMappingTests: XCTestCase {
             HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
                                         operatorType: .equalTo, value: id)
         ])
+        let syncID = "strap-detected-1700000000"
+        let either = NSCompoundPredicate(orPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID, operatorType: .equalTo, value: id),
+            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeySyncIdentifier, operatorType: .equalTo, value: syncID)
+        ])
+        XCTAssertEqual(HealthKitBridge.workoutLookupPredicate(id: id, sourcePredicate: source, syncID: syncID),
+                       NSCompoundPredicate(andPredicateWithSubpredicates: [source, either]))
     }
 
     func testECGRequiresAppleWatchProductAttribution() {
@@ -306,6 +313,74 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyNapSurvivesFailedSiblingSaveAndOutOfSuffixMigration() async {
+        let noon = 1_796_904_000
+        let a = sleepSession(startUnix: noon + 1800, endUnix: noon + 2880,
+                             sourceStartUnix: noon + 1800, sourceEndUnix: noon + 3720, isEdited: true)
+        let b = sleepSession(startUnix: noon + 3000, endUnix: noon + 4200,
+                             sourceStartUnix: noon + 2520, sourceEndUnix: noon + 4200, isEdited: true)
+        let shared = HealthKitBridge.legacySleepExternalUUID(for: b)
+        XCTAssertEqual(shared, HealthKitBridge.legacySleepExternalUUID(for: a))
+        let oldB = HealthKitBridge.ExportSampleRecord(
+            externalUUID: shared, sourceTag: "strap-sleep-nap",
+            startDate: Date(timeIntervalSince1970: TimeInterval(b.startUnix)),
+            endDate: Date(timeIntervalSince1970: TimeInterval(b.endUnix)),
+            categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue)
+        let store = StatefulSleepStore()
+        store.records = [oldB]
+        store.failAfterFirstSave = true
+        let bridge = HealthKitBridge()
+        bridge.configureExportBackendForTesting(store.backend())
+        await bridge.exportNightlyMetrics(days: [], sessions: [a, b])
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .partial)
+        XCTAssertEqual(bridge.lastNightlyExportReport?.saveFailures, 1)
+        XCTAssertTrue(store.records.contains { $0.recordID == oldB.recordID })
+        XCTAssertEqual(store.deleteCalls, 0)
+        XCTAssertFalse(store.records.contains { $0.externalUUID == HealthKitBridge.sleepExternalUUID(for: b) })
+        store.failAfterFirstSave = false
+        let later = (1...13).map { n in
+            sleepSession(startUnix: noon + n * 86_400 + 1800, endUnix: noon + n * 86_400 + 2880)
+        }
+        // B remains active but is outside this bounded export pass.
+        await bridge.exportNightlyMetrics(days: [], sessions: [b, a] + later)
+        XCTAssertTrue(store.records.contains { $0.recordID == oldB.recordID })
+        let relaunched = HealthKitBridge()
+        relaunched.configureExportBackendForTesting(store.backend())
+        await relaunched.exportNightlyMetrics(days: [], sessions: [b, a])
+        XCTAssertEqual(relaunched.lastNightlyExportReport?.status, .succeeded)
+        XCTAssertFalse(store.records.contains { $0.recordID == oldB.recordID })
+        for session in [a, b] {
+            XCTAssertEqual(store.records.filter { $0.externalUUID == HealthKitBridge.sleepExternalUUID(for: session) }.count, 2)
+        }
+    }
+
+    @MainActor
+    func testSleepDeactivationDuringNewSaveDoesNotRetireLegacy() async {
+        let noon = 1_796_904_000
+        let nap = sleepSession(startUnix: noon + 1800, endUnix: noon + 3000)
+        let old = HealthKitBridge.ExportSampleRecord(
+            externalUUID: HealthKitBridge.legacySleepExternalUUID(for: nap), sourceTag: "strap-sleep-nap",
+            startDate: Date(timeIntervalSince1970: TimeInterval(nap.startUnix)),
+            endDate: Date(timeIntervalSince1970: TimeInterval(nap.endUnix)),
+            categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue)
+        let store = StatefulSleepStore()
+        store.records = [old]
+        let bridge = HealthKitBridge()
+        var backend = store.backend()
+        let save = backend.saveSamples
+        backend.saveSamples = { samples in
+            let result = await save(samples)
+            await MainActor.run { bridge.deactivate() }
+            return result
+        }
+        bridge.configureExportBackendForTesting(backend)
+        await bridge.exportNightlyMetrics(days: [], sessions: [nap])
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .cancelled)
+        XCTAssertEqual(store.deleteCalls, 0)
+        XCTAssertTrue(store.records.contains { $0.recordID == old.recordID })
+    }
+
+    @MainActor
     func testLiveWorkoutLookupFailsClosedAndDoesNotDuplicateOwnedRecords() async {
         let start = 1_796_900_000
         let id = HealthKitBridge.externalID(startUnix: start)
@@ -402,12 +477,13 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
         XCTAssertEqual(store.records.count, 3) // otherApp untouched + 2 new nap samples
         XCTAssertTrue(store.records.contains { $0.sourceTag == "com.other.sleepapp" })
 
-        // 4. Cancellation reports .cancelled without writing duplicates.
+        // 4. A cancelled caller must not enqueue a new serialized task.
         let cancelledTask = Task { @MainActor in
             await bridge.exportNightlyMetrics(days: [], sessions: [nap])
         }
         cancelledTask.cancel()
         await cancelledTask.value
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .cancelled)
         XCTAssertEqual(store.saveCalls, savesBeforeRetry)
     }
 
@@ -422,18 +498,24 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
             externalUUID: HealthKitBridge.externalID(startUnix: start),
             syncIdentifier: HealthKitBridge.externalID(startUnix: start),
             syncVersion: 1,
-            sourceTag: "strap-recorded",
+            sourceTag: "strap-live",
             startDate: Date(timeIntervalSince1970: TimeInterval(start)),
             endDate: Date(timeIntervalSince1970: TimeInterval(start + 1201)),
             activityType: .running
         )
 
-        var stored: [HealthKitBridge.ExportWorkoutRecord] = [manualLiveSameStart]
+        let manual = HealthKitBridge.ExportWorkoutRecord(
+            externalUUID: manualLiveSameStart.externalUUID, syncIdentifier: "strap-recorded-unique",
+            syncVersion: 1, sourceTag: "strap-recorded",
+            startDate: manualLiveSameStart.startDate, endDate: manualLiveSameStart.endDate, activityType: .running)
+        var stored: [HealthKitBridge.ExportWorkoutRecord] = [manualLiveSameStart, manual]
         var queryFails = 0
         var saveFails = 0
         var deleteFails = 0
         var savedMetadataVersions: [Int] = []
         var saveCount = 0
+        var hideNextWrite = false
+        var failReadback = false
 
         let bridge = HealthKitBridge()
         bridge.configureWorkoutBackendForTesting(.init(
@@ -448,6 +530,15 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
                 if saveFails > 0 { saveFails -= 1; return false }
                 let ver = (metadata[HKMetadataKeySyncVersion] as? Int) ?? 1
                 savedMetadataVersions.append(ver)
+                let syncID = metadata[HKMetadataKeySyncIdentifier] as? String
+                if failReadback { queryFails = 1; failReadback = false }
+                if hideNextWrite { hideNextWrite = false; return true }
+                // Same HKSource + sync ID: a higher version replaces, and an
+                // equal/older save must never create an independent second row.
+                if let syncID, let idx = stored.firstIndex(where: { $0.syncIdentifier == syncID }) {
+                    guard ver > (stored[idx].syncVersion ?? 0) else { return true }
+                    stored.remove(at: idx)
+                }
                 stored.append(HealthKitBridge.ExportWorkoutRecord(
                     externalUUID: metadata[HKMetadataKeyExternalUUID] as? String,
                     syncIdentifier: metadata[HKMetadataKeySyncIdentifier] as? String,
@@ -470,12 +561,12 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
             }
         ))
 
-        // 1. Initial export saves detected v1 beside strap-recorded without modifying strap-recorded.
+        // 1. Initial export saves detected v1 beside the same-start live workout without modifying it.
         await bridge.export(v1Session)
         XCTAssertEqual(bridge.lastWorkoutExportReport?.status, .succeeded)
         XCTAssertEqual(savedMetadataVersions, [1])
         XCTAssertEqual(stored.filter { $0.sourceTag == HealthKitBridge.detectedSource }.count, 1)
-        XCTAssertEqual(stored.filter { $0.sourceTag == "strap-recorded" }.count, 1)
+        XCTAssertEqual(stored.filter { $0.sourceTag == "strap-live" }.count, 1)
 
         // 2. Identical replay skips cleanly (idempotent, syncVersion stays at 1).
         await bridge.export(v1Session)
@@ -493,7 +584,15 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
         XCTAssertEqual(bridge.lastWorkoutExportReport?.status, .blocked)
         XCTAssertEqual(stored.first { $0.sourceTag == HealthKitBridge.detectedSource }?.syncVersion, 1)
 
-        // Retry with delete failure -> saves v2, reports .partial, then second retry cleans up v1 WITHOUT saving v3.
+        // A positively tagged pre-sync detected object can coexist with new sync records.
+        // HealthKit replaces v1 automatically; only the independent legacy row needs deletion.
+        let legacy = HealthKitBridge.ExportWorkoutRecord(
+            externalUUID: HealthKitBridge.externalID(startUnix: start),
+            sourceTag: HealthKitBridge.detectedSource,
+            startDate: manualLiveSameStart.startDate, endDate: manualLiveSameStart.endDate,
+            activityType: .other)
+        stored.append(legacy)
+        // A real delete failure must retain the legacy record. Retry must not write v3.
         deleteFails = 1
         await bridge.export(v2Session)
         XCTAssertEqual(bridge.lastWorkoutExportReport?.status, .partial)
@@ -510,7 +609,7 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
         XCTAssertEqual(remainingDetected.first?.activityType, .running)
         XCTAssertEqual(remainingDetected.first?.endDate, Date(timeIntervalSince1970: TimeInterval(start + 2401)))
         // Manual/recorded workout sharing the same startUnix remained completely untouched.
-        XCTAssertEqual(stored.filter { $0.sourceTag == "strap-recorded" }, [manualLiveSameStart])
+        XCTAssertEqual(stored.filter { $0.sourceTag == "strap-live" }, [manualLiveSameStart])
 
         // 4. Query failure blocks without writing.
         queryFails = 1
@@ -521,6 +620,34 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
         await bridge.export([v3Session])
         XCTAssertEqual(bridge.lastWorkoutExportReport?.status, .blocked)
         XCTAssertEqual(saveCount, savesBeforeCleanupRetry)
+
+        // Builder success without a durable matching version must not retire the last legacy copy.
+        stored.append(legacy)
+        hideNextWrite = true
+        await bridge.export(v3Session)
+        XCTAssertEqual(bridge.lastWorkoutExportReport?.saveFailures, 1)
+        XCTAssertTrue(stored.contains(legacy))
+        failReadback = true
+        await bridge.export(v3Session)
+        XCTAssertEqual(bridge.lastWorkoutExportReport?.queryFailures, 1)
+        XCTAssertTrue(stored.contains(legacy))
+        await bridge.export(v3Session)
+        XCTAssertFalse(stored.contains(legacy))
+        XCTAssertEqual(stored.filter { $0.sourceTag == "strap-live" }, [manualLiveSameStart])
+
+        XCTAssertEqual(stored.filter { $0.sourceTag == "strap-recorded" }, [manual])
+
+        // Neither the legacy start ID nor the app's HKSource alone proves detected ownership.
+        stored.append(.init(externalUUID: manualLiveSameStart.externalUUID, sourceTag: nil,
+                            startDate: manualLiveSameStart.startDate, endDate: manualLiveSameStart.endDate,
+                            activityType: .running))
+        let beforeAmbiguous = stored
+        let saves = saveCount
+        await bridge.export(v1Session)
+        XCTAssertEqual(bridge.lastWorkoutExportReport?.ownershipConflicts, 1)
+        XCTAssertEqual(bridge.lastWorkoutExportReport?.status, .blocked)
+        XCTAssertEqual(stored, beforeAmbiguous)
+        XCTAssertEqual(saveCount, saves)
     }
 
     func testAppleHealthImportIncludesBoundaryOvernightIntervalsAndPreservesProvenanceAndNoStages() async throws {
