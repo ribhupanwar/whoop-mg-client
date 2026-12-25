@@ -47,6 +47,94 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         return try XCTUnwrap(outcome).get().samples
     }
 
+    func testDurableProjectionAdmissionActualSQLiteAndGenerationFence() throws {
+        let captures = directory.appendingPathComponent("projection-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures,
+                            archiveURL: directory.appendingPathComponent("projection.sqlite"))
+        let db = try HistoryDatabase(url: band.databaseURLForTesting)
+        let base = Int(Date().timeIntervalSince1970) - 600
+        let old = fixture(base), fresh = fixture(base + 60)
+        _ = try db.commitReportingProgress([old, fresh], token: nil)
+        XCTAssertEqual(try db.commitReportingProgress([old, fresh], token: nil).changed, 0)
+        let saved = CaptureSummary.make(samples: [old], sex: .unspecified, maxHR: nil,
+                                        deferStressV2: true, deferStressWindows: true)
+        XCTAssertEqual(saved.lastUnix, base)
+        let stale = expectation(description: "Already durable rows need canonical refresh")
+        band.probeCanonicalProjectionFreshnessForTesting(saved: saved) { admitted, pending in
+            XCTAssertTrue(admitted); XCTAssertTrue(pending); XCTAssertEqual(band.summary?.lastUnix, base)
+            stale.fulfill()
+        }
+        wait(for: [stale], timeout: 5)
+        let switched = expectation(description: "New generation rejects old read")
+        band.probeCanonicalProjectionFreshnessForTesting(saved: saved, advanceGeneration: true) { admitted, pending in
+            XCTAssertFalse(admitted); XCTAssertTrue(pending); XCTAssertEqual(band.summary?.lastUnix, base)
+            switched.fulfill()
+        }
+        wait(for: [switched], timeout: 5)
+        let current = CaptureSummary.make(samples: [old, fresh], sex: .unspecified, maxHR: nil,
+                                          deferStressV2: true, deferStressWindows: true)
+        let same = expectation(description: "Current full snapshot does not force redundant refresh")
+        band.probeCanonicalProjectionFreshnessForTesting(saved: current) { admitted, pending in
+            XCTAssertTrue(admitted); XCTAssertFalse(pending); same.fulfill()
+        }
+        wait(for: [same], timeout: 5)
+        XCTAssertEqual(try db.recentSamples(), [old, fresh])
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(band.databaseURLForTesting.path, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        XCTAssertEqual(sqlite3_exec(raw, "INSERT INTO history_sample SELECT unix+61,payload FROM history_sample WHERE unix=\(base)", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try db.verifiedCanonicalProjectionTail(atOrBefore: base+120))
+        let invalid = expectation(description: "Mismatched SQL/header tail withheld")
+        band.probeCanonicalProjectionFreshnessForTesting(saved: current) { admitted, pending in
+            XCTAssertFalse(admitted); XCTAssertTrue(pending); invalid.fulfill()
+        }
+        wait(for: [invalid], timeout: 5)
+        XCTAssertEqual(try db.samples(from: base, through: base), [old])
+    }
+
+    func testMissingProjectionProbeDoesNotCreateDatabaseAndEmptyRules() throws {
+        let missing = expectation(description: "Absent database stays absent")
+        writer.inspectCanonicalProjectionTail { result in
+            if case .failure(let error) = result { XCTFail("Unexpected absent-file error: \(error)") }
+            XCTAssertNil(try? result.get())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: self.writer.databaseURL.path))
+            missing.fulfill()
+        }
+        wait(for: [missing], timeout: 5)
+        let base = 1_800_000_000
+        func admission(_ tail: Int?, _ published: Int?, saved: Bool = true,
+                       missing: Bool = false, outdated: Bool = false) -> HistoryArchiveMergePolicy.ProjectionAdmission {
+            HistoryArchiveMergePolicy.projectionAdmission(verifiedTail: tail, publishedTail: published,
+                hasSavedMetrics: saved, missingCanonicalDay: missing, outdatedStressModel: outdated)
+        }
+        XCTAssertEqual(admission(base, base), .current)
+        XCTAssertEqual(admission(base, base, missing: true), .refresh)
+        XCTAssertEqual(admission(base, base, outdated: true), .refresh)
+        XCTAssertEqual(admission(nil,base), .deferred)
+        XCTAssertEqual(admission(nil,nil,saved:false), .current)
+    }
+
+    func testTypedFailedHydrationPreservesDurableRowsAndCannotRecurse() throws {
+        let captures = directory.appendingPathComponent("typed-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures,
+                            archiveURL: directory.appendingPathComponent("typed.sqlite"))
+        let db = try HistoryDatabase(url: band.databaseURLForTesting)
+        let base = 1_800_000_000, good = fixture(base)
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(band.databaseURLForTesting.path, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        XCTAssertEqual(sqlite3_exec(raw, "INSERT INTO history_sample(unix,payload) VALUES(\(base+1),X'7B')", nil, nil, nil), SQLITE_OK)
+        let failure = expectation(description: "Failed read cannot invoke canonical continuation")
+        band.probeArchiveHydrationContinuationForTesting([good], foreground: true) { outcome, continued in
+            XCTAssertEqual(outcome, .failed); XCTAssertFalse(continued); failure.fulfill()
+        }
+        wait(for: [failure], timeout: 5)
+        XCTAssertTrue(band.archiveHydrationPendingForTesting)
+        XCTAssertEqual(try db.samples(from: base, through: base), [good])
+    }
+
     func testRouteMatrix() {
         XCTAssertEqual(HistoryArchiveMergePolicy.route(foregroundActive: true, drainActive: false), .persistAndHydrate)
         XCTAssertEqual(HistoryArchiveMergePolicy.route(foregroundActive: true, drainActive: true), .persistOnly)
