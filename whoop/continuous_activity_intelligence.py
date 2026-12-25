@@ -516,18 +516,30 @@ _TITAN_TO_SPORT: dict[str, SportKind] = {
 }
 
 
+def _has_full_gyro(rec: IMUBuffer) -> bool:
+    meta = rec.raw_metadata
+    return rec.gyro_count == rec.accel_count and (
+        meta is None or (meta.gyro_odr_raw == 100 and meta.gyro_count_raw == 100)
+    )
+
+
 def _extract_window_raw_imu(
     window_v18: Sequence[V18Sample],
     r21_raw_by_unix: dict[int, IMUBuffer] | None,
     *,
     target_hz: float = 25.0,
+    max_seconds: int | None = None,
 ) -> tuple[list[float], list[float], list[float], list[float] | None, list[float] | None, list[float] | None, int, int] | None:
     if not r21_raw_by_unix:
         return None
     # Walk back from the decision time. An older complete run is stale if
     # the newest packet is absent, incomplete or from another acquisition.
     recs: list[IMUBuffer] = []
-    for sample in reversed(window_v18):
+    # Derive availability and rail counts before reducing samples, on the
+    # same interval the caller will consume. The default still exposes the
+    # entire contiguous interval for the HMM join and the strength veto.
+    source = window_v18 if max_seconds is None else window_v18[-max_seconds:]
+    for sample in reversed(source):
         rec = r21_raw_by_unix.get(sample.unix)
         if rec is None or rec.unix != sample.unix or not 0 <= rec.header.subsec_q15 < 32768:
             break
@@ -569,10 +581,7 @@ def _extract_window_raw_imu(
             ax.append(sum(v[0] for v in blk_a) / stride)
             ay.append(sum(v[1] for v in blk_a) / stride)
             az.append(sum(v[2] for v in blk_a) / stride)
-        meta = rec.raw_metadata
-        if has_g and rec.gyro_count == na and (
-            meta is None or (meta.gyro_odr_raw == 100 and meta.gyro_count_raw == 100)
-        ):
+        if has_g and _has_full_gyro(rec):
             for j in range(0, na - stride + 1, stride):
                 blk_g = rec.gyro_dps[j : j + stride]
                 gx.append(sum(v[0] for v in blk_g) / stride)
@@ -763,24 +772,18 @@ def detect_continuous_workouts(
             w_titan_conf: float | None = None
             if bundle is not None and hmm_filter is not None and (kind != SportKind.STATIONARY_REST or macc >= 0.045):
                 raw_win = _extract_window_raw_imu(w, r21_raw_by_unix, target_hz=25.0)
-                if raw_win is not None:
+                cardio_win = _extract_window_raw_imu(w, r21_raw_by_unix, target_hz=25.0, max_seconds=5)
+                if raw_win is not None and cardio_win is not None:
                     ax_w, ay_w, az_w, gx_w, gy_w, gz_w, ar_cnt, gr_cnt = raw_win
-                    # Use trailing 5s (125 samples @ 25 Hz) matching TITAN V2 cardio window horizon
-                    sub = min(len(ax_w), 125)
+                    ax_sub, ay_sub, az_sub, gx_sub, gy_sub, gz_sub, ar_sub, gr_sub = cardio_win
                     q_ok, _, _ = assess_r21_window_quality_v2(
-                        ax_w[-sub:], ay_w[-sub:], az_w[-sub:],
-                        gx_w[-sub:] if gx_w is not None else None,
-                        gy_w[-sub:] if gy_w is not None else None,
-                        gz_w[-sub:] if gz_w is not None else None,
-                        accel_rail_samples=ar_cnt, gyro_rail_samples=gr_cnt,
+                        ax_sub, ay_sub, az_sub, gx_sub, gy_sub, gz_sub,
+                        accel_rail_samples=ar_sub, gyro_rail_samples=gr_sub,
                     )
-                    c_mod = bundle.cardio_6axis if gx_w is not None else bundle.cardio_accel
+                    c_mod = bundle.cardio_6axis if gx_sub is not None else bundle.cardio_accel
                     if q_ok and c_mod is not None:
                         fv = extract_titan_cardio_features_v2(
-                            ax_w[-sub:], ay_w[-sub:], az_w[-sub:],
-                            gx_w[-sub:] if gx_w is not None else None,
-                            gy_w[-sub:] if gy_w is not None else None,
-                            gz_w[-sub:] if gz_w is not None else None,
+                            ax_sub, ay_sub, az_sub, gx_sub, gy_sub, gz_sub,
                             sample_rate_hz=25.0,
                             orientation_mode=OrientationMode.MOUNT_INVARIANT,
                         )
@@ -794,9 +797,18 @@ def detect_continuous_workouts(
                         # to reach the previous observation, including its packet
                         # so a sequence break on the very next second is visible.
                         first_raw = w[-1].unix + 1 - len(ax_w) // 25
-                        has_gyro = gx_w is not None
+                        has_gyro = gx_sub is not None
+                        # A six-axis observation cannot bridge a missing gyro
+                        # packet between observations, even if the two scored
+                        # suffixes are complete.
+                        gyro_join_ok = not has_gyro or (
+                            previous_motion is not None and previous_motion[0] >= first_raw
+                            and all((row := r21_raw_by_unix.get(u)) is not None and _has_full_gyro(row)
+                                    for u in range(previous_motion[0], w[-1].unix + 1))
+                        )
                         if (previous_motion is None or previous_motion[0] < first_raw
-                                or previous_motion[1] != has_gyro or pred.rejected_reason == "ood_z_radius"):
+                                or previous_motion[1] != has_gyro or not gyro_join_ok
+                                or pred.rejected_reason == "ood_z_radius"):
                             hmm_filter.reset()
                         if pred.rejected_reason != "ood_z_radius":
                             last_motion = (w[-1].unix, has_gyro)
@@ -834,10 +846,22 @@ def detect_continuous_workouts(
 
                     # Eliminate false daily strength_training when full IMU shows zero periodic sets & no high cardio drive
                     if q_ok and kind == SportKind.STRENGTH_TRAINING and w_titan_sport in (None, "rest"):
-                        _, rep_meta = count_reps_physics_v2(ax_w, ay_w, az_w, gx_w, gy_w, gz_w, hz=25.0)
-                        if (not rep_meta.get("is_periodic_set", False)) and (mhr - use_base) < 24.0:
-                            kind = SportKind.UNKNOWN
-                            conf = min(0.45, conf)
+                        # This veto examines the longer run. Preserve its
+                        # existing conservative admission and channel route;
+                        # a clean cardio suffix cannot authorize older data.
+                        sub = len(ax_sub)
+                        full_ok, _, _ = assess_r21_window_quality_v2(
+                            ax_w[-sub:], ay_w[-sub:], az_w[-sub:],
+                            gx_w[-sub:] if gx_w is not None else None,
+                            gy_w[-sub:] if gy_w is not None else None,
+                            gz_w[-sub:] if gz_w is not None else None,
+                            accel_rail_samples=ar_cnt, gyro_rail_samples=gr_cnt,
+                        )
+                        if full_ok:
+                            _, rep_meta = count_reps_physics_v2(ax_w, ay_w, az_w, gx_w, gy_w, gz_w, hz=25.0)
+                            if (not rep_meta.get("is_periodic_set", False)) and (mhr - use_base) < 24.0:
+                                kind = SportKind.UNKNOWN
+                                conf = min(0.45, conf)
 
             if kind not in (SportKind.STATIONARY_REST, SportKind.UNKNOWN):
                 if latched_base is None:

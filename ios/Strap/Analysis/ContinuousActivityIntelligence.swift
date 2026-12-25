@@ -37,6 +37,47 @@ enum ContinuousActivityIntelligence {
         let gyroRailSamples: Int
         var recordIndex: UInt32? = nil
         var subsecQ15: UInt16? = nil
+
+        var hasFullGyro: Bool {
+            gxDPS?.count == 25 && gyDPS?.count == 25 && gzDPS?.count == 25
+        }
+    }
+
+    struct RawMotionInput {
+        var ax: [Double] = [], ay: [Double] = [], az: [Double] = []
+        var gx: [Double] = [], gy: [Double] = [], gz: [Double] = []
+        var hasGyro = true
+        var accelRails = 0, gyroRails = 0
+    }
+
+    // Build axes, availability and raw rail counts over the same records.
+    // Keep the complete contiguous run independently for the HMM join and
+    // strength veto. This preserves the existing rail denominator policy.
+    static func assembleMotion(_ recs: [RawIMUSecondWindow], maxSeconds: Int? = nil) -> RawMotionInput {
+        var input = RawMotionInput()
+        let source = recs.suffix(maxSeconds ?? recs.count)
+        for rec in source {
+            input.accelRails += rec.accelRailSamples
+            input.gyroRails += rec.gyroRailSamples
+            input.ax.append(contentsOf: rec.ax)
+            input.ay.append(contentsOf: rec.ay)
+            input.az.append(contentsOf: rec.az)
+            if input.hasGyro, rec.hasFullGyro, let gx = rec.gxDPS, let gy = rec.gyDPS, let gz = rec.gzDPS {
+                input.gx.append(contentsOf: gx)
+                input.gy.append(contentsOf: gy)
+                input.gz.append(contentsOf: gz)
+            } else {
+                input.hasGyro = false
+            }
+        }
+        return input
+    }
+
+    static func motionJoinIsContinuous(previousEnd: Int, previousHasGyro: Bool,
+                                       currentHasGyro: Bool, records: [RawIMUSecondWindow]) -> Bool {
+        guard let first = records.first, previousEnd >= first.unix,
+              previousHasGyro == currentHasGyro else { return false }
+        return !currentHasGyro || records.filter { $0.unix >= previousEnd }.allSatisfy(\.hasFullGyro)
     }
 
     // Return only a complete suffix ending at this decision. A short or
@@ -786,29 +827,18 @@ enum ContinuousActivityIntelligence {
 
                 if let bundle = v2Bundle, let hmm = hmmFilter, (ev.sport != .stationaryRest || ev.meanAccel >= 0.045) {
                     let recs = trailingMotion(slice, raw: rawIMUByUnix)
-                    if let firstRaw = recs.first {
-                        var axW: [Double] = [], ayW: [Double] = [], azW: [Double] = []
-                        var gxW: [Double] = [], gyW: [Double] = [], gzW: [Double] = []
-                        var hasG = true, arCnt = 0, grCnt = 0
-                        for rec in recs {
-                            arCnt += rec.accelRailSamples
-                            grCnt += rec.gyroRailSamples
-                            axW.append(contentsOf: rec.ax); ayW.append(contentsOf: rec.ay); azW.append(contentsOf: rec.az)
-                            if hasG, let gx = rec.gxDPS, let gy = rec.gyDPS, let gz = rec.gzDPS, gx.count == 25, gy.count == 25, gz.count == 25 {
-                                gxW.append(contentsOf: gx); gyW.append(contentsOf: gy); gzW.append(contentsOf: gz)
-                            } else {
-                                hasG = false
-                            }
-                        }
-                        if axW.count >= 25 {
-                            let sub = min(axW.count, 125)
-                            let axSub = Array(axW.suffix(sub)), aySub = Array(ayW.suffix(sub)), azSub = Array(azW.suffix(sub))
-                            let gxSub = hasG ? Array(gxW.suffix(sub)) : nil
-                            let gySub = hasG ? Array(gyW.suffix(sub)) : nil
-                            let gzSub = hasG ? Array(gzW.suffix(sub)) : nil
+                    if !recs.isEmpty {
+                        let full = assembleMotion(recs)
+                        let cardio = assembleMotion(recs, maxSeconds: 5)
+                        if !cardio.ax.isEmpty {
+                            let axSub = cardio.ax, aySub = cardio.ay, azSub = cardio.az
+                            let hasG = cardio.hasGyro
+                            let gxSub = hasG ? cardio.gx : nil
+                            let gySub = hasG ? cardio.gy : nil
+                            let gzSub = hasG ? cardio.gz : nil
                             let q = TitanActivityIntelligence.assessR21WindowQualityV2(
                                 ax: axSub, ay: aySub, az: azSub, gxDPS: gxSub, gyDPS: gySub, gzDPS: gzSub,
-                                accelRailSamples: arCnt, gyroRailSamples: grCnt
+                                accelRailSamples: cardio.accelRails, gyroRailSamples: cardio.gyroRails
                             )
                             let model = hasG ? bundle.cardio6Axis : bundle.cardioAccel
                             let stepSPM = provenanceIsolatedStepRateSPM(slice)
@@ -825,8 +855,9 @@ enum ContinuousActivityIntelligence {
                                 }
                                 // Require overlap at the last observation itself,
                                 // including the sequence check across the join.
-                                let continuous = previousMotion.map {
-                                    $0.end >= firstRaw.unix && $0.hasGyro == hasG
+                                let continuous = previousMotion.map { previous in
+                                    motionJoinIsContinuous(previousEnd: previous.end, previousHasGyro: previous.hasGyro,
+                                                           currentHasGyro: hasG, records: recs)
                                 } ?? false
                                 if !continuous || pred.rejectedReason == "ood_z_radius" { hmm.reset() }
                                 if pred.rejectedReason != "ood_z_radius" {
@@ -864,14 +895,29 @@ enum ContinuousActivityIntelligence {
                                 }
                             }
                             if q.ok && ev.sport == .strengthTraining && (ev.titanV2Sport == nil || ev.titanV2Sport == "rest") {
-                                let repRes = TitanActivityIntelligence.countRepsPhysicsV2(
-                                    ax: axW, ay: ayW, az: azW,
-                                    gxDPS: hasG ? gxW : nil, gyDPS: hasG ? gyW : nil, gzDPS: hasG ? gzW : nil,
-                                    hz: 25.0
+                                // Preserve the strength veto's prior
+                                // conservative gate on the longer run.
+                                let sub = axSub.count
+                                let fullQuality = TitanActivityIntelligence.assessR21WindowQualityV2(
+                                    ax: Array(full.ax.suffix(sub)), ay: Array(full.ay.suffix(sub)),
+                                    az: Array(full.az.suffix(sub)),
+                                    gxDPS: full.hasGyro ? Array(full.gx.suffix(sub)) : nil,
+                                    gyDPS: full.hasGyro ? Array(full.gy.suffix(sub)) : nil,
+                                    gzDPS: full.hasGyro ? Array(full.gz.suffix(sub)) : nil,
+                                    accelRailSamples: full.accelRails, gyroRailSamples: full.gyroRails
                                 )
-                                if !repRes.isPeriodicSet && (ev.meanHR - useBase) < 24.0 {
-                                    ev.sport = .unknown
-                                    ev.confidence = min(0.45, ev.confidence)
+                                if fullQuality.ok {
+                                    let repRes = TitanActivityIntelligence.countRepsPhysicsV2(
+                                        ax: full.ax, ay: full.ay, az: full.az,
+                                        gxDPS: full.hasGyro ? full.gx : nil,
+                                        gyDPS: full.hasGyro ? full.gy : nil,
+                                        gzDPS: full.hasGyro ? full.gz : nil,
+                                        hz: 25.0
+                                    )
+                                    if !repRes.isPeriodicSet && (ev.meanHR - useBase) < 24.0 {
+                                        ev.sport = .unknown
+                                        ev.confidence = min(0.45, ev.confidence)
+                                    }
                                 }
                             }
                         }
