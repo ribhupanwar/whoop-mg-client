@@ -2114,6 +2114,7 @@ final class BandLink: NSObject, ObservableObject {
     private var hrSubscriptionConfirmedAt: Date?
     private(set) var hrConnectedAt: Date?
     private var reconnectWork: DispatchWorkItem?
+    private var reconnectWakeID: UUID?
     private var reconnectAttempt = 0
     private static let restoreIdentifier = "com.strap.band.central.v1"
     private static let firmwareRevisionUUID = CBUUID(string: "2A26")
@@ -4585,8 +4586,7 @@ final class BandLink: NSObject, ObservableObject {
             lastMessage = "Retrying saved strap connection and discovery…"
             central.cancelPeripheralConnection(peripheral)
             self.peripheral = nil
-            reconnectWork?.cancel()
-            reconnectWork = nil
+            cancelReconnectWake()
             if central.state == .poweredOn { beginScan() }
             return
         }
@@ -4678,8 +4678,7 @@ final class BandLink: NSObject, ObservableObject {
            current.identifier != target.identifier {
             central.cancelPeripheralConnection(current)
         }
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         reconnectAttempt = 0
         resetLink()
         if preferredBandID != band.id {
@@ -4827,8 +4826,7 @@ final class BandLink: NSObject, ObservableObject {
         bondRecoveryPausedAt = nil
         wantsConnection = false
         forgetPreferredBand()
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         reconnectAttempt = 0
         if let peripheral {
             central.cancelPeripheralConnection(peripheral)
@@ -4844,7 +4842,7 @@ final class BandLink: NSObject, ObservableObject {
     func autoConnectIfNeeded() {
         guard !explicitlyDisconnected, !pickerMode, pendingPairID == nil else { return }
         let now = Date()
-        if let notBefore = reconnectNotBefore, now < notBefore { return }
+        if deferReconnectUntilEligible(now: now) { return }
         guard let id = preferredBandID, !id.isEmpty else {
             if peripheral == nil && status != .scanning {
                 status = .unpaired
@@ -4899,8 +4897,7 @@ final class BandLink: NSObject, ObservableObject {
         wantsConnection = true
 
         // 5. Reset retry counter and attempt immediate reconnect
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         reconnectAttempt = 0
         reconnectSavedPeripheralOrScan()
     }
@@ -4914,8 +4911,7 @@ final class BandLink: NSObject, ObservableObject {
         guard pendingPairID == nil else { return }
         pairingFailure = nil
         stopPicker()
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         scanTimeout?.cancel()
         scanTimeout = nil
         if let current = peripheral, current.state == .connecting {
@@ -4979,8 +4975,7 @@ final class BandLink: NSObject, ObservableObject {
         bondRecoveryPausedAt = nil
         abortPendingPair("Pairing cancelled.", restorePrevious: false)
         wantsConnection = false
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         reconnectAttempt = 0
         if drainStartedAt != nil {
             sendHistoricalAbortIfConnected()
@@ -5323,10 +5318,10 @@ final class BandLink: NSObject, ObservableObject {
     private func reconnectSavedPeripheralOrScan() {
         guard wantsConnection, !explicitlyDisconnected, central.state == .poweredOn, !pickerMode, pendingPairID == nil else { return }
         guard !restorationCoordinator.awaitingPowerOn else { return }
-        if let notBefore = reconnectNotBefore, Date() < notBefore { return }
         if let peripheral, peripheral.state == .connected || peripheral.state == .connecting {
             return
         }
+        if deferReconnectUntilEligible() { return }
 
         // Tier 1: Instant reconnect if iOS already maintains an active BLE link
         let connected = central.retrieveConnectedPeripherals(withServices: [BandUUID.service])
@@ -5353,11 +5348,77 @@ final class BandLink: NSObject, ObservableObject {
         beginScan()
     }
 
+    private func cancelReconnectWake() {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectWakeID = nil
+    }
+
+    /// Preserve the original retry floor when Bluetooth temporarily disappears.
+    /// Every automatic path uses the same deadline; power-on can restore the
+    /// one cancelled wake without charging another attempt or connecting early.
+    private func deferReconnectUntilEligible(now: Date = Date()) -> Bool {
+        let eligible = wantsConnection && !explicitlyDisconnected && central.state == .poweredOn
+            && !pickerMode && pendingPairID == nil && preferredBandID?.isEmpty == false
+            && !restorationCoordinator.awaitingPowerOn && !isBondRecoveryPauseActive(at: now)
+            && peripheral?.state != .connecting && peripheral?.state != .connected
+        switch ReconnectBackoffPolicy.cooldownWakeAction(
+            notBefore: reconnectNotBefore, now: now,
+            wakeArmed: reconnectWork != nil, eligible: eligible
+        ) {
+        case .noActiveFloor:
+            // Due or explicitly cleared. The caller still owns connection eligibility. Retire a pending work item before the
+            // caller proceeds so a second wake cannot initiate another request.
+            reconnectNotBefore = nil
+            cancelReconnectWake()
+            return false
+        case .hold:
+            cancelReconnectWake()
+            return true
+        case .keepExisting:
+            return true
+        case .arm(let delay):
+            guard let deadline = reconnectNotBefore, let peer = preferredBandID else { return true }
+            let generation = connectionGeneration
+            let wakeID = UUID()
+            reconnectWakeID = wakeID
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                guard self.generationGate.accept(callbackGeneration: generation) else {
+                    self.staleCallbackRejections = self.generationGate.staleCallbackRejections
+                    return
+                }
+                guard ReconnectBackoffPolicy.matchesCooldownWake(
+                    deadline: deadline, peer: peer, wakeID: wakeID,
+                    currentDeadline: self.reconnectNotBefore, currentPeer: self.preferredBandID,
+                    currentWakeID: self.reconnectWakeID
+                ) else { return }
+                self.reconnectWork = nil
+                self.reconnectWakeID = nil
+                // The central can go OFF or enter another unavailable state
+                // before this fires. Do not consume the floor or connect.
+                guard self.wantsConnection, !self.explicitlyDisconnected,
+                      self.central.state == .poweredOn, !self.pickerMode,
+                      self.pendingPairID == nil, !self.isBondRecoveryPauseActive() else { return }
+                // Reevaluate against current time (including backward clock
+                // movement), instead of clearing the preserved deadline early.
+                self.reconnectSavedPeripheralOrScan()
+            }
+            reconnectWork = work
+            let attempt = max(1, reconnectAttempt)
+            let reason = lastDisconnectionReason ?? .peripheralDisconnected(code: nil, domain: nil)
+            status = .reconnecting(attempt: attempt)
+            transportLifecycle = .reconnecting(attempt: attempt, reason: reason)
+            lastConnectionRepair = "Fast failure cooldown"
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.001, delay), execute: work)
+            return true
+        }
+    }
+
     private func scheduleReconnect(wasAuthenticated: Bool = false, fastFailure: Bool = false) {
         guard wantsConnection, central.state == .poweredOn, !pickerMode,
               pendingPairID == nil, preferredBandID != nil else { return }
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         reconnectAttempt = min(reconnectAttempt + 1, ReconnectBackoffPolicy.maximumAttempts)
         status = .reconnecting(attempt: reconnectAttempt)
         let reason = lastDisconnectionReason ?? .peripheralDisconnected(code: nil, domain: nil)
@@ -5371,21 +5432,9 @@ final class BandLink: NSObject, ObservableObject {
             reconnectSavedPeripheralOrScan()
             return
         }
-        reconnectNotBefore = Date().addingTimeInterval(delay)
-        lastConnectionRepair = "Fast failure cooldown"
-        let generation = connectionGeneration
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            guard self.generationGate.accept(callbackGeneration: generation) else {
-                self.staleCallbackRejections = self.generationGate.staleCallbackRejections
-                return
-            }
-            guard self.wantsConnection, self.central.state == .poweredOn else { return }
-            self.reconnectNotBefore = nil
-            self.reconnectSavedPeripheralOrScan()
-        }
-        reconnectWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        let now = Date()
+        reconnectNotBefore = now.addingTimeInterval(delay)
+        _ = deferReconnectUntilEligible(now: now)
     }
 
     func setWorkoutIMUStreamRequestedForTesting(_ enabled: Bool) {
@@ -5747,6 +5796,7 @@ final class BandLink: NSObject, ObservableObject {
         linkGeneration = UUID()
         generationGate.advance()
         connectionGeneration = generationGate.generation
+        cancelReconnectWake()
         singleFlightConnectTargetID = nil
         restoredConnectingDeadline?.cancel()
         restoredConnectingDeadline = nil
@@ -10486,8 +10536,6 @@ extension BandLink: CBCentralManagerDelegate {
             isLiveSession = false
             sessionStartedUnix = nil
             liveSamples = []
-            reconnectWork?.cancel()
-            reconnectWork = nil
             if pickerMode {
                 pickerTimeout?.cancel()
                 pickerTimeout = nil
@@ -10498,14 +10546,17 @@ extension BandLink: CBCentralManagerDelegate {
             transportLifecycle = .bluetoothUnavailable(.poweredOff)
             refreshRecordedTodaySteps()
         case .unauthorized:
+            cancelReconnectWake()
             lastDisconnectionReason = .bluetoothUnauthorized
             status = .unauthorized
             transportLifecycle = .bluetoothUnavailable(.permissionDenied)
         case .unsupported:
+            cancelReconnectWake()
             lastDisconnectionReason = .bluetoothUnsupported
             status = .unsupported
             transportLifecycle = .bluetoothUnavailable(.unsupported)
         default:
+            cancelReconnectWake()
             status = .idle
             transportLifecycle = .bluetoothUnavailable(.initializing)
         }
@@ -10600,8 +10651,7 @@ extension BandLink: CBCentralManagerDelegate {
         scanTimeout?.cancel()
         scanTimeout = nil
         central.stopScan()
-        reconnectWork?.cancel()
-        reconnectWork = nil
+        cancelReconnectWake()
         reconnectAttempt = 0
         pendingPairDeadline?.cancel()
         pendingPairDeadline = nil
@@ -10662,8 +10712,7 @@ extension BandLink: CBCentralManagerDelegate {
             // Retain the known identity; stop active retries and permit only
             // a bounded recovery probe. A true stale OS bond may need user action.
             wantsConnection = false
-            reconnectWork?.cancel()
-            reconnectWork = nil
+            cancelReconnectWake()
             bondRecoveryPausedAt = Date()
             lastConnectionRepair = "Bond recovery paused"
             let message = "Bluetooth pairing was removed. If recovery fails, forget the WHOOP in iPhone Bluetooth settings and use Search Other Band."
