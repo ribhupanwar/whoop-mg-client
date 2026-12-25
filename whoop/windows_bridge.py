@@ -667,9 +667,10 @@ class PendingAckTracker:
                 remaining.append((op, seq, fut))
         self._waiters = remaining
 
-        # Some firmware builds echo origin_seq=0 for certain commands; only use as
-        # fallback when exactly one waiter is registered for that opcode.
-        if not matched:
+        # Preserve the documented origin_seq=0 compatibility fallback only
+        # for one same-op waiter. An unmatched nonzero origin is a different
+        # command occurrence, never confirmation of the current request.
+        if not matched and ack.origin_seq == 0:
             same_op = [w for w in self._waiters if not w[2].done() and w[0] == ack.opcode]
             if len(same_op) == 1:
                 _, _, fut = same_op[0]
@@ -791,7 +792,10 @@ class BridgeState:
 
     on_hr_reading: Callable[[dict[str, Any]], None] | None = None
     on_imu_reading: Callable[[dict[str, Any]], None] | None = None
+    # Live event observations only. Archived copies have an independent
+    # diagnostic callback and remain in the raw/decoded capture.
     on_event_reading: Callable[[dict[str, Any]], None] | None = None
+    on_archived_event_reading: Callable[[dict[str, Any]], None] | None = None
 
     def elapsed(self) -> float:
         return round(time.monotonic() - self.t0, 4)
@@ -1002,13 +1006,23 @@ class BridgeState:
         if pkt_type == PacketType.EVENT:
             evt = decode_hardware_event_inner(inner)
             if evt is not None:
-                if "wrist_on" in evt:
-                    self.wrist_on = evt["wrist_on"]
-                if "charging" in evt:
-                    self.charging = evt["charging"]
-                self._write({"type": "decoded", "kind": "event", "t": t, **evt})
-                if self.on_event_reading is not None:
+                # Only the actual subscribed event characteristic can carry
+                # live state transitions. Stored copies on DATA belong to the
+                # archive; unknown routes stay diagnostic rather than live.
+                live = uuid_lower == GEN5.events.lower()
+                archived = uuid_lower == GEN5.data.lower()
+                if live:
+                    if "wrist_on" in evt:
+                        self.wrist_on = evt["wrist_on"]
+                    if "charging" in evt:
+                        self.charging = evt["charging"]
+                source = "live_event" if live else ("historical_data" if archived else "unknown_route")
+                self._write({"type": "decoded", "kind": "event", "t": t,
+                             "event_source": source, **evt})
+                if live and self.on_event_reading is not None:
                     self.on_event_reading({"t": t, **evt})
+                elif archived and self.on_archived_event_reading is not None:
+                    self.on_archived_event_reading({"t": t, "event_source": source, **evt})
             else:
                 self._record_rejection(char_key, type_hex, len(inner), "event_invalid", t)
             return
