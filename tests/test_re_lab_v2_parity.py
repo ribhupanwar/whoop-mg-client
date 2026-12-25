@@ -131,7 +131,11 @@ class ReLabV2ParityTests(unittest.TestCase):
         dr_zero = decode_data_range_response(zero_body)
         self.assertIsNotNone(dr_zero)
         assert dr_zero is not None
-        self.assertTrue(dr_zero.is_empty)
+        self.assertTrue(dr_zero.is_all_zero_failure)
+        self.assertFalse(dr_zero.has_valid_ring_geometry)
+        self.assertFalse(dr_zero.is_empty)
+        self.assertFalse(dr_zero.has_zero_backlog)
+        self.assertIsNone(dr_zero.validated_pages_behind)
         self.assertEqual(dr_zero.total_pages, 0)
         self.assertEqual(dr_zero.free_records, 0)
 

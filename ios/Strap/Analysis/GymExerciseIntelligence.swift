@@ -2226,10 +2226,19 @@ enum GymExerciseIntelligence {
         let norm = raw.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
         guard norm.isFinite, norm > 1e-12 else { return (nil, nil, 0.0, 0.0) }
         let e = raw.map { $0 / norm }
-        let exScores = centroids.map { cls, cts -> (String, Double) in
-            let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
-            return (cls, s)
-        }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
+        var exScores: [(String, Double)] = []
+        for (cls, cts) in centroids {
+            let scores: [Double] = cts.map { centroid in
+                zip(e, centroid).reduce(0.0) { (sum: Double, pair: (Double, Double)) -> Double in
+                    sum + pair.0 * pair.1
+                }
+            }
+            exScores.append((cls, scores.max() ?? 0.0))
+        }
+        exScores.sort { lhs, rhs in
+            if lhs.1 == rhs.1 { return lhs.0 < rhs.0 }
+            return lhs.1 > rhs.1
+        }
         guard exScores.allSatisfy({ $0.1.isFinite }) else { return (nil, nil, 0.0, 0.0) }
         var famScores: [String: Double] = [:]
         for (cls, sc) in exScores {

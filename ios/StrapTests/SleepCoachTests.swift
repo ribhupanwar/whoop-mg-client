@@ -451,10 +451,13 @@ final class SleepCoachTests: XCTestCase {
         XCTAssertEqual(unrepresented.additionalHours, 0.5, accuracy: 0.0001)
 
         // When a correction key invalidates the nap's stored window, stale nap must not credit debt.
-        let napKey = SleepCorrectionStore.key(for: nap.sourcePeriod)
+        let corrections = SleepCorrectionStore.saving(
+            [napStart, napEnd - 900], for: nap.sourcePeriod, overrides: [:]
+        )
+        XCTAssertEqual(corrections[String(nap.sourcePeriod.startUnix)], [napStart, napEnd - 900])
         let invalidated = SleepCoach.livePlan(
             baseNeedHours: 8.0, intent: .easy, days: prior, sessions: [nap],
-            corrections: [napKey: [napStart, napEnd - 900]],
+            corrections: corrections,
             liveDayStrain: 14.0, liveDayStrainDateKey: todayKey,
             wakeMinutes: 420, scheduledWake: nil, now: evening, calendar: cal
         )

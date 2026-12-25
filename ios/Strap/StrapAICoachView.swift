@@ -58,7 +58,8 @@ struct StrapAICoachView: View {
             detectedActivities: store.detectedBandActivities,
             manualActivities: store.manualActivities,
             healthMonitor: store.healthMonitor,
-            now: now
+            now: now,
+            dailyVitals: vitals
         )
     }
 
