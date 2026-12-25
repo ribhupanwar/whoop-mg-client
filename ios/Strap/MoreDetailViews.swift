@@ -444,7 +444,9 @@ private func makeDiagnosticContext(store: AppStore, anonymized: Bool) -> Persist
         totalDataReassemblyDrops: pipeline.totalDataReassemblyDrops,
         rejectedByReason: rejectedCounters, unavailableReasons: unavailableReasons,
         firmwareRevision: store.band.firmwareRevision, hardwareRevision: store.band.hardwareRevision,
-        model: store.band.modelNumber ?? store.band.bandName ?? store.band.preferredBandName)
+        model: PersistenceDiagnostics.diagnosticModelLabel(modelNumber: store.band.modelNumber,
+            bandName: store.band.bandName, preferredBandName: store.band.preferredBandName, anonymized: anonymized),
+        hardwareModelNumber: store.band.modelNumber)
 }
 
 // MARK: - 3. Data Management View
@@ -1318,7 +1320,7 @@ struct DiagnosticsSupportView: View {
                             Text("Anonymize Hardware Identifiers")
                                 .font(StrapTypography.body(13, weight: .medium))
                                 .foregroundStyle(Color.appFG)
-                            Text("Hides paired identity in the summary. Raw sensor evidence can still identify the device.")
+                            Text("Hides paired identity in the summary. Raw sensor records and BLE logs can still identify the device.")
                                 .font(StrapTypography.body(10.5))
                                 .foregroundStyle(Color.appMuted)
                         }

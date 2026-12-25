@@ -78,7 +78,16 @@ enum PersistenceDiagnostics {
         var firmwareRevision: String? = nil
         var hardwareRevision: String? = nil
         var model: String? = nil
+        // Explicit model-number provenance, separate from the advertised or
+        // user-facing band name which may identify its owner.
+        var hardwareModelNumber: String? = nil
     }
+
+    static func diagnosticModelLabel(modelNumber: String?, bandName: String?,
+                                     preferredBandName: String?, anonymized: Bool) -> String? {
+        modelNumber ?? (anonymized ? nil : (bandName ?? preferredBandName))
+    }
+
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
@@ -568,9 +577,12 @@ enum PersistenceDiagnostics {
                 }
             }
             let resolvedSummary = skipSummary.map { existing in
-                SkipAndAvailabilitySummary(
+                let anonymous = anonymizedExport || existing.anonymized
+                // The final serialization boundary must honor anonymization
+                // even if a caller supplied an ordinary display-name context.
+                return SkipAndAvailabilitySummary(
                     generatedAt: existing.generatedAt,
-                    anonymized: anonymizedExport || existing.anonymized,
+                    anonymized: anonymous,
                     bandMetricsDatabasePresent: metricsDatabaseExists,
                     incompleteHistory: existing.incompleteHistory,
                     incompleteHistoryReason: existing.incompleteHistoryReason,
@@ -579,7 +591,10 @@ enum PersistenceDiagnostics {
                     totalDataReassemblyDrops: existing.totalDataReassemblyDrops,
                     rejectedByReason: existing.rejectedByReason,
                     unavailableReasons: existing.unavailableReasons,
-                    firmwareRevision: existing.firmwareRevision, hardwareRevision: existing.hardwareRevision, model: existing.model
+                    firmwareRevision: existing.firmwareRevision, hardwareRevision: existing.hardwareRevision,
+                    model: diagnosticModelLabel(modelNumber: existing.hardwareModelNumber,
+                        bandName: existing.model, preferredBandName: nil, anonymized: anonymous),
+                    hardwareModelNumber: existing.hardwareModelNumber
                 )
             } ?? SkipAndAvailabilitySummary(
                 generatedAt: Date(),
@@ -634,6 +649,12 @@ enum PersistenceDiagnostics {
         let manifestRecord = try fileRecord(folder.appendingPathComponent("manifest.json"),
                                             relativePath: "manifest.json", cancellation: cancellation)
         if fullBackup {
+            // Use the same path admission contract as restore. A successful
+            // checksum read-back alone cannot make an unsafe path restorable.
+            // Do not rename, omit silently, or delete a retained source file.
+            guard packagedFiles.allSatisfy({ StrapBackup.allowedPath($0.path) }) else {
+                throw Failure(message: "Manual backup contains a file path the strict restorer cannot accept; no backup published. Original files are unchanged.")
+            }
             try StrapBackup.validateManualZIPEntries((packagedFiles + [manifestRecord]).map { UInt64($0.bytes) })
         }
         do {

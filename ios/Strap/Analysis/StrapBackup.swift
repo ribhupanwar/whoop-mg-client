@@ -206,7 +206,10 @@ enum StrapBackup {
         decoder.dateDecodingStrategy = .iso8601
         let manifest = try decoder.decode(PersistenceDiagnostics.Manifest.self,
             from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))
-        guard manifest.formatVersion == 1, manifest.purpose == "strap-backup" else { throw failure("Not a supported full STRAP backup.") }
+        // A date-scoped projection is diagnostic evidence, never a restore
+        // source, even when its purpose field contradictorily says backup.
+        guard manifest.formatVersion == 1, manifest.purpose == "strap-backup",
+              manifest.scopedDiagnostic == nil else { throw failure("Not a supported full STRAP backup.") }
         var paths = Set<String>()
         for record in manifest.files where !record.path.hasPrefix("source-inventory/") {
             guard allowedPath(record.path), paths.insert(record.path).inserted else { throw failure("Invalid backup manifest path.") }

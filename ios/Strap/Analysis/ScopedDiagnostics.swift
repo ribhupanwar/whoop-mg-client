@@ -14,8 +14,16 @@ struct DiagnosticDateScope: Codable, Equatable, Sendable {
 
     let selection: Selection
     let timezone: String
+    // Integer-second SQLite membership uses ceiling on both half-open
+    // endpoints. Fractional log receipts must use the original instants.
     let startUnix: Int64
     let endExclusiveUnix: Int64
+    // Optional for reading previously exported diagnostic receipts.
+    let exactStartUnix: Double?
+    let exactEndExclusiveUnix: Double?
+
+    private var startInstant: Double { exactStartUnix ?? Double(startUnix) }
+    private var endInstant: Double { exactEndExclusiveUnix ?? Double(endExclusiveUnix) }
 
     static func make(_ selection: Selection, from: Date, through: Date,
                      now: Date = Date(), timezone: TimeZone = .current) throws -> Self? {
@@ -29,34 +37,41 @@ struct DiagnosticDateScope: Codable, Equatable, Sendable {
             end = now
             start = now.addingTimeInterval(-86400)
         case .lastSevenDays:
-            let today = calendar.startOfDay(for: now)
-            guard let first = calendar.date(byAdding: .day, value: -6, to: today),
-                  let next = calendar.date(byAdding: .day, value: 1, to: today) else {
+            // Some local days begin after 00:00 (midnight DST transition).
+            // Adding/subtracting a day from that shifted wall time can retain
+            // the hour on ordinary dates. Normalize each day independently.
+            guard let today = calendar.dateInterval(of: .day, for: now),
+                  let earlier = calendar.date(byAdding: .day, value: -6, to: today.start),
+                  let first = calendar.dateInterval(of: .day, for: earlier) else {
                 throw PersistenceDiagnostics.Failure(message: "Cannot calculate diagnostic dates.")
             }
-            start = first
-            end = next
+            start = first.start
+            end = today.end
         case .custom:
-            start = calendar.startOfDay(for: from)
-            guard let next = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: through)) else {
-                throw PersistenceDiagnostics.Failure(message: "Invalid diagnostic end date.")
+            guard let first = calendar.dateInterval(of: .day, for: from),
+                  let last = calendar.dateInterval(of: .day, for: through) else {
+                throw PersistenceDiagnostics.Failure(message: "Invalid diagnostic calendar date.")
             }
-            end = next
+            start = first.start
+            end = last.end
         case .fullHistory:
             return nil
         }
-        guard let lower = Int64(exactly: ceil(start.timeIntervalSince1970)),
-              let upper = Int64(exactly: ceil(end.timeIntervalSince1970)),
+        let exactStart = start.timeIntervalSince1970
+        let exactEnd = end.timeIntervalSince1970
+        guard let lower = Int64(exactly: ceil(exactStart)),
+              let upper = Int64(exactly: ceil(exactEnd)),
               lower < upper else {
             throw PersistenceDiagnostics.Failure(message: "Choose a From date on or before the To date.")
         }
         return Self(selection: selection, timezone: timezone.identifier,
-                    startUnix: lower, endExclusiveUnix: upper)
+                    startUnix: lower, endExclusiveUnix: upper,
+                    exactStartUnix: exactStart, exactEndExclusiveUnix: exactEnd)
     }
 
     func contains(_ date: Date) -> Bool {
         let unix = date.timeIntervalSince1970
-        return unix >= Double(startUnix) && unix < Double(endExclusiveUnix)
+        return unix >= startInstant && unix < endInstant
     }
 
     /// Day aggregates retain their existing local wake/day attribution. A rolling
@@ -66,16 +81,22 @@ struct DiagnosticDateScope: Codable, Equatable, Sendable {
         guard let zone = TimeZone(identifier: timezone) else { return false }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = zone
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-        guard let start = formatter.date(from: key), formatter.string(from: start) == key,
-              let end = calendar.date(byAdding: .day, value: 1, to: start) else { return false }
-        return start.timeIntervalSince1970 >= Double(startUnix)
-            && end.timeIntervalSince1970 <= Double(endExclusiveUnix)
+        // Parse the civil date, rather than requiring a literal midnight
+        // that might not exist. Anchor inside the date and round-trip the
+        // components: invalid or entirely skipped dates must not normalize
+        // into another day's data.
+        let fields = key.split(separator: "-", omittingEmptySubsequences: false)
+        guard fields.count == 3, fields[0].utf8.count == 4,
+              fields[1].utf8.count == 2, fields[2].utf8.count == 2,
+              fields.allSatisfy({ field in field.utf8.allSatisfy { $0 >= 48 && $0 <= 57 } }),
+              let year = Int(fields[0]), year > 0,
+              let month = Int(fields[1]), let day = Int(fields[2]),
+              let anchor = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: 12)) else { return false }
+        let roundTrip = calendar.dateComponents([.year, .month, .day], from: anchor)
+        guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day,
+              let interval = calendar.dateInterval(of: .day, for: anchor) else { return false }
+        return interval.start.timeIntervalSince1970 >= startInstant
+            && interval.end.timeIntervalSince1970 <= endInstant
     }
 }
 

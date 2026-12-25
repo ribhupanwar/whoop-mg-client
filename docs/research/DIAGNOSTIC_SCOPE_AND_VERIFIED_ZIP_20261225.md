@@ -8,14 +8,19 @@ explicit Full history are available. Full backups remain separate and unfiltered
 
 Range membership is half-open UTC Unix time [start, end), with the next local
 calendar midnight as the inclusive To date's end. Rolling 24 hours is elapsed
-time, not a calendar day. Per-day summaries preserve their already-published
+time, not a calendar day. SQLite retains its integer ceiling endpoints to
+select whole Unix-second rows; BLE log membership uses the exact fractional
+start and end-exclusive instants, also recorded in the scope receipt.
+Day intervals use the calendar's actual first and
+end instants, including midnight-skipping DST transitions. Per-day summaries preserve their already-published
 wake-date/day attribution; rolling intervals do not claim a partial calendar
 day's whole metrics. No score is recomputed.
 
 ## Scope and privacy
 
 The scoped history file is a **diagnostic projection**, not a restorable SQLite
-backup. Its fresh tables contain committed timestamp-keyed rows only, including
+backup. The strict restore validator refuses any scope-marked manifest even if
+its purpose is edited to say full backup. Its fresh tables contain committed timestamp-keyed rows only, including
 raw V18, live RR, raw revisions and conflicts, sequence evidence, IMU/firmware
 summaries and stress minutes. A read-only attached source and pinned transaction
 avoid copying a multi-year database into an output file and then deleting
@@ -29,8 +34,10 @@ date, manufacture a complete replay, or silently share out-of-range history.
 Share the existing complete incident capture separately or explicitly select Full
 history when such evidence is needed. BLE text logs are filtered by recorded
 receipt timestamp from both rotated and current files; untimed or incomplete
-lines are counted and omitted. The raw sensor strand can still identify devices;
-paired identity in the summary may be withheld. Export locally and share only
+lines are counted and omitted. Raw sensor records and BLE log text can still identify devices;
+paired identity in the summary may be withheld. In particular, an anonymized
+summary may contain a hardware model number but not an advertised or preferred
+device display-name fallback. Export locally and share only
 with trusted recipients.
 
 ## Backup safety
@@ -38,7 +45,7 @@ with trusted recipients.
 The previous ZIP writer returned a final filename after adding entries, even when
 the ZIP's entries exceeded restore admission limits. Manual backups now use the
 same entry count, 1,000,000,000-byte per-entry, and 16-GiB absolute expanded-size
-limits as the existing strict restorer. This does not guarantee free disk space
+limits as the existing strict restorer, including its file-path allowlist. This does not guarantee free disk space
 on a future destination. Larger full exports require the existing automatic
 chunked snapshot workflow; restore restrictions are not weakened.
 

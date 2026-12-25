@@ -36,6 +36,130 @@ final class ScopedDiagnosticsTests: XCTestCase {
         XCTAssertNil(try DiagnosticDateScope.make(.fullHistory, from: spring, through: spring))
     }
 
+    func testRollingLogMembershipUsesExactFractionalInstantsNotSQLCeilings() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let now = try utc("2026-03-09T12:00:00Z").addingTimeInterval(0.25)
+        let start = now.addingTimeInterval(-86400)
+        let range = try XCTUnwrap(DiagnosticDateScope.make(.last24Hours,
+            from: start, through: now, now: now, timezone: TimeZone(secondsFromGMT: 0)!))
+        XCTAssertEqual(range.startUnix, Int64(ceil(start.timeIntervalSince1970)))
+        XCTAssertEqual(range.endExclusiveUnix, Int64(ceil(now.timeIntervalSince1970)))
+        XCTAssertEqual(range.endExclusiveUnix - range.startUnix, 86400)
+        XCTAssertEqual(range.exactStartUnix, start.timeIntervalSince1970)
+        XCTAssertEqual(range.exactEndExclusiveUnix, now.timeIntervalSince1970)
+        XCTAssertTrue(range.contains(start))
+        XCTAssertFalse(range.contains(now))
+        let records = Data("""
+            2026-03-08T11:59:59.999Z BEFORE_BOUNDARY
+            2026-03-08T12:00:00.250Z START_BOUNDARY
+            2026-03-08T12:00:01.000Z INTERNAL_MARKER
+            2026-03-09T12:00:00.250Z END_BOUNDARY
+            2026-03-09T12:00:01.000Z AFTER_BOUNDARY
+
+            """.utf8)
+        let source = root.appendingPathComponent("ble-diagnostics.log")
+        try records.write(to: source)
+        let target = root.appendingPathComponent("projected.log")
+        var receipt = ScopedDiagnostics.Receipt(range: range)
+        XCTAssertTrue(try ScopedDiagnostics.writeLogs(documents: root, to: target,
+            range: range, cancellation: nil, receipt: &receipt))
+        let projected = String(decoding: try Data(contentsOf: target), as: UTF8.self)
+        // Old integer-ceiling membership returned the same count but
+        // selected END instead of START. Check marker identity, not count.
+        XCTAssertEqual(receipt.logLines, 2)
+        XCTAssertTrue(projected.contains("START_BOUNDARY"))
+        XCTAssertTrue(projected.contains("INTERNAL_MARKER"))
+        XCTAssertFalse(projected.contains("END_BOUNDARY"))
+        XCTAssertFalse(projected.contains("BEFORE_BOUNDARY"))
+        XCTAssertFalse(projected.contains("AFTER_BOUNDARY"))
+        XCTAssertEqual(try Data(contentsOf: source), records)
+        // Older diagnostic receipts lacking exact fields remain decodable.
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(range)) as? [String: Any])
+        old.removeValue(forKey: "exactStartUnix")
+        old.removeValue(forKey: "exactEndExclusiveUnix")
+        let legacy = try JSONDecoder().decode(DiagnosticDateScope.self,
+            from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertNil(legacy.exactStartUnix)
+        XCTAssertNil(legacy.exactEndExclusiveUnix)
+        XCTAssertEqual(legacy.startUnix, range.startUnix)
+        XCTAssertEqual(legacy.endExclusiveUnix, range.endExclusiveUnix)
+    }
+
+    func testSkippedMidnightBoundsDoNotBorrowHourFromNeighbouringDate() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo"))
+        let sunday = try utc("2018-11-04T15:00:00Z")
+        let day = try XCTUnwrap(DiagnosticDateScope.make(.custom, from: sunday,
+            through: sunday, timezone: zone))
+        // On this date midnight did not exist; first local time was 01:00.
+        let start = try utc("2018-11-04T03:00:00Z")
+        let end = try utc("2018-11-05T02:00:00Z")
+        XCTAssertEqual(day.startUnix, Int64(start.timeIntervalSince1970))
+        XCTAssertEqual(day.endExclusiveUnix, Int64(end.timeIntervalSince1970))
+        XCTAssertEqual(day.endExclusiveUnix - day.startUnix, 23 * 3600)
+        XCTAssertTrue(day.contains(start))
+        XCTAssertFalse(day.contains(end))
+        XCTAssertFalse(day.contains(try utc("2018-11-05T02:30:00Z")))
+        XCTAssertTrue(day.containsDayKey("2018-11-04"))
+        XCTAssertFalse(day.containsDayKey("2018-11-05"))
+        XCTAssertFalse(day.containsDayKey("2018-11-03"))
+        XCTAssertFalse(day.containsDayKey("2018-11-31"))
+        let week = try XCTUnwrap(DiagnosticDateScope.make(.lastSevenDays,
+            from: sunday, through: sunday, now: sunday, timezone: zone))
+        XCTAssertEqual(week.startUnix, Int64(try utc("2018-10-29T03:00:00Z").timeIntervalSince1970))
+        XCTAssertEqual(week.endExclusiveUnix, day.endExclusiveUnix)
+        XCTAssertTrue(week.containsDayKey("2018-10-29"))
+        XCTAssertTrue(week.containsDayKey("2018-11-04"))
+        XCTAssertFalse(week.containsDayKey("2018-11-05"))
+    }
+
+    func testScopedReceiptDisqualifiesContradictoryFullBackupManifest() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let original = try PersistenceDiagnostics.write(
+            support: root, documents: root, preferences: [:],
+            destinationDirectory: root, fullBackup: true)
+        let preview = try StrapBackup.inspect(original)
+        defer { StrapBackup.discard(preview) }
+        XCTAssertEqual(preview.manifest.purpose, "strap-backup")
+        XCTAssertNil(preview.manifest.scopedDiagnostic)
+        let path = preview.folder.appendingPathComponent("manifest.json")
+        let originalJSON = try Data(contentsOf: path)
+        var metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: originalJSON) as? [String: Any])
+        // Legacy valid manifest without either optional evidence field.
+        metadata.removeValue(forKey: "scopedDiagnostic")
+        metadata.removeValue(forKey: "deviceIdentity")
+        try JSONSerialization.data(withJSONObject: metadata).write(to: path, options: .atomic)
+        XCTAssertNoThrow(try StrapBackup.validate(preview.folder))
+        let date = try utc("2026-03-08T12:00:00Z")
+        let scope = try XCTUnwrap(DiagnosticDateScope.make(.custom, from: date, through: date,
+                                                          timezone: TimeZone(secondsFromGMT: 0)!))
+        let receipt = ScopedDiagnostics.Receipt(range: scope)
+        metadata["scopedDiagnostic"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt))
+        try JSONSerialization.data(withJSONObject: metadata).write(to: path, options: .atomic)
+        // The files, their checksums and the full-backup purpose remain intact;
+        // only the new contradictory scope receipt disqualifies the restore.
+        XCTAssertThrowsError(try StrapBackup.validate(preview.folder))
+        let contradictory = root.appendingPathComponent("contradictory.zip")
+        do {
+            let archive = try Archive(url: contradictory, accessMode: .create)
+            for record in preview.manifest.files where !record.path.hasPrefix("source-inventory/") {
+                try archive.addEntry(with: record.path, relativeTo: preview.folder, compressionMethod: .deflate)
+            }
+            try archive.addEntry(with: "manifest.json", relativeTo: preview.folder, compressionMethod: .deflate)
+        }
+        XCTAssertThrowsError(try StrapBackup.inspect(contradictory))
+        // Original legitimate archive remains unchanged and restorable.
+        let again = try StrapBackup.inspect(original)
+        defer { StrapBackup.discard(again) }
+        XCTAssertNil(again.manifest.scopedDiagnostic)
+    }
+
     func testDayArrayFilterAcrossChunkAndEscapedStringBoundaries() throws {
         let date = try utc("2026-03-08T12:00:00Z")
         let range = try XCTUnwrap(DiagnosticDateScope.make(.custom, from: date, through: date,
@@ -225,6 +349,85 @@ final class ScopedDiagnosticsTests: XCTestCase {
         XCTAssertNil(database.latestUnix)
         XCTAssertEqual(receipt.rowsByTable["history_sample"], 0)
         XCTAssertEqual(try Data(contentsOf: source), before)
+    }
+
+    func testManualZIPRejectsImporterForbiddenCapturePathsWithoutChangingSources() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let docs = root.appendingPathComponent("documents")
+        let captures = docs.appendingPathComponent("captures")
+        let support = root.appendingPathComponent("support")
+        try fm.createDirectory(at: captures, withIntermediateDirectories: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["synthetic\\name.bin", "synthetic\nname.bin"] {
+            let source = captures.appendingPathComponent(name)
+            let bytes = Data("retained synthetic capture".utf8)
+            try bytes.write(to: source)
+            XCTAssertFalse(StrapBackup.allowedPath("captures/" + name))
+            XCTAssertThrowsError(try PersistenceDiagnostics.write(support: support,
+                documents: docs, preferences: [:], destinationDirectory: root, fullBackup: true)) {
+                XCTAssertTrue($0.localizedDescription.contains("strict restorer"))
+            }
+            XCTAssertEqual(try Data(contentsOf: source), bytes)
+            XCTAssertFalse(try fm.contentsOfDirectory(atPath: root.path).contains {
+                $0.hasSuffix(".zip") || $0.hasSuffix(".partial")
+            })
+            // Only remove this synthetic fixture before the next case.
+            try fm.removeItem(at: source)
+        }
+        let normal = captures.appendingPathComponent("normal.bin")
+        try Data("valid synthetic capture".utf8).write(to: normal)
+        let zip = try PersistenceDiagnostics.write(support: support, documents: docs,
+            preferences: [:], destinationDirectory: root, fullBackup: true)
+        let preview = try StrapBackup.inspect(zip)
+        defer { StrapBackup.discard(preview) }
+        XCTAssertTrue(preview.manifest.files.contains { $0.path == "captures/normal.bin" })
+        XCTAssertEqual(try Data(contentsOf: normal), Data("valid synthetic capture".utf8))
+    }
+
+    func testAnonymizedSummaryDoesNotUseAdvertisedOrPreferredDisplayName() throws {
+        typealias PD = PersistenceDiagnostics
+        let label = "Synthetic owner's private band name"
+        XCTAssertNil(PD.diagnosticModelLabel(modelNumber: nil, bandName: label,
+            preferredBandName: "Other private name", anonymized: true))
+        XCTAssertNil(PD.diagnosticModelLabel(modelNumber: nil, bandName: nil,
+            preferredBandName: label, anonymized: true))
+        XCTAssertEqual(PD.diagnosticModelLabel(modelNumber: "WG50", bandName: label,
+            preferredBandName: nil, anonymized: true), "WG50")
+        XCTAssertEqual(PD.diagnosticModelLabel(modelNumber: nil, bandName: nil,
+            preferredBandName: label, anonymized: false), label)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let defaultsName = "scoped-diagnostics-summary-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let date = try utc("2026-03-08T12:00:00Z")
+        let range = try XCTUnwrap(DiagnosticDateScope.make(.custom, from: date, through: date,
+                                                          timezone: TimeZone(secondsFromGMT: 0)!))
+        for (anonymous, hardware, expected) in [(true, nil, nil), (true, "WG50", "WG50"),
+                                               (false, nil, label)] as [(Bool, String?, String?)] {
+            // Caller supplies an ordinary, potentially identifying label.
+            // The export boundary must enforce the actual privacy selection.
+            let context = PD.SkipAndAvailabilitySummary(generatedAt: date, anonymized: false,
+                bandMetricsDatabasePresent: false, incompleteHistory: false, incompleteHistoryReason: nil,
+                missingRawIMUStage: nil, totalDataNotifications: 0, totalDataReassemblyDrops: 0,
+                rejectedByReason: [:], unavailableReasons: [:], model: label, hardwareModelNumber: hardware)
+            let zip = try PD.write(support: root, documents: root,
+                preferenceSource: { .defaults(defaults, excluding: anonymous ? PD.anonymizedExclusions : []) },
+                destinationDirectory: root, diagnosticScope: range, defaults: defaults, skipSummary: context)
+            let archive = try Archive(url: zip, accessMode: .read)
+            var json = Data()
+            _ = try archive.extract(XCTUnwrap(archive["diagnostics-context.json"])) { json.append($0) }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let actual = try decoder.decode(PD.SkipAndAvailabilitySummary.self, from: json)
+            XCTAssertEqual(actual.anonymized, anonymous)
+            XCTAssertEqual(actual.model, expected)
+            XCTAssertEqual(actual.hardwareModelNumber, hardware)
+            if anonymous { XCTAssertFalse(String(decoding: json, as: UTF8.self).contains(label)) }
+        }
     }
 
     func testVerifiedArchiveRejectsTruncationAndManualLimitsAreShared() throws {
