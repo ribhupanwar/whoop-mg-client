@@ -89,6 +89,27 @@ class ManualWakeContract(unittest.TestCase):
         self.assertTrue(manual_wake(self.window(self.base+3*3600+60,self.wake-60),
             self.old.identity,None,contained=True))
 
+    def test_shared_action_receipt_and_quick_wake_result(self):
+        revised=self.window(self.base,self.wake)
+        resumed=self.window(self.base,self.tap+600)
+        # A stale pending bit is not permission if the existing receipt
+        # already matches. A later resumed session may still offer End.
+        self.assertTrue(manual_wake(revised,self.old.identity,self.tap,contained=True))
+        self.assertFalse(manual_wake(resumed,self.old.identity,self.tap,contained=True))
+        mark_start=self.base; mark_wake=self.tap
+        def target(window, eligible=True, preview=False, short=False):
+            if preview or not eligible or short or window is None:
+                return None
+            if window.start<mark_wake and window.end>mark_start and window.end-1<=mark_wake:
+                return window.identity
+            return None
+        self.assertEqual(target(self.old), self.old.identity)
+        self.assertIsNone(target(self.old,eligible=False))
+        self.assertIsNone(target(self.old,preview=True))
+        self.assertIsNone(target(self.old,short=True))
+        self.assertIsNone(target(resumed))
+        self.assertIsNone(target(self.window(self.base-7*3600,self.base)))
+
     def test_source_paths_share_existing_wake_receipt_and_gate_action(self):
         root=Path(__file__).resolve().parents[1]
         session=(root/'ios/Strap/Analysis/SleepSession.swift').read_text()
@@ -104,9 +125,19 @@ class ManualWakeContract(unittest.TestCase):
         self.assertIn('session.matchesManualWake(sessionID: wakeID, confirmedAtUnix: wakeTap)',band)
         self.assertIn('SavedBandMetrics.restoringManualWake(in: saved, defaults: .standard)',band)
         self.assertIn('SavedBandMetrics.restoringManualWake(in: updated, defaults: .standard)',band)
-        self.assertEqual(home.count('HomeSleepPresentation.shouldOfferEndSleep('),2)
+        self.assertEqual(home.count('store.band.shouldOfferManualSleepEnd(for: session)'),2)
+        self.assertIn('HomeSleepPresentation.shouldOfferEndSleep(session: latest,',band)
         self.assertNotIn('endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ?',home)
-        self.assertIn('guard let session, !session.isEdited else { return false }\n        return wakePending',presentation)
+        self.assertIn('guard let session, !session.isEdited, wakePending else { return false }',presentation)
+        self.assertIn('return !session.matchesManualWake(sessionID: manualWakeSessionID',presentation)
+        details=(root/'ios/Strap/SleepAnalysisView.swift').read_text()
+        coach=(root/'ios/Strap/SleepCoachView.swift').read_text()
+        store=(root/'ios/Strap/AppStore.swift').read_text()
+        self.assertIn('store.band.shouldOfferManualSleepEnd(for: session)',details)
+        self.assertIn('guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return false }',store)
+        self.assertIn('let accepted = target.map { store.endSleepNow(expectedSessionID: $0) } ?? false',coach)
+        self.assertNotIn('sleep lifecycle & morning metrics updated',coach)
+        self.assertIn('no new sleep confirmation recorded',presentation)
 
 
 if __name__=='__main__':

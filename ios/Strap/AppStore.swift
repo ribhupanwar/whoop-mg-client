@@ -690,19 +690,20 @@ final class AppStore: ObservableObject {
     }
 
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
-    func endSleepNow(expectedSessionID: String?) {
+    @discardableResult
+    func endSleepNow(expectedSessionID: String?) -> Bool {
         let session = band.summary?.latestSleepSession
         let verdict = SleepReliabilityV5.validateManualEnd(expectedSessionID: expectedSessionID, latestSession: session)
         guard case .accepted = verdict, let session else {
             let feedback = verdict.userFeedback ?? "End Sleep unavailable right now."
             band.noteSleepActionFeedback(feedback)
             BLEDiagnosticLog.shared.log("sleepEnd rejected: \(verdict)")
-            return
+            return false
         }
 
         // The band owns manual wake validation and persistence. Do not advance
         // the local lifecycle if it rejects the displayed session.
-        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return }
+        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return false }
         if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
             sleepLifecyclePersistence.save(sleepLifecycle)
         } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
@@ -719,6 +720,7 @@ final class AppStore: ObservableObject {
         // even if the asynchronous lifecycle has not reached .detected yet.
         // Repeated taps are safe and never change measured sleep bounds.
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
+        return true
     }
 
     /// Manually trigger immediate final processing for a detected sleep window.

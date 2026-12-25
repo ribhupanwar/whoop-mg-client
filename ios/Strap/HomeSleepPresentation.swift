@@ -19,9 +19,37 @@ enum HomeSleepPresentation: Equatable {
 
     /// Onset may still need evidence after a user has confirmed wake. In
     /// that state the pending notice remains, but End Sleep is not an action.
-    static func shouldOfferEndSleep(session: SleepSession?, wakePending: Bool) -> Bool {
-        guard let session, !session.isEdited else { return false }
-        return wakePending
+    static func shouldOfferEndSleep(session: SleepSession?, wakePending: Bool,
+                                    manualWakeSessionID: String? = nil, manualWakeAtUnix: Int? = nil) -> Bool {
+        guard let session, !session.isEdited, wakePending else { return false }
+        // The persisted receipt may already be ahead of an older presented
+        // summary. Respect it without claiming an onset or score publication.
+        return !session.matchesManualWake(sessionID: manualWakeSessionID, confirmedAtUnix: manualWakeAtUnix)
+    }
+
+    /// Quick-mode bedtime is an intent marker, not a detected sleep boundary.
+    /// Only an overlapping current, eligible session can be acknowledged by
+    /// that explicit wake action; never choose an unrelated cached night.
+    static func quickWakeTarget(_ resolution: LiveSleepResolution, session: SleepSession?,
+                                eligible: Bool, isPreview: Bool) -> String? {
+        guard !isPreview, eligible, resolution.verdict != .tooShort, let session,
+              resolution.startUnix > 0, resolution.wakeUnix > resolution.startUnix,
+              session.startUnix < resolution.wakeUnix, session.endUnix > resolution.startUnix,
+              session.endUnix > session.startUnix, session.endUnix - 1 <= resolution.wakeUnix else { return nil }
+        return session.lifecycleID
+    }
+
+    static func quickWakeFeedback(verdict: LiveSleepVerdict, accepted: Bool, isPreview: Bool) -> String {
+        if verdict == .tooShort { return "Under 10 minutes — treated as a mistap without saving." }
+        let outcome: String
+        if isPreview {
+            outcome = "Bedtime marker cleared; no measured sleep confirmation in preview."
+        } else if accepted {
+            outcome = "Wake acknowledged. Sleep metrics will update when qualified history is available."
+        } else {
+            outcome = "Bedtime marker cleared; no new sleep confirmation recorded. Sync history if needed."
+        }
+        return verdict == .tooLong ? "Over 16 hours — review exact bedtime/wake times. " + outcome : outcome
     }
 
     static func belongsToDay(endUnix: Int, selectedDay: Date,

@@ -3765,6 +3765,18 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Returning from the lock screen must use the data already received,
     /// rather than relying on startup recovery after a force-quit.
+    /// Single user-action predicate for Home, Sleep Details and the sleep
+    /// planner. Do not mutate the displayed summary or its scoring gates.
+    func shouldOfferManualSleepEnd(for session: SleepSession?) -> Bool {
+        guard let session, let latest = summary?.latestSleepSession,
+              session.lifecycleID == latest.lifecycleID else { return false }
+        let defaults = UserDefaults.standard
+        return HomeSleepPresentation.shouldOfferEndSleep(session: latest,
+            wakePending: summary?.latestSleepWakePending == true,
+            manualWakeSessionID: defaults.string(forKey: "strap.manuallyEndedSleepSessionID"),
+            manualWakeAtUnix: defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int)
+    }
+
     /// A user's explicit END SLEEP confirms the wake for publication, not
     /// the sensor-derived sleep boundary. Re-analysis may refine the latter.
     @discardableResult

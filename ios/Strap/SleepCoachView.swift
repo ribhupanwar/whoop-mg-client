@@ -207,22 +207,18 @@ struct SleepCoachView: View {
                     } else {
                         let res = SleepQuickModeStore.markAwake()
                         goingToBedAt = nil
-                        switch res?.verdict {
-                        case .ok:
-                            if let session = store.band.summary?.latestSleepSession, !session.isEdited {
-                                store.band.confirmManualSleepEnd(sessionID: session.lifecycleID)
-                            } else if !store.isPreview {
+                        if let res {
+                            let session = store.band.summary?.latestSleepSession
+                            let target = HomeSleepPresentation.quickWakeTarget(res, session: session,
+                                eligible: store.band.shouldOfferManualSleepEnd(for: session), isPreview: store.isPreview)
+                            let accepted = target.map { store.endSleepNow(expectedSessionID: $0) } ?? false
+                            if !accepted, res.verdict == .ok, !store.isPreview,
+                               session == nil || session?.isEdited == true || store.band.shouldOfferManualSleepEnd(for: session) {
                                 store.band.resumeHistoryProcessing()
                             }
-                            sleepModeMessage = "Wake confirmed for day \(res?.dayKey ?? ""); sleep lifecycle & morning metrics updated."
-                        case .tooShort:
-                            sleepModeMessage = "Under 10 minutes — treated as a mistap without saving."
-                        case .tooLong:
-                            if let session = store.band.summary?.latestSleepSession, !session.isEdited {
-                                store.band.confirmManualSleepEnd(sessionID: session.lifecycleID)
-                            }
-                            sleepModeMessage = "Over 16 hours — adjust exact bedtime/wake times if needed."
-                        case .none:
+                            sleepModeMessage = HomeSleepPresentation.quickWakeFeedback(
+                                verdict: res.verdict, accepted: accepted, isPreview: store.isPreview)
+                        } else {
                             sleepModeMessage = nil
                         }
                     }
