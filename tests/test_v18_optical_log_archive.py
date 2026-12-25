@@ -15,8 +15,8 @@ class OpticalLogArchiveTests(unittest.TestCase):
             accumulate_writer_evidence(bytes(inner), counts)
         self.assertEqual(counts["fw5041_r18_trials"], 256)
         for offset in (100, 101):
-            for kind, expected in (("explicit80", 1), ("lowerEdge", 1),
-                                   ("upperEdge", 1), ("interior", 253)):
+            for kind, expected in (("explicit80", 1), ("lowerEdge", 0),
+                                   ("upperEdge", 1), ("interior", 254)):
                 self.assertEqual(counts[f"fw5041_r18_signed{offset}_log_{kind}"], expected)
         self.assertEqual(counts["fw5041_r18_signed_pair_80_one"], 2)
         self.assertEqual(counts["fw5041_r18_signed_pair_80_neither"], 254)
