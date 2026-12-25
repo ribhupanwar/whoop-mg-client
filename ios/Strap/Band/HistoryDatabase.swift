@@ -1316,7 +1316,6 @@ final class HistoryDatabase {
                         revisionArchive: URL? = nil,
                         documentsCapturesDirectory: URL? = nil,
                         backupCapturesDirectory: URL? = nil,
-                        legacyLiveRRImported: Bool = false,
                         legacyJSON: URL? = nil,
                         allowMalformedLegacy: Bool = false,
                         accompanyingWrites: () throws -> Void) throws {
@@ -1351,12 +1350,76 @@ final class HistoryDatabase {
                     backupCapturesDirectory: backupCapturesDirectory
                 )
             }
-            if legacyLiveRRImported, try metadata("legacy_live_rr_preferences_imported") == nil {
-                try setMetadata("legacy_live_rr_preferences_imported", value: "1")
-            }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
         }
+    }
+
+    func rolledBackRestore(token: String) throws -> Bool {
+        guard let db, sqlite3_get_autocommit(db) != 0 else { return false }
+        return try metadata("restore:" + token) == nil
+    }
+
+    struct RejectedRRPreference: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// Called only while adopting a previously absent legacy preference, inside
+    /// the restore transaction. An RR count (including zero) is not an import
+    /// receipt. Nor does the destination's receipt certify an incoming cache.
+    func restoreAdoptedLiveRRPreference(_ data: Data, source: URL?) throws {
+        guard transactionDepth > 0 else { throw Failure(message: "R-R restore requires the enclosing restore transaction.") }
+        let key = "legacy_live_rr_preferences_imported"
+        let archive = try source.map { try HistoryDatabase(url: $0, readOnly: true) }
+        let hasRR = try archive?.hasTable("live_rr_record") == true
+        if hasRR, let archive, try archive.hasTable("history_meta"),
+           let receipt = try archive.metadata(key) {
+            guard receipt == "1" else { throw RejectedRRPreference(message: "Unrecognized R-R migration receipt.") }
+            // Native notifications were restored by their actual IDs. Do not
+            // manufacture additional legacy IDs from their post-migration cache.
+            try setMetadata(key, value: "1")
+            return
+        }
+        // For an unreceipted source, retain novel preference samples with
+        // their usual deterministic legacy IDs. A sample already represented
+        // in the source's native rows is not proof of another notification.
+        let matched = try hasRR ? archive?.prepare("SELECT payload FROM live_rr_record WHERE unix = ?") : nil
+        defer { sqlite3_finalize(matched) }
+        let retained = try hasRR ? prepare("SELECT payload FROM live_rr_record WHERE source_id = ?") : nil
+        defer { sqlite3_finalize(retained) }
+        try LegacyJSONArrayReader.forEachBatch(LiveSample.self, data: data) { rows in
+            var missing: [LiveRRRecord] = []
+            for sample in rows {
+                var represented = false
+                if let matched, let retained, let archive {
+                    sqlite3_reset(matched)
+                    guard sqlite3_bind_int64(matched, 1, Int64(sample.unix)) == SQLITE_OK else { throw archive.failure() }
+                    while true {
+                        let status = sqlite3_step(matched)
+                        if status == SQLITE_DONE { break }
+                        guard status == SQLITE_ROW else { throw archive.failure() }
+                        let row = try archive.decoder.decode(LiveRRRecord.self, from: archive.blob(matched, column: 0))
+                        guard row.sample == sample else { continue }
+                        // Existing target IDs win on conflicts. A matching row
+                        // in just the backup is not proof it reached the target.
+                        sqlite3_reset(retained)
+                        guard sqlite3_bind_text(retained, 1, row.id, -1, transient) == SQLITE_OK else { throw failure() }
+                        let stored = sqlite3_step(retained)
+                        if stored == SQLITE_DONE { continue }
+                        guard stored == SQLITE_ROW else { throw failure() }
+                        if try decoder.decode(LiveRRRecord.self, from: blob(retained, column: 0)).sample == sample {
+                            represented = true; break
+                        }
+                    }
+                }
+                if !represented { missing.append(try LiveRRRecord.legacy(sample)) }
+            }
+            _ = try insertLiveRR(missing)
+        }
+        // Mark only after the complete input succeeded. Its rows, receipt and
+        // normal restore marker share the outer SQLite transaction.
+        try setMetadata(key, value: "1")
     }
 
     /// A legacy backup can contain duplicate seconds across JSON batches.

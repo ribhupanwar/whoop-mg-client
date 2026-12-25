@@ -401,7 +401,6 @@ enum StrapBackup {
             }, revisionArchive: fm.fileExists(atPath: source.path) ? source : nil,
                documentsCapturesDirectory: documents.appendingPathComponent("captures", isDirectory: true),
                backupCapturesDirectory: pending.appendingPathComponent("captures", isDirectory: true),
-               legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil,
                legacyJSON: fm.fileExists(atPath: legacy.path) ? legacy : nil,
                allowMalformedLegacy: fm.fileExists(atPath: source.path)) {
                 for file in files {
@@ -409,11 +408,35 @@ enum StrapBackup {
                     try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,
                                         relativePath: file.path, token: journal.token)
                 }
-                try forEachPreference(pending, wanted: absentSet) { key, value in defaults.set(value, forKey: key) }
+                try forEachPreference(pending, wanted: absentSet) { key, value in
+                    // This preference was absent locally. Reconcile only the adopted
+                    // backup's RR cache; an existing local cache has its own receipt.
+                    if key == "strap.live.rr.samples.v1" {
+                        guard let data = value as? Data else {
+                            throw HistoryDatabase.RejectedRRPreference(message: "Invalid legacy R-R backup preference.")
+                        }
+                        do {
+                            try database.restoreAdoptedLiveRRPreference(data,
+                                source: fm.fileExists(atPath: source.path) ? source : nil)
+                        } catch let error as LegacyJSONArrayReader.Failure {
+                            throw HistoryDatabase.RejectedRRPreference(message: error.localizedDescription)
+                        }
+                    }
+                    defaults.set(value, forKey: key)
+                }
                 guard defaults.synchronize() else { throw failure("Cannot persist restored preferences; SQLite restore rolled back.") }
             }
         } catch {
             try rollback(journal)
+            if let permanent = error as? HistoryDatabase.RejectedRRPreference,
+               try database.rolledBackRestore(token: journal.token) {
+                // The payload/receipt cannot improve on relaunch. Only after both
+                // SQLite and accompanying writes rolled back, retain the archive
+                // for diagnosis outside the startup path rather than blocking forever.
+                let rejected = support.appendingPathComponent("restore-rejected-" + journal.token, isDirectory: true)
+                try fm.moveItem(at: pending, to: rejected)
+                throw failure("Backup was set aside after rollback. " + permanent.message)
+            }
             throw error
         }
         try finish(journal.token)
