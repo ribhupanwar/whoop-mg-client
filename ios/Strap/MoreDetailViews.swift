@@ -1352,6 +1352,13 @@ struct DiagnosticsSupportView: View {
                         ShareLink("Share Pipeline Diagnostics JSON", item: pipelineDiagnosticsURL)
                     }
 
+                    if let capture = store.band.backlogHistoryCaptureShareURL {
+                        ShareLink("Share Failed Backlog Capture", item: capture)
+                        Text("Contains private sensor data from the failed backlog pass. Share only with someone you trust.")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+
                     if let capture = store.band.failedHistoryCaptureShareURL {
                         ShareLink("Share Failed History Capture", item: capture)
                         Text("This file contains sensor data. Share only with someone you trust.")

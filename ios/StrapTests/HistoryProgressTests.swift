@@ -326,6 +326,29 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertTrue(incident(stage: .burstVerification, bytes: 512).diagnosis.contains("durable burst"))
     }
 
+    func testBacklogReceiptDoesNotTurnTrafficIntoDurableHistory() throws {
+        var failure = incident(stage: .backlogWithoutRecords, bytes: 960, afterAcceptance: 960, pages: 4)
+        var traffic = HistoryOffloadDataEvidence()
+        for _ in 0..<3 { traffic.observe(type: BandPacket.hardwareEvent) }
+        for _ in 0..<3 { traffic.observe(type: BandPacket.metadata) }
+        for _ in 0..<7 { traffic.observe(type: BandPacket.consoleLog) }
+        failure.dataRouteEvidence = traffic
+        // Old receipts have no confirmation field. Never infer an archived burst from counts.
+        XCTAssertFalse(failure.diagnosis.contains("saved and acknowledged"))
+        failure.confirmedScopedFrameCount = 0
+        XCTAssertFalse(failure.diagnosis.contains("saved and acknowledged"))
+        XCTAssertTrue(failure.shouldOfferBacklogCapture)
+        failure.confirmedScopedFrameCount = 10
+        XCTAssertTrue(failure.diagnosis.contains("saved and acknowledged"))
+        XCTAssertTrue(failure.diagnosis.contains("still unverified"))
+        XCTAssertEqual(try JSONDecoder().decode(HistoryOffloadIncident.self,
+            from: JSONEncoder().encode(failure)), failure)
+        XCTAssertFalse(incident(stage: .sequenceContinuity, bytes: 12).shouldOfferBacklogCapture)
+        XCTAssertFalse(incident(stage: .backlogWithoutRecords, pages: 4).shouldOfferBacklogCapture)
+        XCTAssertEqual(HistorySyncPolicy.emptyCompletionIncident(historicalFrames: 0,
+            reportedPages: 4, recoveringSilentOffload: true), .backlogWithoutRecords)
+    }
+
     func testFailedHistoryCaptureShareKeepsEligibleClosedCaptureAcrossLateCallbacks() {
         let file = URL(fileURLWithPath: "/tmp/failed.strapcap")
         let old = URL(fileURLWithPath: "/tmp/earlier.strapcap")
