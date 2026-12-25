@@ -609,7 +609,6 @@ final class AppStore: ObservableObject {
         let continuous = band.persistedContinuousWorkouts
         let now = Date()
         for session in sessions where now.timeIntervalSince1970 - Double(session.endUnix) >= 300 {
-            let hint = continuous.first { min($0.endUnix, session.endUnix) > max($0.startUnix, session.startUnix) }
             band.readHeartRateSamples(from: session.startUnix, through: session.endUnix) { samples in
                 guard !samples.isEmpty else { return }
                 Task { @MainActor in
@@ -617,7 +616,7 @@ final class AppStore: ObservableObject {
                         bandSession: session,
                         heartRates: samples,
                         gymSets: gymSets,
-                        continuousHint: hint,
+                        continuousCandidates: continuous,
                         now: now
                     )
                 }
@@ -971,12 +970,13 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func addLiveSession(_ record: LiveActivityRecord) {
-        activities.saveLive(record)
-        liveActivities = activities.liveActivities()
-        if settings.healthKitEnabled, health.state.isOn {
-            Task { [weak self] in
-                await self?.health.export(live: record)
+    @discardableResult
+    func addLiveSession(_ record: LiveActivityRecord) -> ActivityStore.LiveSaveReceipt {
+        activities.saveLive(record) { [weak self] saved in
+            guard let self else { return }
+            self.liveActivities = self.activities.liveActivities()
+            if self.settings.healthKitEnabled, self.health.state.isOn {
+                Task { [weak self] in await self?.health.export(live: saved) }
             }
         }
     }

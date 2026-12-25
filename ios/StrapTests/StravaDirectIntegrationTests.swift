@@ -134,6 +134,39 @@ private final class TestStravaCredentialStore {
 final class StravaDirectIntegrationTests: XCTestCase {
     private let baseUnix: Double = 1_780_000_000
 
+    @MainActor
+    func testBandSportRequiresUnambiguousSessionEvidenceAndPreservesPayload() throws {
+        let session = ActivitySession(startUnix: 1_000, endUnix: 2_800, kind: "run", steps: 0,
+            meanHR: 110, walkTicks: 0, runTicks: 1)
+        typealias Hint = ContinuousActivityIntelligence.ContinuousSession
+        func hint(_ from: Int, _ to: Int, _ sport: ContinuousActivityIntelligence.SportKind) -> Hint {
+            .init(startUnix: from, endUnix: to, sport: sport, confidence: 0.9, provenance: .r21Primary,
+                  meanHRBPM: nil, meanDynAccelG: 0, pausedSeconds: 0, orientationChanges: 0, spectralConsistencyCPM: nil)
+        }
+        let previous = hint(600, 1_001, .walking), exact = hint(1_000, 2_800, .rowing)
+        let shifted = hint(1_010, 2_790, .cycling), other = hint(1_020, 2_789, .walking)
+        let baseline = try XCTUnwrap(StravaDirectSyncManager.canonicalWorkout(from: session, heartRates: [(2_000, 110)]))
+        func check(_ hints: [Hint], _ expected: StravaSportKind, line: UInt = #line) throws {
+            let result = try XCTUnwrap(StravaDirectSyncManager.canonicalWorkout(
+                from: session, heartRates: [(2_000, 110)], continuousCandidates: hints))
+            XCTAssertEqual(result.sport, expected, line: line)
+            XCTAssertEqual(result.canonicalID, baseline.canonicalID, line: line)
+            XCTAssertEqual(result.samples, baseline.samples, line: line)
+            XCTAssertEqual(result.startedAtUnix, baseline.startedAtUnix, line: line)
+            XCTAssertEqual(result.endedAtUnix, baseline.endedAtUnix, line: line)
+        }
+        try check([previous], .indoorRun)
+        try check([hint(900, 1_000, .walking)], .indoorRun)
+        try check([hint(1_000, 1_010, .walking)], .indoorRun) // equal start alone is not identity
+        try check([previous, exact, shifted], .row)
+        try check([shifted, exact, previous], .row)
+        try check([previous, shifted], .indoorRide)
+        try check([shifted, other], .indoorRun)
+        try check([other, shifted], .indoorRun)
+        try check([exact, hint(1_000, 2_800, .walking)], .indoorRun)
+        try check([hint(1_000, 2_800, .unknown)], .indoorRun)
+    }
+
     private func tempDir() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("strap-strava-\(UUID().uuidString)", isDirectory: true)
     }

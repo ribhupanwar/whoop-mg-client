@@ -448,16 +448,39 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         )
     }
 
+    /// The two stores share timestamps, not a device-generated workout UUID.
+    /// Both record types derive their ID from startUnix alone. An exact interval
+    /// wins; otherwise both records must describe a majority of the same time.
+    /// Conflicting plausible sports are ambiguous, regardless of SQL row order.
+    nonisolated static func matchedBandSport(
+        session: ActivitySession, candidates: [ContinuousActivityIntelligence.ContinuousSession]
+    ) -> String {
+        let start = session.startUnix, end = session.endUnix
+        guard end > start else { return session.kind }
+        var exact = Set<String>(), plausible = Set<String>()
+        for c in candidates where c.endUnix > c.startUnix {
+            if c.startUnix == start && c.endUnix == end { exact.insert(c.sport.rawValue); continue }
+            let overlap = Double(min(end, c.endUnix)) - Double(max(start, c.startUnix))
+            let union = Double(max(end, c.endUnix)) - Double(min(start, c.startUnix))
+            if overlap > union / 2 { plausible.insert(c.sport.rawValue) }
+        }
+        let kinds = exact.isEmpty ? plausible : exact
+        guard kinds.count == 1, let kind = kinds.first,
+              kind != ContinuousActivityIntelligence.SportKind.unknown.rawValue,
+              kind != ContinuousActivityIntelligence.SportKind.stationaryRest.rawValue else { return session.kind }
+        return kind
+    }
+
     static func canonicalWorkout(
         from bandSession: ActivitySession,
         heartRates: [(unix: Int, bpm: Int)],
         gymSets: [GymExerciseIntelligence.ExerciseSetSegment] = [],
-        continuousHint: ContinuousActivityIntelligence.ContinuousSession? = nil
+        continuousCandidates: [ContinuousActivityIntelligence.ContinuousSession] = []
     ) -> StravaCanonicalWorkout? {
         guard bandSession.endUnix > bandSession.startUnix, bandSession.durationS >= 60 else { return nil }
         let startU = Double(bandSession.startUnix)
         let endU = Double(bandSession.endUnix)
-        let effectiveKindRaw = continuousHint?.sport.rawValue ?? bandSession.kind
+        let effectiveKindRaw = matchedBandSport(session: bandSession, candidates: continuousCandidates)
         let sport = StravaSportKind(strapActivityKind: effectiveKindRaw, hasGPS: false)
 
         var byUnix: [Int: Int] = [:]
@@ -531,7 +554,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         bandSession: ActivitySession,
         heartRates: [(unix: Int, bpm: Int)],
         gymSets: [GymExerciseIntelligence.ExerciseSetSegment] = [],
-        continuousHint: ContinuousActivityIntelligence.ContinuousSession? = nil,
+        continuousCandidates: [ContinuousActivityIntelligence.ContinuousSession] = [],
         now: Date = Date()
     ) async -> Bool {
         guard let creds = credentials, creds.isConfigured, creds.autoUploadBandWorkouts else { return false }
@@ -541,7 +564,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             from: bandSession,
             heartRates: heartRates,
             gymSets: gymSets,
-            continuousHint: continuousHint
+            continuousCandidates: continuousCandidates
         ) else { return false }
         return await enqueueAndFlush(workout, format: .fit)
     }

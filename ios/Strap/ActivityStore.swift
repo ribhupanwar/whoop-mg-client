@@ -344,19 +344,36 @@ final class ActivityStore {
         return try? JSONDecoder().decode([LiveActivityRecord].self, from: bytes)
     }
 
-    func saveLive(_ record: LiveActivityRecord) {
-        guard var items = readableLiveActivities() else { return }
-        if let index = items.firstIndex(where: { $0.id == record.id }) {
-            items[index] = record
-        } else {
-            items.append(record)
-        }
-        if let data = try? JSONEncoder().encode(items) {
-            defaults.set(data, forKey: liveKey)
-        }
+    enum LiveSaveReceipt: Equatable {
+        case persisted(UUID), unreadableArchive, encodingFailed, writeUnverified
+    }
+
+    private static let liveLock = NSLock()
+
+    // Gate publication/export on a synchronized local write and exact readback.
+    // Never hold the persistence lock while calling an observer.
+    @discardableResult
+    func saveLive(_ record: LiveActivityRecord, onPersisted: ((LiveActivityRecord) -> Void)? = nil) -> LiveSaveReceipt {
+        let receipt = persistLive(record)
+        if case .persisted = receipt { onPersisted?(record) }
+        return receipt
+    }
+
+    private func persistLive(_ record: LiveActivityRecord) -> LiveSaveReceipt {
+        Self.liveLock.lock()
+        defer { Self.liveLock.unlock() }
+        guard var items = readableLiveActivities() else { return .unreadableArchive }
+        if let index = items.firstIndex(where: { $0.id == record.id }) { items[index] = record }
+        else { items.append(record) }
+        guard let data = try? JSONEncoder().encode(items) else { return .encodingFailed }
+        defaults.set(data, forKey: liveKey)
+        guard defaults.synchronize(), defaults.data(forKey: liveKey) == data else { return .writeUnverified }
+        return .persisted(record.id)
     }
 
     func deleteLive(id: UUID) {
+        Self.liveLock.lock()
+        defer { Self.liveLock.unlock() }
         guard let existing = readableLiveActivities() else { return }
         let items = existing.filter { $0.id != id }
         if let data = try? JSONEncoder().encode(items) {
