@@ -1009,6 +1009,39 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertEqual(display.rollingSeries.last?.unix, t)
     }
 
+    /// Research receipt; the asserted invariants remain true if the production
+    /// attribution is later corrected. Do not lock the known discrepancy in.
+    func testShadowBoundaryWitnessWithExactHRSupport() throws {
+        let t = 1_700_049_600
+        let days = (1...3).map { d in
+            DayMetrics(dateKey: JournalStore.dayKey(
+                for: Date(timeIntervalSince1970: Double(t - d * 86400)), calendar: utc),
+                state: "awake", restingHR: nil, lnRMSSD: nil, hrvWindowSeconds: 0,
+                sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil, strain: nil,
+                steps: nil, awakeLnRMSSD: log(40), awakeRestingHR: 65)
+        }
+        // RR values intentionally outside the allowed range: measured method
+        // must be HR-only; its duration is the distinct qualified HR seconds.
+        let rows = Array(quietMinute(unix: t, rrMS: 0).dropFirst())
+        let times = Set(rows.map(\.unix))
+        let workout = (start: t + 1, end: t + 59), sleep = (start: t - 60, end: t)
+        let actualWorkout = StressEngineV2.build(samples: rows, workoutWindows: [workout],
+            priorDays: days, nowUnix: t + 59, calendar: utc, deferCalibrationWrite: true)
+        let actualSleep = StressEngineV2.build(samples: rows, sleepWindows: [sleep],
+            priorDays: days, nowUnix: t + 59, calendar: utc, deferCalibrationWrite: true)
+        for result in [actualWorkout, actualSleep] {
+            let last = try XCTUnwrap(result.minutes.last)
+            XCTAssertEqual(last.method, .hrOnly)
+            XCTAssertEqual(last.measuredDurationSeconds, times.count)
+        }
+        let exactOutside = times.filter { !(workout.start...workout.end).contains($0) }.count
+        let exactAsleep = times.filter { (sleep.start...sleep.end).contains($0) }.count
+        XCTAssertEqual(times.count, 59)
+        XCTAssertEqual(exactOutside, 0)
+        XCTAssertEqual(exactAsleep, 0)
+        print("shadow-boundary HR-only: observed=\(times.count) outside production=\(actualWorkout.outsideWorkoutSplit.measuredDurationSeconds) exact=\(exactOutside); sleep production=\(actualSleep.sleepSplit.measuredDurationSeconds) exact=\(exactAsleep)")
+    }
+
     func testDailyStressSplitsKeepWorkoutAndSleepBoundariesSeparate() {
         let t = 1_700_049_600 + 3 * 86_400
         let samples = quietAwakeDays(dayCount: 3) + quietMinute(unix: t)
