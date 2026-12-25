@@ -1048,6 +1048,26 @@ final class HistoryDatabase {
         return Int(sqlite3_column_int64(statement, 0))
     }
 
+    /// Read one exact key/payload pair from the existing personal history.
+    /// This is projection admission only, never a peer or ACK frontier.
+    func verifiedCanonicalProjectionTail(atOrBefore now: Int) throws -> Int? {
+        let statement = try prepare("SELECT unix,payload FROM history_sample ORDER BY unix DESC LIMIT 1")
+        defer { sqlite3_finalize(statement) }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        guard let unix = Int(exactly: sqlite3_column_int64(statement, 0)),
+              (DataRangeResponse.minPlausibleUnix...DataRangeResponse.maxPlausibleUnix).contains(unix),
+              unix <= now else {
+            throw Failure(message: "Retained metrics tail has an unverified timestamp.")
+        }
+        let sample = try decoder.decode(V18Sample.self, from: blob(statement, column: 1))
+        guard sample.header.version == 18, sample.unix == unix else {
+            throw Failure(message: "Retained metrics tail has an inconsistent record identity.")
+        }
+        return unix
+    }
+
     /// A cold launch must not rely on hydrated samples or the unscoped
     /// global V18 tail to prove that this band is caught up. Only use a
     /// clean, device-attributed durable checkpoint whose exact row still

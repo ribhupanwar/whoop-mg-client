@@ -422,7 +422,7 @@ final class BandLink: NSObject, ObservableObject {
             foregroundOrForegroundOnly: historyForegroundActive || !backgroundSyncEnabled,
             drainActive: drainStartedAt != nil, pressureActive: memoryPressureRelief != nil,
             canonicalActive: isAnalyzingHistory, morningActive: morningPassRunning,
-            recoveryActive: historyRecoveryRunning, savingActive: isSavingHistory)
+            recoveryActive: historyRecoveryRunning || canonicalProjectionProbeInFlight, savingActive: isSavingHistory)
     }
 
     private var optionalHistoryLaneAvailable: Bool {
@@ -1221,6 +1221,33 @@ final class BandLink: NSObject, ObservableObject {
     private var historyRecoveryPending = true
     private var historyRecoveryRunning = false
     private var historyNeedsHydration = false
+    private var canonicalProjectionProbeInFlight = false
+    // Coalesce only a real new foreground/recovery/drain request. A failed
+    // attempt never re-arms itself. Pending work cannot cross source identity.
+    private struct CanonicalProjectionOwner: Equatable {
+        let preferred: String?
+        let pendingPair: String?
+        let active: String?
+    }
+    private var canonicalProjectionOwner: CanonicalProjectionOwner {
+        CanonicalProjectionOwner(preferred: preferredBandID, pendingPair: pendingPairID,
+                                  active: activeRevisionDeviceID)
+    }
+    private var pendingCanonicalProjectionOwner: CanonicalProjectionOwner?
+    // Bound same-tail repair hints, not genuine new raw tails or pending work.
+    private struct CanonicalSameTailRepair: Equatable {
+        let tail: Int
+        let sessionID: String?
+        let correction: Int
+        let wake: Int
+        let oldStressModel: Int?
+        let preferredSource: String?
+    }
+    private var lastSameTailRepair: CanonicalSameTailRepair?
+    #if DEBUG
+    private var advanceProjectionProbeGenerationForTesting = false
+    private var canonicalProjectionProbeObserverForTesting: ((Bool) -> Void)?
+    #endif
     private var consecutiveForegroundRecoverySlices = 0
     private static let maxForegroundRecoverySlicesPerCycle = 2
     private let analysisQueue = DispatchQueue(label: "strap.history.analysis", qos: .userInitiated, autoreleaseFrequency: .workItem)
@@ -1977,12 +2004,36 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    // Preserve the distinction between a completed read, clean persistence
+    // with no verified empty-drain frontier, and a terminal failure.
+    enum HistoryArchiveMergeOutcome: Equatable {
+        case hydrated
+        case persistedOnly(verifiedEmptyDrainFrontierUnix: Int?)
+        case failed
+
+        var didHydrate: Bool { self == .hydrated }
+        var durablyClean: Bool { self != .failed }
+        var verifiedEmptyDrainFrontierUnix: Int? {
+            if case .persistedOnly(let frontier) = self { return frontier }
+            return nil
+        }
+    }
+
+    private func continueAfterHydratedArchive(_ outcome: HistoryArchiveMergeOutcome, _ continuation: () -> Void) {
+        guard outcome.didHydrate else {
+            historyNeedsHydration = true
+            metricsRefreshPending = true
+            return
+        }
+        continuation()
+    }
+
     /// Serial disk work never blocks BLE callbacks or SwiftUI. The writer owns
     /// the latest archive so recovery and a live drain cannot overwrite each other.
     private func mergeHistoricalArchive(
         _ incoming: [V18Sample], retriesRemaining: Int = 2, historyGeneration: Int? = nil,
         persistOnly: Bool = false, emptyDrainDeviceID: String? = nil,
-        completion: @escaping (Int?) -> Void
+        completion: @escaping (HistoryArchiveMergeOutcome) -> Void
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
@@ -1994,13 +2045,14 @@ final class BandLink: NSObject, ObservableObject {
                 // Let the merge callback schedule canonical/morning work first.
                 DispatchQueue.main.async { [weak owner] in
                     owner?.updateHistoryResearchAvailability()
+                    owner?.resumePendingCanonicalProjectionProbe()
                 }
             }
         }
         func retry(_ owner: BandLink, delayed: Bool) {
             let enqueue = { [weak owner] in
                 guard let owner else {
-                    completion(nil)
+                    completion(.failed)
                     return
                 }
                 // Keep the slot reserved until its replacement is enqueued.
@@ -2038,7 +2090,7 @@ final class BandLink: NSObject, ObservableObject {
                 emptyDrainDeviceID: emptyDrainDeviceID
             ) { [weak self] result in
                 guard let self else {
-                    completion(nil)
+                    completion(.failed)
                     return
                 }
                 defer { self.resumePendingForegroundHistory() }
@@ -2058,8 +2110,10 @@ final class BandLink: NSObject, ObservableObject {
                     }
                     if retryFailedRevisionHandoff(self) { return }
                     releaseWriterSlot(self)
-                    completion(self.revisionPersistenceFailed ? nil : progress.verifiedEmptyDrainFrontierUnix)
-                    if self.historyForegroundActive {
+                    let outcome: HistoryArchiveMergeOutcome = self.revisionPersistenceFailed
+                        ? .failed : .persistedOnly(verifiedEmptyDrainFrontierUnix: progress.verifiedEmptyDrainFrontierUnix)
+                    completion(outcome)
+                    if outcome.durablyClean, self.historyForegroundActive {
                         if progress.newestInserted != nil || progress.changed > 0 {
                             self.scheduleMorningMetrics(reason: "checkpoint_persisted")
                         }
@@ -2073,7 +2127,7 @@ final class BandLink: NSObject, ObservableObject {
                         retry(self, delayed: true)
                     } else {
                         releaseWriterSlot(self)
-                        completion(nil)
+                        completion(.failed)
                     }
                 }
             }
@@ -2094,7 +2148,7 @@ final class BandLink: NSObject, ObservableObject {
             windowSeconds: hydrationWindow, incremental: true
         ) { [weak self] result in
             guard let self else {
-                completion(nil)
+                completion(.failed)
                 return
             }
             defer { self.resumePendingForegroundHistory() }
@@ -2144,11 +2198,17 @@ final class BandLink: NSObject, ObservableObject {
                         deepFrames: cachedFrames
                     )
                 }
-                self.scheduleMorningMetrics(reason: "archive_hydrated")
                 if retryFailedRevisionHandoff(self) { return }
                 releaseWriterSlot(self)
-                completion(nil)
-                if !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
+                let outcome: HistoryArchiveMergeOutcome = self.revisionPersistenceFailed ? .failed : .hydrated
+                if outcome.didHydrate {
+                    self.scheduleMorningMetrics(reason: "archive_hydrated")
+                } else {
+                    self.historyNeedsHydration = true
+                    self.metricsRefreshPending = true
+                }
+                completion(outcome)
+                if outcome.didHydrate && !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
                     self.recalculateRetainedMetrics()
                 }
             case .failure(let error):
@@ -2161,7 +2221,7 @@ final class BandLink: NSObject, ObservableObject {
                     retry(self, delayed: true)
                 } else {
                     releaseWriterSlot(self)
-                    completion(nil)
+                    completion(.failed)
                 }
             }
         }
@@ -2787,6 +2847,7 @@ final class BandLink: NSObject, ObservableObject {
             var recoveredV18 = false
             var recoveredRevisions = false
             var scheduledFollowUp = false
+            var recoveryFailed = false
             switch result {
             case .success(let audit):
                 recoveredV18 = audit.recoveredSamples > 0
@@ -2797,7 +2858,8 @@ final class BandLink: NSObject, ObservableObject {
                 if recoveredRevisions {
                     self.revisionHydratedDeviceID = nil
                 }
-                let needsMoreRecent = !audit.completed || audit.failedTransactions > 0
+                recoveryFailed = audit.failedTransactions > 0
+                let needsMoreRecent = !audit.completed || recoveryFailed
                 self.historyRecoveryPending = self.historyRecoveryPending || needsMoreRecent
                 if !needsMoreRecent {
                     self.consecutiveForegroundRecoverySlices = 0
@@ -2818,32 +2880,29 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
             case .failure(let error):
+                recoveryFailed = !(error is CancellationError && cancellation.isCancelled)
                 self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
-                // Retry at the next foreground entry, not in a tight loop.
                 self.historyRecoveryPending = true
-                self.consecutiveForegroundRecoverySlices = 0
+                if recoveryFailed { self.consecutiveForegroundRecoverySlices = 0 }
+            }
+            guard !recoveryFailed else {
+                // Keep the failed replay pending for a later independent trigger.
+                self.metricsRefreshPending = true
+                return
             }
             guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
             if self.historyRecoveryPending, cancellation.isCancelled {
-                self.recoverSavedCaptures()
+                if self.consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
+                    self.recoverSavedCaptures()
+                } else { self.metricsRefreshPending = true }
                 return
             }
-            if recoveredRevisions {
-                self.hydrateRevisionEvidenceIfNeeded()
-            }
-            if !scheduledFollowUp {
-                if self.historyNeedsHydration || recoveredV18 {
-                    self.historyNeedsHydration = false
-                    self.mergeHistoricalArchive([]) { [weak self] _ in
-                        self?.recalculateRetainedMetrics()
-                        self?.scheduleHistoricalBackfillIfIdle()
-                    }
-                } else {
-                    if self.metricsRefreshPending || (self.summary == nil && !self.retainedHistoricalSamples.isEmpty) {
-                        self.recalculateRetainedMetrics()
-                    }
-                    self.scheduleHistoricalBackfillIfIdle()
-                }
+            if scheduledFollowUp {
+                if recoveredRevisions { self.hydrateRevisionEvidenceIfNeeded() }
+            } else {
+                // A previously committed row can survive relaunch with an
+                // older full summary and no newly inserted replay records.
+                self.refreshCanonicalProjectionAndContinue()
             }
         }
     }
@@ -2976,12 +3035,136 @@ final class BandLink: NSObject, ObservableObject {
             (lastSleepAnalysis == nil && estimatedSleepPerformance == nil) ||
             recoveryNight == nil
         scheduleMorningMetrics(reason: "foreground", force: needsMorningPublish)
-        if historyRecoveryPending { recoverSavedCaptures() }
-        else if historyNeedsHydration || metricsRefreshPending { recalculateRetainedMetrics() }
-        // Admit research only after the required startup lanes have claimed
-        // their work; avoid immediately allocating and canceling a raw snapshot.
-        hydrateRevisionEvidenceIfNeeded()
+        if historyRecoveryPending {
+            // Preserve existing bounded recovery/migration before freshness.
+            recoverSavedCaptures()
+            updateHistoryResearchAvailability()
+        } else {
+            refreshCanonicalProjectionAndContinue()
+        }
+    }
+
+    private func retainCanonicalProjectionPending() {
+        historyNeedsHydration = true
+        metricsRefreshPending = true
+    }
+
+    /// Check the CURRENT full summary rather than the bounded morning sleep
+    /// fields. The latter intentionally preserve unrelated telemetry/metrics.
+    private func applyCanonicalProjectionTail(_ result: Result<Int?, Error>) -> Bool {
+        switch result {
+        case .failure:
+            retainCanonicalProjectionPending()
+            BLEDiagnosticLog.shared.log("canonicalProjectionFreshness outcome=read_failed; saved metrics retained")
+            return false
+        case .success(let tail):
+            let missingCanonicalDay: Bool
+            if let tail, let summary, let session = summary.latestSleepSession,
+               session.isComplete, !summary.latestSleepPublicationPending,
+               session.endUnix > session.startUnix,
+               session.endUnix - 1 <= tail,
+               session.startUnix >= tail - SleepUpgradeReconciliation.steadyHydrationWindowSeconds,
+               JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix - 1)),
+                    calendar: SleepReliabilityV5.wakeDayCalendar(for: session)) == JournalStore.dayKey(for: Date()) {
+                missingCanonicalDay = DailyAnalysis.recoveryDay(for: session, in: days) == nil
+            } else { missingCanonicalDay = false }
+            let storedModel = summary?.stressEngineV2?.diagnostics.modelVersion
+            let outdatedStressModel = storedModel.map { $0 != StressEngineV2.modelVersion } ?? false
+            switch HistoryArchiveMergePolicy.projectionAdmission(verifiedTail: tail, publishedTail: summary?.lastUnix,
+                hasSavedMetrics: summary != nil || !days.isEmpty, missingCanonicalDay: missingCanonicalDay,
+                outdatedStressModel: outdatedStressModel) {
+            case .current:
+                return true // never clear another producer's pending work
+            case .refresh:
+                if let tail, summary?.lastUnix == tail {
+                    let stamp = CanonicalSameTailRepair(tail: tail, sessionID: latestSleepSession?.lifecycleID,
+                        correction: sleepCorrectionRevision, wake: manualWakeRevision, oldStressModel: storedModel,
+                        preferredSource: preferredBandID)
+                    // One hint per exact same-tail identity. If legitimate
+                    // metrics remain unavailable, don't repeatedly trigger it.
+                    // Independent pending work (including failure retry) stays intact.
+                    if lastSameTailRepair == stamp { return true }
+                    lastSameTailRepair = stamp
+                }
+                retainCanonicalProjectionPending()
+                BLEDiagnosticLog.shared.log("canonicalProjectionFreshness outcome=refresh_required")
+                return true
+            case .deferred:
+                retainCanonicalProjectionPending()
+                BLEDiagnosticLog.shared.log("canonicalProjectionFreshness outcome=unverified_archive; saved metrics retained")
+                return false
+            }
+        }
+    }
+
+    private func inspectCanonicalProjectionFreshness(completion: @escaping (Bool) -> Void) {
+        guard !canonicalProjectionProbeInFlight, historyForegroundActive, drainStartedAt == nil else { return }
+        canonicalProjectionProbeInFlight = true
+        let preferred = preferredBandID, pendingPair = pendingPairID, source = activeRevisionDeviceID
+        let connection = connectionGeneration, sync = historySyncGeneration, retained = retainedHistoryRevision
         updateHistoryResearchAvailability()
+        archiveWriter.inspectCanonicalProjectionTail { [weak self] result in
+            guard let self else { return }
+            self.canonicalProjectionProbeInFlight = false
+            defer { self.updateHistoryResearchAvailability() }
+            #if DEBUG
+            if self.advanceProjectionProbeGenerationForTesting {
+                self.advanceProjectionProbeGenerationForTesting = false
+                self.historySyncGeneration &+= 1
+            }
+            #endif
+            guard self.preferredBandID == preferred, self.pendingPairID == pendingPair,
+                  self.activeRevisionDeviceID == source, self.connectionGeneration == connection,
+                  self.historySyncGeneration == sync, self.retainedHistoryRevision == retained,
+                  self.historyForegroundActive, self.drainStartedAt == nil, !self.isSavingHistory else {
+                // Old read cannot admit a new owner/connection or overlap a
+                // new writer. Existing later triggers may inspect again.
+                self.retainCanonicalProjectionPending()
+                completion(false)
+                return
+            }
+            completion(self.applyCanonicalProjectionTail(result))
+        }
+    }
+
+    private func refreshCanonicalProjectionAndContinue() {
+        guard historyForegroundActive else { return }
+        // A second external request during the first read must not be lost.
+        pendingCanonicalProjectionOwner = canonicalProjectionOwner
+        resumePendingCanonicalProjectionProbe()
+    }
+
+    private func resumePendingCanonicalProjectionProbe() {
+        guard let requestedOwner = pendingCanonicalProjectionOwner else { return }
+        guard requestedOwner == canonicalProjectionOwner else {
+            pendingCanonicalProjectionOwner = nil
+            return
+        }
+        guard !canonicalProjectionProbeInFlight, historyForegroundActive,
+              drainStartedAt == nil, !isSavingHistory else { return }
+        pendingCanonicalProjectionOwner = nil // consume exactly one external intent
+        inspectCanonicalProjectionFreshness { [weak self] admitted in
+            guard let self else { return }
+            // Retry only a separately queued external request, not this
+            // result's failure or stale-generation decision. Writer/drain
+            // completion may service it later if the lane is still blocked.
+            defer { self.resumePendingCanonicalProjectionProbe() }
+            #if DEBUG
+            if let observer = self.canonicalProjectionProbeObserverForTesting {
+                observer(admitted)
+                return
+            }
+            #endif
+            guard admitted else { return }
+            if self.historyNeedsHydration || self.metricsRefreshPending ||
+                (self.summary == nil && !self.retainedHistoricalSamples.isEmpty) {
+                self.recalculateRetainedMetrics()
+            }
+            // The personal R18 freshness probe cannot authorize a device or
+            // optional optical metrics. Preserve the existing source gates.
+            self.scheduleHistoricalBackfillIfIdle()
+            self.hydrateRevisionEvidenceIfNeeded()
+        }
     }
 
     #if DEBUG
@@ -3059,7 +3242,10 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             historyNeedsHydration = false
-            mergeHistoricalArchive([]) { [weak self] _ in self?.recalculateRetainedMetrics() }
+            mergeHistoricalArchive([]) { [weak self] outcome in
+                guard let self else { return }
+                self.continueAfterHydratedArchive(outcome) { self.recalculateRetainedMetrics() }
+            }
             return
         }
         guard drainStartedAt == nil, !isSavingHistory else {
@@ -3574,13 +3760,15 @@ final class BandLink: NSObject, ObservableObject {
                             self.fullRecalcRetryAttempts += 1
                             self.historyNeedsHydration = false
                             self.metricsRefreshPending = false
-                            self.mergeHistoricalArchive([]) { [weak self] _ in
+                            self.mergeHistoricalArchive([]) { [weak self] outcome in
                                 guard let self else { return }
-                                self.nextFullRecalcIsInternalRetry = true
-                                self.recalculateRetainedMetrics()
-                                if self.nextFullRecalcIsInternalRetry {
-                                    self.nextFullRecalcIsInternalRetry = false
-                                    self.fullRecalcRetryAttempts = 0
+                                self.continueAfterHydratedArchive(outcome) {
+                                    self.nextFullRecalcIsInternalRetry = true
+                                    self.recalculateRetainedMetrics()
+                                    if self.nextFullRecalcIsInternalRetry {
+                                        self.nextFullRecalcIsInternalRetry = false
+                                        self.fullRecalcRetryAttempts = 0
+                                    }
                                 }
                             }
                         } else {
@@ -4564,8 +4752,9 @@ final class BandLink: NSObject, ObservableObject {
         if drainStartedAt != nil {
             tickDrain(forceCheckpoint: true)
         } else if hasUnsavedArchiveRecords && !isSavingHistory {
-            mergeHistoricalArchive([]) { [weak self] _ in
-                self?.recalculateRetainedMetrics()
+            mergeHistoricalArchive([]) { [weak self] outcome in
+                guard let self else { return }
+                self.continueAfterHydratedArchive(outcome) { self.recalculateRetainedMetrics() }
             }
         } else if status.isReady, isConnected,
                   HistorySyncPolicy.shouldResumeIncompleteForeground(
@@ -8026,13 +8215,14 @@ final class BandLink: NSObject, ObservableObject {
             if hasUnsavedArchiveRecords || hasPendingRevisionWork || (completed && completedRecordFrames == 0) {
                 let frontierDeviceID = completed && completedRecordFrames == 0 && rawCompletionDurable
                     ? emptyDrainDeviceID : nil
-                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID) { [weak self] durableFrontier in
+                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID) { [weak self] outcome in
                     guard let self else {
                         pendingBgCompletion?(false)
                         return
                     }
                     UserDefaults.standard.set(self.lastHistoryRecordCount, forKey: Keys.retainedHistoryCount)
-                    let persistClean = !self.hasUnsavedArchiveRecords
+                    let durableFrontier = outcome.verifiedEmptyDrainFrontierUnix
+                    let persistClean = outcome.durablyClean && !self.hasUnsavedArchiveRecords
                         && !self.historyPersistenceStalled
                         && !self.revisionPersistenceFailed
                         && self.pendingRevisionEntries.isEmpty
@@ -8074,12 +8264,13 @@ final class BandLink: NSObject, ObservableObject {
                     self.updateHistoryResearchAvailability()
                     self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: completed && persistClean && currentPass && (completedRecordFrames > 0 || emptyConfirmed))
                     self.resumePendingForegroundHistory()
+                    if currentPass && persistClean { self.refreshCanonicalProjectionAndContinue() }
                 }
             } else {
-                if metricsRefreshPending {
-                    metricsRefreshPending = false
-                    recalculateRetainedMetrics()
-                }
+                // Even a failed/no-record foreground drain can leave durable
+                // local history newer than its saved projection. No BLE retry
+                // or ACK evidence is derived from this local probe.
+                refreshCanonicalProjectionAndContinue()
                 completeBackgroundSyncIfNeeded(
                     pendingBgCompletion,
                     success: completed
@@ -8110,7 +8301,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
-        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] _ in
+        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] outcome in
             guard let self else {
                 pendingBgCompletion?(false)
                 return
@@ -8127,7 +8318,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: false)
                 return
             }
-            let tailDurable = !self.hasUnsavedArchiveRecords
+            let tailDurable = outcome.durablyClean && !self.hasUnsavedArchiveRecords
                 && !self.historyPersistenceStalled
                 && !self.revisionPersistenceFailed
                 && self.pendingRevisionEntries.isEmpty
@@ -8522,6 +8713,7 @@ final class BandLink: NSObject, ObservableObject {
     private var upgradeSettlementLocalWorkPending: Bool {
         isAnalyzingHistory
             || historyNeedsHydration
+            || canonicalProjectionProbeInFlight
             || historyRecoveryPending
             || historyRecoveryRunning
             || isSavingHistory
@@ -10276,6 +10468,64 @@ final class BandLink: NSObject, ObservableObject {
     func setBackgroundSyncCompletionForTesting(_ completion: @escaping (Bool) -> Void) {
         backgroundSyncCompletion = completion
     }
+
+    var archiveHydrationPendingForTesting: Bool { historyNeedsHydration && metricsRefreshPending }
+
+    func probeArchiveHydrationContinuationForTesting(_ rows: [V18Sample], foreground: Bool,
+        completion: @escaping (HistoryArchiveMergeOutcome, Bool) -> Void) {
+        if foreground { _ = foregroundHistoryIntent.activate(at: Date()) }
+        else { foregroundHistoryIntent.deactivate() }
+        historyRecoveryPending = false
+        mergeHistoricalArchive(rows, retriesRemaining: 0) { [weak self] outcome in
+            guard let self else { completion(.failed, false); return }
+            var continued = false
+            self.continueAfterHydratedArchive(outcome) { continued = true }
+            completion(outcome, continued)
+        }
+    }
+
+    // Actual read-only probe and current-state admission. Test-only generation
+    // advance simulates a queued stale callback without a radio or user data.
+    func probeCanonicalProjectionFreshnessForTesting(saved: CaptureSummary?,
+        savedDays: [DayMetrics] = [], advanceGeneration: Bool = false,
+        completion: @escaping (Bool, Bool) -> Void) {
+        _ = foregroundHistoryIntent.activate(at: Date())
+        historyRecoveryPending = false
+        summary = saved
+        days = savedDays
+        historyNeedsHydration = false
+        metricsRefreshPending = false
+        #if DEBUG
+        advanceProjectionProbeGenerationForTesting = advanceGeneration
+        #endif
+        inspectCanonicalProjectionFreshness { [weak self] admitted in
+            completion(admitted, self?.archiveHydrationPendingForTesting == true)
+        }
+    }
+
+    #if DEBUG
+    func probeCoalescedCanonicalProjectionForTesting(saved: CaptureSummary?,
+        completion: @escaping ([Bool], Bool) -> Void) {
+        _ = foregroundHistoryIntent.activate(at: Date())
+        historyRecoveryPending = false
+        summary = saved
+        days = []
+        historyNeedsHydration = false
+        metricsRefreshPending = false
+        advanceProjectionProbeGenerationForTesting = true
+        var results: [Bool] = []
+        canonicalProjectionProbeObserverForTesting = { [weak self] admitted in
+            guard let self else { return }
+            results.append(admitted)
+            if results.count == 2 {
+                self.canonicalProjectionProbeObserverForTesting = nil
+                completion(results, self.archiveHydrationPendingForTesting)
+            }
+        }
+        refreshCanonicalProjectionAndContinue() // A queued; invalidate its generation at callback
+        refreshCanonicalProjectionAndContinue() // B external intent must survive A
+    }
+    #endif
 
     func retryArchivePersistenceForTesting(completion: @escaping () -> Void) {
         mergeHistoricalArchive([]) { _ in completion() }
