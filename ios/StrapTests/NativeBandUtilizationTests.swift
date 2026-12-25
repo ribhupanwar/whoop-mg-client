@@ -2,6 +2,120 @@ import XCTest
 @testable import Strap
 
 final class NativeBandUtilizationTests: XCTestCase {
+
+    func testBatteryOnlyStatusDoesNotReplaceContactOrRefreshItsAge() throws {
+        let measured = Date(timeIntervalSince1970: 1_700_000_000)
+        let offAt = measured.addingTimeInterval(2)
+        let statusAt = measured.addingTimeInterval(4)
+        let now = measured.addingTimeInterval(6)
+        let sample = V18Sample(
+            header: BandRecordHeader(version: 18, flags: 128, recordIndex: 1,
+                unix: UInt32(measured.timeIntervalSince1970), subsecQ15: 0),
+            heartRate: 100, stepCadence: 90)
+        var battery = [UInt8](repeating: 0, count: 20)
+        battery[0] = 2
+        battery[1] = 238; battery[2] = 2 // 750 tenths, little-endian 32-bit
+        battery[5] = 192; battery[6] = 14 // 3776 mV
+        var condition = [UInt8](repeating: 0, count: 12)
+        condition[6] = 238; condition[7] = 2
+        condition[10] = 1 // retained raw condition value, not authoritative wear
+        let packets: [(UInt8, [UInt8])] = [(3, battery), (29, condition)]
+        for (eid, body) in packets {
+            let bytes: [UInt8] = [0x30, 1, eid, 0, 0, 0, 0, 0, 0, 0, UInt8(body.count), 0] + body
+            let status = try XCTUnwrap(WhoopStatusPacket.decode(bytes))
+            XCTAssertEqual(status.contactState, .unknown)
+            XCTAssertNil(status.wristStateRaw)
+            if eid == 29 { XCTAssertEqual(status.conditionWristStateRaw, 1) }
+            let snapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(snapshot.wristContact, .offWrist)
+            XCTAssertEqual(snapshot.contactObservedAt, offAt)
+            XCTAssertEqual(snapshot.sampleObservedAt, measured)
+            XCTAssertEqual(snapshot.observedAt, statusAt)
+            XCTAssertNil(snapshot.recentStepCadence(at: now, connected: true))
+            XCTAssertEqual(snapshot.wristStateRaw, nil)
+            let laterStatus = offAt.addingTimeInterval(700)
+            let later = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: laterStatus,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(later.contactObservedAt, offAt)
+            XCTAssertFalse(later.isContactFresh(at: laterStatus))
+            XCTAssertTrue(later.isFresh(at: laterStatus))
+            let statusOnly = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: nil, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .unknown, fallbackWristObservedAt: nil))
+            XCTAssertEqual(statusOnly.wristContact, .unknown)
+            XCTAssertNil(statusOnly.contactObservedAt)
+            XCTAssertFalse(statusOnly.isContactFresh(at: now))
+        }
+    }
+
+    func testContactEventShadowPreservesRawSequenceAndScopesOrderEvidence() throws {
+        typealias Verdict = ContactEventShadow.Verdict
+        let peerA = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let peerB = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
+        let received = Date(timeIntervalSince1970: 1_800_000_001)
+        func event(_ seq: UInt8, _ id: UInt8, sub: UInt16 = 0,
+                   unix: UInt32 = 1_800_000_000, body: [UInt8] = [], declared: UInt8? = nil) throws -> BandHardwareEventPacket {
+            let u = (0..<4).map { UInt8(truncatingIfNeeded: unix >> (8 * $0)) }
+            var inner: [UInt8] = [0x30, seq, id, 0]
+            inner.append(contentsOf: u)
+            inner.append(contentsOf: [UInt8(truncatingIfNeeded: sub), UInt8(truncatingIfNeeded: sub >> 8),
+                                      declared ?? UInt8(body.count), 0])
+            return try XCTUnwrap(BandHardwareEventPacket.decode(inner + body))
+        }
+        let off = try event(254, 10, sub: 4)
+        let battery = try event(255, 3, sub: 5, body: Array(repeating: 0, count: 20))
+        let on = try event(0, 9, sub: 6)
+        XCTAssertEqual(off.sequenceRaw, 254)
+        XCTAssertTrue(off.completeEnvelope)
+        XCTAssertEqual(on.sequenceRaw, 0)
+        let differentSequence = try event(1, 9, sub: 6)
+        XCTAssertNotEqual(on, differentSequence)
+        let malformed = try event(5, 9, sub: 7, declared: 4)
+        XCTAssertFalse(malformed.completeEnvelope)
+        XCTAssertEqual(malformed.sequenceRaw, 5)
+        XCTAssertNil(BandHardwareEventPacket.decode([9])?.sequenceRaw)
+        var shadow = ContactEventShadow()
+        func observe(_ event: BandHardwareEventPacket, at time: Date? = nil, peer: UUID? = nil,
+                     generation: UInt64 = 1, revision: Int = 0, available: Bool = true,
+                     usePeer: Bool = true) -> Verdict? {
+            shadow.observe(event, at: time ?? received, peer: usePeer ? peer ?? peerA : nil,
+                           generation: generation, clockRevision: revision, clockAvailable: available)
+        }
+        XCTAssertEqual(observe(off), .first)
+        XCTAssertNil(observe(battery))
+        XCTAssertEqual(observe(on), .newer)
+        XCTAssertEqual(observe(off, at: received.addingTimeInterval(1)), .contradictorySourceRegression)
+        XCTAssertEqual(observe(on), .repeatCompatible)
+        XCTAssertEqual(try observe(event(1, 10, sub: 6)), .sameTickConflict)
+        XCTAssertEqual(observe(differentSequence), .sameTickCompatible)
+        XCTAssertEqual(try observe(event(3, 9, sub: 32768)), .incomparable)
+        XCTAssertEqual(try observe(event(4, 9, unix: 0)), .incomparable)
+        XCTAssertEqual(observe(malformed), .incomparable)
+        XCTAssertEqual(try observe(event(6, 10, sub: 7, body: [1])), .incomparable)
+        XCTAssertEqual(try observe(event(7, 9, sub: 3)), .sourceTimeRegression)
+        XCTAssertEqual(observe(off, peer: peerB), .first)
+        XCTAssertEqual(observe(off, peer: peerB, generation: 2), .first)
+        XCTAssertEqual(observe(on, peer: peerB, generation: 2, available: false), .incomparable)
+        XCTAssertEqual(observe(off, peer: peerB, generation: 2), .first)
+        XCTAssertNil(try observe(event(9, 16), peer: peerB, generation: 2))
+        XCTAssertEqual(observe(on, peer: peerB, generation: 2), .first)
+        XCTAssertEqual(observe(on, peer: peerB, generation: 2, revision: 1), .first)
+        XCTAssertEqual(observe(on, usePeer: false), .incomparable)
+        XCTAssertEqual(shadow.last?.sequenceRaw, 0)
+        XCTAssertEqual(shadow.last?.receivedAt, received)
+
+        // Shadow regression evidence does not suppress a real explicit OFF.
+        let link = BandLink(restoreIdentifier: nil)
+        link.handleHardwareEventPacket(on, innerType: 0x30, now: received)
+        XCTAssertEqual(link.wristState, .onWrist)
+        link.handleHardwareEventPacket(off, innerType: 0x30, now: received.addingTimeInterval(1))
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+    }
+
     func testBandCommandResultDecodesSuccessAndFailure() {
         let ackBytes: [UInt8] = [0x24, 0x05, 0x16, 0x04, 0x01]
         let ack = BandCommandResult.decode(ackBytes)

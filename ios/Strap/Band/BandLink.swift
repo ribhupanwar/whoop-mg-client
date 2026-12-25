@@ -8776,6 +8776,20 @@ final class BandLink: NSObject, ObservableObject {
         }
 
         if uuid == BandUUID.events {
+            // Observe source-order evidence before routing battery, condition,
+            // or hardware events. Do not gate the actual handler on this
+            // shadow check or infer packet loss from the shared sequence.
+            if type == BandPacket.hardwareEvent, let framed = BandHardwareEventPacket.decode(inner) {
+                let peer = peripheral?.identifier
+                let available = peer.map { historyClock.permitsHistory(on: $0) } ?? false
+                if let verdict = pendingNativeRoutes.observeFramedEvent(
+                    framed, at: Date(), peer: peer, generation: connectionGeneration,
+                    clockRevision: historyClock.revision, clockAvailable: available
+                ) {
+                    pendingPipelineDiagnostics.recordDecoded("contact_shadow_" + verdict.rawValue)
+                }
+                publishNativeRoutes()
+            }
             if let puffin = PuffinPackEvent.decode(inner) {
                 pendingPipelineDiagnostics.recordDecoded("puffin_event")
                 lastPuffinPackEvent = puffin

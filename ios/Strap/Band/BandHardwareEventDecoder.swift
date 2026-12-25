@@ -16,6 +16,8 @@ struct BandHardwareEventPacket: Equatable {
     let timestamp: UInt32?
     let subsecQ15: UInt16?
     let payload: [UInt8]
+    let sequenceRaw: UInt8?
+    let completeEnvelope: Bool
 
     var isKnown: Bool { event != nil }
 
@@ -29,7 +31,9 @@ struct BandHardwareEventPacket: Equatable {
         event: BandHardwareEvent?,
         timestamp: UInt32?,
         subsecQ15: UInt16? = nil,
-        payload: [UInt8]
+        payload: [UInt8],
+        sequenceRaw: UInt8? = nil,
+        completeEnvelope: Bool = false
     ) {
         self.rawOpcode = rawOpcode
         self.rawEventID = rawEventID ?? UInt16(rawOpcode)
@@ -37,6 +41,8 @@ struct BandHardwareEventPacket: Equatable {
         self.timestamp = timestamp
         self.subsecQ15 = subsecQ15
         self.payload = payload
+        self.sequenceRaw = sequenceRaw
+        self.completeEnvelope = completeEnvelope
     }
 
     /// Decode inner payload after CRC-validated Format-1 frame extraction.
@@ -67,8 +73,10 @@ struct BandHardwareEventPacket: Equatable {
                 ? (UInt16(inner[8]) | (UInt16(inner[9]) << 8))
                 : nil
             let payload: [UInt8]
+            var completeEnvelope = false
             if inner.count >= 12 {
                 let declaredBodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
+                completeEnvelope = 12 + declaredBodyLen == inner.count
                 let bodyEnd = min(inner.count, 12 + declaredBodyLen)
                 payload = Array(inner[12..<bodyEnd])
             } else if inner.count > 8 {
@@ -82,7 +90,9 @@ struct BandHardwareEventPacket: Equatable {
                 event: resolvedEvent,
                 timestamp: ts,
                 subsecQ15: subsec,
-                payload: payload
+                payload: payload,
+                sequenceRaw: inner[1],
+                completeEnvelope: completeEnvelope
             )
         } else if inner[0] == 0x36 {
             // Puffin battery-pack event frames use PacketType 0x36 (handled separately).
@@ -380,8 +390,88 @@ struct WhoopStatusPacket: Equatable {
 }
 
 
+/// Source-order telemetry only. The shared byte sequence cannot prove packet
+/// loss or event order, and history-clock availability is not RTC calibration.
+/// No decision from this type is applied to wearing, scoring, or history.
+struct ContactEventShadow: Equatable {
+    enum Verdict: String, Equatable {
+        case first, newer, incomparable
+        case sourceTimeRegression = "source_time_regression"
+        case contradictorySourceRegression = "contradictory_source_regression"
+        case sameTickConflict = "same_tick_conflict"
+        case repeatCompatible = "repeat_compatible"
+        case sameTickCompatible = "same_tick_compatible"
+    }
+
+    struct Observation: Equatable {
+        let eventID: UInt16
+        let sequenceRaw: UInt8?
+        let unix: UInt32?
+        let subsecQ15: UInt16?
+        let receivedAt: Date
+        let generation: UInt64?
+        let clockRevision: Int?
+
+        var tick: UInt64? {
+            guard let unix, unix > 0, let subsecQ15, subsecQ15 < 32768 else { return nil }
+            return UInt64(unix) * 32768 + UInt64(subsecQ15)
+        }
+    }
+
+    // Keep the peer only as a private comparison scope. Never export its ID.
+    private struct Scope: Equatable {
+        let peer: UUID
+        let generation: UInt64
+        let revision: Int
+    }
+
+    private var scope: Scope?
+    private var frontier: Observation?
+    private(set) var last: Observation?
+
+    @discardableResult
+    mutating func observe(_ packet: BandHardwareEventPacket, at receivedAt: Date,
+                          peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                          clockAvailable: Bool) -> Verdict? {
+        let row = Observation(eventID: packet.rawEventID, sequenceRaw: packet.sequenceRaw,
+                              unix: packet.timestamp, subsecQ15: packet.subsecQ15,
+                              receivedAt: receivedAt, generation: generation, clockRevision: clockRevision)
+        last = row
+        let nextScope: Scope?
+        if let peer, let generation, let clockRevision {
+            nextScope = Scope(peer: peer, generation: generation, revision: clockRevision)
+        } else {
+            nextScope = nil
+        }
+        if nextScope != scope || !clockAvailable || [13, 15, 16].contains(Int(row.eventID)) {
+            scope = nextScope
+            frontier = nil
+        }
+        guard row.eventID == 9 || row.eventID == 10 else { return nil }
+        // The reference emits an empty contact body. Retain other forms as
+        // observations, without guessing their chronology or semantics.
+        guard nextScope != nil, clockAvailable, packet.completeEnvelope, packet.payload.isEmpty,
+              row.sequenceRaw != nil, let tick = row.tick else { return .incomparable }
+        guard let previous = frontier, let previousTick = previous.tick else {
+            frontier = row
+            return .first
+        }
+        if tick < previousTick {
+            return row.eventID == previous.eventID ? .sourceTimeRegression : .contradictorySourceRegression
+        }
+        if tick == previousTick {
+            if row.eventID != previous.eventID { return .sameTickConflict }
+            return row.sequenceRaw == previous.sequenceRaw ? .repeatCompatible : .sameTickCompatible
+        }
+        frontier = row
+        return .newer
+    }
+}
+
+
 /// Bounded, connection-local transport diagnostics. Counts are observations,
-/// not unique sensor records. No raw ECG, crash payload, or identifying data.
+/// not unique sensor records. No raw ECG or crash payload. Peer identity in
+/// contact shadow is a private comparison scope, not an exported observation.
 struct RemainingNativeRoutes: Equatable {
     private(set) var memfaultChunks = 0
     private(set) var memfaultBytes = 0
@@ -394,6 +484,7 @@ struct RemainingNativeRoutes: Equatable {
     private(set) var hardwareEvents = 0
     private(set) var lastEventOpcode: UInt8?
     private(set) var lastEventReceivedAt: Date?
+    private(set) var contactShadow = ContactEventShadow()
     private(set) var unknownHardwareEvents = 0
     private(set) var advertised08 = false
     private(set) var advertised09 = false
@@ -416,6 +507,13 @@ struct RemainingNativeRoutes: Equatable {
         ecgPackets += 1
         lastECGSampleCount = packet.samples.count
         lastECGReceivedAt = date
+    }
+
+    mutating func observeFramedEvent(_ packet: BandHardwareEventPacket, at date: Date,
+                                      peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                                      clockAvailable: Bool) -> ContactEventShadow.Verdict? {
+        contactShadow.observe(packet, at: date, peer: peer, generation: generation,
+                              clockRevision: clockRevision, clockAvailable: clockAvailable)
     }
 
     mutating func recordEvent(_ packet: BandHardwareEventPacket, at date: Date) {

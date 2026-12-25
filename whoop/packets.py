@@ -239,6 +239,8 @@ class EventInfo:
     subsec_q15: int | None
     body: bytes
     decoded: dict[str, Any] = field(default_factory=dict)
+    sequence_raw: int | None = None
+    complete_envelope: bool = False
 
     @property
     def static_binary_label(self) -> BinaryLabel | None:
@@ -253,8 +255,10 @@ def decode_event(inner: bytes) -> EventInfo | None:
     name = EVENT_NAMES.get(eid, f"EVENT_{eid}")
     unix = struct.unpack_from("<I", inner, 4)[0] if len(inner) >= 8 else None
     subsec = struct.unpack_from("<H", inner, 8)[0] if len(inner) >= 10 else None
+    complete_envelope = False
     if len(inner) >= 12:
         blen = struct.unpack_from("<H", inner, 10)[0]
+        complete_envelope = 12 + blen == len(inner)
         body = bytes(inner[12 : min(len(inner), 12 + blen)])
     else:
         body = bytes(inner[8:]) if len(inner) > 8 else b""
@@ -369,6 +373,8 @@ def decode_event(inner: bytes) -> EventInfo | None:
         subsec_q15=subsec,
         body=body,
         decoded=dec,
+        sequence_raw=inner[1],
+        complete_envelope=complete_envelope,
     )
 
 
