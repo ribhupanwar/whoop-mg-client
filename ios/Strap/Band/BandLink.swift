@@ -3691,7 +3691,10 @@ final class BandLink: NSObject, ObservableObject {
                 sessions[index] = session.resettingCorrection()
                 saved.sleepSessions = sessions
                 saved.sleepStaging = saved.latestSleepSession?.staging
-                self.summary = saved
+                // Restore the independent user wake receipt only if it still
+                // qualifies against the now-automatic session. This does not
+                // apply correction bounds or provide onset/staging evidence.
+                self.summary = SavedBandMetrics.restoringManualWake(in: saved, defaults: .standard)
                 self.lastSleepAnalysis = nil
                 self.estimatedSleepPerformance = nil
                 self.refreshUpgradePresentationFlags()
@@ -3762,6 +3765,18 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Returning from the lock screen must use the data already received,
     /// rather than relying on startup recovery after a force-quit.
+    /// Single user-action predicate for Home, Sleep Details and the sleep
+    /// planner. Do not mutate the displayed summary or its scoring gates.
+    func shouldOfferManualSleepEnd(for session: SleepSession?) -> Bool {
+        guard let session, let latest = summary?.latestSleepSession,
+              session.lifecycleID == latest.lifecycleID else { return false }
+        let defaults = UserDefaults.standard
+        return HomeSleepPresentation.shouldOfferEndSleep(session: latest,
+            wakePending: summary?.latestSleepWakePending == true,
+            manualWakeSessionID: defaults.string(forKey: "strap.manuallyEndedSleepSessionID"),
+            manualWakeAtUnix: defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int)
+    }
+
     /// A user's explicit END SLEEP confirms the wake for publication, not
     /// the sensor-derived sleep boundary. Re-analysis may refine the latter.
     @discardableResult
@@ -8174,6 +8189,12 @@ final class BandLink: NSObject, ObservableObject {
         sessions.append(restored)
         updated.sleepSessions = sessions.sorted { $0.endUnix < $1.endUnix }
         updated.sleepStaging = updated.latestSleepSession?.staging
+        // An explicit saved-window recovery can refine an already acknowledged
+        // night before reanalysis. Keep edited bounds and unrelated receipts
+        // subject to the same existing evidence policy.
+        if let withWake = SavedBandMetrics.restoringManualWake(in: updated, defaults: .standard) {
+            updated = withWake
+        }
         try SleepRecoveryVault.preserve(encoder.encode(updated), key: Keys.summary)
         summary = updated
         lastSleepAnalysis = nil

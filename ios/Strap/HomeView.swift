@@ -985,9 +985,8 @@ struct HomeView: View {
             durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
             isProcessing: store.sleepLifecycle.phase == .processing) {
-            if let session, !session.isEdited {
-                endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ? session.lifecycleID : nil,
-                               identifier: "home.sleep.pendingEndSleep")
+            if let session, store.band.shouldOfferManualSleepEnd(for: session) {
+                endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.pendingEndSleep")
             }
         }
     }
@@ -1000,7 +999,7 @@ struct HomeView: View {
             durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
             isProcessing: store.sleepLifecycle.phase == .processing) {
-            if let session, !session.isEdited {
+            if let session, store.band.shouldOfferManualSleepEnd(for: session) {
                 endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.endSleep")
             }
         }
