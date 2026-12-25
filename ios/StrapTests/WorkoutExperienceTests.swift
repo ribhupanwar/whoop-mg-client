@@ -141,8 +141,87 @@ final class WorkoutExperienceTests: XCTestCase {
         XCTAssertEqual(recorder.savedWorkouts.first?.id, id)
         XCTAssertEqual(recorder.savedWorkouts.first?.metrics.averageHeartRate, 150)
         XCTAssertEqual(recorder.savedWorkouts.first?.metrics.elapsedSeconds, 19)
+        XCTAssertEqual(recorder.savedWorkouts.first?.endedAt, now)
         let pause = try XCTUnwrap(recorder.savedWorkouts.first?.exportPauses?.first)
         XCTAssertEqual(pause.end.timeIntervalSince(pause.start), 60)
+    }
+
+    func testStopRetryFreezesFirstIntentAndFinalizesOnlyOnce() throws {
+        let directory = temporaryDirectory(), start = Date(timeIntervalSince1970: 1_800_000_000)
+        var now = start, finalizers = [Date](), snapshots = 0, exports = [WorkoutSession]()
+        let history = WorkoutHistory(defaults: nil, directory: directory)
+        let recorder = WorkoutRecorder(history: history, now: { now }, exportRunToHealth: false,
+                                      notifyStrava: { session, _ in exports.append(session) })
+        let blocked = directory.appendingPathComponent("Strap")
+        try Data().write(to: blocked)
+        recorder.liveStepSessionSnapshot = { _, at in
+            snapshots += 1
+            return .init(steps: 23 * snapshots, cadenceSPM: nil, observedAt: at, isEstimated: true)
+        }
+        recorder.liveStepSessionFinalizer = { _, _, date in finalizers.append(date); return nil }
+        recorder.start(activity: .walk, trackRoute: false)
+        now += 15
+        recorder.stop()
+        XCTAssertTrue(recorder.saveFailed)
+        XCTAssertTrue(exports.isEmpty)
+        XCTAssertTrue(finalizers.isEmpty)
+        now += 60
+        recorder.resume(automatic: true)
+        XCTAssertEqual(recorder.phase, .paused)
+        try FileManager.default.removeItem(at: blocked)
+        recorder.stop()
+        recorder.stop()
+        let session = try XCTUnwrap(history.all().first)
+        XCTAssertEqual(session.endedAt, start + 15)
+        XCTAssertEqual(session.metrics.elapsedSeconds, 15)
+        XCTAssertEqual(session.metrics.steps, 23)
+        XCTAssertEqual(session.exportPauses, [])
+        XCTAssertEqual(snapshots, 1)
+        XCTAssertEqual(finalizers, [start + 15])
+        XCTAssertEqual(exports, [session])
+    }
+
+    func testRelaunchRetriesJournalWithoutExtendingOrRepeatingEffects() throws {
+        let directory = temporaryDirectory(), start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = WorkoutHistory(defaults: nil, directory: directory)
+        let folder = directory.appendingPathComponent("Strap")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let primary = folder.appendingPathComponent("workouts-v1.json")
+        let corrupt = Data("unreadable".utf8)
+        try corrupt.write(to: primary)
+        var now = start
+        let original = makeRecorder(directory, now: { now })
+        original.start(activity: .walk, trackRoute: false)
+        now += 15
+        original.stop()
+        let pending = try XCTUnwrap(history.pendingFinish())
+        XCTAssertEqual(try Data(contentsOf: primary), corrupt)
+        XCTAssertTrue(original.saveFailed)
+        now += 60
+        var handoffs = [WorkoutSession](), finalizers = [Date]()
+        let restored = WorkoutRecorder(history: WorkoutHistory(defaults: nil, directory: directory),
+            now: { now }, exportRunToHealth: false, notifyStrava: { saved, _ in handoffs.append(saved) })
+        restored.liveStepSessionFinalizer = { _, _, date in finalizers.append(date); return nil }
+        XCTAssertEqual(restored.phase, .paused)
+        XCTAssertEqual(restored.currentSession?.id, pending.id)
+        restored.resume() // active segment internals weren't checkpointed; no invented samples
+        XCTAssertEqual(restored.phase, .paused)
+        try FileManager.default.removeItem(at: primary)
+        restored.stop()
+        restored.stop()
+        XCTAssertEqual(handoffs, [pending])
+        XCTAssertEqual(finalizers, [start + 15])
+        XCTAssertEqual(pending.metrics.elapsedSeconds, 15)
+        XCTAssertEqual(pending.endedAt, start + 15)
+        XCTAssertEqual(history.all(), [pending])
+        XCTAssertNil(try history.pendingFinish())
+
+        // Kill window after the primary write, before journal cleanup.
+        XCTAssertEqual(history.commitFinish(pending), .alreadyCommitted)
+        let relaunched = makeRecorder(directory, now: { now })
+        XCTAssertEqual(relaunched.phase, .idle)
+        XCTAssertNil(try history.pendingFinish())
+        XCTAssertEqual(history.all(), [pending])
     }
 
     func testDiscardClearsLiveSamplesWithoutWritingHistory() {
@@ -191,6 +270,6 @@ final class WorkoutExperienceTests: XCTestCase {
     }
 
     private func makeRecorder(_ directory: URL, now: @escaping () -> Date) -> WorkoutRecorder {
-        WorkoutRecorder(history: WorkoutHistory(defaults: nil, directory: directory), now: now, exportRunToHealth: false)
+        WorkoutRecorder(history: WorkoutHistory(defaults: nil, directory: directory), now: now, exportRunToHealth: false, notifyStrava: { _, _ in })
     }
 }
