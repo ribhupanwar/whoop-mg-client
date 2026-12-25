@@ -390,11 +390,73 @@ private struct DayIdentifiable: Identifiable {
     let id: Int
 }
 
+/// Shared by the two diagnostic entry points; full backups are never filtered.
+private struct DiagnosticRangeControls: View {
+    @Binding var selection: DiagnosticDateScope.Selection
+    @Binding var from: Date
+    @Binding var through: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Diagnostic range", selection: $selection) {
+                ForEach(DiagnosticDateScope.Selection.allCases) { choice in
+                    Text(choice.rawValue).tag(choice)
+                }
+            }
+            .pickerStyle(.menu)
+            if selection == .custom {
+                DatePicker("From", selection: $from, in: ...Date(), displayedComponents: .date)
+                DatePicker("To (inclusive)", selection: $through, in: ...Date(), displayedComponents: .date)
+            }
+            Text(selection == .fullHistory
+                 ? "Full history includes retained diagnostic evidence across dates and can be large. It is not a restorable backup."
+                 : "Selected dates include timestamped history, complete attributed day metrics and BLE logs. Mixed-date raw captures and untimed caches are omitted; share a complete incident capture separately or choose Full history.")
+                .font(StrapTypography.body(10.5))
+                .foregroundStyle(Color.appMuted)
+        }
+    }
+}
+
+@MainActor
+private func makeDiagnosticContext(store: AppStore, anonymized: Bool) -> PersistenceDiagnostics.SkipAndAvailabilitySummary {
+    let pipeline = store.band.rawPipelineDiagnostics
+    let monitor = store.healthMonitor
+    var unavailableReasons: [String: String] = [:]
+    for vital in HealthVital.allCases {
+        if let reason = monitor[vital].unavailableReason {
+            unavailableReasons[String(describing: vital)] = reason
+        }
+    }
+    if let sleepReason = store.band.summary?.sleepStaging?.reason {
+        unavailableReasons["sleep"] = sleepReason
+    }
+    if !store.band.isConnected { unavailableReasons["bleLink"] = "offline" }
+    var rejectedCounters = pipeline.rejectedByRoute
+    for (reason, count) in pipeline.passiveWireCoverage?.rejectedByReason ?? [:] {
+        rejectedCounters["wire_" + reason, default: 0] += count
+    }
+    return PersistenceDiagnostics.SkipAndAvailabilitySummary(
+        generatedAt: Date(), anonymized: anonymized, bandMetricsDatabasePresent: false,
+        incompleteHistory: store.band.hasIncompleteHistoryForContract,
+        incompleteHistoryReason: store.band.incompleteHistoryReason,
+        missingRawIMUStage: pipeline.diagnoseRawIMUPipeline().rawValue,
+        totalDataNotifications: pipeline.totalDataNotifications,
+        totalDataReassemblyDrops: pipeline.totalDataReassemblyDrops,
+        rejectedByReason: rejectedCounters, unavailableReasons: unavailableReasons,
+        firmwareRevision: store.band.firmwareRevision, hardwareRevision: store.band.hardwareRevision,
+        model: PersistenceDiagnostics.diagnosticModelLabel(modelNumber: store.band.modelNumber,
+            bandName: store.band.bandName, preferredBandName: store.band.preferredBandName, anonymized: anonymized),
+        hardwareModelNumber: store.band.modelNumber)
+}
+
 // MARK: - 3. Data Management View
 
 struct DataManagementView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
+    @State private var diagnosticSelection: DiagnosticDateScope.Selection = .lastSevenDays
+    @State private var diagnosticFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var diagnosticThrough = Date()
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var exportingBackup = false
@@ -514,12 +576,19 @@ struct DataManagementView: View {
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
 
+                    DiagnosticRangeControls(selection: $diagnosticSelection,
+                                            from: $diagnosticFrom, through: $diagnosticThrough)
+                        .disabled(preparingExport)
+                        .onChange(of: diagnosticSelection) { _, _ in exportURL = nil }
+                        .onChange(of: diagnosticFrom) { _, _ in exportURL = nil }
+                        .onChange(of: diagnosticThrough) { _, _ in exportURL = nil }
+
                     Button {
                         prepareExport(fullBackup: false)
                     } label: {
                         HStack {
                             Image(systemName: "square.and.arrow.up")
-                            Text("Export Diagnostic Summary & Captures")
+                            Text("Export Diagnostics ZIP")
                                 .font(StrapTypography.body(13.5, weight: .semibold))
                             Spacer()
                             if preparingExport && !exportingBackup { ProgressView().controlSize(.small) }
@@ -732,20 +801,28 @@ struct DataManagementView: View {
         }
     }
 
-    private func prepareExport(fullBackup: Bool) {
+    @MainActor private func prepareExport(fullBackup: Bool) {
         exportURL = nil
         exportError = nil
         exportingBackup = fullBackup
         preparingExport = true
         Task {
             do {
+                let scope: DiagnosticDateScope?
+                if fullBackup { scope = nil }
+                else {
+                    scope = try DiagnosticDateScope.make(diagnosticSelection,
+                        from: diagnosticFrom, through: diagnosticThrough)
+                }
                 if fullBackup { try await store.band.flushPersistedCaches() }
+                let context = fullBackup ? nil : makeDiagnosticContext(store: store, anonymized: true)
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 exportURL = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
-                        preferenceSource: { .defaults() }, fullBackup: fullBackup)
+                        preferenceSource: { .defaults(excluding: fullBackup ? [] : PersistenceDiagnostics.anonymizedExclusions) },
+                        fullBackup: fullBackup, diagnosticScope: scope, skipSummary: context)
                 }.value
             } catch { exportError = error.localizedDescription }
             preparingExport = false
@@ -1075,6 +1152,9 @@ struct AppInfoView: View {
 struct DiagnosticsSupportView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
+    @State private var diagnosticSelection: DiagnosticDateScope.Selection = .lastSevenDays
+    @State private var diagnosticFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var diagnosticThrough = Date()
     @State private var activityDecisionURL: URL?
     @State private var pipelineDiagnosticsURL: URL?
     @State private var exportError: String?
@@ -1240,15 +1320,24 @@ struct DiagnosticsSupportView: View {
                             Text("Anonymize Hardware Identifiers")
                                 .font(StrapTypography.body(13, weight: .medium))
                                 .foregroundStyle(Color.appFG)
-                            Text("Masks real serial and Bluetooth UUIDs in export")
+                            Text("Hides paired identity in the summary. Raw sensor records and BLE logs can still identify the device.")
                                 .font(StrapTypography.body(10.5))
                                 .foregroundStyle(Color.appMuted)
                         }
                     }
                     .tint(Color.appGood)
                     .padding(.vertical, 4)
+                    .disabled(preparingExport)
+                    .onChange(of: anonymizeDiagnostics) { _, _ in exportURL = nil }
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
+
+                    DiagnosticRangeControls(selection: $diagnosticSelection,
+                                            from: $diagnosticFrom, through: $diagnosticThrough)
+                        .disabled(preparingExport)
+                        .onChange(of: diagnosticSelection) { _, _ in exportURL = nil }
+                        .onChange(of: diagnosticFrom) { _, _ in exportURL = nil }
+                        .onChange(of: diagnosticThrough) { _, _ in exportURL = nil }
 
                     Button {
                         prepareDiagnosticExport()
@@ -1457,7 +1546,7 @@ struct DiagnosticsSupportView: View {
         .padding(.vertical, 3)
     }
 
-    private func prepareDiagnosticExport() {
+    @MainActor private func prepareDiagnosticExport() {
         exportURL = nil
         exportError = nil
         preparingExport = true
@@ -1471,36 +1560,9 @@ struct DiagnosticsSupportView: View {
             }
             do {
                 let anonymize = anonymizeDiagnostics
-                let pipeline = store.band.rawPipelineDiagnostics
-                let monitor = store.healthMonitor
-                var unavailableReasons: [String: String] = [:]
-                for vital in HealthVital.allCases {
-                    if let reason = monitor[vital].unavailableReason {
-                        unavailableReasons[String(describing: vital)] = reason
-                    }
-                }
-                if let sleepReason = store.band.summary?.sleepStaging?.reason {
-                    unavailableReasons["sleep"] = sleepReason
-                }
-                if !store.band.isConnected {
-                    unavailableReasons["bleLink"] = "offline"
-                }
-                var rejectedCounters = pipeline.rejectedByRoute
-                for (reason, count) in pipeline.passiveWireCoverage?.rejectedByReason ?? [:] {
-                    rejectedCounters["wire_" + reason, default: 0] += count
-                }
-                let skipSummary = PersistenceDiagnostics.SkipAndAvailabilitySummary(
-                    generatedAt: Date(),
-                    anonymized: anonymize,
-                    bandMetricsDatabasePresent: false,
-                    incompleteHistory: store.band.hasIncompleteHistoryForContract,
-                    incompleteHistoryReason: store.band.incompleteHistoryReason,
-                    missingRawIMUStage: pipeline.diagnoseRawIMUPipeline().rawValue,
-                    totalDataNotifications: pipeline.totalDataNotifications,
-                    totalDataReassemblyDrops: pipeline.totalDataReassemblyDrops,
-                    rejectedByReason: rejectedCounters,
-                    unavailableReasons: unavailableReasons
-                )
+                let scope = try DiagnosticDateScope.make(diagnosticSelection,
+                    from: diagnosticFrom, through: diagnosticThrough)
+                let skipSummary = makeDiagnosticContext(store: store, anonymized: anonymize)
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -1508,7 +1570,7 @@ struct DiagnosticsSupportView: View {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
                         preferenceSource: {
                             .defaults(excluding: anonymize ? PersistenceDiagnostics.anonymizedExclusions : [])
-                        }, fullBackup: false, cancellation: progress, skipSummary: skipSummary) { stage in
+                        }, fullBackup: false, diagnosticScope: scope, cancellation: progress, skipSummary: skipSummary) { stage in
                             DispatchQueue.main.async {
                                 if diagnosticProgress === progress { diagnosticStage = stage }
                             }
