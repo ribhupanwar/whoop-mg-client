@@ -11,6 +11,43 @@ enum DataQuality {
         var percentage: Int { total > 0 ? Int((100.0 * Double(available) / Double(total)).rounded()) : 0 }
     }
 
+    struct OpticalDiagnostics {
+        var total = 0
+        var nonSaturated = 0
+        var saturated = 0
+        var saturationUnknown = 0
+        var contaminated = 0
+        var qualified = 0
+        var unqualified: Int { total - qualified - contaminated }
+    }
+
+    /// Rows already selected once per second by the provider. The status
+    /// counts are independent from the disjoint quality evidence populations.
+    /// This is explanatory only; never feed it to a physiological estimator.
+    static func opticalDiagnostics(_ rows: [V18Sample]) -> OpticalDiagnostics {
+        var result = OpticalDiagnostics()
+        for row in rows {
+            result.total += 1
+            let saturation = row.opticalSaturated
+            if saturation == true { result.saturated += 1 }
+            else if saturation == false { result.nonSaturated += 1 }
+            else { result.saturationUnknown += 1 }
+            let quality = row.opticalQualityRaw
+            let psnr = row.availablePSNRA
+            guard let motion = row.dynamicAccelG, motion.isFinite, motion >= 0 else { continue }
+            let contaminated = motion > 0.10 &&
+                (quality.map { $0 < 120 } == true || psnr.map { $0 <= 5 } == true || saturation == true)
+            if contaminated {
+                result.contaminated += 1
+            } else if row.wearing, saturation == false,
+                      let quality, (120...255).contains(quality),
+                      let psnr, (6...127).contains(psnr) {
+                result.qualified += 1
+            }
+        }
+        return result
+    }
+
     static func inspect(
         _ summary: CaptureSummary?,
         snapshot: PhysiologicalFeatureProvider.Snapshot? = nil
@@ -58,22 +95,26 @@ enum DataQuality {
                 total: totalMotionSec,
                 reason: "Source: \(fw.motionSource.provenance.rawValue); R22 Tag-5/R26 duplicates suppressed: \(fw.motionSource.r22Tag5DuplicateSuppressedCount)."
             ))
+            let optical = opticalDiagnostics(snapshot.map { Array($0.v18ByUnix.values) } ?? [])
+            let qualityMedian = fw.telemetry.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "n/a"
             items.append(Item(
-                name: "Optical quality & saturation",
-                available: fw.telemetry.optical.nonSaturatedSeconds,
-                total: fw.telemetry.optical.nonSaturatedSeconds + fw.telemetry.optical.saturatedSeconds,
-                reason: "inner[32] median: \(fw.telemetry.optical.medianOpticalQualityRaw.map { String(format: "%.0f", $0) } ?? "n/a"); pSNR-A valid: \(fw.telemetry.optical.validPSNRASeconds); saturated: \(fw.telemetry.optical.saturatedSeconds)."
+                name: "Optical saturation flags",
+                available: optical.nonSaturated,
+                total: optical.total,
+                reason: "Qualified clear flags: \(optical.nonSaturated); flagged: \(optical.saturated); unknown: \(optical.saturationUnknown). Not a signal-quality decision."
             ))
-            let contamCount = snapshot?.v18ByUnix.values.filter {
-                guard let g = $0.dynamicAccelG, g.isFinite, g > 0.10 else { return false }
-                return ($0.opticalQualityRaw ?? 255) < 120 || ($0.availablePSNRA ?? 99) <= 5 || $0.opticalSaturated == true
-            }.count ?? 0
-            if contamCount > 0 {
+            items.append(Item(
+                name: "Qualified optical diagnostics (shadow)",
+                available: optical.qualified,
+                total: optical.total,
+                reason: "Raw quality median: \(qualityMedian); pSNR-A available: \(fw.telemetry.optical.validPSNRASeconds). Positive diagnostic agreement only; contaminated: \(optical.contaminated); unqualified or unknown: \(optical.unqualified). Not a clinical quality gate."
+            ))
+            if optical.contaminated > 0 {
                 items.append(Item(
                     name: "Motion-contaminated optical PPG",
-                    available: contamCount,
-                    total: max(fw.telemetry.uniqueSeconds, contamCount),
-                    reason: "\(contamCount)s had dynamic accel > 0.10 g paired with low optical quality or saturation."
+                    available: optical.contaminated,
+                    total: optical.total,
+                    reason: "\(optical.contaminated)s had dynamic accel > 0.10 g paired with low optical quality or saturation."
                 ))
             }
             items.append(Item(
