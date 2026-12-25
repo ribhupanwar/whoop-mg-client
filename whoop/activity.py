@@ -24,6 +24,7 @@ Provenance:
 import math
 import statistics
 from dataclasses import dataclass
+from itertools import groupby
 
 from .records import V18Sample
 from .steps import MAX_STEPS_PER_SECOND, step_delta, step_rate, step_total
@@ -96,6 +97,16 @@ def _step_rate(
         return step_rate(samples, i, window_s=STEP_WINDOW_S, continuous_only=True)
     return step_rate(samples[source_start:i + 1], i - source_start,
                      window_s=STEP_WINDOW_S, continuous_only=True)
+
+
+def _activity_step_total(samples: list[V18Sample]) -> int:
+    """Sum only qualified within-source deltas, never across counter sources."""
+    total = 0
+    for source, group in groupby(samples, key=lambda s: s.auxiliary_byte(56)):
+        if source is not None and source not in (0, 0x10):
+            continue
+        total += step_total(list(group), continuous_only=True) or 0
+    return total
 
 
 def _step_counter_source_starts(samples: list[V18Sample]) -> list[int]:
@@ -322,8 +333,11 @@ def _detect_awake_segment(
         walk_ticks = sum(1 for s in run if s.activity_class == GAIT_WALK)
         run_ticks = sum(1 for s in run if s.activity_class == GAIT_RUN)
         spm = [r for r in rates[start:motion_end] if r is not None and r > 0]
-        steps = step_total(run, continuous_only=True) or 0
-        has_steps = any(s.step_motion_counter is not None for s in run)
+        steps = _activity_step_total(run)
+        has_steps = any(
+            s.step_motion_counter is not None and s.auxiliary_byte(56) in (None, 0, 0x10)
+            for s in run
+        )
 
         detected_kind = _kind(spm, has_steps)
         baseline = baselines[start]

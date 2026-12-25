@@ -52,6 +52,14 @@ public enum WakeAlarm {
     private static let minutesKey = "strap.wake.alarm.minutes.v1"
     private static let scheduleKey = "strap.wake.alarm.schedule.v1"
     private static let bandConfirmedEpochKey = "strap.wake.alarm.bandConfirmedEpoch.v1"
+    private static let bandConfirmedDeviceKey = "strap.wake.alarm.bandConfirmedDevice.v1"
+    private static let bandConfirmedGenerationKey = "strap.wake.alarm.bandConfirmedGen.v1"
+
+    public struct BandConfirmationBinding: Equatable {
+        public let deviceID: String
+        public let generation: UInt64
+        public let epoch: Int?
+    }
 
     /// Master alarm toggle.
     public static var isEnabled: Bool {
@@ -96,8 +104,36 @@ public enum WakeAlarm {
                 UserDefaults.standard.set(val, forKey: bandConfirmedEpochKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: bandConfirmedEpochKey)
+                UserDefaults.standard.removeObject(forKey: bandConfirmedDeviceKey)
+                UserDefaults.standard.removeObject(forKey: bandConfirmedGenerationKey)
             }
         }
+    }
+
+    public static var bandConfirmedDeviceID: String? {
+        UserDefaults.standard.string(forKey: bandConfirmedDeviceKey)
+    }
+
+    public static var bandConfirmedGeneration: UInt64 {
+        let val = UserDefaults.standard.integer(forKey: bandConfirmedGenerationKey)
+        return val > 0 ? UInt64(val) : 0
+    }
+
+    public static func confirmBandAlarm(deviceID: String?, generation: UInt64, epoch: Int?) {
+        if let epoch, let deviceID, !deviceID.isEmpty {
+            UserDefaults.standard.set(epoch, forKey: bandConfirmedEpochKey)
+            UserDefaults.standard.set(deviceID, forKey: bandConfirmedDeviceKey)
+            UserDefaults.standard.set(Int(truncatingIfNeeded: generation), forKey: bandConfirmedGenerationKey)
+        } else {
+            bandConfirmedEpoch = nil
+        }
+    }
+
+    public static func clearBandConfirmationIfDeviceChanged(currentDeviceID: String?) {
+        guard let confirmedDevice = bandConfirmedDeviceID,
+              let currentDeviceID, !currentDeviceID.isEmpty,
+              confirmedDevice != currentDeviceID else { return }
+        bandConfirmedEpoch = nil
     }
 
     /// Whether the currently scheduled next wake alarm has been physically acknowledged by the band.

@@ -48,21 +48,42 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
                     session.transferUserInfo(["receipt": id])
                     return
                 }
-                let record = GPSRunRecord(id: run.id, startedAt: run.startedAt, endedAt: end,
-                                          movingSeconds: Int(run.accumulated), distanceMeters: run.distance,
-                                          splitSeconds: run.splits, route: run.segments.flatMap { segment in
-                    segment.map {
-                        GPSRunPoint(latitude: $0.latitude, longitude: $0.longitude,
-                                    unix: $0.date.timeIntervalSince1970, accuracyMeters: $0.accuracy,
-                                    altitudeMeters: $0.elevationMeters)
+                let mappedSegments: [[GPSRunPoint]] = run.segments.compactMap { segment in
+                    let points = segment.compactMap { fix -> GPSRunPoint? in
+                        let unix = fix.date.timeIntervalSince1970
+                        guard fix.latitude.isFinite, (-90...90).contains(fix.latitude),
+                              fix.longitude.isFinite, (-180...180).contains(fix.longitude),
+                              unix.isFinite else { return nil }
+                        return GPSRunPoint(
+                            latitude: fix.latitude,
+                            longitude: fix.longitude,
+                            unix: unix,
+                            accuracyMeters: fix.accuracy,
+                            altitudeMeters: fix.elevationMeters
+                        )
                     }
-                }, watchMetrics: .init(lastHeartRate: run.heartRate, activeEnergyKcal: run.calories,
-                                       savedToAppleHealth: run.healthSaved,
-                                       cadenceSpm: run.cadenceSpm,
-                                       qualifiedStrain: run.qualifiedStrain,
-                                       meanHeartRate: run.meanHeartRate,
-                                       heartRateSampleCount: run.heartRateSampleCount,
-                                       heartRateCoverageSeconds: run.heartRateCoverageSeconds))
+                    return points.isEmpty ? nil : points
+                }
+                let record = GPSRunRecord(
+                    id: run.id,
+                    startedAt: run.startedAt,
+                    endedAt: end,
+                    movingSeconds: Int(run.accumulated),
+                    distanceMeters: run.distance,
+                    splitSeconds: run.splits,
+                    route: mappedSegments.flatMap { $0 },
+                    watchMetrics: .init(
+                        lastHeartRate: run.heartRate,
+                        activeEnergyKcal: run.calories,
+                        savedToAppleHealth: run.healthSaved,
+                        cadenceSpm: run.cadenceSpm,
+                        qualifiedStrain: run.qualifiedStrain,
+                        meanHeartRate: run.meanHeartRate,
+                        heartRateSampleCount: run.heartRateSampleCount,
+                        heartRateCoverageSeconds: run.heartRateCoverageSeconds
+                    ),
+                    routeSegments: mappedSegments.isEmpty ? nil : mappedSegments
+                )
                 guard GPSRunRecorder.shared.acceptWatchRun(record) else { return }
                 try self.files.write(true, to: receipt)
                 session.transferUserInfo(["receipt": id])

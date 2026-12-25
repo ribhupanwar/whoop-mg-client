@@ -10,6 +10,14 @@ final class BatteryIntelligenceStore: ObservableObject {
         let unix: Int
         let percent: Int
         let isCharging: Bool
+        var source: String? = nil
+
+        init(unix: Int, percent: Int, isCharging: Bool, source: String? = nil) {
+            self.unix = unix
+            self.percent = percent
+            self.isCharging = isCharging
+            self.source = source
+        }
     }
 
     struct Forecast: Equatable {
@@ -48,6 +56,7 @@ final class BatteryIntelligenceStore: ObservableObject {
         isCharging: Bool,
         observedAt: Date?,
         deviceID: String,
+        source: String? = nil,
         now: Date = Date()
     ) {
         guard let percent, (0...100).contains(percent), let observedAt else { return }
@@ -68,7 +77,7 @@ final class BatteryIntelligenceStore: ObservableObject {
                 return
             }
         }
-        list.append(Observation(unix: unix, percent: percent, isCharging: isCharging))
+        list.append(Observation(unix: unix, percent: percent, isCharging: isCharging, source: source))
         if list.count > Self.maxStoredObservations {
             list.removeFirst(list.count - Self.maxStoredObservations)
         }
@@ -94,16 +103,39 @@ final class BatteryIntelligenceStore: ObservableObject {
         guard recent.count >= 2 else { return nil }
 
         var rates: [Double] = []
-        for idx in 1..<recent.count {
-            let prev = recent[idx - 1]
-            let curr = recent[idx]
-            guard curr.unix > prev.unix, !prev.isCharging, !curr.isCharging else { continue }
-            let dtHours = Double(curr.unix - prev.unix) / 3600.0
-            let drop = Double(prev.percent - curr.percent)
-            guard dtHours >= 0.5, dtHours <= 72.0, drop > 0 else { continue }
+        var anchor: Observation? = nil
+        for curr in recent {
+            // Break immediately across any charging observation; never bridge discharge across charge cycles.
+            if curr.isCharging {
+                anchor = nil
+                continue
+            }
+            guard let start = anchor else {
+                anchor = curr
+                continue
+            }
+            guard curr.unix > start.unix else { continue }
+            let dtHours = Double(curr.unix - start.unix) / 3600.0
+            if dtHours > 72.0 {
+                anchor = curr
+                continue
+            }
+            // If percentage rose unexpectedly without charging flag, start fresh from curr.
+            if curr.percent > start.percent {
+                anchor = curr
+                continue
+            }
+            // Aggregate dense (<30 min adjacent) or irregular readings until a >=30 min span closes.
+            guard dtHours >= 0.5 else { continue }
+            let drop = Double(start.percent - curr.percent)
+            guard drop > 0 else {
+                anchor = curr
+                continue
+            }
             let rate = drop / dtHours
             if rate.isFinite && (0.05...10.0).contains(rate) {
                 rates.append(rate)
+                anchor = curr
             }
         }
         guard let medianRate = median(rates), medianRate > 0 else { return nil }

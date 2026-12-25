@@ -313,4 +313,92 @@ final class StepCounterTests: XCTestCase {
         XCTAssertEqual(replay, 2)
     }
 
+    func testStep01NilCounterTombstoneUnknownVsMeasuredZeroByte56AndDeviceScopedLedger() async throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = Date(timeIntervalSince1970: 1_798_000_400)
+        let start = Int(cal.startOfDay(for: now).timeIntervalSince1970)
+
+        func auxSample(_ unix: Int, steps: Int?, hr: Int = 70, byte56: UInt8?) -> V18Sample {
+            var aux: V18AuxiliaryDiagnostics? = nil
+            if let byte56 {
+                var inner = [UInt8](repeating: 0, count: 112)
+                inner[0] = 0x2F; inner[1] = 18; inner[56] = byte56
+                aux = V18AuxiliaryDiagnostics(inner: inner)
+            }
+            return V18Sample(
+                header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
+                heartRate: hr,
+                rrIntervalsMS: [],
+                dynamicAccelG: 0.45,
+                gravityXG: nil, gravityYG: nil, gravityZG: nil,
+                stepCounter: steps,
+                stepCadence: nil,
+                activityClass: 2,
+                skinTempC: nil, tempAux1C: nil, tempAux2C: nil,
+                sleepStateByte: nil, sleepState: nil, cardiacFlags: nil, hrQualityFlags: nil,
+                spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
+                signalQualityLogVariance: nil, psnrB: nil, psnrA: nil,
+                auxiliaryDiagnostics: aux
+            )
+        }
+
+        // 1. Off-wrist with nil counter breaks continuity in StepCounter.total, summarize, rate & DailyStepLedger.
+        let nilTombstoneRows = [
+            sample(start, steps: 100),
+            sample(start + 1, steps: nil, hr: 0), // off-wrist with nil counter!
+            sample(start + 2, steps: 105),
+            sample(start + 3, steps: 107),
+        ]
+        XCTAssertEqual(StepCounter.total(nilTombstoneRows), 2)
+        XCTAssertEqual(StepCounter.summarize(nilTombstoneRows).steps, 2)
+
+        // 2. Unknown vs measured zero + Fitness Age eligibility.
+        let allOffWrist = [sample(start, steps: 100, hr: 0), sample(start + 1, steps: nil, hr: 0)]
+        XCTAssertNil(StepCounter.total(allOffWrist))
+        XCTAssertEqual(StepCounter.summarize(allOffWrist).source, "unavailable")
+
+        let allConflict = [sample(start + 10, steps: 100), sample(start + 10, steps: 120)]
+        XCTAssertNil(StepCounter.total(allConflict))
+
+        let allUnsupported = [auxSample(start + 20, steps: 100, byte56: 2), auxSample(start + 21, steps: 105, byte56: 2)]
+        XCTAssertNil(StepCounter.total(allUnsupported))
+
+        let measuredZero = [sample(start + 30, steps: 100), sample(start + 31, steps: 100)]
+        XCTAssertEqual(StepCounter.total(measuredZero), 0)
+
+        let unknownDay = DayMetrics(dateKey: "2026-12-24", state: "sleep", restingHR: 52, lnRMSSD: 4.1, hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: start, sleepEndUnix: start + 25200, strain: 0, steps: nil)
+        let stationaryDay = DayMetrics(dateKey: "2026-12-24", state: "sleep", restingHR: 52, lnRMSSD: 4.1, hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: start, sleepEndUnix: start + 25200, strain: 0, steps: 0)
+        XCTAssertEqual(FitnessAgeModel.baselineCoverage(days: [unknownDay], asOf: now).stepDays, 0)
+        XCTAssertEqual(FitnessAgeModel.baselineCoverage(days: [stationaryDay], asOf: now).stepDays, 1)
+
+        // 3. Python/Swift byte56 source agreement + cross-source independence in Activities.
+        var parityRows: [V18Sample] = []
+        for i in 0..<650 { parityRows.append(auxSample(start + 900 + i, steps: 100 + i * 2, hr: 155, byte56: 0)) }
+        for i in 0..<180 { parityRows.append(auxSample(start + 1550 + i, steps: 2000 + i * 2, hr: 155, byte56: 2)) }
+        for i in 0..<400 { parityRows.append(auxSample(start + 1730 + i, steps: 20 + i * 2, hr: 155, byte56: 0x10)) }
+        XCTAssertEqual(StepCounter.total(parityRows), 2096)
+
+        // 4. Device-scoped DailyStepLedger isolates Band A and Band B across relaunch + nil off-wrist replay.
+        let suite = "strap.step-ledger.scope." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let ledgerA = DailyStepLedger(defaults: defaults, deviceID: "band-A")
+        await ledgerA.ingest(nilTombstoneRows, calendar: cal, now: now)
+        await ledgerA.ingest([sample(start + 1, steps: 105, hr: 70)], calendar: cal, now: now)
+        XCTAssertEqual(await ledgerA.capturedToday(now: now, calendar: cal), 2)
+
+        let ledgerB = DailyStepLedger(defaults: defaults, deviceID: "band-B")
+        XCTAssertNil(await ledgerB.capturedToday(now: now, calendar: cal))
+
+        let ledgerARelaunch = DailyStepLedger(defaults: defaults, deviceID: "band-A")
+        XCTAssertEqual(await ledgerARelaunch.capturedToday(now: now, calendar: cal), 2)
+
+        // 5. Widget snapshot distinguishes unknown nil from measured 0.
+        let unknownSnap = StepWidgetSnapshot(recordedDayKey: "2026-12-24", recordedMinimum: nil, lastObservedAt: nil, lastIncreaseAt: nil, connectedAtWrite: true, writtenAt: now)
+        let zeroSnap = StepWidgetSnapshot(recordedDayKey: "2026-12-24", recordedMinimum: 0, lastObservedAt: now, lastIncreaseAt: nil, connectedAtWrite: true, writtenAt: now)
+        XCTAssertFalse(unknownSnap.hasSameReading(as: zeroSnap))
+    }
+
 }

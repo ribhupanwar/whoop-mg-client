@@ -825,10 +825,6 @@ struct HomeView: View {
         default: stressColor = .appMuted
         }
 
-        let stressTime = stress.lastUnix.map {
-            Date(timeIntervalSince1970: Double($0)).formatted(date: stress.isRecent ? .omitted : .abbreviated, time: .shortened)
-        }
-
         return HStack(alignment: .top, spacing: 10) {
             NavigationLink(value: Route.health) {
                 tapCard(
@@ -850,7 +846,7 @@ struct HomeView: View {
                     pillColor: stressColor,
                     state: demo ? "LOW" : stress.band,
                     stateColor: stressColor,
-                    detail: demo ? "11:49 · sample" : (stressTime ?? "No reading")
+                    detail: demo ? "11:49 · sample" : stress.homeDetail
                 )
             }
             .buttonStyle(.plain)

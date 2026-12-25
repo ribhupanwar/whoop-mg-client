@@ -2,7 +2,7 @@ import XCTest
 @testable import StrapWatch
 
 final class WatchEliteNavigationTests: XCTestCase {
-    private let start = Date(timeIntervalSince1970: 1_000)
+    private let start = Date(timeIntervalSince1970: 1_798_000_000)
 
     private func fix(_ lat: Double, _ lon: Double = 0, at seconds: Double = 0,
                      accuracy: Double = 4, ele: Double? = nil) -> StrapWatch.WatchFix {
@@ -304,6 +304,9 @@ final class WatchEliteNavigationTests: XCTestCase {
             distanceMeters: canonical.distanceMeters,
             legacyRunID: indoorRun.id.uuidString
         )
+        let legacyFile = dir.appendingPathComponent("strava_queue", isDirectory: true)
+            .appendingPathComponent(indoorRun.id.uuidString + ".json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path))
         XCTAssertTrue(queue.pendingRuns().isEmpty)
         XCTAssertTrue(queue.uploadedIDs().contains(canonical.canonicalID))
         XCTAssertTrue(queue.uploadedIDs().contains(indoorRun.id.uuidString))

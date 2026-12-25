@@ -737,16 +737,98 @@ final class StravaDirectIntegrationTests: XCTestCase {
         queue.clearTransientAuthState()
         XCTAssertEqual(queue.pendingJobsCount(), 1)
 
-        // Switch to Athlete B: A's W1 receipt must NOT leak, and pending W2 must upload cleanly!
+        // Switch to Athlete B: A's W1 receipt must NOT leak, AND A's queued W2 must NOT
+        // be uploaded to B without explicit authorization. B's own W3 uploads cleanly.
+        try queue.switchAccount(to: 202)
+        let w3 = makeGPSWorkout(startOffset: 9_000, duration: 600)
+        XCTAssertTrue(try queue.enqueue(w3))
         let resB = await queue.flush(credentials: credsB)
         XCTAssertEqual(resB, .uploaded)
         XCTAssertFalse(queue.uploadedIDs().contains(w1.canonicalID), "Athlete A receipts must not leak to Athlete B")
-        XCTAssertTrue(queue.uploadedIDs().contains(w2.canonicalID))
+        XCTAssertFalse(queue.uploadedIDs().contains(w2.canonicalID), "Athlete A queued workout must NOT upload to Athlete B without authorization")
+        XCTAssertTrue(queue.uploadedIDs().contains(w3.canonicalID))
 
-        // Switching back to Athlete A restores A's dedup ledger for W1!
+        // Switching back to Athlete A uploads A's preserved queued W2 cleanly!
         XCTAssertTrue(try queue.switchAccount(to: 101))
         XCTAssertTrue(queue.uploadedIDs().contains(w1.canonicalID))
-        XCTAssertFalse(queue.uploadedIDs().contains(w2.canonicalID))
+        XCTAssertFalse(queue.uploadedIDs().contains(w3.canonicalID))
+        let resA2 = await queue.flush(credentials: credsA)
+        XCTAssertEqual(resA2, .uploaded)
+        XCTAssertTrue(queue.uploadedIDs().contains(w2.canonicalID))
+    }
+
+    func testRoute01OutboxFileRemovedOnlyAfterPersistedReadableReceiptAndUnrelatedKept() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files, credentialStore: TestStravaCredentialStore().store)
+
+        let wMatch = makeGPSWorkout(startOffset: 100, duration: 300)
+        let wOther = makeGPSWorkout(startOffset: 20_000, duration: 300)
+        XCTAssertTrue(try queue.enqueue(wMatch, revision: 2, ownerAthleteID: 101))
+        XCTAssertTrue(try queue.enqueue(wOther, revision: 1, ownerAthleteID: 101))
+
+        let jobsDir = dir.appendingPathComponent("strava_jobs", isDirectory: true)
+        let matchFile = jobsDir.appendingPathComponent(wMatch.canonicalID + ".json")
+        let otherFile = jobsDir.appendingPathComponent(wOther.canonicalID + ".json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: matchFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path))
+
+        // Injected corrupt receipts ledger failure leaves BOTH outbox files untouched.
+        let receiptsURL = dir.appendingPathComponent("strava_receipts.json")
+        try Data("corrupt-receipts".utf8).write(to: receiptsURL)
+        XCTAssertThrowsError(try queue.markExternallyUploaded(
+            canonicalID: wMatch.canonicalID,
+            activityID: 999,
+            source: .phoneGPSRun,
+            sport: .run,
+            startedAtUnix: wMatch.startedAtUnix,
+            endedAtUnix: wMatch.endedAtUnix,
+            distanceMeters: wMatch.distanceMeters,
+            revision: 2,
+            athleteID: 101
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: matchFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path))
+
+        // With healthy ledger, matching file disappears on disk while unrelated file remains.
+        try? FileManager.default.removeItem(at: receiptsURL)
+        try queue.markExternallyUploaded(
+            canonicalID: wMatch.canonicalID,
+            activityID: 999,
+            source: .phoneGPSRun,
+            sport: .run,
+            startedAtUnix: wMatch.startedAtUnix,
+            endedAtUnix: wMatch.endedAtUnix,
+            distanceMeters: wMatch.distanceMeters,
+            revision: 2,
+            athleteID: 101
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: matchFile.path), "Exact matching outbox file must be deleted on disk")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path), "Unrelated queued outbox file must remain untouched")
+
+        let persisted = try XCTUnwrap(try queue.uploadedReceipts()[wMatch.canonicalID])
+        XCTAssertEqual(persisted.revision, 2)
+        XCTAssertEqual(persisted.athleteID, 101)
+
+        // Relaunched queue still sees persisted receipt and single remaining pending file.
+        let relaunched = WatchStravaUploadQueue(files: files, credentialStore: TestStravaCredentialStore().store)
+        XCTAssertTrue(relaunched.uploadedIDs().contains(wMatch.canonicalID))
+        XCTAssertEqual(relaunched.pendingJobsCount(), 1)
+
+        // Repeated external mark is idempotent and leaves unrelated file intact.
+        try relaunched.markExternallyUploaded(
+            canonicalID: wMatch.canonicalID,
+            activityID: 999,
+            source: .phoneGPSRun,
+            sport: .run,
+            startedAtUnix: wMatch.startedAtUnix,
+            endedAtUnix: wMatch.endedAtUnix,
+            distanceMeters: wMatch.distanceMeters,
+            revision: 2,
+            athleteID: 101
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path))
     }
 
     func testPermanentFailureDoesNotStarveSubsequentValidWorkout() async throws {

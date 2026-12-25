@@ -52,29 +52,34 @@ class DataRangeResponse:
         return (self.write_page + self.total_pages) - self.trim_page
 
     @property
+    def has_usable_range(self) -> bool:
+        """Only known revision with valid ring geometry can support decisions."""
+        return self.is_valid_revision and self.has_valid_ring_geometry
+
+    @property
     def validated_pages_behind(self) -> Optional[int]:
         """Pages behind when ring geometry is valid, else None."""
-        return self.pages_behind if self.has_valid_ring_geometry else None
+        return self.pages_behind if self.has_usable_range else None
 
     @property
     def has_zero_backlog(self) -> bool:
         """True only with valid ring geometry and both pages_behind == 0 and used_records == 0."""
-        return self.has_valid_ring_geometry and self.pages_behind == 0 and self.used_records == 0
+        return self.has_usable_range and self.pages_behind == 0 and self.used_records == 0
 
     @property
     def has_backlog(self) -> bool:
         """True when ring geometry is valid and pages or active-page records remain."""
-        return self.has_valid_ring_geometry and (self.pages_behind > 0 or self.used_records > 0)
+        return self.has_usable_range and (self.pages_behind > 0 or self.used_records > 0)
 
     @property
     def has_clock_anchor(self) -> bool:
         """True when newest_unix is a plausible synchronized timestamp."""
-        return self.newest_unix is not None
+        return self.has_usable_range and self.newest_unix is not None
 
     @property
     def is_empty(self) -> bool:
         """True if ring geometry is valid and the strap reports no clock anchor or zero backlog."""
-        return self.has_valid_ring_geometry and (
+        return self.has_usable_range and (
             self.newest_unix is None or (self.pages_behind == 0 and self.used_records == 0)
         )
 
@@ -112,7 +117,7 @@ class DataRangeResponse:
     @property
     def has_consistent_free_records(self) -> bool:
         """True when `free_records` matches `15 * (total_pages - pages_behind)`."""
-        return self.total_pages > 0 and self.free_records == self.expected_free_records
+        return self.has_usable_range and self.free_records == self.expected_free_records
 
 
 def _parse_unix(val: int) -> Optional[int]:

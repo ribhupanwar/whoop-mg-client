@@ -83,6 +83,16 @@ enum CanonicalRecordDigest {
         appendOptInt(sample.statusWord)
         appendOptInt(sample.statusWord1)
         appendOptInt(sample.statusWord2)
+        appendOptInt(sample.rrDeclaredCount)
+        appendOptInt(sample.rrInvalidSlotMask)
+        if let aux = sample.auxiliaryDiagnostics {
+            appendU8(1)
+            for offset in V18AuxiliaryDiagnostics.offsets {
+                appendOptInt(aux.rawByte(at: offset))
+            }
+        } else {
+            appendU8(0)
+        }
 
         let digest = SHA256.hash(data: Data(bytes))
         var out: UInt64 = 0

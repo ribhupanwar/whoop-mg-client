@@ -36,12 +36,13 @@ enum HistorySyncPresentation: Equatable {
     case idle, preparing, receiving, validating, saving, analyzing, complete, failed
 
     init(preparing: Bool, receiving: Bool, validating: Bool, saving: Bool,
-         analyzing: Bool, failed: Bool, incomplete: Bool, hasDurableCompletion: Bool) {
+         analyzing: Bool, failed: Bool, incomplete: Bool, hasDurableCompletion: Bool,
+         metricsPending: Bool = false) {
         if validating { self = .validating }
         else if receiving { self = .receiving }
         else if preparing { self = .preparing }
         else if saving { self = .saving }
-        else if analyzing { self = .analyzing }
+        else if analyzing || (metricsPending && !failed && !incomplete) { self = .analyzing }
         else if failed { self = .failed }
         else if hasDurableCompletion && !incomplete { self = .complete }
         else { self = .idle }

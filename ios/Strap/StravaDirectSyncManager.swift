@@ -427,6 +427,39 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         let summaryHR = run.watchMetrics?.meanHeartRate.flatMap {
             $0.isFinite && (30...240).contains(Int($0.rounded())) ? Int($0.rounded()) : nil
         }
+        let rawSegments = run.effectiveRouteSegments
+        let workoutSegments: [StravaWorkoutSegment] = rawSegments.count >= 2
+            ? rawSegments.enumerated().compactMap { idx, seg in
+                let validPts = seg.filter {
+                    $0.unix.isFinite && $0.latitude.isFinite && (-90...90).contains($0.latitude)
+                        && $0.longitude.isFinite && (-180...180).contains($0.longitude)
+                }.sorted { $0.unix < $1.unix }
+                guard let first = validPts.first, let last = validPts.last else { return nil }
+                var dist = 0.0
+                for pIdx in 1..<validPts.count {
+                    let a = validPts[pIdx - 1], b = validPts[pIdx]
+                    let lat1 = a.latitude * .pi / 180.0
+                    let lat2 = b.latitude * .pi / 180.0
+                    let dLat = (b.latitude - a.latitude) * .pi / 180.0
+                    let dLon = (b.longitude - a.longitude) * .pi / 180.0
+                    let sLat = sin(dLat / 2.0), sLon = sin(dLon / 2.0)
+                    let h = sLat * sLat + cos(lat1) * cos(lat2) * sLon * sLon
+                    dist += 2.0 * 6_371_000.0 * atan2(sqrt(h), sqrt(max(0.0, 1.0 - h)))
+                }
+                let segHRs = validPts.compactMap { hrBySecond[Int($0.unix.rounded())] }
+                let segAvg = segHRs.isEmpty ? nil : Int((Double(segHRs.reduce(0, +)) / Double(segHRs.count)).rounded())
+                return StravaWorkoutSegment(
+                    startUnix: first.unix,
+                    endUnix: max(first.unix, last.unix),
+                    label: "Segment \(idx + 1)",
+                    sport: sport,
+                    distanceMeters: dist,
+                    avgHeartRateBPM: segAvg ?? summaryHR,
+                    maxHeartRateBPM: segHRs.max(),
+                    repCount: nil
+                )
+            }
+            : []
         return StravaCanonicalWorkout(
             canonicalID: StravaCanonicalWorkout.canonicalRunID(for: run.id),
             source: run.watchMetrics != nil ? .watchRun : .phoneGPSRun,
@@ -441,7 +474,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             isIndoor: !hasGPS,
             savedToHealthKit: run.watchMetrics?.savedToAppleHealth ?? false,
             samples: sorted,
-            segments: [],
+            segments: workoutSegments,
             summaryAvgHeartRateBPM: summaryHR,
             summaryMaxHeartRateBPM: nil,
             summaryHeartRateSampleCount: run.watchMetrics?.heartRateSampleCount

@@ -208,4 +208,45 @@ final class DataRangeResponseTests: XCTestCase {
         XCTAssertTrue(r3.isStoodDown)
         XCTAssertTrue(gate.isStoodDown)
     }
+
+    func testUnsupportedRevisionGeometryStaysDiagnosticOnlyAndDisarmsFallback() {
+        func makeBody(revision: UInt8, used: UInt32 = 30, writePage: UInt32 = 6, withClock: Bool = true) -> [UInt8] {
+            var b = [UInt8](repeating: 0, count: 65)
+            b[0] = revision
+            func put32(_ off: Int, _ val: UInt32) {
+                b[off] = UInt8(val & 0xFF)
+                b[off + 1] = UInt8((val >> 8) & 0xFF)
+                b[off + 2] = UInt8((val >> 16) & 0xFF)
+                b[off + 3] = UInt8((val >> 24) & 0xFF)
+            }
+            put32(1, 1); put32(5, 4); put32(9, writePage); put32(13, 4)
+            put32(17, 0); put32(21, 100); put32(25, used)
+            put32(29, 15 * (100 - (writePage - 4)))
+            let unix: UInt32 = withClock ? 1_797_000_000 : 0
+            put32(33, unix); put32(41, withClock ? unix + 200 : 0)
+            put32(49, withClock ? unix + 200 : 0); put32(57, withClock ? unix + 1000 : 0)
+            return b
+        }
+
+        let badRev = DataRangeResponse.decode(makeBody(revision: 0x22))!
+        XCTAssertFalse(badRev.isValidRevision)
+        XCTAssertTrue(badRev.hasValidRingGeometry)
+        XCTAssertFalse(badRev.hasUsableRange)
+        XCTAssertNil(badRev.validatedPagesBehind)
+        XCTAssertFalse(badRev.hasZeroBacklog)
+        XCTAssertFalse(badRev.hasBacklog)
+        XCTAssertFalse(badRev.hasClockAnchor)
+        XCTAssertFalse(badRev.isEmpty)
+        XCTAssertFalse(badRev.hasConsistentFreeRecords)
+
+        let dater = DataRangeFallbackDater()
+        let goodRev = DataRangeResponse.decode(makeBody(revision: 1))!
+        dater.setDataRange(goodRev)
+        for _ in 0..<3 { _ = dater.noteRtcFailure() }
+        XCTAssertTrue(dater.isFallbackDatingEnabled)
+        // Switching to unsupported revision revokes fallback dating immediately
+        dater.setDataRange(badRev)
+        XCTAssertFalse(dater.isFallbackDatingEnabled)
+        XCTAssertNil(dater.dateRecord(index: 0, pageCount: 1, recordInPage: 0, recordsPerPage: 3))
+    }
 }
