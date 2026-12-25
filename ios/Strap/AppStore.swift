@@ -884,19 +884,39 @@ final class AppStore: ObservableObject {
     }
 
     var recordedNights: [RecordedNight] {
-        let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
+        let corrections = defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey)
             as? [String: [Int]] ?? [:]
         return SleepCoach.recordedNights(days: band.days, sessions: band.summary?.sleepSessions ?? [],
             imported: whoopImportedDays, baselineHours: settings.sleepNeedHours, corrections: corrections)
     }
 
     func sleepPlan(nextWake: Date?) -> SleepRecommendation {
-        let nights = isPreview ? SampleData.nights : SleepCoach.recentNights(recordedNights, ending: Date())
-        let wake = isPreview ? SampleData.demoWakeMinutes
-            : nextWake.map { CoachFormat.minutesSinceMidnight($0) } ?? settings.wakeTimeMinutes
-        return SleepCoach.recommendation(baseNeedHours: settings.sleepNeedHours, intent: settings.sleepIntent,
-            debtHours: SleepCoach.sleepDebt(nights: nights), wakeMinutes: wake,
-            measuredEfficiency: SleepCoach.efficiency(nights: nights), scheduledWake: isPreview ? nil : nextWake)
+        if isPreview {
+            return SleepCoach.recommendation(
+                baseNeedHours: settings.sleepNeedHours,
+                intent: settings.sleepIntent,
+                debtHours: SleepCoach.sleepDebt(nights: SampleData.nights),
+                wakeMinutes: SampleData.demoWakeMinutes,
+                measuredEfficiency: SleepCoach.efficiency(nights: SampleData.nights),
+                scheduledWake: nil
+            )
+        }
+        let corrections = defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey)
+            as? [String: [Int]] ?? [:]
+        return SleepCoach.livePlan(
+            baseNeedHours: settings.sleepNeedHours,
+            intent: settings.sleepIntent,
+            days: band.days,
+            sessions: band.summary?.sleepSessions ?? [],
+            imported: whoopImportedDays,
+            corrections: corrections,
+            liveDayStrain: band.liveDayStrain,
+            liveDayStrainDateKey: band.liveDayStrainDateKey,
+            wakeMinutes: settings.wakeTimeMinutes,
+            scheduledWake: nextWake,
+            now: Date(),
+            calendar: .current
+        )
     }
 
     /// Independent transport readiness, historical synchronization, and metric calculation contract.
