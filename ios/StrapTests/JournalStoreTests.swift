@@ -248,10 +248,10 @@ final class JournalStoreTests: XCTestCase {
         utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
         let asOf = try XCTUnwrap(utc.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12)))
 
-        // Build 6 baseline days (-20..-15) plus 15 outcome nights (-14..0) ending on asOf.
+        // Build seven baseline days (-21..-15) plus 15 outcome nights (-14..0) ending on asOf.
         var days: [DayMetrics] = []
         var entries: [JournalEntry] = []
-        for offset in stride(from: 20, through: 0, by: -1) {
+        for offset in stride(from: 21, through: 0, by: -1) {
             let d = utc.date(byAdding: .day, value: -offset, to: asOf)!
             let key = JournalStore.dayKey(for: d, calendar: utc)
             let isYesOutcome = offset < 5
@@ -296,6 +296,19 @@ final class JournalStoreTests: XCTestCase {
         XCTAssertEqual(recovery.excludedMissingOutcomeCount, 0)
         XCTAssertLessThan(recovery.yesMean, recovery.noMean)
         XCTAssertLessThan(recovery.delta, 0)
+
+        // The earliest outcome must have seven preceding paired baseline days.
+        // Removing the first warmup day leaves only six before that outcome:
+        // exclude it rather than fabricate a recovery, while 5+9 remains eligible.
+        let firstBaselineKey = JournalStore.dayKey(for: utc.date(byAdding: .day, value: -21, to: asOf)!, calendar: utc)
+        let sixBaseline = try XCTUnwrap(JournalBehaviorComparison.make(
+            question: .alcohol, entries: entries,
+            days: days.filter { $0.dateKey != firstBaselineKey }, metric: .recovery,
+            sleepNeedHours: 8.0, windowDays: 90, asOf: asOf, calendar: utc
+        ))
+        XCTAssertEqual(sixBaseline.yesCount, 5)
+        XCTAssertEqual(sixBaseline.noCount, 9)
+        XCTAssertEqual(sixBaseline.excludedMissingOutcomeCount, 1)
 
         // Cohort guard: removing one Yes day drops yesCount to 4 -> must return nil.
         let pruned = entries.filter { $0.dateKey != JournalStore.dayKey(for: utc.date(byAdding: .day, value: -1, to: asOf)!, calendar: utc) }

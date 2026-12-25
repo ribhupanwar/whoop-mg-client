@@ -406,13 +406,36 @@ final class SleepCoachTests: XCTestCase {
         let todayKey = "2026-11-01"
 
         // 3 recent short nights -> 3 * 1h = 3h debt (capped at 2h before nap credit).
-        let prior = (29...31).map { dayNum in
-            DayMetrics(dateKey: String(format: "2026-10-%02d", dayNum), state: "sleep",
-                       restingHR: 56, lnRMSSD: log(55), hrvWindowSeconds: 300,
-                       sleepHours: 7.0, sleepStartUnix: nil, sleepEndUnix: nil,
-                       strain: 18.0, steps: 8000, sleepDurationReliable: true,
-                       restingHRWindowSeconds: 300)
+        func priorNights(includeBounds: Bool) throws -> [DayMetrics] {
+            try (29...31).map { dayNum in
+                let wake = try XCTUnwrap(cal.date(from: DateComponents(
+                    year: 2026, month: 10, day: dayNum, hour: 6, minute: 30
+                )))
+                let end = Int(wake.timeIntervalSince1970)
+                return DayMetrics(dateKey: JournalStore.dayKey(for: wake, calendar: cal), state: "sleep",
+                                  restingHR: 56, lnRMSSD: log(55), hrvWindowSeconds: 300,
+                                  sleepHours: 7.0,
+                                  sleepStartUnix: includeBounds ? end - 7 * 3600 : nil,
+                                  sleepEndUnix: includeBounds ? end - 1 : nil,
+                                  strain: 18.0, steps: 8000, sleepDurationReliable: true,
+                                  restingHRWindowSeconds: 300)
+            }
         }
+        let prior = try priorNights(includeBounds: true)
+        let recorded = SleepCoach.recordedNights(days: prior, sessions: [], imported: [:],
+                                                 baselineHours: 8.0, corrections: [:], calendar: cal)
+        XCTAssertEqual(recorded.map(\.dateKey), ["2026-10-29", "2026-10-30", yesterdayKey])
+        XCTAssertEqual(SleepCoach.sleepDebt(nights: recorded), 3.0)
+
+        // Reliable duration alone cannot qualify unbounded local nights for debt.
+        let unbounded = SleepCoach.livePlan(
+            baseNeedHours: 8.0, intent: .easy, days: try priorNights(includeBounds: false), sessions: [],
+            liveDayStrain: nil, liveDayStrainDateKey: todayKey,
+            wakeMinutes: 420, scheduledWake: scheduledWake, now: now, calendar: cal
+        )
+        XCTAssertNil(unbounded.debtHours)
+        XCTAssertEqual(unbounded.needHours, 8.0, accuracy: 0.0001)
+        XCTAssertEqual(CoachFormat.clock(unbounded.bedtimeMinutes), "00:00")
         // Yesterday's live strain key is stale at 00:15 after midnight -> must NOT leak into today.
         let staleStrainPlan = SleepCoach.livePlan(
             baseNeedHours: 8.0, intent: .easy, days: prior, sessions: [],
