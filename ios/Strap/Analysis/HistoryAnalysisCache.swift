@@ -173,8 +173,15 @@ final class HistoryAnalysisCache {
             traceSink?(["gate": "exactWindowCheckpoint", "verdict": "reused", "periodCount": periods.count])
             return (periods, true)
         }
+        let detectStartNs = DispatchTime.now().uptimeNanoseconds
         let periods = SleepDetect.detect(samples, calendar: calendar, traceSink: traceSink)
-        if shouldContinue() { save(periods, ticket: ticket) }
+        let detectMs = (DispatchTime.now().uptimeNanoseconds &- detectStartNs) / 1_000_000
+        // The detector cannot be interrupted, so this result is complete for
+        // the fingerprinted rows. Keep it even if the pass was cancelled while
+        // it ran; otherwise every restarted pass repeats the same detection.
+        save(periods, ticket: ticket)
+        BLEDiagnosticLog.shared.log(
+            "analysis stage=sleepDetect rows=\(samples.count) elapsedMs=\(detectMs) cancelled=\(!shouldContinue())")
         return (periods, false)
     }
 
