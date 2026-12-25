@@ -55,6 +55,41 @@ class TestType40LiveHR(unittest.TestCase):
         self.assertIsNone(decode_type40(b"\x28\x02\x00\x00"))
         self.assertIsNone(decode_type40(b"\x2f" + b"\x00" * 19))
 
+    def test_type40_hardening_revisions_truncation_padding_offwrist_boundaries(self):
+        # Unsupported rev 0 / 255 rejected
+        for rev in (0, 3, 255):
+            raw = bytearray.fromhex("28029e39fb6acc6c5702b202a802000000000100")
+            raw[1] = rev
+            self.assertIsNone(decode_type40(bytes(raw)))
+        # Truncated declared=2 with only 1 RR slot present -> empty rr_ms, never prefix (800,)
+        trunc = bytearray.fromhex("28029e39fb6acc6c57022003")
+        dec_trunc = decode_type40(bytes(trunc))
+        self.assertIsNotNone(dec_trunc)
+        self.assertEqual(dec_trunc.rr_ms, ())
+        self.assertFalse(dec_trunc.rr_padding_valid)
+        self.assertEqual(dec_trunc.rr_rejection_reason, "truncated_rr")
+        # Nonzero unused slot rejected
+        bad_pad = bytearray.fromhex("28029e39fb6acc6c570120032a03000000000100")
+        dec_pad = decode_type40(bytes(bad_pad))
+        self.assertIsNotNone(dec_pad)
+        self.assertEqual(dec_pad.rr_ms, ())
+        self.assertFalse(dec_pad.rr_padding_valid)
+        self.assertEqual(dec_pad.rr_rejection_reason, "nonzero_unused_padding")
+        # Explicit off-wrist with HR=75 and valid RR -> wearing=False, rr_ms=()
+        off = bytearray.fromhex("28029e39fb6acc6c4b0220032a03000000000000")
+        dec_off = decode_type40(bytes(off))
+        self.assertIsNotNone(dec_off)
+        self.assertIs(dec_off.wearing, False)
+        self.assertEqual(dec_off.rr_ms, ())
+        self.assertEqual(dec_off.rr_rejection_reason, "off_wrist")
+        # Invalid middle [800, 0, 820] preserves discontinuity boundary
+        mid = bytearray.fromhex("28029e39fb6acc6c570320030000340300000100")
+        dec_mid = decode_type40(bytes(mid))
+        self.assertIsNotNone(dec_mid)
+        self.assertEqual(dec_mid.rr_ms, (800, 820))
+        self.assertEqual(dec_mid.rr_with_boundaries, (800, 0, 820))
+        self.assertTrue(dec_mid.has_discontinuity)
+
 
 class TestGen5HelloAndCommands(unittest.TestCase):
     def _build_hello(self, *, optical_disc: int, battery_tenths: int = 845, wrist_on: bool = True) -> bytes:
@@ -98,6 +133,81 @@ class TestGen5HelloAndCommands(unittest.TestCase):
         self.assertIsNotNone(info)
         self.assertIsNone(info.battery_pct)
         self.assertIsNone(decode_gen5_hello_body(b"\x00" * 103))
+
+    def test_hello_rejects_unsupported_revisions_and_keeps_unknown_wrist_none(self):
+        for bad_rev in (0, 2, 255):
+            raw = bytearray(self._build_hello(optical_disc=10, wrist_on=True)[5:])
+            raw[0] = bad_rev
+            self.assertIsNone(decode_gen5_hello_body(bytes(raw)))
+        for unknown_wrist in (2, 255):
+            raw = bytearray(self._build_hello(optical_disc=10, wrist_on=True)[5:])
+            raw[102] = unknown_wrist
+            info = decode_gen5_hello_body(bytes(raw))
+            self.assertIsNotNone(info)
+            self.assertIsNone(info.wrist_on)
+
+    def test_event01_truncation_invalid_charger_0x97_and_puffin_guards(self):
+        # 1. Truncated declared=20 / body=10 battery must NOT decode 33.7%
+        eid3_full = bytes.fromhex("300303005c39fb6a856b14000251010000c00e00000000100505000801000000")
+        ev_trunc = decode_event(eid3_full[:22])
+        self.assertIsNotNone(ev_trunc)
+        self.assertFalse(ev_trunc.envelope_complete)
+        self.assertEqual(ev_trunc.decoded, {})
+        self.assertEqual(ev_trunc.rejection_reason, "truncated_declared_body")
+
+        # 2. Incomplete type48 wrist event (<12 bytes) must NOT mutate on_wrist
+        ev_short = decode_event(bytes([0x30, 0x01, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x00]))
+        self.assertIsNotNone(ev_short)
+        self.assertFalse(ev_short.envelope_complete)
+        self.assertEqual(ev_short.decoded, {})
+        self.assertEqual(ev_short.rejection_reason, "incomplete_event_envelope")
+
+        # 3. charger=255 stays unknown (None/omitted), never True
+        ev3_bad_chg = bytearray(eid3_full)
+        ev3_bad_chg[21] = 255
+        dec3_bad = decode_event(bytes(ev3_bad_chg))
+        self.assertNotIn("charging", dec3_bad.decoded)
+        ev117_bad_chg = bytes([0x30, 1, 117, 0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 255, 0, 0])
+        dec117_bad = decode_event(ev117_bad_chg)
+        self.assertNotIn("charging", dec117_bad.decoded)
+
+        # 4. Pack 0x97 unsupported rev 255 and invalid status=2 stay unknown
+        pack_bad = bytearray(28)
+        pack_bad[0] = 255
+        pack_bad[1] = 0
+        pack_bad[27] = 2
+        resp_bad = decode_command_response(
+            bytes([0x24, 2, Command.GET_BATTERY_PACK_INFO, 2, CommandResult.SUCCESS]) + bytes(pack_bad)
+        )
+        self.assertIsNotNone(resp_bad)
+        self.assertFalse(resp_bad.decoded.get("revision_supported"))
+        self.assertNotIn("attached", resp_bad.decoded)
+        self.assertNotIn("status_raw", resp_bad.decoded)
+
+        pack_status2 = bytearray(pack_bad)
+        pack_status2[0] = 1
+        pack_status2[1] = 1
+        resp_status2 = decode_command_response(
+            bytes([0x24, 2, Command.GET_BATTERY_PACK_INFO, 2, CommandResult.SUCCESS]) + bytes(pack_status2)
+        )
+        self.assertTrue(resp_status2.decoded.get("revision_supported"))
+        self.assertIs(resp_status2.decoded.get("attached"), True)
+        self.assertEqual(resp_status2.decoded.get("status_raw"), 2)
+        self.assertIs(resp_status2.decoded.get("status_known"), False)
+        self.assertNotIn("charging", resp_status2.decoded)
+
+        # 5. Puffin truncated, unknown subtype, and attach-only/no valid SoC
+        puffin_trunc = bytes([0x36, 0x00, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0x01, 0xC1])
+        p_trunc = decode_puffin_event(puffin_trunc)
+        self.assertIsNotNone(p_trunc)
+        self.assertFalse(p_trunc.envelope_complete)
+        self.assertIsNone(p_trunc.battery_pct)
+        puffin_unknown = bytes([0x36, 0x00, 0xFE, 0x00, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00])
+        p_unk = decode_puffin_event(puffin_unknown)
+        self.assertTrue(p_unk.envelope_complete)
+        self.assertIsNone(p_unk.battery_pct)
+        puffin_invalid_soc = bytes([0x36, 0x00, 0x02, 0x00, 0, 0, 0, 0, 0, 0, 0x04, 0x00, 0x01, 0xFF, 0x0F, 0x00])
+        self.assertIsNone(decode_puffin_event(puffin_invalid_soc).battery_pct)
 
     def test_clock_and_battery_pack_command_responses(self):
         clk_resp = bytes([0x24, 1, Command.GET_CLOCK_GEN5, 1, CommandResult.SUCCESS, 0x01]) + struct.pack("<I", 1_795_100_000)

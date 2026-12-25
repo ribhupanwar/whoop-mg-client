@@ -25,6 +25,13 @@ enum StepCounter {
     static let wrapCeiling = 0x0FFF
     static let sourceIdentifier = "band_v18_step_counter"
 
+    /// Verified Gen5 byte-56 step counter selector codes: absent legacy archive (`nil`),
+    /// primary hardware (`0`), or software override (`0x10`). Preserve any other code
+    /// without counting its unverified counter or bridging across sources.
+    static func isQualifiedStepSource(_ raw: Int?) -> Bool {
+        raw == nil || raw == 0 || raw == 0x10
+    }
+
     /// Evidence-backed daily coverage summary derived strictly from actual
     /// valid on-wrist step-counter seconds and internal gaps (never HR endpoint span).
     struct CoverageSummary: Equatable {
@@ -38,36 +45,47 @@ enum StepCounter {
     /// Computes step total and dense sensor coverage evidence in a single pass.
     static func summarize(_ samples: [V18Sample]) -> CoverageSummary {
         var total = 0
-        var previous: (unix: Int, value: Int)?
+        var previous: (unix: Int, value: Int, source: Int?)?
         var lastValidUnix: Int?
         var validSeconds = 0
         var maxGapSeconds = 0
         var conflictSeconds = 0
-        var sawCounter = false
+        var sawValidCounter = false
 
-        let grouped = Dictionary(grouping: samples.filter { $0.stepCounter != nil }, by: { $0.unix })
+        // Group before filtering nil stepCounter so an off-wrist record without
+        // a counter value still acts as an explicit continuity tombstone.
+        let grouped = Dictionary(grouping: samples, by: { $0.unix })
         for second in grouped.keys.sorted() {
-            guard let records = grouped[second], let sample = records.first else { continue }
+            guard let records = grouped[second] else { continue }
             if records.contains(where: { !$0.wearing }) {
-                sawCounter = true
                 previous = nil
                 continue
             }
-            if Set(records.compactMap({ $0.stepCounter })).count > 1 {
-                sawCounter = true
+            let counterRecords = records.filter { $0.stepCounter != nil }
+            guard !counterRecords.isEmpty else { continue }
+            let distinctValues = Set(counterRecords.compactMap { $0.stepCounter })
+            let distinctSources = Set(counterRecords.map { $0.auxiliaryDiagnostics?.stepOverrideRaw })
+            if distinctValues.count > 1 || distinctSources.count > 1 {
                 conflictSeconds += 1
                 previous = nil
                 continue
             }
-            guard let value = sample.stepCounter else { continue }
-            sawCounter = true
+            guard let sample = counterRecords.first,
+                  let value = sample.stepCounter,
+                  (0..<modulus).contains(value) else { continue }
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            guard isQualifiedStepSource(source) else {
+                previous = nil
+                continue
+            }
+            sawValidCounter = true
             validSeconds += 1
             if let prevValid = lastValidUnix, sample.unix > prevValid {
                 maxGapSeconds = max(maxGapSeconds, sample.unix - prevValid - 1)
             }
             lastValidUnix = sample.unix
-            guard let before = previous else {
-                previous = (sample.unix, value)
+            guard let before = previous, before.source == source else {
+                previous = (sample.unix, value, source)
                 continue
             }
             guard sample.unix > before.unix else { continue }
@@ -76,14 +94,14 @@ enum StepCounter {
             if seconds <= 10 && change <= maxStepsPerSecond * seconds {
                 total += change
             }
-            previous = (sample.unix, value)
+            previous = (sample.unix, value, source)
         }
         return CoverageSummary(
-            steps: sawCounter ? total : nil,
+            steps: sawValidCounter ? total : nil,
             validSeconds: validSeconds,
             maxGapSeconds: maxGapSeconds,
             conflictSeconds: conflictSeconds,
-            source: sawCounter ? sourceIdentifier : "unavailable"
+            source: sawValidCounter ? sourceIdentifier : "unavailable"
         )
     }
 
@@ -97,29 +115,41 @@ enum StepCounter {
         return total(samples.filter { Double($0.unix) >= start && Double($0.unix) < end })
     }
 
-    /// Steps recorded across a window. nil when no record carried a counter.
+    /// Steps recorded across a window. nil when no valid on-wrist record carried a qualified counter.
     static func total(_ samples: [V18Sample]) -> Int? {
         var total = 0
-        var previous: (unix: Int, value: Int)?
-        var sawCounter = false
-        // Conflicting replay values at the same timestamp are ambiguous.
-        // Drop the second and reset the baseline to avoid invented steps.
-        let grouped = Dictionary(grouping: samples.filter { $0.stepCounter != nil }, by: { $0.unix })
+        var previous: (unix: Int, value: Int, source: Int?)?
+        var sawValidCounter = false
+        // Group before filtering nil counters so off-wrist rows break continuity
+        // even when stepCounter itself is nil.
+        let grouped = Dictionary(grouping: samples, by: { $0.unix })
         for second in grouped.keys.sorted() {
-            guard let records = grouped[second], let sample = records.first else { continue }
-            // A confirmed off-wrist second is a hard continuity boundary:
-            // skipping that row must not join two on-wrist endpoints and assign
-            // unobserved desk movement to the wearer.
-            if records.contains(where: { !$0.wearing })
-                || Set(records.compactMap({ $0.stepCounter })).count > 1 {
-                sawCounter = true
+            guard let records = grouped[second] else { continue }
+            // A confirmed off-wrist second or conflicting replay is a hard boundary:
+            // never bridge across it and never fabricate a 0 total from conflict alone.
+            if records.contains(where: { !$0.wearing }) {
                 previous = nil
                 continue
             }
-            guard let value = sample.stepCounter else { continue }
-            sawCounter = true
-            guard let before = previous else {
-                previous = (sample.unix, value)
+            let counterRecords = records.filter { $0.stepCounter != nil }
+            guard !counterRecords.isEmpty else { continue }
+            let distinctValues = Set(counterRecords.compactMap { $0.stepCounter })
+            let distinctSources = Set(counterRecords.map { $0.auxiliaryDiagnostics?.stepOverrideRaw })
+            if distinctValues.count > 1 || distinctSources.count > 1 {
+                previous = nil
+                continue
+            }
+            guard let sample = counterRecords.first,
+                  let value = sample.stepCounter,
+                  (0..<modulus).contains(value) else { continue }
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            guard isQualifiedStepSource(source) else {
+                previous = nil
+                continue
+            }
+            sawValidCounter = true
+            guard let before = previous, before.source == source else {
+                previous = (sample.unix, value, source)
                 continue
             }
             // Replayed historical records can share a timestamp. Counting
@@ -132,9 +162,9 @@ enum StepCounter {
             if seconds <= 10 && change <= maxStepsPerSecond * seconds {
                 total += change
             }
-            previous = (sample.unix, value)
+            previous = (sample.unix, value, source)
         }
-        return sawCounter ? total : nil
+        return sawValidCounter ? total : nil
     }
 
     /// Steps between two counter readings. Wrap is unwrapped; anything else
@@ -154,20 +184,25 @@ enum StepCounter {
     /// Trailing-minute steps per minute. Leaps above the sprint ceiling are
     /// counter artefacts for rate purposes and are dropped, not smeared.
     static func rate(_ samples: [V18Sample], at index: Int, windowSeconds: Int = 60) -> Double? {
-        guard index >= 0, index < samples.count, samples[index].stepCounter != nil else {
+        guard index >= 0, index < samples.count,
+              samples[index].wearing,
+              samples[index].stepCounter != nil,
+              isQualifiedStepSource(samples[index].auxiliaryDiagnostics?.stepOverrideRaw) else {
             return nil
         }
         let end = samples[index]
         let window = samples[max(0, index - windowSeconds - 1)...index].filter {
-            $0.stepCounter != nil && end.unix - $0.unix <= windowSeconds
+            end.unix - $0.unix <= windowSeconds && (
+                $0.stepCounter != nil || !$0.wearing ||
+                !isQualifiedStepSource($0.auxiliaryDiagnostics?.stepOverrideRaw)
+            )
         }
-        guard window.count >= 2, let start = window.first, let last = window.last else {
+        guard let start = window.first(where: {
+            $0.wearing && $0.stepCounter != nil && isQualifiedStepSource($0.auxiliaryDiagnostics?.stepOverrideRaw)
+        }), let total = StepCounter.total(Array(window)) else {
             return nil
         }
-        // Reuse the replay-safe total calculation: conflicting same-second
-        // counter payloads must not create a false cadence spike.
-        let total = StepCounter.total(Array(window)) ?? 0
-        let span = last.unix - start.unix
+        let span = end.unix - start.unix
         guard span > 0 else { return nil }
         return Double(total) * 60.0 / Double(span)
     }

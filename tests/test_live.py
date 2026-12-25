@@ -36,15 +36,16 @@ def _i16(v: int) -> bytes:
 
 
 class TestType40(unittest.TestCase):
-    def _frame(self, unix=1_700_000_000, hr=72, rr=(900, 910, 920, 930), declared=None):
+    def _frame(self, unix=1_700_000_000, hr=72, rr=(900, 910, 920, 930), declared=None, rev=2, wearing=None):
         inner = bytearray(20)
         inner[0] = PACKET_REALTIME_DATA
-        inner[1] = 0
+        inner[1] = rev
         inner[2:6] = _u32(unix)
         inner[8] = hr
         inner[9] = len(rr) if declared is None else declared
         for i, v in enumerate(rr[:4]):
             inner[10 + 2 * i : 12 + 2 * i] = _i16(v)
+        inner[18] = (1 if hr > 0 else 0) if wearing is None else wearing
         return bytes(inner)
 
     def test_decodes_hr_and_rr(self):
@@ -56,7 +57,7 @@ class TestType40(unittest.TestCase):
         self.assertTrue(sample.wearing)
 
     def test_zero_hr_is_off_wrist_not_bradycardia(self):
-        sample = decode_type40(self._frame(hr=0))
+        sample = decode_type40(self._frame(hr=0, rr=(), wearing=0))
         self.assertEqual(sample.heart_rate, 0)
         self.assertFalse(sample.wearing)
 
@@ -64,10 +65,80 @@ class TestType40(unittest.TestCase):
         # 0x28 has exactly four R-R slots; a count of 5 means wrong offset.
         self.assertIsNone(realtime_rr(self._frame(rr=(900,) * 4, declared=5)))
 
+    def test_truncated_declared_rr_rejected_not_prefixed(self):
+        # Declared 2 beats but payload truncated after 1 beat -> reject whole RR block.
+        truncated = bytearray(12)
+        truncated[0] = PACKET_REALTIME_DATA
+        truncated[1] = 2
+        truncated[2:6] = _u32(1_700_000_000)
+        truncated[8] = 75
+        truncated[9] = 2
+        truncated[10:12] = _i16(800)
+        self.assertIsNone(realtime_rr(bytes(truncated)))
+        sample = decode_type40(bytes(truncated))
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.rr_ms, ())
+        self.assertFalse(sample.rr_padding_valid)
+        self.assertEqual(sample.rr_rejection_reason, "truncated_rr")
+
+    def test_unsupported_revision_rejected(self):
+        for rev in (0, 3, 255):
+            frame = self._frame(rev=rev, rr=(800, 810))
+            self.assertIsNone(decode_type40(frame))
+            self.assertIsNone(realtime_rr(frame))
+        rev1 = decode_type40(self._frame(rev=1, rr=(800, 810)))
+        self.assertIsNotNone(rev1)
+        self.assertEqual(rev1.rr_ms, (800, 810))
+
+    def test_explicit_off_wrist_with_nonzero_hr_rejects_wearing_and_rr(self):
+        frame = self._frame(hr=75, rr=(800, 810), wearing=0)
+        sample = decode_type40(frame)
+        self.assertIsNotNone(sample)
+        self.assertFalse(sample.wearing)
+        self.assertEqual(sample.rr_ms, ())
+        self.assertEqual(sample.rr_rejection_reason, "off_wrist")
+        self.assertIsNone(realtime_rr(frame))
+
+    def test_unknown_wearing_or_short_frame_does_not_infer_wearing_from_hr(self):
+        short_frame = self._frame(hr=75, rr=(800, 810))[:14]
+        short_sample = decode_type40(short_frame)
+        self.assertIsNotNone(short_sample)
+        self.assertIsNone(short_sample.wearing)
+        self.assertEqual(short_sample.rr_ms, (800, 810))
+        unknown_wear = self._frame(hr=75, rr=(800, 810), wearing=2)
+        unknown_sample = decode_type40(unknown_wear)
+        self.assertIsNotNone(unknown_sample)
+        self.assertIsNone(unknown_sample.wearing)
+        self.assertEqual(unknown_sample.rr_ms, ())
+
+    def test_nonzero_unused_rr_slot_rejected(self):
+        frame = bytearray(self._frame(hr=72, rr=(800,), wearing=1))
+        # Corrupt unused slot 1 bytes [12:14]
+        frame[12:14] = _i16(810)
+        self.assertIsNone(realtime_rr(bytes(frame)))
+        sample = decode_type40(bytes(frame))
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.rr_ms, ())
+        self.assertFalse(sample.rr_padding_valid)
+        self.assertEqual(sample.rr_rejection_reason, "nonzero_unused_padding")
+
+    def test_invalid_middle_slot_preserves_discontinuity_boundary(self):
+        frame = self._frame(hr=72, rr=(800, 0, 820), wearing=1)
+        sample = decode_type40(frame)
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.rr_ms, (800, 820))
+        self.assertEqual(sample.rr_with_boundaries, (800, 0, 820))
+        self.assertTrue(sample.has_discontinuity)
+        rr = realtime_rr(frame)
+        self.assertIsNotNone(rr)
+        self.assertEqual(rr.rr_with_boundaries, (800, 0, 820))
+        self.assertTrue(rr.has_discontinuity)
+
     def test_rr_out_of_range_dropped(self):
         inner = bytearray(self._frame(rr=(900, 100, 3000, 910)))
         sample = decode_type40(bytes(inner))
         self.assertEqual(sample.rr_ms, (900, 910))
+        self.assertEqual(sample.rr_with_boundaries, (900, 0, 0, 910))
 
     def test_truncated_rejected(self):
         self.assertIsNone(decode_type40(self._frame()[:8]))
@@ -175,8 +246,10 @@ class TestDispatch(unittest.TestCase):
     def test_dispatch_type40(self):
         inner = bytearray(20)
         inner[0] = PACKET_REALTIME_DATA
+        inner[1] = 2
         inner[2:6] = _u32(1_700_000_000)
         inner[8] = 70
+        inner[18] = 1
         result = decode_live(bytes(inner))
         self.assertEqual(result.kind, "type40")
 

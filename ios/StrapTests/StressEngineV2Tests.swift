@@ -1037,4 +1037,95 @@ final class StressEngineV2Tests: XCTestCase {
         XCTAssertNil(pending.calibrationToSave)
         XCTAssertNotNil(defaults.data(forKey: key))
     }
+
+    func testStressPublicationStatesCoverageSeparationAndDurablePendingOnRelaunch() {
+        let now = Date(timeIntervalSince1970: 1_800_049_600)
+        let nowUnix = Int(now.timeIntervalSince1970)
+        let emptyLegacy = StressResult(index: nil, reason: "Awaiting quiet awake baseline", diagnostics: nil)
+
+        // 1. Durable completion without canonical publication stays analyzing/metricsPending on launch.
+        XCTAssertEqual(
+            HistorySyncPresentation(
+                preparing: false, receiving: false, validating: false,
+                saving: false, analyzing: false, failed: false,
+                incomplete: false, hasDurableCompletion: true, metricsPending: true
+            ),
+            .analyzing
+        )
+
+        let defaults = UserDefaults.standard
+        let syncKey = "strap.history.lastComplete.v1"
+        let pubKey = "strap.history.lastPublishedCanonical.v1"
+        let revKey = "strap.history.publishedRevision.v1"
+        let prevSync = defaults.object(forKey: syncKey)
+        let prevPub = defaults.object(forKey: pubKey)
+        let prevRev = defaults.object(forKey: revKey)
+        defer {
+            if let prevSync { defaults.set(prevSync, forKey: syncKey) } else { defaults.removeObject(forKey: syncKey) }
+            if let prevPub { defaults.set(prevPub, forKey: pubKey) } else { defaults.removeObject(forKey: pubKey) }
+            if let prevRev { defaults.set(prevRev, forKey: revKey) } else { defaults.removeObject(forKey: revKey) }
+        }
+        let durableReceipt = Date(timeIntervalSince1970: 1_800_049_500)
+        defaults.set(durableReceipt, forKey: syncKey)
+        defaults.removeObject(forKey: pubKey)
+        defaults.removeObject(forKey: revKey)
+
+        let relaunched = BandLink(restoreIdentifier: nil)
+        XCTAssertEqual(relaunched.lastHistorySyncAt, durableReceipt)
+        XCTAssertNil(relaunched.lastPublishedHistorySyncAt)
+        XCTAssertTrue(relaunched.isCanonicalMetricsPending)
+        XCTAssertEqual(relaunched.historySyncPresentation, .analyzing)
+        let pendingPres = relaunched.stressPresentation(now: now)
+        XCTAssertEqual(pendingPres.publicationStatus, .metricsPending)
+        XCTAssertEqual(pendingPres.missingState, "METRICS PENDING")
+        XCTAssertEqual(pendingPres.homeDetail, "Metrics pending")
+
+        // 2. Old model version suppressed by StressMonitorPresentation while preserving R18 history
+        let oldDiag = StressEngineV2.StressEngineDiagnostics(
+            baselineAdmission: true, rrCoverage: true, motionEligibility: true,
+            wristContact: true, historicalSync: true, cachePublished: true,
+            staleTimestamps: false, liveRRConsumer: false,
+            eligibleCalibrationDays: 3, totalCalibrationDays: 3,
+            rejectedMinutes: 0, totalMinutes: 1, sources: [.historical],
+            modelVersion: StressEngineV2.modelVersion - 1
+        )
+        let oldResult = StressEngineV2.Result(minutes: [], awakeSplit: .empty,
+            outsideWorkoutSplit: .empty, sleepSplit: .empty, reference: nil,
+            diagnostics: oldDiag, reason: "old")
+        let staleMinute = StressEngineV2.StressMinute(
+            unix: nowUnix - StressEngineV2.freshnessSeconds - 300,
+            index: 1.4, unclampedScore: 1.4, method: .hrv, confidence: .high,
+            source: .historical, rrBeats: 70, hr: 64,
+            measuredDurationSeconds: 60, estimated: false, provenance: "r18"
+        )
+        let stalePres = StressMonitorPresentation(
+            v2: oldResult, persistedMinutes: [staleMinute],
+            legacy: emptyLegacy, legacySeries: [], now: now, calendar: utc,
+            metricsPending: false, verifiedLiveCoverageSeconds: 42, generalLiveCoverageSeconds: 110
+        )
+        XCTAssertEqual(stalePres.publicationStatus, .staleRetained)
+        XCTAssertEqual(stalePres.band, "LAST ESTIMATE")
+        XCTAssertEqual(stalePres.index, 1.4)
+        XCTAssertFalse(stalePres.rollingSeries.isEmpty)
+        XCTAssertEqual(stalePres.verifiedLiveCoverageSeconds, 42)
+        XCTAssertEqual(stalePres.generalLiveCoverageSeconds, 110)
+
+        // 3. Actionable Home detail never collapses missing V2 state into "No reading"
+        let insufficient = StressMonitorPresentation(
+            v2: nil, persistedMinutes: [], legacy: emptyLegacy, legacySeries: [],
+            now: now, calendar: utc, metricsPending: false,
+            verifiedLiveCoverageSeconds: 37, generalLiveCoverageSeconds: 37,
+            streamDiagnosticReason: .prolongedAbsentRR
+        )
+        XCTAssertEqual(insufficient.publicationStatus, .insufficientEvidence)
+        XCTAssertEqual(insufficient.homeDetail, "Live RR 37/120s")
+
+        let noRR = StressMonitorPresentation(
+            v2: nil, persistedMinutes: [], legacy: emptyLegacy, legacySeries: [],
+            now: now, calendar: utc, metricsPending: false,
+            verifiedLiveCoverageSeconds: 0, generalLiveCoverageSeconds: 0,
+            streamDiagnosticReason: .prolongedAbsentRR
+        )
+        XCTAssertEqual(noRR.homeDetail, "HR only · no live RR")
+    }
 }

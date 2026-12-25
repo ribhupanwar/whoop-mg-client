@@ -12,7 +12,10 @@ private func cacheSample(_ unix: Int,
                          motion: Double? = 0.02,
                          spo2Raw: Int? = 0x62,
                          nativeRespRate: Int? = nil,
-                         statusWord2: Int? = nil) -> V18Sample {
+                         statusWord2: Int? = nil,
+                         rrDeclaredCount: Int? = nil,
+                         rrInvalidSlotMask: Int? = nil,
+                         auxiliaryDiagnostics: V18AuxiliaryDiagnostics? = nil) -> V18Sample {
     let oxygen = V18Decoder.spo2Candidate(raw: spo2Raw)
     return V18Sample(
         header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(unix), unix: UInt32(unix), subsecQ15: 0),
@@ -39,11 +42,14 @@ private func cacheSample(_ unix: Int,
         psnrB: 12,
         psnrA: 14,
         rrPaddingValid: true,
+        rrDeclaredCount: rrDeclaredCount,
+        rrInvalidSlotMask: rrInvalidSlotMask,
         nativeRespRateRPM: nativeRespRate,
         heartRateAlt: nil,
         statusWord: nil,
         statusWord1: nil,
-        statusWord2: statusWord2
+        statusWord2: statusWord2,
+        auxiliaryDiagnostics: auxiliaryDiagnostics
     )
 }
 
@@ -510,5 +516,56 @@ extension CacheAndPerformanceRegressionTests {
         let deferred = CaptureSummary.make(samples: rows, sex: .male, maxHR: 180,
             deferStressV2: true, deferStressWindows: true)
         XCTAssertEqual(deferred, expected)
+    }
+
+    func testCache01FingerprintCoversAuxiliaryDiagnosticsAndRRSlotMetadata() throws {
+        XCTAssertGreaterThanOrEqual(HistoryAnalysisCache.recipe, 7)
+        let dbURL = directory.appendingPathComponent("aux-cache.sqlite")
+        let cache = try HistoryAnalysisCache(url: dbURL, maxMemoryEntries: 8)
+        let start = 1_800_000_000
+        let period = SleepPeriod(startUnix: start, endUnix: start + 1800, quietFraction: 1.0, meanHR: 58, wakeEvents: 0)
+
+        var raw1 = [UInt8](repeating: 0, count: 112)
+        raw1[0] = 0x2F
+        raw1[1] = 18
+        raw1[56] = 0x00
+        raw1[97] = 0x10
+        let auxBase = try XCTUnwrap(V18AuxiliaryDiagnostics(inner: raw1))
+
+        var raw56 = raw1
+        raw56[56] = 0x10
+        let aux56 = try XCTUnwrap(V18AuxiliaryDiagnostics(inner: raw56))
+
+        var raw97 = raw1
+        raw97[97] = 0x40
+        let aux97 = try XCTUnwrap(V18AuxiliaryDiagnostics(inner: raw97))
+
+        let nilSamples = (0..<1801).map { cacheSample(start + $0) }
+        var presentSamples = nilSamples
+        presentSamples[10] = cacheSample(start + 10, auxiliaryDiagnostics: auxBase)
+        var mutated56 = nilSamples
+        mutated56[10] = cacheSample(start + 10, auxiliaryDiagnostics: aux56)
+        var mutated97 = nilSamples
+        mutated97[10] = cacheSample(start + 10, auxiliaryDiagnostics: aux97)
+        var mutatedMask = nilSamples
+        mutatedMask[10] = cacheSample(start + 10, rrDeclaredCount: 3, rrInvalidSlotMask: 0b010)
+
+        let tNil = try XCTUnwrap(cache.ticket(key: "day", samples: nilSamples, context: "ctx"))
+        let tPresent = try XCTUnwrap(cache.ticket(key: "day", samples: presentSamples, context: "ctx"))
+        let t56 = try XCTUnwrap(cache.ticket(key: "day", samples: mutated56, context: "ctx"))
+        let t97 = try XCTUnwrap(cache.ticket(key: "day", samples: mutated97, context: "ctx"))
+        let tMask = try XCTUnwrap(cache.ticket(key: "day", samples: mutatedMask, context: "ctx"))
+
+        XCTAssertNotEqual(tNil.fingerprint, tPresent.fingerprint)
+        XCTAssertNotEqual(tPresent.fingerprint, t56.fingerprint)
+        XCTAssertNotEqual(tPresent.fingerprint, t97.fingerprint)
+        XCTAssertNotEqual(tNil.fingerprint, tMask.fingerprint)
+
+        // End-to-end cache invalidation across reopen when only auxiliary byte 56 or 97 changes.
+        _ = cache.night(samples: presentSamples, period: period, correctedTimes: nil, timezoneIdentifier: "UTC")
+        let reopened = try HistoryAnalysisCache(url: dbURL, maxMemoryEntries: 8)
+        XCTAssertTrue(reopened.night(samples: presentSamples, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").reused)
+        XCTAssertFalse(reopened.night(samples: mutated56, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").reused)
+        XCTAssertFalse(reopened.night(samples: mutated97, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").reused)
     }
 }

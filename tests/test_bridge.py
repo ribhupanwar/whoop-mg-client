@@ -52,9 +52,11 @@ class FakeLink:
 def _type40_frame(unix=1_700_000_000, hr=72):
     inner = bytearray(20)
     inner[0] = PACKET_REALTIME_DATA
+    inner[1] = 2
     inner[2:6] = unix.to_bytes(4, "little")
     inner[8] = hr
     inner[9] = 0
+    inner[18] = 1 if hr > 0 else 0
     return build_frame(bytes(inner), GEN5_PROFILE)
 
 

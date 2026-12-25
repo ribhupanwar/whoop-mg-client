@@ -9,7 +9,7 @@ import UIKit
 /// Owned exclusively by the history analysis worker, on a separate connection.
 final class HistoryAnalysisCache {
     // Bump whenever a cached sleep/day calculation changes its meaning.
-    static let recipe = 6
+    static let recipe = 7
 
     // PR #106 changed the daily RHR statistic from minimum to median.
     // Keep staged-night checkpoints reusable while refreshing daily metrics.
@@ -134,7 +134,7 @@ final class HistoryAnalysisCache {
             guard shouldContinue() else { return nil }
             let digestBytes = hasher.finalize()
             let digest = Self.hexString(digestBytes)
-            return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: "canon-v1:\(digest)")
+            return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: "canon-v2:\(digest)")
         } catch {
             lock.lock()
             lastError = error.localizedDescription
@@ -361,6 +361,16 @@ final class HistoryAnalysisCache {
         hashOptionalInt(sample.statusWord, into: &hasher)
         hashOptionalInt(sample.statusWord1, into: &hasher)
         hashOptionalInt(sample.statusWord2, into: &hasher)
+        hashOptionalInt(sample.rrDeclaredCount, into: &hasher)
+        hashOptionalInt(sample.rrInvalidSlotMask, into: &hasher)
+        if let aux = sample.auxiliaryDiagnostics {
+            hashBool(true, into: &hasher)
+            for offset in V18AuxiliaryDiagnostics.offsets {
+                hashOptionalInt(aux.rawByte(at: offset), into: &hasher)
+            }
+        } else {
+            hashBool(false, into: &hasher)
+        }
     }
 
     @inline(__always)

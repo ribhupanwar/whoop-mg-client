@@ -53,6 +53,33 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         XCTAssertNil(charging.forecast)
     }
 
+    func testBattery01DenseAndIrregularReadingsDoNotBridgeChargingAndKeepAtomicProvenance() throws {
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let store = BatteryIntelligenceStore(defaults: suite)
+        let now = Date(timeIntervalSince1970: 1_800_200_000)
+
+        // 1. Dense (<30 min adjacent) 10-minute readings before charge cycle must accumulate into valid segments (never dropped).
+        // 0m: 90%, 10m: 90%, 20m: 89%, 35m: 88% (first segment 0m->35m: 2% in 0.5833h)
+        // 45m: 88%, 65m: 87% (second segment 35m->65m: 1% in 0.500h)
+        store.record(percent: 90, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600), deviceID: "band-D", source: "hello", now: now)
+        store.record(percent: 90, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600 + 600), deviceID: "band-D", source: "hello", now: now)
+        store.record(percent: 89, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600 + 1200), deviceID: "band-D", source: "statusPacket", now: now)
+        store.record(percent: 88, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600 + 2100), deviceID: "band-D", source: "statusPacket", now: now)
+        store.record(percent: 88, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600 + 2700), deviceID: "band-D", source: "statusPacket", now: now)
+        store.record(percent: 87, isCharging: false, observedAt: now.addingTimeInterval(-3 * 3600 + 3900), deviceID: "band-D", source: "statusPacket", now: now)
+
+        // 2. Charging session MUST break continuity (never bridge pre-charge 87% to post-charge 86%).
+        store.record(percent: 96, isCharging: true, observedAt: now.addingTimeInterval(-3 * 3600 + 5400), deviceID: "band-D", source: "statusPacket", now: now)
+        store.record(percent: 86, isCharging: false, observedAt: now.addingTimeInterval(-3600), deviceID: "band-D", source: "hello", now: now)
+        store.record(percent: 84, isCharging: false, observedAt: now, deviceID: "band-D", source: "hello", now: now)
+
+        let obs = store.observations(for: "band-D")
+        XCTAssertEqual(obs.last?.source, "hello")
+        let forecast = try XCTUnwrap(store.currentForecast(percent: 84, isCharging: false, observedAt: now, deviceID: "band-D", now: now).forecast)
+        XCTAssertEqual(forecast.segmentCount, 3)
+        XCTAssertEqual(forecast.drainPctPerHour, 2.0, accuracy: 0.05)
+    }
+
     func testWakeAlarmOneTimeLifecycleIndependentOfWeeklyToggle() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let suite = UserDefaults(suiteName: UUID().uuidString)!

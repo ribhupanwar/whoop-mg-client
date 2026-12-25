@@ -352,22 +352,54 @@ def parse_standard_hr_measurement(data: bytes) -> dict[str, Any] | None:
 
 
 def decode_type40_inner(inner: bytes) -> dict[str, Any] | None:
-    """Decode Gen5 Type-40 (0x28) REALTIME_DATA inner payload."""
+    """Decode Gen5 Type-40 (0x28) REALTIME_DATA inner payload (revisions 1 and 2)."""
     if len(inner) <= 8 or inner[0] != PacketType.REALTIME_DATA:
         return None
     revision = inner[1]
+    if revision not in (1, 2):
+        return None
     strap_unix = struct.unpack_from("<I", inner, 2)[0] if len(inner) >= 6 else None
     subsec_q15 = struct.unpack_from("<H", inner, 6)[0] if len(inner) >= 8 else None
     hr_bpm = inner[8]
     rr_count = inner[9] if len(inner) > 9 else 0
-    rr_ms: list[int] = []
-    if rr_count <= 4 and len(inner) >= 10 + 2 * rr_count:
-        for i in range(rr_count):
-            ms = struct.unpack_from("<H", inner, 10 + 2 * i)[0]
-            if MIN_RR_MS <= ms <= MAX_RR_MS:
-                rr_ms.append(ms)
-    wearing = (inner[18] != 0) if len(inner) > 18 else None
+    wearing: bool | None
+    if len(inner) > 18:
+        wearing = True if inner[18] == 1 else (False if inner[18] == 0 else None)
+    else:
+        wearing = None
     location_raw = inner[19] if len(inner) > 19 else None
+    rr_ms: list[int] = []
+    rr_slots_raw: list[int] = []
+    rr_with_boundaries: list[int] = []
+    rr_padding_valid = True
+    rr_rejection_reason: str | None = None
+    if wearing is False:
+        rr_rejection_reason = "off_wrist"
+    elif len(inner) > 18 and wearing is None:
+        rr_rejection_reason = "unknown_wearing"
+    elif rr_count > 4:
+        rr_padding_valid = False
+        rr_rejection_reason = "count_too_large"
+    elif len(inner) < 10 + 2 * rr_count:
+        rr_padding_valid = False
+        rr_rejection_reason = "truncated_rr"
+    else:
+        unused_end = min(len(inner), 18)
+        if any(inner[pos] != 0 for pos in range(10 + 2 * rr_count, unused_end)):
+            rr_padding_valid = False
+            rr_rejection_reason = "nonzero_unused_padding"
+        elif rr_count > 0:
+            for i in range(rr_count):
+                ms = struct.unpack_from("<H", inner, 10 + 2 * i)[0]
+                rr_slots_raw.append(ms)
+                if MIN_RR_MS <= ms <= MAX_RR_MS:
+                    rr_ms.append(ms)
+                    rr_with_boundaries.append(ms)
+                else:
+                    rr_with_boundaries.append(0)
+            if not rr_ms:
+                rr_with_boundaries = []
+                rr_rejection_reason = "no_valid_rr"
     return {
         "revision": revision,
         "strap_unix": strap_unix,
@@ -376,6 +408,10 @@ def decode_type40_inner(inner: bytes) -> dict[str, Any] | None:
         "has_valid_hr": 25 <= hr_bpm <= 230,
         "rr_count_declared": rr_count,
         "rr_ms": rr_ms,
+        "rr_slots_raw": rr_slots_raw,
+        "rr_with_boundaries": rr_with_boundaries,
+        "rr_padding_valid": rr_padding_valid,
+        "rr_rejection_reason": rr_rejection_reason,
         "wearing": wearing,
         "location_raw": location_raw,
     }

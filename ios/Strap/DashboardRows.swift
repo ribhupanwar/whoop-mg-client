@@ -224,10 +224,13 @@ struct DashboardRows: View {
     }
 
     private func stressCaption(_ display: StressMonitorPresentation) -> String {
-        guard let stamp = display.lastUnix else { return display.reason ?? "No recent reading" }
+        guard let stamp = display.lastUnix else {
+            return display.metricsPending ? "Metrics pending after sync" : (display.reason ?? display.homeDetail)
+        }
         let date = Date(timeIntervalSince1970: Double(stamp))
         let prefix = display.isRecent ? "Last updated " : "Last estimate "
-        return prefix + date.formatted(date: .abbreviated, time: .shortened)
+        let suffix = display.metricsPending ? " · updating" : ""
+        return prefix + date.formatted(date: .abbreviated, time: .shortened) + suffix
     }
 
     // MARK: VO₂ max — published estimate, never a strap reading
