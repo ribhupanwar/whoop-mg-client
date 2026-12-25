@@ -1687,7 +1687,7 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         )
         let sessionAStale = ContinuousActivityIntelligence.ContinuousSession(
             startUnix: 1_798_200_000, endUnix: 1_798_200_300, sport: .walking, confidence: 0.85,
-            provenance: .v18Only, meanHRBPM: 112, meanDynAccelG: 0.14,
+            provenance: .r22Tag6Fallback, meanHRBPM: 112, meanDynAccelG: 0.14,
             pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil
         )
         let setB = GymExerciseIntelligence.ExerciseSetSegment(
