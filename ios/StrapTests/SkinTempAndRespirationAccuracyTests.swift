@@ -47,6 +47,35 @@ final class SkinTempAndRespirationAccuracyTests: XCTestCase {
 
     // MARK: - NightTemperature representative coverage & warm-up filtering
 
+    func testWholeRowRetransmissionsAndRoundingMatchTemperatureReplayVectors() {
+        let start = 1_000_000
+        let short = overnightSession(start: start, hours: 1)
+        let good = (0..<300).map { sample(start + $0) }
+        let dropout = (0..<300).map { sample(start + $0, hr: 0) }
+        for rows in [good + dropout, dropout + good] {
+            let reading = NightTemperature.measure(rows, session: short)
+            XCTAssertEqual(reading.celsius, 34.2)
+            XCTAssertEqual(reading.seconds, 300)
+        }
+        let richerWithoutTemp = (0..<300).map { sample(start + $0, rr: [810, 820], temp: nil) }
+        for rows in [good + richerWithoutTemp, richerWithoutTemp + good] {
+            let reading = NightTemperature.measure(rows, session: short)
+            XCTAssertNil(reading.celsius)
+            XCTAssertEqual(reading.seconds, 0)
+        }
+
+        let end = start + 7202
+        let night = SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: start,
+            startUnix: start, endUnix: end, staging: .unavailable, heartRate: [],
+            movementBouts: 0, isEdited: false)
+        var rows = (0..<1800).map { sample(start + $0 * 4) }
+        let below = NightTemperature.funnel(rows, session: night)
+        XCTAssertEqual(below.requiredEligibleSeconds, 1801)
+        XCTAssertNil(below.candidateCelsius)
+        rows.append(sample(start + 7200))
+        XCTAssertEqual(NightTemperature.measure(rows, session: night).celsius, 34.2)
+    }
+
     func testSparse300sInsideEightHourSleepIsRejected() {
         let session = overnightSession()
         let rows = (0..<300).map { sample(session.startUnix + $0, temp: 33.9) }

@@ -49,6 +49,8 @@ class VO2MaxSource(str, Enum):
     MANUAL_OTHER = "MANUAL_OTHER"
 
 from .records import (
+    MAX_HR,
+    MIN_HR,
     MAX_RR_MS,
     MIN_RR_MS,
     SPO2_CANDIDATE_MAX,
@@ -1915,6 +1917,30 @@ def resp_rate_from_rr(samples: list[V18Sample]) -> RespRate:
     )
 
 
+def _temperature_replay_prefers(candidate: V18Sample, old: V18Sample) -> bool:
+    """Compare whole rows like HistoricalRecordSelection.prefers (no field splicing)."""
+    candidate_hr = MIN_HR <= candidate.heart_rate <= MAX_HR
+    old_hr = MIN_HR <= old.heart_rate <= MAX_HR
+    if candidate_hr != old_hr:
+        return candidate_hr
+    if candidate.heart_rate == old.heart_rate == 0:
+        def richness(row):
+            return sum(x is not None for x in (row.dynamic_accel_g, row.step_cadence, row.skin_temp_c))
+        if richness(candidate) != richness(old):
+            return richness(candidate) > richness(old)
+
+    def rank(row):
+        valid = sum(MIN_RR_MS <= rr <= MAX_RR_MS for rr in row.rr_intervals_ms)
+        oxygen = (row.wearing and row.spo2_candidate_status == "pct"
+                  and row.spo2_candidate_pct is not None
+                  and SPO2_CANDIDATE_MIN <= row.spo2_candidate_pct <= SPO2_CANDIDATE_MAX)
+        return (valid, -(len(row.rr_intervals_ms) - valid), row.dynamic_accel_g is not None,
+                oxygen, -row.header.record_index)
+
+    # An exact native preference tie retains the incumbent; do not invent a tiebreaker.
+    return rank(candidate) > rank(old)
+
+
 def night_skin_temperature(
     samples: list[V18Sample],
     start_unix: int,
@@ -1924,11 +1950,13 @@ def night_skin_temperature(
     if end_unix <= start_unix:
         return None, 0
     session_span = end_unix - start_unix
-    required_s = max(300, round(session_span * 0.25)) if session_span >= 7200 else 300
+    required_s = max(300, (session_span + 2) // 4) if session_span >= 7200 else 300
     by_sec: dict[int, V18Sample] = {}
     for s in samples:
         if start_unix <= s.unix < end_unix:
-            by_sec.setdefault(s.unix, s)
+            old = by_sec.get(s.unix)
+            if old is None or _temperature_replay_prefers(s, old):
+                by_sec[s.unix] = s
     eligible: list[tuple[int, float, float]] = []
     for u in sorted(by_sec):
         s = by_sec[u]
