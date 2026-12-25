@@ -440,6 +440,14 @@ struct HistoryOffloadIncident: Codable, Equatable {
     // Nil for receipts persisted by older IPA versions.
     var dataRouteEvidence: HistoryOffloadDataEvidence? = nil
     var unverifiedSequenceGaps: Int? = nil
+    // Nil = prior app did not record this evidence. Positive only after a
+    // scoped payload was persisted and its normal correlated ACK completed.
+    var confirmedScopedFrameCount: Int? = nil
+
+    var shouldOfferBacklogCapture: Bool {
+        stage == .backlogWithoutRecords && historicalFrames == 0 &&
+        requestWritten && requestAccepted && (reportedPages ?? 0) > 0 && dataBytesDuringPass > 0
+    }
 
     func belongs(to peerID: String?) -> Bool {
         peerID == self.peerID
@@ -456,7 +464,10 @@ struct HistoryOffloadIncident: Codable, Equatable {
         case .firmwareResponse:
             return "No final firmware response to the history request was observed."
         case .backlogWithoutRecords:
-            return "The band reported stored pages but completed without history records."
+            if historicalFrames == 0, let confirmed = confirmedScopedFrameCount, confirmed > 0 {
+                return "A history burst without sensor frames was saved and acknowledged. Sensor history is still unverified."
+            }
+            return "The band reported stored pages before transfer, but no historical sensor frames arrived."
         case .emptyRecoveryWithoutRange:
             return "The recovery pass completed without records or a confirmed history range."
         case .persistence:
@@ -485,7 +496,8 @@ struct HistoryOffloadIncident: Codable, Equatable {
         let pages = reportedPages.map(String.init) ?? "unknown"
         let base = "ATT write: \(requestWritten ? "confirmed" : "unconfirmed") · Firmware reply: \(requestAccepted ? "accepted" : "not confirmed") · Reported pages: \(pages) · Data bytes: \(dataBytesDuringPass) · Bytes after acceptance: \(dataBytesAfterAcceptance) · Rejected callbacks: \(rejectedDataCallbacks) · History frames: \(historicalFrames)"
         let gaps = unverifiedSequenceGaps.map { " · Unverified sequence gaps: \($0)" } ?? ""
-        return base + gaps + (dataRouteEvidence.map { " · " + $0.summary } ?? "")
+        let confirmed = confirmedScopedFrameCount.map { " · Confirmed archived frames: \($0)" } ?? ""
+        return base + gaps + confirmed + (dataRouteEvidence.map { " · " + $0.summary } ?? "")
     }
 }
 

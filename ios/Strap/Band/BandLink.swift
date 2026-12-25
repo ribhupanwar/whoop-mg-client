@@ -1282,9 +1282,23 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var lastCapturePath: String?
     @Published private var failedHistoryCapture: FailedHistoryCapture?
     private var historyFailureCaptureGeneration: Int?
+    // A later empty pass must never displace a sequence-gap capture.
+    @Published private var backlogHistoryCapture: FailedHistoryCapture?
+    private var backlogCaptureGeneration: Int?
+    private var confirmedScopedFrameCount = 0
+
+    var backlogHistoryCaptureShareURL: URL? {
+        guard let capture = backlogHistoryCapture, let generation = backlogCaptureGeneration,
+              capture.generation == generation else { return nil }
+        return shareURL(for: capture)
+    }
 
     var failedHistoryCaptureShareURL: URL? {
-        guard let capture = failedHistoryCapture,
+        shareURL(for: failedHistoryCapture)
+    }
+
+    private func shareURL(for candidate: FailedHistoryCapture?) -> URL? {
+        guard let capture = candidate,
               capture.belongs(to: preferredBandID, pairing: pendingPairID != nil),
               let info = try? capture.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
               info.isRegularFile == true, info.isSymbolicLink == false,
@@ -7126,9 +7140,15 @@ final class BandLink: NSObject, ObservableObject {
             rejectedDataCallbacks: historyRejectedDataCallbacks,
             historicalFrames: historicalRecordFrames,
             dataRouteEvidence: historyOffloadDataEvidence,
-            unverifiedSequenceGaps: sequenceGapCount > 0 ? sequenceGapCount : nil
+            unverifiedSequenceGaps: sequenceGapCount > 0 ? sequenceGapCount : nil,
+            confirmedScopedFrameCount: confirmedScopedFrameCount
         )
         storedHistoryOffloadIncident = incident
+        if stage == .backlogWithoutRecords {
+            backlogCaptureGeneration = incident.shouldOfferBacklogCapture && activeCaptureSource == peer
+                ? historySyncGeneration : nil
+            backlogHistoryCapture = nil // never offer an older file as this incident
+        }
         if stage == .sequenceContinuity, historicalRecordFrames > 0, activeCaptureSource == peer {
             // Keep the nonempty failure rather than a later END-only retry.
             historyFailureCaptureGeneration = historySyncGeneration
@@ -7143,6 +7163,8 @@ final class BandLink: NSObject, ObservableObject {
 
     private func clearHistoryOffloadIncident() {
         storedHistoryOffloadIncident = nil
+        backlogCaptureGeneration = nil
+        backlogHistoryCapture = nil
         if customCaptureDirectory == nil, customArchiveURL == nil {
             UserDefaults.standard.removeObject(forKey: Keys.historyOffloadIncident)
         }
@@ -7204,7 +7226,7 @@ final class BandLink: NSObject, ObservableObject {
             let cooldown = HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: historySilentOffloadFailures)
             historyRepairCooldownUntil = Date().addingTimeInterval(cooldown)
             finalReason = historySilentOffloadFailures >= 3
-                ? "\(reason); \(historySilentOffloadFailures) silent/unresponsive history attempts; automatic retry cooldown \(Int(cooldown))s"
+                ? "\(reason); \(historySilentOffloadFailures) history attempts without confirmed sensor-history progress; automatic retry cooldown \(Int(cooldown))s"
                 : reason
             BLEDiagnosticLog.shared.log("history repair budget exhausted silentFailures=\(historySilentOffloadFailures) cooldown=\(Int(cooldown))s; abortRequired=\(disposition.shouldAbort) reconnectAfterAbort=\(disposition.reconnect)")
         } else {
@@ -7734,6 +7756,7 @@ final class BandLink: NSObject, ObservableObject {
         historyBytesAfterAcceptance = 0
         historyRejectedDataCallbacks = 0
         historyOffloadDataEvidence = HistoryOffloadDataEvidence()
+        confirmedScopedFrameCount = 0
         transferStartedAt = Date()
         transferResourcesAtStart = HistoryProcessResources.read()
         performanceMetrics.peakSampledProcessBytes = transferResourcesAtStart?.footprintBytes ?? 0
@@ -7957,7 +7980,7 @@ final class BandLink: NSObject, ObservableObject {
             ) {
                 let receipt = recordHistoryOffloadIncident(incident)
                 let reason = incident == .backlogWithoutRecords
-                    ? "completion arrived without records despite reported backlog"
+                    ? "completion arrived without sensor history after a reported backlog"
                     : "recovery completed without records or a confirmed history range"
                 // Bytes from realtime/console/control traffic alone cannot
                 // establish history coverage. They do establish a responsive
@@ -8036,6 +8059,7 @@ final class BandLink: NSObject, ObservableObject {
     private func closeHistoryCaptureForArchive() {
         let source = activeCaptureSource
         let generation = historySyncGeneration
+        let offerBacklogCapture = backlogCaptureGeneration == generation
         let offerFailedCapture = historyFailureCaptureGeneration == generation
         historyFailureCaptureGeneration = nil
         captureWriter?.close { [weak self] url, size, modified in
@@ -8046,6 +8070,12 @@ final class BandLink: NSObject, ObservableObject {
                     generation: generation, preferredPeerID: self.preferredBandID,
                     pairing: self.pendingPairID != nil)
                 if candidate != self.failedHistoryCapture { self.failedHistoryCapture = candidate }
+            }
+            if offerBacklogCapture, self.backlogCaptureGeneration == generation {
+                self.backlogHistoryCapture = FailedHistoryCapture.selectAfterClose(
+                    self.backlogHistoryCapture, url: url, size: size, peerID: source,
+                    generation: generation, preferredPeerID: self.preferredBandID,
+                    pairing: self.pendingPairID != nil)
             }
             self.archiveWriter.checkpointCaptureFileMetadata(
                 url: url, source: source, fileSize: size, modifiedUnix: modified, status: "pending"
@@ -8600,12 +8630,21 @@ final class BandLink: NSObject, ObservableObject {
                     incompleteHistoryReason = nil
                 }
             }
+            // A marker retry is not a newly captured scoped payload. Retain only
+            // the count, not the receipt's digest array, in the firmware-ACK closure.
+            let scopedFrames: Int
+            if case .validated(let receipt, _) = burst {
+                scopedFrames = receipt.frameDigests.count
+            } else {
+                scopedFrames = 0
+            }
             let acknowledgedDelta = incoming.count
             let ackQueuedAt = Date()
             self.enqueue(BandCommand.historicalDataResult.rawValue, body: [0x01] + token, priority: .criticalAck) { [weak self] in
                 guard let self, self.historySyncGeneration == generation, self.captureWriter === writer else { return }
                 self.pendingHistoryFlushes -= 1
                 self.drainAcks += 1
+                self.confirmedScopedFrameCount += scopedFrames
                 self.performanceMetrics.historyAckLatencySeconds = Date().timeIntervalSince(ackQueuedAt)
                 self.transferIntegrityTracker.markTokenAcknowledged(token)
                 self.performanceMetrics.acknowledgedRecords += acknowledgedDelta
@@ -10905,6 +10944,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     #if DEBUG
+    var confirmedScopedFrameCountForTesting: Int { confirmedScopedFrameCount }
     var historyChunkPersistencePendingForTesting: Bool { pendingHistoryFlushes > 0 }
 
     func requestHistoryStartAdmissionForTesting(continuing: Bool) {
