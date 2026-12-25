@@ -1,0 +1,113 @@
+"""Portable source-derived wake-receipt identity witness, not native sleep execution.
+
+Keep the physiological wake/tap boundary strict. A contained pre-tap detector
+refinement may inherit an actual user acknowledgement, but not onset evidence.
+"""
+import datetime
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Window:
+    start: int
+    end: int
+    source: int
+    edited: bool = False
+
+    @property
+    def identity(self):
+        return f'{self.source}-{self.end}'
+
+
+def same_night(window, identity):
+    if not identity or window.end <= window.start:
+        return False
+    if window.identity == identity:
+        return True
+    try:
+        old_start,old_end=map(int,identity.split('-'))
+    except ValueError:
+        return False
+    if old_start<=0 or old_end<=old_start or abs(old_start-window.source)>7200:
+        return False
+    overlap=min(old_end,window.end)-max(old_start,window.start)
+    return overlap>0 and overlap>=min(1800,min(old_end-old_start,window.end-window.start)//2)
+
+
+def manual_wake(window, identity, tap, *, contained):
+    if window.edited or not identity or window.end<=window.start:
+        return False
+    if window.identity==identity:
+        return True
+    try:
+        old_start,old_end=map(int,identity.split('-'))
+    except ValueError:
+        return False
+    if old_start<=0 or old_end<=old_start or window.end>(tap if tap is not None else old_end):
+        return False
+    if same_night(window,identity):
+        return True
+    return (contained and tap is not None and old_end<=tap and window.start>0
+            and window.source>0 and window.start<=old_start and window.source<=old_start
+            and old_end<=window.end and old_end-old_start>=3600 and window.end-window.start<=86400)
+
+
+class ManualWakeContract(unittest.TestCase):
+    def setUp(self):
+        self.base=int(datetime.datetime(2026,12,25,tzinfo=datetime.timezone.utc).timestamp())
+        self.wake=self.base+7*3600
+        self.tap=self.wake+300
+        self.old=self.window(self.base+3*3600,self.wake)
+
+    @staticmethod
+    def window(start,end,edited=False):
+        return Window(start,end,start,edited)
+
+    def test_exact_and_fully_contained_pretap_refinement_survives_repeated_refresh(self):
+        revised=self.window(self.base,self.wake)
+        late=self.window(self.base,self.wake+120)
+        self.assertFalse(same_night(revised,self.old.identity))
+        self.assertFalse(manual_wake(revised,self.old.identity,self.tap,contained=False))
+        for candidate in (self.old,revised,late,revised,late):
+            self.assertTrue(manual_wake(candidate,self.old.identity,self.tap,contained=True))
+        self.assertTrue(manual_wake(self.window(self.base+2*3600,self.wake),self.old.identity,self.tap,contained=False))
+
+    def test_unrelated_posttap_ambiguous_and_incomplete_receipts_fail(self):
+        bad=(self.window(self.base,self.tap+600),self.window(self.base,self.wake-60),
+             self.window(self.base+19*3600,self.base+25*3600),self.window(self.base-19*3600,self.wake),
+             self.window(self.base,self.wake,True))
+        for candidate in bad:
+            self.assertFalse(manual_wake(candidate,self.old.identity,self.tap,contained=True),candidate)
+        revised=self.window(self.base,self.wake)
+        for tap in (None,0,self.wake-1):
+            self.assertFalse(manual_wake(revised,self.old.identity,tap,contained=True))
+        self.assertFalse(manual_wake(revised,'invalid',self.tap,contained=True))
+        # Legacy overlapping contraction remains supported; no new broad
+        # identity or extension without a real tap.
+        self.assertTrue(manual_wake(self.window(self.base+3*3600+60,self.wake-60),
+            self.old.identity,None,contained=True))
+
+    def test_source_paths_share_existing_wake_receipt_and_gate_action(self):
+        root=Path(__file__).resolve().parents[1]
+        session=(root/'ios/Strap/Analysis/SleepSession.swift').read_text()
+        band=(root/'ios/Strap/Band/BandLink.swift').read_text()
+        home=(root/'ios/Strap/HomeView.swift').read_text()
+        presentation=(root/'ios/Strap/HomeSleepPresentation.swift').read_text()
+        self.assertIn('SleepCorrectionStore.sourceDistance(oldStart, sourceStartUnix, toleranceS: 2 * 3600)',session)
+        self.assertIn('guard endUnix <= (confirmedAtUnix ?? previousEnd)',session)
+        self.assertIn('previousStart >= startUnix, previousStart >= sourceStartUnix',session)
+        self.assertIn('previousEnd <= endUnix',session)
+        self.assertIn('previousEnd - previousStart >= SleepDetect.minSleepS',session)
+        self.assertIn('session.matchesManualWake(sessionID: manuallyEndedSleepID, confirmedAtUnix: manuallyEndedAt)',band)
+        self.assertIn('session.matchesManualWake(sessionID: wakeID, confirmedAtUnix: wakeTap)',band)
+        self.assertIn('SavedBandMetrics.restoringManualWake(in: saved, defaults: .standard)',band)
+        self.assertIn('SavedBandMetrics.restoringManualWake(in: updated, defaults: .standard)',band)
+        self.assertEqual(home.count('HomeSleepPresentation.shouldOfferEndSleep('),2)
+        self.assertNotIn('endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ?',home)
+        self.assertIn('guard let session, !session.isEdited else { return false }\n        return wakePending',presentation)
+
+
+if __name__=='__main__':
+    unittest.main()

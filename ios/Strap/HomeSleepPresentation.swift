@@ -17,6 +17,13 @@ enum HomeSleepPresentation: Equatable {
         return .none
     }
 
+    /// Onset may still need evidence after a user has confirmed wake. In
+    /// that state the pending notice remains, but End Sleep is not an action.
+    static func shouldOfferEndSleep(session: SleepSession?, wakePending: Bool) -> Bool {
+        guard let session, !session.isEdited else { return false }
+        return wakePending
+    }
+
     static func belongsToDay(endUnix: Int, selectedDay: Date,
                              calendar: Calendar = .current) -> Bool {
         guard endUnix > 0 else { return false }
