@@ -244,7 +244,11 @@ struct LiveMeasurementShadowWindow: Equatable {
     private(set) var stats = Stats()
     private var bySourcePackets: [String: [String: PacketEntry]] = [:]
     private var highestMeasurementBySource: [String: Double] = [:]
-    private var receiptBucketKeysBySource: [String: (second: Int, keys: Set<String>)] = [:]
+    private struct ReceiptBucket: Equatable {
+        let second: Int
+        let keys: Set<String>
+    }
+    private var receiptBucketKeysBySource: [String: ReceiptBucket] = [:]
 
     mutating func resetForReconnectOrDeviceSwitch(deviceToken: String?, generation: UInt64?) {
         boundDeviceToken = deviceToken
@@ -396,12 +400,12 @@ struct LiveMeasurementShadowWindow: Equatable {
         if let prevBucket = receiptBucketKeysBySource[row.source], prevBucket.second == rxSecond {
             var keys = prevBucket.keys
             let inserted = keys.insert(packetKey).inserted
-            receiptBucketKeysBySource[row.source] = (rxSecond, keys)
+            receiptBucketKeysBySource[row.source] = ReceiptBucket(second: rxSecond, keys: keys)
             if inserted && keys.count > 1 {
                 stats.sameReceiptSecondDistinctCount += 1
             }
         } else {
-            receiptBucketKeysBySource[row.source] = (rxSecond, [packetKey])
+            receiptBucketKeysBySource[row.source] = ReceiptBucket(second: rxSecond, keys: [packetKey])
         }
 
         stats.acceptedPackets += 1
