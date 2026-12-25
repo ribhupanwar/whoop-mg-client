@@ -31,11 +31,31 @@ enum HomeSleepPresentation: Equatable {
     /// Only an overlapping current, eligible session can be acknowledged by
     /// that explicit wake action; never choose an unrelated cached night.
     static func quickWakeTarget(_ resolution: LiveSleepResolution, session: SleepSession?,
-                                eligible: Bool, isPreview: Bool) -> String? {
-        guard !isPreview, eligible, resolution.verdict != .tooShort, let session,
+                                eligible: Bool, isPreview: Bool, calendar: Calendar = .current) -> String? {
+        guard !isPreview, eligible, resolution.verdict == .ok, let session, !session.isEdited,
               resolution.startUnix > 0, resolution.wakeUnix > resolution.startUnix,
-              session.startUnix < resolution.wakeUnix, session.endUnix > resolution.startUnix,
-              session.endUnix > session.startUnix, session.endUnix - 1 <= resolution.wakeUnix else { return nil }
+              session.startUnix > 0, session.startUnix < resolution.wakeUnix,
+              session.endUnix > resolution.startUnix, session.endUnix > session.startUnix,
+              session.endUnix - 1 <= resolution.wakeUnix else { return nil }
+
+        // The marker identifies an intent interval, not a sensor observation.
+        // Require a meaningful overlap of both intervals before implicitly
+        // choosing a measured session. Touching an old cached night is not
+        // evidence of identity; ambiguous cases retain the explicit End action.
+        let overlap = min(session.endUnix, resolution.wakeUnix) - max(session.startUnix, resolution.startUnix)
+        let intended = resolution.wakeUnix - resolution.startUnix
+        let observed = session.endUnix - session.startUnix
+        guard overlap >= SleepDetect.minSleepS,
+              overlap >= intended / 2 + intended % 2,
+              overlap >= observed / 2 + observed % 2 else { return nil }
+
+        // Use the explicit wake's current local-day context. A session's
+        // exclusive end at the exact midnight tap still has its last sample
+        // on the previous day, so preserve that precise boundary case only.
+        let wakeDay = Date(timeIntervalSince1970: Double(resolution.wakeUnix))
+        guard JournalStore.dayKey(for: wakeDay, calendar: calendar) == resolution.dayKey,
+              belongsToDay(endUnix: session.endUnix, selectedDay: wakeDay, calendar: calendar)
+                || session.endUnix == resolution.wakeUnix else { return nil }
         return session.lifecycleID
     }
 

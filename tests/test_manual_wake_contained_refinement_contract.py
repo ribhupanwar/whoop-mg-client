@@ -36,6 +36,26 @@ def same_night(window, identity):
     return overlap>0 and overlap>=min(1800,min(old_end-old_start,window.end-window.start)//2)
 
 
+def quick_target(window, mark_start, mark_wake, *, eligible=True, preview=False,
+                 verdict='ok', strict):
+    if preview or not eligible or verdict=='short' or window is None:
+        return None
+    if not (mark_start>0 and mark_wake>mark_start and window.start<mark_wake
+            and window.end>mark_start and window.end>window.start and window.end-1<=mark_wake):
+        return None
+    if strict:
+        if verdict!='ok' or window.edited or window.start<=0:
+            return None
+        overlap=min(window.end,mark_wake)-max(window.start,mark_start)
+        intended=mark_wake-mark_start
+        observed=window.end-window.start
+        if overlap<max(3600,(intended+1)//2,(observed+1)//2):
+            return None
+        if (window.end-1)//86400 != mark_wake//86400 and window.end!=mark_wake:
+            return None
+    return window.identity
+
+
 def manual_wake(window, identity, tap, *, contained):
     if window.edited or not identity or window.end<=window.start:
         return False
@@ -98,17 +118,38 @@ class ManualWakeContract(unittest.TestCase):
         self.assertFalse(manual_wake(resumed,self.old.identity,self.tap,contained=True))
         mark_start=self.base; mark_wake=self.tap
         def target(window, eligible=True, preview=False, short=False):
-            if preview or not eligible or short or window is None:
-                return None
-            if window.start<mark_wake and window.end>mark_start and window.end-1<=mark_wake:
-                return window.identity
-            return None
+            return quick_target(window, mark_start, mark_wake,
+                                eligible=eligible, preview=preview,
+                                verdict='short' if short else 'ok', strict=True)
         self.assertEqual(target(self.old), self.old.identity)
         self.assertIsNone(target(self.old,eligible=False))
         self.assertIsNone(target(self.old,preview=True))
         self.assertIsNone(target(self.old,short=True))
         self.assertIsNone(target(resumed))
         self.assertIsNone(target(self.window(self.base-7*3600,self.base)))
+
+    def test_quick_wake_reviewer_edge_source_derived_model(self):
+        start=1_798_156_800  # arbitrary synthetic UTC date
+        morning=start+7*3600
+        old=Window(start,morning,start)
+        for mark_from,mark_to,verdict in (
+                (morning-1,morning+3600,'ok'),
+                (morning-1,morning+24*3600,'long'),
+                (start,start+24*3600,'long'),
+                (morning-3600,morning+7*3600,'ok')):
+            # Direct translation of old Swift gate demonstrates the false
+            # selection; this is not execution of Swift or a device trace.
+            self.assertEqual(quick_target(old,mark_from,mark_to,verdict=verdict,strict=False),old.identity)
+            self.assertIsNone(quick_target(old,mark_from,mark_to,verdict=verdict,strict=True))
+        original=Window(start+3*3600,morning,start+3*3600)
+        self.assertEqual(quick_target(original,start,morning+300,strict=True),original.identity)
+        midnight=(start//86400+1)*86400
+        previous=Window(midnight-6*3600,midnight-1800,midnight-6*3600)
+        self.assertIsNone(quick_target(previous,midnight-6*3600,midnight+3600,strict=True))
+        exact=Window(midnight-7*3600,midnight,midnight-7*3600)
+        self.assertEqual(quick_target(exact,exact.start,midnight,strict=True),exact.identity)
+        next_night=Window(midnight,midnight+7*3600,midnight)
+        self.assertEqual(quick_target(next_night,midnight,next_night.end+300,strict=True),next_night.identity)
 
     def test_source_paths_share_existing_wake_receipt_and_gate_action(self):
         root=Path(__file__).resolve().parents[1]
