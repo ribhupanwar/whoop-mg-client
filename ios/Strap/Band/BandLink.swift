@@ -1848,12 +1848,36 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    // Preserve the distinction between a completed read, clean persistence
+    // with no verified empty-drain frontier, and a terminal failure.
+    enum HistoryArchiveMergeOutcome: Equatable {
+        case hydrated
+        case persistedOnly(verifiedEmptyDrainFrontierUnix: Int?)
+        case failed
+
+        var didHydrate: Bool { self == .hydrated }
+        var durablyClean: Bool { self != .failed }
+        var verifiedEmptyDrainFrontierUnix: Int? {
+            if case .persistedOnly(let frontier) = self { return frontier }
+            return nil
+        }
+    }
+
+    private func continueAfterHydratedArchive(_ outcome: HistoryArchiveMergeOutcome, _ continuation: () -> Void) {
+        guard outcome.didHydrate else {
+            historyNeedsHydration = true
+            metricsRefreshPending = true
+            return
+        }
+        continuation()
+    }
+
     /// Serial disk work never blocks BLE callbacks or SwiftUI. The writer owns
     /// the latest archive so recovery and a live drain cannot overwrite each other.
     private func mergeHistoricalArchive(
         _ incoming: [V18Sample], retriesRemaining: Int = 2, historyGeneration: Int? = nil,
         persistOnly: Bool = false, emptyDrainDeviceID: String? = nil,
-        completion: @escaping (Int?) -> Void
+        completion: @escaping (HistoryArchiveMergeOutcome) -> Void
     ) {
         pendingArchiveWrites += 1
         isSavingHistory = true
@@ -1871,7 +1895,7 @@ final class BandLink: NSObject, ObservableObject {
         func retry(_ owner: BandLink, delayed: Bool) {
             let enqueue = { [weak owner] in
                 guard let owner else {
-                    completion(nil)
+                    completion(.failed)
                     return
                 }
                 // Keep the slot reserved until its replacement is enqueued.
@@ -1909,7 +1933,7 @@ final class BandLink: NSObject, ObservableObject {
                 emptyDrainDeviceID: emptyDrainDeviceID
             ) { [weak self] result in
                 guard let self else {
-                    completion(nil)
+                    completion(.failed)
                     return
                 }
                 defer { self.resumePendingForegroundHistory() }
@@ -1929,8 +1953,10 @@ final class BandLink: NSObject, ObservableObject {
                     }
                     if retryFailedRevisionHandoff(self) { return }
                     releaseWriterSlot(self)
-                    completion(self.revisionPersistenceFailed ? nil : progress.verifiedEmptyDrainFrontierUnix)
-                    if self.historyForegroundActive {
+                    let outcome: HistoryArchiveMergeOutcome = self.revisionPersistenceFailed
+                        ? .failed : .persistedOnly(verifiedEmptyDrainFrontierUnix: progress.verifiedEmptyDrainFrontierUnix)
+                    completion(outcome)
+                    if outcome.durablyClean, self.historyForegroundActive {
                         if progress.newestInserted != nil || progress.changed > 0 {
                             self.scheduleMorningMetrics(reason: "checkpoint_persisted")
                         }
@@ -1944,7 +1970,7 @@ final class BandLink: NSObject, ObservableObject {
                         retry(self, delayed: true)
                     } else {
                         releaseWriterSlot(self)
-                        completion(nil)
+                        completion(.failed)
                     }
                 }
             }
@@ -1965,7 +1991,7 @@ final class BandLink: NSObject, ObservableObject {
             windowSeconds: hydrationWindow, incremental: true
         ) { [weak self] result in
             guard let self else {
-                completion(nil)
+                completion(.failed)
                 return
             }
             defer { self.resumePendingForegroundHistory() }
@@ -2018,8 +2044,10 @@ final class BandLink: NSObject, ObservableObject {
                 self.scheduleMorningMetrics(reason: "archive_hydrated")
                 if retryFailedRevisionHandoff(self) { return }
                 releaseWriterSlot(self)
-                completion(nil)
-                if !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
+                let outcome: HistoryArchiveMergeOutcome = self.revisionPersistenceFailed ? .failed : .hydrated
+                if !outcome.didHydrate { self.historyNeedsHydration = true; self.metricsRefreshPending = true }
+                completion(outcome)
+                if outcome.didHydrate && !self.isSavingHistory && self.metricsRefreshPending && self.historyForegroundActive {
                     self.recalculateRetainedMetrics()
                 }
             case .failure(let error):
@@ -2032,7 +2060,7 @@ final class BandLink: NSObject, ObservableObject {
                     retry(self, delayed: true)
                 } else {
                     releaseWriterSlot(self)
-                    completion(nil)
+                    completion(.failed)
                 }
             }
         }
@@ -2640,6 +2668,7 @@ final class BandLink: NSObject, ObservableObject {
             var recoveredV18 = false
             var recoveredRevisions = false
             var scheduledFollowUp = false
+            var recoveryFailed = false
             switch result {
             case .success(let audit):
                 recoveredV18 = audit.recoveredSamples > 0
@@ -2650,7 +2679,8 @@ final class BandLink: NSObject, ObservableObject {
                 if recoveredRevisions {
                     self.revisionHydratedDeviceID = nil
                 }
-                let needsMoreRecent = !audit.completed || audit.failedTransactions > 0
+                recoveryFailed = audit.failedTransactions > 0
+                let needsMoreRecent = !audit.completed || recoveryFailed
                 self.historyRecoveryPending = self.historyRecoveryPending || needsMoreRecent
                 if !needsMoreRecent {
                     self.consecutiveForegroundRecoverySlices = 0
@@ -2671,14 +2701,21 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
             case .failure(let error):
+                recoveryFailed = !(error is CancellationError && cancellation.isCancelled)
                 self.historySyncError = "Saved capture replay paused: " + error.localizedDescription
-                // Retry at the next foreground entry, not in a tight loop.
                 self.historyRecoveryPending = true
-                self.consecutiveForegroundRecoverySlices = 0
+                if recoveryFailed { self.consecutiveForegroundRecoverySlices = 0 }
+            }
+            guard !recoveryFailed else {
+                // Keep the failed replay pending for a later independent trigger.
+                self.metricsRefreshPending = true
+                return
             }
             guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
             if self.historyRecoveryPending, cancellation.isCancelled {
-                self.recoverSavedCaptures()
+                if self.consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
+                    self.recoverSavedCaptures()
+                } else { self.metricsRefreshPending = true }
                 return
             }
             if recoveredRevisions {
@@ -2687,9 +2724,12 @@ final class BandLink: NSObject, ObservableObject {
             if !scheduledFollowUp {
                 if self.historyNeedsHydration || recoveredV18 {
                     self.historyNeedsHydration = false
-                    self.mergeHistoricalArchive([]) { [weak self] _ in
-                        self?.recalculateRetainedMetrics()
-                        self?.scheduleHistoricalBackfillIfIdle()
+                    self.mergeHistoricalArchive([]) { [weak self] outcome in
+                        guard let self else { return }
+                        self.continueAfterHydratedArchive(outcome) {
+                            self.recalculateRetainedMetrics()
+                            self.scheduleHistoricalBackfillIfIdle()
+                        }
                     }
                 } else {
                     if self.metricsRefreshPending || (self.summary == nil && !self.retainedHistoricalSamples.isEmpty) {
@@ -2912,7 +2952,10 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             historyNeedsHydration = false
-            mergeHistoricalArchive([]) { [weak self] _ in self?.recalculateRetainedMetrics() }
+            mergeHistoricalArchive([]) { [weak self] outcome in
+                guard let self else { return }
+                self.continueAfterHydratedArchive(outcome) { self.recalculateRetainedMetrics() }
+            }
             return
         }
         guard drainStartedAt == nil, !isSavingHistory else {
@@ -3426,13 +3469,15 @@ final class BandLink: NSObject, ObservableObject {
                             self.fullRecalcRetryAttempts += 1
                             self.historyNeedsHydration = false
                             self.metricsRefreshPending = false
-                            self.mergeHistoricalArchive([]) { [weak self] _ in
+                            self.mergeHistoricalArchive([]) { [weak self] outcome in
                                 guard let self else { return }
-                                self.nextFullRecalcIsInternalRetry = true
-                                self.recalculateRetainedMetrics()
-                                if self.nextFullRecalcIsInternalRetry {
-                                    self.nextFullRecalcIsInternalRetry = false
-                                    self.fullRecalcRetryAttempts = 0
+                                self.continueAfterHydratedArchive(outcome) {
+                                    self.nextFullRecalcIsInternalRetry = true
+                                    self.recalculateRetainedMetrics()
+                                    if self.nextFullRecalcIsInternalRetry {
+                                        self.nextFullRecalcIsInternalRetry = false
+                                        self.fullRecalcRetryAttempts = 0
+                                    }
                                 }
                             }
                         } else {
@@ -4396,8 +4441,9 @@ final class BandLink: NSObject, ObservableObject {
         if drainStartedAt != nil {
             tickDrain(forceCheckpoint: true)
         } else if hasUnsavedArchiveRecords && !isSavingHistory {
-            mergeHistoricalArchive([]) { [weak self] _ in
-                self?.recalculateRetainedMetrics()
+            mergeHistoricalArchive([]) { [weak self] outcome in
+                guard let self else { return }
+                self.continueAfterHydratedArchive(outcome) { self.recalculateRetainedMetrics() }
             }
         } else if status.isReady, isConnected,
                   HistorySyncPolicy.shouldResumeIncompleteForeground(
@@ -7701,13 +7747,14 @@ final class BandLink: NSObject, ObservableObject {
             if hasUnsavedArchiveRecords || hasPendingRevisionWork || (completed && completedRecordFrames == 0) {
                 let frontierDeviceID = completed && completedRecordFrames == 0 && rawCompletionDurable
                     ? emptyDrainDeviceID : nil
-                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID) { [weak self] durableFrontier in
+                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID) { [weak self] outcome in
                     guard let self else {
                         pendingBgCompletion?(false)
                         return
                     }
                     UserDefaults.standard.set(self.lastHistoryRecordCount, forKey: Keys.retainedHistoryCount)
-                    let persistClean = !self.hasUnsavedArchiveRecords
+                    let durableFrontier = outcome.verifiedEmptyDrainFrontierUnix
+                    let persistClean = outcome.durablyClean && !self.hasUnsavedArchiveRecords
                         && !self.historyPersistenceStalled
                         && !self.revisionPersistenceFailed
                         && self.pendingRevisionEntries.isEmpty
@@ -7785,7 +7832,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
-        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] _ in
+        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] outcome in
             guard let self else {
                 pendingBgCompletion?(false)
                 return
@@ -7802,7 +7849,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: false)
                 return
             }
-            let tailDurable = !self.hasUnsavedArchiveRecords
+            let tailDurable = outcome.durablyClean && !self.hasUnsavedArchiveRecords
                 && !self.historyPersistenceStalled
                 && !self.revisionPersistenceFailed
                 && self.pendingRevisionEntries.isEmpty
@@ -9858,6 +9905,21 @@ final class BandLink: NSObject, ObservableObject {
 
     func setBackgroundSyncCompletionForTesting(_ completion: @escaping (Bool) -> Void) {
         backgroundSyncCompletion = completion
+    }
+
+    var archiveHydrationPendingForTesting: Bool { historyNeedsHydration && metricsRefreshPending }
+
+    func probeArchiveHydrationContinuationForTesting(_ rows: [V18Sample], foreground: Bool,
+        completion: @escaping (HistoryArchiveMergeOutcome, Bool) -> Void) {
+        if foreground { _ = foregroundHistoryIntent.activate(at: Date()) }
+        else { foregroundHistoryIntent.deactivate() }
+        historyRecoveryPending = false
+        mergeHistoricalArchive(rows, retriesRemaining: 0) { [weak self] outcome in
+            guard let self else { completion(.failed, false); return }
+            var continued = false
+            self.continueAfterHydratedArchive(outcome) { continued = true }
+            completion(outcome, continued)
+        }
     }
 
     func retryArchivePersistenceForTesting(completion: @escaping () -> Void) {
