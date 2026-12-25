@@ -280,16 +280,17 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         )
         XCTAssertTrue(HealthKitBridge.sleepSamples(for: unconfirmed, sleepType: sleepType).isEmpty)
 
-        // Boundary refinements +/- 30m keep the exact same logical export identity.
+        // Boundary refinements preserving sourceStartUnix keep the exact same logical export identity.
         let refinedOvernight = SleepSession(
             version: SleepSession.algorithmVersion,
-            sourceStartUnix: nightStart - 900,
+            sourceStartUnix: nightStart,
             startUnix: nightStart - 900,
             endUnix: nightStart + 8 * 3600 + 1800,
             staging: overnight.staging,
             heartRate: [],
             movementBouts: 0,
             isEdited: true,
+            sourceEndUnix: nightStart + 8 * 3600,
             bandSleepConfirmed: true,
             timezoneIdentifier: "UTC"
         )
@@ -299,13 +300,14 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         )
         let refinedNap = SleepSession(
             version: SleepSession.algorithmVersion,
-            sourceStartUnix: napStart + 600,
+            sourceStartUnix: napStart,
             startUnix: napStart + 600,
             endUnix: napStart + 4500,
             staging: nap.staging,
             heartRate: [],
             movementBouts: 0,
             isEdited: false,
+            sourceEndUnix: napStart + 3600,
             bandSleepConfirmed: true,
             timezoneIdentifier: "UTC"
         )
@@ -443,6 +445,7 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         var activeBackendOps = 0
         var maxConcurrentOps = 0
         var allowSave = true
+        var persistSuccessfulSave = true
 
         // Include BOTH a superseded pre-refinement overnight record and an unrelated nap record.
         let legacyOvernight = HealthKitBridge.ExportSampleRecord(
@@ -460,6 +463,8 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
             categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue
         )
 
+        var storedRecords = [legacyOvernight, unrelatedNap]
+        let originalRecordIDs = Set(storedRecords.map(\.recordID))
         let bridge = HealthKitBridge()
         bridge.configureExportBackendForTesting(.init(
             isHealthDataAvailable: { true },
@@ -470,15 +475,21 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
                 maxConcurrentOps = max(maxConcurrentOps, activeBackendOps)
                 try? await Task.sleep(nanoseconds: 25_000_000)
                 activeBackendOps -= 1
-                return [legacyOvernight, unrelatedNap]
+                return storedRecords
             },
             saveSamples: { samples in
                 events.append("save:\(samples.count)")
-                return allowSave
+                guard allowSave else { return false }
+                if persistSuccessfulSave {
+                    storedRecords.append(contentsOf: samples.map { HealthKitBridge.ExportSampleRecord(sample: $0) })
+                }
+                return true
             },
             deleteRecords: { records in
                 let deletedIDs = records.compactMap(\.externalUUID).joined(separator: ",")
                 events.append("delete:\(deletedIDs)")
+                let deletedRecordIDs = Set(records.map(\.recordID))
+                storedRecords.removeAll { deletedRecordIDs.contains($0.recordID) }
                 return true
             }
         ))
@@ -487,10 +498,23 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         allowSave = false
         await bridge.exportNightlyMetrics(days: [], sessions: [overnight])
         XCTAssertTrue(events.allSatisfy { !$0.hasPrefix("delete:") })
+        XCTAssertEqual(Set(storedRecords.map(\.recordID)), originalRecordIDs)
 
-        // 2. Concurrent overlapping calls serialize and delete ONLY superseded overnight (never nap).
+        // 2. A successful callback is not durable read-back evidence.
+        // A stale query must not authorize retirement of the old samples.
         events.removeAll()
         allowSave = true
+        persistSuccessfulSave = false
+        await bridge.exportNightlyMetrics(days: [], sessions: [overnight])
+        XCTAssertEqual(events, ["save:2"])
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .blocked)
+        XCTAssertEqual(bridge.lastNightlyExportReport?.saveFailures, 1)
+        XCTAssertEqual(Set(storedRecords.map(\.recordID)), originalRecordIDs)
+
+        // 3. Concurrent overlapping calls serialize and delete ONLY superseded overnight (never nap),
+        // after the replacement is actually visible to the query backend.
+        events.removeAll()
+        persistSuccessfulSave = true
         async let pass1: Void = bridge.exportNightlyMetrics(days: [], sessions: [overnight])
         async let pass2: Void = bridge.exportNightlyMetrics(days: [], sessions: [overnight])
         _ = await (pass1, pass2)
@@ -499,5 +523,13 @@ final class OpenStrapProductFeaturesTests: XCTestCase {
         XCTAssertEqual(events.first, "save:2")
         XCTAssertEqual(events.dropFirst().first, "delete:strap-sleep-overnight-legacy-mutable-id")
         XCTAssertFalse(events.joined(separator: "|").contains("strap-sleep-nap-other"))
+        XCTAssertEqual(events, ["save:2", "delete:strap-sleep-overnight-legacy-mutable-id"],
+                       "A replay must not save duplicates or retire legacy evidence twice")
+        XCTAssertFalse(storedRecords.contains { $0.recordID == legacyOvernight.recordID })
+        XCTAssertTrue(storedRecords.contains { $0.recordID == unrelatedNap.recordID })
+        let replacementID = HealthKitBridge.sleepExternalUUID(for: overnight)
+        XCTAssertEqual(storedRecords.filter { $0.externalUUID == replacementID }.count, 2)
+        XCTAssertEqual(storedRecords.count, 3)
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .succeeded)
     }
 }

@@ -468,6 +468,32 @@ final class AppStore: ObservableObject {
         if let data = try? JSONEncoder().encode(records) {
             defaults.set(data, forKey: Self.detectedLabelCorrectionsV2Key)
         }
+        if settings.healthKitEnabled, health.state.isOn {
+            let exported = activitySessionForExport(session)
+            Task { [weak self] in await self?.health.export(exported) }
+        }
+    }
+
+    func activitySessionForExport(_ session: ActivitySession) -> ActivitySession {
+        guard let corrected = userCorrectedActivityKind(for: session),
+              corrected.rawValue != session.kind else {
+            return session
+        }
+        return ActivitySession(
+            startUnix: session.startUnix,
+            endUnix: session.endUnix,
+            kind: corrected.rawValue,
+            steps: session.steps,
+            meanHR: session.meanHR,
+            walkTicks: session.walkTicks,
+            runTicks: session.runTicks,
+            maxHR: session.maxHR,
+            strain: session.strain,
+            provenanceRank: session.provenanceRank,
+            confidence: session.confidence,
+            correctionID: session.correctionID,
+            strainInputs: session.strainInputs
+        )
     }
 
     func userCorrectedActivityKind(for session: ActivitySession) -> ActivityKind? {
@@ -557,7 +583,8 @@ final class AppStore: ObservableObject {
                 guard let self, self.detectedGeneration == generation else { return }
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
                 if !eligible.isEmpty, self.settings.healthKitEnabled, self.health.state.isOn {
-                    Task { [weak self] in await self?.health.export(merged) }
+                    let exportable = merged.map { self.activitySessionForExport($0) }
+                    Task { [weak self] in await self?.health.export(exportable) }
                 }
             }
         }
@@ -594,7 +621,8 @@ final class AppStore: ObservableObject {
                 guard let self, self.detectedGeneration == generation else { return }
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
                 if self.settings.healthKitEnabled, self.health.state.isOn {
-                    Task { [weak self] in await self?.health.export(merged) }
+                    let exportable = merged.map { self.activitySessionForExport($0) }
+                    Task { [weak self] in await self?.health.export(exportable) }
                 }
                 if !self.isPreview {
                     self.queueSettledBandWorkoutsForStrava(merged)
@@ -1039,7 +1067,7 @@ final class AppStore: ObservableObject {
         await health.activate()
         guard health.state.isOn, exportBacklog else { return }
         await health.deleteDetectedWorkouts(startTimes: activities.deletedDetectedStartTimes())
-        await health.export(detectedBandActivities)
+        await health.export(detectedBandActivities.map(activitySessionForExport))
         for record in liveActivities {
             await health.export(live: record)
         }
