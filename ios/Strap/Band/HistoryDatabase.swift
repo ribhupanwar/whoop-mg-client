@@ -2670,73 +2670,104 @@ final class HistoryDatabase {
         return rows
     }
 
-    /// Incremental O(new) durable persistence of continuous automatic workouts.
-    /// Queries & deduplicates only the overlapping time window [minStart-600, maxEnd+600]
-    /// so historical workouts older than 72h are preserved without unbounded RAM growth.
+    /// Limit lookups by candidate duration, not a fixed lookback. If an
+    /// earlier session has IoU >= 1/2 with [start, end], the intersection is
+    /// at most the candidate duration d and the union is at least end -
+    /// earlierStart + 1. Therefore earlierStart >= start - d. A later
+    /// matching start cannot exceed end. The extra 60 seconds preserve
+    /// existing start-jitter tolerance, also requiring actual overlap.
+    static func continuousWorkoutCandidateStarts(start: Int, end: Int) throws -> ClosedRange<Int> {
+        guard start >= 0, end >= start, end < Int.max else {
+            throw Failure(message: "Invalid continuous workout interval")
+        }
+        let duration = end - start + 1
+        return max(0, start - max(duration, 60))...max(end, start + min(60, Int.max - start))
+    }
+
+    /// Incremental persistence of continuous automatic workouts using a
+    /// duration-bounded primary-key lookup per candidate. Replace only a
+    /// matched row, without rewriting unrelated or older workouts. Keep the
+    /// existing schema so all previously saved sessions remain readable.
     func persistContinuousWorkouts(
         source: String,
         sessions: [ContinuousActivityIntelligence.ContinuousSession]
     ) throws {
         guard !source.isEmpty, !sessions.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
-        let minWin = (sessions.map(\.startUnix).min() ?? 0) - 600
-        let maxWin = (sessions.map(\.endUnix).max() ?? 0) + 600
         try transaction {
             let existingSt = try prepare("""
-                SELECT payload FROM continuous_activity_session
+                SELECT start_unix, payload FROM continuous_activity_session
                 WHERE source = ? AND start_unix BETWEEN ? AND ?
                 ORDER BY start_unix ASC
                 """)
             defer { sqlite3_finalize(existingSt) }
-            guard sqlite3_bind_text(existingSt, 1, source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_int64(existingSt, 2, Int64(max(0, minWin))) == SQLITE_OK,
-                  sqlite3_bind_int64(existingSt, 3, Int64(maxWin)) == SQLITE_OK else { throw failure() }
-            var merged: [ContinuousActivityIntelligence.ContinuousSession] = []
-            while true {
-                let status = sqlite3_step(existingSt)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw failure() }
-                merged.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(existingSt, column: 0)))
-            }
-            for cand in sessions {
-                var replaced = false
-                for idx in merged.indices {
-                    let prev = merged[idx]
-                    let inter = max(0, min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1)
-                    let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
-                    if abs(prev.startUnix - cand.startUnix) <= 60 || (union > 0 && Double(inter) / Double(union) >= 0.5) {
-                        let rankCand = cand.provenance == .r21Primary ? 3 : (cand.provenance == .r22Tag6Fallback ? 2 : 1)
-                        let rankPrev = prev.provenance == .r21Primary ? 3 : (prev.provenance == .r22Tag6Fallback ? 2 : 1)
-                        // Allow delayed R21/R22 backfill evidence to refine prior V18-only detections
-                        if rankCand > rankPrev || (rankCand == rankPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence))) {
-                            merged[idx] = cand
-                        }
-                        replaced = true
-                        break
-                    }
-                }
-                if !replaced { merged.append(cand) }
-            }
-            let ordered = merged.sorted { $0.startUnix < $1.startUnix }
-            let maxEnd = ordered.map(\.endUnix).max() ?? 0
-            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ? AND start_unix BETWEEN ? AND ?")
+            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ? AND start_unix = ?")
             defer { sqlite3_finalize(del) }
-            guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_int64(del, 2, Int64(max(0, minWin))) == SQLITE_OK,
-                  sqlite3_bind_int64(del, 3, Int64(maxWin)) == SQLITE_OK,
-                  sqlite3_step(del) == SQLITE_DONE else { throw failure() }
-
             let ins = try prepare("INSERT OR REPLACE INTO continuous_activity_session (source, start_unix, sport, payload) VALUES (?, ?, ?, ?)")
             defer { sqlite3_finalize(ins) }
-            for row in ordered {
-                let encoded = try encoder.encode(row)
+
+            var maxEnd = 0
+            for cand in sessions {
+                let range = try Self.continuousWorkoutCandidateStarts(start: cand.startUnix, end: cand.endUnix)
+                sqlite3_reset(existingSt); sqlite3_clear_bindings(existingSt)
+                guard sqlite3_bind_text(existingSt, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(existingSt, 2, Int64(range.lowerBound)) == SQLITE_OK,
+                      sqlite3_bind_int64(existingSt, 3, Int64(range.upperBound)) == SQLITE_OK else { throw failure() }
+                var match: ContinuousActivityIntelligence.ContinuousSession?
+                while true {
+                    let status = sqlite3_step(existingSt)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let keyStart = sqlite3_column_int64(existingSt, 0)
+                    let prev = try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(existingSt, column: 1))
+                    guard Int64(prev.startUnix) == keyStart else {
+                        throw Failure(message: "Continuous workout key does not match payload")
+                    }
+                    _ = try Self.continuousWorkoutCandidateStarts(start: prev.startUnix, end: prev.endUnix)
+                    let inter = min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1
+                    let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
+                    // Exact ceil(union/2) avoids floating-point boundary
+                    // rounding and multiplication overflow for unusual timestamps.
+                    if inter > 0 && (abs(prev.startUnix - cand.startUnix) <= 60 || inter >= union / 2 + union % 2) {
+                        // Never displace a different overlapping session if the
+                        // exact durable key exists. Otherwise retain the existing
+                        // oldest-first deterministic matching rule. Ambiguous old
+                        // duplicates are not silently scrubbed.
+                        if match == nil || prev.startUnix == cand.startUnix {
+                            match = prev
+                        }
+                    }
+                }
+                guard sqlite3_reset(existingSt) == SQLITE_OK else { throw failure() }
+                if let prev = match {
+                    let rankCand = cand.provenance == .r21Primary ? 3 : (cand.provenance == .r22Tag6Fallback ? 2 : 1)
+                    let rankPrev = prev.provenance == .r21Primary ? 3 : (prev.provenance == .r22Tag6Fallback ? 2 : 1)
+                    // Retain the existing evidence preference for delayed backfill.
+                    guard rankCand > rankPrev || (rankCand == rankPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence))) else {
+                        maxEnd = max(maxEnd, prev.endUnix)
+                        continue
+                    }
+                    if prev == cand {
+                        maxEnd = max(maxEnd, prev.endUnix)
+                        continue
+                    }
+                    if prev.startUnix != cand.startUnix {
+                        sqlite3_reset(del); sqlite3_clear_bindings(del)
+                        guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                              sqlite3_bind_int64(del, 2, Int64(prev.startUnix)) == SQLITE_OK,
+                              sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+                    }
+                }
+
+                let encoded = try encoder.encode(cand)
                 sqlite3_reset(ins); sqlite3_clear_bindings(ins)
                 guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_int64(ins, 2, Int64(row.startUnix)) == SQLITE_OK,
-                      sqlite3_bind_text(ins, 3, row.sport.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
+                      sqlite3_bind_int64(ins, 2, Int64(cand.startUnix)) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 3, cand.sport.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
                 let bStat = encoded.withUnsafeBytes {
                     sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient)
                 }
                 guard bStat == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+                maxEnd = max(maxEnd, cand.endUnix)
             }
             try setMetadata("continuous_activity_backfill_v1:" + source, value: String(maxEnd))
         }
