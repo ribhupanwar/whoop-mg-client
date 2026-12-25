@@ -136,7 +136,8 @@ straight to that band and ignore the other one.
 ```sh
 pip install -r requirements.txt
 python probe.py --seconds 20            # scan, bond, log notifications
-python session.py --seconds 60          # drain stored history
+python session.py --realtime --seconds 60  # legacy live capture (history drain disabled)
+python windows_bridge.py --hr-seconds 0 --imu-seconds 0 --history-peek-seconds 15  # non-trimming peek
 python decode.py capture.jsonl --csv samples.csv
 python report.py capture.jsonl --age 30 --sex male --rhr 55 --out dashboard.html
 ```
