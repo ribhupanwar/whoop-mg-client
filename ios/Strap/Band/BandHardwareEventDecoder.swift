@@ -16,6 +16,9 @@ struct BandHardwareEventPacket: Equatable {
     let timestamp: UInt32?
     let subsecQ15: UInt16?
     let payload: [UInt8]
+    // The live decoder accepts transport tails; ordering evidence requires an exact frame.
+    let sequenceRaw: UInt8?
+    let hasExactFramedEnvelope: Bool
     let declaredBodyLength: Int?
     let envelopeComplete: Bool
     let isValidLiveMutation: Bool
@@ -33,6 +36,8 @@ struct BandHardwareEventPacket: Equatable {
         timestamp: UInt32?,
         subsecQ15: UInt16? = nil,
         payload: [UInt8],
+        sequenceRaw: UInt8? = nil,
+        hasExactFramedEnvelope: Bool = false,
         declaredBodyLength: Int? = nil,
         envelopeComplete: Bool = true,
         isValidLiveMutation: Bool? = nil
@@ -43,6 +48,8 @@ struct BandHardwareEventPacket: Equatable {
         self.timestamp = timestamp
         self.subsecQ15 = subsecQ15
         self.payload = payload
+        self.sequenceRaw = sequenceRaw
+        self.hasExactFramedEnvelope = hasExactFramedEnvelope
         self.declaredBodyLength = declaredBodyLength
         self.envelopeComplete = envelopeComplete
         self.isValidLiveMutation = isValidLiveMutation ?? (envelopeComplete && event != nil)
@@ -108,6 +115,8 @@ struct BandHardwareEventPacket: Equatable {
                 timestamp: ts,
                 subsecQ15: subsec,
                 payload: payload,
+                sequenceRaw: inner[1],
+                hasExactFramedEnvelope: declaredLen.map { inner.count == 12 + $0 } ?? false,
                 declaredBodyLength: declaredLen,
                 envelopeComplete: complete,
                 isValidLiveMutation: validEnums
@@ -171,7 +180,7 @@ struct BandHardwareEventPacket: Equatable {
             return .chargerStatusReport(charging: payload[2] != 0, chargerStatus: payload[3])
         case 112 where payload.count == 20 && payload[0] == 1:
             return .rebootReason(preRebootReason: u16(12))
-        case 117 where payload.count == 4 && payload[0] == 1:
+        case 117 where envelopeComplete && payload.count == 4 && payload[0] == 1 && payload[1] <= 3:
             return .chargerStatusChanged(chargerStatus: payload[1], charging: payload[1] != 0)
         case 120 where payload.count == 32 && payload[0] == 1:
             let sec = u16(4)
@@ -202,6 +211,72 @@ struct BandHardwareEventPacket: Equatable {
             return nil
         }
     }
+}
+
+/// Narrow gate for timestamped 09/0A contradictions, not a wear detector.
+struct ExplicitOffEventFence {
+    struct Scope: Equatable {
+        let peer: UUID
+        let generation: UInt64
+        let clockRevision: Int
+    }
+    private(set) var epoch: UInt64 = 0
+    private var offRevision: UInt64 = 0
+    var currentOffRevision: UInt64? { off == nil ? nil : offRevision }
+    private var anchor: (scope: Scope, unix: UInt32, uptime: TimeInterval, requestedAfterOff: UInt64?)?
+    private var off: (scope: Scope?, tick: UInt64?, uptime: TimeInterval)?
+
+    // Called only by the correlated HELLO / GET_CLOCK completion for this peer.
+    mutating func noteClock(scope: Scope?, unix: UInt32, uptime: TimeInterval, plausible: Bool, requestedAfterOff: UInt64? = nil) {
+        guard let scope, plausible && unix != 0 else { invalidateClock(uptime: uptime); return }
+        if let old = anchor, old.scope != scope || unix < old.unix { epoch &+= 1 }
+        if let prior = off, let tick = prior.tick, scope == prior.scope, UInt64(unix) < tick / 32768 {
+            epoch &+= 1
+            // A correlated clock read has positively demonstrated an era change.
+            off = (nil, nil, prior.uptime)
+        }
+        anchor = (scope, unix, uptime, requestedAfterOff)
+    }
+
+    func tick(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) -> UInt64? {
+        guard let scope, let anchor, anchor.scope == scope, uptime.isFinite, uptime >= anchor.uptime,
+              packet.hasExactFramedEnvelope, let ts = packet.timestamp, ts != 0,
+              let sub = packet.subsecQ15, sub < 32768 else { return nil }
+        // A correlated device-clock anchor can have a small offset from the phone.
+        let deviceNow = Double(anchor.unix) + (uptime - anchor.uptime)
+        guard Double(ts) + Double(sub) / 32768 <= deviceNow else { return nil }
+        return UInt64(ts) * 32768 + UInt64(sub)
+    }
+
+    mutating func observeClockMarker(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) {
+        guard packet.event == .rtcLost || packet.event == .setRTC || packet.event == .boot,
+              let t = tick(packet, scope: scope, uptime: uptime), let anchor,
+              t / 32768 >= UInt64(anchor.unix) else { return }
+        invalidateClock(uptime: uptime)
+    }
+
+    mutating func recordOff(scope: Scope?, tick: UInt64?, uptime: TimeInterval) {
+        offRevision &+= 1
+        off = (scope, tick, uptime)
+    }
+
+    func allowsOn(scope: Scope?, tick: UInt64?) -> Bool {
+        guard let off else { return true }  // No explicit event OFF to contradict.
+        guard let scope, let tick, let anchor, anchor.scope == scope else { return false }
+        if scope == off.scope, let prior = off.tick { return tick > prior }
+        // No usable OFF tick or a changed clock era. Only evidence generated
+        // strictly after a fresh, post-OFF clock exchange can resolve the order.
+        return anchor.requestedAfterOff == offRevision && anchor.uptime >= off.uptime
+            && tick / 32768 > UInt64(anchor.unix)
+    }
+
+    mutating func invalidateClock(uptime: TimeInterval) {
+        epoch &+= 1
+        anchor = nil
+        if off != nil { recordOff(scope: nil, tick: nil, uptime: uptime) }  // Invalidation cannot clear OFF.
+    }
+
+    mutating func clearOff() { off = nil }
 }
 
 /// Diagnostic-only structured details for verified Gen5/MG `0x30` hardware events.

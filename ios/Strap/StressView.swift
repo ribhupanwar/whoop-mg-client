@@ -113,7 +113,7 @@ struct StressMonitorPresentation {
         } else if metricsPending {
             publicationStatus = .metricsPending
             missingState = "METRICS PENDING"
-        } else if let v2, !v2.diagnostics.baselineAdmission && (v2.diagnostics.totalMinutes > 0 || v2.diagnostics.eligibleCalibrationDays < 3) {
+        } else if let v2, !v2.diagnostics.baselineAdmission && (v2.diagnostics.totalMinutes > 0 || v2.diagnostics.eligibleCalibrationDays < StressEngineV2.minCalibrationDays) {
             publicationStatus = .calibrating
             missingState = "CALIBRATING"
         } else if v2 != nil || !persistedMinutes.isEmpty || verifiedLiveCoverageSeconds > 0 || generalLiveCoverageSeconds > 0 {

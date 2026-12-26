@@ -61,7 +61,7 @@ enum BandCommand: UInt8 {
     case rebootStrap = 0x1D            // 29: Verified warm MCU reboot
     case powerCycleStrap = 0x20        // 32: Quarantined cold power cycle
     case getDataRange = 0x22
-    case getAlarmTime = 0x43 // Verified GET_ALARM_TIME readback
+    case getAlarmTime = 0x43
     case startRawData = 0x51           // 81: volatile raw-producer enable (must precede 0x6A [1,1] on WHOOP 5/MG)
     case stopRawData = 0x52            // 82: volatile raw-producer disable (paired with 0x6A [1,0])
     case setIMUStream = 0x6A           // 106: TOGGLE_IMU_MODE (Gen5 selector: [0x01, 0x01/0x00])
