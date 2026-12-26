@@ -11609,6 +11609,10 @@ extension BandLink: CBCentralManagerDelegate {
         if let current = self.peripheral,
            current.state == .connecting || current.state == .connected { return }
 
+        // A queued discovery can arrive after a fast failure, even after
+        // stopScan. Respect the same retry floor before changing link state.
+        if deferReconnectUntilEligible() { return }
+
         central.stopScan()
         scanTimeout?.cancel()
         scanTimeout = nil
