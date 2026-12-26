@@ -125,6 +125,42 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         XCTAssertEqual(admission(nil,nil,saved:false), .current)
     }
 
+    func testLateExtendedHydrationRequiresReadmissionAfterMemoryPressure() {
+        let steady = 72 * 3600
+        let extended = 14 * 24 * 3600
+        XCTAssertTrue(HistoryArchiveMergePolicy.mayInstallHydratedWindow(
+            requestedSeconds: extended, steadyWindowSeconds: steady, extendedHydrationWithheld: false))
+        XCTAssertFalse(HistoryArchiveMergePolicy.mayInstallHydratedWindow(
+            requestedSeconds: extended, steadyWindowSeconds: steady, extendedHydrationWithheld: true))
+        XCTAssertTrue(HistoryArchiveMergePolicy.mayInstallHydratedWindow(
+            requestedSeconds: steady, steadyWindowSeconds: steady, extendedHydrationWithheld: true))
+    }
+
+    func testPressureBetweenExtendedHydrationEnqueueAndCallbackRetainsRawRowsButDefersPublication() throws {
+        let captures = directory.appendingPathComponent("pressure-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures,
+                            archiveURL: directory.appendingPathComponent("pressure.json"))
+        band.prepareExtendedHistoryHydrationForTesting()
+        let base = 1_800_000_000
+        let rows = [fixture(base), fixture(base + 4 * 86_400)]
+        let done = expectation(description: "Late extended hydration is clean persistence, not accepted analysis")
+        band.probeArchiveHydrationContinuationForTesting(rows, foreground: true) { outcome, continued in
+            XCTAssertEqual(outcome, .persistedOnly(verifiedEmptyDrainFrontierUnix: nil))
+            XCTAssertTrue(outcome.durablyClean)
+            XCTAssertFalse(continued)
+            XCTAssertEqual(band.retainedHistoryCountForTesting, 0)
+            XCTAssertTrue(band.archiveHydrationPendingForTesting)
+            done.fulfill()
+        }
+        // Archive work is asynchronous; this synchronous pressure handler
+        // necessarily runs before its main-queue result can be delivered.
+        band.simulateHistoryMemoryPressureForTesting()
+        wait(for: [done], timeout: 10)
+        let db = try HistoryDatabase(url: band.databaseURLForTesting)
+        XCTAssertEqual(try db.recentSamples(windowSeconds: 14 * 86_400), rows)
+    }
+
     func testTypedFailedHydrationPreservesDurableRowsAndCannotRecurse() throws {
         let captures = directory.appendingPathComponent("typed-captures")
         try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)

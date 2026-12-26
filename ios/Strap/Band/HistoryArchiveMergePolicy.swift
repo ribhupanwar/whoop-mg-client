@@ -29,6 +29,15 @@ enum HistoryArchiveMergePolicy {
         return .current
     }
 
+    /// Admission to hydrate is not permission to publish indefinitely. A
+    /// warning can arrive while the archive queue is reading the extended
+    /// upgrade window. Keep the committed rows and defer that result instead
+    /// of immediately replacing the buffer that memory relief released.
+    static func mayInstallHydratedWindow(requestedSeconds: Int, steadyWindowSeconds: Int,
+                                         extendedHydrationWithheld: Bool) -> Bool {
+        !extendedHydrationWithheld || requestedSeconds <= steadyWindowSeconds
+    }
+
     static func route(foregroundActive: Bool, drainActive: Bool) -> HistoryArchiveMergeRoute {
         (foregroundActive && !drainActive) ? .persistAndHydrate : .persistOnly
     }
