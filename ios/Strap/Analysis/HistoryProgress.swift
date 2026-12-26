@@ -3,6 +3,34 @@ import Foundation
 /// One foreground request per activation. Only an actual drain consumes it:
 /// connecting, waiting for clock preflight or saving another pass leaves it queued.
 struct ForegroundHistoryIntent {
+    /// Exact volatile identity of a clean, current-link completion. This never
+    /// inherits the persisted last-history timestamp across another peer or link.
+    struct ReceiptIdentity: Equatable {
+        let peer: UUID
+        let connectionGeneration: UInt64
+        let historyGeneration: Int
+        let clockRevision: Int
+    }
+
+    struct CleanReceipt: Equatable {
+        let identity: ReceiptIdentity
+        let completedUptime: TimeInterval
+    }
+
+    /// The receipt fixes the deadline; repeated activations cannot extend it.
+    /// Callers must independently establish current authentication, clean
+    /// durability and no urgent, recovery or known-backlog obligation.
+    func deferralDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                          currentIdentity: ReceiptIdentity?, clean: Bool,
+                          canonicalWorkPending: Bool) -> TimeInterval? {
+        guard isActive, pendingAt != nil, clean, canonicalWorkPending,
+              let receipt, let currentIdentity, receipt.identity == currentIdentity,
+              receipt.completedUptime.isFinite, receipt.completedUptime >= 0,
+              nowUptime.isFinite, nowUptime >= receipt.completedUptime else { return nil }
+        let deadline = receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+        return deadline.isFinite && nowUptime < deadline ? deadline : nil
+    }
+
     private(set) var isActive = false
     private var sceneIsActive = false
     private(set) var pendingAt: Date?
@@ -32,6 +60,40 @@ struct ForegroundHistoryIntent {
     }
 }
 
+/// Memory ownership, not a presentation flag. A cancelled/superseded
+/// worker owns its captured rows until both its body and any earlier enqueued
+/// result callback have returned. The main queue exclusively owns the token.
+struct CanonicalHistoryWorkerLease {
+    private(set) var owner: Int?
+    var isActive: Bool { owner != nil }
+
+    @discardableResult
+    mutating func acquire(request: Int) -> Bool {
+        guard owner == nil else { return false }
+        owner = request
+        return true
+    }
+
+    @discardableResult
+    mutating func release(request: Int) -> Bool {
+        guard owner == request else { return false }
+        owner = nil
+        return true
+    }
+
+    /// Called in the worker's defer on its serial queue, AFTER enqueueing a
+    /// submitted result on the serial callback queue. The fence cannot execute
+    /// until the worker closure returns; FIFO callback ordering also puts
+    /// release behind the result callback, including every rejected result.
+    static func enqueueReleaseFence(on workerQueue: DispatchQueue,
+                                    callbackQueue: DispatchQueue = .main,
+                                    completion: @escaping () -> Void) {
+        workerQueue.async {
+            callbackQueue.async { completion() }
+        }
+    }
+}
+
 enum HistorySyncPresentation: Equatable {
     case idle, preparing, receiving, validating, saving, analyzing, complete, failed
 
@@ -58,6 +120,88 @@ enum HistorySyncPresentation: Equatable {
 
 /// Counters describe measured work. Network progress has no invented percentage.
 struct HistoryProgress: Equatable {
+    /// Each label marks entry into real work. These units have no known percentage.
+    enum Preparation: String {
+        case sampleSummary = "Reading the local sample window"
+        case restingHR = "Analyzing resting heart rate"
+        case restingHRV = "Analyzing resting HRV"
+        case sleepPeriods = "Checking sleep periods"
+        case sleepSessions = "Preparing sleep sessions"
+        case awakeStrain = "Analyzing awake strain"
+        case steps = "Summarizing steps"
+        case activities = "Checking activities"
+        case stressWindows = "Checking stress windows"
+        case stressEngine = "Analyzing stress evidence"
+        case respiration = "Checking respiratory evidence"
+        case oxygen = "Checking oxygen evidence"
+        case stressShares = "Summarizing stress evidence"
+        case boundaryEvidence = "Checking sleep boundary evidence"
+        case retainedSessions = "Reconciling retained sleep sessions"
+        case dailyIndex = "Preparing daily metric ranges"
+        case firstDay = "Checking the first day's metrics"
+        case historicalSleepRepair = "Checking older sleep sessions"
+        case canonicalStrainReconciliation = "Reconciling daily strain"
+        case dailyMetricsMerge = "Reconciling daily metrics"
+        case stressCalibration = "Checking stress calibration"
+        case awakeStressShare = "Summarizing awake stress"
+        case outsideWorkoutStressShare = "Summarizing stress outside workouts"
+        case stressSeries = "Preparing stress history"
+        case retainedLiveRR = "Checking retained heart rhythm evidence"
+        case stressV2 = "Analyzing stress history"
+        case stressV3Reference = "Checking stress research reference"
+        case stressV3 = "Analyzing stress research evidence"
+        case incrementalSummary = "Preparing metric checkpoints"
+        case latestSleepReport = "Preparing latest sleep report"
+        case restDiagnostics = "Checking resting signal quality"
+        case dailySleepReports = "Preparing daily sleep reports"
+
+        var isPostNight: Bool {
+            switch self {
+            case .sampleSummary, .restingHR, .restingHRV, .sleepPeriods, .sleepSessions: return false
+            default: return true
+            }
+        }
+    }
+
+    enum PreparationOutcome: String { case started, completed, cancelled }
+
+    /// A synchronous, optional diagnostic span on the existing analysis queue.
+    /// It has no ownership of scheduling, persistence, or metric publication.
+    /// A completed span means this work returned, not that history was saved.
+    struct PreparationTrace {
+        private var active: Preparation?
+        private let observe: ((Preparation, PreparationOutcome) -> Void)?
+
+        init(observe: ((Preparation, PreparationOutcome) -> Void)? = nil) {
+            self.observe = observe
+        }
+
+        mutating func begin(_ phase: Preparation, shouldContinue: () -> Bool,
+                            progress: ((Preparation) -> Void)? = nil) -> Bool {
+            guard active == nil, shouldContinue() else { return false }
+            active = phase
+            observe?(phase, .started)
+            progress?(phase)
+            guard shouldContinue() else {
+                finish(.cancelled)
+                return false
+            }
+            return true
+        }
+
+        mutating func end(shouldContinue: () -> Bool) -> Bool {
+            let continuing = shouldContinue()
+            finish(continuing ? .completed : .cancelled)
+            return continuing
+        }
+
+        mutating func finish(_ outcome: PreparationOutcome) {
+            guard outcome != .started, let phase = active else { return }
+            active = nil
+            observe?(phase, outcome)
+        }
+    }
+
     enum Stage: String {
         case preparing, nights, days, finishing
 
@@ -66,7 +210,7 @@ struct HistoryProgress: Equatable {
             case .preparing: return "Preparing"
             case .nights: return "Analyzing Sleep"
             case .days: return "Updating Daily Metrics"
-            case .finishing: return "Saving Results"
+            case .finishing: return "Finalizing Metrics"
             }
         }
     }
@@ -76,13 +220,15 @@ struct HistoryProgress: Equatable {
     let reused: Int
     let startedAt: Date
     let lastStepAt: Date
+    var preparation: Preparation? = nil
 
     var title: String {
         switch stage {
-        case .preparing: return "Preparing your history"
+        case .preparing:
+            return preparation?.isPostNight == true ? "Analyzing your metrics" : "Preparing your history"
         case .nights: return "Analyzing sleep"
         case .days: return "Updating daily metrics"
-        case .finishing: return "Saving your results"
+        case .finishing: return "Finalizing your metrics"
         }
     }
     var fraction: Double? {
@@ -91,7 +237,11 @@ struct HistoryProgress: Equatable {
     }
     func detail(now: Date) -> String {
         let age = max(0, Int(now.timeIntervalSince(lastStepAt)))
-        if age >= 120 { return "Last progress \(age)s ago. Your saved checkpoints are safe." }
+        if stage == .preparing || (stage == .finishing && preparation != nil) {
+            let action = preparation?.rawValue ?? "Waiting for local analysis to start"
+            return age >= 120 ? "\(action). Last progress \(age)s ago." : action
+        }
+        if age >= 120 { return "Last progress \(age)s ago." }
         guard total > 0 else { return "Your results update here automatically." }
         let unit = stage == .nights ? "nights" : "days"
         var text = "\(completed) of \(total) \(unit) · \(reused) reused"

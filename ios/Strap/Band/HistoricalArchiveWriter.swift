@@ -143,23 +143,47 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    /// Preserve the legacy callers' combined result. New archive-state consumers
+    /// must distinguish a committed transaction from a later failed local read.
     func mergeReportingProgress(_ incoming: [V18Sample],
                                 checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                 revisionBatches: [RevisionBatch] = [],
                                 windowSeconds: Int = 72 * 3600, incremental: Bool = false,
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
+        mergeReportingCommitAndHydrationProgress(incoming, checkpoint: checkpoint,
+            revisionBatches: revisionBatches, windowSeconds: windowSeconds, incremental: incremental) { result in
+            completion(result.flatMap { report in
+                report.hydration.map { (samples: $0, progress: report.progress) }
+            })
+        }
+    }
+
+    struct CommitAndHydrationProgress {
+        let progress: HistoryDatabase.CommitProgress
+        let hydration: Result<[V18Sample], Error>
+    }
+
+    /// Failure of the outer result means no successful commit receipt was
+    /// returned. A failure of only hydration cannot invalidate that receipt.
+    func mergeReportingCommitAndHydrationProgress(_ incoming: [V18Sample],
+                                checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
+                                revisionBatches: [RevisionBatch] = [],
+                                windowSeconds: Int = 72 * 3600, incremental: Bool = false,
+                                completion: @escaping (Result<CommitAndHydrationProgress, Error>) -> Void) {
         queue.async {
-            let result = Result {
+            let result: Result<CommitAndHydrationProgress, Error> = Result {
                 let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
-                let db = try self.open()
-                let boundedWindow = min(max(0, windowSeconds),
-                                        SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
-                let extended = boundedWindow > SleepUpgradeReconciliation.steadyHydrationWindowSeconds
-                // Reuse an unchanged steady or extended snapshot. Incremental
-                // suffix reads remain restricted to the existing opt-in/upgrade paths.
-                let samples = try self.hydrateWindow(seconds: boundedWindow, database: db,
-                                                     allowIncremental: extended || incremental)
-                return (samples: samples, progress: progress)
+                let hydration: Result<[V18Sample], Error> = Result {
+                    let db = try self.open()
+                    let boundedWindow = min(max(0, windowSeconds),
+                                            SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)
+                    let extended = boundedWindow > SleepUpgradeReconciliation.steadyHydrationWindowSeconds
+                    // Reuse an unchanged steady or extended snapshot. Incremental
+                    // suffix reads remain restricted to the existing opt-in/upgrade paths.
+                    return try self.hydrateWindow(seconds: boundedWindow, database: db,
+                                                  allowIncremental: extended || incremental)
+                }
+                return CommitAndHydrationProgress(progress: progress, hydration: hydration)
             }
             DispatchQueue.main.async { completion(result) }
         }

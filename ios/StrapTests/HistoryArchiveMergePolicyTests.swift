@@ -125,6 +125,42 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         XCTAssertEqual(admission(nil,nil,saved:false), .current)
     }
 
+    func testLateExtendedHydrationRequiresReadmissionAfterMemoryPressure() {
+        let steady = 72 * 3600
+        let extended = 14 * 24 * 3600
+        XCTAssertTrue(HistoryArchiveMergePolicy.mayInstallHydratedWindow(
+            requestedSeconds: extended, steadyWindowSeconds: steady, extendedHydrationWithheld: false))
+        XCTAssertFalse(HistoryArchiveMergePolicy.mayInstallHydratedWindow(
+            requestedSeconds: extended, steadyWindowSeconds: steady, extendedHydrationWithheld: true))
+        XCTAssertTrue(HistoryArchiveMergePolicy.mayInstallHydratedWindow(
+            requestedSeconds: steady, steadyWindowSeconds: steady, extendedHydrationWithheld: true))
+    }
+
+    func testPressureBetweenExtendedHydrationEnqueueAndCallbackRetainsRawRowsButDefersPublication() throws {
+        let captures = directory.appendingPathComponent("pressure-captures")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures,
+                            archiveURL: directory.appendingPathComponent("pressure.json"))
+        band.prepareExtendedHistoryHydrationForTesting()
+        let base = 1_800_000_000
+        let rows = [fixture(base), fixture(base + 4 * 86_400)]
+        let done = expectation(description: "Late extended hydration is clean persistence, not accepted analysis")
+        band.probeArchiveHydrationContinuationForTesting(rows, foreground: true) { outcome, continued in
+            XCTAssertEqual(outcome, .persistedOnly(verifiedEmptyDrainFrontierUnix: nil))
+            XCTAssertTrue(outcome.durablyClean)
+            XCTAssertFalse(continued)
+            XCTAssertEqual(band.retainedHistoryCountForTesting, 0)
+            XCTAssertTrue(band.archiveHydrationPendingForTesting)
+            done.fulfill()
+        }
+        // Archive work is asynchronous; this synchronous pressure handler
+        // necessarily runs before its main-queue result can be delivered.
+        band.simulateHistoryMemoryPressureForTesting()
+        wait(for: [done], timeout: 10)
+        let db = try HistoryDatabase(url: band.databaseURLForTesting)
+        XCTAssertEqual(try db.recentSamples(windowSeconds: 14 * 86_400), rows)
+    }
+
     func testTypedFailedHydrationPreservesDurableRowsAndCannotRecurse() throws {
         let captures = directory.appendingPathComponent("typed-captures")
         try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
@@ -155,11 +191,60 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(raw, "INSERT INTO history_sample(unix,payload) VALUES(\(base+1),X'7B')", nil, nil, nil), SQLITE_OK)
         let failure = expectation(description: "Failed read cannot invoke canonical continuation")
         band.probeArchiveHydrationContinuationForTesting([good], foreground: true) { outcome, continued in
-            XCTAssertEqual(outcome, .failed); XCTAssertFalse(continued); failure.fulfill()
+            XCTAssertEqual(outcome, .committedHydrationFailed)
+            XCTAssertFalse(outcome.durablyClean)
+            XCTAssertNil(outcome.verifiedEmptyDrainFrontierUnix)
+            XCTAssertFalse(continued)
+            XCTAssertFalse(band.archiveUnsavedRecordsForTesting, "The successful raw commit must not be described as unsaved")
+            XCTAssertFalse(band.isSavingHistory)
+            XCTAssertEqual(band.archiveWriterSlotsForTesting, 0)
+            failure.fulfill()
         }
         wait(for: [failure], timeout: 5)
         XCTAssertTrue(band.archiveHydrationPendingForTesting)
         XCTAssertEqual(try db.samples(from: base, through: base), [good])
+    }
+
+    func testCommitAndHydrationReportSeparatesSuccessfulReceiptFromReadAndWriteFailures() throws {
+        let base = 1_800_000_000
+        let first = fixture(base), bad = fixture(base + 1), fresh = fixture(base + 2)
+        XCTAssertEqual(try persistOnly([first]), 1)
+        let db = try HistoryDatabase(url: writer.databaseURL)
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(writer.databaseURL.path, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        XCTAssertEqual(sqlite3_exec(raw, "INSERT INTO history_sample(unix,payload) VALUES(\(base + 1),X'7B')", nil, nil, nil), SQLITE_OK)
+
+        func merge(_ rows: [V18Sample]) throws -> Result<HistoricalArchiveWriter.CommitAndHydrationProgress, Error> {
+            let done = expectation(description: "commit receipt and local hydration")
+            var result: Result<HistoricalArchiveWriter.CommitAndHydrationProgress, Error>?
+            writer.mergeReportingCommitAndHydrationProgress(rows) { result = $0; done.fulfill() }
+            wait(for: [done], timeout: 20)
+            return try XCTUnwrap(result)
+        }
+
+        let report = try merge([fresh]).get()
+        XCTAssertEqual(report.progress.changed, 1)
+        XCTAssertThrowsError(try report.hydration.get())
+        XCTAssertEqual(try db.samples(from: fresh.unix, through: fresh.unix), [fresh])
+        let replay = try merge([fresh]).get()
+        XCTAssertEqual(replay.progress.changed, 0)
+        XCTAssertThrowsError(try replay.hydration.get())
+        XCTAssertThrowsError(try hydrate([]), "Old callers still receive a failed read")
+
+        // A valid replacement of the same malformed synthetic row is the
+        // existing canonical insert policy, not skipping a failed decode.
+        let repaired = try merge([bad]).get()
+        XCTAssertEqual(try repaired.hydration.get(), [first, bad, fresh])
+        XCTAssertEqual(try merge([]).get().hydration.get(), [first, bad, fresh])
+
+        // A real transaction error produces no successful commit receipt.
+        let rejected = fixture(base + 3)
+        let trigger = "CREATE TRIGGER fail_synthetic_hydration_test BEFORE INSERT ON history_sample WHEN new.unix=\(rejected.unix) BEGIN SELECT RAISE(ABORT, 'synthetic transaction failure'); END"
+        XCTAssertEqual(sqlite3_exec(raw, trigger, nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try merge([rejected]).get())
+        XCTAssertTrue(try db.samples(from: rejected.unix, through: rejected.unix).isEmpty)
+        XCTAssertEqual(try db.samples(from: first.unix, through: fresh.unix), [first, bad, fresh])
     }
 
     func testRouteMatrix() {

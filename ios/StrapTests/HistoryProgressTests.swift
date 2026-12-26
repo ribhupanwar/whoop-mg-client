@@ -2,6 +2,20 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testPostDayPhaseKeepsFinalizationStageAndHonestDetail() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let progress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                                       startedAt: start, lastStepAt: start, preparation: .stressV2)
+        XCTAssertEqual(progress.title, "Finalizing your metrics")
+        XCTAssertNil(progress.fraction)
+        XCTAssertEqual(progress.detail(now: start), "Analyzing stress history")
+        XCTAssertEqual(progress.detail(now: start.addingTimeInterval(121)),
+                       "Analyzing stress history. Last progress 121s ago.")
+        let generic = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                                      startedAt: start, lastStepAt: start)
+        XCTAssertEqual(generic.detail(now: start), "Your results update here automatically.")
+    }
+
     func testForegroundIntentSurvivesStartupUntilTheDrainActuallyBegins() {
         var intent = ForegroundHistoryIntent()
         let launch = Date(timeIntervalSince1970: 1000)
@@ -502,6 +516,11 @@ final class HistoryProgressTests: XCTestCase {
         let preparing = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
                                         startedAt: began, lastStepAt: began)
         XCTAssertNil(preparing.fraction)
+        var hashing = preparing
+        hashing.preparation = .sleepPeriods
+        XCTAssertEqual(hashing.detail(now: began.addingTimeInterval(119)), "Checking sleep periods")
+        XCTAssertEqual(hashing.detail(now: began.addingTimeInterval(120)), "Checking sleep periods. Last progress 120s ago.")
+        XCTAssertNil(hashing.fraction)
         XCTAssertTrue(preparing.detail(now: began.addingTimeInterval(120)).contains("Last progress 120s ago"))
         let days = HistoryProgress(stage: .days, completed: 3, total: 6, reused: 0,
                                   startedAt: began, lastStepAt: began.addingTimeInterval(30))

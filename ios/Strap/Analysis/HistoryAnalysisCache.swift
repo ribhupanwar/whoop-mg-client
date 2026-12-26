@@ -38,11 +38,33 @@ final class HistoryAnalysisCache {
         let fingerprint: String
     }
 
+    /// Receipts describe the tier that actually supplied a decodable value.
+    /// L1 may contain a computed value whose optional SQLite write failed.
+    enum LookupOutcome: String, Sendable {
+        case l1, l2, miss, failed
+        case noTicket = "no_ticket"
+        case unavailable
+    }
+
+    /// `persisted` means the exact checkpoint write returned successfully;
+    /// it does not certify the raw archive or a canonical metrics publication.
+    enum WriteOutcome: String, Sendable {
+        case persisted, failed
+        case noTicket = "no_ticket"
+        case unavailable
+        case notRequested = "not_requested"
+    }
+
     struct TelemetrySnapshot: Equatable, Sendable {
         let l1Hits: Int
         let l2Hits: Int
         let misses: Int
-        let stores: Int
+        let stores: Int // encoded store attempts, not durable writes
+        let persistedWrites: Int
+        let failedWrites: Int
+        let noTicketWrites: Int
+        let noTicketReads: Int
+        let failedReads: Int
         let l1EntryCount: Int
         let l1PayloadBytes: Int
         let totalHashNanoseconds: UInt64
@@ -68,6 +90,11 @@ final class HistoryAnalysisCache {
     private var l2Hits = 0
     private var misses = 0
     private var stores = 0
+    private var persistedWrites = 0
+    private var failedWrites = 0
+    private var noTicketWrites = 0
+    private var noTicketReads = 0
+    private var failedReads = 0
     private var totalHashNanoseconds: UInt64 = 0
     private var fingerprintedSampleCount: UInt64 = 0
     private(set) var lastError: String?
@@ -179,18 +206,30 @@ final class HistoryAnalysisCache {
     }
 
     func load<T: Decodable>(_ type: T.Type, ticket: Ticket?) -> T? {
-        guard let ticket else { return nil }
+        loadReportingOutcome(type, ticket: ticket).value
+    }
+
+    func loadReportingOutcome<T: Decodable>(_ type: T.Type, ticket: Ticket?)
+        -> (value: T?, outcome: LookupOutcome) {
+        guard let ticket else {
+            lock.lock()
+            noTicketReads += 1
+            lock.unlock()
+            return (nil, .noTicket)
+        }
         lock.lock()
         if var cached = memoryCache[ticket.key], cached.fingerprint == ticket.fingerprint {
             accessCounter &+= 1
             cached.lastAccessTick = accessCounter
             memoryCache[ticket.key] = cached
-            l1Hits += 1
             let payload = cached.payload
             lock.unlock()
             if let decoded = try? JSONDecoder().decode(type, from: payload) {
+                lock.lock()
+                l1Hits += 1
+                lock.unlock()
                 PerformanceProfiler.recordCacheLookup(l1Hit: true, l2Hit: false)
-                return decoded
+                return (decoded, .l1)
             }
         } else {
             lock.unlock()
@@ -206,35 +245,48 @@ final class HistoryAnalysisCache {
                 l2Hits += 1
                 lock.unlock()
                 PerformanceProfiler.recordCacheLookup(l1Hit: false, l2Hit: true)
-                return diskValue
+                return (diskValue, .l2)
             }
             lock.lock()
             misses += 1
             lock.unlock()
             PerformanceProfiler.recordCacheLookup(l1Hit: false, l2Hit: false)
-            return nil
+            return (nil, .miss)
         } catch {
             lock.lock()
             lastError = error.localizedDescription
             misses += 1
+            failedReads += 1
             lock.unlock()
             PerformanceProfiler.recordCacheLookup(l1Hit: false, l2Hit: false)
-            return nil
+            return (nil, .failed)
         }
     }
 
-    func save<T: Encodable>(_ value: T, ticket: Ticket?) {
-        guard let ticket else { return }
+    @discardableResult
+    func save<T: Encodable>(_ value: T, ticket: Ticket?) -> WriteOutcome {
+        guard let ticket else {
+            lock.lock()
+            noTicketWrites += 1
+            lock.unlock()
+            return .noTicket
+        }
         do {
             // Sorted keys match the existing SQLite encoder. Encode once,
             // share the immutable Data with L1, and bind it directly for L2.
             let encoded = try autoreleasepool { try encoder.encode(value) }
             storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: encoded, countStore: true)
             try database.cacheEncoded(encoded, key: ticket.key, fingerprint: ticket.fingerprint)
+            lock.lock()
+            persistedWrites += 1
+            lock.unlock()
+            return .persisted
         } catch {
             lock.lock()
             lastError = error.localizedDescription
+            failedWrites += 1
             lock.unlock()
+            return .failed
         }
     }
 
@@ -257,6 +309,11 @@ final class HistoryAnalysisCache {
             l2Hits: l2Hits,
             misses: misses,
             stores: stores,
+            persistedWrites: persistedWrites,
+            failedWrites: failedWrites,
+            noTicketWrites: noTicketWrites,
+            noTicketReads: noTicketReads,
+            failedReads: failedReads,
             l1EntryCount: memoryCache.count,
             l1PayloadBytes: memoryPayloadBytes,
             totalHashNanoseconds: totalHashNanoseconds,

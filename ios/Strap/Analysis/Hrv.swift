@@ -155,7 +155,34 @@ enum Hrv {
         fromSamples(samples, rrRange: V18Decoder.minRRMS...V18Decoder.maxRRMS)
     }
 
+    private static func isStrictlyAscendingUnix(_ samples: [V18Sample]) -> Bool {
+        guard samples.count > 1 else { return true }
+        for index in 1..<samples.count where samples[index].unix <= samples[index - 1].unix {
+            return false
+        }
+        return true
+    }
+
+    private static func contiguousRunRanges(_ samples: [V18Sample]) -> [Range<Int>] {
+        guard !samples.isEmpty else { return [] }
+        var ranges: [Range<Int>] = []
+        var start = 0
+        for index in 1..<samples.count {
+            if samples[index].unix - samples[index - 1].unix != 1 {
+                ranges.append(start..<index)
+                start = index
+            }
+        }
+        ranges.append(start..<samples.count)
+        return ranges
+    }
+
     static func fromSamples(_ samples: [V18Sample], rrRange: ClosedRange<Int>) -> HrvResult {
+        if isStrictlyAscendingUnix(samples) {
+            return evaluateRuns(contiguousRunRanges(samples).lazy.map { samples[$0] }) { sample in
+                sample.rrIntervalsMS.map { rrRange.contains($0) ? $0 : 0 }
+            }
+        }
         // Offload may replay a second after reconnect. Count its R-R beats once.
         // Rank each copy against the same RR gate used by the calculation.
         var uniqueBySecond: [Int: V18Sample] = [:]
@@ -170,6 +197,15 @@ enum Hrv {
         let runs = contiguousRuns(ordered)
         return evaluateRuns(runs) { sample in
             // Keep an invalid beat as a boundary instead of joining its neighbours.
+            sample.rrIntervalsMS.map { rrRange.contains($0) ? $0 : 0 }
+        }
+    }
+
+    private static func fromOrderedUniqueSlice(
+        _ slice: ArraySlice<V18Sample>,
+        rrRange: ClosedRange<Int> = V18Decoder.minRRMS...V18Decoder.maxRRMS
+    ) -> HrvResult {
+        evaluateRuns([slice]) { sample in
             sample.rrIntervalsMS.map { rrRange.contains($0) ? $0 : 0 }
         }
     }
@@ -212,7 +248,10 @@ enum Hrv {
         return evaluateRuns(runs) { $0.rrWithInvalidBoundaries }
     }
 
-    private static func evaluateRuns<T>(_ runs: [[T]], getRR: (T) -> [Int]) -> HrvResult {
+    private static func evaluateRuns<Runs: Sequence>(
+        _ runs: Runs,
+        getRR: (Runs.Element.Element) -> [Int]
+    ) -> HrvResult where Runs.Element: Sequence {
         var allNN: [Double] = []
         var squaredDifferences = 0.0
         var successivePairs = 0
@@ -457,8 +496,61 @@ enum Hrv {
     }
 
     /// Diagnostics only: do not weaken the resting or R-R quality gates.
-    static func restingQualityReason(_ samples: [V18Sample]) -> String {
-        let worn = samples.filter { $0.wearing && (35...220).contains($0.heartRate) }
+    static func restingQualityReason(
+        _ samples: [V18Sample],
+        inPeriods periods: [(startUnix: Int, endUnix: Int)]? = nil
+    ) -> String {
+        if isStrictlyAscendingUnix(samples) {
+            var hasWorn = false
+            var hasMotion = false
+            var hasQuiet = false
+            var longest = 0
+            var currentRun = 0
+            var prevQuietUnix: Int?
+            var rrSeconds = 0
+            var rrBeats = 0
+
+            for sample in samples {
+                if let periods, !periods.isEmpty,
+                   !periods.contains(where: { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }) {
+                    continue
+                }
+                guard sample.wearing && (35...220).contains(sample.heartRate) else { continue }
+                hasWorn = true
+                guard let accel = sample.dynamicAccelG else { continue }
+                hasMotion = true
+                guard accel.isFinite && (0...restingQuietAccelG).contains(accel) else { continue }
+                hasQuiet = true
+                if let prev = prevQuietUnix, sample.unix - prev == 1 {
+                    currentRun += 1
+                } else {
+                    currentRun = 1
+                }
+                prevQuietUnix = sample.unix
+                if currentRun > longest { longest = currentRun }
+                if !sample.rrIntervalsMS.isEmpty {
+                    rrSeconds += 1
+                    rrBeats += sample.rrIntervalsMS.count
+                }
+            }
+
+            guard hasWorn else { return "No valid on-wrist heart-rate seconds" }
+            guard hasMotion else { return "Motion data missing; cannot verify rest" }
+            guard hasQuiet else { return "No motion-verified quiet seconds" }
+            guard longest >= restingMinWindowS else {
+                return "Longest continuous quiet run: \(longest)s; need \(restingMinWindowS)s"
+            }
+            let result = restingHRV(samples, inPeriods: periods)
+            guard result.result.rmssdMS != nil else {
+                return "Quiet run found; R-R: \(rrBeats) beats in \(rrSeconds)s, but insufficient clean consecutive pairs"
+            }
+            return "Validated quiet HRV available"
+        }
+
+        let filtered = periods.map { p in
+            p.isEmpty ? samples : samples.filter { s in p.contains { $0.startUnix <= s.unix && s.unix <= $0.endUnix } }
+        } ?? samples
+        let worn = filtered.filter { $0.wearing && (35...220).contains($0.heartRate) }
         guard !worn.isEmpty else { return "No valid on-wrist heart-rate seconds" }
         let motion = worn.filter { $0.dynamicAccelG != nil }
         guard !motion.isEmpty else { return "Motion data missing; cannot verify rest" }
@@ -469,7 +561,7 @@ enum Hrv {
         guard longest >= restingMinWindowS else {
             return "Longest continuous quiet run: \(longest)s; need \(restingMinWindowS)s"
         }
-        let result = restingHRV(samples)
+        let result = restingHRV(filtered)
         guard result.result.rmssdMS != nil else {
             let rrSeconds = quiet.filter { !$0.rrIntervalsMS.isEmpty }.count
             let rrBeats = quiet.reduce(0) { $0 + $1.rrIntervalsMS.count }
@@ -488,12 +580,109 @@ enum Hrv {
         _ samples: [V18Sample],
         quietAccelG: Double = restingQuietAccelG,
         minWindowS: Int = restingMinWindowS,
-        requireRRDuration: Bool = false
+        requireRRDuration: Bool = false,
+        inPeriods periods: [(startUnix: Int, endUnix: Int)]? = nil
     ) -> (result: HrvResult, windowSeconds: Int) {
+        if isStrictlyAscendingUnix(samples) {
+            var runRanges: [Range<Int>] = []
+            var runStart: Int?
+            var prevUnix = 0
+            for index in samples.indices {
+                let s = samples[index]
+                let inPeriod = periods.map { p in
+                    p.isEmpty || p.contains { $0.startUnix <= s.unix && s.unix <= $0.endUnix }
+                } ?? true
+                let isEligible = inPeriod
+                    && s.wearing && (35...220).contains(s.heartRate)
+                    && s.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
+                if isEligible {
+                    if let start = runStart {
+                        if s.unix - prevUnix != 1 {
+                            if index - start >= minWindowS { runRanges.append(start..<index) }
+                            runStart = index
+                        }
+                    } else {
+                        runStart = index
+                    }
+                    prevUnix = s.unix
+                } else if let start = runStart {
+                    if index - start >= minWindowS { runRanges.append(start..<index) }
+                    runStart = nil
+                }
+            }
+            if let start = runStart, samples.count - start >= minWindowS {
+                runRanges.append(start..<samples.count)
+            }
+
+            for range in runRanges.sorted(by: { $0.count > $1.count }) {
+                var candidateRange = range
+                if requireRRDuration {
+                    guard minWindowS > 0 else { continue }
+                    let usableLen = (range.count / minWindowS) * minWindowS
+                    guard usableLen >= minWindowS else { continue }
+                    candidateRange = range.lowerBound..<(range.lowerBound + usableLen)
+
+                    func sampleRRDurationMS(_ s: V18Sample) -> Int {
+                        var sum = 0
+                        for rr in s.rrIntervalsMS where (V18Decoder.minRRMS...V18Decoder.maxRRMS).contains(rr) {
+                            sum += rr
+                        }
+                        return sum
+                    }
+
+                    // Enforce upper bound at clock-aligned boundaries without Dictionary(grouping:).
+                    var bucketKey = samples[candidateRange.lowerBound].unix / minWindowS
+                    var bucketDuration = 0
+                    var bucketCount = 0
+                    var alignedValid = true
+                    for idx in candidateRange {
+                        let s = samples[idx]
+                        let key = s.unix / minWindowS
+                        if key != bucketKey {
+                            if bucketDuration > bucketCount * 1050 {
+                                alignedValid = false
+                                break
+                            }
+                            bucketKey = key
+                            bucketDuration = 0
+                            bucketCount = 0
+                        }
+                        bucketDuration += sampleRRDurationMS(s)
+                        bucketCount += 1
+                    }
+                    if !alignedValid || bucketDuration > bucketCount * 1050 { continue }
+
+                    var chunkValid = true
+                    for start in stride(from: candidateRange.lowerBound, to: candidateRange.upperBound, by: minWindowS) {
+                        var duration = 0
+                        for idx in start..<(start + minWindowS) {
+                            duration += sampleRRDurationMS(samples[idx])
+                        }
+                        if duration < minWindowS * 250 || duration > minWindowS * 1050 {
+                            chunkValid = false
+                            break
+                        }
+                    }
+                    guard chunkValid else { continue }
+                }
+
+                let result = fromOrderedUniqueSlice(samples[candidateRange])
+                if let value = result.rmssdMS, value.isFinite,
+                   !requireRRDuration || (value > 0 && result.nnBeats >= 21) {
+                    return (result, candidateRange.count)
+                }
+            }
+            return (.empty, 0)
+        }
+
         let eligible = samples
-            .filter {
-                $0.wearing && (35...220).contains($0.heartRate)
-                    && $0.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
+            .filter { sample in
+                let inPeriod = periods.map { p in
+                    p.isEmpty || p.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+                } ?? true
+                return inPeriod
+                    && sample.wearing && (35...220).contains(sample.heartRate)
+                    && sample.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
             }
             .sorted { $0.unix < $1.unix }
         let runs = contiguousRuns(eligible).filter { $0.count >= minWindowS }
@@ -720,13 +909,58 @@ enum Hrv {
         windowS: Int = 60,
         quietAccelG: Double = restingQuietAccelG
     ) -> Double? {
+        guard windowS > 0 else { return nil }
+        if isStrictlyAscendingUnix(samples) {
+            var windowMeans: [Double] = []
+            var runStart: Int?
+            var prevUnix = 0
+
+            func processRun(_ start: Int, _ end: Int) {
+                let count = end - start
+                guard count >= windowS else { return }
+                var total = 0.0
+                for idx in start..<(start + windowS) {
+                    total += Double(samples[idx].heartRate)
+                }
+                windowMeans.append(total / Double(windowS))
+                for idx in (start + windowS)..<end {
+                    total += Double(samples[idx].heartRate) - Double(samples[idx - windowS].heartRate)
+                    windowMeans.append(total / Double(windowS))
+                }
+            }
+
+            for index in samples.indices {
+                let s = samples[index]
+                let isEligible = s.wearing && (35...220).contains(s.heartRate)
+                    && s.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
+                if isEligible {
+                    if let start = runStart {
+                        if s.unix - prevUnix != 1 {
+                            processRun(start, index)
+                            runStart = index
+                        }
+                    } else {
+                        runStart = index
+                    }
+                    prevUnix = s.unix
+                } else if let start = runStart {
+                    processRun(start, index)
+                    runStart = nil
+                }
+            }
+            if let start = runStart {
+                processRun(start, samples.count)
+            }
+            guard !windowMeans.isEmpty else { return nil }
+            return Stats.median(windowMeans)
+        }
+
         let eligible = samples
             .filter {
                 $0.wearing && (35...220).contains($0.heartRate)
                     && $0.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
             }
             .sorted { $0.unix < $1.unix }
-        guard windowS > 0 else { return nil }
         var windowMeans: [Double] = []
         for run in contiguousRuns(eligible) where run.count >= windowS {
             let values = run.map { Double($0.heartRate) }

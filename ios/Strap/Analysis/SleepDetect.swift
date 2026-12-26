@@ -26,6 +26,43 @@ enum SleepDetect {
     /// Off-wrist fractional backstop: drop run only when off-wrist fraction >= threshold
     static let maxOffWristSleepFraction = 0.5
     
+    /// SQLite emits unique seconds in ascending order. Only skip deduplication
+    /// after verifying that invariant on the supplied rows. All other callers
+    /// retain the original whole-record selection, including conflicting ties.
+    static func orderedEvidence(_ rows: [V18Sample]) -> [V18Sample] {
+        for index in rows.indices.dropFirst() where rows[index - 1].unix >= rows[index].unix {
+            return HistoricalCaptureRecovery.merged(rows).values.sorted { $0.unix < $1.unix }
+        }
+        return rows
+    }
+
+    /// Exact median of integral BPM observations selected by the existing
+    /// movement predicate (35...220). Retain the whole-window reference, but
+    /// avoid copying V18Sample rows and sorting a window-sized Double array.
+    /// Every represented integer and its half-integer midpoint is exact.
+    private static func activeMedianHR(_ rows: [V18Sample],
+                                       where qualifies: (V18Sample) -> Bool) -> Double? {
+        var counts = [Int](repeating: 0, count: 220 - 35 + 1)
+        var count = 0
+        for row in rows where qualifies(row) {
+            counts[row.heartRate - 35] += 1
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        let lowerRank = (count - 1) / 2
+        let upperRank = count / 2
+        var cumulative = 0
+        var lower: Int?
+        for index in counts.indices {
+            cumulative += counts[index]
+            if lower == nil && cumulative > lowerRank { lower = index + 35 }
+            if cumulative > upperRank, let lower {
+                return (Double(lower) + Double(index + 35)) / 2
+            }
+        }
+        return nil // No rank outside the total can be observed.
+    }
+
     /// Diagnostic trace callback for forensic gate analysis
     /// Emits structured JSON-like dictionaries per gate decision
     typealias TraceSink = ([String: Any]) -> Void
@@ -52,13 +89,14 @@ enum SleepDetect {
         traceSink: TraceSink? = nil
     ) -> [SleepPeriod] {
         // Replayed records must not increase the duration of evidence or bias HR.
-        let ordered = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        let ordered = orderedEvidence(samples)
         guard !ordered.isEmpty else { return [] }
         
         // Sparse gravity detection (NOOP P0): when gravity coverage < 50% of HR coverage
-        let gravSeconds = ordered.filter { $0.wearing && (35...220).contains($0.heartRate)
+        let gravSeconds = ordered.lazy.filter { $0.wearing && (35...220).contains($0.heartRate)
             && ($0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } ?? false) }.count
-        let hrSeconds = Set(ordered.filter { $0.wearing }.map(\.unix)).count
+        // orderedEvidence guarantees one row per second; no second Set is needed.
+        let hrSeconds = ordered.lazy.filter { $0.wearing }.count
         let sparse = hrSeconds > 0 && Double(gravSeconds) / Double(hrSeconds) < sparseGravityCoverageThreshold
         if sparse {
             traceSink?(["gate": "sparseBridge", "verdict": "sparse", "gravityCoverageRatio": hrSeconds > 0 ? Double(gravSeconds) / Double(hrSeconds) : 0])
@@ -77,9 +115,7 @@ enum SleepDetect {
                   let motion = sample.dynamicAccelG, motion.isFinite else { return false }
             return motion >= 0 && motion > effectiveQuietAccelG
         }
-        let activeHRs = ordered.filter(measuredMovement).map { Double($0.heartRate) }
-        guard !activeHRs.isEmpty else { return [] }
-        let activeMedian = Stats.median(activeHRs)
+        guard let activeMedian = activeMedianHR(ordered, where: measuredMovement) else { return [] }
         
         let closed = GapClosing.closed(
             quiet, unix: ordered.map { $0.unix }, maxGapS: gapToleranceS
@@ -102,8 +138,7 @@ enum SleepDetect {
                 index += 1
             }
             let end = index
-            let fullRun = Array(ordered[start..<end])
-            let fullDuration = fullRun[fullRun.count - 1].unix - fullRun[0].unix + 1
+            let fullDuration = ordered[end - 1].unix - ordered[start].unix + 1
             // Let the existing segment-level nocturnal eligibility and merge
             // rules examine short fragments. The final minimum-duration filter
             // still rejects fragments that do not merge into a qualifying night.
@@ -111,12 +146,13 @@ enum SleepDetect {
             guard fullDuration >= minCandidateS else {
                 if fullDuration >= 15 * 60 {
                     traceSink?(["gate": "preSplitMinSleep", "verdict": "dropped",
-                                "start": fullRun[0].unix, "end": fullRun[fullRun.count - 1].unix,
+                                "start": ordered[start].unix, "end": ordered[end - 1].unix,
                                 "duration": fullDuration, "min": minCandidateS])
                 }
                 continue
             }
 
+            let fullRun = Array(ordered[start..<end])
             let runSegments = splitRunAtHRTransitions(
                 fullRun, activeMedian: activeMedian, hrDropBPM: hrDropBPM,
                 minSegmentS: minSleepS,
@@ -159,7 +195,7 @@ enum SleepDetect {
                             && $0.sleepState == 2
                             && ($0.dynamicAccelG.map { $0.isFinite && (0...effectiveQuietAccelG).contains($0) } ?? false)
                     }
-                    let quietSleepSeconds = Set(quietSleepRows.map(\.unix)).count
+                    let quietSleepSeconds = quietSleepRows.count // canonical run, unique seconds
                     let contiguousSleep = longestQuietSleepSpanSeconds(quietSleepRows, maxMicroGapS: 30)
                     earlyEveningQualified = quietSleepSeconds >= 30 * 60 && contiguousSleep >= 30 * 60
                 } else {
@@ -172,9 +208,13 @@ enum SleepDetect {
                 guard earlyEveningQualified else { continue }
             }
             
-            let runHRs = run.filter { $0.wearing && (35...220).contains($0.heartRate) }.map { Double($0.heartRate) }
-            let wornSeconds = Set(run.filter { $0.wearing && (35...220).contains($0.heartRate) }.map(\.unix)).count
-            let observedSeconds = Set(run.map(\.unix)).count
+            // Run segments are timestamp-filtered subsets of orderedEvidence,
+            // never replays: the same count as the former distinct-second sets.
+            let runHRs = run.compactMap { row -> Double? in
+                row.wearing && (35...220).contains(row.heartRate) ? Double(row.heartRate) : nil
+            }
+            let wornSeconds = runHRs.count
+            let observedSeconds = run.count
             // Avoid interpreting sparse or off-wrist quiet records as sleep.
             guard observedSeconds >= minSleepS / 2,
                   wornSeconds * 5 >= observedSeconds * 4,
@@ -211,7 +251,7 @@ enum SleepDetect {
                         "deeplyQuiescent": deeplyQuiescent])
             
             // Off-wrist fractional backstop (NOOP P1)
-            let offWristFraction = computeOffWristFraction(run, in: ordered)
+            let offWristFraction = computeOffWristFraction(run)
             if offWristFraction >= maxOffWristSleepFraction {
                 traceSink?(["gate": "offWrist", "verdict": "dropped", "offWristFraction": offWristFraction])
                 continue
@@ -234,10 +274,10 @@ enum SleepDetect {
             // sustained, positively identified "up" to veto a candidate;
             // do not require state=2, because the band's state lags onset
             // and may be absent/overridden on some firmware.
-            let stateRows = run.filter { $0.sleepState != nil }
-            let upRows = stateRows.filter { $0.sleepState == 3 }.count
-            let declaredSleepRows = stateRows.filter { $0.sleepState == 2 }.count
-            let declaredStillRows = stateRows.filter { $0.sleepState == 1 }.count
+            let stateRows = run.lazy.filter { $0.sleepState != nil }
+            let upRows = stateRows.lazy.filter { $0.sleepState == 3 }.count
+            let declaredSleepRows = stateRows.lazy.filter { $0.sleepState == 2 }.count
+            let declaredStillRows = stateRows.lazy.filter { $0.sleepState == 1 }.count
             // Early-evening quiet while reading or using a phone can last
             // hours and lower HR. Do not label pre-22:00 stillness as sleep
             // unless the band positively reports sustained sleep evidence.
@@ -630,10 +670,10 @@ enum SleepDetect {
             // evening records. Re-check coverage inside the confirmed sleep
             // window so an archive gap cannot become fabricated sleep.
             let verifiedDuration = verifiedEnd - verifiedStart + 1
-            let verifiedObserved = Set(verifiedIndices.map { ordered[$0].unix }).count
-            let verifiedWorn = Set(verifiedIndices.filter {
+            let verifiedObserved = verifiedIndices.count
+            let verifiedWorn = verifiedIndices.lazy.filter {
                 ordered[$0].wearing && (35...220).contains(ordered[$0].heartRate)
-            }.map { ordered[$0].unix }).count
+            }.count
             guard verifiedObserved >= verifiedDuration / 2,
                   verifiedWorn * 5 >= verifiedObserved * 4 else {
                 traceSink?(["gate": "verifiedCoverage", "verdict": "dropped",
@@ -1855,26 +1895,17 @@ enum SleepDetect {
     
     /// Measure off-wrist COVERAGE as union of HR gaps + wrist-off events.
     /// NOOP measures off-wrist fraction, drops run only when >= 50%.
-    private static func computeOffWristFraction(_ run: [V18Sample], in ordered: [V18Sample]) -> Double {
+    /// Only called with canonical unique seconds from orderedEvidence.
+    /// The original union counted every elapsed second absent from the run
+    /// plus explicitly off-wrist observations. Off-wrist rows not in the
+    /// selected run are already in its missing set, so counting additional
+    /// off-wrist run rows is exactly that union's cardinality.
+    private static func computeOffWristFraction(_ run: [V18Sample]) -> Double {
         guard let runStart = run.first?.unix, let runEnd = run.last?.unix else { return 1.0 }
         let runDuration = runEnd - runStart + 1
         guard runDuration > 0 else { return 1.0 }
-        
-        var offWristSeconds = Set<Int>()
-        // Off-wrist from wearing flag
-        for s in ordered {
-            if runStart <= s.unix && s.unix <= runEnd {
-                if !s.wearing {
-                    offWristSeconds.insert(s.unix)
-                }
-            }
-        }
-        // Add long HR gaps (missing seconds in run)
-        let runUnixes = Set(run.map(\.unix))
-        let expected = Set(runStart...runEnd)
-        let missing = expected.subtracting(runUnixes)
-        offWristSeconds.formUnion(missing)
-        
-        return Double(offWristSeconds.count) / Double(runDuration)
+        let missing = runDuration - run.count
+        let offWrist = run.lazy.filter { !$0.wearing }.count
+        return Double(missing + offWrist) / Double(runDuration)
     }
 }

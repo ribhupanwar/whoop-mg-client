@@ -187,6 +187,43 @@ enum Recovery {
             guard sample.wearing, let pct = sample.spo2CandidatePct else { return false }
             return (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains(pct)
         }
+        // Canonical archive reads already have one row per second. Verify
+        // that invariant rather than constructing a full-window dictionary.
+        // Integer candidates in 70...100 yield the same exact sum and
+        // one-decimal mean regardless of iteration order.
+        func summarize<S: Sequence>(_ unique: S) -> Spo2Summary where S.Element == V18Sample {
+            var sum = 0.0
+            var readings = 0
+            var saturated = 0
+            var diagnostic = 0
+            for sample in unique {
+                if isEligible(sample), let pct = sample.spo2CandidatePct {
+                    sum += Double(pct)
+                    readings += 1
+                }
+                if sample.spo2CandidateKind == .saturated { saturated += 1 }
+                if sample.spo2CandidateKind == .diagnostic { diagnostic += 1 }
+            }
+            guard readings > 0 else {
+                return Spo2Summary(
+                    pct: nil,
+                    readings: 0,
+                    saturated: saturated,
+                    diagnostic: diagnostic,
+                    reason: "the strap produced no eligible in-band (70-100) candidate — no SpO2 % is produced"
+                )
+            }
+            return Spo2Summary(
+                pct: Stats.rounded(sum / Double(readings), 1),
+                readings: readings,
+                saturated: saturated,
+                diagnostic: diagnostic,
+                reason: nil
+            )
+        }
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            return summarize(samples)
+        }
         var bySecond: [Int: V18Sample] = [:]
         for sample in samples {
             let eligible = isEligible(sample)
@@ -196,31 +233,7 @@ enum Recovery {
             }
             bySecond[sample.unix] = sample
         }
-        let unique = bySecond.values
-        let inBand = unique.compactMap { sample -> Double? in
-            guard sample.wearing, let pct = sample.spo2CandidatePct,
-                  pct >= V18Decoder.spo2CandidateMin && pct <= V18Decoder.spo2CandidateMax
-            else { return nil }
-            return Double(pct)
-        }
-        let saturated = unique.filter { $0.spo2CandidateKind == .saturated }.count
-        let diagnostic = unique.filter { $0.spo2CandidateKind == .diagnostic }.count
-        guard !inBand.isEmpty else {
-            return Spo2Summary(
-                pct: nil,
-                readings: 0,
-                saturated: saturated,
-                diagnostic: diagnostic,
-                reason: "the strap produced no eligible in-band (70-100) candidate — no SpO2 % is produced"
-            )
-        }
-        return Spo2Summary(
-            pct: Stats.rounded(Stats.mean(inBand), 1),
-            readings: inBand.count,
-            saturated: saturated,
-            diagnostic: diagnostic,
-            reason: nil
-        )
+        return summarize(bySecond.values)
     }
 
     static func logistic(_ z: Double) -> Double {

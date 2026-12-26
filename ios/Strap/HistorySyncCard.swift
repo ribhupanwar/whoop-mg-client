@@ -28,7 +28,15 @@ struct HistorySyncCard: View {
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("historySync.title")
 
-                Text(detail)
+                Group {
+                    if stage == .analyzing, let progress = band.historyProgress {
+                        TimelineView(.periodic(from: progress.lastStepAt, by: 15)) { tick in
+                            Text(progress.detail(now: tick.date))
+                        }
+                    } else {
+                        Text(detail)
+                    }
+                }
                     .font(StrapTypography.body(13))
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -102,10 +110,6 @@ struct HistorySyncCard: View {
         }
         if stage == .saving {
             return "STRAP is saving the transferred data to this iPhone."
-        }
-        if let progress = band.historyProgress, progress.total > 0 {
-            let unit = progress.stage == .nights ? "nights" : "days"
-            return "\(progress.completed) of \(progress.total) \(unit) processed"
         }
         return "Your metrics will update as processing finishes."
     }

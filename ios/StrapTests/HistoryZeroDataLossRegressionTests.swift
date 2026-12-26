@@ -92,9 +92,23 @@ final class HistoryZeroDataLossRegressionTests: XCTestCase {
             $0.opcode == BandCommand.historicalDataResult.rawValue
         })
 
-        // Wrist-on must not be needed to regain admission, nor change its result.
+        // A late ON with no verified clock must not clear explicit OFF.
         band.handleHardwareEventPacket(try event(0x09), innerType: 0x30)
+        XCTAssertEqual(band.wristState, .offWrist)
+        XCTAssertFalse(band.acceptsUnconfirmedWearHR)
+        XCTAssertNil(band.liveHeartRate)
+
+        // Wrist-on must not be needed to regain admission, nor change its result.
+        // Exercise the separate confirmed-wear path via the real Type-40 parser.
+        // HR=0 (acquiring) and zero RR samples establish contact, not valid HR.
+        var wear = [UInt8](repeating: 0, count: 20)
+        wear[0] = 0x28; wear[1] = 2; wear[18] = 1
+        let confirmedWear = try XCTUnwrap(Type40HeartRate.parseEnvelope(wear))
+        XCTAssertEqual(confirmedWear.wearing, true)
+        XCTAssertFalse(confirmedWear.hasValidHR)
+        band.handleType40Envelope(confirmedWear)
         XCTAssertEqual(band.wristState, .onWrist)
+        XCTAssertNil(band.liveHeartRate)
         band.readHistory()
         XCTAssertEqual(admitted, [false, false, false, false, true, false])
 
