@@ -425,12 +425,12 @@ final class SensorReliabilityTests: XCTestCase {
         // 6. HELLO unknown revision rejected; unknown wrist enum byte stays nil.
         var badHello = [UInt8](repeating: 0, count: 104)
         badHello[0] = 99
-        XCTAssertNil(Gen5HelloInfo.decode(badHello))
+        XCTAssertNil(Gen5HelloInfo.decode(body: badHello))
 
         var unkWristHello = [UInt8](repeating: 0, count: 104)
         unkWristHello[0] = 1
         unkWristHello[102] = 2
-        let decodedHello = try XCTUnwrap(Gen5HelloInfo.decode(unkWristHello))
+        let decodedHello = try XCTUnwrap(Gen5HelloInfo.decode(body: unkWristHello))
         XCTAssertNil(decodedHello.wristOn)
 
         // 7. Pending raw IMU stop cleanup clears once band ACKs STOP_RAW_DATA.
