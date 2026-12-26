@@ -367,8 +367,14 @@ final class StepCounterTests: XCTestCase {
         let measuredZero = [sample(start + 30, steps: 100), sample(start + 31, steps: 100)]
         XCTAssertEqual(StepCounter.total(measuredZero), 0)
 
-        let unknownDay = DayMetrics(dateKey: "2026-12-24", state: "sleep", restingHR: 52, lnRMSSD: 4.1, hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: start, sleepEndUnix: start + 25200, strain: 0, steps: nil)
-        let stationaryDay = DayMetrics(dateKey: "2026-12-24", state: "sleep", restingHR: 52, lnRMSSD: 4.1, hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: start, sleepEndUnix: start + 25200, strain: 0, steps: 0)
+        // Use the same local calendar as FitnessAgeModel's measurement window.
+        let dayFormatter = DateFormatter()
+        dayFormatter.calendar = .current
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        let fixtureDayKey = dayFormatter.string(from: now)
+        let unknownDay = DayMetrics(dateKey: fixtureDayKey, state: "sleep", restingHR: 52, lnRMSSD: 4.1, hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: start, sleepEndUnix: start + 25200, strain: 0, steps: nil)
+        let stationaryDay = DayMetrics(dateKey: fixtureDayKey, state: "sleep", restingHR: 52, lnRMSSD: 4.1, hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: start, sleepEndUnix: start + 25200, strain: 0, steps: 0)
         XCTAssertEqual(FitnessAgeModel.baselineCoverage(days: [unknownDay], asOf: now).stepDays, 0)
         XCTAssertEqual(FitnessAgeModel.baselineCoverage(days: [stationaryDay], asOf: now).stepDays, 1)
 

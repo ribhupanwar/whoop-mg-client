@@ -1090,6 +1090,8 @@ final class StressEngineV2Tests: XCTestCase {
         let syncKey = "strap.history.lastComplete.v1"
         let pubKey = "strap.history.lastPublishedCanonical.v1"
         let revKey = "strap.history.publishedRevision.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let prevIncomplete = defaults.object(forKey: incompleteKey)
         let prevSync = defaults.object(forKey: syncKey)
         let prevPub = defaults.object(forKey: pubKey)
         let prevRev = defaults.object(forKey: revKey)
@@ -1097,11 +1099,14 @@ final class StressEngineV2Tests: XCTestCase {
             if let prevSync { defaults.set(prevSync, forKey: syncKey) } else { defaults.removeObject(forKey: syncKey) }
             if let prevPub { defaults.set(prevPub, forKey: pubKey) } else { defaults.removeObject(forKey: pubKey) }
             if let prevRev { defaults.set(prevRev, forKey: revKey) } else { defaults.removeObject(forKey: revKey) }
+            if let prevIncomplete { defaults.set(prevIncomplete, forKey: incompleteKey) } else { defaults.removeObject(forKey: incompleteKey) }
         }
         let durableReceipt = Date(timeIntervalSince1970: 1_800_049_500)
         defaults.set(durableReceipt, forKey: syncKey)
         defaults.removeObject(forKey: pubKey)
         defaults.removeObject(forKey: revKey)
+        // This fixture represents a completed transfer, not an interrupted one.
+        defaults.removeObject(forKey: incompleteKey)
 
         let relaunched = BandLink(restoreIdentifier: nil)
         XCTAssertEqual(relaunched.lastHistorySyncAt, durableReceipt)
