@@ -293,3 +293,125 @@ extension LiveRRArchiveTests {
         wait(for: [write, barrier], timeout: 20, enforceOrder: true)
     }
 }
+
+extension LiveRRArchiveTests {
+    private var restoreRRKey: String { "strap.live.rr.samples.v1" }
+    private var restoreRRMarker: String { "legacy_live_rr_preferences_imported" }
+
+    /// Only synthetic records. Exercise the ZIP writer, strict reader, staging,
+    /// startup activation and post-restore legacy migration, not a SQL surrogate.
+    private func withRRPreferenceBackup(_ data: Data,
+                                        configureSource: (HistoryDatabase) throws -> Void = { _ in },
+                                        _ check: (URL, URL, URL, UserDefaults) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let support = root.appendingPathComponent("source")
+        let docs = root.appendingPathComponent("docs")
+        let destination = root.appendingPathComponent("target")
+        let suite = "rr-restore-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        do { try configureSource(HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))) }
+        let zip = try PersistenceDiagnostics.write(support: support, documents: docs,
+            preferences: [restoreRRKey: data], destinationDirectory: root, fullBackup: true)
+        try check(zip, destination, docs, defaults)
+    }
+
+    private func applyRRBackup(_ zip: URL, _ target: URL, _ docs: URL, _ defaults: UserDefaults) throws {
+        let preview = try StrapBackup.inspect(zip)
+        defer { StrapBackup.discard(preview) }
+        try StrapBackup.stage(preview, support: target)
+        try StrapBackup.activatePending(support: target, documents: docs, defaults: defaults)
+    }
+
+    func testFullRestoreEmptyRRTableDoesNotCertifyUnmigratedLegacyPreferences() throws {
+        let samples = [record(100).sample, record(200).sample]
+        let bytes = try JSONEncoder().encode(samples)
+        try withRRPreferenceBackup(bytes) { zip, target, docs, defaults in
+            for _ in 0..<2 {
+                try applyRRBackup(zip, target, docs, defaults)
+                let db = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
+                XCTAssertEqual(try db.liveRR(from: 0, through: 300), try samples.map { try LiveRRRecord.legacy($0) })
+                XCTAssertEqual(try db.metadata(restoreRRMarker), "1")
+                XCTAssertEqual(try db.migrateLegacyLiveRR(data: bytes).count, 2)
+            }
+        }
+    }
+
+    func testUnreceiptedPartialSourcePreservesTwoNativeIDsAndAddsOnlyNovelLegacySamples() throws {
+        let native = record(101, id: "a"), other = record(101, id: "b")
+        let novel = LiveSample(unix: 101, heartRate: 61, rrIntervalsMS: [850])
+        let data = try JSONEncoder().encode([native.sample, novel, novel])
+        try withRRPreferenceBackup(data, configureSource: { _ = try $0.commitLiveRR([native, other]) }) { zip, target, docs, defaults in
+            let dbURL = target.appendingPathComponent("strap-history-v18.sqlite")
+            // A clean installation may have already imported its own empty cache.
+            do { _ = try HistoryDatabase(url: dbURL).migrateLegacyLiveRR([]) }
+            try applyRRBackup(zip, target, docs, defaults)
+            let result = try HistoryDatabase(url: dbURL).liveRR(from: 101, through: 101)
+            let expected = [native, other, try LiveRRRecord.legacy(novel)]
+            XCTAssertEqual(result.map(\.id).sorted(), expected.map(\.id).sorted())
+        }
+    }
+
+    func testConflictingExistingNativeIDDoesNotHideAnUnmigratedBackupSample() throws {
+        let incoming = record(100, id: "same-id"), existing = record(200, id: "same-id")
+        let data = try JSONEncoder().encode([incoming.sample])
+        try withRRPreferenceBackup(data, configureSource: { _ = try $0.commitLiveRR([incoming]) }) { zip, target, docs, defaults in
+            let url = target.appendingPathComponent("strap-history-v18.sqlite")
+            do { _ = try HistoryDatabase(url: url).commitLiveRR([existing]) }
+            try applyRRBackup(zip, target, docs, defaults)
+            let db = try HistoryDatabase(url: url)
+            XCTAssertEqual(try db.liveRR(from: 0, through: 300), [try LiveRRRecord.legacy(incoming.sample), existing])
+        }
+    }
+
+    func testSourceReceiptDoesNotManufactureLegacyIDsFromRecentNotificationCache() throws {
+        let native = record(150)
+        let data = try JSONEncoder().encode([native.sample])
+        try withRRPreferenceBackup(data, configureSource: {
+            _ = try $0.migrateLegacyLiveRR([])
+            _ = try $0.commitLiveRR([native])
+        }) { zip, target, docs, defaults in
+            try applyRRBackup(zip, target, docs, defaults)
+            let db = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
+            XCTAssertEqual(try db.migrateLegacyLiveRR(data: data).count, 1)
+            XCTAssertEqual(try db.liveRR(from: 0, through: 300), [native])
+        }
+    }
+
+    func testIncomingReceiptDoesNotSuppressAnExistingDestinationsDifferentLegacyPreference() throws {
+        let source = record(150), local = record(250).sample
+        let sourceData = try JSONEncoder().encode([source.sample])
+        let localData = try JSONEncoder().encode([local])
+        try withRRPreferenceBackup(sourceData, configureSource: {
+            _ = try $0.migrateLegacyLiveRR([])
+            _ = try $0.commitLiveRR([source])
+        }) { zip, target, docs, defaults in
+            defaults.set(localData, forKey: restoreRRKey)
+            try applyRRBackup(zip, target, docs, defaults)
+            let db = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
+            XCTAssertEqual(defaults.data(forKey: restoreRRKey), localData)
+            XCTAssertNil(try db.metadata(restoreRRMarker))
+            XCTAssertEqual(try db.migrateLegacyLiveRR(data: localData).count, 2)
+            XCTAssertEqual(try db.liveRR(from: 0, through: 300), [source, try LiveRRRecord.legacy(local)])
+        }
+    }
+
+    func testMalformedAdoptedRRPreferenceRollsBackRowsAndReceipt() throws {
+        var bad = try JSONEncoder().encode((0..<1500).map { record($0).sample })
+        bad.removeLast()
+        bad.append(contentsOf: ",invalid]".utf8)
+        try withRRPreferenceBackup(bad) { zip, target, docs, defaults in
+            XCTAssertThrowsError(try applyRRBackup(zip, target, docs, defaults))
+            let db = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
+            XCTAssertEqual(try db.liveRRCount(), 0)
+            XCTAssertNil(try db.metadata(restoreRRMarker))
+            XCTAssertNil(defaults.object(forKey: restoreRRKey))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("restore-pending").path))
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: target.path).contains { $0.hasPrefix("restore-rejected-") })
+            XCTAssertNoThrow(try StrapBackup.activatePending(support: target, documents: docs, defaults: defaults))
+        }
+    }
+}

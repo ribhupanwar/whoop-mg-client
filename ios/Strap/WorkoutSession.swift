@@ -122,28 +122,78 @@ final class WorkoutHistory {
         }
     }
 
-    private var currentArchiveReadable: Bool {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return true }
-        guard let data = try? Data(contentsOf: fileURL) else { return false }
-        return (try? JSONDecoder().decode([WorkoutSession].self, from: data)) != nil
+    // A failed read must never be mistaken for an empty archive during a write.
+    private func read(_ url: URL) throws -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            return nil
+        }
+    }
+
+    private func writableSessions() throws -> [WorkoutSession] {
+        if let bytes = try read(fileURL) { return try JSONDecoder().decode([WorkoutSession].self, from: bytes) }
+        guard let original = defaults?.object(forKey: key) else { return [] }
+        guard let bytes = original as? Data else { throw CocoaError(.fileReadCorruptFile) }
+        return try JSONDecoder().decode([WorkoutSession].self, from: bytes)
+    }
+
+    private var finishURL: URL { fileURL.appendingPathExtension("pending-finish") }
+
+    func pendingFinish() throws -> WorkoutSession? {
+        guard let bytes = try read(finishURL) else { return nil }
+        let snapshot = try JSONDecoder().decode(WorkoutSession.self, from: bytes)
+        guard snapshot.phase == .saved, let end = snapshot.endedAt, end >= snapshot.startedAt else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return snapshot
+    }
+
+    enum FinishCommit: Equatable { case inserted, alreadyCommitted, rejected }
+
+    // Journal the complete, immutable first stop before attempting the archive.
+    // If both writes are unavailable the caller retains its in-memory intent.
+    func commitFinish(_ snapshot: WorkoutSession) -> FinishCommit {
+        do {
+            if let pending = try pendingFinish() {
+                guard pending == snapshot else { return .rejected }
+            } else {
+                try FileManager.default.createDirectory(at: finishURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(snapshot).write(to: finishURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+            }
+            var sessions = try writableSessions()
+            if let existing = sessions.first(where: { $0.id == snapshot.id }) {
+                return existing == snapshot ? .alreadyCommitted : .rejected
+            }
+            sessions.append(snapshot)
+            return persist(sessions) ? .inserted : .rejected
+        } catch { return .rejected }
+    }
+
+    @discardableResult
+    func clearPendingFinish(id: UUID) -> Bool {
+        do {
+            guard let snapshot = try pendingFinish() else { return true }
+            guard snapshot.id == id else { return false }
+            try FileManager.default.removeItem(at: finishURL)
+            return true
+        } catch { return false }
     }
 
     @discardableResult
     func save(_ session: WorkoutSession) -> Bool {
-        guard currentArchiveReadable else { return false }
-        var sessions = all()
-        if let index = sessions.firstIndex(where: { $0.id == session.id }) {
-            sessions[index] = session
-        } else {
-            sessions.append(session)
-        }
+        guard var sessions = try? writableSessions() else { return false }
+        if let index = sessions.firstIndex(where: { $0.id == session.id }) { sessions[index] = session }
+        else { sessions.append(session) }
         return persist(sessions)
     }
 
     @discardableResult
     func delete(id: UUID) -> Bool {
-        guard currentArchiveReadable else { return false }
-        return persist(all().filter { $0.id != id })
+        guard let sessions = try? writableSessions() else { return false }
+        do {
+            if try pendingFinish()?.id == id, !clearPendingFinish(id: id) { return false }
+        } catch { return false }
+        return persist(sessions.filter { $0.id != id })
     }
 }
 enum WorkoutGPSAvailability: Equatable {

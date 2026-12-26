@@ -134,6 +134,39 @@ private final class TestStravaCredentialStore {
 final class StravaDirectIntegrationTests: XCTestCase {
     private let baseUnix: Double = 1_780_000_000
 
+    @MainActor
+    func testBandSportRequiresUnambiguousSessionEvidenceAndPreservesPayload() throws {
+        let session = ActivitySession(startUnix: 1_000, endUnix: 2_800, kind: "run", steps: 0,
+            meanHR: 110, walkTicks: 0, runTicks: 1)
+        typealias Hint = ContinuousActivityIntelligence.ContinuousSession
+        func hint(_ from: Int, _ to: Int, _ sport: ContinuousActivityIntelligence.SportKind) -> Hint {
+            .init(startUnix: from, endUnix: to, sport: sport, confidence: 0.9, provenance: .r21Primary,
+                  meanHRBPM: nil, meanDynAccelG: 0, pausedSeconds: 0, orientationChanges: 0, spectralConsistencyCPM: nil)
+        }
+        let previous = hint(600, 1_001, .walking), exact = hint(1_000, 2_800, .rowing)
+        let shifted = hint(1_010, 2_790, .cycling), other = hint(1_020, 2_789, .walking)
+        let baseline = try XCTUnwrap(StravaDirectSyncManager.canonicalWorkout(from: session, heartRates: [(2_000, 110)]))
+        func check(_ hints: [Hint], _ expected: StravaSportKind, line: UInt = #line) throws {
+            let result = try XCTUnwrap(StravaDirectSyncManager.canonicalWorkout(
+                from: session, heartRates: [(2_000, 110)], continuousCandidates: hints))
+            XCTAssertEqual(result.sport, expected, line: line)
+            XCTAssertEqual(result.canonicalID, baseline.canonicalID, line: line)
+            XCTAssertEqual(result.samples, baseline.samples, line: line)
+            XCTAssertEqual(result.startedAtUnix, baseline.startedAtUnix, line: line)
+            XCTAssertEqual(result.endedAtUnix, baseline.endedAtUnix, line: line)
+        }
+        try check([previous], .indoorRun)
+        try check([hint(900, 1_000, .walking)], .indoorRun)
+        try check([hint(1_000, 1_010, .walking)], .indoorRun) // equal start alone is not identity
+        try check([previous, exact, shifted], .row)
+        try check([shifted, exact, previous], .row)
+        try check([previous, shifted], .indoorRide)
+        try check([shifted, other], .indoorRun)
+        try check([other, shifted], .indoorRun)
+        try check([exact, hint(1_000, 2_800, .walking)], .indoorRun)
+        try check([hint(1_000, 2_800, .unknown)], .indoorRun)
+    }
+
     private func tempDir() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("strap-strava-\(UUID().uuidString)", isDirectory: true)
     }
@@ -737,16 +770,98 @@ final class StravaDirectIntegrationTests: XCTestCase {
         queue.clearTransientAuthState()
         XCTAssertEqual(queue.pendingJobsCount(), 1)
 
-        // Switch to Athlete B: A's W1 receipt must NOT leak, and pending W2 must upload cleanly!
+        // Switch to Athlete B: A's W1 receipt must NOT leak, AND A's queued W2 must NOT
+        // be uploaded to B without explicit authorization. B's own W3 uploads cleanly.
+        try queue.switchAccount(to: 202)
+        let w3 = makeGPSWorkout(startOffset: 9_000, duration: 600)
+        XCTAssertTrue(try queue.enqueue(w3))
         let resB = await queue.flush(credentials: credsB)
         XCTAssertEqual(resB, .uploaded)
         XCTAssertFalse(queue.uploadedIDs().contains(w1.canonicalID), "Athlete A receipts must not leak to Athlete B")
-        XCTAssertTrue(queue.uploadedIDs().contains(w2.canonicalID))
+        XCTAssertFalse(queue.uploadedIDs().contains(w2.canonicalID), "Athlete A queued workout must NOT upload to Athlete B without authorization")
+        XCTAssertTrue(queue.uploadedIDs().contains(w3.canonicalID))
 
-        // Switching back to Athlete A restores A's dedup ledger for W1!
+        // Switching back to Athlete A uploads A's preserved queued W2 cleanly!
         XCTAssertTrue(try queue.switchAccount(to: 101))
         XCTAssertTrue(queue.uploadedIDs().contains(w1.canonicalID))
-        XCTAssertFalse(queue.uploadedIDs().contains(w2.canonicalID))
+        XCTAssertFalse(queue.uploadedIDs().contains(w3.canonicalID))
+        let resA2 = await queue.flush(credentials: credsA)
+        XCTAssertEqual(resA2, .uploaded)
+        XCTAssertTrue(queue.uploadedIDs().contains(w2.canonicalID))
+    }
+
+    func testRoute01OutboxFileRemovedOnlyAfterPersistedReadableReceiptAndUnrelatedKept() async throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files, credentialStore: TestStravaCredentialStore().store)
+
+        let wMatch = makeGPSWorkout(startOffset: 100, duration: 300)
+        let wOther = makeGPSWorkout(startOffset: 20_000, duration: 300)
+        XCTAssertTrue(try queue.enqueue(wMatch, revision: 2, ownerAthleteID: 101))
+        XCTAssertTrue(try queue.enqueue(wOther, revision: 1, ownerAthleteID: 101))
+
+        let jobsDir = dir.appendingPathComponent("strava_jobs", isDirectory: true)
+        let matchFile = jobsDir.appendingPathComponent(wMatch.canonicalID + ".json")
+        let otherFile = jobsDir.appendingPathComponent(wOther.canonicalID + ".json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: matchFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path))
+
+        // Injected corrupt receipts ledger failure leaves BOTH outbox files untouched.
+        let receiptsURL = dir.appendingPathComponent("strava_receipts.json")
+        try Data("corrupt-receipts".utf8).write(to: receiptsURL)
+        XCTAssertThrowsError(try queue.markExternallyUploaded(
+            canonicalID: wMatch.canonicalID,
+            activityID: 999,
+            source: .phoneGPSRun,
+            sport: .run,
+            startedAtUnix: wMatch.startedAtUnix,
+            endedAtUnix: wMatch.endedAtUnix,
+            distanceMeters: wMatch.distanceMeters,
+            revision: 2,
+            athleteID: 101
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: matchFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path))
+
+        // With healthy ledger, matching file disappears on disk while unrelated file remains.
+        try? FileManager.default.removeItem(at: receiptsURL)
+        try queue.markExternallyUploaded(
+            canonicalID: wMatch.canonicalID,
+            activityID: 999,
+            source: .phoneGPSRun,
+            sport: .run,
+            startedAtUnix: wMatch.startedAtUnix,
+            endedAtUnix: wMatch.endedAtUnix,
+            distanceMeters: wMatch.distanceMeters,
+            revision: 2,
+            athleteID: 101
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: matchFile.path), "Exact matching outbox file must be deleted on disk")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path), "Unrelated queued outbox file must remain untouched")
+
+        let persisted = try XCTUnwrap(try queue.uploadedReceipts()[wMatch.canonicalID])
+        XCTAssertEqual(persisted.revision, 2)
+        XCTAssertEqual(persisted.athleteID, 101)
+
+        // Relaunched queue still sees persisted receipt and single remaining pending file.
+        let relaunched = WatchStravaUploadQueue(files: files, credentialStore: TestStravaCredentialStore().store)
+        XCTAssertTrue(relaunched.uploadedIDs().contains(wMatch.canonicalID))
+        XCTAssertEqual(relaunched.pendingJobsCount(), 1)
+
+        // Repeated external mark is idempotent and leaves unrelated file intact.
+        try relaunched.markExternallyUploaded(
+            canonicalID: wMatch.canonicalID,
+            activityID: 999,
+            source: .phoneGPSRun,
+            sport: .run,
+            startedAtUnix: wMatch.startedAtUnix,
+            endedAtUnix: wMatch.endedAtUnix,
+            distanceMeters: wMatch.distanceMeters,
+            revision: 2,
+            athleteID: 101
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherFile.path))
     }
 
     func testPermanentFailureDoesNotStarveSubsequentValidWorkout() async throws {

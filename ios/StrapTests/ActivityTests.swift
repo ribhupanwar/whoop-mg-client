@@ -760,6 +760,32 @@ extension ActivityStoreTests {
 }
 
 extension ActivityStoreTests {
+    func testLiveExportObserverRunsOnlyAfterVerifiedLocalCommit() {
+        let key = "strap.live.sessions.v1"
+        let record = LiveActivityRecord(dateKey: "synthetic", startedUnix: 100, endedUnix: 400,
+            meanHR: 90, maxHR: 120, beats: 60, hrv: .empty, zoneSeconds: [])
+        var observed = [LiveActivityRecord]()
+        let observe: (LiveActivityRecord) -> Void = { saved in
+            XCTAssertEqual(self.store.liveActivities(), [saved])
+            observed.append(saved)
+        }
+        let damaged = Data("broken".utf8)
+        defaults.set(damaged, forKey: key)
+        XCTAssertEqual(store.saveLive(record, onPersisted: observe), .unreadableArchive)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertEqual(defaults.data(forKey: key), damaged)
+        defaults.removeObject(forKey: key)
+        let invalid = LiveActivityRecord(dateKey: "synthetic", startedUnix: 100, endedUnix: 400,
+            meanHR: .infinity, maxHR: nil, beats: 0, hrv: .empty, zoneSeconds: [])
+        XCTAssertEqual(store.saveLive(invalid, onPersisted: observe), .encodingFailed)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertNil(defaults.object(forKey: key))
+        XCTAssertEqual(store.saveLive(record, onPersisted: observe), .persisted(record.id))
+        XCTAssertEqual(observed, [record])
+        let reopened = ActivityStore(defaults: UserDefaults(suiteName: suiteName)!)
+        XCTAssertEqual(reopened.liveActivities(), observed)
+    }
+
     func testCorruptLiveArchiveSurvivesSaveAndDelete() {
         let key = "strap.live.sessions.v1"
         let damaged = Data("{not valid JSON".utf8)

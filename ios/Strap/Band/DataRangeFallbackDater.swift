@@ -54,7 +54,7 @@ public final class DataRangeFallbackDater {
 
     private func isDataRangeValid(_ dataRange: DataRangeResponse?) -> Bool {
         guard let dataRange,
-              dataRange.hasValidRingGeometry,
+              dataRange.hasUsableRange,
               dataRange.hasBacklog,
               let oldest = dataRange.oldestUnix,
               let newest = dataRange.newestUnix,

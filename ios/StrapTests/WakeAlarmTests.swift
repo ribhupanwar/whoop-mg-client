@@ -105,4 +105,91 @@ final class WakeAlarmTests: XCTestCase {
         XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
         XCTAssertFalse(WakeAlarm.isBandConfirmed(for: now))
     }
+
+    func testAlarmConfirmationBindsToDeviceGenerationAndReconcilesGetAlarmResponse() throws {
+        let prevEpoch = WakeAlarm.bandConfirmedEpoch
+        defer { WakeAlarm.bandConfirmedEpoch = prevEpoch }
+
+        let targetEpoch = 1_800_100_000
+        WakeAlarm.confirmBandAlarm(deviceID: "band-A", generation: 1, epoch: targetEpoch)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, targetEpoch)
+        XCTAssertEqual(WakeAlarm.bandConfirmedDeviceID, "band-A")
+        XCTAssertEqual(WakeAlarm.bandConfirmedGeneration, 1)
+
+        // Switching to another band clears stale alarm confirmation immediately
+        WakeAlarm.clearBandConfirmationIfDeviceChanged(currentDeviceID: "band-B")
+        XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+        XCTAssertNil(WakeAlarm.bandConfirmedDeviceID)
+
+        // GET_ALARM_TIME (0x43) armed vs disabled decoding
+        var armedFrame: [UInt8] = [0x24, 1, BandCommand.getAlarmTime.rawValue, 1, 0x01, 4, 1, 1]
+        for shift in stride(from: 0, to: 32, by: 8) {
+            armedFrame.append(UInt8(truncatingIfNeeded: UInt32(targetEpoch) >> shift))
+        }
+        let parsedArmed = try XCTUnwrap(Gen5AlarmTimeResponse.decodeFromCommandResponse(armedFrame))
+        XCTAssertTrue(parsedArmed.isArmed)
+        XCTAssertEqual(parsedArmed.epochSeconds, targetEpoch)
+
+        let disabledFrame: [UInt8] = [0x24, 2, BandCommand.getAlarmTime.rawValue, 2, 0x01, 1, 0]
+        let parsedDisabled = try XCTUnwrap(Gen5AlarmTimeResponse.decodeFromCommandResponse(disabledFrame))
+        XCTAssertFalse(parsedDisabled.isArmed)
+        XCTAssertNil(parsedDisabled.epochSeconds)
+
+        // Failed result code does not decode as confirmed
+        let failedFrame: [UInt8] = [0x24, 3, BandCommand.getAlarmTime.rawValue, 3, 0x05, 4, 1, 1, 0, 0, 0, 0]
+        XCTAssertNil(Gen5AlarmTimeResponse.decodeFromCommandResponse(failedFrame))
+    }
+
+    func testAlarm01RequiresFirmwareConfirmationAndRejectsMismatchFailureAndTimeout() {
+        let prevEpoch = WakeAlarm.bandConfirmedEpoch
+        defer { WakeAlarm.bandConfirmedEpoch = prevEpoch }
+
+        let link = BandLink(restoreIdentifier: nil)
+        let targetEpoch = 1_800_200_000
+
+        // 1. ATT write completion alone leaves bandConfirmedEpoch nil until firmware confirms.
+        WakeAlarm.bandConfirmedEpoch = nil
+        link.armPendingAlarmForTesting(
+            deviceID: "band-A",
+            opcode: BandHaptics.alarmOpcode,
+            targetEpoch: targetEpoch,
+            seq: 11,
+            simulateATTWriteCompleted: true
+        )
+        XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+
+        // 2. Wrong sequence response must be ignored.
+        let wrongSeqResp: [UInt8] = [0x24, 1, BandHaptics.alarmOpcode, 99, 0x01]
+        link.feedClockCommandResponseForTesting(wrongSeqResp)
+        XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+
+        // 3. Matching sequence negative response leaves alarm unconfirmed.
+        let rejectedResp: [UInt8] = [0x24, 2, BandHaptics.alarmOpcode, 11, 0x05]
+        link.feedClockCommandResponseForTesting(rejectedResp)
+        XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+
+        // 4. Matching sequence positive firmware response confirms device + epoch.
+        link.armPendingAlarmForTesting(
+            deviceID: "band-A",
+            opcode: BandHaptics.alarmOpcode,
+            targetEpoch: targetEpoch,
+            seq: 12,
+            simulateATTWriteCompleted: true
+        )
+        let okResp: [UInt8] = [0x24, 3, BandHaptics.alarmOpcode, 12, 0x01]
+        link.feedClockCommandResponseForTesting(okResp)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, targetEpoch)
+        XCTAssertEqual(WakeAlarm.bandConfirmedDeviceID, "band-A")
+
+        // 5. Silent timeout after ATT write clears pending confirmation and fallback phone alert remains active.
+        link.armPendingAlarmForTesting(
+            deviceID: "band-A",
+            opcode: BandHaptics.alarmOpcode,
+            targetEpoch: targetEpoch + 3600,
+            seq: 13,
+            simulateATTWriteCompleted: true
+        )
+        link.expireAlarmConfirmationTimeoutForTesting(deviceID: "band-A")
+        XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+    }
 }

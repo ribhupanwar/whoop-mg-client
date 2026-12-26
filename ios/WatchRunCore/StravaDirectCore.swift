@@ -610,8 +610,29 @@ enum StravaActivityFileEncoder {
             ]
         }
 
+        var segIdx = 0
+        var lastFIT = startFIT
         for sample in effectiveRecords {
             let ts = try fitTimestamp(sample.unix)
+            if workout.segments.count > 1 {
+                while segIdx + 1 < workout.segments.count,
+                      sample.unix >= workout.segments[segIdx + 1].startUnix {
+                    let pauseTS = try fitTimestamp(min(sample.unix, max(workout.startedAtUnix, workout.segments[segIdx].endUnix)))
+                    let clampedPause = max(lastFIT, pauseTS)
+                    body.append(0x01)
+                    appendLE(clampedPause, to: &body)
+                    body.append(0) // timer
+                    body.append(4) // stop_all
+                    let resumeTS = max(clampedPause, ts)
+                    body.append(0x01)
+                    appendLE(resumeTS, to: &body)
+                    body.append(0) // timer
+                    body.append(0) // start
+                    lastFIT = resumeTS
+                    segIdx += 1
+                }
+            }
+            lastFIT = max(lastFIT, ts)
             body.append(0x02)
             appendLE(ts, to: &body)
             if hasGPS {
@@ -1188,6 +1209,36 @@ struct StravaUploadedReceipt: Codable, Equatable {
     let endedAtUnix: Double
     let distanceMeters: Double
     let uploadedAtUnix: Double
+    var revision: Int? = nil
+    var athleteID: Int? = nil
+
+    init(
+        canonicalID: String,
+        externalID: String,
+        activityID: Int?,
+        uploadID: Int?,
+        source: StravaWorkoutSource,
+        sport: StravaSportKind,
+        startedAtUnix: Double,
+        endedAtUnix: Double,
+        distanceMeters: Double,
+        uploadedAtUnix: Double,
+        revision: Int? = nil,
+        athleteID: Int? = nil
+    ) {
+        self.canonicalID = canonicalID
+        self.externalID = externalID
+        self.activityID = activityID
+        self.uploadID = uploadID
+        self.source = source
+        self.sport = sport
+        self.startedAtUnix = startedAtUnix
+        self.endedAtUnix = endedAtUnix
+        self.distanceMeters = distanceMeters
+        self.uploadedAtUnix = uploadedAtUnix
+        self.revision = revision
+        self.athleteID = athleteID
+    }
 
     /// Prevents duplicate Strava entries across Watch, iPhone, MG Band, and HealthKit
     /// even if uploaded via another route or slightly trimmed at pause boundaries.

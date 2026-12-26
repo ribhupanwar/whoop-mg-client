@@ -1048,6 +1048,26 @@ final class HistoryDatabase {
         return Int(sqlite3_column_int64(statement, 0))
     }
 
+    /// Read one exact key/payload pair from the existing personal history.
+    /// This is projection admission only, never a peer or ACK frontier.
+    func verifiedCanonicalProjectionTail(atOrBefore now: Int) throws -> Int? {
+        let statement = try prepare("SELECT unix,payload FROM history_sample ORDER BY unix DESC LIMIT 1")
+        defer { sqlite3_finalize(statement) }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        guard let unix = Int(exactly: sqlite3_column_int64(statement, 0)),
+              (DataRangeResponse.minPlausibleUnix...DataRangeResponse.maxPlausibleUnix).contains(unix),
+              unix <= now else {
+            throw Failure(message: "Retained metrics tail has an unverified timestamp.")
+        }
+        let sample = try decoder.decode(V18Sample.self, from: blob(statement, column: 1))
+        guard sample.header.version == 18, sample.unix == unix else {
+            throw Failure(message: "Retained metrics tail has an inconsistent record identity.")
+        }
+        return unix
+    }
+
     /// A cold launch must not rely on hydrated samples or the unscoped
     /// global V18 tail to prove that this band is caught up. Only use a
     /// clean, device-attributed durable checkpoint whose exact row still
@@ -1316,7 +1336,6 @@ final class HistoryDatabase {
                         revisionArchive: URL? = nil,
                         documentsCapturesDirectory: URL? = nil,
                         backupCapturesDirectory: URL? = nil,
-                        legacyLiveRRImported: Bool = false,
                         legacyJSON: URL? = nil,
                         allowMalformedLegacy: Bool = false,
                         accompanyingWrites: () throws -> Void) throws {
@@ -1351,12 +1370,76 @@ final class HistoryDatabase {
                     backupCapturesDirectory: backupCapturesDirectory
                 )
             }
-            if legacyLiveRRImported, try metadata("legacy_live_rr_preferences_imported") == nil {
-                try setMetadata("legacy_live_rr_preferences_imported", value: "1")
-            }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
         }
+    }
+
+    func rolledBackRestore(token: String) throws -> Bool {
+        guard let db, sqlite3_get_autocommit(db) != 0 else { return false }
+        return try metadata("restore:" + token) == nil
+    }
+
+    struct RejectedRRPreference: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// Called only while adopting a previously absent legacy preference, inside
+    /// the restore transaction. An RR count (including zero) is not an import
+    /// receipt. Nor does the destination's receipt certify an incoming cache.
+    func restoreAdoptedLiveRRPreference(_ data: Data, source: URL?) throws {
+        guard transactionDepth > 0 else { throw Failure(message: "R-R restore requires the enclosing restore transaction.") }
+        let key = "legacy_live_rr_preferences_imported"
+        let archive = try source.map { try HistoryDatabase(url: $0, readOnly: true) }
+        let hasRR = try archive?.hasTable("live_rr_record") == true
+        if hasRR, let archive, try archive.hasTable("history_meta"),
+           let receipt = try archive.metadata(key) {
+            guard receipt == "1" else { throw RejectedRRPreference(message: "Unrecognized R-R migration receipt.") }
+            // Native notifications were restored by their actual IDs. Do not
+            // manufacture additional legacy IDs from their post-migration cache.
+            try setMetadata(key, value: "1")
+            return
+        }
+        // For an unreceipted source, retain novel preference samples with
+        // their usual deterministic legacy IDs. A sample already represented
+        // in the source's native rows is not proof of another notification.
+        let matched = try hasRR ? archive?.prepare("SELECT payload FROM live_rr_record WHERE unix = ?") : nil
+        defer { sqlite3_finalize(matched) }
+        let retained = try hasRR ? prepare("SELECT payload FROM live_rr_record WHERE source_id = ?") : nil
+        defer { sqlite3_finalize(retained) }
+        try LegacyJSONArrayReader.forEachBatch(LiveSample.self, data: data) { rows in
+            var missing: [LiveRRRecord] = []
+            for sample in rows {
+                var represented = false
+                if let matched, let retained, let archive {
+                    sqlite3_reset(matched)
+                    guard sqlite3_bind_int64(matched, 1, Int64(sample.unix)) == SQLITE_OK else { throw archive.failure() }
+                    while true {
+                        let status = sqlite3_step(matched)
+                        if status == SQLITE_DONE { break }
+                        guard status == SQLITE_ROW else { throw archive.failure() }
+                        let row = try archive.decoder.decode(LiveRRRecord.self, from: archive.blob(matched, column: 0))
+                        guard row.sample == sample else { continue }
+                        // Existing target IDs win on conflicts. A matching row
+                        // in just the backup is not proof it reached the target.
+                        sqlite3_reset(retained)
+                        guard sqlite3_bind_text(retained, 1, row.id, -1, transient) == SQLITE_OK else { throw failure() }
+                        let stored = sqlite3_step(retained)
+                        if stored == SQLITE_DONE { continue }
+                        guard stored == SQLITE_ROW else { throw failure() }
+                        if try decoder.decode(LiveRRRecord.self, from: blob(retained, column: 0)).sample == sample {
+                            represented = true; break
+                        }
+                    }
+                }
+                if !represented { missing.append(try LiveRRRecord.legacy(sample)) }
+            }
+            _ = try insertLiveRR(missing)
+        }
+        // Mark only after the complete input succeeded. Its rows, receipt and
+        // normal restore marker share the outer SQLite transaction.
+        try setMetadata(key, value: "1")
     }
 
     /// A legacy backup can contain duplicate seconds across JSON batches.
@@ -2650,73 +2733,104 @@ final class HistoryDatabase {
         return rows
     }
 
-    /// Incremental O(new) durable persistence of continuous automatic workouts.
-    /// Queries & deduplicates only the overlapping time window [minStart-600, maxEnd+600]
-    /// so historical workouts older than 72h are preserved without unbounded RAM growth.
+    /// Limit lookups by candidate duration, not a fixed lookback. If an
+    /// earlier session has IoU >= 1/2 with [start, end], the intersection is
+    /// at most the candidate duration d and the union is at least end -
+    /// earlierStart + 1. Therefore earlierStart >= start - d. A later
+    /// matching start cannot exceed end. The extra 60 seconds preserve
+    /// existing start-jitter tolerance, also requiring actual overlap.
+    static func continuousWorkoutCandidateStarts(start: Int, end: Int) throws -> ClosedRange<Int> {
+        guard start >= 0, end >= start, end < Int.max else {
+            throw Failure(message: "Invalid continuous workout interval")
+        }
+        let duration = end - start + 1
+        return max(0, start - max(duration, 60))...max(end, start + min(60, Int.max - start))
+    }
+
+    /// Incremental persistence of continuous automatic workouts using a
+    /// duration-bounded primary-key lookup per candidate. Replace only a
+    /// matched row, without rewriting unrelated or older workouts. Keep the
+    /// existing schema so all previously saved sessions remain readable.
     func persistContinuousWorkouts(
         source: String,
         sessions: [ContinuousActivityIntelligence.ContinuousSession]
     ) throws {
         guard !source.isEmpty, !sessions.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
-        let minWin = (sessions.map(\.startUnix).min() ?? 0) - 600
-        let maxWin = (sessions.map(\.endUnix).max() ?? 0) + 600
         try transaction {
             let existingSt = try prepare("""
-                SELECT payload FROM continuous_activity_session
+                SELECT start_unix, payload FROM continuous_activity_session
                 WHERE source = ? AND start_unix BETWEEN ? AND ?
                 ORDER BY start_unix ASC
                 """)
             defer { sqlite3_finalize(existingSt) }
-            guard sqlite3_bind_text(existingSt, 1, source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_int64(existingSt, 2, Int64(max(0, minWin))) == SQLITE_OK,
-                  sqlite3_bind_int64(existingSt, 3, Int64(maxWin)) == SQLITE_OK else { throw failure() }
-            var merged: [ContinuousActivityIntelligence.ContinuousSession] = []
-            while true {
-                let status = sqlite3_step(existingSt)
-                if status == SQLITE_DONE { break }
-                guard status == SQLITE_ROW else { throw failure() }
-                merged.append(try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(existingSt, column: 0)))
-            }
-            for cand in sessions {
-                var replaced = false
-                for idx in merged.indices {
-                    let prev = merged[idx]
-                    let inter = max(0, min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1)
-                    let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
-                    if abs(prev.startUnix - cand.startUnix) <= 60 || (union > 0 && Double(inter) / Double(union) >= 0.5) {
-                        let rankCand = cand.provenance == .r21Primary ? 3 : (cand.provenance == .r22Tag6Fallback ? 2 : 1)
-                        let rankPrev = prev.provenance == .r21Primary ? 3 : (prev.provenance == .r22Tag6Fallback ? 2 : 1)
-                        // Allow delayed R21/R22 backfill evidence to refine prior V18-only detections
-                        if rankCand > rankPrev || (rankCand == rankPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence))) {
-                            merged[idx] = cand
-                        }
-                        replaced = true
-                        break
-                    }
-                }
-                if !replaced { merged.append(cand) }
-            }
-            let ordered = merged.sorted { $0.startUnix < $1.startUnix }
-            let maxEnd = ordered.map(\.endUnix).max() ?? 0
-            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ? AND start_unix BETWEEN ? AND ?")
+            let del = try prepare("DELETE FROM continuous_activity_session WHERE source = ? AND start_unix = ?")
             defer { sqlite3_finalize(del) }
-            guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_int64(del, 2, Int64(max(0, minWin))) == SQLITE_OK,
-                  sqlite3_bind_int64(del, 3, Int64(maxWin)) == SQLITE_OK,
-                  sqlite3_step(del) == SQLITE_DONE else { throw failure() }
-
             let ins = try prepare("INSERT OR REPLACE INTO continuous_activity_session (source, start_unix, sport, payload) VALUES (?, ?, ?, ?)")
             defer { sqlite3_finalize(ins) }
-            for row in ordered {
-                let encoded = try encoder.encode(row)
+
+            var maxEnd = 0
+            for cand in sessions {
+                let range = try Self.continuousWorkoutCandidateStarts(start: cand.startUnix, end: cand.endUnix)
+                sqlite3_reset(existingSt); sqlite3_clear_bindings(existingSt)
+                guard sqlite3_bind_text(existingSt, 1, source, -1, transient) == SQLITE_OK,
+                      sqlite3_bind_int64(existingSt, 2, Int64(range.lowerBound)) == SQLITE_OK,
+                      sqlite3_bind_int64(existingSt, 3, Int64(range.upperBound)) == SQLITE_OK else { throw failure() }
+                var match: ContinuousActivityIntelligence.ContinuousSession?
+                while true {
+                    let status = sqlite3_step(existingSt)
+                    if status == SQLITE_DONE { break }
+                    guard status == SQLITE_ROW else { throw failure() }
+                    let keyStart = sqlite3_column_int64(existingSt, 0)
+                    let prev = try decoder.decode(ContinuousActivityIntelligence.ContinuousSession.self, from: blob(existingSt, column: 1))
+                    guard Int64(prev.startUnix) == keyStart else {
+                        throw Failure(message: "Continuous workout key does not match payload")
+                    }
+                    _ = try Self.continuousWorkoutCandidateStarts(start: prev.startUnix, end: prev.endUnix)
+                    let inter = min(prev.endUnix, cand.endUnix) - max(prev.startUnix, cand.startUnix) + 1
+                    let union = max(prev.endUnix, cand.endUnix) - min(prev.startUnix, cand.startUnix) + 1
+                    // Exact ceil(union/2) avoids floating-point boundary
+                    // rounding and multiplication overflow for unusual timestamps.
+                    if inter > 0 && (abs(prev.startUnix - cand.startUnix) <= 60 || inter >= union / 2 + union % 2) {
+                        // Never displace a different overlapping session if the
+                        // exact durable key exists. Otherwise retain the existing
+                        // oldest-first deterministic matching rule. Ambiguous old
+                        // duplicates are not silently scrubbed.
+                        if match == nil || prev.startUnix == cand.startUnix {
+                            match = prev
+                        }
+                    }
+                }
+                guard sqlite3_reset(existingSt) == SQLITE_OK else { throw failure() }
+                if let prev = match {
+                    let rankCand = cand.provenance == .r21Primary ? 3 : (cand.provenance == .r22Tag6Fallback ? 2 : 1)
+                    let rankPrev = prev.provenance == .r21Primary ? 3 : (prev.provenance == .r22Tag6Fallback ? 2 : 1)
+                    // Retain the existing evidence preference for delayed backfill.
+                    guard rankCand > rankPrev || (rankCand == rankPrev && (cand.durationS > prev.durationS || (cand.durationS == prev.durationS && cand.confidence >= prev.confidence))) else {
+                        maxEnd = max(maxEnd, prev.endUnix)
+                        continue
+                    }
+                    if prev == cand {
+                        maxEnd = max(maxEnd, prev.endUnix)
+                        continue
+                    }
+                    if prev.startUnix != cand.startUnix {
+                        sqlite3_reset(del); sqlite3_clear_bindings(del)
+                        guard sqlite3_bind_text(del, 1, source, -1, transient) == SQLITE_OK,
+                              sqlite3_bind_int64(del, 2, Int64(prev.startUnix)) == SQLITE_OK,
+                              sqlite3_step(del) == SQLITE_DONE else { throw failure() }
+                    }
+                }
+
+                let encoded = try encoder.encode(cand)
                 sqlite3_reset(ins); sqlite3_clear_bindings(ins)
                 guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_int64(ins, 2, Int64(row.startUnix)) == SQLITE_OK,
-                      sqlite3_bind_text(ins, 3, row.sport.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
+                      sqlite3_bind_int64(ins, 2, Int64(cand.startUnix)) == SQLITE_OK,
+                      sqlite3_bind_text(ins, 3, cand.sport.rawValue, -1, transient) == SQLITE_OK else { throw failure() }
                 let bStat = encoded.withUnsafeBytes {
                     sqlite3_bind_blob(ins, 4, $0.baseAddress, Int32(encoded.count), transient)
                 }
                 guard bStat == SQLITE_OK, sqlite3_step(ins) == SQLITE_DONE else { throw failure() }
+                maxEnd = max(maxEnd, cand.endUnix)
             }
             try setMetadata("continuous_activity_backfill_v1:" + source, value: String(maxEnd))
         }

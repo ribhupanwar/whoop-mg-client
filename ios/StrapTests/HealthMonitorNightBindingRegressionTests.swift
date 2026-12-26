@@ -72,6 +72,41 @@ final class HealthMonitorNightBindingRegressionTests: XCTestCase {
         XCTAssertEqual(aliasOnly[.respiration].baselineDays, 0)
     }
 
+    func testHistoricalDateAliasCannotSupplySeventhPhysicalNight() {
+        let night = session()
+        let history = (1...6).map { day(night, key: "2026-12-0\(7 - $0)", offset: -86400 * $0) }
+        let alias = day(night, key: "2026-11-30", offset: -6 * 86400)
+        for rows in [history + [alias], [alias] + history] {
+            let reading = HealthMonitor.make(days: rows + [day(night, key: "2026-12-07")],
+                                             session: night, calendar: travel)[.respiration]
+            XCTAssertEqual(reading.baselineDays, 6)
+            XCTAssertNil(reading.reference)
+            XCTAssertEqual(reading.status, .calibrating)
+        }
+    }
+
+    func testAmbiguousHistoricalMeasurementIsExcludedPerVitalAndOrderIndependently() {
+        let night = session()
+        let original = day(night, key: "2026-12-06", offset: -86400)
+        for aliasKey in ["2026-12-06", "2026-12-05"] {
+            let conflict = day(night, key: aliasKey, rpm: 21, offset: -86400)
+            for rows in [[original, conflict], [conflict, original]] {
+                let monitor = HealthMonitor.make(days: rows, session: night, calendar: india)
+                XCTAssertEqual(monitor[.respiration].baselineDays, 0)
+                XCTAssertEqual(monitor[.rhr].baselineDays, 1)
+            }
+        }
+    }
+
+    func testEarlierKeyCannotImportOverlappingOrFutureSleepIntoBaseline() {
+        let night = session()
+        for offset in [-60, 86400] {
+            let wrong = day(night, key: "2026-12-04", offset: offset)
+            XCTAssertEqual(HealthMonitor.make(days: [wrong], session: night,
+                                              calendar: india)[.respiration].baselineDays, 0)
+        }
+    }
+
     func testMissingOrInvalidRecordedZoneUsesProvidedCalendar() {
         for zone in [nil, "invalid/zone"] as [String?] {
             let night = session(zone: zone)

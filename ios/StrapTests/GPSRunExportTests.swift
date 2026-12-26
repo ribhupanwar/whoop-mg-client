@@ -75,6 +75,57 @@ final class GPSRunExportTests: XCTestCase {
         XCTAssertThrowsError(try GPSRunExport.render(old, format: .fit))
         XCTAssertNoThrow(try GPSRunExport.render(old, format: .gpx))
     }
+
+    func testRoute01MultiSegmentGPXAndFITPreservePauseSegmentationWithoutInventingRoute() throws {
+        let seg1 = [
+            GPSRunPoint(latitude: 28.5000, longitude: 77.2000, unix: 1_798_000_000, accuracyMeters: 3),
+            GPSRunPoint(latitude: 28.5010, longitude: 77.2000, unix: 1_798_000_030, accuracyMeters: 3),
+        ]
+        let seg2 = [
+            GPSRunPoint(latitude: 28.5020, longitude: 77.2000, unix: 1_798_000_120, accuracyMeters: 3),
+            GPSRunPoint(latitude: 28.5030, longitude: 77.2000, unix: 1_798_000_150, accuracyMeters: 3),
+        ]
+        let segmented = GPSRunRecord(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000000456")!,
+            startedAt: Date(timeIntervalSince1970: 1_798_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_798_000_150),
+            movingSeconds: 60,
+            distanceMeters: 222.4,
+            splitSeconds: [],
+            route: seg1 + seg2,
+            routeSegments: [seg1, seg2]
+        )
+
+        let gpx = String(decoding: try GPSRunExport.render(segmented, format: .gpx), as: UTF8.self)
+        XCTAssertEqual(gpx.components(separatedBy: "<trkseg>").count - 1, 2)
+
+        let canonical = StravaDirectSyncManager.canonicalWorkout(from: segmented)
+        XCTAssertEqual(canonical.segments.count, 2)
+        XCTAssertGreaterThan(canonical.segments[0].distanceMeters ?? 0, 100)
+        XCTAssertGreaterThan(canonical.segments[1].distanceMeters ?? 0, 100)
+        let tcx = String(decoding: try StravaActivityFileEncoder.encodeTCX(canonical), as: UTF8.self)
+        XCTAssertEqual(tcx.components(separatedBy: "<Lap ").count - 1, 2)
+        let fit = try StravaActivityFileEncoder.encodeFIT(canonical)
+        XCTAssertEqual(String(data: fit[8..<12], encoding: .ascii), ".FIT")
+        let directFit = try GPSRunExport.render(segmented, format: .fit)
+        XCTAssertEqual(String(data: directFit[8..<12], encoding: .ascii), ".FIT")
+
+        // Empty route stays unavailable (never fabricates phone route points).
+        let empty = GPSRunRecord(
+            id: UUID(),
+            startedAt: Date(timeIntervalSince1970: 1_798_000_000),
+            endedAt: Date(timeIntervalSince1970: 1_798_000_100),
+            movingSeconds: 100,
+            distanceMeters: 0,
+            splitSeconds: [],
+            route: []
+        )
+        XCTAssertThrowsError(try GPSRunExport.render(empty, format: .gpx))
+        let indoor = StravaDirectSyncManager.canonicalWorkout(from: empty)
+        XCTAssertTrue(indoor.isIndoor)
+        XCTAssertTrue(indoor.samples.isEmpty)
+        XCTAssertTrue(indoor.segments.isEmpty)
+    }
 }
 
 private final class GPXCollector: NSObject, XMLParserDelegate {

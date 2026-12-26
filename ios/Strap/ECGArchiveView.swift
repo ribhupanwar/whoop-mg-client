@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 struct ECGArchiveView: View {
     let load: @MainActor () async throws -> [ArchivedECGSegment]
     @State private var segments: [ArchivedECGSegment] = []
+    @State private var sessions: [ArchivedECGSession] = []
+    @State private var sessionSelection: ArchivedECGSession.ID?
     @State private var selection: ArchivedECGSegment.ID?
     @State private var comparison: ArchivedECGSegment.ID?
     @State private var zoom = 1
@@ -13,7 +15,15 @@ struct ECGArchiveView: View {
     @State private var exportDocument: ECGSegmentDocument?
     @State private var exporting = false
 
-    private var selected: ArchivedECGSegment? { segments.first { $0.id == selection } }
+    private var selectedSession: ArchivedECGSession? {
+        sessions.first { $0.id == sessionSelection } ?? sessions.first
+    }
+    private var visibleSegments: [ArchivedECGSegment] {
+        selectedSession?.segments ?? segments
+    }
+    private var selected: ArchivedECGSegment? {
+        visibleSegments.first { $0.id == selection } ?? visibleSegments.first
+    }
     private var compared: ArchivedECGSegment? { segments.first { $0.id == comparison } }
 
     var body: some View {
@@ -24,9 +34,23 @@ struct ECGArchiveView: View {
                 } else if loading {
                     ProgressView("Reading saved ECG…")
                 } else if let selected {
+                    if let activeSession = selectedSession {
+                        sessionSummaryCard(activeSession)
+                    }
                     Panel {
+                        if sessions.count > 1 {
+                            Picker("Session", selection: $sessionSelection) {
+                                ForEach(sessions) { session in
+                                    sessionLabel(session).tag(Optional(session.id))
+                                }
+                            }
+                            .onChange(of: sessionSelection) {
+                                selection = selectedSession?.segments.first?.id
+                                comparison = nil
+                            }
+                        }
                         Picker("Segment", selection: $selection) {
-                            ForEach(segments) { segment in
+                            ForEach(visibleSegments) { segment in
                                 segmentLabel(segment).tag(Optional(segment.id))
                             }
                         }
@@ -51,6 +75,7 @@ struct ECGArchiveView: View {
                     ForEach(pair) { segment in
                         waveform(segment, lower: lower, upper: upper)
                     }
+                    Hint("Passive WHOOP MG archive in uncalibrated native units. Discrete sessions split at >2s gaps; no clinical rhythm classification or active acquisition commands.")
                 } else {
                     Text("No ECG waveform segments have been saved for this band.")
                         .foregroundStyle(Color.appMuted)
@@ -68,6 +93,49 @@ struct ECGArchiveView: View {
                       contentType: .json, defaultFilename: "STRAP-ECG") { result in
             if case .failure(let error) = result { exportError = error.localizedDescription }
             exportDocument = nil
+        }
+    }
+
+    private func sessionLabel(_ session: ArchivedECGSession) -> Text {
+        Text("\(session.label) · \(session.startDate.formatted(date: .abbreviated, time: .shortened)) (\(session.segments.count) seg)")
+    }
+
+    private func sessionSummaryCard(_ session: ArchivedECGSession) -> some View {
+        Panel {
+            CardHead(title: "\(session.label) session", trailing: session.state.rawValue)
+            Text("\(session.segments.count) continuous segments · \(session.totalSamples) samples · \(session.durationSeconds)s span")
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+            if session.allFlatline {
+                Text("Signal shape: flatline / constant wire codes")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appWarn)
+            }
+            if session.lostContactObserved {
+                Text("Lead contact loss observed in raw status bits")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appWarn)
+            }
+            if !session.unreadableReasons.isEmpty {
+                Text("Quality flags: \(session.unreadableReasons.joined(separator: ", "))")
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appWarn)
+            }
+            if let source = session.source {
+                Text("Device provenance: \(source)")
+                    .font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+            }
+            Button("Export session") {
+                do {
+                    exportError = nil
+                    exportDocument = ECGSegmentDocument(data: try session.exportData())
+                    exporting = true
+                } catch {
+                    exportError = error.localizedDescription
+                }
+            }
+            .foregroundStyle(Color.appAccent)
         }
     }
 
@@ -98,7 +166,7 @@ struct ECGArchiveView: View {
                 }
             }
             .frame(height: 108)
-            Text("\(segment.captureLabel) · \(segment.samples.count) samples · native codes")
+            Text("\(segment.captureLabel) · \(segment.samples.count) samples · \(segment.wireSignalShape.rawValue) · native codes")
                 .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)
             Button("Export segment") {
@@ -122,11 +190,20 @@ struct ECGArchiveView: View {
         defer { loading = false }
         do {
             let saved = try await load()
+            let grouped = ArchivedECGSession.group(saved)
             segments = saved
-            if !saved.contains(where: { $0.id == selection }) { selection = saved.first?.id }
+            sessions = grouped
+            if !grouped.contains(where: { $0.id == sessionSelection }) {
+                sessionSelection = grouped.first?.id
+            }
+            if !visibleSegments.contains(where: { $0.id == selection }) {
+                selection = visibleSegments.first?.id
+            }
             if !saved.contains(where: { $0.id == comparison }) { comparison = nil }
         } catch is CancellationError {
             segments = []
+            sessions = []
+            sessionSelection = nil
             selection = nil
             comparison = nil
         } catch {

@@ -18,6 +18,7 @@ from whoop.health import (
     sleep_coach,
     sleep_debt,
     spo2_candidate_summary,
+    strain_additional_hours,
     strain_label,
     strain_score,
     stress_score,
@@ -601,6 +602,18 @@ class TestSleepCoach(unittest.TestCase):
         self.assertEqual(clock_label(390), "06:30")
         self.assertEqual(clock_label(-182), "20:58")
         self.assertEqual(clock_label(1440), "00:00")
+
+    def test_day_strain_increases_need_up_to_cap_and_missing_stays_zero(self):
+        baseline = sleep_coach([8.0, 8.0, 8.0], 390, tomorrow="easy", day_strain=None)
+        low = sleep_coach([8.0, 8.0, 8.0], 390, tomorrow="easy", day_strain=7.0)
+        high = sleep_coach([8.0, 8.0, 8.0], 390, tomorrow="easy", day_strain=21.0)
+        self.assertAlmostEqual(baseline.need_h, 8.0)
+        self.assertAlmostEqual(low.need_h, 8.25)
+        self.assertAlmostEqual(high.need_h, 8.75)
+        self.assertLess(high.bedtime_min, low.bedtime_min)
+        self.assertAlmostEqual(strain_additional_hours(-2.0), 0.0)
+        self.assertAlmostEqual(strain_additional_hours(float("nan")), 0.0)
+        self.assertAlmostEqual(strain_additional_hours(28.0), 0.75)
 
 
 class TestSpo2CandidateSummary(unittest.TestCase):

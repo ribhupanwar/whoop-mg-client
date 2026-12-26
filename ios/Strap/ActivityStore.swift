@@ -11,7 +11,86 @@ struct WorkSet: Codable, Equatable, Identifiable {
     var reps: Int
     var loadKG: Double
 
-    var volumeKG: Double { Double(reps) * loadKG }
+    /// The set is self-reported. Invalid legacy values remain stored, but
+    /// cannot become a measured zero or trap while formatting a summary.
+    var volumeKG: Double? {
+        guard reps > 0, loadKG.isFinite, loadKG >= 0 else { return nil }
+        let volume = Double(reps) * loadKG
+        guard Int(exactly: volume.rounded()) != nil else { return nil }
+        return volume
+    }
+}
+
+/// One validation contract for persistence and both manual-set displays.
+/// Check the aggregate as well as individual fields: otherwise individually
+/// valid sets can overflow the total rep count or the rounded volume.
+struct ManualSetTotals: Equatable {
+    let reps: Int
+    let volumeKG: Double
+    let roundedVolumeKG: Int
+
+    static func calculate(_ sets: [WorkSet]) -> ManualSetTotals? {
+        var reps = 0
+        var volume = 0.0
+        for set in sets {
+            guard let setVolume = set.volumeKG else { return nil }
+            let sum = reps.addingReportingOverflow(set.reps)
+            guard !sum.overflow else { return nil }
+            reps = sum.partialValue
+            volume += setVolume
+            guard volume.isFinite else { return nil }
+        }
+        guard let rounded = Int(exactly: volume.rounded()) else { return nil }
+        return ManualSetTotals(reps: reps, volumeKG: volume, roundedVolumeKG: rounded)
+    }
+
+    static func parseLoad(_ input: String, decimalSeparator: String = Locale.current.decimalSeparator ?? ".") -> Double? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !decimalSeparator.isEmpty,
+              decimalSeparator == "." || !trimmed.contains(".") else { return nil }
+        let localized = trimmed.replacingOccurrences(of: decimalSeparator, with: ".")
+        // Permit local decimal keypad digits without accepting arbitrary
+        // Unicode numbers (such as superscripts or fractions).
+        let normalized = String(localized.map { character -> Character in
+            guard character.unicodeScalars.count == 1,
+                  let scalar = character.unicodeScalars.first,
+                  CharacterSet.decimalDigits.contains(scalar),
+                  let digit = character.wholeNumberValue, (0...9).contains(digit) else { return character }
+            return Character(String(digit))
+        })
+        // Keep the raw text until saving; a failed numeric parse must not
+        // silently retain the old load or become zero. Accept decimal forms,
+        // including a pasted exponent; grouping separators are not accepted.
+        guard normalized.range(of: #"^[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"#,
+                               options: .regularExpression) != nil,
+              let load = Double(normalized), load.isFinite, load >= 0 else { return nil }
+        // Reject a nonzero value that underflowed to zero.
+        let mantissa = normalized.split(whereSeparator: { $0 == "e" || $0 == "E" }).first
+        if load == 0, mantissa?.contains(where: { "123456789".contains($0) }) == true { return nil }
+        return load
+    }
+
+    static func formatLoad(_ load: Double, decimalSeparator: String = Locale.current.decimalSeparator ?? ".") -> String {
+        var text = String(load)
+        if text.hasSuffix(".0") { text.removeLast(2) }
+        return text.replacingOccurrences(of: ".", with: decimalSeparator)
+    }
+
+    static func resolvingEdits(_ sets: [WorkSet], editedLoads: [UUID: String],
+                               decimalSeparator: String = Locale.current.decimalSeparator ?? ".") -> [WorkSet]? {
+        var resolved = sets
+        for index in resolved.indices {
+            guard let text = editedLoads[resolved[index].id] else { continue }
+            guard let load = parseLoad(text, decimalSeparator: decimalSeparator) else { return nil }
+            resolved[index].loadKG = load
+        }
+        guard calculate(resolved) != nil else { return nil }
+        return resolved
+    }
+
+    static let invalidMessage = "Enter positive repetitions and a finite, nonnegative load. The combined total must fit in the supported numeric range."
+
+    var summary: String { "\(reps) reps · \(roundedVolumeKG) kg" }
 }
 
 /// A self-entered session. Never mixed into strain or recovery — those stay
@@ -46,12 +125,14 @@ struct ManualActivity: Codable, Equatable, Identifiable {
         self.mergedFrom = mergedFrom
     }
 
-    var totalReps: Int { sets.reduce(0) { $0 + $1.reps } }
-    var volumeKG: Double { sets.reduce(0.0) { $0 + $1.volumeKG } }
+    var setTotals: ManualSetTotals? { ManualSetTotals.calculate(sets) }
+    var totalReps: Int? { setTotals?.reps }
+    var volumeKG: Double? { setTotals?.volumeKG }
 
     var summary: String {
         if kind.usesSets, !sets.isEmpty {
-            return "\(sets.count) sets · \(totalReps) reps · \(Int(volumeKG.rounded())) kg"
+            guard let totals = setTotals else { return "\(sets.count) sets · totals unavailable" }
+            return "\(sets.count) sets · \(totals.summary)"
         }
         return "\(minutes) min"
     }
@@ -259,6 +340,9 @@ final class ActivityStore {
     @discardableResult
     func save(_ activity: ManualActivity) -> Bool {
         do {
+            guard activity.setTotals != nil else {
+                throw PersistenceDiagnostics.Failure(message: ManualSetTotals.invalidMessage)
+            }
             var items = try strictManualActivities()
             if let index = items.firstIndex(where: { $0.id == activity.id }) { items[index] = activity }
             else { items.append(activity) }
@@ -272,6 +356,9 @@ final class ActivityStore {
     func restoreMissingManual(_ activity: ManualActivity) throws -> Bool {
         var items = try strictManualActivities()
         guard !items.contains(where: { $0.id == activity.id }) else { return false }
+        // Restore is an explicit recovery of retained history, not a new
+        // measurement. Preserve legacy invalid sets exactly; totals stay nil
+        // until the owner explicitly corrects them.
         items.append(activity)
         try persistManual(items)
         return true
@@ -299,6 +386,9 @@ final class ActivityStore {
             name: title.isEmpty ? first.kind.label + " (merged)" : title, minutes: minutes,
             sets: selected.flatMap(\.sets), notes: selected.map { $0.name + ": " + $0.notes }.joined(separator: "\n"),
             mergedFrom: selected)
+        guard merged.setTotals != nil else {
+            throw PersistenceDiagnostics.Failure(message: ManualSetTotals.invalidMessage)
+        }
         try archiveManualRevision(original)
         let updated = items.filter { !ids.contains($0.id) } + [merged]
         defaults.set(try JSONEncoder().encode(updated), forKey: manualKey)
@@ -344,19 +434,36 @@ final class ActivityStore {
         return try? JSONDecoder().decode([LiveActivityRecord].self, from: bytes)
     }
 
-    func saveLive(_ record: LiveActivityRecord) {
-        guard var items = readableLiveActivities() else { return }
-        if let index = items.firstIndex(where: { $0.id == record.id }) {
-            items[index] = record
-        } else {
-            items.append(record)
-        }
-        if let data = try? JSONEncoder().encode(items) {
-            defaults.set(data, forKey: liveKey)
-        }
+    enum LiveSaveReceipt: Equatable {
+        case persisted(UUID), unreadableArchive, encodingFailed, writeUnverified
+    }
+
+    private static let liveLock = NSLock()
+
+    // Gate publication/export on a synchronized local write and exact readback.
+    // Never hold the persistence lock while calling an observer.
+    @discardableResult
+    func saveLive(_ record: LiveActivityRecord, onPersisted: ((LiveActivityRecord) -> Void)? = nil) -> LiveSaveReceipt {
+        let receipt = persistLive(record)
+        if case .persisted = receipt { onPersisted?(record) }
+        return receipt
+    }
+
+    private func persistLive(_ record: LiveActivityRecord) -> LiveSaveReceipt {
+        Self.liveLock.lock()
+        defer { Self.liveLock.unlock() }
+        guard var items = readableLiveActivities() else { return .unreadableArchive }
+        if let index = items.firstIndex(where: { $0.id == record.id }) { items[index] = record }
+        else { items.append(record) }
+        guard let data = try? JSONEncoder().encode(items) else { return .encodingFailed }
+        defaults.set(data, forKey: liveKey)
+        guard defaults.synchronize(), defaults.data(forKey: liveKey) == data else { return .writeUnverified }
+        return .persisted(record.id)
     }
 
     func deleteLive(id: UUID) {
+        Self.liveLock.lock()
+        defer { Self.liveLock.unlock() }
         guard let existing = readableLiveActivities() else { return }
         let items = existing.filter { $0.id != id }
         if let data = try? JSONEncoder().encode(items) {

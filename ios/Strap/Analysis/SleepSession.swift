@@ -126,12 +126,30 @@ struct SleepSession: Codable, Equatable {
     /// A user wake acknowledgement survives refinements, but does not
     /// authorize a later night or physiological sleep beyond the user's tap.
     func matchesManualWake(sessionID: String?, confirmedAtUnix: Int?) -> Bool {
-        guard !isEdited, let sessionID, matchesSameLogicalNight(expectedSessionID: sessionID) else { return false }
+        guard !isEdited, let sessionID, endUnix > startUnix else { return false }
         if lifecycleID == sessionID { return true }
         let parts = sessionID.split(separator: "-")
-        guard parts.count == 2, let previousEnd = Int(parts[1]) else { return false }
+        guard parts.count == 2, let previousStart = Int(parts[0]), let previousEnd = Int(parts[1]),
+              previousStart > 0, previousEnd > previousStart else { return false }
+        // Acknowledging a wake never confirms new sleep after the actual tap.
         // Legacy records without a tap timestamp may contract, never extend.
-        return endUnix <= (confirmedAtUnix ?? previousEnd)
+        guard endUnix <= (confirmedAtUnix ?? previousEnd) else { return false }
+        if matchesSameLogicalNight(expectedSessionID: sessionID) { return true }
+
+        // An explicit wake can be acknowledged against a partial archive.
+        // Late backfill may add an earlier onset by more than the ordinary
+        // 2-hour identity tolerance while retaining the entire exact period
+        // the user saw. This is a stronger, *containment-only* identity
+        // witness, not a same-day/overlap heuristic or an onset correction.
+        // Keep both original receipt and tap bound; do not chain receipts or
+        // authorize later sleep, ambiguous fragments, or a missing tap.
+        guard let confirmedAtUnix, previousEnd <= confirmedAtUnix,
+              startUnix > 0, sourceStartUnix > 0,
+              previousStart >= startUnix, previousStart >= sourceStartUnix,
+              previousEnd <= endUnix,
+              previousEnd - previousStart >= SleepDetect.minSleepS,
+              endUnix - startUnix <= 24 * 3600 else { return false }
+        return true
     }
 
     /// End-only refinements must not invalidate an already observed onset.

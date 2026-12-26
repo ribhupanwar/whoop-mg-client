@@ -2,8 +2,10 @@
 
 Reads capture members directly, never extracts them or writes to SQLite.
 Only raw-wire, independently CRC-validated Format-1 frames contribute.
-Statistics describe received occurrences, not unique measurements. Compare
-archives separately; firmware labels are explicit capture markers only.
+Statistics describe occurrences, not unique measurements or authenticated
+sensor origin. Direction counts preserve inbound, outbound and unknown evidence
+separately. Compare archives separately; member-level firmware cohorts disclose
+conflicting capture markers and inbound wire-reported identity.
 No physiological units, validity rule, or scoring behavior is inferred.
 """
 from __future__ import annotations
@@ -149,41 +151,89 @@ def relationship_counts(inner: bytes, counts: Counter) -> None:
 
 
 class MemberAudit:
-    def __init__(self, *, wire_observer=None):
+    def __init__(self, *, wire_observer=None, wire_frame_observer=None):
+        # Legacy observers receive every CRC-valid occurrence, including unknown
+        # direction. New consumers can inspect the same verified frame metadata.
         self.wire_observer = wire_observer
+        self.wire_frame_observer = wire_frame_observer
         self.counts = Counter()
         self.histograms = {offset: Counter() for offset in OFFSETS}
         self.reassemblers = {}
         self.firmware = set()
         self.wire_history_starts = set()
+        self.inbound_wire_history_starts = set()
+        self.unverified_direction_wire_history_starts = set()
+        self.outbound_wire_history_starts = set()
 
     def marker(self, obj):
+        if "marker" in obj and not isinstance(obj["marker"], str):
+            self.corrupt_record()
+            return
+        if obj.get("marker") in ("session_start", "session_end"):
+            self.counts["session_boundary_markers"] += 1
+            self.retire_routes("session_boundary")
         value = obj.get("firmware")
         if isinstance(value, str) and re.fullmatch(r"\d{1,3}(?:\.\d{1,6}){2,3}", value):
             self.firmware.add(value)
 
+    @staticmethod
+    def wire_versions(identities):
+        return {identity.split("/sp", 1)[0] for identity in identities}
+
     @property
     def cohort(self):
-        if len(self.firmware) == 1:
-            return "marker:" + next(iter(self.firmware))
+        inbound = self.wire_versions(self.inbound_wire_history_starts)
+        unverified = self.wire_versions(self.unverified_direction_wire_history_starts)
+        # A member may span several firmware identities. Neither an unverified
+        # direction nor an outbound packet certifies band-reported firmware.
         if self.firmware:
-            return "mixed_markers"
-        if len(self.wire_history_starts) == 1:
-            return "wire_history_start:" + next(iter(self.wire_history_starts))
-        return "mixed_wire_history_start" if self.wire_history_starts else "unlabelled"
+            if inbound - self.firmware:
+                return "conflicting_marker_wire_firmware"
+            if unverified - self.firmware:
+                return "unverified_marker_wire_firmware_conflict"
+            if len(self.firmware) > 1:
+                return "mixed_markers"
+            if len(self.inbound_wire_history_starts) > 1:
+                return "mixed_wire_history_start"
+            return "marker:" + next(iter(self.firmware))
+        if self.inbound_wire_history_starts:
+            if len(self.inbound_wire_history_starts) > 1:
+                return "mixed_wire_history_start"
+            if unverified - inbound:
+                return "mixed_or_unverified_wire_history_start"
+            return "wire_history_start:" + next(iter(self.inbound_wire_history_starts))
+        if self.unverified_direction_wire_history_starts:
+            return "unverified_direction_history_start"
+        if self.outbound_wire_history_starts:
+            return "unverified_outbound_history_start"
+        return "unlabelled"
 
-    def discard_route(self, route):
-        # Preserve evidence of errors and incomplete bytes before resetting.
+    def discard_route(self, route, reason=None):
+        # Preserve error counters and abandoned incomplete bytes once. An
+        # interrupted partial is not automatically a failed CRC.
         previous = self.reassemblers.pop(route, None)
         if previous is not None:
             self.counts["bad_wire_frames"] += previous.bad_frames
             self.counts["dropped_wire_bytes"] += previous.dropped_bytes
             self.counts["partial_wire_bytes"] += previous.pending
+            if reason and previous.pending:
+                self.counts[f"partial_bytes_retired_{reason}"] += previous.pending
+                self.counts[f"partial_routes_retired_{reason}"] += 1
+
+    def retire_routes(self, reason=None):
+        for route in list(self.reassemblers):
+            self.discard_route(route, reason)
+
+    def corrupt_record(self):
+        self.counts["corrupt_lines"] += 1
+        # Its missing route or content cannot supply any pending fragment.
+        self.retire_routes("corrupt_record")
 
     def chunk(self, channel, payload):
         self.counts["raw_chunks"] += 1
         if not isinstance(channel, str) or not channel or len(channel) > 128:
             self.counts["missing_or_invalid_route"] += 1
+            self.retire_routes("unknown_route")
             return
         route = channel.lower()
         if (route.startswith(("fd4b0007", "00002a37", "00002a19"))
@@ -192,15 +242,18 @@ class MemberAudit:
             return
         if not isinstance(payload, bytes) or len(payload) > MAX_CHUNK_BYTES:
             self.counts["bad_chunk"] += 1
-            self.discard_route(route)
+            self.discard_route(route, "bad_chunk")
             return
         if route not in self.reassemblers:
             if len(self.reassemblers) >= MAX_ROUTES:
                 self.counts["route_limit_rejections"] += 1
                 return
             self.reassemblers[route] = FrameReassembler(GEN5_PROFILE)
-        for inner in self.reassemblers[route].feed(payload):
+        for frame in self.reassemblers[route].feed_with_metadata(payload):
+            inner = frame.inner
+            direction = frame.wire_direction
             self.counts["wire_crc_verified"] += 1
+            self.counts[f"wire_crc_verified_{direction}"] += 1
             count_r28_candidate(inner, self.counts)
             count_reference_motion_source(inner, self.counts)
             count_reference_record_layout(inner, self.counts)
@@ -213,12 +266,23 @@ class MemberAudit:
             count_reference_config_summary(inner, self.counts)
             if self.wire_observer is not None:
                 self.wire_observer(route, inner)
+            if self.wire_frame_observer is not None:
+                self.wire_frame_observer(route, frame)
             hs = decode_history_start_wire(inner)
             if hs is not None:
                 self.counts["history_start_wire_frames"] += 1
-                self.wire_history_starts.add(
-                    f"{hs['firmware']}/sp{hs['sigproc']}/hw{hs['hardware_family']}-pcba{hs['pcba_revision']}-opt{hs['optical_revision']}"
+                identity = (
+                    f"{hs['firmware']}/sp{hs['sigproc']}/hw{hs['hardware_family']}"
+                    f"-pcba{hs['pcba_revision']}-opt{hs['optical_revision']}"
                 )
+                self.wire_history_starts.add(identity)
+                self.counts[f"history_start_wire_frames_{direction}"] += 1
+                if direction == "inbound":
+                    self.inbound_wire_history_starts.add(identity)
+                elif direction == "outbound":
+                    self.outbound_wire_history_starts.add(identity)
+                else:
+                    self.unverified_direction_wire_history_starts.add(identity)
             if len(inner) == 112 and inner[:2] == b"\x2f\x12":
                 relationship_counts(inner, self.counts)
                 for offset in OFFSETS:
@@ -236,7 +300,7 @@ class MemberAudit:
 
     def json_record(self, obj):
         if not isinstance(obj, dict):
-            self.counts["corrupt_lines"] += 1
+            self.corrupt_record()
             return
         if "marker" in obj or obj.get("type") == "marker":
             self.marker(obj)
@@ -252,8 +316,10 @@ class MemberAudit:
                 payload = bytes.fromhex(value)
             except ValueError:
                 self.counts["bad_chunk"] += 1
-                if isinstance(route, str):
-                    self.discard_route(route.lower())
+                if isinstance(route, str) and route and len(route) <= 128:
+                    self.discard_route(route.lower(), "bad_chunk")
+                else:
+                    self.retire_routes("unknown_route")
                 return
             self.chunk(route, payload)
         elif "frame" in obj or obj.get("event") == "frame":
@@ -261,13 +327,23 @@ class MemberAudit:
             self.counts["explicit_frame_rows_ignored"] += 1
 
     def finish(self):
-        self.counts["bad_wire_frames"] += sum(r.bad_frames for r in self.reassemblers.values())
-        self.counts["dropped_wire_bytes"] += sum(r.dropped_bytes for r in self.reassemblers.values())
-        self.counts["partial_wire_bytes"] += sum(r.pending for r in self.reassemblers.values())
+        # Idempotent retirement, including errors and remaining fragments.
+        self.retire_routes("capture_end")
+        if "conflict" in self.cohort or self.cohort == "mixed_or_unverified_wire_history_start":
+            self.counts["firmware_provenance_conflicted_members"] = 1
 
 
-def read_member(stream, suffix, *, wire_observer=None):
-    audit = MemberAudit(wire_observer=wire_observer)
+def read_member(stream, suffix, *, wire_observer=None, wire_frame_observer=None):
+    """Read one independent capture member.
+
+    wire_observer(route, inner) retains its legacy all-CRC-occurrence contract.
+    wire_frame_observer(route, ReassembledFrame) includes checked envelope
+    direction metadata. Count only inbound as inbound—not as peer authentication.
+    Unknown/outbound observations remain available for forensic compatibility.
+    Neither observer receives assertion-only frame mirrors.
+    """
+    audit = MemberAudit(wire_observer=wire_observer,
+                       wire_frame_observer=wire_frame_observer)
     if suffix == ".strapcap":
         for kind, channel, _, payload in compact_capture.records_from_stream(stream, strict=True):
             if kind == compact_capture.CHUNK:
@@ -280,9 +356,9 @@ def read_member(stream, suffix, *, wire_observer=None):
                     if isinstance(obj, dict):
                         audit.marker(obj)
                     else:
-                        audit.counts["corrupt_lines"] += 1
+                        audit.corrupt_record()
                 except (ValueError, UnicodeError):
-                    audit.counts["corrupt_lines"] += 1
+                    audit.corrupt_record()
     else:
         # No temporary output files. The ZIP member's CRC is checked on EOF.
         with io.TextIOWrapper(stream, encoding="utf-8", errors="strict") as lines:
@@ -292,7 +368,7 @@ def read_member(stream, suffix, *, wire_observer=None):
                 try:
                     obj = json.loads(line)
                 except ValueError:
-                    audit.counts["corrupt_lines"] += 1
+                    audit.corrupt_record()
                     continue
                 audit.json_record(obj)
     audit.finish()
@@ -381,7 +457,7 @@ def audit_archive(path):
             for offset in OFFSETS:
                 histograms[offset].update(result.histograms[offset])
     return {
-        "scope": "ZIP JSONL and compact members; verified wire occurrences only",
+        "scope": "ZIP JSONL and compact members; CRC-verified wire occurrences of all directions, not authenticated band origin",
         "static_writer_reference": {"firmware": "50.41.1.0", "sha256": SOURCE_IMAGE_SHA256,
                                     "comparison_only": True, "record_provenance_verified": False},
         "reference_spectral_grid": reference_grid_metadata(),
@@ -398,6 +474,7 @@ def audit_archive(path):
         "target_byte_histograms": {str(k): dict(v) for k, v in histograms.items()},
         "offset_bit_summaries": summarize_offset_histograms(histograms),
         "complete": not any(totals[k] for k in INCOMPLETE_KEYS),
+        "has_firmware_provenance_conflicts": totals["firmware_provenance_conflicted_members"] > 0,
         "has_v18_evidence": totals["v18_occurrences"] > 0,
     }
 

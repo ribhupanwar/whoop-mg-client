@@ -265,6 +265,81 @@ enum SleepCoach {
             debtHours: debt
         )
     }
+
+    /// Live nightly recommendation matching AppStore inputs, incorporating
+    /// qualified current physiological-day strain and non-duplicated daytime naps
+    /// without altering baseline debt windows or protected sleep scoring.
+    static func livePlan(
+        baseNeedHours: Double,
+        intent: SleepIntent,
+        days: [DayMetrics],
+        sessions: [SleepSession],
+        imported: [String: WhoopImportedDay] = [:],
+        corrections: [String: [Int]] = [:],
+        liveDayStrain: Double? = nil,
+        liveDayStrainDateKey: String = "",
+        wakeMinutes: Int,
+        scheduledWake: Date? = nil,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> SleepRecommendation {
+        let todayKey = JournalStore.dayKey(for: now, calendar: calendar)
+        let recordedStrain = days.first { $0.dateKey == todayKey }?.strain
+        let dayStrain = MetricTimeline.localStrain(
+            recorded: recordedStrain,
+            live: liveDayStrain,
+            liveDateKey: liveDayStrainDateKey,
+            dateKey: todayKey
+        )
+        let recorded = recordedNights(
+            days: days, sessions: sessions, imported: imported,
+            baselineHours: baseNeedHours, corrections: corrections, calendar: calendar
+        )
+        let recent = recentNights(recorded, ending: now, calendar: calendar)
+        let rawDebt = sleepDebt(nights: recent)
+
+        // When today already appears in `recordedNights`, `DayMetrics.sleepHours`
+        // already includes completed naps for that day. Only credit a complete,
+        // non-overlapping nap ending today at or before `now` when today is unrepresented.
+        var credited: [Range<Int>] = []
+        var napHours = 0.0
+        if !recent.contains(where: { $0.dateKey == todayKey }) {
+            let nowUnix = Int(now.timeIntervalSince1970)
+            let existingBounds: [Range<Int>] = days.compactMap { day in
+                guard let start = day.sleepStartUnix, let end = day.sleepEndUnix,
+                      start > 0, end >= start, end < Int.max else { return nil }
+                return start..<(end + 1)
+            }
+            let candidates = sessions.filter {
+                $0.classification == .nap && $0.isComplete &&
+                $0.endUnix > $0.startUnix && $0.endUnix <= nowUnix &&
+                matchesSavedCorrection(start: $0.startUnix, end: $0.endUnix - 1, corrections: corrections) &&
+                JournalStore.dayKey(for: Date(timeIntervalSince1970: Double($0.endUnix - 1)),
+                                    calendar: calendar) == todayKey
+            }.sorted { ($0.asleepHours ?? 0) > ($1.asleepHours ?? 0) }
+            for nap in candidates {
+                guard let hours = nap.asleepHours, hours.isFinite, hours > 0 else { continue }
+                let bounds = nap.startUnix..<nap.endUnix
+                guard !existingBounds.contains(where: { $0.overlaps(bounds) }),
+                      !credited.contains(where: { $0.overlaps(bounds) }) else { continue }
+                credited.append(bounds)
+                napHours += hours
+            }
+        }
+        let napCredit = min(3.0, napHours)
+        let adjustedDebt = rawDebt.map { max(0.0, $0 - napCredit) }
+
+        return recommendation(
+            baseNeedHours: baseNeedHours,
+            intent: intent,
+            debtHours: adjustedDebt,
+            wakeMinutes: wakeMinutes,
+            measuredEfficiency: efficiency(nights: recent),
+            scheduledWake: scheduledWake,
+            dayStrain: dayStrain,
+            calendar: calendar
+        )
+    }
 }
 
 // MARK: - Formatting helpers

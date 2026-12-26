@@ -1017,6 +1017,42 @@ final class NativeBandUtilizationTests: XCTestCase {
         return condition()
     }
 
+    func testAuxiliaryTrafficCountsAsConfirmedOnlyAfterDurableScopedBurstAndAck() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("HistoryAux-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        band.setPreferredBandIDForTesting("SYNTHETIC-AUX")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        func log(_ index: UInt8) -> [UInt8] { [BandPacket.consoleLog, index, 0, 0, 0, 0] }
+        band.feedHistoricalInnerForTesting(log(10)) // Unscoped: retained on the wire, not proof.
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 0)
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        band.feedHistoricalInnerForTesting(log(11))
+        band.feedHistoricalInnerForTesting(log(12))
+        let end = makeHistoryEndInner(expected: 2, tokenByte: 0x31)
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertTrue(waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        })
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        XCTAssertEqual(try db.latestSyncCheckpoint()?.lastToken, "3132333435363738")
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 0, "SQLite commit alone is not ACK confirmation")
+        band.completeQueuedCommandsForTesting() // Simulate the terminal ACK callback, not a physical band.
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 2)
+        band.feedHistoricalInnerForTesting(end) // duplicate token
+        band.completeQueuedCommandsForTesting()
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 2)
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        band.feedHistoricalInnerForTesting(log(13))
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 3, tokenByte: 0x51))
+        XCTAssertTrue(waitUntil { !band.historyChunkPersistencePendingForTesting })
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 2, "Incomplete burst adds no proof")
+        XCTAssertEqual(band.historyRequestStateForTesting.records, 0)
+    }
+
     func testMixed53PacketHistoryBurstPersistsAll45RecordsBeforeAck() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MixedHistory-\(UUID().uuidString)")
         let captures = dir.appendingPathComponent("captures", isDirectory: true)

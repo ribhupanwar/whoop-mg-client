@@ -46,7 +46,7 @@ struct HealthspanView: View {
     private struct EvaluatedWindow {
         let inputs: EligibilityInputs
         let evaluation: FitnessAgeModel.Evaluation
-        let coverage: (restingNights: Int, stepDays: Int)
+        let breakdown: FitnessAgeModel.CoverageBreakdown
     }
 
     @State private var day = Calendar.current.startOfDay(for: Date())
@@ -73,7 +73,11 @@ struct HealthspanView: View {
             let date = calendar.date(byAdding: .day, value: -offset, to: end)!
             return DayMetrics(dateKey: JournalStore.dayKey(for: date), state: "sleep",
                 restingHR: 54, lnRMSSD: nil, hrvWindowSeconds: 0, sleepHours: 7.5,
-                sleepStartUnix: nil, sleepEndUnix: nil, strain: nil, steps: 9000)
+                sleepStartUnix: nil, sleepEndUnix: nil, strain: nil, steps: 9000,
+                restingHRWindowSeconds: 300,
+                stepValidSeconds: 16 * 3600,
+                stepMaxGapSeconds: 600,
+                stepCoverageSource: StepCounter.sourceIdentifier)
         }
         let start = Int(end.timeIntervalSince1970) - 86_400
         let detected = ready ? [ActivitySession(startUnix: start, endUnix: start + 599,
@@ -470,15 +474,25 @@ struct HealthspanView: View {
             CardHead(title: "Fitness Age coverage", trailing: snapshot == nil ? "Collecting data" : "Estimate available")
             Text("Rolling seven-day window")
                 .font(StrapTypography.body(13, weight: .semibold))
-            if let estimate = snapshot {
+            if let breakdown = currentWindow?.breakdown {
+                baselineRow("Resting heart rate nights", observed: breakdown.restingNights,
+                            required: FitnessAgeModel.minRestingNights)
+                if breakdown.unqualifiedRestingNights > 0 || breakdown.legacyWindowRestingNights > 0 {
+                    Text(rhrProvenanceDetail(breakdown))
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+                baselineRow("Days with steps", observed: breakdown.stepDays,
+                            required: FitnessAgeModel.minCapturedDays)
+                if breakdown.partialStepDays > 0 || breakdown.legacyUnknownStepDays > 0 || breakdown.unavailableStepDays > 0 {
+                    Text(stepProvenanceDetail(breakdown))
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            } else if let estimate = snapshot {
                 baselineRow("Resting heart rate nights", observed: estimate.restingNights,
                             required: FitnessAgeModel.minRestingNights)
                 baselineRow("Days with steps", observed: estimate.capturedDays,
-                            required: FitnessAgeModel.minCapturedDays)
-            } else if let coverage = currentWindow?.coverage {
-                baselineRow("Resting heart rate nights", observed: coverage.restingNights,
-                            required: FitnessAgeModel.minRestingNights)
-                baselineRow("Days with steps", observed: coverage.stepDays,
                             required: FitnessAgeModel.minCapturedDays)
             }
             if let estimate = snapshot, let impact = estimate.impact {
@@ -521,6 +535,31 @@ struct HealthspanView: View {
         .padding(.vertical, 4)
     }
 
+    private func rhrProvenanceDetail(_ b: FitnessAgeModel.CoverageBreakdown) -> String {
+        var parts = ["\(b.dedicatedWindowRestingNights) dedicated (≥300s)"]
+        if b.legacyWindowRestingNights > 0 {
+            parts.append("\(b.legacyWindowRestingNights) legacy overnight")
+        }
+        if b.unqualifiedRestingNights > 0 {
+            parts.append("\(b.unqualifiedRestingNights) excluded (<300s window)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func stepProvenanceDetail(_ b: FitnessAgeModel.CoverageBreakdown) -> String {
+        var parts = ["\(b.completeStepDays) verified full (≥14h)"]
+        if b.legacyUnknownStepDays > 0 {
+            parts.append("\(b.legacyUnknownStepDays) legacy/unknown coverage")
+        }
+        if b.partialStepDays > 0 {
+            parts.append("\(b.partialStepDays) excluded partial (<6h)")
+        }
+        if b.unavailableStepDays > 0 {
+            parts.append("\(b.unavailableStepDays) unavailable")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     @MainActor private func rebuildEligibility(_ input: EligibilityInputs) async {
         guard !input.isPreview else { return }
         let calendar = Calendar.current
@@ -531,7 +570,7 @@ struct HealthspanView: View {
                 evaluation: FitnessAgeModel.evaluate(age: input.age, sex: input.sex,
                     ageConfirmed: input.confirmed, days: input.days, detected: input.detected,
                     live: input.live, asOf: asOf, birthDate: input.birthDate),
-                coverage: FitnessAgeModel.baselineCoverage(days: input.days, asOf: asOf))
+                breakdown: FitnessAgeModel.coverageBreakdown(days: input.days, asOf: asOf))
         }.value
         guard !Task.isCancelled, eligibilityInputs == input else { return }
         evaluatedWindow = result

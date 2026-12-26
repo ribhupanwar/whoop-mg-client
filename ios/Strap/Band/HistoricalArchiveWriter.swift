@@ -308,6 +308,29 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    /// Inspect the existing personal archive without migration or creation.
+    /// Decode one indexed row; the canonical hydration owns expensive reads.
+    func inspectCanonicalProjectionTail(atOrBefore now: Int? = nil,
+                                        completion: @escaping (Result<Int?, Error>) -> Void) {
+        queue.async {
+            let result: Result<Int?, Error> = Result {
+                let attributes: [FileAttributeKey: Any]
+                do {
+                    attributes = try FileManager.default.attributesOfItem(atPath: self.databaseURL.path)
+                } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+                    (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+                    return nil
+                }
+                guard (attributes[.type] as? FileAttributeType) == .typeRegular else {
+                    throw HistoryDatabase.Failure(message: "Retained history is not a regular database file.")
+                }
+                let db = try HistoryDatabase(url: self.databaseURL, readOnly: true)
+                return try db.verifiedCanonicalProjectionTail(atOrBefore: now ?? Int(Date().timeIntervalSince1970))
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     func samples(from start: Int, through end: Int,
                  completion: @escaping (Result<[V18Sample], Error>) -> Void) {
         queue.async {

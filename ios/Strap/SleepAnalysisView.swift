@@ -463,8 +463,7 @@ struct SleepAnalysisView: View {
     }
 
     private var canEndSleepNow: Bool {
-        guard let session, !session.isEdited else { return false }
-        return store.band.summary?.latestSleepWakePending == true
+        store.band.shouldOfferManualSleepEnd(for: session)
     }
 
     private func requestEndSleepNow() {
