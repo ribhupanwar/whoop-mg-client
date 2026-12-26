@@ -265,7 +265,14 @@ struct OxygenWindowEvidence: Equatable {
     let acceptedSeconds: Int
 
     static func calculate(_ samples: [V18Sample]) -> Self {
-        let rows = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        // Reuse the already ordered unique archive buffer. Duplicate or
+        // out-of-order callers keep the exact existing winner and sort path.
+        let rows: [V18Sample]
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            rows = samples
+        } else {
+            rows = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        }
         var current: [Double] = []
         var last: Int?
         var medians: [Double] = []

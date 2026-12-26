@@ -9153,6 +9153,30 @@ final class BandLink: NSObject, ObservableObject {
             || metricsRefreshPending
     }
 
+    /// Fixed local-work flags for one settlement diagnostic, not a new gate.
+    /// Called only at the existing enqueue/save evaluation boundaries.
+    private func logUpgradeSettlementQualification(
+        phase: String, reason: String
+    ) {
+        var pending: [String] = []
+        if isAnalyzingHistory { pending.append("analysis") }
+        if historyNeedsHydration { pending.append("hydration") }
+        if canonicalProjectionProbeInFlight { pending.append("projection_probe") }
+        if historyRecoveryPending { pending.append("recovery_pending") }
+        if historyRecoveryRunning { pending.append("recovery_running") }
+        if isSavingHistory { pending.append("saving") }
+        if drainStartedAt != nil { pending.append("drain") }
+        if morningPassRunning { pending.append("morning_running") }
+        if morningPassPending { pending.append("morning_pending") }
+        if metricsRefreshPending { pending.append("metrics_refresh") }
+        let flags = pending.isEmpty ? "none" : pending.joined(separator: ",")
+        BLEDiagnosticLog.shared.log(
+            "history analysis settlementQualification phase=\(phase) reason=\(reason) " +
+            "localPending=\(flags) stampCurrent=\(upgradeCanonicalPublicationCurrent) " +
+            "unsaved=\(hasUnsavedArchiveRecords) incomplete=\(hasIncompleteHistory)"
+        )
+    }
+
     private var upgradeCanonicalPublicationCurrent: Bool {
         SleepUpgradeReconciliation.isCanonicalReconciliationCurrent(
             stamp: lastCanonicalReconciliation,
@@ -9233,6 +9257,7 @@ final class BandLink: NSObject, ObservableObject {
         let canonicalGeneration = canonicalSleepGeneration
         let expectedCanonicalStamp = lastCanonicalReconciliation
         let currentStamp = SleepUpgradeReconciliation.BuildStamp.current()
+        var initialBlocker: SleepUpgradeReconciliation.SettlementBlocker?
         let initialSettlement = SleepUpgradeReconciliation.evaluateSettlement(
             summary: summary,
             days: days,
@@ -9240,8 +9265,10 @@ final class BandLink: NSObject, ObservableObject {
             hasUnsavedArchiveRecords: hasUnsavedArchiveRecords,
             hasIncompleteHistory: hasIncompleteHistory,
             hasPendingLocalWork: upgradeSettlementLocalWorkPending,
-            canonicalPublicationCurrent: upgradeCanonicalPublicationCurrent
+            canonicalPublicationCurrent: upgradeCanonicalPublicationCurrent,
+            onBlocker: { initialBlocker = $0 }
         )
+        logUpgradeSettlementQualification(phase: "enqueue", reason: initialBlocker?.rawValue ?? "ready")
         persistMetricsSnapshot { [weak self] saved in
             guard let self else { return }
             defer {
@@ -9284,7 +9311,13 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
             }
-            guard initialSettlement.persistReconciledStamp else { return }
+            guard initialSettlement.persistReconciledStamp else {
+                // Record the current flags without running a new eligibility
+                // scan or weakening the original initial/final save gate.
+                self.logUpgradeSettlementQualification(phase: "final_save", reason: "not_evaluated_initial_rejected")
+                return
+            }
+            var finalBlocker: SleepUpgradeReconciliation.SettlementBlocker?
             let finalSettlement = SleepUpgradeReconciliation.evaluateSettlement(
                 summary: self.summary,
                 days: self.days,
@@ -9292,8 +9325,10 @@ final class BandLink: NSObject, ObservableObject {
                 hasUnsavedArchiveRecords: self.hasUnsavedArchiveRecords,
                 hasIncompleteHistory: self.hasIncompleteHistory,
                 hasPendingLocalWork: self.upgradeSettlementLocalWorkPending,
-                canonicalPublicationCurrent: self.upgradeCanonicalPublicationCurrent
+                canonicalPublicationCurrent: self.upgradeCanonicalPublicationCurrent,
+                onBlocker: { finalBlocker = $0 }
             )
+            self.logUpgradeSettlementQualification(phase: "final_save", reason: finalBlocker?.rawValue ?? "ready")
             guard SleepUpgradeReconciliation.canFinalizeSettlement(
                 snapshotSaved: saved, initial: initialSettlement, final: finalSettlement
             ) else {

@@ -127,6 +127,15 @@ enum SleepUpgradeReconciliation {
         return false
     }
 
+    /// Fixed diagnostic categories only. No sensor values, dates, or session
+    /// identifiers are carried by a settlement rejection.
+    enum SettlementBlocker: String {
+        case localWorkPending, canonicalStampStale
+        case unsavedArchiveRecords, incompleteHistory, missingSummary
+        case latestSleepPending, staleCanonicalDay, coveredOlderUneditedSession
+        case latestIncompleteUnqualified
+    }
+
     /// Only persist the current build stamp once durable SQLite reconciliation
     /// has settled without pending writes or unfinalized sleep publication.
     /// If the user force-closes mid-sync, the next launch will keep reconciling
@@ -136,15 +145,33 @@ enum SleepUpgradeReconciliation {
         days: [DayMetrics],
         samples: [V18Sample],
         hasUnsavedArchiveRecords: Bool,
-        hasIncompleteHistory: Bool
+        hasIncompleteHistory: Bool,
+        onBlocker: ((SettlementBlocker) -> Void)? = nil
     ) -> Bool {
-        guard !hasUnsavedArchiveRecords, !hasIncompleteHistory else { return false }
+        guard !hasUnsavedArchiveRecords else {
+            onBlocker?(.unsavedArchiveRecords)
+            return false
+        }
+        guard !hasIncompleteHistory else {
+            onBlocker?(.incompleteHistory)
+            return false
+        }
         if summary == nil && days.isEmpty && samples.isEmpty {
             return true
         }
-        guard let summary else { return samples.isEmpty && !days.isEmpty }
-        if summary.latestSleepPublicationPending { return false }
-        if hasStaleCanonicalSleepDay(summary: summary, days: days) { return false }
+        guard let summary else {
+            let eligible = samples.isEmpty && !days.isEmpty
+            if !eligible { onBlocker?(.missingSummary) }
+            return eligible
+        }
+        if summary.latestSleepPublicationPending {
+            onBlocker?(.latestSleepPending)
+            return false
+        }
+        if hasStaleCanonicalSleepDay(summary: summary, days: days) {
+            onBlocker?(.staleCanonicalDay)
+            return false
+        }
         if let firstUnix = samples.first?.unix, let lastUnix = samples.last?.unix {
             let hasUnreconciledCoveredSession = (summary.sleepSessions ?? []).contains { session in
                 !session.isEdited
@@ -152,7 +179,10 @@ enum SleepUpgradeReconciliation {
                     && firstUnix <= session.startUnix
                     && lastUnix >= session.endUnix - 1
             }
-            if hasUnreconciledCoveredSession { return false }
+            if hasUnreconciledCoveredSession {
+                onBlocker?(.coveredOlderUneditedSession)
+                return false
+            }
         }
         if let latest = summary.latestSleepSession {
             if latest.isComplete || latest.isEdited { return true }
@@ -167,6 +197,7 @@ enum SleepUpgradeReconciliation {
                lastUnix >= latest.endUnix - 1 {
                 return true
             }
+            onBlocker?(.latestIncompleteUnqualified)
             return false
         }
         return true
@@ -468,14 +499,24 @@ enum SleepUpgradeReconciliation {
         hasUnsavedArchiveRecords: Bool,
         hasIncompleteHistory: Bool,
         hasPendingLocalWork: Bool,
-        canonicalPublicationCurrent: Bool = true
+        canonicalPublicationCurrent: Bool = true,
+        onBlocker: ((SettlementBlocker) -> Void)? = nil
     ) -> UpgradeSettlement {
+        // Keep the original short-circuit order and perform the eligibility
+        // scan at most once. Diagnostics must not turn a deferred check into
+        // additional sleep/archive work.
+        if hasPendingLocalWork {
+            onBlocker?(.localWorkPending)
+        } else if !canonicalPublicationCurrent {
+            onBlocker?(.canonicalStampStale)
+        }
         let settled = !hasPendingLocalWork && canonicalPublicationCurrent && shouldPersistReconciledStamp(
             summary: summary,
             days: days,
             samples: samples,
             hasUnsavedArchiveRecords: hasUnsavedArchiveRecords,
-            hasIncompleteHistory: hasIncompleteHistory
+            hasIncompleteHistory: hasIncompleteHistory,
+            onBlocker: onBlocker
         )
         return UpgradeSettlement(
             persistReconciledStamp: settled,
