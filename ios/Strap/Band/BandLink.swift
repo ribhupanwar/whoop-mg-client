@@ -3060,6 +3060,11 @@ final class BandLink: NSObject, ObservableObject {
               !explicitlyDisconnected, !pickerMode, pendingPairID == nil,
               hrBondConfirmed, let peripheral, peripheral.state == .connected,
               peripheral.identifier.uuidString == preferredBandID, commandCharacteristic != nil else { return }
+        if isAnalyzingHistory {
+            metricsRefreshPending = true
+            BLEDiagnosticLog.shared.log("foreground drain deferred: canonical analysis in progress")
+            return
+        }
         startDraining()
     }
 
@@ -3278,6 +3283,10 @@ final class BandLink: NSObject, ObservableObject {
             recoverSavedCaptures()
             return
         }
+        guard !isAnalyzingHistory else {
+            metricsRefreshPending = true
+            return
+        }
         if historyNeedsHydration {
             guard drainStartedAt == nil, !isSavingHistory, !withholdsExtendedHydration else {
                 metricsRefreshPending = true
@@ -3301,10 +3310,6 @@ final class BandLink: NSObject, ObservableObject {
         // rather than queueing multiple full-night analyses behind stale work.
         cancelHistoricalBackfill()
         cancelDeepReport()
-        guard !isAnalyzingHistory else {
-            metricsRefreshPending = true
-            return
-        }
         metricsRequest += 1
         guard !retainedHistoricalSamples.isEmpty else {
             isAnalyzingHistory = false
@@ -3733,11 +3738,8 @@ final class BandLink: NSObject, ObservableObject {
                         calendar: calendar)?.performancePct
                 }
             let diagnosticPeriods = fresh.sleepPeriods
-            let restSamples = diagnosticPeriods.isEmpty ? samples : samples.filter { sample in
-                diagnosticPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
-            }
             let restReason = (diagnosticPeriods.isEmpty ? "Sleep session not detected; " : "")
-                + Hrv.restingQualityReason(restSamples)
+                + Hrv.restingQualityReason(samples, inPeriods: diagnosticPeriods.isEmpty ? nil : diagnosticPeriods.map { ($0.startUnix, $0.endUnix) })
             // Persist the same night-bound report used by Sleep Analysis, so
             // weekly Recovery charts never substitute a different sleep score.
             let oxygenArchive = try? HistoryDatabase(url: databaseURL, readOnly: true)
@@ -4841,11 +4843,13 @@ final class BandLink: NSObject, ObservableObject {
     func resumeHistoryProcessing() {
         if drainStartedAt != nil {
             tickDrain(forceCheckpoint: true)
-        } else if hasUnsavedArchiveRecords && !isSavingHistory {
+        } else if hasUnsavedArchiveRecords && !isSavingHistory && !isAnalyzingHistory {
             mergeHistoricalArchive([]) { [weak self] outcome in
                 guard let self else { return }
                 self.continueAfterHydratedArchive(outcome) { self.recalculateRetainedMetrics() }
             }
+        } else if hasUnsavedArchiveRecords && isAnalyzingHistory {
+            metricsRefreshPending = true
         } else if status.isReady, isConnected,
                   HistorySyncPolicy.shouldResumeIncompleteForeground(
                     hasIncompleteHistory: hasIncompleteHistory,
