@@ -169,9 +169,7 @@ enum ActivityDetect {
         // cannot establish locomotion. Old archives without this metadata
         // still form their own continuous legacy run.
         let sourceStarts = stepCounterSourceStarts(ordered)
-        let rates = ordered.indices.map {
-            stepRate(ordered, at: $0, sourceStart: sourceStarts[$0])
-        }
+        let rates = canonicalStepRates(ordered, sourceStarts: sourceStarts)
         let baselines = baselineHRValues(ordered)
 
         var flags: [Bool] = []
@@ -484,6 +482,79 @@ enum ActivityDetect {
         return StepCounter.rate(segment, at: segment.count - 1, windowSeconds: stepWindowS)
     }
 
+    /// Equivalent batch rate for the detector's zero-based, strictly increasing unique,
+    /// on-wrist selected rows. The public arbitrary-input stepRate is unchanged.
+    /// Preserve the exact trailing row and clock limits, raw source boundaries,
+    /// first nonnil counter denominator (even an invalid counter), and the
+    /// shared accumulator's admitted deltas. Subtract the first valid row's
+    /// incoming edge because its predecessor may be outside this window.
+    static func canonicalStepRates<Rows: RandomAccessCollection>(
+        _ samples: Rows, sourceStarts: [Int]
+    ) -> [Double?] where Rows.Element == V18Sample, Rows.Index == Int {
+        precondition(samples.startIndex == 0 && sourceStarts.count == samples.count)
+        var result: [Double?] = []
+        result.reserveCapacity(samples.count)
+        var prefix: [Int] = []
+        prefix.reserveCapacity(samples.count)
+        var total = 0
+        var previous: (unix: Int, value: Int)?
+        var left = 0
+        var firstCounter = 0
+        var firstValid = 0
+        for index in samples.indices {
+            let sample = samples[index]
+            if sourceStarts[index] == index {
+                previous = nil
+                left = index
+                firstCounter = index
+                firstValid = index
+            }
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            let qualified = StepCounter.isQualifiedStepSource(source)
+            if qualified, let value = sample.stepCounter,
+               (0..<StepCounter.modulus).contains(value) {
+                if let before = previous {
+                    let seconds = sample.unix - before.unix
+                    let change = StepCounter.delta(from: before.value, to: value, seconds: seconds)
+                    if seconds > 0 && seconds <= 10 && change <= StepCounter.maxStepsPerSecond * seconds {
+                        total += change
+                    }
+                }
+                previous = (sample.unix, value)
+            }
+            prefix.append(total)
+            guard qualified, sample.stepCounter != nil else {
+                result.append(nil)
+                continue
+            }
+            left = max(left, max(sourceStarts[index], max(0, index - stepWindowS - 1)))
+            while left < index && sample.unix - samples[left].unix > stepWindowS {
+                left += 1
+            }
+            firstCounter = max(firstCounter, left)
+            while firstCounter <= index && samples[firstCounter].stepCounter == nil {
+                firstCounter += 1
+            }
+            firstValid = max(firstValid, left)
+            while firstValid <= index {
+                if let value = samples[firstValid].stepCounter,
+                   (0..<StepCounter.modulus).contains(value) { break }
+                firstValid += 1
+            }
+            guard firstCounter <= index, firstValid <= index else {
+                result.append(nil)
+                continue
+            }
+            let span = sample.unix - samples[firstCounter].unix
+            guard span > 0 else {
+                result.append(nil)
+                continue
+            }
+            result.append(Double(total - prefix[firstValid]) * 60.0 / Double(span))
+        }
+        return result
+    }
+
     /// Median HR of the 5-15 min old window, one value per sample.
     static func baselineHRs(_ samples: [V18Sample]) -> [Double?] {
         baselineHRValues(samples)
@@ -492,6 +563,20 @@ enum ActivityDetect {
     private static func baselineHRValues<Rows: RandomAccessCollection>(
         _ samples: Rows
     ) -> [Double?] where Rows.Element == V18Sample, Rows.Index == Int {
+        // The detector's selected integer-BPM rows have strict timestamps.
+        // Preserve the original arbitrary-order/out-of-range reference path.
+        var canonical = true
+        var previousUnix: Int?
+        for sample in samples {
+            if !(35...220).contains(sample.heartRate) ||
+                (previousUnix.map { $0 >= sample.unix } ?? false) {
+                canonical = false
+                break
+            }
+            previousUnix = sample.unix
+        }
+        if canonical { return canonicalBaselineHRValues(samples) }
+
         var result: [Double?] = []
         result.reserveCapacity(samples.count)
         var low = 0
@@ -506,6 +591,52 @@ enum ActivityDetect {
             } else {
                 result.append(nil)
             }
+        }
+        return result
+    }
+
+    /// Exact ranks of the old 300...900 second interval. Counts retain every
+    /// admitted integer BPM observation; the even-window midpoint is exact.
+    /// Each timestamp enters and leaves at most once, without per-row sorting.
+    private static func canonicalBaselineHRValues<Rows: RandomAccessCollection>(
+        _ samples: Rows
+    ) -> [Double?] where Rows.Element == V18Sample, Rows.Index == Int {
+        var result: [Double?] = []
+        result.reserveCapacity(samples.count)
+        var counts = [Int](repeating: 0, count: 220 - 35 + 1)
+        var low = 0
+        var high = 0
+        for index in samples.indices {
+            let unix = samples[index].unix
+            // Admit first, then expire. A large clock gap can advance both
+            // pointers past the previous window; never remove an unseen row.
+            while high < index && samples[high].unix <= unix - baselineMinAgeS {
+                counts[samples[high].heartRate - 35] += 1
+                high += 1
+            }
+            while low < high && samples[low].unix < unix - baselineMaxAgeS {
+                counts[samples[low].heartRate - 35] -= 1
+                low += 1
+            }
+            let count = high - low
+            guard count >= baselineMinSamples else {
+                result.append(nil)
+                continue
+            }
+            let lowerRank = (count - 1) / 2
+            let upperRank = count / 2
+            var cumulative = 0
+            var lower: Int?
+            var median: Double?
+            for bucket in counts.indices {
+                cumulative += counts[bucket]
+                if lower == nil && cumulative > lowerRank { lower = bucket + 35 }
+                if cumulative > upperRank, let lower {
+                    median = (Double(lower) + Double(bucket + 35)) / 2
+                    break
+                }
+            }
+            result.append(median)
         }
         return result
     }

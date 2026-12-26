@@ -489,14 +489,14 @@ final class BandLink: NSObject, ObservableObject {
             // hydrated upgrade window and resume its analysis after relief.
             historyNeedsHydration = true
             metricsRefreshPending = true
-            analysisCancellation?.cancel()
+            cancelCanonicalHistoryAnalysis(.memoryPressure)
             retainedHistoricalSamples.removeAll(keepingCapacity: false)
         }
         // These are reconstructible, source-scoped SQLite snapshots, not
         // acquisition buffers. Preserve the last published scoring results.
         if isAnalyzingHistory {
             metricsRefreshPending = true
-            analysisCancellation?.cancel()
+            cancelCanonicalHistoryAnalysis(.memoryPressure)
         }
         if activeRevisionDeviceID != nil {
             revisionHydrationPending = true
@@ -1221,6 +1221,8 @@ final class BandLink: NSObject, ObservableObject {
     )
     private var analysisCancellation: HistoryAnalysisCancellation?
     private var canonicalWorkerLease = CanonicalHistoryWorkerLease()
+    // Diagnostic-only throttle. It never participates in scheduling admission.
+    private var lastForegroundHoldDeniedUptime: TimeInterval?
     // Only a result rejection's existing bounded internal retry uses this
     // single handoff. Keep its retry budget until actual worker release.
     private var canonicalRetryAfterWorkerExit: (request: Int, action: () -> Void)?
@@ -3109,19 +3111,76 @@ final class BandLink: NSObject, ObservableObject {
             canonicalWorkPending: currentWorker || currentSnapshotPending)
     }
 
+    // Snapshot only boolean/enum causes before a possible drain mutates state.
+    // No raw values, identifiers, packet contents or arbitrary reason strings.
+    // At most one denial per five seconds, and only while canonical work owns
+    // a worker or snapshot. The result is NEVER a scheduling decision.
+    private func foregroundHoldDenialDiagnostic(nowUptime: TimeInterval, linkEligible: Bool) -> String? {
+        guard foregroundHistoryIntent.pendingAt != nil,
+              canonicalWorkerLease.isActive || canonicalSnapshotRequest != nil,
+              nowUptime.isFinite, nowUptime >= 0 else { return nil }
+        if let last = lastForegroundHoldDeniedUptime,
+           nowUptime < last || nowUptime - last < 5 { return nil }
+        lastForegroundHoldDeniedUptime = nowUptime
+        var flags: [String] = []
+        if !linkEligible { flags.append("link_not_ready") }
+        if !upgradeReconciliationPending || !upgradeWithholdsStaleScores { flags.append("not_upgrade") }
+        if hasIncompleteHistory { flags.append("incomplete") }
+        if hasUnsavedArchiveRecords { flags.append("unsaved") }
+        if historyPersistenceStalled { flags.append("persistence_stalled") }
+        if revisionPersistenceFailed || !pendingRevisionEntries.isEmpty { flags.append("revision_pending") }
+        if historyRecoveryPending || historyRecoveryRunning { flags.append("recovery") }
+        if historyNeedsHydration { flags.append("hydration_pending") }
+        if isSavingHistory { flags.append("saving") }
+        if drainStartedAt != nil { flags.append("drain_active") }
+        if urgentFollowUpReason != nil { flags.append("urgent") }
+        if (conditionPagesBehind ?? 0) > 0 { flags.append("backlog_positive") }
+        if firmwareBLELease != nil { flags.append("firmware_busy") }
+        if historyAbortReason != nil || historyRestartWork != nil || historyRepairCooldownUntil != nil
+            || historySequenceRetryParked { flags.append("repair_pending") }
+        if clockPreflightPendingHistoryStart || clockPreflightCompletedGeneration != connectionGeneration {
+            flags.append("clock_preflight")
+        }
+        if memoryPressureRelief != nil { flags.append("memory_pressure") }
+        if morningPassRunning || morningPassPending { flags.append("morning_pending") }
+        let currentWorker = canonicalWorkerLease.owner == metricsRequest && analysisCancellation?.isCancelled == false
+        let currentSnapshotPending = canonicalSnapshotRequest == metricsRequest
+        if !currentWorker && !currentSnapshotPending { flags.append("work_obsolete_or_cancelled") }
+        if let receipt = cleanForegroundReceipt {
+            if let identity = currentForegroundReceiptIdentity {
+                if receipt.identity != identity { flags.append("receipt_scope_mismatch") }
+            } else { flags.append("receipt_scope_unavailable") }
+            let deadline = receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+            if !receipt.completedUptime.isFinite || receipt.completedUptime < 0
+                || nowUptime < receipt.completedUptime || !deadline.isFinite {
+                flags.append("receipt_time_invalid")
+            } else if nowUptime >= deadline { flags.append("receipt_expired") }
+        } else { flags.append("receipt_missing") }
+        if flags.isEmpty { flags.append("other_unclassified") }
+        return "foreground canonical hold denied uptimeS=\(nowUptime) flags=\(flags.joined(separator: ","))"
+    }
+
     @discardableResult
     private func resumePendingForegroundHistory() -> Bool {
         guard foregroundHistoryIntent.pendingAt != nil, status.isReady,
               !explicitlyDisconnected, !pickerMode, pendingPairID == nil,
               hrBondConfirmed, let peripheral, peripheral.state == .connected,
-              peripheral.identifier.uuidString == preferredBandID, commandCharacteristic != nil else { return false }
+              peripheral.identifier.uuidString == preferredBandID, commandCharacteristic != nil else {
+            if let diagnostic = foregroundHoldDenialDiagnostic(
+                nowUptime: ProcessInfo.processInfo.systemUptime, linkEligible: false) {
+                BLEDiagnosticLog.shared.log(diagnostic)
+            }
+            return false
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if let deadline = foregroundDeferralDeadline(nowUptime: now) {
             scheduleForegroundHistoryMaintenance(after: deadline - now)
             BLEDiagnosticLog.shared.log("foreground drain deferred: recent clean canonical work remainingMs=\(Int((deadline - now) * 1000))")
             return true
         }
+        let denial = foregroundHoldDenialDiagnostic(nowUptime: now, linkEligible: true)
         startDraining()
+        if let denial { BLEDiagnosticLog.shared.log(denial) }
         return false
     }
 
@@ -3325,6 +3384,41 @@ final class BandLink: NSObject, ObservableObject {
     var sleepPlanningImports: [String: WhoopImportedDay] = [:]
     var isDetectedActivityDeleted: (ActivitySession) -> Bool = { _ in false }
 
+    private enum CanonicalHistoryCancelReason: String {
+        case memoryPressure = "memory_pressure"
+        case sleepCorrectionReset = "sleep_correction_reset"
+        case sleepCorrectionChanged = "sleep_correction_changed"
+        case manualWake = "manual_wake"
+        case morningForeground = "morning_foreground"
+        case morningDurable = "morning_durable"
+        case morningManual = "morning_manual"
+        case morningOther = "morning_other"
+        case background
+        case drain
+        case savedSleepRestore = "saved_sleep_restore"
+
+        static func forMorning(_ reason: String) -> Self {
+            switch reason {
+            case "foreground": return .morningForeground
+            case "drain_complete", "durable_chunk", "checkpoint_persisted", "archive_hydrated":
+                return .morningDurable
+            case "manual_retry", "manual_end", "manual_correction": return .morningManual
+            default: return .morningOther
+            }
+        }
+    }
+
+    private func cancelCanonicalHistoryAnalysis(_ reason: CanonicalHistoryCancelReason) {
+        guard let cancellation = analysisCancellation else { return }
+        let first = !cancellation.isCancelled
+        // Set the existing cancellation flag before diagnostic I/O. Repeated
+        // requests still call cancel, but only the first one records a reason.
+        cancellation.cancel()
+        guard first, let request = canonicalWorkerLease.owner else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        BLEDiagnosticLog.shared.log("history analysis request=\(request) cancelRequested reason=\(reason.rawValue) uptimeS=\(uptime)")
+    }
+
     private func deferCanonicalRetryUntilWorkerExit(request: Int, action: @escaping () -> Void) {
         guard metricsRequest == request else { return }
         if canonicalWorkerLease.owner == request {
@@ -3339,6 +3433,13 @@ final class BandLink: NSObject, ObservableObject {
     /// release of the captured sensor window.
     private func canonicalWorkerDidExit(request: Int, submitted: Bool, cancelled: Bool) {
         guard canonicalWorkerLease.release(request: request) else { return }
+        let releasedAt = ProcessInfo.processInfo.systemUptime
+        let cancelledAtRelease = analysisCancellation?.isCancelled == true
+        // Record the real queue fence, not UI dismissal or the worker's defer.
+        // Run diagnostic I/O after the existing durable retry and follow-ups.
+        defer {
+            BLEDiagnosticLog.shared.log("history analysis request=\(request) workerLeaseReleased submitted=\(submitted) cancelledAtReturn=\(cancelled) cancelledAtRelease=\(cancelledAtRelease) uptimeS=\(releasedAt)")
+        }
         let retry = canonicalRetryAfterWorkerExit
         canonicalRetryAfterWorkerExit = nil
         analysisCancellation = nil
@@ -3483,7 +3584,8 @@ final class BandLink: NSObject, ObservableObject {
                 let cancelled = cancellation.isCancelled
                 let outcome = submitted ? "submitted" : (cancelled ? "cancelled" : "not_submitted")
                 let footprint = HistoryProcessResources.read().map { String($0.footprintBytes) } ?? "unavailable"
-                BLEDiagnosticLog.shared.log("history analysis request=\(request) workerOutcome=\(outcome) footprintBytes=\(footprint)")
+                let returningAt = ProcessInfo.processInfo.systemUptime
+                BLEDiagnosticLog.shared.log("history analysis request=\(request) workerOutcome=\(outcome) footprintBytes=\(footprint) workerReturningUptimeS=\(returningAt)")
                 CanonicalHistoryWorkerLease.enqueueReleaseFence(on: workerQueue) { [weak self] in
                     self?.canonicalWorkerDidExit(request: request, submitted: submitted, cancelled: cancelled)
                 }
@@ -4264,7 +4366,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.sleepPublicationGeneration += 1
                 self.immediateSleepRequest += 1
                 self.immediateRecoveryDay = nil
-                self.analysisCancellation?.cancel()
+                self.cancelCanonicalHistoryAnalysis(.sleepCorrectionReset)
                 self.mergeSleepReplayRows(rows)
                 UserDefaults.standard.set(updated, forKey: SleepCorrectionStore.defaultsKey)
                 sessions[index] = session.resettingCorrection()
@@ -4292,7 +4394,7 @@ final class BandLink: NSObject, ObservableObject {
         sleepPublicationGeneration += 1
         immediateSleepRequest += 1
         immediateRecoveryDay = nil
-        analysisCancellation?.cancel()
+        cancelCanonicalHistoryAnalysis(.sleepCorrectionChanged)
         applySavedSleepBounds()
         refreshUpgradePresentationFlags()
         guard let session = latestSleepSession else { recalculateRetainedMetrics(); return }
@@ -4393,7 +4495,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         manualWakeRevision += 1
         sleepPublicationGeneration += 1
-        analysisCancellation?.cancel()
+        cancelCanonicalHistoryAnalysis(.manualWake)
         if fresh.latestSleepWakePending {
             fresh.confirmedWakeSessionID = session.lifecycleID
             lastSleepAnalysis = nil
@@ -4587,7 +4689,7 @@ final class BandLink: NSObject, ObservableObject {
         if isAnalyzingHistory {
             canonicalDeferredForMorning = true
             metricsRefreshPending = true
-            analysisCancellation?.cancel()
+            cancelCanonicalHistoryAnalysis(.forMorning(reason))
         }
         updateHistoryResearchAvailability()
         morningPassPending = false
@@ -6342,7 +6444,7 @@ final class BandLink: NSObject, ObservableObject {
         cancelHistoricalBackfill()
         if isAnalyzingHistory {
             metricsRefreshPending = true
-            analysisCancellation?.cancel()
+            cancelCanonicalHistoryAnalysis(.background)
         }
         if rawIMUCaptureActive {
             stopBoundedRawIMUCapture(reason: "app_backgrounded")
@@ -7241,7 +7343,7 @@ final class BandLink: NSObject, ObservableObject {
         foregroundProtocolReadyAt = nil
         if foregroundDrainActivationAt != nil { metricsRefreshPending = true }
         cancelForegroundHistoryMaintenance()
-        analysisCancellation?.cancel()
+        cancelCanonicalHistoryAnalysis(.drain)
         if historyRecoveryRunning {
             historyRecoveryPending = true
             recoveryCancellation?.cancel()
@@ -8957,7 +9059,7 @@ final class BandLink: NSObject, ObservableObject {
             throw PersistenceDiagnostics.Failure(message: "Invalid recorded sleep bounds.")
         }
         // Cancel in-flight analysis so it cannot undo the reviewed selection.
-        analysisCancellation?.cancel()
+        cancelCanonicalHistoryAnalysis(.savedSleepRestore)
         metricsRequest += 1
         immediateSleepRequest += 1
         sleepCorrectionRevision += 1
