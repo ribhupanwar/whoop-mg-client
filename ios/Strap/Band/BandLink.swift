@@ -1157,7 +1157,9 @@ final class BandLink: NSObject, ObservableObject {
         if isAnalyzingHistory || isHistoricalUpgradeReconciling || upgradeReconciliationPending { return true }
         if metricsRefreshPending || hasUnsavedArchiveRecords || stressHydrationPending { return true }
         if morningPassRunning || morningPassPending { return true }
-        if let syncedAt = lastHistorySyncAt, lastPublishedHistorySyncAt != syncedAt { return true }
+        if let syncedAt = lastHistorySyncAt,
+           lastPublishedHistorySyncAt != syncedAt ||
+            HistoryArchiveMergePolicy.publicationElapsedMilliseconds(since: syncedAt) == nil { return true }
         return false
     }
 
@@ -2044,10 +2046,18 @@ final class BandLink: NSObject, ObservableObject {
     enum HistoryArchiveMergeOutcome: Equatable {
         case hydrated
         case persistedOnly(verifiedEmptyDrainFrontierUnix: Int?)
+        // Committed raw data survives, but the local analysis read failed.
+        // This is not an eligible transfer-completion or freshness outcome.
+        case committedHydrationFailed
         case failed
 
         var didHydrate: Bool { self == .hydrated }
-        var durablyClean: Bool { self != .failed }
+        var durablyClean: Bool {
+            switch self {
+            case .hydrated, .persistedOnly: return true
+            case .committedHydrationFailed, .failed: return false
+            }
+        }
         var verifiedEmptyDrainFrontierUnix: Int? {
             if case .persistedOnly(let frontier) = self { return frontier }
             return nil
@@ -2111,8 +2121,8 @@ final class BandLink: NSObject, ObservableObject {
             retry(owner, delayed: false)
             return true
         }
-        func completePersistOnly(_ owner: BandLink, progress: HistoryDatabase.CommitProgress,
-                                 revisionHandoff: RevisionHandoff) {
+        func recordPersistOnlyCommit(_ owner: BandLink, progress: HistoryDatabase.CommitProgress,
+                                     revisionHandoff: RevisionHandoff) {
             owner.completeRevisionHandoff(revisionHandoff, succeeded: true)
             owner.hasUnsavedArchiveRecords = owner.revisionPersistenceFailed
             if progress.newestInserted != nil || progress.changed > 0 || !incoming.isEmpty {
@@ -2125,6 +2135,10 @@ final class BandLink: NSObject, ObservableObject {
             } else {
                 owner.hydrateRevisionEvidenceIfNeeded()
             }
+        }
+        func completePersistOnly(_ owner: BandLink, progress: HistoryDatabase.CommitProgress,
+                                 revisionHandoff: RevisionHandoff) {
+            recordPersistOnlyCommit(owner, progress: progress, revisionHandoff: revisionHandoff)
             if retryFailedRevisionHandoff(owner) { return }
             releaseWriterSlot(owner)
             let outcome: HistoryArchiveMergeOutcome = owner.revisionPersistenceFailed
@@ -2181,7 +2195,7 @@ final class BandLink: NSObject, ObservableObject {
             summary: summary,
             days: days
         )
-        archiveWriter.mergeReportingProgress(
+        archiveWriter.mergeReportingCommitAndHydrationProgress(
             incoming,
             revisionBatches: revisionHandoff.batches,
             windowSeconds: hydrationWindow, incremental: true
@@ -2192,7 +2206,32 @@ final class BandLink: NSObject, ObservableObject {
             }
             defer { self.resumePendingForegroundHistory() }
             switch result {
-            case .success(let merged):
+            case .success(let report):
+                let merged: (samples: [V18Sample], progress: HistoryDatabase.CommitProgress)
+                switch report.hydration {
+                case .success(let samples):
+                    merged = (samples, report.progress)
+                case .failure:
+                    // The writer delivered a successful durable commit receipt.
+                    // Retire only its handoff, retain the original analysis
+                    // window, and retry hydration under the same slot reservation.
+                    self.historyNeedsHydration = true
+                    self.metricsRefreshPending = true
+                    recordPersistOnlyCommit(self, progress: report.progress, revisionHandoff: revisionHandoff)
+                    self.lastMessage = self.revisionPersistenceFailed
+                        ? "Local analysis could not load; other archive work remains pending."
+                        : "History records saved; the local analysis window could not load. Metrics remain pending."
+                    BLEDiagnosticLog.shared.log("history hydration failed after durable commit; retryAvailable=\(retriesRemaining > 0)")
+                    if retriesRemaining > 0 {
+                        retry(self, delayed: true)
+                    } else {
+                        releaseWriterSlot(self)
+                        // This outcome cannot certify a transfer, empty-drain
+                        // frontier, successful analysis, or canonical settlement.
+                        completion(self.revisionPersistenceFailed ? .failed : .committedHydrationFailed)
+                    }
+                    return
+                }
                 if !HistoryArchiveMergePolicy.mayInstallHydratedWindow(
                     requestedSeconds: hydrationWindow,
                     steadyWindowSeconds: SleepUpgradeReconciliation.steadyHydrationWindowSeconds,
@@ -2480,6 +2519,14 @@ final class BandLink: NSObject, ObservableObject {
         lastHistorySyncAt = UserDefaults.standard.object(forKey: "strap.history.lastComplete.v1") as? Date
         lastPublishedHistorySyncAt = UserDefaults.standard.object(forKey: Keys.lastPublishedHistorySyncAt) as? Date
         acceptedMetricRevision = UserDefaults.standard.integer(forKey: Keys.publishedMetricRevision)
+        // A completed archive receipt can outlive a cancelled canonical worker.
+        // Reopen only local hydration for a valid unpublished timestamp. A
+        // malformed receipt cannot authorize work or a completion on its own.
+        if let syncedAt = lastHistorySyncAt,
+           lastPublishedHistorySyncAt != syncedAt,
+           HistoryArchiveMergePolicy.publicationElapsedMilliseconds(since: syncedAt) != nil {
+            retainCanonicalProjectionPending()
+        }
         preferredBandID = UserDefaults.standard.string(forKey: Keys.preferredBandID)
         if let data = UserDefaults.standard.data(forKey: LastBandBatteryReading.storageKey),
            let saved = try? JSONDecoder().decode(LastBandBatteryReading.self, from: data),
@@ -4752,6 +4799,10 @@ final class BandLink: NSObject, ObservableObject {
                         BLEDiagnosticLog.shared.log(
                             "sleepUpgradeReconciliation outcome=canonical_required staleDay=\(staleCanonicalDay)"
                         )
+                        // This handoff also serves the deferred request from
+                        // the morning pass. Do not enqueue the same pass twice.
+                        // A newly blocked recalculation can re-arm its own intent.
+                        self.canonicalDeferredForMorning = false
                         self.recalculateRetainedMetrics()
                     case .attemptSettlement:
                         self.attemptUpgradeSettlementIfReady(samples: self.retainedHistoricalSamples)
@@ -9221,9 +9272,16 @@ final class BandLink: NSObject, ObservableObject {
                 UserDefaults.standard.set(canonicalGeneration, forKey: Keys.publishedMetricRevision)
                 if let syncedAt = expectedSyncAt, syncedAt == self.lastHistorySyncAt,
                    syncedAt != self.lastPublishedHistorySyncAt {
-                    self.lastPublishedHistorySyncAt = syncedAt
-                    UserDefaults.standard.set(syncedAt, forKey: Keys.lastPublishedHistorySyncAt)
-                    BLEDiagnosticLog.shared.log("history canonicalMetricsPublished rev=\(canonicalGeneration) durableToPublishMs=\(Int(Date().timeIntervalSince(syncedAt) * 1000))")
+                    // The completion timestamp is restored from preferences.
+                    // An invalid date must neither crash telemetry nor attest
+                    // that canonical metrics correspond to a valid receipt.
+                    if let elapsed = HistoryArchiveMergePolicy.publicationElapsedMilliseconds(since: syncedAt) {
+                        self.lastPublishedHistorySyncAt = syncedAt
+                        UserDefaults.standard.set(syncedAt, forKey: Keys.lastPublishedHistorySyncAt)
+                        BLEDiagnosticLog.shared.log("history canonicalMetricsPublished rev=\(canonicalGeneration) durableToPublishMs=\(elapsed)")
+                    } else {
+                        BLEDiagnosticLog.shared.log("history canonicalMetricsPublicationReceipt outcome=invalid_timestamp")
+                    }
                 }
             }
             guard initialSettlement.persistReconciledStamp else { return }
@@ -10869,6 +10927,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     var archiveHydrationPendingForTesting: Bool { historyNeedsHydration && metricsRefreshPending }
+    var archiveUnsavedRecordsForTesting: Bool { hasUnsavedArchiveRecords }
+    var archiveWriterSlotsForTesting: Int { pendingArchiveWrites }
 
     func prepareExtendedHistoryHydrationForTesting() {
         upgradeReconciliationPending = true
