@@ -10,6 +10,9 @@ struct ActivityLoggerView: View {
     @State private var name = ""
     @State private var minutes = 45
     @State private var sets: [WorkSet] = [WorkSet(reps: 8, loadKG: 60.0)]
+    // Retain edited text separately so an invalid/partial paste cannot
+    // silently reuse the previously saved numeric value.
+    @State private var editedLoads: [UUID: String] = [:]
     @State private var notes = ""
     @State private var activitySearch = ""
     @State private var showsActivityPicker = false
@@ -54,7 +57,7 @@ struct ActivityLoggerView: View {
                     Button("Save") { save() }
                         .font(StrapTypography.body(17, weight: .bold))
                         .foregroundStyle(Color.appAccent)
-                        .disabled(saving || !(1...600).contains(minutes))
+                        .disabled(saving || !(1...600).contains(minutes) || (kind.usesSets && validatedSets == nil))
                 }
             }
             .fullScreenCover(isPresented: $showsActivityPicker) {
@@ -192,7 +195,8 @@ struct ActivityLoggerView: View {
                 SectionTitle("Sets")
                 Spacer()
                 Button {
-                    sets.append(WorkSet(reps: sets.last?.reps ?? 8, loadKG: sets.last?.loadKG ?? 60.0))
+                    guard let valid = validatedSets else { return }
+                    sets.append(WorkSet(reps: valid.last?.reps ?? 8, loadKG: valid.last?.loadKG ?? 60.0))
                 } label: {
                     Text("+ ADD SET")
                         .font(StrapTypography.body(10, weight: .medium))
@@ -200,6 +204,7 @@ struct ActivityLoggerView: View {
                         .foregroundStyle(Color.appAccent)
                 }
                 .buttonStyle(.plain)
+                .disabled(validatedSets == nil)
             }
             ForEach($sets) { $set in
                 HStack(spacing: 10) {
@@ -207,30 +212,31 @@ struct ActivityLoggerView: View {
                         .font(StrapTypography.body(10, weight: .medium))
                         .tracking(0.6)
                         .foregroundStyle(Color.appMuted)
-                    Stepper(value: $set.reps, in: 1...100, step: 1) {
+                    if (1...100).contains(set.reps) {
+                        Stepper(value: $set.reps, in: 1...100, step: 1) {
+                            Text("\(set.reps) reps")
+                                .font(StrapTypography.body(13))
+                                .foregroundStyle(Color.appFG)
+                        }
+                        .tint(.appAccent)
+                    } else {
+                        // Retained legacy counts outside the form's normal
+                        // range must not be clamped or incremented implicitly.
                         Text("\(set.reps) reps")
-                            .font(StrapTypography.body(13))
-                            .foregroundStyle(Color.appFG)
+                        Button("Reset reps to 1") { set.reps = 1 }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color.appAccent)
                     }
-                    .tint(.appAccent)
                     Spacer()
-                    TextField("kg", value: $set.loadKG, format: .number)
-                        .keyboardType(.decimalPad)
-                        .textFieldStyle(.plain)
-                        .multilineTextAlignment(.trailing)
-                        .font(StrapTypography.body(14))
-                        .foregroundStyle(Color.appFG)
-                        .frame(width: 54)
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.appRaised))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+                    loadField(for: set)
                     Text("kg")
                         .font(StrapTypography.body(11))
                         .foregroundStyle(Color.appMuted)
                     if sets.count > 1 {
                         Button {
-                            sets.removeAll { $0.id == set.id }
+                            let id = set.id
+                            editedLoads.removeValue(forKey: id)
+                            sets.removeAll { $0.id == id }
                         } label: {
                             Image(systemName: "minus.circle")
                                 .font(.system(size: 14))
@@ -247,10 +253,32 @@ struct ActivityLoggerView: View {
         }
     }
 
+    private func loadField(for set: WorkSet) -> some View {
+        TextField("kg", text: Binding<String>(
+            get: { editedLoads[set.id] ?? ManualSetTotals.formatLoad(set.loadKG) },
+            set: { editedLoads[set.id] = $0 }
+        ))
+        .keyboardType(.decimalPad)
+        .textFieldStyle(.plain)
+        .multilineTextAlignment(.trailing)
+        .font(StrapTypography.body(14))
+        .foregroundStyle(Color.appFG)
+        .frame(width: 54)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.appRaised))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+    }
+
+    private var validatedSets: [WorkSet]? {
+        ManualSetTotals.resolvingEdits(sets, editedLoads: editedLoads)
+    }
+
     private var volumeText: String {
-        let reps = sets.reduce(0) { $0 + $1.reps }
-        let volume = Int(sets.reduce(0.0) { $0 + $1.volumeKG }.rounded())
-        return "\(sets.count) sets · \(reps) reps · \(volume) kg total volume"
+        guard let valid = validatedSets, let totals = ManualSetTotals.calculate(valid) else {
+            return "Set totals unavailable. " + ManualSetTotals.invalidMessage
+        }
+        return "\(valid.count) sets · \(totals.summary) total volume"
     }
 
     private func row<Control: View>(label: String, @ViewBuilder control: () -> Control) -> some View {
@@ -270,6 +298,13 @@ struct ActivityLoggerView: View {
 
     private func save() {
         guard !saving, (1...600).contains(minutes) else { return }
+        let selectedSets: [WorkSet]
+        if kind.usesSets {
+            guard let valid = validatedSets else { return }
+            selectedSets = valid
+        } else {
+            selectedSets = []
+        }
         saving = true
         defer { saving = false }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -279,7 +314,7 @@ struct ActivityLoggerView: View {
             kind: kind,
             name: trimmed.isEmpty ? kind.label : trimmed,
             minutes: minutes,
-            sets: kind.usesSets ? sets.filter { $0.reps > 0 } : [],
+            sets: selectedSets,
             notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
             mergedFrom: editing?.mergedFrom
         )

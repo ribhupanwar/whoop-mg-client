@@ -1,14 +1,16 @@
 """Stream boundaries are different from an observed pause."""
 from dataclasses import replace
 import math
+import struct
 import unittest
 from unittest.mock import patch
 
 from whoop import continuous_activity_intelligence as continuous
 from whoop.gym_exercise_intelligence import analyze_gym_session
-from whoop.records import IMUBuffer, RecordHeader, V18Sample
+from whoop.records import IMUBuffer, RecordHeader, V18Sample, decode_v21
 from whoop.titan_activity_intelligence import (
     LifecycleState, TitanCausalHMMFilter, TitanMultisportStateMachine, TitanPrediction, TitanSportSublabel,
+    assess_r21_window_quality_v2,
 )
 
 
@@ -51,6 +53,104 @@ class TitanStreamContinuityTests(unittest.TestCase):
             self.assertEqual(len(continuous._extract_window_raw_imu(rows, modified)[0]), 100)
         raw[9] = replace(raw[9], gyro_dps=raw[9].gyro_dps[:99])
         self.assertEqual(continuous._extract_window_raw_imu(rows, raw)[3:6], (None, None, None))
+
+
+    def test_scoring_window_does_not_inherit_earlier_gyro_failures(self):
+        """The 5 s cardio model must qualify only the packet samples it consumes."""
+        rows = [sample(i) for i in range(30)]
+
+        def packet(t, rail_second=None, rail_count=0, missing_gyro=None):
+            b = bytearray(1232)
+            b[:3] = bytes([0x2B, 21, 0x80])
+            struct.pack_into("<IIH", b, 3, t, t, 0)
+            struct.pack_into("<BHHBB", b, 13, 4, 100, 100, 3, 0)
+            struct.pack_into("<HHBB", b, 620, 100, 0 if t == missing_gyro else 100, 5, 2)
+            for j in range(100):
+                struct.pack_into("<h", b, 220 + 2*j, -4096)
+                struct.pack_into("<h", b, 632 + 2*j, 32767 if t == rail_second and j < rail_count else 10)
+            rec = decode_v21(bytes(b), lossless=True)
+            assert rec is not None
+            return rec
+
+        cases = (
+            ("clean", {}, False, True, True),
+            ("old rails", dict(rail_second=0, rail_count=3), False, True, True),
+            ("recent rails", dict(rail_second=29, rail_count=3), False, False, True),
+            ("dense recent rails", dict(rail_second=29, rail_count=20), False, False, True),
+            ("old missing gyro", dict(missing_gyro=0), False, True, True),
+            ("recent missing gyro", dict(missing_gyro=29), False, True, False),
+            ("missing latest packet", {}, True, False, False),
+        )
+        control = None
+        for name, flags, omit, accepted, six_axis in cases:
+            with self.subTest(name=name):
+                raw = {i: packet(i, **flags) for i in range(30) if not (omit and i == 29)}
+                scored = continuous._extract_window_raw_imu(rows, raw, max_seconds=5)
+                full = continuous._extract_window_raw_imu(rows, raw)
+                if omit:
+                    self.assertIsNone(scored)
+                    self.assertIsNone(full)
+                    continue
+                self.assertEqual(len(scored[0]), 125)
+                self.assertEqual(len(full[0]), 750)
+                self.assertEqual(scored[3] is not None, six_axis)
+                verdict = assess_r21_window_quality_v2(
+                    *scored[:6], accel_rail_samples=scored[6], gyro_rail_samples=scored[7])
+                self.assertEqual(verdict[:2], (accepted, None if accepted else "sensor_rail_saturated"))
+                if name == "clean":
+                    control = scored
+                if name in ("old rails", "old missing gyro"):
+                    self.assertEqual(scored, control)
+                if name == "old rails":
+                    self.assertEqual(full[7], 3)
+                elif name == "old missing gyro":
+                    self.assertIsNone(full[3])
+
+    def test_gyro_break_between_scoring_observations_still_resets_hmm(self):
+        rows = [sample(t) for t in range(120)]
+        raw = {t: block(t) for t in range(120)}
+        raw[36] = replace(raw[36], gyro_dps=[])
+        priors = []
+        modes = []
+        step = TitanCausalHMMFilter.step
+        extract = continuous.extract_titan_cardio_features_v2
+
+        def observe(hmm, probabilities):
+            priors.append(tuple(hmm._log_post))
+            return step(hmm, probabilities)
+
+        def observe_mode(*args, **kwargs):
+            modes.append(args[3] is not None)
+            return extract(*args, **kwargs)
+        pred = TitanPrediction("walking", "walking", .9, .8, .9, 1., None,
+                               all_probabilities={"walking": .9, "running": .1})
+        with patch.object(TitanCausalHMMFilter, "step", observe), patch.object(
+            continuous, "extract_titan_cardio_features_v2", side_effect=observe_mode
+        ), patch.object(continuous, "score_titan_forest_v2", return_value=pred):
+            continuous.detect_continuous_workouts(rows, r21_raw_by_unix=raw)
+        self.assertGreaterEqual(len(priors), 3)
+        self.assertEqual(modes[:3], [True, True, True])
+        self.assertEqual(priors[0], priors[1])  # missing gyro in the interval between model inputs
+        self.assertNotEqual(priors[1], priors[2])  # a pre-observation dropout does not reset again
+
+
+    def test_clean_cardio_suffix_does_not_authorize_older_rail_data_for_strength_veto(self):
+        rows = [sample(t) for t in range(30)]
+        score = (continuous.SportKind.STRENGTH_TRAINING, 0.9,
+                 continuous.MotionSourceProvenance.R21_PRIMARY, 70.0, 0.15, 0, None)
+        pred = TitanPrediction("rest", None, .9, .8, .9, 1., "ood_z_radius",
+                               all_probabilities={"rest": .9, "walking": .1})
+        for rails in (0, 3):
+            with self.subTest(older_rails=rails):
+                raw = {t: block(t) for t in range(30)}
+                raw[0] = replace(raw[0], gyro_rail_sample_count=rails)
+                with patch.object(continuous, "_score_window", return_value=score), patch.object(
+                    continuous, "score_titan_forest_v2", return_value=pred
+                ) as forest, patch.object(continuous, "count_reps_physics_v2",
+                                          return_value=(0, {"is_periodic_set": True})) as rep:
+                    continuous.detect_continuous_workouts(rows, min_duration_s=20, r21_raw_by_unix=raw)
+                self.assertEqual(forest.call_count, 1)
+                self.assertEqual(rep.call_count, 0 if rails else 1)
 
     def test_missing_second_or_restarted_index_never_confirms_two_short_bouts(self):
         for suffix in ([sample(i + 1) for i in range(75, 150)],

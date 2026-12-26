@@ -468,6 +468,32 @@ final class AppStore: ObservableObject {
         if let data = try? JSONEncoder().encode(records) {
             defaults.set(data, forKey: Self.detectedLabelCorrectionsV2Key)
         }
+        if settings.healthKitEnabled, health.state.isOn {
+            let exported = activitySessionForExport(session)
+            Task { [weak self] in await self?.health.export(exported) }
+        }
+    }
+
+    func activitySessionForExport(_ session: ActivitySession) -> ActivitySession {
+        guard let corrected = userCorrectedActivityKind(for: session),
+              corrected.rawValue != session.kind else {
+            return session
+        }
+        return ActivitySession(
+            startUnix: session.startUnix,
+            endUnix: session.endUnix,
+            kind: corrected.rawValue,
+            steps: session.steps,
+            meanHR: session.meanHR,
+            walkTicks: session.walkTicks,
+            runTicks: session.runTicks,
+            maxHR: session.maxHR,
+            strain: session.strain,
+            provenanceRank: session.provenanceRank,
+            confidence: session.confidence,
+            correctionID: session.correctionID,
+            strainInputs: session.strainInputs
+        )
     }
 
     func userCorrectedActivityKind(for session: ActivitySession) -> ActivityKind? {
@@ -557,7 +583,8 @@ final class AppStore: ObservableObject {
                 guard let self, self.detectedGeneration == generation else { return }
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
                 if !eligible.isEmpty, self.settings.healthKitEnabled, self.health.state.isOn {
-                    Task { [weak self] in await self?.health.export(merged) }
+                    let exportable = merged.map { self.activitySessionForExport($0) }
+                    Task { [weak self] in await self?.health.export(exportable) }
                 }
             }
         }
@@ -594,7 +621,8 @@ final class AppStore: ObservableObject {
                 guard let self, self.detectedGeneration == generation else { return }
                 if self.detectedBandActivities != merged { self.detectedBandActivities = merged }
                 if self.settings.healthKitEnabled, self.health.state.isOn {
-                    Task { [weak self] in await self?.health.export(merged) }
+                    let exportable = merged.map { self.activitySessionForExport($0) }
+                    Task { [weak self] in await self?.health.export(exportable) }
                 }
                 if !self.isPreview {
                     self.queueSettledBandWorkoutsForStrava(merged)
@@ -609,7 +637,6 @@ final class AppStore: ObservableObject {
         let continuous = band.persistedContinuousWorkouts
         let now = Date()
         for session in sessions where now.timeIntervalSince1970 - Double(session.endUnix) >= 300 {
-            let hint = continuous.first { min($0.endUnix, session.endUnix) > max($0.startUnix, session.startUnix) }
             band.readHeartRateSamples(from: session.startUnix, through: session.endUnix) { samples in
                 guard !samples.isEmpty else { return }
                 Task { @MainActor in
@@ -617,7 +644,7 @@ final class AppStore: ObservableObject {
                         bandSession: session,
                         heartRates: samples,
                         gymSets: gymSets,
-                        continuousHint: hint,
+                        continuousCandidates: continuous,
                         now: now
                     )
                 }
@@ -690,19 +717,20 @@ final class AppStore: ObservableObject {
     }
 
     /// Complete the active sleep lifecycle while leaving sensor bounds automatic.
-    func endSleepNow(expectedSessionID: String?) {
+    @discardableResult
+    func endSleepNow(expectedSessionID: String?) -> Bool {
         let session = band.summary?.latestSleepSession
         let verdict = SleepReliabilityV5.validateManualEnd(expectedSessionID: expectedSessionID, latestSession: session)
         guard case .accepted = verdict, let session else {
             let feedback = verdict.userFeedback ?? "End Sleep unavailable right now."
             band.noteSleepActionFeedback(feedback)
             BLEDiagnosticLog.shared.log("sleepEnd rejected: \(verdict)")
-            return
+            return false
         }
 
         // The band owns manual wake validation and persistence. Do not advance
         // the local lifecycle if it rejects the displayed session.
-        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return }
+        guard band.confirmManualSleepEnd(sessionID: session.lifecycleID) else { return false }
         if sleepLifecycle.finishAutomaticSession(session, expectedSessionID: session.lifecycleID) {
             sleepLifecyclePersistence.save(sleepLifecycle)
         } else if sleepLifecycle.phase == .detected || sleepLifecycle.phase == .provisionalWake {
@@ -719,6 +747,7 @@ final class AppStore: ObservableObject {
         // even if the asynchronous lifecycle has not reached .detected yet.
         // Repeated taps are safe and never change measured sleep bounds.
         BLEDiagnosticLog.shared.log("sleepEnd requested session=\(session.lifecycleID) automaticWake=true")
+        return true
     }
 
     /// Manually trigger immediate final processing for a detected sleep window.
@@ -855,19 +884,39 @@ final class AppStore: ObservableObject {
     }
 
     var recordedNights: [RecordedNight] {
-        let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
+        let corrections = defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey)
             as? [String: [Int]] ?? [:]
         return SleepCoach.recordedNights(days: band.days, sessions: band.summary?.sleepSessions ?? [],
             imported: whoopImportedDays, baselineHours: settings.sleepNeedHours, corrections: corrections)
     }
 
     func sleepPlan(nextWake: Date?) -> SleepRecommendation {
-        let nights = isPreview ? SampleData.nights : SleepCoach.recentNights(recordedNights, ending: Date())
-        let wake = isPreview ? SampleData.demoWakeMinutes
-            : nextWake.map { CoachFormat.minutesSinceMidnight($0) } ?? settings.wakeTimeMinutes
-        return SleepCoach.recommendation(baseNeedHours: settings.sleepNeedHours, intent: settings.sleepIntent,
-            debtHours: SleepCoach.sleepDebt(nights: nights), wakeMinutes: wake,
-            measuredEfficiency: SleepCoach.efficiency(nights: nights), scheduledWake: isPreview ? nil : nextWake)
+        if isPreview {
+            return SleepCoach.recommendation(
+                baseNeedHours: settings.sleepNeedHours,
+                intent: settings.sleepIntent,
+                debtHours: SleepCoach.sleepDebt(nights: SampleData.nights),
+                wakeMinutes: SampleData.demoWakeMinutes,
+                measuredEfficiency: SleepCoach.efficiency(nights: SampleData.nights),
+                scheduledWake: nil
+            )
+        }
+        let corrections = defaults.dictionary(forKey: SleepCorrectionStore.defaultsKey)
+            as? [String: [Int]] ?? [:]
+        return SleepCoach.livePlan(
+            baseNeedHours: settings.sleepNeedHours,
+            intent: settings.sleepIntent,
+            days: band.days,
+            sessions: band.summary?.sleepSessions ?? [],
+            imported: whoopImportedDays,
+            corrections: corrections,
+            liveDayStrain: band.liveDayStrain,
+            liveDayStrainDateKey: band.liveDayStrainDateKey,
+            wakeMinutes: settings.wakeTimeMinutes,
+            scheduledWake: nextWake,
+            now: Date(),
+            calendar: .current
+        )
     }
 
     /// Independent transport readiness, historical synchronization, and metric calculation contract.
@@ -971,12 +1020,13 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func addLiveSession(_ record: LiveActivityRecord) {
-        activities.saveLive(record)
-        liveActivities = activities.liveActivities()
-        if settings.healthKitEnabled, health.state.isOn {
-            Task { [weak self] in
-                await self?.health.export(live: record)
+    @discardableResult
+    func addLiveSession(_ record: LiveActivityRecord) -> ActivityStore.LiveSaveReceipt {
+        activities.saveLive(record) { [weak self] saved in
+            guard let self else { return }
+            self.liveActivities = self.activities.liveActivities()
+            if self.settings.healthKitEnabled, self.health.state.isOn {
+                Task { [weak self] in await self?.health.export(live: saved) }
             }
         }
     }
@@ -1037,7 +1087,7 @@ final class AppStore: ObservableObject {
         await health.activate()
         guard health.state.isOn, exportBacklog else { return }
         await health.deleteDetectedWorkouts(startTimes: activities.deletedDetectedStartTimes())
-        await health.export(detectedBandActivities)
+        await health.export(detectedBandActivities.map(activitySessionForExport))
         for record in liveActivities {
             await health.export(live: record)
         }

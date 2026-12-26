@@ -1,5 +1,15 @@
 import SwiftUI
 
+enum StressPublicationStatus: String, Equatable {
+    case metricsPending
+    case calibrating
+    case insufficientEvidence
+    case provisionalLive
+    case canonicalRecent
+    case staleRetained
+    case unavailable
+}
+
 /// One explicit source for the headline, chart and awake distributions.
 /// A V2 minute is an estimate, not a direct measurement of psychological stress.
 struct StressMonitorPresentation {
@@ -14,12 +24,29 @@ struct StressMonitorPresentation {
     let confidence: StressEngineV2.Confidence?
     let reason: String?
     let isProvisionalLive: Bool
+    let metricsPending: Bool
+    let publicationStatus: StressPublicationStatus
+    let lastHistorySyncAt: Date?
+    let lastPublishedAt: Date?
+    let dataThroughUnix: Int?
+    let acceptedMetricRevision: Int?
+    let verifiedLiveCoverageSeconds: Int
+    let generalLiveCoverageSeconds: Int
+    let streamDiagnosticReason: RRStreamDiagnosticReason?
 
     init(v2: StressEngineV2.Result?,
          persistedMinutes: [StressEngineV2.StressMinute] = [],
          legacy: StressResult, legacySeries: [StressPoint],
          now: Date, calendar: Calendar = .current,
-         provisionalLive: StressEngineV2.StressMinute? = nil) {
+         provisionalLive: StressEngineV2.StressMinute? = nil,
+         metricsPending: Bool = false,
+         lastHistorySyncAt: Date? = nil,
+         lastPublishedAt: Date? = nil,
+         dataThroughUnix: Int? = nil,
+         acceptedMetricRevision: Int? = nil,
+         verifiedLiveCoverageSeconds: Int = 0,
+         generalLiveCoverageSeconds: Int = 0,
+         streamDiagnosticReason: RRStreamDiagnosticReason? = nil) {
         let stamp = Int(now.timeIntervalSince1970)
         let v2 = v2.flatMap { $0.diagnostics.modelVersion == StressEngineV2.modelVersion ? $0 : nil }
         let lower = stamp - 86_400
@@ -35,6 +62,14 @@ struct StressMonitorPresentation {
         }
         isProvisionalLive = live != nil
         usesV2 = live != nil || latest != nil
+        self.metricsPending = metricsPending
+        self.lastHistorySyncAt = lastHistorySyncAt
+        self.lastPublishedAt = lastPublishedAt
+        self.dataThroughUnix = dataThroughUnix
+        self.acceptedMetricRevision = acceptedMetricRevision
+        self.verifiedLiveCoverageSeconds = verifiedLiveCoverageSeconds
+        self.generalLiveCoverageSeconds = generalLiveCoverageSeconds
+        self.streamDiagnosticReason = streamDiagnosticReason
         if let point = live ?? latest {
             rollingSeries = valid.map { StressPoint(unix: $0.unix, index: $0.index, unclampedScore: $0.unclampedScore) }
             index = point.index
@@ -58,11 +93,34 @@ struct StressMonitorPresentation {
             reason = index == nil ? (v2?.reason ?? legacy.reason) : legacy.reason
         }
         series = StressDayChart.todayPoints(rollingSeries, now: now, calendar: calendar)
-        if let v2, !v2.diagnostics.baselineAdmission && v2.diagnostics.totalMinutes > 0 {
+        if index != nil {
+            if isProvisionalLive {
+                publicationStatus = .provisionalLive
+            } else if isRecent {
+                publicationStatus = .canonicalRecent
+            } else {
+                publicationStatus = .staleRetained
+            }
+            if metricsPending {
+                missingState = "METRICS PENDING"
+            } else if let v2, !v2.diagnostics.baselineAdmission && v2.diagnostics.totalMinutes > 0 {
+                missingState = "CALIBRATING"
+            } else if v2 != nil || !persistedMinutes.isEmpty {
+                missingState = "INSUFFICIENT EVIDENCE"
+            } else {
+                missingState = "UNAVAILABLE"
+            }
+        } else if metricsPending {
+            publicationStatus = .metricsPending
+            missingState = "METRICS PENDING"
+        } else if let v2, !v2.diagnostics.baselineAdmission && (v2.diagnostics.totalMinutes > 0 || v2.diagnostics.calibrationDays < 3) {
+            publicationStatus = .calibrating
             missingState = "CALIBRATING"
-        } else if v2 != nil || !persistedMinutes.isEmpty {
+        } else if v2 != nil || !persistedMinutes.isEmpty || verifiedLiveCoverageSeconds > 0 || generalLiveCoverageSeconds > 0 {
+            publicationStatus = .insufficientEvidence
             missingState = "INSUFFICIENT EVIDENCE"
         } else {
+            publicationStatus = .unavailable
             missingState = "UNAVAILABLE"
         }
     }
@@ -85,18 +143,86 @@ struct StressMonitorPresentation {
     }
 
     var status: String {
-        guard index != nil else { return reason ?? "No qualifying stress estimate yet." }
+        if index == nil {
+            switch publicationStatus {
+            case .metricsPending:
+                return "Metrics pending after sync · calculating canonical stress windows"
+            case .calibrating:
+                return reason ?? "Calibrating V2 baseline (needs ≥3 quiet awake days)"
+            case .insufficientEvidence, .unavailable:
+                if let streamDiagnosticReason {
+                    switch streamDiagnosticReason {
+                    case .charging:
+                        return "Charging · stress pauses while off-wrist on charger"
+                    case .offWristOrPoorContact:
+                        return "Off-wrist or weak optical contact · no qualifying RR"
+                    case .historyOwnership:
+                        return "History sync active · live RR stress resumes afterward"
+                    case .prolongedAbsentRR, .boundedRearmCooldown, .rrUnavailableAfterBoundedRecovery:
+                        return "Band sent HR without qualifying live RR in recent window"
+                    default:
+                        break
+                    }
+                }
+                return reason ?? "No qualifying stress estimate yet."
+            default:
+                return reason ?? "No qualifying stress estimate yet."
+            }
+        }
         if isProvisionalLive, let lastUnix {
             let time = Date(timeIntervalSince1970: Double(lastUnix)).formatted(date: .omitted, time: .shortened)
             return "Live RR at \(time) · low confidence · motion unverified"
         }
         let source = usesV2 ? "V2 · \(confidence?.rawValue.capitalized ?? "Unknown") confidence" : "Legacy R-R fallback"
         let evidence = method.map { " · \($0.rawValue)" } ?? ""
+        let pendingNote = metricsPending ? " · updating from sync" : ""
         if let lastUnix {
             let time = Date(timeIntervalSince1970: Double(lastUnix)).formatted(date: .abbreviated, time: .shortened)
-            return "\(source)\(evidence) · \(isRecent ? "Recent" : "Last estimate") at \(time)"
+            return "\(source)\(evidence) · \(isRecent ? "Recent" : "Last estimate") at \(time)\(pendingNote)"
         }
-        return "\(source)\(evidence)"
+        return "\(source)\(evidence)\(pendingNote)"
+    }
+
+    /// Actionable summary for the compact Home card (never collapses reason to opaque "No reading").
+    var homeDetail: String {
+        let formattedTime = lastUnix.map {
+            Date(timeIntervalSince1970: Double($0)).formatted(date: isRecent ? .omitted : .abbreviated, time: .shortened)
+        }
+        if let formattedTime {
+            return metricsPending ? "\(formattedTime) · updating" : formattedTime
+        }
+        switch publicationStatus {
+        case .metricsPending:
+            return "Metrics pending"
+        case .calibrating:
+            return "Calibrating V2"
+        case .insufficientEvidence, .unavailable:
+            if verifiedLiveCoverageSeconds > 0 {
+                return "Live RR \(verifiedLiveCoverageSeconds)/120s"
+            }
+            if generalLiveCoverageSeconds > 0 {
+                return "Unverified RR \(generalLiveCoverageSeconds)s"
+            }
+            switch streamDiagnosticReason {
+            case .charging: return "Paused · charging"
+            case .offWristOrPoorContact: return "Off-wrist / contact"
+            case .prolongedAbsentRR, .boundedRearmCooldown, .rrUnavailableAfterBoundedRecovery:
+                return "HR only · no live RR"
+            default:
+                return "Needs clean awake RR"
+            }
+        default:
+            return "Needs clean awake RR"
+        }
+    }
+
+    var publicationCoverageSummary: String {
+        let syncPart = lastHistorySyncAt.map { "Synced \($0.formatted(date: .omitted, time: .shortened))" } ?? "No sync yet"
+        let pubPart = lastPublishedAt.map { "Published \($0.formatted(date: .omitted, time: .shortened))" } ?? (metricsPending ? "Metrics pending" : "Unpublished")
+        let dataPart = dataThroughUnix.map {
+            "Data through \(Date(timeIntervalSince1970: Double($0)).formatted(date: .omitted, time: .shortened))"
+        } ?? "No archive tail"
+        return "\(syncPart) · \(dataPart) · \(pubPart) · Verified RR \(verifiedLiveCoverageSeconds)s / General RR \(generalLiveCoverageSeconds)s"
     }
 }
 
@@ -272,6 +398,11 @@ struct StressView: View {
                     .foregroundStyle(display.isRecent ? Color.appGood : Color.appWarn)
                     .multilineTextAlignment(.center)
                     .padding(.top, 4)
+                Text(display.publicationCoverageSummary)
+                    .font(StrapTypography.metric(10))
+                    .foregroundStyle(Color.appMuted)
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("stress.publicationSummary")
             }
         }
         .frame(maxWidth: .infinity)

@@ -406,9 +406,7 @@ enum HealthMonitor {
         // mandatory, so this fallback cannot select another night's values.
         let current = matching.first { $0.dateKey == key }
             ?? matching.first { $0.dateKey == fallbackKey }
-        let prior = days.filter {
-            $0.state == "sleep" && $0.dateKey < (key ?? "") && !belongsToSession($0)
-        }
+        let prior = priorWindows(days, before: session, key: key, calendar: recordedCalendar)
         let readings = HealthVital.allCases.map { vital -> HealthReading in
             let value: Double?
             if let dailyVitals, vital == .hrv {
@@ -420,28 +418,7 @@ enum HealthMonitor {
             } else {
                 value = current.flatMap { measurement($0, vital: vital) }
             }
-            let qualified = prior.filter { measurement($0, vital: vital) != nil }
-            let baselineCandidates: [DayMetrics]
-            if vital == .temperature {
-                // Exclude unrepresentative partial nights (e.g. legacy 300s snippets inside >=4h sleeps)
-                // from contaminating personal baselines whenever representative nights exist.
-                let representative = qualified.filter { isRepresentativeTemperatureBaselineDay($0) }
-                baselineCandidates = representative.isEmpty ? qualified : representative
-            } else {
-                baselineCandidates = qualified
-            }
-            let distinct = Dictionary(baselineCandidates.map { ($0.dateKey, $0) }, uniquingKeysWith: { earlier, later in
-                // A duplicate saved night must not depend on enumeration order.
-                // Prefer the latest completed interval, then its earliest start.
-                let earlierEnd = earlier.sleepEndUnix ?? Int.min
-                let laterEnd = later.sleepEndUnix ?? Int.min
-                if earlierEnd != laterEnd {
-                    return earlierEnd > laterEnd ? earlier : later
-                }
-                return (earlier.sleepStartUnix ?? Int.max) <= (later.sleepStartUnix ?? Int.max) ? earlier : later
-            })
-            let values = distinct.values.sorted { $0.dateKey < $1.dateKey }.suffix(30)
-                .compactMap { measurement($0, vital: vital) }
+            let values = baselineValues(prior, vital: vital)
             let enough = values.count >= 7
             let center = enough ? Stats.mean(values) : nil
             var range: ClosedRange<Double>?
@@ -474,6 +451,68 @@ enum HealthMonitor {
                                      freshness: analyzing ? .recalculating : .current,
                                      oxygenAssessment: oxygenAssessment,
                                      respiratoryAssessment: respiratoryAssessment)
+    }
+
+    private struct Window: Hashable {
+        let start: Int
+        let end: Int // DayMetrics stores the last second inclusively.
+    }
+
+    private struct PriorWindow {
+        let bounds: Window
+        let key: String
+        let rows: [DayMetrics]
+    }
+
+    /// DayMetrics has no historical device ID or revision. Consume the caller's
+    /// scoped history; do not invent either field or join nonidentical windows.
+    private static func priorWindows(_ days: [DayMetrics], before session: SleepSession?,
+                                     key: String?, calendar: Calendar) -> [PriorWindow] {
+        guard let session, let key else { return [] }
+        var byBounds: [Window: [DayMetrics]] = [:]
+        for day in days where day.state == "sleep" {
+            guard let start = day.sleepStartUnix, let end = day.sleepEndUnix,
+                  start >= 0, start <= end, end < session.startUnix else { continue }
+            byBounds[Window(start: start, end: end), default: []].append(day)
+        }
+        return byBounds.compactMap { bounds, rows in
+            let keys = Set(rows.map(\.dateKey))
+            let selected: String
+            if keys.count == 1, let existing = keys.first {
+                selected = existing   // Keep an unambiguous recorded wake date after travel.
+            } else {
+                let wake = Date(timeIntervalSince1970: Double(bounds.end))
+                let canonical = JournalStore.dayKey(for: wake, calendar: calendar)
+                guard keys.contains(canonical) else { return nil }
+                selected = canonical  // Choose an observed alias, never construct a new day.
+            }
+            guard selected < key else { return nil }
+            return PriorWindow(bounds: bounds, key: selected, rows: rows)
+        }
+    }
+
+    private static func baselineValues(_ nights: [PriorWindow], vital: HealthVital) -> [Double] {
+        var candidates: [(night: PriorWindow, value: Double, representative: Bool)] = []
+        for night in nights {
+            let eligible = night.rows.filter { measurement($0, vital: vital) != nil }
+            let values = Set(eligible.compactMap { measurement($0, vital: vital) })
+            // No persisted revision can adjudicate disagreeing qualified values.
+            // Exclude this vital only; other measures may still agree.
+            guard values.count == 1, let value = values.first else { continue }
+            candidates.append((night, value, vital != .temperature ||
+                eligible.contains(where: isRepresentativeTemperatureBaselineDay)))
+        }
+        let preferRepresentative = vital == .temperature && candidates.contains { $0.representative }
+        var distinct: [String: (window: Window, value: Double)] = [:]
+        for (night, value, representative) in candidates where !preferRepresentative || representative {
+            // One observation per wake date. Do not merge channels across naps or revisions.
+            if let old = distinct[night.key]?.window,
+               old.end > night.bounds.end || (old.end == night.bounds.end && old.start <= night.bounds.start) {
+                continue
+            }
+            distinct[night.key] = (night.bounds, value)
+        }
+        return distinct.sorted { $0.key < $1.key }.suffix(30).map { $0.value.value }
     }
 
     private static func isRepresentativeTemperatureBaselineDay(_ day: DayMetrics) -> Bool {

@@ -120,7 +120,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
             signalByte97Raw = sample.sigprocSignalByteRaw
             opticalBRaw98 = sample.quantizedOpticalBRaw
             opticalARaw99 = sample.quantizedOpticalARaw
-            // A recorded 0x80 is an unavailable value, not a missing wire byte.
+            // A recorded 0x80 is ambiguous (unavailable or lower rail), not a missing wire byte.
             psnrBRaw100 = sample.opticalRawB
             psnrARaw101 = sample.opticalRawA
             statusWordsRaw = [sample.statusWord, sample.statusWord1, sample.statusWord2]
@@ -137,7 +137,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
 
         private func psnrCode(_ value: Int?) -> String {
             guard let value else { return "missing" }
-            return String(format: "0x%02X", value) + (value == 0x80 ? " (unavailable)" : "")
+            return String(format: "0x%02X", value) + (value == 0x80 ? " (unavailable or lower rail)" : "")
         }
 
         var cardiacBit6ReferenceComparison: V18ReferenceCardiacBit6? {
@@ -146,6 +146,7 @@ struct NativeSensorSnapshot: Equatable, Codable {
 
         var cardiacSummary: String {
             "Cardiac words 24–27 / 28–31: " + hex(cardiacWordRaw) + " / " + hex(secondCardiacWordRaw)
+                + " · byte 29: " + code(alternateHRRaw) + " (raw; model age unknown)"
                 + " · byte 32: " + code(cardiacStatusRaw)
                 + " · bit 6 (50.41.1.0 reference): " + (cardiacBit6ReferenceComparison?.diagnosticLabel ?? "unavailable")
         }

@@ -119,7 +119,7 @@ struct Gen5HelloInfo: Equatable {
     let sigprocMinor: UInt8
     let sigprocPatch: UInt8
     let hrBroadcast: Bool
-    let wristOn: Bool
+    let wristOn: Bool?
     let errorByte: Int8
     let lockFlags: UInt8?
     let certCounterSeconds: UInt32?
@@ -142,7 +142,7 @@ struct Gen5HelloInfo: Equatable {
         sigprocMinor: UInt8,
         sigprocPatch: UInt8,
         hrBroadcast: Bool,
-        wristOn: Bool,
+        wristOn: Bool?,
         errorByte: Int8,
         lockFlags: UInt8? = nil,
         certCounterSeconds: UInt32? = nil
@@ -248,11 +248,52 @@ struct Gen5HelloInfo: Equatable {
             sigprocMinor: body[99],
             sigprocPatch: body[100],
             hrBroadcast: body[101] != 0,
-            wristOn: body[102] == 1,
+            wristOn: body[102] == 1 ? true : (body[102] == 0 ? false : nil),
             errorByte: Int8(bitPattern: body[103]),
             lockFlags: body[0] == 3 ? body[103] : nil,
             certCounterSeconds: body[0] == 3 ? u32(107) : nil
         )
+    }
+}
+
+/// Verified GET_ALARM_TIME (`0x43`) response decoder: separates firmware-reported
+/// alarm state from ATT write delivery without assuming unverified wire offsets.
+struct Gen5AlarmTimeResponse: Equatable {
+    let revision: UInt8
+    let isArmed: Bool
+    let epochSeconds: Int?
+
+    static func decodeFromCommandResponse(_ inner: [UInt8]) -> Gen5AlarmTimeResponse? {
+        guard inner.count >= 6,
+              inner[0] == 0x24 || inner[0] == 0x26,
+              inner[2] == BandCommand.getAlarmTime.rawValue,
+              inner[4] == 0x01 else { return nil }
+        let body = Array(inner.dropFirst(5))
+        guard let rev = body.first else { return nil }
+        // Supported forms: rev 4 `[rev=4, alarmID, enabled(0/1), u32 epoch...]` or
+        // compact `[rev=1, enabled(0/1), (optional u32 epoch)]`.
+        if body.count >= 7, body[2] <= 1 {
+            let epochRaw = UInt32(body[3])
+                | (UInt32(body[4]) << 8)
+                | (UInt32(body[5]) << 16)
+                | (UInt32(body[6]) << 24)
+            let armed = body[2] == 1
+            let epoch: Int? = (armed && epochRaw >= 1_600_000_000) ? Int(epochRaw) : nil
+            return Gen5AlarmTimeResponse(revision: rev, isArmed: armed && epoch != nil, epochSeconds: epoch)
+        }
+        if body.count >= 2, body[1] <= 1 {
+            let armed = body[1] == 1
+            if body.count >= 6 {
+                let epochRaw = UInt32(body[2])
+                    | (UInt32(body[3]) << 8)
+                    | (UInt32(body[4]) << 16)
+                    | (UInt32(body[5]) << 24)
+                let epoch: Int? = (armed && epochRaw >= 1_600_000_000) ? Int(epochRaw) : nil
+                return Gen5AlarmTimeResponse(revision: rev, isArmed: armed && epoch != nil, epochSeconds: epoch)
+            }
+            return Gen5AlarmTimeResponse(revision: rev, isArmed: armed, epochSeconds: nil)
+        }
+        return nil
     }
 }
 
@@ -280,19 +321,24 @@ struct Gen5BodyLocationResponse: Equatable {
 /// `chargeRaw` at `body[24..<26]` matches `whoop-rs@5cd06bc2` and `eid=109`
 /// field width; pending a live `0x97` wire capture for final unit confirmation.
 struct Gen5BatteryPackInfoResponse: Equatable {
-    let attached: Bool
+    let revision: UInt8
+    let attached: Bool?
     let chargeRaw: UInt16
     let packTypeRaw: UInt8
     let statusRaw: UInt8
+    let statusKnown: Bool
 
     static func decode(body: [UInt8]) -> Gen5BatteryPackInfoResponse? {
-        guard body.count >= 28 else { return nil }
+        guard body.count >= 28, body[0] == 1 else { return nil }
         let charge = UInt16(body[24]) | (UInt16(body[25]) << 8)
+        let attached: Bool? = body[1] == 1 ? true : (body[1] == 0 ? false : nil)
         return Gen5BatteryPackInfoResponse(
-            attached: body[1] == 1,
+            revision: body[0],
+            attached: attached,
             chargeRaw: charge,
             packTypeRaw: body[26],
-            statusRaw: body[27]
+            statusRaw: body[27],
+            statusKnown: body[27] <= 1
         )
     }
 }

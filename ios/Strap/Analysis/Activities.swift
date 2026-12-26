@@ -250,7 +250,9 @@ enum ActivityDetect {
             let runTicks = run.filter { $0.activityClass == gaitRun }.count
             let spm = rates[start..<motionEnd].compactMap { $0 }.filter { $0 > 0 }
             let steps = StepCounter.total(run) ?? 0
-            let hasSteps = run.contains { $0.stepCounter != nil }
+            let hasSteps = run.contains {
+                $0.stepCounter != nil && StepCounter.isQualifiedStepSource($0.auxiliaryDiagnostics?.stepOverrideRaw)
+            }
 
             let detectedKind = kind(spm: spm, hasSteps: hasSteps)
             let evidenceCount = supported[start..<motionEnd].filter { $0 }.count

@@ -48,6 +48,7 @@ REC_R11 = 0x0B
 MIN_RR_MS = 200
 MAX_RR_MS = 2500
 MAX_RR_0X28 = 4
+VALID_TYPE40_REVISIONS = (1, 2)
 
 ACCEL_SCALE_G = 1.0 / 4096.0
 GYRO_SCALE_DPS = 2000.0 / 32768.0
@@ -83,6 +84,14 @@ class RealtimeRr:
 
     unix: int
     rr_ms: tuple[int, ...]
+    rr_slots_raw: tuple[int, ...] = ()
+    rr_with_boundaries: tuple[int, ...] = ()
+    declared_count: int = 0
+    revision: int | None = None
+
+    @property
+    def has_discontinuity(self) -> bool:
+        return any(v == 0 for v in self.rr_with_boundaries)
 
 
 @dataclass(frozen=True)
@@ -92,11 +101,23 @@ class Type40Sample:
     unix: int
     heart_rate: int  # 0 means off-wrist / no reading, not bradycardia
     rr_ms: tuple[int, ...]
-    wearing: bool
+    wearing: bool | None
+    revision: int = 0
+    subsec_q15: int | None = None
+    location_raw: int | None = None
+    rr_declared_count: int = 0
+    rr_slots_raw: tuple[int, ...] = ()
+    rr_with_boundaries: tuple[int, ...] = ()
+    rr_padding_valid: bool = True
+    rr_rejection_reason: str | None = None
 
     @property
     def packet_type(self) -> int:
         return PACKET_REALTIME_DATA
+
+    @property
+    def has_discontinuity(self) -> bool:
+        return any(v == 0 for v in self.rr_with_boundaries)
 
 
 @dataclass(frozen=True)
@@ -200,14 +221,88 @@ def _is_r10_frame(packet_type: int, length: int) -> bool:
     )
 
 
+def _decode_type40_rr_block(
+    inner: bytes,
+    *,
+    wearing: bool | None,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int, bool, str | None]:
+    """Validate and decode the 0x28 RR block without returning partial truncations."""
+    if len(inner) <= 9:
+        return (), (), (), 0, True, "no_rr_count"
+    declared = inner[9]
+    if wearing is False:
+        return (), (), (), declared, True, "off_wrist"
+    if len(inner) > 18 and wearing is None:
+        return (), (), (), declared, True, "unknown_wearing"
+    if declared > MAX_RR_0X28:
+        return (), (), (), declared, False, "count_too_large"
+    first = 10
+    needed = first + 2 * declared
+    if len(inner) < needed:
+        return (), (), (), declared, False, "truncated_rr"
+    unused_end = min(len(inner), first + 2 * MAX_RR_0X28)
+    if any(inner[pos] != 0 for pos in range(needed, unused_end)):
+        return (), (), (), declared, False, "nonzero_unused_padding"
+    if declared == 0:
+        return (), (), (), 0, True, None
+
+    raw_slots: list[int] = []
+    valid_beats: list[int] = []
+    with_boundaries: list[int] = []
+    for i in range(declared):
+        ms = _u16(inner, first + 2 * i)
+        assert ms is not None
+        raw_slots.append(ms)
+        if MIN_RR_MS <= ms <= MAX_RR_MS:
+            valid_beats.append(ms)
+            with_boundaries.append(ms)
+        else:
+            with_boundaries.append(0)
+    if not valid_beats:
+        return (), tuple(raw_slots), (), declared, True, "no_valid_rr"
+    return (
+        tuple(valid_beats),
+        tuple(raw_slots),
+        tuple(with_boundaries),
+        declared,
+        True,
+        None,
+    )
+
+
 def realtime_rr(inner: bytes) -> RealtimeRr | None:
     """Decode R-R intervals from a live ``0x28`` compact frame or an R10 frame."""
     if len(inner) < 12:
         return None
     packet_type, rec = inner[0], inner[1]
     if packet_type == PACKET_REALTIME_DATA:
-        ts_off, cnt_off, max_rr = 2, 9, MAX_RR_0X28
-    elif rec == REC_R10 and _is_r10_frame(packet_type, len(inner)):
+        if rec not in VALID_TYPE40_REVISIONS:
+            return None
+        unix = _u32(inner, 2)
+        if not unix or unix <= 0:
+            return None
+        wearing: bool | None = None
+        if len(inner) > 18:
+            if inner[18] == 1:
+                wearing = True
+            elif inner[18] == 0:
+                wearing = False
+            else:
+                return None
+        beats, raw_slots, with_boundaries, declared, padding_ok, _ = _decode_type40_rr_block(
+            inner, wearing=wearing
+        )
+        if not padding_ok or not beats or declared == 0:
+            return None
+        return RealtimeRr(
+            unix,
+            beats,
+            rr_slots_raw=raw_slots,
+            rr_with_boundaries=with_boundaries,
+            declared_count=declared,
+            revision=rec,
+        )
+    if rec == REC_R10 and _is_r10_frame(packet_type, len(inner)):
         ts_off, cnt_off, max_rr = R10_TS, R10_RR_COUNT, 8
     else:
         return None
@@ -219,31 +314,70 @@ def realtime_rr(inner: bytes) -> RealtimeRr | None:
     declared = inner[cnt_off]
     if declared == 0 or declared > max_rr:
         return None
-    beats: list[int] = []
     first = cnt_off + 1
+    if len(inner) < first + 2 * declared:
+        return None
+    beats: list[int] = []
+    raw_slots_r10: list[int] = []
+    with_boundaries_r10: list[int] = []
     for i in range(declared):
         value = _i16(inner, first + 2 * i)
         if value is None:
-            break
+            return None
+        raw_slots_r10.append(value)
         if MIN_RR_MS <= value <= MAX_RR_MS:
             beats.append(value)
-    return RealtimeRr(unix, tuple(beats)) if beats else None
+            with_boundaries_r10.append(value)
+        else:
+            with_boundaries_r10.append(0)
+    return (
+        RealtimeRr(
+            unix,
+            tuple(beats),
+            rr_slots_raw=tuple(raw_slots_r10),
+            rr_with_boundaries=tuple(with_boundaries_r10),
+            declared_count=declared,
+            revision=rec,
+        )
+        if beats
+        else None
+    )
 
 
 def decode_type40(inner: bytes) -> Type40Sample | None:
-    """Decode a ``0x28`` compact live HR frame (ts@2, hr@8, rr_count@9)."""
+    """Decode a ``0x28`` compact live HR frame (revisions 1 and 2 only)."""
     if len(inner) < 9 or inner[0] != PACKET_REALTIME_DATA:
+        return None
+    revision = inner[1]
+    if revision not in VALID_TYPE40_REVISIONS:
         return None
     unix = _u32(inner, 2)
     if not unix:
         return None
+    subsec_q15 = _u16(inner, 6)
     hr = inner[8]
-    rr = realtime_rr(inner)
+    wearing: bool | None
+    if len(inner) > 18:
+        wearing = True if inner[18] == 1 else (False if inner[18] == 0 else None)
+    else:
+        wearing = None
+    location_raw = inner[19] if len(inner) > 19 else None
+    beats, raw_slots, with_boundaries, declared, padding_ok, reason = _decode_type40_rr_block(
+        inner, wearing=wearing
+    )
     return Type40Sample(
         unix=unix,
         heart_rate=hr,
-        rr_ms=rr.rr_ms if rr else (),
-        wearing=hr > 0,
+        rr_ms=beats,
+        wearing=wearing,
+        revision=revision,
+        subsec_q15=subsec_q15,
+        location_raw=location_raw,
+        rr_declared_count=declared,
+        rr_slots_raw=raw_slots,
+        rr_with_boundaries=with_boundaries,
+        rr_padding_valid=padding_ok,
+        rr_rejection_reason=reason,
     )
 
 

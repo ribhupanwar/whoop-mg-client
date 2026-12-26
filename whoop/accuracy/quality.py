@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Sequence
 
-from ..firmware_telemetry import analyze_window
+from ..firmware_telemetry import analyze_window, _canonical_by_unix
 from ..records import V18Sample
 
 
@@ -64,6 +64,10 @@ class QualityReport:
     spo2_diagnostic_count: int = 0
     motion_contaminated_optical_seconds: int = 0
     reliable_optical_seconds: int = 0
+    optical_assessed_seconds: int = 0
+    optical_non_saturated_seconds: int = 0
+    optical_saturation_unknown_seconds: int = 0
+    optical_unqualified_seconds: int = 0
 
 
 class SensorQualityMonitor:
@@ -192,20 +196,32 @@ class SensorQualityMonitor:
         spo2_readings = sum(1 for s in sorted_samples if s.spo2_candidate_status == "pct")
         spo2_sat = sum(1 for s in sorted_samples if s.spo2_candidate_status == "saturated")
         spo2_diag = sum(1 for s in sorted_samples if s.spo2_candidate_status == "diagnostic")
-        motion_contam_opt = sum(
-            1 for s in sorted_samples
-            if s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g) and s.dynamic_accel_g > 0.10
-            and (
-                (s.optical_quality_raw is not None and s.optical_quality_raw < 120)
-                or (s.available_psnr_a is not None and s.available_psnr_a <= 5)
-                or s.optical_saturated is True
+        # Diagnostic-only populations over the same canonical seconds as
+        # firmware telemetry. Absence of a saturation flag alone is not
+        # positive signal-quality evidence. Do not use these for physiology.
+        optical_rows = _canonical_by_unix(sorted_samples)
+        motion_contam_opt = reliable_opt = non_saturated = saturation_unknown = 0
+        for row in optical_rows:
+            saturation = row.optical_saturated
+            motion = row.dynamic_accel_g
+            quality = row.optical_quality_raw
+            psnr = row.available_psnr_a
+            non_saturated += int(saturation is False)
+            saturation_unknown += int(saturation is None)
+            measured_motion = motion is not None and math.isfinite(motion) and motion >= 0
+            contaminated = measured_motion and motion > 0.10 and (
+                (quality is not None and quality < 120)
+                or (psnr is not None and psnr <= 5)
+                or saturation is True
             )
-        )
-        reliable_opt = sum(
-            1 for s in sorted_samples
-            if s.optical_saturated is False
-            or (s.optical_quality_raw is not None and s.optical_quality_raw >= 120 and s.optical_saturated is not True)
-        )
+            if contaminated:
+                motion_contam_opt += 1
+            elif (row.wearing and measured_motion and saturation is False
+                  and quality is not None and 120 <= quality <= 255
+                  and psnr is not None and 5 < psnr <= 127):
+                # Positive agreement of existing diagnostic indicators only.
+                # No new thresholds, calibration, or scoring admission.
+                reliable_opt += 1
 
         # Diagnostic state determination
         if total_samples < 60:
@@ -276,4 +292,8 @@ class SensorQualityMonitor:
             spo2_diagnostic_count=spo2_diag,
             motion_contaminated_optical_seconds=motion_contam_opt,
             reliable_optical_seconds=reliable_opt,
+            optical_assessed_seconds=len(optical_rows),
+            optical_non_saturated_seconds=non_saturated,
+            optical_saturation_unknown_seconds=saturation_unknown,
+            optical_unqualified_seconds=len(optical_rows) - reliable_opt - motion_contam_opt,
         )

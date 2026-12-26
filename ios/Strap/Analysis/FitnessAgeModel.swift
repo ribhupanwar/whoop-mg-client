@@ -97,23 +97,93 @@ enum FitnessAgeModel {
         return frequency * intensity * duration
     }
 
+    struct CoverageBreakdown: Equatable {
+        let recordedDaysCount: Int
+        let restingNights: Int
+        let dedicatedWindowRestingNights: Int
+        let legacyWindowRestingNights: Int
+        let unqualifiedRestingNights: Int
+        let stepDays: Int
+        let completeStepDays: Int
+        let legacyUnknownStepDays: Int
+        let partialStepDays: Int
+        let unavailableStepDays: Int
+    }
+
     static func baselineCoverage(days: [DayMetrics], asOf: Date = Date()) -> (restingNights: Int, stepDays: Int) {
-        guard let window = measurementWindow(ending: asOf) else { return (0, 0) }
-        let result = measuredCoverage(days: days, from: window.startKey, through: window.endKey)
-        return (result.resting.count, result.stepDays)
+        let breakdown = coverageBreakdown(days: days, asOf: asOf)
+        return (breakdown.restingNights, breakdown.stepDays)
+    }
+
+    static func coverageBreakdown(days: [DayMetrics], asOf: Date = Date()) -> CoverageBreakdown {
+        guard let window = measurementWindow(ending: asOf) else {
+            return CoverageBreakdown(
+                recordedDaysCount: 0, restingNights: 0,
+                dedicatedWindowRestingNights: 0, legacyWindowRestingNights: 0,
+                unqualifiedRestingNights: 0, stepDays: 0,
+                completeStepDays: 0, legacyUnknownStepDays: 0,
+                partialStepDays: 0, unavailableStepDays: 0
+            )
+        }
+        return measuredCoverage(days: days, from: window.startKey, through: window.endKey).breakdown
     }
 
     private static func measuredCoverage(days: [DayMetrics], from startKey: String, through endKey: String)
-        -> (resting: [Double], stepDays: Int) {
+        -> (resting: [Double], stepDays: Int, breakdown: CoverageBreakdown) {
         let inWindow = days.filter { $0.dateKey >= startKey && $0.dateKey <= endKey }
         let captured = Dictionary(inWindow.map { ($0.dateKey, $0) },
                                   uniquingKeysWith: { _, latest in latest }).values
-        let resting = captured.compactMap { day -> Double? in
-            guard day.state == "sleep", let hr = day.restingHR,
-                  hr.isFinite, (35...110).contains(hr) else { return nil }
-            return hr
+
+        var resting: [Double] = []
+        var dedicatedRHR = 0
+        var legacyRHR = 0
+        var unqualifiedRHR = 0
+
+        var completeSteps = 0
+        var unknownSteps = 0
+        var partialSteps = 0
+        var unavailableSteps = 0
+
+        for day in captured {
+            if let hr = DailyMetricPresentation.qualifiedRHR(day), (35...110).contains(hr) {
+                resting.append(hr)
+                if day.restingHRWindowSeconds != nil {
+                    dedicatedRHR += 1
+                } else {
+                    legacyRHR += 1
+                }
+            } else if day.state == "sleep", let hr = day.restingHR, hr.isFinite, (35...110).contains(hr) {
+                unqualifiedRHR += 1
+            }
+
+            if let steps = day.steps, steps >= 0 {
+                switch day.stepCoverageClassification {
+                case .complete:
+                    completeSteps += 1
+                case .unknown:
+                    unknownSteps += 1
+                case .partial:
+                    partialSteps += 1
+                }
+            } else {
+                unavailableSteps += 1
+            }
         }
-        return (resting, captured.filter { $0.steps.map { $0 >= 0 } == true }.count)
+
+        let admittedStepDays = completeSteps + unknownSteps
+        let breakdown = CoverageBreakdown(
+            recordedDaysCount: captured.count,
+            restingNights: resting.count,
+            dedicatedWindowRestingNights: dedicatedRHR,
+            legacyWindowRestingNights: legacyRHR,
+            unqualifiedRestingNights: unqualifiedRHR,
+            stepDays: admittedStepDays,
+            completeStepDays: completeSteps,
+            legacyUnknownStepDays: unknownSteps,
+            partialStepDays: partialSteps,
+            unavailableStepDays: unavailableSteps
+        )
+        return (resting, admittedStepDays, breakdown)
     }
 
     private static func measurementWindow(ending asOf: Date)

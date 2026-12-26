@@ -27,6 +27,7 @@ MIN_PLAUSIBLE_UNIX = 1_700_000_000
 MAX_PLAUSIBLE_UNIX = 4_102_444_800
 MIN_RR_MS = 200
 MAX_RR_MS = 3000
+VALID_TYPE40_REVISIONS = (1, 2)
 
 EVENT_NAMES: dict[int, str] = {
     3: "BATTERY_LEVEL",
@@ -102,14 +103,23 @@ class Type40Reading:
     rr_ms: tuple[int, ...]
     wearing: bool | None
     location_raw: int | None
+    rr_declared_count: int = 0
+    rr_slots_raw: tuple[int, ...] = ()
+    rr_with_boundaries: tuple[int, ...] = ()
+    rr_padding_valid: bool = True
+    rr_rejection_reason: str | None = None
 
     @property
     def has_valid_hr(self) -> bool:
         return 25 <= self.hr_bpm <= 230
 
+    @property
+    def has_discontinuity(self) -> bool:
+        return any(v == 0 for v in self.rr_with_boundaries)
+
 
 def decode_type40(inner: bytes) -> Type40Reading | None:
-    """Decode Gen5 Type-40 (0x28) live HR/RR packet (rev 1 and rev 2).
+    """Decode Gen5 Type-40 (0x28) live HR/RR packet (rev 1 and rev 2 only).
 
     RR intervals are direct milliseconds: verified across 8,691 same-second
     WHOOP MG rev-2 Type-40/R18 overlaps (8,690/8,691 exact tuple matches,
@@ -119,18 +129,53 @@ def decode_type40(inner: bytes) -> Type40Reading | None:
     if len(inner) <= 8 or inner[0] != PacketType.REALTIME_DATA:
         return None
     revision = inner[1]
+    if revision not in VALID_TYPE40_REVISIONS:
+        return None
     strap_unix = struct.unpack_from("<I", inner, 2)[0] if len(inner) >= 6 else None
     subsec_q15 = struct.unpack_from("<H", inner, 6)[0] if len(inner) >= 8 else None
     hr_bpm = inner[8]
     count = inner[9] if len(inner) > 9 else 0
-    rr: list[int] = []
-    if count <= 4 and len(inner) >= 10 + 2 * count:
-        for i in range(count):
-            ms = struct.unpack_from("<H", inner, 10 + 2 * i)[0]
-            if MIN_RR_MS <= ms <= MAX_RR_MS:
-                rr.append(ms)
-    wearing = (inner[18] != 0) if len(inner) > 18 else None
+    if len(inner) > 18:
+        wearing: bool | None = (
+            True if inner[18] == 1 else (False if inner[18] == 0 else None)
+        )
+    else:
+        wearing = None
     location_raw = inner[19] if len(inner) > 19 else None
+
+    rr: list[int] = []
+    raw_slots: list[int] = []
+    with_boundaries: list[int] = []
+    padding_valid = True
+    rejection_reason: str | None = None
+
+    if wearing is False:
+        rejection_reason = "off_wrist"
+    elif len(inner) > 18 and wearing is None:
+        rejection_reason = "unknown_wearing"
+    elif count > 4:
+        padding_valid = False
+        rejection_reason = "count_too_large"
+    elif len(inner) < 10 + 2 * count:
+        padding_valid = False
+        rejection_reason = "truncated_rr"
+    else:
+        unused_end = min(len(inner), 18)
+        if any(inner[pos] != 0 for pos in range(10 + 2 * count, unused_end)):
+            padding_valid = False
+            rejection_reason = "nonzero_unused_padding"
+        elif count > 0:
+            for i in range(count):
+                ms = struct.unpack_from("<H", inner, 10 + 2 * i)[0]
+                raw_slots.append(ms)
+                if MIN_RR_MS <= ms <= MAX_RR_MS:
+                    rr.append(ms)
+                    with_boundaries.append(ms)
+                else:
+                    with_boundaries.append(0)
+            if not rr:
+                with_boundaries = []
+                rejection_reason = "no_valid_rr"
     return Type40Reading(
         revision=revision,
         strap_unix=strap_unix,
@@ -139,6 +184,11 @@ def decode_type40(inner: bytes) -> Type40Reading | None:
         rr_ms=tuple(rr),
         wearing=wearing,
         location_raw=location_raw,
+        rr_declared_count=count,
+        rr_slots_raw=tuple(raw_slots),
+        rr_with_boundaries=tuple(with_boundaries),
+        rr_padding_valid=padding_valid,
+        rr_rejection_reason=rejection_reason,
     )
 
 
@@ -163,7 +213,7 @@ class Gen5HelloInfo:
     sigproc_minor: int
     sigproc_patch: int
     hr_broadcast: bool
-    wrist_on: bool
+    wrist_on: bool | None
     error_byte: int
     lock_flags: int | None = None
     cert_counter_s: int | None = None
@@ -199,11 +249,15 @@ def decode_gen5_hello_body(body: bytes) -> Gen5HelloInfo | None:
     batt_raw = struct.unpack_from("<I", body, 1)[0]
     batt_pct = round(batt_raw / 10.0, 1) if batt_raw <= 1000 else None
     rev = body[0]
+    if rev not in (1, 3):
+        return None
     if rev == 3 and len(body) < 111:
         return None
     err = struct.unpack_from("<b", body, 103)[0]
     lock_flags = body[103] if rev == 3 else None
     cert_counter_s = struct.unpack_from("<I", body, 107)[0] if rev == 3 else None
+    wrist_byte = body[102]
+    wrist_on: bool | None = True if wrist_byte == 1 else (False if wrist_byte == 0 else None)
     return Gen5HelloInfo(
         hello_revision=rev,
         battery_pct=batt_pct,
@@ -224,7 +278,7 @@ def decode_gen5_hello_body(body: bytes) -> Gen5HelloInfo | None:
         sigproc_minor=body[99],
         sigproc_patch=body[100],
         hr_broadcast=body[101] != 0,
-        wrist_on=body[102] == 1,
+        wrist_on=wrist_on,
         error_byte=err,
         lock_flags=lock_flags,
         cert_counter_s=cert_counter_s,
@@ -239,29 +293,72 @@ class EventInfo:
     subsec_q15: int | None
     body: bytes
     decoded: dict[str, Any] = field(default_factory=dict)
+    envelope_complete: bool = True
+    declared_body_len: int | None = None
+    rejection_reason: str | None = None
     sequence_raw: int | None = None
-    complete_envelope: bool = False
+    # Live decoding permits padding/compact forms; shadow ordering requires exact extent.
+    has_exact_framed_envelope: bool = False
 
     @property
     def static_binary_label(self) -> BinaryLabel | None:
         return event_label(self.event_id)
 
 
+def _strict_bool_flag(raw: int) -> bool | None:
+    if raw == 0:
+        return False
+    if raw == 1:
+        return True
+    return None
+
+
 def decode_event(inner: bytes) -> EventInfo | None:
-    """Decode Gen5 EVENT (0x30) inner frame."""
+    """Decode Gen5 EVENT (0x30) inner frame.
+
+    Incomplete headers (< 12 bytes) or truncated declared bodies (`len(inner) <
+    12 + blen`) keep raw diagnostic bytes and clear live decoded mutations so
+    partial notifications can never synthesize battery, charger, or wrist state.
+    """
     if len(inner) < 4 or inner[0] != PacketType.EVENT:
         return None
     eid = struct.unpack_from("<H", inner, 2)[0]
     name = EVENT_NAMES.get(eid, f"EVENT_{eid}")
     unix = struct.unpack_from("<I", inner, 4)[0] if len(inner) >= 8 else None
     subsec = struct.unpack_from("<H", inner, 8)[0] if len(inner) >= 10 else None
-    complete_envelope = False
-    if len(inner) >= 12:
-        blen = struct.unpack_from("<H", inner, 10)[0]
-        complete_envelope = 12 + blen == len(inner)
-        body = bytes(inner[12 : min(len(inner), 12 + blen)])
+    if len(inner) == 4:
+        blen = 0
+        body = b""
+    elif len(inner) < 12:
+        raw_tail = bytes(inner[8:]) if len(inner) > 8 else b""
+        return EventInfo(
+            event_id=eid,
+            name=name,
+            unix=unix,
+            subsec_q15=subsec,
+            body=raw_tail,
+            decoded={},
+            envelope_complete=False,
+            declared_body_len=None,
+            rejection_reason="incomplete_event_envelope",
+            sequence_raw=inner[1],
+        )
     else:
-        body = bytes(inner[8:]) if len(inner) > 8 else b""
+        blen = struct.unpack_from("<H", inner, 10)[0]
+        if len(inner) < 12 + blen:
+            return EventInfo(
+                event_id=eid,
+                name=name,
+                unix=unix,
+                subsec_q15=subsec,
+                body=bytes(inner[12:]),
+                decoded={},
+                envelope_complete=False,
+                declared_body_len=blen,
+                rejection_reason="truncated_declared_body",
+                sequence_raw=inner[1],
+            )
+        body = bytes(inner[12 : 12 + blen])
 
     dec: dict[str, Any] = {}
     if eid in (7, 8):
@@ -283,7 +380,9 @@ def decode_event(inner: bytes) -> EventInfo | None:
                 if 2500 <= mv <= 4500:
                     dec["battery_mv"] = mv
             if len(body) >= 10:
-                dec["charging"] = body[9] != 0
+                chg = _strict_bool_flag(body[9])
+                if chg is not None:
+                    dec["charging"] = chg
     elif eid == 29 and len(body) >= 4:
         dec["condition_pages_behind"] = struct.unpack_from("<I", body, 0)[0]
         if len(body) >= 6:
@@ -295,7 +394,9 @@ def decode_event(inner: bytes) -> EventInfo | None:
         if len(body) >= 9:
             dec["condition_flash"] = body[8]
         if len(body) >= 10:
-            dec["condition_charging"] = body[9] != 0
+            chg = _strict_bool_flag(body[9])
+            if chg is not None:
+                dec["condition_charging"] = chg
         if len(body) >= 11:
             dec["condition_wrist_state"] = body[10]
     elif eid == 61 and len(body) == 40 and body[0] == 2:
@@ -318,7 +419,7 @@ def decode_event(inner: bytes) -> EventInfo | None:
     elif eid == 100 and len(body) >= 2:
         dec["haptics_revision"] = body[0]
         dec["haptics_termination_code"] = body[1]
-    elif eid == 109 and len(body) >= 27:
+    elif eid == 109 and len(body) >= 27 and body[0] == 1:
         dec["pack_revision"] = body[0]
         dec["pack_address"] = _mac_colon(body[1:7])
         pack_name = _cstr_ascii(body[7:23])
@@ -328,13 +429,17 @@ def decode_event(inner: bytes) -> EventInfo | None:
         dec["pack_colorway"] = body[25]
         dec["pack_hardware_family"] = body[26]
     elif eid == 110 and len(body) == 8 and body[0] == 1:
-        dec["charging"] = body[2] != 0
+        chg = _strict_bool_flag(body[2])
+        if chg is not None:
+            dec["charging"] = chg
         dec["charger_status"] = body[3]
     elif eid == 112 and len(body) == 20 and body[0] == 1:
         dec["pre_reboot_reason"] = struct.unpack_from("<H", body, 12)[0]
     elif eid == 117 and len(body) == 4 and body[0] == 1:
         dec["charger_status"] = body[1]
-        dec["charging"] = body[1] != 0
+        # 0 = off, 1..3 = verified active charger states; 255/unknown must stay unset.
+        if body[1] in (0, 1, 2, 3):
+            dec["charging"] = body[1] != 0
     elif eid == 120 and len(body) == 32 and body[0] == 1:
         state_names = {0: "boot", 1: "onWristUnconfirmed", 2: "onWrist", 3: "offWrist"}
         sec = struct.unpack_from("<H", body, 4)[0]
@@ -373,8 +478,11 @@ def decode_event(inner: bytes) -> EventInfo | None:
         subsec_q15=subsec,
         body=body,
         decoded=dec,
+        envelope_complete=True,
+        declared_body_len=blen,
+        rejection_reason=None,
         sequence_raw=inner[1],
-        complete_envelope=complete_envelope,
+        has_exact_framed_envelope=len(inner) == 12 + blen,
     )
 
 
@@ -436,6 +544,7 @@ class PuffinPackEvent:
     serial: str | None
     bt_address: str | None
     body: bytes
+    envelope_complete: bool = True
 
 
 def decode_puffin_event(inner: bytes) -> PuffinPackEvent | None:
@@ -446,7 +555,18 @@ def decode_puffin_event(inner: bytes) -> PuffinPackEvent | None:
     unix = struct.unpack_from("<I", inner, 4)[0]
     subsec = struct.unpack_from("<H", inner, 8)[0]
     blen = struct.unpack_from("<H", inner, 10)[0]
-    body = bytes(inner[12 : min(len(inner), 12 + blen)])
+    if len(inner) < 12 + blen:
+        return PuffinPackEvent(
+            sub_event_id=sub_id,
+            unix=unix,
+            subsec_q15=subsec,
+            battery_pct=None,
+            serial=None,
+            bt_address=None,
+            body=bytes(inner[12:]),
+            envelope_complete=False,
+        )
+    body = bytes(inner[12 : 12 + blen])
 
     pct: float | None = None
     serial: str | None = None
@@ -472,6 +592,7 @@ def decode_puffin_event(inner: bytes) -> PuffinPackEvent | None:
         serial=serial,
         bt_address=bt_addr,
         body=body,
+        envelope_complete=True,
     )
 
 
@@ -528,13 +649,17 @@ def decode_command_response(inner: bytes) -> CommandResponseInfo | None:
         dec["location_raw"] = body[3]
         dec["on_body"] = (body[3] == 1) if (body[0] == 1 and body[3] in (0, 1)) else None
     elif op == Command.GET_BATTERY_PACK_INFO and ok and len(body) >= 28:
-        dec["attached"] = body[1] == 1
-        dec["bt_address"] = _mac_colon(body[2:8])
-        dec["pack_name"] = _cstr_ascii(body[8:24])
-        # External spec (whoop-rs@5cd06bc2 responses.rs:219-245); pending live 0x97 capture.
-        dec["charge_raw"] = struct.unpack_from("<H", body, 24)[0]
-        dec["pack_type_raw"] = body[26]
-        dec["status_raw"] = body[27]
+        dec["revision"] = body[0]
+        dec["revision_supported"] = body[0] == 1
+        if body[0] == 1:
+            dec["attached"] = True if body[1] == 1 else (False if body[1] == 0 else None)
+            dec["bt_address"] = _mac_colon(body[2:8])
+            dec["pack_name"] = _cstr_ascii(body[8:24])
+            # External spec (whoop-rs@5cd06bc2 responses.rs:219-245); pending live 0x97 capture.
+            dec["charge_raw"] = struct.unpack_from("<H", body, 24)[0]
+            dec["pack_type_raw"] = body[26]
+            dec["status_raw"] = body[27]
+            dec["status_known"] = body[27] in (0, 1)
 
     return CommandResponseInfo(
         response_type=inner[0],

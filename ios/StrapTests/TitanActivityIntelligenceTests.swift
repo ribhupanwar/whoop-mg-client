@@ -2,6 +2,92 @@ import XCTest
 @testable import Strap
 
 final class TitanActivityIntelligenceTests: XCTestCase {
+
+    func testCardioQualityFollowsScoredSuffixWithoutShorteningContinuity() {
+        typealias Detector = ContinuousActivityIntelligence
+        // Equivalent to the Python wire-level fixture after 100->25 Hz block averaging.
+        let rows = (0..<30).map { i in
+            V18Sample(header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: UInt32(i),
+                                                unix: UInt32(i), subsecQ15: 0),
+                      heartRate: 125, rrIntervalsMS: [480])
+        }
+        let zeros = Array(repeating: 0.0, count: 25)
+        let gravity = Array(repeating: -1.0, count: 25)
+        let cases: [(name: String, railsAt: Int?, rails: Int, missingGyroAt: Int?, missingLast: Bool,
+                     accepted: Bool, sixAxis: Bool)] = [
+            ("clean", nil, 0, nil, false, true, true),
+            ("old rails", 0, 3, nil, false, true, true),
+            ("recent rails", 29, 3, nil, false, false, true),
+            ("dense recent rails", 29, 20, nil, false, false, true),
+            ("old missing gyro", nil, 0, 0, false, true, true),
+            ("recent missing gyro", nil, 0, 29, false, true, false),
+            ("missing latest packet", nil, 0, nil, true, false, false)
+        ]
+        for c in cases {
+            var raw: [Int: Detector.RawIMUSecondWindow] = [:]
+            for i in 0..<30 where !(c.missingLast && i == 29) {
+                let scale = 2000.0 / 32768.0
+                let rails = c.railsAt == i ? c.rails : 0
+                let gxBins = (0..<25).map { j -> Double in
+                    let count = min(4, max(0, rails - 4 * j))
+                    return (Double(count) * 32767.0 + Double(4 - count) * 10.0) * scale / 4.0
+                }
+                let missing = c.missingGyroAt == i
+                raw[i] = .init(unix: i, ax: zeros, ay: gravity, az: zeros,
+                               gxDPS: missing ? nil : gxBins,
+                               gyDPS: missing ? nil : zeros, gzDPS: missing ? nil : zeros,
+                               accelRailSamples: 0, gyroRailSamples: c.railsAt == i ? c.rails : 0,
+                               recordIndex: UInt32(i), subsecQ15: 0)
+            }
+            let run = Detector.trailingMotion(rows, raw: raw)
+            if c.missingLast {
+                XCTAssertTrue(run.isEmpty, c.name)
+                continue
+            }
+            XCTAssertEqual(run.count, 30, c.name)
+            let full = Detector.assembleMotion(run)
+            let cardio = Detector.assembleMotion(run, maxSeconds: 5)
+            XCTAssertEqual(full.ax.count, 750, c.name)
+            XCTAssertEqual(cardio.ax.count, 125, c.name)
+            XCTAssertEqual(cardio.hasGyro, c.sixAxis, c.name)
+            let q = TitanActivityIntelligence.assessR21WindowQualityV2(
+                ax: cardio.ax, ay: cardio.ay, az: cardio.az,
+                gxDPS: cardio.hasGyro ? cardio.gx : nil,
+                gyDPS: cardio.hasGyro ? cardio.gy : nil,
+                gzDPS: cardio.hasGyro ? cardio.gz : nil,
+                accelRailSamples: cardio.accelRails, gyroRailSamples: cardio.gyroRails
+            )
+            XCTAssertEqual(q.ok, c.accepted, c.name)
+            XCTAssertEqual(q.reason, c.accepted ? nil : "sensor_rail_saturated", c.name)
+            if c.name == "old rails" {
+                XCTAssertEqual(full.gyroRails, 3)
+                XCTAssertEqual(cardio.gyroRails, 0)
+                XCTAssertTrue(cardio.gx.allSatisfy { $0 == 10.0 * 2000.0 / 32768.0 })
+            } else if c.name == "old missing gyro" {
+                XCTAssertFalse(full.hasGyro)
+                XCTAssertTrue(cardio.hasGyro)
+            }
+        }
+        // A gyro hole between the two scored tails must reset six-axis HMM
+        // state, but a pre-observation dropout cannot invalidate a later join.
+        var raw = (0..<30).map { i in
+            Detector.RawIMUSecondWindow(unix: i, ax: zeros, ay: gravity, az: zeros,
+                gxDPS: zeros, gyDPS: zeros, gzDPS: zeros, accelRailSamples: 0,
+                gyroRailSamples: 0, recordIndex: UInt32(i), subsecQ15: 0)
+        }
+        raw[14] = .init(unix: 14, ax: zeros, ay: gravity, az: zeros,
+                        gxDPS: nil, gyDPS: nil, gzDPS: nil, accelRailSamples: 0,
+                        gyroRailSamples: 0, recordIndex: 14, subsecQ15: 0)
+        XCTAssertFalse(Detector.motionJoinIsContinuous(previousEnd: 10, previousHasGyro: true,
+                       currentHasGyro: true, records: raw))
+        XCTAssertTrue(Detector.motionJoinIsContinuous(previousEnd: 19, previousHasGyro: true,
+                       currentHasGyro: true, records: raw))
+        XCTAssertFalse(Detector.motionJoinIsContinuous(previousEnd: 19, previousHasGyro: false,
+                       currentHasGyro: true, records: raw))
+        XCTAssertFalse(Detector.motionJoinIsContinuous(previousEnd: 0, previousHasGyro: true,
+                       currentHasGyro: true, records: Array(raw.suffix(5))))
+    }
+
     func testInvalidActiveConfidenceCannotConsumeOrConfirmAWindow() {
         for bad in [Double.nan, .infinity, -0.1, 1.1] {
             let machine = TitanMultisportStateMachine()

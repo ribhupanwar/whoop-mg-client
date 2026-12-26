@@ -62,8 +62,9 @@ enum PersistenceDiagnostics {
         /// archives have no such block and still decode (nil), so strict
         /// restore validation and the Python verifier stay compatible.
         let deviceIdentity: DeviceIdentityEvidence.Record?
+        var scopedDiagnostic: ScopedDiagnostics.Receipt? = nil
     }
-    struct SkipAndAvailabilitySummary: Codable, Equatable {
+    struct SkipAndAvailabilitySummary: Codable, Equatable, Sendable {
         let generatedAt: Date
         let anonymized: Bool
         let bandMetricsDatabasePresent: Bool
@@ -74,7 +75,19 @@ enum PersistenceDiagnostics {
         let totalDataReassemblyDrops: Int
         let rejectedByReason: [String: Int]
         let unavailableReasons: [String: String]
+        var firmwareRevision: String? = nil
+        var hardwareRevision: String? = nil
+        var model: String? = nil
+        // Explicit model-number provenance, separate from the advertised or
+        // user-facing band name which may identify its owner.
+        var hardwareModelNumber: String? = nil
     }
+
+    static func diagnosticModelLabel(modelNumber: String?, bandName: String?,
+                                     preferredBandName: String?, anonymized: Bool) -> String? {
+        modelNumber ?? (anonymized ? nil : (bandName ?? preferredBandName))
+    }
+
     struct Failure: LocalizedError {
         let message: String
         var errorDescription: String? { message }
@@ -329,12 +342,13 @@ enum PersistenceDiagnostics {
     static func write(support: URL, documents: URL, preferences: [String: Any],
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
                       fullBackup: Bool = false,
+                      diagnosticScope: DiagnosticDateScope? = nil,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
                       skipSummary: SkipAndAvailabilitySummary? = nil,
                       report: (Stage) -> Void = { _ in }) throws -> URL {
         try write(support: support, documents: documents, preferencesProvider: { preferences },
-                  destinationDirectory: destinationDirectory, fullBackup: fullBackup,
+                  destinationDirectory: destinationDirectory, fullBackup: fullBackup, diagnosticScope: diagnosticScope,
                   defaults: defaults, cancellation: cancellation, skipSummary: skipSummary, report: report)
     }
 
@@ -342,6 +356,7 @@ enum PersistenceDiagnostics {
     static func write(support: URL, documents: URL, preferencesProvider: () throws -> [String: Any],
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
                       fullBackup: Bool = false,
+                      diagnosticScope: DiagnosticDateScope? = nil,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
                       skipSummary: SkipAndAvailabilitySummary? = nil,
@@ -349,7 +364,7 @@ enum PersistenceDiagnostics {
                       packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
         try write(support: support, documents: documents,
                   preferenceSource: { .dictionary(try preferencesProvider()) },
-                  destinationDirectory: destinationDirectory, fullBackup: fullBackup,
+                  destinationDirectory: destinationDirectory, fullBackup: fullBackup, diagnosticScope: diagnosticScope,
                   defaults: defaults, cancellation: cancellation, skipSummary: skipSummary, report: report, packager: packager)
     }
 
@@ -359,6 +374,7 @@ enum PersistenceDiagnostics {
     static func write(support: URL, documents: URL, preferenceSource: () throws -> PreferenceSource,
                       destinationDirectory: URL = FileManager.default.temporaryDirectory,
                       fullBackup: Bool = false,
+                      diagnosticScope: DiagnosticDateScope? = nil,
                       defaults: UserDefaults = .standard,
                       cancellation: Progress? = nil,
                       skipSummary: SkipAndAvailabilitySummary? = nil,
@@ -369,6 +385,9 @@ enum PersistenceDiagnostics {
             try requireMemoryHeadroom(availableMemoryBytes())
         }
         if cancellation?.isCancelled == true { throw CancellationError() }
+        guard !fullBackup || diagnosticScope == nil else {
+            throw Failure(message: "A full restorable backup cannot be date-filtered.")
+        }
         guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
         defer { exportLock.unlock() }
         let journal = ExportJournal(support: support, fullBackup: fullBackup)
@@ -380,6 +399,7 @@ enum PersistenceDiagnostics {
         defer { try? fm.removeItem(at: folder) }
         var files: [FileRecord] = []
         var missing: [String] = []
+        var scopedReceipt = diagnosticScope.map { ScopedDiagnostics.Receipt(range: $0) }
         func record(_ relative: String) throws {
             try autoreleasepool {
                 files.append(try fileRecord(folder.appendingPathComponent(relative),
@@ -394,10 +414,30 @@ enum PersistenceDiagnostics {
         let preferenceSource = try preferenceSource()
         let anonymizedExport = preferenceSource.excluded.contains(DeviceIdentityEvidence.preferredBandIDKey)
             || skipSummary?.anonymized == true
-        let preferenceEvidence = try writePreferenceSnapshot(
-            source: preferenceSource, support: support,
-            to: folder.appendingPathComponent("persisted-records.plist"),
-            defaults: defaults, checkCancellation: checkCancellation)
+        let preferenceEvidence: (identifier: String?, records: [RecordInventory])
+        if var receipt = scopedReceipt {
+            let range = receipt.range
+            try ScopedDiagnostics.writeDays(source: preferenceSource, support: support,
+                to: folder.appendingPathComponent("persisted-records.plist"), range: range,
+                checkCancellation: checkCancellation, receipt: &receipt)
+            let identifier: String?
+            if anonymizedExport { identifier = nil }
+            else {
+                let preferred = try preferenceSource.load(DeviceIdentityEvidence.preferredBandIDKey)
+                identifier = DeviceIdentityEvidence.preferredBandID(
+                    preferences: preferred.map { [DeviceIdentityEvidence.preferredBandIDKey: $0] } ?? [:],
+                    defaults: defaults)
+            }
+            preferenceEvidence = (identifier, [RecordInventory(key: BandMetricsStorage.daysKey,
+                decoding: "Scoped local-day metrics", counts: ["records": receipt.includedDayRows],
+                oldestUnix: nil, latestUnix: nil, sleepAlgorithmVersions: [])])
+            scopedReceipt = receipt
+        } else {
+            preferenceEvidence = try writePreferenceSnapshot(
+                source: preferenceSource, support: support,
+                to: folder.appendingPathComponent("persisted-records.plist"),
+                defaults: defaults, checkCancellation: checkCancellation)
+        }
         try checkCancellation()
         try record("persisted-records.plist")
         let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
@@ -406,14 +446,22 @@ enum PersistenceDiagnostics {
         if fm.fileExists(atPath: databaseURL.path) {
             journal.update("database", force: true)
             report(.database(copied: 0, total: 0))
-            database = try snapshot(databaseURL, to: folder.appendingPathComponent("history.sqlite"),
-                                    cancellation: cancellation) { stage in
-                journal.update("database")
-                report(stage)
+            let target = folder.appendingPathComponent("history.sqlite")
+            if var receipt = scopedReceipt {
+                let range = receipt.range
+                try ScopedDiagnostics.projectHistory(source: databaseURL, destination: target,
+                    range: range, cancellation: cancellation, receipt: &receipt)
+                database = try inspectSnapshot(target, cancellation: cancellation)
+                scopedReceipt = receipt
+            } else {
+                database = try snapshot(databaseURL, to: target, cancellation: cancellation) { stage in
+                    journal.update("database")
+                    report(stage)
+                }
+                // Read checkpoint identity from the standalone copy, never the live file.
+                checkpoint = DeviceIdentityEvidence.checkpoint(at: target)
             }
             try checkCancellation()
-            // Read checkpoint identity from the standalone copy, never the live file.
-            checkpoint = DeviceIdentityEvidence.checkpoint(at: folder.appendingPathComponent("history.sqlite"))
             try record("history.sqlite")
             // Record live database files by stat() only. They are never opened:
             // closing any extra descriptor on a live SQLite file in this process
@@ -435,7 +483,7 @@ enum PersistenceDiagnostics {
                     files.append(observedRecord(url, relativePath: "source-inventory/" + url.lastPathComponent))
                 } else { missing.append(url.lastPathComponent) }
             }
-            if !fullBackup && !anonymizedExport {
+            if !fullBackup && !anonymizedExport && diagnosticScope == nil {
                 try copySQLiteOnlineBackup(metricsDatabaseURL, to: folder.appendingPathComponent("band-metrics.sqlite"),
                                            cancellation: cancellation) { _ in }
                 try record("band-metrics.sqlite")
@@ -446,64 +494,95 @@ enum PersistenceDiagnostics {
         journal.update("collectingFiles", force: true)
         report(.collectingFiles)
         try checkCancellation()
-        let legacy = support.appendingPathComponent("strap-history-v18.json")
-        if fm.fileExists(atPath: legacy.path) {
-            try fm.copyItem(at: legacy, to: folder.appendingPathComponent(legacy.lastPathComponent))
-            try record(legacy.lastPathComponent)
-        } else { missing.append(legacy.lastPathComponent) }
-        let captures = documents.appendingPathComponent("captures", isDirectory: true)
-        let resolvedCaptures = captures.resolvingSymlinksInPath().path
-        let capturesPrefix = resolvedCaptures.hasSuffix("/") ? resolvedCaptures : resolvedCaptures + "/"
-        if let entries = fm.enumerator(at: captures, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
-            for case let url as URL in entries {
-                try checkCancellation()
-                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard values.isRegularFile == true, values.isSymbolicLink != true,
-                      ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) else { continue }
-                let resolvedURL = url.resolvingSymlinksInPath().path
-                guard resolvedURL.hasPrefix(capturesPrefix) else { continue }
-                let relative = "captures/" + String(resolvedURL.dropFirst(capturesPrefix.count))
-                let target = folder.appendingPathComponent(relative)
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.copyItem(at: url, to: target)
-                try record(relative)
-            }
-        }
-        let gps = support.appendingPathComponent("Strap/gps-runs-v2.json")
-        if fm.fileExists(atPath: gps.path) {
-            try fm.createDirectory(at: folder.appendingPathComponent("Strap"), withIntermediateDirectories: true)
-            try fm.copyItem(at: gps, to: folder.appendingPathComponent("Strap/gps-runs-v2.json"))
-            try record("Strap/gps-runs-v2.json")
-        }
-        // Evidence is diagnostics-only, excluded from restorable backups.
-        if !fullBackup {
-            let shadow = WorkoutCalorieShadowCapture.directory(support: support)
-            if let entries = try? fm.contentsOfDirectory(at: shadow, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) {
-                for url in entries where url.pathExtension == "json" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+        if var receipt = scopedReceipt {
+            let range = receipt.range
+            try ScopedDiagnostics.countOmissions(support: support, documents: documents,
+                cancellation: cancellation, receipt: &receipt)
+            if try ScopedDiagnostics.writeLogs(documents: documents,
+                to: folder.appendingPathComponent("ble-diagnostics.log"), range: range,
+                cancellation: cancellation, receipt: &receipt) {
+                try record("ble-diagnostics.log")
+            } else { missing.append("ble-diagnostics.log") }
+            scopedReceipt = receipt
+        } else {
+            let legacy = support.appendingPathComponent("strap-history-v18.json")
+            if fm.fileExists(atPath: legacy.path) {
+                try fm.copyItem(at: legacy, to: folder.appendingPathComponent(legacy.lastPathComponent))
+                try record(legacy.lastPathComponent)
+            } else { missing.append(legacy.lastPathComponent) }
+            let captures = documents.appendingPathComponent("captures", isDirectory: true)
+            let resolvedCaptures = captures.resolvingSymlinksInPath().path
+            let capturesPrefix = resolvedCaptures.hasSuffix("/") ? resolvedCaptures : resolvedCaptures + "/"
+            if let entries = fm.enumerator(at: captures, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
+                for case let url as URL in entries {
                     try checkCancellation()
-                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                     guard values.isRegularFile == true, values.isSymbolicLink != true,
-                          let size = values.fileSize, size <= 32_000_000 else { continue }
-                    let relative = "calorie-shadow/" + url.lastPathComponent
+                          ["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) else { continue }
+                    let resolvedURL = url.resolvingSymlinksInPath().path
+                    guard resolvedURL.hasPrefix(capturesPrefix) else { continue }
+                    let relative = "captures/" + String(resolvedURL.dropFirst(capturesPrefix.count))
                     let target = folder.appendingPathComponent(relative)
                     try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.copyItem(at: url, to: target)
                     try record(relative)
                 }
             }
-        }
-        let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
-        if fm.fileExists(atPath: vault.path) {
-            try fm.copyItem(at: vault, to: folder.appendingPathComponent("sleep-recovery", isDirectory: true))
-            for url in try fm.contentsOfDirectory(at: vault, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
-                try record("sleep-recovery/" + url.lastPathComponent)
+            let gps = support.appendingPathComponent("Strap/gps-runs-v2.json")
+            if fm.fileExists(atPath: gps.path) {
+                try fm.createDirectory(at: folder.appendingPathComponent("Strap"), withIntermediateDirectories: true)
+                try fm.copyItem(at: gps, to: folder.appendingPathComponent("Strap/gps-runs-v2.json"))
+                try record("Strap/gps-runs-v2.json")
+            }
+            // Evidence is diagnostics-only, excluded from restorable backups.
+            if !fullBackup {
+                let shadow = WorkoutCalorieShadowCapture.directory(support: support)
+                if let entries = try? fm.contentsOfDirectory(at: shadow, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) {
+                    for url in entries where url.pathExtension == "json" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+                        try checkCancellation()
+                        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                        guard values.isRegularFile == true, values.isSymbolicLink != true,
+                              let size = values.fileSize, size <= 32_000_000 else { continue }
+                        let relative = "calorie-shadow/" + url.lastPathComponent
+                        let target = folder.appendingPathComponent(relative)
+                        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try fm.copyItem(at: url, to: target)
+                        try record(relative)
+                    }
+                }
+            }
+            let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+            if fm.fileExists(atPath: vault.path) {
+                try fm.copyItem(at: vault, to: folder.appendingPathComponent("sleep-recovery", isDirectory: true))
+                for url in try fm.contentsOfDirectory(at: vault, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
+                    try record("sleep-recovery/" + url.lastPathComponent)
+                }
             }
         }
         if !fullBackup {
+            // Explicit Full history also includes the complete currently
+            // retained log files (not an unrestricted log history promise).
+            if diagnosticScope == nil {
+                try BLEDiagnosticLog.shared.withStableExportFiles(documents: documents) { urls in
+                    for url in urls where fm.fileExists(atPath: url.path) {
+                        try checkCancellation()
+                        let attrs = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                        guard attrs.isRegularFile == true, attrs.isSymbolicLink != true else {
+                            throw Failure(message: "Unsupported BLE log file.")
+                        }
+                        let relative = url.lastPathComponent
+                        try fm.copyItem(at: url, to: folder.appendingPathComponent(relative))
+                        try record(relative)
+                    }
+                }
+            }
             let resolvedSummary = skipSummary.map { existing in
-                SkipAndAvailabilitySummary(
+                let anonymous = anonymizedExport || existing.anonymized
+                // The final serialization boundary must honor anonymization
+                // even if a caller supplied an ordinary display-name context.
+                return SkipAndAvailabilitySummary(
                     generatedAt: existing.generatedAt,
-                    anonymized: anonymizedExport || existing.anonymized,
+                    anonymized: anonymous,
                     bandMetricsDatabasePresent: metricsDatabaseExists,
                     incompleteHistory: existing.incompleteHistory,
                     incompleteHistoryReason: existing.incompleteHistoryReason,
@@ -511,7 +590,11 @@ enum PersistenceDiagnostics {
                     totalDataNotifications: existing.totalDataNotifications,
                     totalDataReassemblyDrops: existing.totalDataReassemblyDrops,
                     rejectedByReason: existing.rejectedByReason,
-                    unavailableReasons: existing.unavailableReasons
+                    unavailableReasons: existing.unavailableReasons,
+                    firmwareRevision: existing.firmwareRevision, hardwareRevision: existing.hardwareRevision,
+                    model: diagnosticModelLabel(modelNumber: existing.hardwareModelNumber,
+                        bandName: existing.model, preferredBandName: nil, anonymized: anonymous),
+                    hardwareModelNumber: existing.hardwareModelNumber
                 )
             } ?? SkipAndAvailabilitySummary(
                 generatedAt: Date(),
@@ -545,8 +628,8 @@ enum PersistenceDiagnostics {
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
             files: files.sorted { $0.path < $1.path }, persistedRecords: inventoryRecords, missing: missing,
-            note: "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
-            deviceIdentity: deviceIdentity)
+            note: diagnosticScope != nil ? "Time-scoped diagnostic projection; not restorable. Scope and omissions are recorded in scopedDiagnostic. Raw evidence may contain identifying information." : "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
+            deviceIdentity: deviceIdentity, scopedDiagnostic: scopedReceipt)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -561,30 +644,80 @@ enum PersistenceDiagnostics {
             return published
         }
         let destination = destinationDirectory.appendingPathComponent(folder.lastPathComponent + ".zip")
+        let partial = destination.appendingPathExtension("partial")
+        let packagedFiles = manifest.files.filter { !$0.path.hasPrefix("source-inventory/") }
+        let manifestRecord = try fileRecord(folder.appendingPathComponent("manifest.json"),
+                                            relativePath: "manifest.json", cancellation: cancellation)
+        if fullBackup {
+            // Use the same path admission contract as restore. A successful
+            // checksum read-back alone cannot make an unsafe path restorable.
+            // Do not rename, omit silently, or delete a retained source file.
+            guard packagedFiles.allSatisfy({ StrapBackup.allowedPath($0.path) }) else {
+                throw Failure(message: "Manual backup contains a file path the strict restorer cannot accept; no backup published. Original files are unchanged.")
+            }
+            try StrapBackup.validateManualZIPEntries((packagedFiles + [manifestRecord]).map { UInt64($0.bytes) })
+        }
         do {
             try checkCancellation()
             journal.update("packaging", files: 0, force: true)
             report(.packaging)
-            // Package only checksum-manifest entries. Platform-generated SQLite
-            // sidecars or filesystem metadata must not leak into the ZIP and
-            // produce a backup its own strict restore preflight cannot accept.
-            let archive = try Archive(url: destination, accessMode: .create)
-            var packaged = 0
-            for file in manifest.files where !file.path.hasPrefix("source-inventory/") {
-                try checkCancellation()
-                try autoreleasepool {
-                    try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
-                                         progress: cancellation)
+            // Write only the manifest entries to an unpublished sibling. Never
+            // expose a final ZIP merely because writing the last entry succeeded.
+            do {
+                let archive = try Archive(url: partial, accessMode: .create)
+                var packaged = 0
+                for file in packagedFiles + [manifestRecord] {
+                    try checkCancellation()
+                    try autoreleasepool {
+                        try archive.addEntry(with: file.path, relativeTo: folder, compressionMethod: .deflate,
+                                             progress: cancellation)
+                    }
+                    packaged += 1
+                    journal.update("packaging", files: packaged)
                 }
-                packaged += 1
-                journal.update("packaging", files: packaged)
             }
-            try archive.addEntry(with: "manifest.json", relativeTo: folder, compressionMethod: .deflate,
-                                 progress: cancellation)
+            try verifyPackagedArchive(partial, expected: packagedFiles + [manifestRecord], cancellation: cancellation)
             try checkCancellation()
+            // Same directory, unique UUID, no overwrite of any previous backup.
+            try fm.moveItem(at: partial, to: destination)
             outcome = "completed"
             return destination
-        } catch { try? fm.removeItem(at: destination); throw error }
+        } catch { try? fm.removeItem(at: partial); throw error }
+    }
+
+    /// Stream verification of the newly written ZIP; all declared byte counts
+    /// and SHA-256 digests must match before the final filename is published.
+    static func verifyPackagedArchive(_ url: URL, expected: [FileRecord],
+                                      cancellation: Progress? = nil) throws {
+        let archive = try Archive(url: url, accessMode: .read)
+        var remaining: [String: FileRecord] = [:]
+        for item in expected {
+            guard item.bytes >= 0, remaining.updateValue(item, forKey: item.path) == nil else {
+                throw Failure(message: "Duplicate expected diagnostic archive entry.")
+            }
+        }
+        for entry in archive {
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            guard entry.type == .file, let item = remaining.removeValue(forKey: entry.path),
+                  UInt64(entry.uncompressedSize) == UInt64(item.bytes) else {
+                throw Failure(message: "Archive entries do not match the export manifest.")
+            }
+            var hash = SHA256()
+            var bytes = 0
+            _ = try archive.extract(entry) { chunk in
+                if cancellation?.isCancelled == true { throw CancellationError() }
+                guard chunk.count <= item.bytes - bytes else {
+                    throw Failure(message: "Archive entry exceeds the recorded size.")
+                }
+                bytes += chunk.count
+                hash.update(data: chunk)
+            }
+            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            guard bytes == item.bytes, digest == item.sha256 else {
+                throw Failure(message: "Archive read-back digest does not match the export manifest.")
+            }
+        }
+        guard remaining.isEmpty else { throw Failure(message: "Archive is missing expected files.") }
     }
 
     /// Placeholder digest for live files that are deliberately not read. Restore
@@ -707,6 +840,10 @@ enum PersistenceDiagnostics {
     static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
                          report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
         try copySQLiteOnlineBackup(source, to: destination, cancellation: cancellation, report: report)
+        return try inspectSnapshot(destination, cancellation: cancellation)
+    }
+
+    static func inspectSnapshot(_ destination: URL, cancellation: Progress? = nil) throws -> DatabaseRecord {
         var output: OpaquePointer?
         guard sqlite3_open_v2(destination.path, &output, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             sqlite3_close(output); throw Failure(message: "Cannot inspect portable diagnostic snapshot.")

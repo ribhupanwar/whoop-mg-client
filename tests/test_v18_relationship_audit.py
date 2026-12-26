@@ -6,9 +6,17 @@ import zipfile
 
 from tools.v18_relationship_audit import audit_archive, decode_history_start_wire
 from whoop import compact_capture
-from whoop.framing import build_frame
+from whoop.framing import build_frame, INBOUND_MARKER
+from whoop.crc import crc16_modbus
 
 CHANNEL = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+
+
+def inbound_frame(inner):
+    frame = bytearray(build_frame(inner))
+    frame[4:6] = INBOUND_MARKER
+    frame[6:8] = crc16_modbus(frame[:6]).to_bytes(2, "little")
+    return bytes(frame)
 
 
 def v18(active=False, mismatch=False):
@@ -387,7 +395,7 @@ class V18DirectZipTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as z:
                 z.writestr(
                     "captures/wire_only.jsonl",
-                    jsonl(raw(build_frame(hs_inner)), raw(build_frame(v18()))),
+                    jsonl(raw(inbound_frame(hs_inner)), raw(inbound_frame(v18()))),
                 )
             report = audit_archive(path)
             self.assertTrue(report["complete"])

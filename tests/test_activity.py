@@ -294,6 +294,43 @@ class TestDetectActivities(unittest.TestCase):
         candidates = evaluate_candidates(casual)
         self.assertEqual(candidates, [])
 
+    def test_step_01_unsupported_byte56_excluded_and_cross_source_never_bridges(self):
+        aux_offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+
+        def aux_sample(unix: int, steps: int, source: int | None, gait: int = 2) -> V18Sample:
+            inner = bytearray(112)
+            inner[0] = 0x2F
+            inner[1] = 18
+            if source is not None:
+                inner[56] = source
+            return V18Sample(
+                header=RecordHeader(version=18, flags=0x80, record_index=unix, unix=unix, subsec_q15=0),
+                heart_rate=155,
+                dynamic_accel_g=0.45,
+                step_motion_counter=steps,
+                activity_class=gait,
+                auxiliary_diagnostic_bytes=(
+                    tuple(inner[off] for off in aux_offsets) if source is not None else None
+                ),
+            )
+
+        rows = rest()
+        # 650s source=0 (steps 100 -> 1400, +1300)
+        # 180s unsupported source=2 (steps 2000 -> 2363, +363) -> MUST be excluded!
+        # 400s source=0x10 (steps 20 -> 820, +800) -> MUST NOT bridge across source!
+        for i in range(650):
+            rows.append(aux_sample(900 + i, 100 + i * 2, source=0))
+        for i in range(180):
+            rows.append(aux_sample(1550 + i, 2000 + i * 2, source=2))
+        for i in range(400):
+            rows.append(aux_sample(1730 + i, 20 + i * 2, source=0x10))
+        rows += cool(2130)
+
+        sessions = detect_activities(rows)
+        self.assertEqual(len(sessions), 1)
+        # Exact qualified within-source deltas: 649*2 + 399*2 = 1298 + 798 = 2096 (no +363 from source=2, no bridge).
+        self.assertEqual(sessions[0].steps, 2096)
+
 
 if __name__ == "__main__":
     unittest.main()

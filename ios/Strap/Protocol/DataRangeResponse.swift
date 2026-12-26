@@ -30,24 +30,29 @@ public struct DataRangeResponse: Equatable {
             && rawOldPage < totalPages
     }
 
-    /// Validated pages behind, or nil when ring geometry is invalid.
+    /// Verified Gen5 revision + bounded ring indices.
+    public var hasUsableRange: Bool {
+        isValidRevision && hasValidRingGeometry
+    }
+
+    /// Validated pages behind, or nil when revision or ring geometry is invalid.
     public var validatedPagesBehind: Int? {
-        hasValidRingGeometry ? pagesBehind : nil
+        hasUsableRange ? pagesBehind : nil
     }
 
-    /// True only when ring geometry is valid and both pages-behind and used-records are zero.
+    /// True only when revision and ring geometry are valid and both pages-behind and used-records are zero.
     public var hasZeroBacklog: Bool {
-        hasValidRingGeometry && pagesBehind == 0 && usedRecords == 0
+        hasUsableRange && pagesBehind == 0 && usedRecords == 0
     }
 
-    /// True when ring geometry is valid and either wrapped pages or active-page records remain.
+    /// True when revision and ring geometry are valid and either wrapped pages or active-page records remain.
     public var hasBacklog: Bool {
-        hasValidRingGeometry && (pagesBehind > 0 || usedRecords > 0)
+        hasUsableRange && (pagesBehind > 0 || usedRecords > 0)
     }
 
-    /// True when the strap reported a plausible RTC clock anchor for newest record.
+    /// True when revision and ring geometry are valid and the strap reported a plausible RTC clock anchor.
     public var hasClockAnchor: Bool {
-        newestUnix != nil
+        hasUsableRange && newestUnix != nil
     }
 
     /// Number of pages between trim pointer and write pointer, accounting for ring buffer wrap.
@@ -64,7 +69,7 @@ public struct DataRangeResponse: Equatable {
     }
 
     public var isEmpty: Bool {
-        hasValidRingGeometry && (newestUnix == nil || (pagesBehind == 0 && usedRecords == 0))
+        hasUsableRange && (newestUnix == nil || (pagesBehind == 0 && usedRecords == 0))
     }
 
     /// True when the response carries the verified Gen5 revision-1 tag.
@@ -95,9 +100,9 @@ public struct DataRangeResponse: Equatable {
         return 15 * max(0, Int(totalPages) - pagesBehind)
     }
 
-    /// True when `freeRecords` matches `15 * (totalPages - pagesBehind)`.
+    /// True when revision and ring geometry are valid and `freeRecords` matches `15 * (totalPages - pagesBehind)`.
     public var hasConsistentFreeRecords: Bool {
-        totalPages > 0 && Int(freeRecords) == expectedFreeRecords
+        hasUsableRange && Int(freeRecords) == expectedFreeRecords
     }
 
     private static func parseUnix(_ val: UInt32) -> Int? {

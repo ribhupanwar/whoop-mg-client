@@ -4,9 +4,16 @@ import Foundation
 /// This is deliberately not presented as a complete WHOOP daily step total.
 /// All state is actor-isolated; history persistence must succeed before ingest.
 actor DailyStepLedger {
-    private struct Observation: Codable {
+    private struct Observation: Codable, Equatable {
         let unix: Int
-        let counter: Int? // nil is a permanent tombstone for conflicting replays
+        let counter: Int? // nil is a permanent tombstone for conflicting / off-wrist / unsupported replays
+        let sourceRaw: Int?
+
+        init(unix: Int, counter: Int?, sourceRaw: Int? = nil) {
+            self.unix = unix
+            self.counter = counter
+            self.sourceRaw = sourceRaw
+        }
     }
 
     private struct Day: Codable {
@@ -15,13 +22,33 @@ actor DailyStepLedger {
     }
 
     private let defaults: UserDefaults
-    // Retain the original key/format, preserving data from the partial version.
-    private let key = "strap.steps.counterObservations.v1"
+    private var key: String
     private var days: [Day]
 
-    init(defaults: UserDefaults = .standard) {
+    private static func storageKey(deviceID: String?, sourceEpoch: Int = 0) -> String {
+        if let deviceID, !deviceID.isEmpty {
+            return "strap.steps.counterObservations.v2.\(deviceID).epoch\(sourceEpoch)"
+        }
+        return "strap.steps.counterObservations.v1"
+    }
+
+    init(defaults: UserDefaults = .standard, deviceID: String? = nil, sourceEpoch: Int = 0) {
         self.defaults = defaults
-        if let bytes = defaults.data(forKey: key),
+        let initialKey = Self.storageKey(deviceID: deviceID, sourceEpoch: sourceEpoch)
+        self.key = initialKey
+        if let bytes = defaults.data(forKey: initialKey),
+           let decoded = try? JSONDecoder().decode([Day].self, from: bytes) {
+            days = decoded
+        } else {
+            days = []
+        }
+    }
+
+    func setDeviceScope(_ deviceID: String?, sourceEpoch: Int = 0) {
+        let nextKey = Self.storageKey(deviceID: deviceID, sourceEpoch: sourceEpoch)
+        guard nextKey != key else { return }
+        key = nextKey
+        if let bytes = defaults.data(forKey: nextKey),
            let decoded = try? JSONDecoder().decode([Day].self, from: bytes) {
             days = decoded
         } else {
@@ -30,8 +57,8 @@ actor DailyStepLedger {
     }
 
     /// Merge all readings by timestamp in O(existing + incoming) rather than
-    /// scanning per-day arrays for every 1 Hz packet. A disputed second stays
-    /// invalid even when its original payload is replayed later.
+    /// scanning per-day arrays for every 1 Hz packet. A disputed or off-wrist second
+    /// stays invalid even when its original payload is replayed later.
     func ingest(_ samples: [V18Sample], calendar: Calendar = .current, now: Date = Date()) {
         let cutoffDate = calendar.date(byAdding: .day, value: -2,
                                        to: calendar.startOfDay(for: now)) ?? .distantPast
@@ -46,8 +73,8 @@ actor DailyStepLedger {
                     continue
                 }
                 if let previous = bySecond[observation.unix] {
-                    if previous.counter != observation.counter {
-                        bySecond[observation.unix] = Observation(unix: observation.unix, counter: nil)
+                    if previous.counter != observation.counter || previous.sourceRaw != observation.sourceRaw {
+                        bySecond[observation.unix] = Observation(unix: observation.unix, counter: nil, sourceRaw: nil)
                         changed = true
                     }
                 } else {
@@ -56,20 +83,47 @@ actor DailyStepLedger {
             }
         }
 
-        for sample in samples {
-            guard sample.unix >= cutoff, let counter = sample.stepCounter,
-                  (0..<StepCounter.modulus).contains(counter) else { continue }
-            // Off-wrist records are a continuity break, not counted steps.
-            // Retain an invalidation marker so a later replay cannot rejoin
-            // endpoints around that missing on-wrist evidence.
-            let candidate: Int? = sample.wearing ? counter : nil
-            if let previous = bySecond[sample.unix] {
-                if previous.counter != candidate, previous.counter != nil {
-                    bySecond[sample.unix] = Observation(unix: sample.unix, counter: nil)
+        let incomingBySecond = Dictionary(grouping: samples.filter { $0.unix >= cutoff }, by: { $0.unix })
+        for (unix, batch) in incomingBySecond {
+            let hasOffWrist = batch.contains(where: { !$0.wearing })
+            let hasUnsupportedSource = batch.contains(where: {
+                !StepCounter.isQualifiedStepSource($0.auxiliaryDiagnostics?.stepOverrideRaw)
+            })
+            if hasOffWrist || hasUnsupportedSource {
+                if bySecond[unix] == nil || bySecond[unix]?.counter != nil {
+                    bySecond[unix] = Observation(unix: unix, counter: nil, sourceRaw: nil)
+                    changed = true
+                }
+                continue
+            }
+
+            let validEntries = batch.compactMap { sample -> (counter: Int, source: Int?)? in
+                guard let counter = sample.stepCounter,
+                      (0..<StepCounter.modulus).contains(counter) else { return nil }
+                return (counter, sample.auxiliaryDiagnostics?.stepOverrideRaw)
+            }
+            guard !validEntries.isEmpty else { continue }
+
+            let distinctCounters = Set(validEntries.map(\.counter))
+            let distinctSources = Set(validEntries.map(\.source))
+            if distinctCounters.count > 1 || distinctSources.count > 1 {
+                if bySecond[unix] == nil || bySecond[unix]?.counter != nil {
+                    bySecond[unix] = Observation(unix: unix, counter: nil, sourceRaw: nil)
+                    changed = true
+                }
+                continue
+            }
+
+            let candidate = validEntries[0].counter
+            let candidateSource = validEntries[0].source
+            if let previous = bySecond[unix] {
+                if previous.counter != nil &&
+                    (previous.counter != candidate || previous.sourceRaw != candidateSource) {
+                    bySecond[unix] = Observation(unix: unix, counter: nil, sourceRaw: nil)
                     changed = true
                 }
             } else {
-                bySecond[sample.unix] = Observation(unix: sample.unix, counter: candidate)
+                bySecond[unix] = Observation(unix: unix, counter: candidate, sourceRaw: candidateSource)
                 changed = true
             }
         }
@@ -115,8 +169,8 @@ actor DailyStepLedger {
         for day in days {
             for observation in day.observations where observation.unix >= lower && observation.unix < upper {
                 if let previous = bySecond[observation.unix] {
-                    if previous.counter != observation.counter {
-                        bySecond[observation.unix] = Observation(unix: observation.unix, counter: nil)
+                    if previous.counter != observation.counter || previous.sourceRaw != observation.sourceRaw {
+                        bySecond[observation.unix] = Observation(unix: observation.unix, counter: nil, sourceRaw: nil)
                     }
                 } else {
                     bySecond[observation.unix] = observation
@@ -124,19 +178,21 @@ actor DailyStepLedger {
             }
         }
 
-        var previous: (unix: Int, counter: Int)?
+        var previous: (unix: Int, counter: Int, sourceRaw: Int?)?
         var captured = 0
         var sawValid = false
         var lastObservedAt: Date?
         var lastIncreaseAt: Date?
         for unix in bySecond.keys.sorted() {
-            guard let counter = bySecond[unix]?.counter else {
+            guard let observation = bySecond[unix],
+                  let counter = observation.counter,
+                  StepCounter.isQualifiedStepSource(observation.sourceRaw) else {
                 previous = nil
                 continue
             }
             sawValid = true
             lastObservedAt = Date(timeIntervalSince1970: Double(unix))
-            if let prior = previous {
+            if let prior = previous, prior.sourceRaw == observation.sourceRaw {
                 let seconds = unix - prior.unix
                 if seconds > 0 && seconds <= 10 {
                     let delta = StepCounter.delta(from: prior.counter, to: counter, seconds: seconds)
@@ -146,7 +202,7 @@ actor DailyStepLedger {
                     }
                 }
             }
-            previous = (unix, counter)
+            previous = (unix, counter, observation.sourceRaw)
         }
         return TodaySnapshot(steps: sawValid ? captured : nil,
                              lastObservedAt: lastObservedAt, lastIncreaseAt: lastIncreaseAt)

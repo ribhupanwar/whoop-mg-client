@@ -43,14 +43,15 @@ class ContactEventShadow:
                                event.subsec_q15, received_at, generation, clock_revision)
         self.last = row
         scope = None if peer is None or generation is None or clock_revision is None else (peer, generation, clock_revision)
-        if scope != self._scope or not clock_available or event.event_id in (13, 15, 16):
+        qualified_clock_event = event.has_exact_framed_envelope and event.event_id in (13, 15, 16)
+        if scope != self._scope or not clock_available or qualified_clock_event:
             self._scope = scope
             self._frontier = None
         if event.event_id not in (9, 10):
             return None
         # The reference contact events have an empty body. Preserve other
         # forms as observations; do not compare unsupported layouts.
-        if (scope is None or not clock_available or not event.complete_envelope
+        if (scope is None or not clock_available or not event.has_exact_framed_envelope
                 or event.body or row.sequence_raw is None or row.tick is None):
             return "incomparable"
         previous = self._frontier
@@ -65,4 +66,3 @@ class ContactEventShadow:
             return "repeat_compatible" if row.sequence_raw == previous.sequence_raw else "same_tick_compatible"
         self._frontier = row
         return "newer"
-

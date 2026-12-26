@@ -221,4 +221,137 @@ final class BatteryAndSensorLeaseRegressionTests: XCTestCase {
         XCTAssertEqual(band.liveRRArchiveWriteCountForTesting, 0,
                        "Empty clean live RR archive must not trigger redundant SQLite or UserDefaults writes")
     }
+
+    func testRRStreamMonitorDiagnosesAndRateLimitsWithoutReconnectLoop() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Background idle / no eligible consumer never forces stream or rearms
+        let noConsumer = RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(120),
+            connected: true, authenticated: true, handshakeOrPickerBusy: false,
+            isCharging: false, onWrist: true, hasEligibleRRConsumer: false,
+            historyOwnsLink: false, isForegroundOrWorkoutCritical: false,
+            connectedAt: t0, consumerActivatedAt: nil, lastValidRRAt: nil,
+            lastLiveHRAt: t0.addingTimeInterval(119), lastRearmAt: nil, rearmAttempts: 0
+        )
+        XCTAssertEqual(noConsumer.reason, .noEligibleConsumer)
+        XCTAssertEqual(noConsumer.action, .none)
+
+        // 2. Charging / off-wrist / active history / handshake hold off rearm cleanly
+        XCTAssertEqual(RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(90), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: true, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil, lastLiveHRAt: nil,
+            lastRearmAt: nil, rearmAttempts: 0
+        ).reason, .charging)
+
+        XCTAssertEqual(RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(90), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: false,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil, lastLiveHRAt: nil,
+            lastRearmAt: nil, rearmAttempts: 0
+        ).reason, .offWristOrPoorContact)
+
+        XCTAssertEqual(RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(90), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: true,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil, lastLiveHRAt: nil,
+            lastRearmAt: nil, rearmAttempts: 0
+        ).reason, .historyOwnership)
+
+        // 3. Sustained qualified RR is healthy
+        let healthy = RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(90), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: t0.addingTimeInterval(85),
+            lastLiveHRAt: t0.addingTimeInterval(89), lastRearmAt: nil, rearmAttempts: 0
+        )
+        XCTAssertEqual(healthy.reason, .healthyRR)
+        XCTAssertEqual(healthy.action, .none)
+
+        // 4. HR-only stream briefly (<45s) stays normalOptionalRRGap
+        let briefGap = RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(30), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil,
+            lastLiveHRAt: t0.addingTimeInterval(29), lastRearmAt: nil, rearmAttempts: 0
+        )
+        XCTAssertEqual(briefGap.reason, .normalOptionalRRGap)
+        XCTAssertEqual(briefGap.action, .none)
+
+        // 5. Prolonged absent RR despite fresh HR triggers bounded notify resubscription, then rate-limits & exhausts
+        let prolonged = RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(50), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil,
+            lastLiveHRAt: t0.addingTimeInterval(49), lastRearmAt: nil, rearmAttempts: 0
+        )
+        XCTAssertEqual(prolonged.reason, .prolongedAbsentRR)
+        XCTAssertEqual(prolonged.action, .resubscribeNotifyOnly)
+
+        let cooldown = RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(80), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil,
+            lastLiveHRAt: t0.addingTimeInterval(79), lastRearmAt: t0.addingTimeInterval(50), rearmAttempts: 1
+        )
+        XCTAssertEqual(cooldown.reason, .boundedRearmCooldown)
+        XCTAssertEqual(cooldown.action, .none)
+
+        let exhausted = RRStreamHealthEvaluator.evaluate(
+            now: t0.addingTimeInterval(200), connected: true, authenticated: true,
+            handshakeOrPickerBusy: false, isCharging: false, onWrist: true,
+            hasEligibleRRConsumer: true, historyOwnsLink: false,
+            isForegroundOrWorkoutCritical: true, connectedAt: t0,
+            consumerActivatedAt: t0, lastValidRRAt: nil,
+            lastLiveHRAt: t0.addingTimeInterval(199), lastRearmAt: t0.addingTimeInterval(120), rearmAttempts: 2
+        )
+        XCTAssertEqual(exhausted.reason, .rrUnavailableAfterBoundedRecovery)
+        XCTAssertEqual(exhausted.action, .exhausted)
+    }
+
+    func testBandLinkRRMonitorForegroundReopenAndStaleGenerationCallback() {
+        let band = BandLink(restoreIdentifier: nil)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        band.setConnectedReadyForLeaseTesting(true)
+        let wristOnHeader: [UInt8] = [0x30, 1, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        band.handleHardwareEventPacket(BandHardwareEventPacket.decode(wristOnHeader)!, innerType: 0x30, now: t0)
+        band.historyForegroundDidBecomeActive()
+        band.setLiveStressMonitorActive(true, now: t0)
+        XCTAssertEqual(band.rrStreamDiagnostics.reason, .normalOptionalRRGap)
+
+        // HR-only Type-40 packet updates fresh HR without updating RR
+        var hrOnlyInner = [UInt8](repeating: 0, count: 20)
+        hrOnlyInner[0] = 0x28; hrOnlyInner[1] = 2; hrOnlyInner[8] = 72; hrOnlyInner[18] = 1
+        band.handleType40Envelope(Type40HeartRate.parseEnvelope(hrOnlyInner)!, now: t0.addingTimeInterval(49))
+        let afterProlonged = band.evaluateRRStreamHealth(now: t0.addingTimeInterval(50), generation: band.connectionGeneration)
+        XCTAssertEqual(afterProlonged.reason, .prolongedAbsentRR)
+        XCTAssertEqual(band.rrStreamDiagnostics.rearmAttempts, 1)
+
+        // Stale generation callback is rejected without advancing rearm
+        let staleCountBefore = band.staleCallbackRejections
+        _ = band.evaluateRRStreamHealth(now: t0.addingTimeInterval(120), generation: band.connectionGeneration + 99)
+        XCTAssertEqual(band.staleCallbackRejections, staleCountBefore + 1)
+        XCTAssertEqual(band.rrStreamDiagnostics.rearmAttempts, 1)
+
+        // Releasing and reopening stress monitor updates consumer lease cleanly
+        band.setLiveStressMonitorActive(false, now: t0.addingTimeInterval(125))
+        XCTAssertEqual(band.rrStreamDiagnostics.reason, .noEligibleConsumer)
+        band.setLiveStressMonitorActive(true, now: t0.addingTimeInterval(126))
+        XCTAssertEqual(band.rrStreamDiagnostics.hasEligibleRRConsumer, true)
+    }
 }

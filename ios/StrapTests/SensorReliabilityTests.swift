@@ -366,4 +366,78 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertEqual(link.lastWristStateChangeAt, offChange)
         XCTAssertNil(link.hrStabilizationUntil)
     }
+
+    func testEvent01EnvelopeGatePuffinCharger255LateDuplicateAndHelloUnknownWrist() throws {
+        let link = BandLink(restoreIdentifier: nil)
+        link.setPreferredBandIDForTesting("BAND-EVENT01")
+
+        // 1. Incomplete type-48 wrist-off (declared=4, actual=1) must not mutate wristState.
+        link.applyWearingStateTransition(.onWrist, source: "setup", explicit: true)
+        let truncatedWrist: [UInt8] = [0x30, 1, 0x0A, 0x00, 0x10, 0x20, 0x30, 0x6B, 0x00, 0x00, 0x04, 0x00, 0x01]
+        link.simulatePuffinEventInnerForTesting(truncatedWrist)
+        XCTAssertEqual(link.wristState, .onWrist)
+
+        // 2. Incomplete type-48 battery (declared=20, body=10) must not mutate batteryPercent.
+        var truncatedBatt: [UInt8] = [0x30, 2, 0x03, 0x00, 0x10, 0x20, 0x30, 0x6B, 0x00, 0x00, 20, 0x00]
+        truncatedBatt.append(contentsOf: [0x02, 0x51, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]) // 33.7%
+        link.simulatePuffinEventInnerForTesting(truncatedBatt)
+        XCTAssertNil(link.batteryPercent)
+
+        // 3. Charger 117 with 0xFF must not infer isCharging; valid 2 sets charging true.
+        let chg255: [UInt8] = [0x30, 3, 117, 0x00, 0x11, 0x20, 0x30, 0x6B, 0x00, 0x00, 4, 0x00, 1, 255, 0, 0]
+        let decoded255 = BandHardwareEventPacket.decode(chg255)
+        XCTAssertEqual(decoded255?.envelopeComplete, true)
+        XCTAssertEqual(decoded255?.isValidLiveMutation, false)
+        link.simulatePuffinEventInnerForTesting(chg255)
+        XCTAssertFalse(link.isCharging)
+
+        let chg2: [UInt8] = [0x30, 4, 117, 0x00, 0x12, 0x20, 0x30, 0x6B, 0x00, 0x00, 4, 0x00, 1, 2, 0, 0]
+        link.simulatePuffinEventInnerForTesting(chg2)
+        XCTAssertTrue(link.isCharging)
+
+        // 4. Late / duplicate type-48 event with older timestamp is rejected after a newer one.
+        let newerWristOff: [UInt8] = [0x30, 5, 0x0A, 0x00, 0x20, 0x20, 0x30, 0x6B, 0x00, 0x00, 0x00, 0x00]
+        let staleWristOn: [UInt8] = [0x30, 6, 0x09, 0x00, 0x15, 0x20, 0x30, 0x6B, 0x00, 0x00, 0x00, 0x00]
+        link.simulatePuffinEventInnerForTesting(newerWristOff)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.simulatePuffinEventInnerForTesting(staleWristOn)
+        XCTAssertEqual(link.wristState, .offWrist)
+
+        // 5. Puffin truncated or unknown subtype / attach-only invalid SoC.
+        let puffinTrunc: [UInt8] = [0x36, 1, 0x02, 0x00, 0x10, 0, 0, 0, 0, 0, 10, 0, 1, 2]
+        XCTAssertEqual(PuffinPackEvent.decode(puffinTrunc)?.envelopeComplete, false)
+        link.simulatePuffinEventInnerForTesting(puffinTrunc)
+        XCTAssertNil(link.batteryPackPercent)
+
+        let puffinUnknown: [UInt8] = [0x36, 2, 0x99, 0x00, 0x10, 0, 0, 0, 0, 0, 2, 0, 0xAA, 0xBB]
+        link.simulatePuffinEventInnerForTesting(puffinUnknown)
+        XCTAssertNil(link.batteryPackPercent)
+
+        var puffinAttachOnly: [UInt8] = [0x36, 3, 0x14, 0x00, 0x11, 0, 0, 0, 0, 0, 32, 0]
+        var body = [UInt8](repeating: 0, count: 32)
+        body[2] = 0x50; body[3] = 0x4B // "PK"
+        body[30] = 0xFF; body[31] = 0xFF
+        puffinAttachOnly.append(contentsOf: body)
+        link.simulatePuffinEventInnerForTesting(puffinAttachOnly)
+        XCTAssertEqual(link.batteryPackSerial, "PK")
+        XCTAssertNil(link.batteryPackPercent)
+
+        // 6. HELLO unknown revision rejected; unknown wrist enum byte stays nil.
+        var badHello = [UInt8](repeating: 0, count: 104)
+        badHello[0] = 99
+        XCTAssertNil(Gen5HelloInfo.decode(badHello))
+
+        var unkWristHello = [UInt8](repeating: 0, count: 104)
+        unkWristHello[0] = 1
+        unkWristHello[102] = 2
+        let decodedHello = try XCTUnwrap(Gen5HelloInfo.decode(unkWristHello))
+        XCTAssertNil(decodedHello.wristOn)
+
+        // 7. Pending raw IMU stop cleanup clears once band ACKs STOP_RAW_DATA.
+        link.armPendingIMUStopForTesting(deviceID: "BAND-EVENT01", stopSeq: nil)
+        XCTAssertTrue(link.hasPendingIMUStopForTesting)
+        let stopAck: [UInt8] = [0x24, 1, BandCommand.stopRawData.rawValue, 7, 0x01]
+        link.feedClockCommandResponseForTesting(stopAck)
+        XCTAssertFalse(link.hasPendingIMUStopForTesting)
+    }
 }

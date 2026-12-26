@@ -825,10 +825,6 @@ struct HomeView: View {
         default: stressColor = .appMuted
         }
 
-        let stressTime = stress.lastUnix.map {
-            Date(timeIntervalSince1970: Double($0)).formatted(date: stress.isRecent ? .omitted : .abbreviated, time: .shortened)
-        }
-
         return HStack(alignment: .top, spacing: 10) {
             NavigationLink(value: Route.health) {
                 tapCard(
@@ -850,7 +846,7 @@ struct HomeView: View {
                     pillColor: stressColor,
                     state: demo ? "LOW" : stress.band,
                     stateColor: stressColor,
-                    detail: demo ? "11:49 · sample" : (stressTime ?? "No reading")
+                    detail: demo ? "11:49 · sample" : stress.homeDetail
                 )
             }
             .buttonStyle(.plain)
@@ -985,9 +981,8 @@ struct HomeView: View {
             durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
             isProcessing: store.sleepLifecycle.phase == .processing) {
-            if let session, !session.isEdited {
-                endSleepButton(sessionID: store.band.summary?.latestSleepWakePending == true ? session.lifecycleID : nil,
-                               identifier: "home.sleep.pendingEndSleep")
+            if let session, store.band.shouldOfferManualSleepEnd(for: session) {
+                endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.pendingEndSleep")
             }
         }
     }
@@ -1000,7 +995,7 @@ struct HomeView: View {
             durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
             isProcessing: store.sleepLifecycle.phase == .processing) {
-            if let session, !session.isEdited {
+            if let session, store.band.shouldOfferManualSleepEnd(for: session) {
                 endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.endSleep")
             }
         }

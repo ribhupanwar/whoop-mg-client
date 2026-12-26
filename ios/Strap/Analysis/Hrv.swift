@@ -209,7 +209,7 @@ enum Hrv {
             uniqueBySecond[sample.unix] = sample
         }
         let runs = contiguousLiveRuns(Array(uniqueBySecond.values))
-        return evaluateRuns(runs) { $0.rrIntervalsMS }
+        return evaluateRuns(runs) { $0.rrWithInvalidBoundaries }
     }
 
     private static func evaluateRuns<T>(_ runs: [[T]], getRR: (T) -> [Int]) -> HrvResult {
