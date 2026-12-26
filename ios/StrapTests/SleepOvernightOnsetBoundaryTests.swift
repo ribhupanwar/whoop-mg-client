@@ -58,7 +58,40 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
         seen.removeAll()
         _ = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil,
                                 preparationProgress: { seen.append($0) })
-        XCTAssertEqual(seen, [.sampleSummary, .restingHR, .restingHRV, .sleepPeriods, .sleepSessions])
+        XCTAssertEqual(seen, [.sampleSummary, .restingHR, .restingHRV, .sleepPeriods, .sleepSessions,
+                             .steps, .activities, .stressWindows, .stressEngine,
+                             .respiration, .oxygen, .stressShares, .boundaryEvidence])
+    }
+
+    func testPostNightPhaseTraceCancellationDoesNotEnterSubsequentWork() {
+        let rows = [row(1000, seconds: 0, sleeping: false, sleepState: 3)]
+        let phases: [HistoryProgress.Preparation] = [.sampleSummary, .restingHR, .restingHRV,
+            .sleepPeriods, .sleepSessions, .steps, .activities, .respiration, .oxygen, .boundaryEvidence]
+        for target in phases {
+            var active = true
+            var entries: [HistoryProgress.Preparation] = []
+            var events: [String] = []
+            let summary = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil,
+                preparationProgress: { phase in
+                    entries.append(phase)
+                    if phase == target { active = false }
+                }, preparationTrace: { phase, outcome in events.append("\(phase):\(outcome.rawValue)") },
+                deferStressV2: true, deferStressWindows: true, shouldContinue: { active })
+            XCTAssertEqual(summary.sampleCount, 0, "Cancelled summaries must not be published")
+            XCTAssertEqual(entries, Array(phases.prefix(through: phases.firstIndex(of: target)!)))
+            XCTAssertEqual(events.last, "\(target):cancelled")
+            XCTAssertEqual(events.filter { $0.hasSuffix(":cancelled") }.count, 1)
+            XCTAssertEqual(events.filter { $0.hasSuffix(":started") }.count, entries.count)
+        }
+    }
+
+    func testFinishingProgressDoesNotClaimSavingOrCompletion() {
+        let now = Date()
+        let progress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                                       startedAt: now, lastStepAt: now)
+        XCTAssertEqual(progress.title, "Finalizing your metrics")
+        XCTAssertEqual(progress.stage.title, "Finalizing Metrics")
+        XCTAssertNil(progress.fraction)
     }
 
     private func capture(startHour: Int, startMinute: Int,

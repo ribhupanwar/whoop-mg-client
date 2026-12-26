@@ -169,6 +169,7 @@ struct CaptureSummary: Codable, Equatable {
         sleepCorrections: [String: [Int]] = [:],
         analysisCache: HistoryAnalysisCache? = nil,
         preparationProgress: ((HistoryProgress.Preparation) -> Void)? = nil,
+        preparationTrace: ((HistoryProgress.Preparation, HistoryProgress.PreparationOutcome) -> Void)? = nil,
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
         sleepTraceSink: SleepDetect.TraceSink? = nil,
         reuseStressCalibration: Bool = false,
@@ -178,8 +179,14 @@ struct CaptureSummary: Codable, Equatable {
         deferStressWindows: Bool = false,
         shouldContinue: () -> Bool = { true }
     ) -> CaptureSummary {
-        guard !samples.isEmpty, shouldContinue() else { return .empty }
-        preparationProgress?(.sampleSummary)
+        guard !samples.isEmpty else { return .empty }
+        var trace = HistoryProgress.PreparationTrace(observe: preparationTrace)
+        defer { trace.finish(.cancelled) }
+        func begin(_ phase: HistoryProgress.Preparation) -> Bool {
+            trace.begin(phase, shouldContinue: shouldContinue, progress: preparationProgress)
+        }
+        func end() -> Bool { trace.end(shouldContinue: shouldContinue) }
+        guard begin(.sampleSummary) else { return .empty }
         let ordered = chronological(samples)
         var heartRate = SummaryStats()
         var temperature = SummaryStats()
@@ -208,20 +215,16 @@ struct CaptureSummary: Codable, Equatable {
         }
         if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
 
-        guard shouldContinue() else { return .empty }
-        preparationProgress?(.restingHR)
+        guard end(), begin(.restingHR) else { return .empty }
         let resting = Hrv.restingHeartRate(ordered)
-        guard shouldContinue() else { return .empty }
-        preparationProgress?(.restingHRV)
+        guard end(), begin(.restingHRV) else { return .empty }
         let restingWindow = Hrv.restingHRV(ordered)
 
-        guard shouldContinue() else { return .empty }
-        preparationProgress?(.sleepPeriods)
+        guard end(), begin(.sleepPeriods) else { return .empty }
         let periods = analysisCache?.sleepPeriods(samples: ordered, calendar: sleepCalendar,
             traceSink: sleepTraceSink, shouldContinue: shouldContinue).periods
             ?? SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
-        guard shouldContinue() else { return .empty }
-        preparationProgress?(.sleepSessions)
+        guard end(), begin(.sleepSessions) else { return .empty }
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
                                             cache: analysisCache, progress: sleepProgress,
                                             previous: previousSleepSessions, calendar: sleepCalendar)
@@ -231,31 +234,43 @@ struct CaptureSummary: Codable, Equatable {
             SleepPeriod(startUnix: $0.startUnix, endUnix: $0.endUnix - 1,
                         quietFraction: 0, meanHR: 0, wakeEvents: $0.movementBouts)
         }
-        guard shouldContinue() else { return .empty }
+        guard end() else { return .empty }
         var strain: Double?
         if let maxHR, let resting, maxHR > resting {
-            let awakeSamples = ordered.filter { sample in
-                !canonicalPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
-            }
-            strain = WhoopDerivedStrain.score(awakeSamples, restingHR: resting, maxHR: maxHR)
+            guard begin(.awakeStrain) else { return .empty }
+            strain = WhoopDerivedStrain.score(ordered, excludingSleepPeriods: canonicalPeriods,
+                                              restingHR: resting, maxHR: maxHR)
+            guard end() else { return .empty }
         }
 
+        guard begin(.steps) else { return .empty }
         let steps = StepCounter.total(ordered)
+        guard end(), begin(.activities) else { return .empty }
         let staging = latestPrimaryOvernight(sessions)?.staging ?? sessions.last?.staging
         let activities = ActivityDetect.detect(
             ordered, sleepPeriods: canonicalPeriods, restingHR: resting, maxHR: maxHR
         )
         let sleepWindows = canonicalPeriods.map { (start: $0.startUnix, end: $0.endUnix) }
         let workoutWindows = sleepWindows + activities.map { (start: $0.startUnix, end: $0.endUnix) }
+        guard end() else { return .empty }
+        if !deferStressWindows {
+            guard begin(.stressWindows) else { return .empty }
+        }
         let stressSeries = deferStressWindows ? [] : StressWindows.series(
             samples: ordered, baseline: awakeBaseline, excluded: sleepWindows
         )
+        if !deferStressWindows {
+            guard end() else { return .empty }
+        }
         // Stress Engine V2: hybrid HRV + HR estimator alongside the protected
         // StressWindows path. Sleep windows excluded from awake split;
         // workout windows excluded from outside-workout split.
         guard shouldContinue() else { return .empty }
         // The full history coordinator can defer this until it has reconciled
         // the new daily calibration rows, avoiding an analysis of stale days.
+        if !deferStressV2 {
+            guard begin(.stressEngine) else { return .empty }
+        }
         let stressEngineV2: StressEngineV2.Result? = deferStressV2 ? nil : StressEngineV2.build(
             samples: ordered,
             liveRecords: liveRRRecords,
@@ -264,6 +279,9 @@ struct CaptureSummary: Codable, Equatable {
             priorDays: priorDays,
             reuseCalibration: reuseStressCalibration
         )
+        if !deferStressV2 {
+            guard end() else { return .empty }
+        }
 
         let firstUnix = ordered.first?.unix
         let lastUnix = ordered.last?.unix
@@ -272,6 +290,25 @@ struct CaptureSummary: Codable, Equatable {
             return overflow ? Int.max : max(0, difference)
         } } ?? 0
 
+        guard begin(.respiration) else { return .empty }
+        let respiration = Respiration.estimate(ordered)
+        guard end(), begin(.oxygen) else { return .empty }
+        let oxygen = Recovery.spo2Summary(ordered)
+        guard end() else { return .empty }
+        if !deferStressWindows {
+            guard begin(.stressShares) else { return .empty }
+        }
+        let awakeStress = deferStressWindows ? nil : StressWindows.share(
+            samples: ordered, baseline: awakeBaseline, excluded: sleepWindows
+        )
+        guard shouldContinue() else { return .empty }
+        let outsideWorkoutStress = deferStressWindows ? nil : StressWindows.share(
+            samples: ordered, baseline: awakeBaseline, excluded: workoutWindows
+        )
+        if !deferStressWindows {
+            guard end() else { return .empty }
+        }
+        guard begin(.boundaryEvidence) else { return .empty }
         var summary = CaptureSummary(
             sampleCount: ordered.count,
             wearingCount: heartRate.count,
@@ -286,18 +323,14 @@ struct CaptureSummary: Codable, Equatable {
             restingHeartRate: resting,
             hrv: restingWindow.result,
             hrvWindowSeconds: restingWindow.windowSeconds,
-            respiration: Respiration.estimate(ordered),
-            spo2: Recovery.spo2Summary(ordered),
+            respiration: respiration,
+            spo2: oxygen,
             sleepPeriods: periods,
             sleepStaging: staging,
             sleepSessions: sessions,
             activities: activities,
-            awakeStress: deferStressWindows ? nil : StressWindows.share(
-                samples: ordered, baseline: awakeBaseline, excluded: sleepWindows
-            ),
-            outsideWorkoutStress: deferStressWindows ? nil : StressWindows.share(
-                samples: ordered, baseline: awakeBaseline, excluded: workoutWindows
-            ),
+            awakeStress: awakeStress,
+            outsideWorkoutStress: outsideWorkoutStress,
             stressSeries: stressSeries.isEmpty ? nil : stressSeries,
             stressEngineV2: stressEngineV2,
             skinTempMean: temperature.mean,
@@ -308,6 +341,7 @@ struct CaptureSummary: Codable, Equatable {
             strain: strain
         )
         summary.refreshLatestSleepBoundaryEvidence(samples: ordered)
+        guard end() else { return .empty }
         return summary
     }
 }
@@ -569,6 +603,11 @@ enum DailyAnalysis {
                 (session.startUnix <= last && first < session.endUnix)
                     || dayPeriods.contains { $0.startUnix == session.startUnix && $0.endUnix == session.endUnix - 1 }
             }
+            mark("fingerprint begin")
+            guard shouldContinue() else {
+                mark("fingerprint cancelled")
+                break
+            }
             let ticket = analysisCache.flatMap { cache in
                 let slices = dayCheckpointSlices(in: ordered, first: first, last: last, periods: dayPeriods)
                 let context = DayContext(key: key, sex: sex, maxHR: maxHR,
@@ -578,7 +617,9 @@ enum DailyAnalysis {
                 return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), sampleSlices: slices,
                                     context: context, shouldContinue: shouldContinue)
             }
-            guard shouldContinue() else { break }
+            let fingerprintCurrent = shouldContinue()
+            mark(fingerprintCurrent ? "fingerprint returned" : "fingerprint cancelled")
+            guard fingerprintCurrent else { break }
             // Both values have the same dependency context and raw rows.
             // Reuse the fingerprint, not the value or its storage namespace.
             let incrementalTicket = analysisCache?.pairedTicket(from: ticket, key: HistoryAnalysisCache.incrementalDailyKey(key))

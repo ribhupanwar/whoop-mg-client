@@ -3369,6 +3369,9 @@ final class BandLink: NSObject, ObservableObject {
         analysisQueue.async(qos: .utility) { [weak self] in
             var submittedResult = false
             defer {
+                let outcome = submittedResult ? "submitted" : (cancellation.isCancelled ? "cancelled" : "not_submitted")
+                let footprint = HistoryProcessResources.read().map { String($0.footprintBytes) } ?? "unavailable"
+                BLEDiagnosticLog.shared.log("history analysis request=\(request) workerOutcome=\(outcome) footprintBytes=\(footprint)")
                 if cancellation.isCancelled && !submittedResult {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.metricsRequest == request else { return }
@@ -3385,25 +3388,42 @@ final class BandLink: NSObject, ObservableObject {
             var cacheSetupError: String?
             do { cache = try HistoryAnalysisCache(url: databaseURL) }
             catch { cache = nil; cacheSetupError = error.localizedDescription }
+            var activePhaseStart: (HistoryProgress.Preparation, UInt64)?
+            let observePhase: (HistoryProgress.Preparation, HistoryProgress.PreparationOutcome) -> Void = { phase, outcome in
+                let now = DispatchTime.now().uptimeNanoseconds
+                if outcome == .started { activePhaseStart = (phase, now) }
+                let elapsed: String
+                if let start = activePhaseStart, start.0 == phase, now >= start.1 {
+                    elapsed = String((now - start.1) / 1_000_000)
+                } else {
+                    elapsed = "unavailable"
+                }
+                let footprint = HistoryProcessResources.read().map { String($0.footprintBytes) } ?? "unavailable"
+                BLEDiagnosticLog.shared.log("history analysis preparation=\(phase) outcome=\(outcome.rawValue) request=\(request) phaseElapsedMs=\(elapsed) footprintBytes=\(footprint)")
+                if outcome != .started { activePhaseStart = nil }
+            }
+            let showPhase: (HistoryProgress.Preparation) -> Void = { [weak self] phase in
+                let snapshot = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
+                    startedAt: began, lastStepAt: Date(), preparation: phase)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
+                    self.historyProgress = snapshot
+                }
+            }
+            var outerTrace = HistoryProgress.PreparationTrace(observe: observePhase)
+            defer { outerTrace.finish(.cancelled) }
+            let continuing = { !cancellation.isCancelled }
             var reusedNights = 0
             var rebuilt = CaptureSummary.make(
                 samples: samples, sex: sexSnapshot, maxHR: maxSnapshot,
                 awakeBaseline: baselineSnapshot, sleepCorrections: corrections,
-                analysisCache: cache, preparationProgress: { phase in
-                    let stamp = Date()
-                    BLEDiagnosticLog.shared.log("history analysis preparation=\(phase) elapsedMs=\(Int(stamp.timeIntervalSince(began) * 1000))")
-                    let snapshot = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
-                        startedAt: began, lastStepAt: stamp, preparation: phase)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
-                        self.historyProgress = snapshot
-                    }
-                }, sleepProgress: { completed, total, reused in
+                analysisCache: cache, preparationProgress: showPhase, preparationTrace: observePhase,
+                sleepProgress: { completed, total, reused in
                     if reused { reusedNights += 1 }
                     let snapshot = HistoryProgress(stage: .nights, completed: completed, total: total,
                                                    reused: reusedNights, startedAt: began, lastStepAt: Date())
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.metricsRequest == request else { return }
+                        guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
                         self.historyProgress = snapshot
                     }
                 },
@@ -3419,7 +3439,7 @@ final class BandLink: NSObject, ObservableObject {
                 priorDays: daysSnapshot, deferStressV2: true, deferStressWindows: true,
                 shouldContinue: { !cancellation.isCancelled }
             )
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.begin(.retainedSessions, shouldContinue: continuing, progress: showPhase) else { return }
             rebuilt.sleepSessions = SleepSession.retainingUncovered(
                 previous: sessionsSnapshot, fresh: rebuilt.sleepSessions ?? [],
                 coverageStart: rebuilt.firstUnix, coverageEnd: rebuilt.lastUnix,
@@ -3440,18 +3460,31 @@ final class BandLink: NSObject, ObservableObject {
             var collectedCheckpoints: [HistoryAnalysisCache.DailyIncrementalCheckpoint] = []
             var reusedCheckpoints = 0
             var builtCheckpoints = 0
+            guard outerTrace.end(shouldContinue: continuing),
+                  outerTrace.begin(.dailyIndex, shouldContinue: continuing, progress: showPhase) else { return }
             let daysBegan = Date()
+            var firstDayKey: String?
             var freshDays = DailyAnalysis.metrics(
                 from: samples, sex: sexSnapshot, maxHR: maxSnapshot,
                 sleepCorrections: corrections, analyzedSleepSessions: fresh.sleepSessions,
-                retainedPendingSleepIDs: excludedSleepIDs, analysisCache: cache, shouldContinue: { !cancellation.isCancelled }, diagnostic: { key, stage, elapsed in
-                    BLEDiagnosticLog.shared.log("analysis day=\(key) stage=\(stage) elapsedMs=\(elapsed)")
+                retainedPendingSleepIDs: excludedSleepIDs, analysisCache: cache, shouldContinue: continuing, diagnostic: { key, stage, elapsed in
+                    if stage == "begin", firstDayKey == nil {
+                        firstDayKey = key
+                        if outerTrace.end(shouldContinue: continuing) {
+                            _ = outerTrace.begin(.firstDay, shouldContinue: continuing, progress: showPhase)
+                        }
+                    }
+                    let footprint = firstDayKey == key
+                        ? (HistoryProcessResources.read().map { String($0.footprintBytes) } ?? "unavailable")
+                        : "not_sampled"
+                    BLEDiagnosticLog.shared.log("analysis day=\(key) stage=\(stage) elapsedMs=\(elapsed) request=\(request) footprintBytes=\(footprint)")
                 }, progress: { completed, total, reused in
+                    if completed == 1 { _ = outerTrace.end(shouldContinue: continuing) }
                     if reused { reusedDays += 1 }
                     let snapshot = HistoryProgress(stage: .days, completed: completed, total: total,
                                                    reused: reusedDays, startedAt: daysBegan, lastStepAt: Date())
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.metricsRequest == request else { return }
+                        guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
                         self.historyProgress = snapshot
                     }
                 },
@@ -3464,7 +3497,7 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
             )
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             // isEdited is a legacy presentation flag, not proof of an explicit
             // user correction. Only a persisted SleepCorrectionStore entry
             // may prevent a later complete-history recalculation replacing a
@@ -3568,7 +3601,7 @@ final class BandLink: NSObject, ObservableObject {
             let authoritativeStrainKeys = strainResult.authoritativeKeys
             guard !cancellation.isCancelled else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.metricsRequest == request else { return }
+                guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
                 self.historyProgress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
                                                       startedAt: began, lastStepAt: Date())
             }
@@ -3749,12 +3782,16 @@ final class BandLink: NSObject, ObservableObject {
             let checkpointError = cacheSetupError ?? cache?.lastError
             submittedResult = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.metricsRequest == request else { return }
+                guard let self, self.metricsRequest == request else {
+                    BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=obsolete_request")
+                    return
+                }
                 defer { self.updateHistoryResearchAvailability() }
                 guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.manualWakeRevision == wakeRevision,
                       self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil,
                       self.stressDeviceID == stressDeviceSnapshot else {
+                    BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=cancelled_or_superseded")
                     // Never publish/persist a calculation begun before a new edit.
                     self.isAnalyzingHistory = false
                     self.historyProgress = nil
@@ -3788,6 +3825,7 @@ final class BandLink: NSObject, ObservableObject {
                     retryAttempts: self.fullRecalcRetryAttempts
                 )
                 if decision != .publish {
+                    BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=deferred decision=\(decision)")
                     self.isAnalyzingHistory = false
                     self.historyProgress = nil
                     switch decision {
@@ -3896,6 +3934,7 @@ final class BandLink: NSObject, ObservableObject {
                         self.metricsRefreshPending = true
                     }
                 }
+                BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=accepted_in_memory canonicalGeneration=\(self.canonicalSleepGeneration)")
                 self.persistSnapshotAndAttemptUpgradeSettlement(samples: samples, expectedSyncAt: settledSyncAt)
                 self.syncRecoveryAuditState()
                 if let activeID = self.activeRevisionDeviceID, !self.retainedHistoricalSamples.isEmpty {
@@ -8901,13 +8940,18 @@ final class BandLink: NSObject, ObservableObject {
             guard let self, self.upgradeSettlementToken == settlementToken,
                   self.sleepPublicationGeneration == publishedGeneration,
                   self.canonicalSleepGeneration == canonicalGeneration,
-                  self.lastCanonicalReconciliation == expectedCanonicalStamp else { return }
+                  self.lastCanonicalReconciliation == expectedCanonicalStamp else {
+                BLEDiagnosticLog.shared.log("history analysis snapshotOutcome=obsolete canonicalGeneration=\(canonicalGeneration)")
+                return
+            }
             guard saved else {
+                BLEDiagnosticLog.shared.log("history analysis snapshotOutcome=failed canonicalGeneration=\(canonicalGeneration)")
                 if self.upgradeReconciliationPending {
                     BLEDiagnosticLog.shared.log("sleepUpgradeReconciliation outcome=snapshot_save_failed")
                 }
                 return
             }
+            BLEDiagnosticLog.shared.log("history analysis snapshotOutcome=saved canonicalGeneration=\(canonicalGeneration) archiveClean=\(!self.hasIncompleteHistory && !self.hasUnsavedArchiveRecords) settlementCandidate=\(initialSettlement.persistReconciledStamp)")
             if !self.hasIncompleteHistory, !self.hasUnsavedArchiveRecords {
                 self.acceptedMetricRevision = canonicalGeneration
                 UserDefaults.standard.set(canonicalGeneration, forKey: Keys.publishedMetricRevision)
@@ -8930,7 +8974,10 @@ final class BandLink: NSObject, ObservableObject {
             )
             guard SleepUpgradeReconciliation.canFinalizeSettlement(
                 snapshotSaved: saved, initial: initialSettlement, final: finalSettlement
-            ) else { return }
+            ) else {
+                BLEDiagnosticLog.shared.log("history analysis settlementOutcome=deferred_final_gate canonicalGeneration=\(canonicalGeneration)")
+                return
+            }
             guard let encoded = try? JSONEncoder().encode(currentStamp) else {
                 BLEDiagnosticLog.shared.log("sleepUpgradeReconciliation outcome=stamp_encode_failed")
                 return

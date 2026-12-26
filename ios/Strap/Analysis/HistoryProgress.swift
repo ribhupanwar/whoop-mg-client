@@ -65,7 +65,66 @@ struct HistoryProgress: Equatable {
         case restingHRV = "Analyzing resting HRV"
         case sleepPeriods = "Checking sleep periods"
         case sleepSessions = "Preparing sleep sessions"
+        case awakeStrain = "Analyzing awake strain"
+        case steps = "Summarizing steps"
+        case activities = "Checking activities"
+        case stressWindows = "Checking stress windows"
+        case stressEngine = "Analyzing stress evidence"
+        case respiration = "Checking respiratory evidence"
+        case oxygen = "Checking oxygen evidence"
+        case stressShares = "Summarizing stress evidence"
+        case boundaryEvidence = "Checking sleep boundary evidence"
+        case retainedSessions = "Reconciling retained sleep sessions"
+        case dailyIndex = "Preparing daily metric ranges"
+        case firstDay = "Checking the first day's metrics"
+
+        var isPostNight: Bool {
+            switch self {
+            case .sampleSummary, .restingHR, .restingHRV, .sleepPeriods, .sleepSessions: return false
+            default: return true
+            }
+        }
     }
+
+    enum PreparationOutcome: String { case started, completed, cancelled }
+
+    /// A synchronous, optional diagnostic span on the existing analysis queue.
+    /// It has no ownership of scheduling, persistence, or metric publication.
+    /// A completed span means this work returned, not that history was saved.
+    struct PreparationTrace {
+        private var active: Preparation?
+        private let observe: ((Preparation, PreparationOutcome) -> Void)?
+
+        init(observe: ((Preparation, PreparationOutcome) -> Void)? = nil) {
+            self.observe = observe
+        }
+
+        mutating func begin(_ phase: Preparation, shouldContinue: () -> Bool,
+                            progress: ((Preparation) -> Void)? = nil) -> Bool {
+            guard active == nil, shouldContinue() else { return false }
+            active = phase
+            observe?(phase, .started)
+            progress?(phase)
+            guard shouldContinue() else {
+                finish(.cancelled)
+                return false
+            }
+            return true
+        }
+
+        mutating func end(shouldContinue: () -> Bool) -> Bool {
+            let continuing = shouldContinue()
+            finish(continuing ? .completed : .cancelled)
+            return continuing
+        }
+
+        mutating func finish(_ outcome: PreparationOutcome) {
+            guard outcome != .started, let phase = active else { return }
+            active = nil
+            observe?(phase, outcome)
+        }
+    }
+
     enum Stage: String {
         case preparing, nights, days, finishing
 
@@ -74,7 +133,7 @@ struct HistoryProgress: Equatable {
             case .preparing: return "Preparing"
             case .nights: return "Analyzing Sleep"
             case .days: return "Updating Daily Metrics"
-            case .finishing: return "Saving Results"
+            case .finishing: return "Finalizing Metrics"
             }
         }
     }
@@ -88,10 +147,11 @@ struct HistoryProgress: Equatable {
 
     var title: String {
         switch stage {
-        case .preparing: return "Preparing your history"
+        case .preparing:
+            return preparation?.isPostNight == true ? "Analyzing your metrics" : "Preparing your history"
         case .nights: return "Analyzing sleep"
         case .days: return "Updating daily metrics"
-        case .finishing: return "Saving your results"
+        case .finishing: return "Finalizing your metrics"
         }
     }
     var fraction: Double? {
