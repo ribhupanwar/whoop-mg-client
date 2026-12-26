@@ -32,11 +32,12 @@ on:
 permissions:
   contents: read
 
-# Rapid pushes to main each spawn an ~8-min macOS job (billed 10x on a private
-# repo). Cancel the superseded run so only the newest commit builds an IPA.
+# Serialize native validation per ref and verification mode. Let active runs
+# finish so a newer push cannot cancel a queued Watch job mid-validation.
+# GitHub may still replace superseded pending runs in the same group.
 concurrency:
   group: ios-${{ github.ref }}-${{ inputs.verify_private_typography && 'private-typography' || 'public' }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-test-ipa:

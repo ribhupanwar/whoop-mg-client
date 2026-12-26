@@ -145,7 +145,9 @@ final class CrossSourceRRUnitParityTests: XCTestCase {
         )
         let gappedHrv = Hrv.fromLiveSamples([gappedSample])
         XCTAssertNil(gappedHrv.rmssdMS, "Discontinuity between [800, 0, 820] must prevent bridging across missing beat")
-        XCTAssertEqual(gappedHrv.validRRCount, 2)
+        XCTAssertEqual(decMid.rrMS.count, 2)
+        XCTAssertEqual(gappedHrv.beats, 3, "Raw beat count includes the invalid boundary slot")
+        XCTAssertEqual(gappedHrv.nnBeats, 0, "Neither isolated beat may seed a clean NN pair")
 
         // Clean same-second retransmission replaces discontinuous sample
         let cleanSample = LiveSample(unix: 1_800_000_100, heartRate: 75, rrIntervalsMS: [800, 820])

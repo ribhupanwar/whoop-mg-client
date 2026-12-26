@@ -359,7 +359,10 @@ final class StepDrivenDetectTests: XCTestCase {
         }
         XCTAssertNil(ActivityDetect.stepRate(unknown, at: 719))
         XCTAssertTrue(ActivityDetect.detect(unknown).isEmpty)
-        XCTAssertEqual(StepCounter.total(unknown), 2157)
+        // The daily ledger also rejects unqualified byte-56 sources (STEP-01).
+        XCTAssertNil(StepCounter.total(unknown))
+        XCTAssertEqual(StepCounter.summarize(unknown).validSeconds, 0)
+        XCTAssertEqual(StepCounter.summarize(unknown).source, "unavailable")
         let mixed = [sample(0, hr: 75, steps: 0, source: 0x11),
                      sample(1, hr: 75, steps: 3),
                      sample(2, hr: 75, steps: 6)]
@@ -374,8 +377,17 @@ final class StepDrivenDetectTests: XCTestCase {
         }
         XCTAssertNil(ActivityDetect.stepRate(mixed, at: 719))
         XCTAssertTrue(ActivityDetect.detect(mixed).isEmpty)
-        // The protected daily counter API remains unchanged.
-        XCTAssertEqual(StepCounter.total(mixed), 2157)
+        // STEP-01 admits known counters but never counts a delta across sources.
+        // Every sample here changes source, so there are no attributable increments.
+        XCTAssertEqual(StepCounter.total(mixed), 0)
+        XCTAssertEqual(StepCounter.summarize(mixed).steps, 0)
+        XCTAssertEqual(StepCounter.summarize(mixed).validSeconds, mixed.count)
+        // A stable, qualified source with the same counts must still contribute.
+        let stable = (0..<720).map {
+            sample($0, hr: 75, steps: $0 * 3, gait: nil, accel: nil, source: 0x10)
+        }
+        XCTAssertEqual(StepCounter.total(stable), 2157)
+        XCTAssertEqual(StepCounter.summarize(stable).steps, 2157)
     }
 
     func testCounterSourceBoundaryDoesNotSuppressMeasuredSameSourceRun() {
