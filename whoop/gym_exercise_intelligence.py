@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+import base64
 import json
 import math
 from pathlib import Path
@@ -194,6 +195,10 @@ class ExerciseSetSegment:
     stage_e_rep_count: int | None = None
     stage_e_channel: str | None = None
     stage_e_periodic_set: bool | None = None
+    set_id: str | None = None
+    session_id: str | None = None
+    revision: int | None = None
+    provenance: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1658,6 +1663,9 @@ def analyze_gym_session(
     source: str = "r21_primary_100hz",
     strict_periodic_gate: bool = True,
     titan_bundle: TitanV2Bundle | None = None,
+    session_id: str | None = None,
+    revision: int = 1,
+    provenance: str | None = None,
 ) -> GymWorkoutSummary:
     """Segment continuous IMU stream into discrete exercise sets, intra-set transitions & rest intervals."""
     if len(ax) != len(ay) or len(ax) != len(az):
@@ -1715,8 +1723,12 @@ def analyze_gym_session(
             split_clusters.append(cl)
 
     active_clusters = [cl for cl in split_clusters if len(cl) >= min_reps_per_set]
+    effective_session_id = session_id if (session_id is not None and session_id != "") else f"gym-{int(round(start_unix * 1000.0))}"
+    effective_revision = max(1, int(revision))
+    effective_provenance = provenance if (provenance is not None and provenance != "") else source
     sets: list[ExerciseSetSegment] = []
     owned_sess_times: list[list[float]] = []
+    accepted_clusters: list[list[float]] = []
     for cl_idx, cl in enumerate(active_clusters):
         i0 = max(0, int(round((cl[0] - 1.0) * sample_rate_hz)))
         i1 = min(len(ax), int(round((cl[-1] + 0.5) * sample_rate_hz)))
@@ -1827,9 +1839,12 @@ def analyze_gym_session(
         # Global one-to-one boundary jitter reconciliation against previous set (< 0.35s apart)
         use_cc = len(cc_in_sess) >= min_reps_per_set and abs(len(cc_in_sess) - len(cl)) <= max(2, len(cl) // 2)
         curr_times = list(cc_in_sess if use_cc else cl)
+        staged_prev_times = None
+        staged_prev_seg = None
         if sets and owned_sess_times[-1] and curr_times:
-            prev_cl = active_clusters[cl_idx - 1]
-            prev_times = owned_sess_times[-1]
+            prev_cl = accepted_clusters[-1]
+            prev_times = list(owned_sess_times[-1])
+            prev_seg = sets[-1]
             while prev_times and curr_times and (curr_times[0] - prev_times[-1]) < 0.35:
                 prev_leaked = prev_times[-1] > prev_cl[-1] + 0.15 and len(prev_times) > len(prev_cl)
                 curr_leaked = curr_times[0] < cl[0] - 0.15 and len(curr_times) > len(cl)
@@ -1839,22 +1854,22 @@ def analyze_gym_session(
                 )
                 if drop_prev and len(prev_times) > 1:
                     prev_times.pop()
-                    prev_seg = sets[-1]
                     n_prev = len(prev_times)
-                    sets[-1] = replace(
+                    prev_seg = replace(
                         prev_seg,
                         rep_count=n_prev,
                         observed_single_wrist_reps=n_prev,
                         inferred_alternating_total_reps=(2 * n_prev if prev_seg.unilateral_alternating else None),
                         rep_events=prev_seg.rep_events[:-1] if prev_seg.rep_events else (),
                     )
+                    staged_prev_times = prev_times
+                    staged_prev_seg = prev_seg
                 elif len(curr_times) > 1:
                     curr_times.pop(0)
                     if use_cc and cc_evs_in:
                         cc_evs_in.pop(0)
                 else:
                     break
-        owned_sess_times.append(curr_times)
         rep_cnt = len(curr_times)
         rej_cnt = max(partial_rejected if cl_idx == 0 else 0, cc_rej if use_cc else 0)
         is_alt = False
@@ -1911,10 +1926,19 @@ def analyze_gym_session(
             if not e_periodic and not short_coherent_ok:
                 continue
 
+        if staged_prev_seg is not None and staged_prev_times is not None:
+            sets[-1] = staged_prev_seg
+            owned_sess_times[-1] = staged_prev_times
+        owned_sess_times.append(curr_times)
+        accepted_clusters.append(cl)
+        set_start_unix = round(start_unix + max(0.0, cl[0] - 1.0), 2)
+        set_end_unix = round(start_unix + cl[-1], 2)
+        set_start_ms = int(round((start_unix + max(0.0, cl[0] - 1.0)) * 100.0)) * 10
+        set_end_ms = int(round((start_unix + cl[-1]) * 100.0)) * 10
         sets.append(
             ExerciseSetSegment(
-                start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
-                end_unix=round(start_unix + cl[-1], 2),
+                start_unix=set_start_unix,
+                end_unix=set_end_unix,
                 exercise=ex,
                 rep_count=rep_cnt,
                 confidence=conf,
@@ -1937,6 +1961,10 @@ def analyze_gym_session(
                 stage_e_rep_count=e_cnt,
                 stage_e_channel=e_meta.get("channel"),
                 stage_e_periodic_set=e_periodic,
+                set_id=f"set-{set_start_ms}-{set_end_ms}",
+                session_id=effective_session_id,
+                revision=effective_revision,
+                provenance=effective_provenance,
             )
         )
 
@@ -1963,6 +1991,18 @@ def analyze_gym_session(
     return GymWorkoutSummary(sets=sets, rests=rests, total_reps=sum(s.rep_count for s in sets))
 
 
+def _normalized_identity_token(value: str | None) -> str:
+    return value.strip() if value else ""
+
+
+def _shadow_gym_identity_key(session_id: str, set_id: str) -> str:
+    # Match the Swift writer. NUL concatenation is ambiguous even when
+    # Python's SQLite bind does preserve every byte.
+    session = base64.b64encode(session_id.encode("utf-8")).decode("ascii")
+    identity = base64.b64encode(set_id.encode("utf-8")).decode("ascii")
+    return f"id:v1:{session}:{identity}"
+
+
 def _shadow_source_priority(source: str) -> int:
     low = source.lower()
     if "r21" in low:
@@ -1972,7 +2012,26 @@ def _shadow_source_priority(source: str) -> int:
     return 0
 
 
+def _shadow_provenance_priority(provenance: str | None, source: str) -> int:
+    raw = (provenance.strip() if provenance and provenance.strip() else source.strip()).lower()
+    if any(tok in raw for tok in ("user", "manual", "authoritative")):
+        return 3
+    if "r21" in raw:
+        return 2
+    if "r22" in raw:
+        return 1
+    return 0
+
+
 def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -> bool:
+    ex_id = _normalized_identity_token(existing.set_id)
+    cand_id = _normalized_identity_token(cand.set_id)
+    ex_sess = _normalized_identity_token(existing.session_id)
+    cand_sess = _normalized_identity_token(cand.session_id)
+    if ex_id and cand_id:
+        return ex_sess == cand_sess and ex_id == cand_id
+    if ex_sess and cand_sess and ex_sess != cand_sess:
+        return False
     if abs(existing.start_unix - cand.start_unix) > 3.0:
         return False
     if existing.exercise != cand.exercise and (
@@ -1987,16 +2046,40 @@ def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -
 
 
 def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSegment, authoritative: bool) -> bool:
+    ex_id = _normalized_identity_token(existing.set_id)
+    cand_id = _normalized_identity_token(cand.set_id)
+    ex_prov = _shadow_provenance_priority(existing.provenance, existing.source)
+    cand_prov = _shadow_provenance_priority(cand.provenance, cand.source)
+
+    if ex_id and not cand_id and existing.revision is not None:
+        return False
+
+    if existing.revision is not None or cand.revision is not None:
+        if existing.revision is not None:
+            if cand.revision is None:
+                return False
+            if cand.revision < existing.revision:
+                return False
+            if cand.revision == existing.revision:
+                return cand_prov > ex_prov
+            if not authoritative and cand_prov < ex_prov:
+                return False
+            return True
+        assert cand.revision is not None
+        if cand.revision <= 0 and not authoritative:
+            return False
+        if not authoritative and cand_prov < ex_prov:
+            return False
+        return True
+
     if authoritative:
         return True
     if existing.exercise == ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN:
         return True
     if existing.exercise != ExerciseKind.UNKNOWN and cand.exercise == ExerciseKind.UNKNOWN:
         return False
-    cand_pri = _shadow_source_priority(cand.source)
-    ex_pri = _shadow_source_priority(existing.source)
-    if cand_pri != ex_pri:
-        return cand_pri > ex_pri
+    if cand_prov != ex_prov:
+        return cand_prov > ex_prov
     if cand.confidence > existing.confidence + 1e-6:
         return True
     if cand.confidence < existing.confidence - 1e-6:
@@ -2007,7 +2090,7 @@ def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSe
         return True
     if cand_dur < ex_dur - 0.5:
         return False
-    return True
+    return False
 
 
 def merge_shadow_gym_sets(
@@ -2024,7 +2107,7 @@ def merge_shadow_gym_sets(
             merged.append(cand)
         elif _should_replace_shadow_set(merged[match_idx], cand, authoritative):
             merged[match_idx] = cand
-    merged.sort(key=lambda r: (r.start_unix, r.exercise.value))
+    merged.sort(key=lambda r: (r.start_unix, r.exercise.value, r.session_id or "", r.set_id or ""))
     return merged
 
 
@@ -2053,6 +2136,10 @@ def _encode_shadow_set_payload(seg: ExerciseSetSegment) -> bytes:
         "stageERepCount": seg.stage_e_rep_count,
         "stageEChannel": seg.stage_e_channel,
         "stageEPeriodicSet": seg.stage_e_periodic_set,
+        "setID": seg.set_id,
+        "sessionID": seg.session_id,
+        "revision": seg.revision,
+        "provenance": seg.provenance,
         "repEvents": [
             {
                 "onsetS": ev.onset_s,
@@ -2070,6 +2157,7 @@ def _encode_shadow_set_payload(seg: ExerciseSetSegment) -> bytes:
 
 def _decode_shadow_set_payload(blob: bytes | str) -> ExerciseSetSegment:
     raw = json.loads(blob.decode("utf-8") if isinstance(blob, (bytes, bytearray)) else blob)
+    raw_rev = raw.get("revision")
     return ExerciseSetSegment(
         start_unix=float(raw["startUnix"]),
         end_unix=float(raw["endUnix"]),
@@ -2094,6 +2182,10 @@ def _decode_shadow_set_payload(blob: bytes | str) -> ExerciseSetSegment:
         stage_e_rep_count=raw.get("stageERepCount"),
         stage_e_channel=raw.get("stageEChannel"),
         stage_e_periodic_set=raw.get("stageEPeriodicSet"),
+        set_id=raw.get("setID"),
+        session_id=raw.get("sessionID"),
+        revision=int(raw_rev) if raw_rev is not None else None,
+        provenance=raw.get("provenance"),
         rep_events=tuple(
             RepEvent(
                 onset_s=float(ev["onsetS"]),
@@ -2109,7 +2201,7 @@ def _decode_shadow_set_payload(blob: bytes | str) -> ExerciseSetSegment:
 
 
 def ensure_shadow_gym_set_table(conn: sqlite3.Connection) -> None:
-    """Create or safely migrate SQLite shadow_gym_set table to key by (source, start_unix, exercise)."""
+    """Create or safely migrate SQLite shadow_gym_set table preserving primary key and identity columns."""
     cur = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shadow_gym_set'")
     try:
         row = cur.fetchone()
@@ -2119,22 +2211,69 @@ def ensure_shadow_gym_set_table(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS shadow_gym_set ("
             "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
-            "PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID"
-        )
-        return
-    ddl = (row[0] or "").lower().replace(" ", "")
-    if "primarykey(source,start_unix,exercise)" not in ddl:
-        conn.execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
-        conn.execute(
-            "CREATE TABLE shadow_gym_set ("
-            "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+            "session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', "
+            "revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '', "
             "PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID"
         )
         conn.execute(
-            "INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload) "
-            "SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy"
+            "CREATE INDEX IF NOT EXISTS shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)"
         )
-        conn.execute("DROP TABLE shadow_gym_set_legacy")
+    else:
+        ddl = (row[0] or "").lower().replace(" ", "")
+        if "primarykey(source,start_unix,exercise)" not in ddl:
+            conn.execute("ALTER TABLE shadow_gym_set RENAME TO shadow_gym_set_legacy")
+            conn.execute(
+                "CREATE TABLE shadow_gym_set ("
+                "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+                "session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', "
+                "revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '', "
+                "PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID"
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO shadow_gym_set (source, start_unix, exercise, payload) "
+                "SELECT source, start_unix, exercise, payload FROM shadow_gym_set_legacy"
+            )
+            conn.execute("DROP TABLE shadow_gym_set_legacy")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(shadow_gym_set)").fetchall()}
+        added_identity_cols = False
+        for col_name, col_def in (
+            ("session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("set_id", "TEXT NOT NULL DEFAULT ''"),
+            ("revision", "INTEGER NOT NULL DEFAULT 0"),
+            ("provenance", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE shadow_gym_set ADD COLUMN {col_name} {col_def}")
+                added_identity_cols = True
+        if added_identity_cols:
+            legacy_rows = conn.execute(
+                "SELECT source, start_unix, exercise, payload FROM shadow_gym_set"
+            ).fetchall()
+            for src_val, su_val, ex_val, blob in legacy_rows:
+                seg = _decode_shadow_set_payload(blob)
+                sess_val = _normalized_identity_token(seg.session_id)
+                sid_val = _normalized_identity_token(seg.set_id)
+                rev_val = seg.revision if seg.revision is not None else 0
+                prov_val = _normalized_identity_token(seg.provenance) or seg.source
+                if sess_val or sid_val or rev_val or prov_val:
+                    conn.execute(
+                        "UPDATE shadow_gym_set SET session_id = ?, set_id = ?, revision = ?, provenance = ? "
+                        "WHERE source = ? AND start_unix = ? AND exercise = ?",
+                        (sess_val, sid_val, rev_val, prov_val, src_val, su_val, ex_val),
+                    )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)"
+        )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS shadow_gym_set_overflow ("
+        "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, identity_key TEXT NOT NULL, "
+        "payload BLOB NOT NULL, session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', "
+        "revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '', "
+        "PRIMARY KEY(source, start_unix, exercise, identity_key)) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS shadow_gym_set_overflow_identity_idx ON shadow_gym_set_overflow(source, session_id, set_id)"
+    )
 
 
 def persist_shadow_gym_sets(
@@ -2150,24 +2289,114 @@ def persist_shadow_gym_sets(
     ensure_shadow_gym_set_table(conn)
     min_win = int(max(0.0, min(s.start_unix for s in sets) - 60.0))
     max_win = int(max(s.end_unix for s in sets) + 60.0)
+    identity_keys = sorted(
+        {
+            (_normalized_identity_token(s.session_id), _normalized_identity_token(s.set_id))
+            for s in sets
+            if _normalized_identity_token(s.set_id)
+        }
+    )
     with conn:
-        rows = conn.execute(
-            "SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC",
+        seen_slots: set[tuple[str, int, str, str]] = set()
+        existing: list[ExerciseSetSegment] = []
+        extra_buckets: set[tuple[int, str]] = set()
+
+        def _append_row(tag: str, su_val: int, ex_val: str, ident_key: str, blob: bytes | str) -> None:
+            slot = (tag, int(su_val), str(ex_val), ident_key)
+            if slot not in seen_slots:
+                seen_slots.add(slot)
+                existing.append(_decode_shadow_set_payload(blob))
+
+        for su_val, ex_val, blob in conn.execute(
+            "SELECT start_unix, exercise, payload FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC",
             (source, min_win, max_win),
-        ).fetchall()
-        existing = [_decode_shadow_set_payload(r[0]) for r in rows]
+        ).fetchall():
+            _append_row("p", su_val, ex_val, "", blob)
+
+        for su_val, ex_val, ident_key, blob in conn.execute(
+            "SELECT start_unix, exercise, identity_key, payload FROM shadow_gym_set_overflow WHERE source = ? AND start_unix BETWEEN ? AND ? ORDER BY start_unix ASC, exercise ASC, identity_key ASC",
+            (source, min_win, max_win),
+        ).fetchall():
+            _append_row("o", su_val, ex_val, str(ident_key), blob)
+
+        for sess_id, sid in identity_keys:
+            # Older Swift metadata used C-string binds. A legacy prefix hit
+            # is only a candidate; qualify against the original JSON identity.
+            lookups = {(sess_id, sid), (sess_id.split("\0", 1)[0], sid.split("\0", 1)[0])}
+            for lookup_session, lookup_set in sorted(lookups):
+                for table in ("shadow_gym_set", "shadow_gym_set_overflow"):
+                    for su_val, ex_val, blob in conn.execute(
+                        f"SELECT start_unix, exercise, payload FROM {table} WHERE source = ? AND session_id = ? AND set_id = ?",
+                        (source, lookup_session, lookup_set),
+                    ).fetchall():
+                        row = _decode_shadow_set_payload(blob)
+                        if (_normalized_identity_token(row.session_id), _normalized_identity_token(row.set_id)) == (sess_id, sid):
+                            extra_buckets.add((int(su_val), str(ex_val)))
+
+        for su_val, ex_val in sorted(extra_buckets):
+            for row_su, row_ex, blob in conn.execute(
+                "SELECT start_unix, exercise, payload FROM shadow_gym_set WHERE source = ? AND start_unix = ? AND exercise = ?",
+                (source, su_val, ex_val),
+            ).fetchall():
+                _append_row("p", row_su, row_ex, "", blob)
+            for row_su, row_ex, ident_key, blob in conn.execute(
+                "SELECT start_unix, exercise, identity_key, payload FROM shadow_gym_set_overflow WHERE source = ? AND start_unix = ? AND exercise = ?",
+                (source, su_val, ex_val),
+            ).fetchall():
+                _append_row("o", row_su, row_ex, str(ident_key), blob)
+
         merged = merge_shadow_gym_sets(existing, sets, authoritative=authoritative)
         conn.execute(
             "DELETE FROM shadow_gym_set WHERE source = ? AND start_unix BETWEEN ? AND ?",
             (source, min_win, max_win),
         )
-        conn.executemany(
-            "INSERT OR REPLACE INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
-            [
-                (source, int(round(row.start_unix)), row.exercise.value, _encode_shadow_set_payload(row))
-                for row in merged
-            ],
+        conn.execute(
+            "DELETE FROM shadow_gym_set_overflow WHERE source = ? AND start_unix BETWEEN ? AND ?",
+            (source, min_win, max_win),
         )
+        for su_val, ex_val in sorted(extra_buckets):
+            conn.execute(
+                "DELETE FROM shadow_gym_set WHERE source = ? AND start_unix = ? AND exercise = ?",
+                (source, su_val, ex_val),
+            )
+            conn.execute(
+                "DELETE FROM shadow_gym_set_overflow WHERE source = ? AND start_unix = ? AND exercise = ?",
+                (source, su_val, ex_val),
+            )
+
+        primary_rows = []
+        overflow_rows = []
+        seen_buckets: set[tuple[int, str]] = set()
+        for idx, row in enumerate(merged):
+            su_int = int(round(row.start_unix))
+            ex_str = row.exercise.value
+            bucket = (su_int, ex_str)
+            payload_blob = _encode_shadow_set_payload(row)
+            sess_val = _normalized_identity_token(row.session_id)
+            sid_val = _normalized_identity_token(row.set_id)
+            rev_val = row.revision if row.revision is not None else 0
+            prov_val = _normalized_identity_token(row.provenance) or row.source
+            if bucket not in seen_buckets:
+                seen_buckets.add(bucket)
+                primary_rows.append((source, su_int, ex_str, payload_blob, sess_val, sid_val, rev_val, prov_val))
+            else:
+                ident_key = _shadow_gym_identity_key(sess_val, sid_val) if sid_val else f"anon:{idx}"
+                overflow_rows.append((source, su_int, ex_str, ident_key, payload_blob, sess_val, sid_val, rev_val, prov_val))
+
+        if primary_rows:
+            conn.executemany(
+                "INSERT INTO shadow_gym_set "
+                "(source, start_unix, exercise, payload, session_id, set_id, revision, provenance) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                primary_rows,
+            )
+        if overflow_rows:
+            conn.executemany(
+                "INSERT INTO shadow_gym_set_overflow "
+                "(source, start_unix, exercise, identity_key, payload, session_id, set_id, revision, provenance) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                overflow_rows,
+            )
 
 
 def query_shadow_gym_sets(
@@ -2177,24 +2406,48 @@ def query_shadow_gym_sets(
     limit: int = 128,
     before_start_unix: int | None = None,
     before_exercise: ExerciseKind | None = None,
+    before_session_id: str | None = None,
+    before_set_id: str | None = None,
 ) -> list[ExerciseSetSegment]:
-    """Query persisted shadow gym sets ascending by (start_unix, exercise) with composite keyset pagination."""
+    """Query persisted shadow gym sets ascending by (start_unix, exercise, session_id, set_id) with keyset pagination."""
     if not source:
         return []
     ensure_shadow_gym_set_table(conn)
     page_limit = max(1, min(limit, 256))
     if before_start_unix is not None and before_exercise is not None:
-        rows = conn.execute(
-            "SELECT payload FROM shadow_gym_set "
-            "WHERE source = ? AND (start_unix < ? OR (start_unix = ? AND exercise < ?)) "
-            "ORDER BY start_unix DESC, exercise DESC LIMIT ?",
-            (source, int(before_start_unix), int(before_start_unix), before_exercise.value, page_limit),
-        ).fetchall()
+        su_cur = int(before_start_unix)
+        ex_cur = before_exercise.value
+        if before_session_id is not None or before_set_id is not None:
+            sess_cur = _normalized_identity_token(before_session_id)
+            sid_cur = _normalized_identity_token(before_set_id)
+            rows = conn.execute(
+                "SELECT payload FROM ("
+                "  SELECT start_unix, exercise, session_id, set_id, payload FROM shadow_gym_set WHERE source = ? "
+                "  UNION ALL "
+                "  SELECT start_unix, exercise, session_id, set_id, payload FROM shadow_gym_set_overflow WHERE source = ?"
+                ") WHERE (start_unix < ? OR (start_unix = ? AND (exercise < ? OR (exercise = ? AND (session_id < ? OR (session_id = ? AND set_id < ?)))))) "
+                "ORDER BY start_unix DESC, exercise DESC, session_id DESC, set_id DESC LIMIT ?",
+                (source, source, su_cur, su_cur, ex_cur, ex_cur, sess_cur, sess_cur, sid_cur, page_limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT payload FROM ("
+                "  SELECT start_unix, exercise, session_id, set_id, payload FROM shadow_gym_set WHERE source = ? "
+                "  UNION ALL "
+                "  SELECT start_unix, exercise, session_id, set_id, payload FROM shadow_gym_set_overflow WHERE source = ?"
+                ") WHERE (start_unix < ? OR (start_unix = ? AND exercise < ?)) "
+                "ORDER BY start_unix DESC, exercise DESC, session_id DESC, set_id DESC LIMIT ?",
+                (source, source, su_cur, su_cur, ex_cur, page_limit),
+            ).fetchall()
     else:
         upper = (int(before_start_unix) - 1) if before_start_unix is not None else (2**63 - 1)
         rows = conn.execute(
-            "SELECT payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? ORDER BY start_unix DESC, exercise DESC LIMIT ?",
-            (source, upper, page_limit),
+            "SELECT payload FROM ("
+            "  SELECT start_unix, exercise, session_id, set_id, payload FROM shadow_gym_set WHERE source = ? AND start_unix <= ? "
+            "  UNION ALL "
+            "  SELECT start_unix, exercise, session_id, set_id, payload FROM shadow_gym_set_overflow WHERE source = ? AND start_unix <= ?"
+            ") ORDER BY start_unix DESC, exercise DESC, session_id DESC, set_id DESC LIMIT ?",
+            (source, upper, source, upper, page_limit),
         ).fetchall()
     out = [_decode_shadow_set_payload(r[0]) for r in rows]
     out.reverse()

@@ -1541,6 +1541,372 @@ class TestContinuousAndGymIntelligence(unittest.TestCase):
         self.assertEqual(sessions[0].sport, SportKind.STRENGTH_TRAINING)
         self.assertGreaterEqual(sessions[0].shadow_gym_ood_rejected_windows, 15)
 
+    def test_gym_set_identity_relabel_stale_conflicting_interrupted_and_migration(self) -> None:
+        import math
+        import os
+        import sqlite3
+        import tempfile
+        from dataclasses import replace
+        from whoop.gym_exercise_intelligence import (
+            ExerciseSetSegment,
+            RepEvent,
+            analyze_gym_session,
+            ensure_shadow_gym_set_table,
+            merge_shadow_gym_sets,
+            persist_shadow_gym_sets,
+            query_shadow_gym_sets,
+        )
+
+        base_t = 1798100000.0
+        reps_6 = tuple(
+            RepEvent(base_t + i * 2.0, base_t + i * 2.0 + 0.5, base_t + i * 2.0 + 1.0, base_t + i * 2.0 + 1.5, 0.3)
+            for i in range(6)
+        )
+        orig = ExerciseSetSegment(
+            base_t,
+            base_t + 12.0,
+            ExerciseKind.BENCH_PRESS,
+            6,
+            0.65,
+            "r21_primary_100hz",
+            observed_single_wrist_reps=6,
+            rep_events=reps_6,
+            set_id="set-01",
+            session_id="sess-01",
+            revision=1,
+            provenance="r21_primary_100hz",
+        )
+        relabeled = replace(
+            orig,
+            exercise=ExerciseKind.SHOULDER_PRESS,
+            rep_count=5,
+            confidence=0.93,
+            observed_single_wrist_reps=5,
+            rep_events=reps_6[:-1],
+            revision=2,
+        )
+
+        # 1. Known-to-known relabel replaces rather than duplicating (5 reps, not 6+5=11) + idempotent replay
+        for auth in (False, True):
+            conn = sqlite3.connect(":memory:")
+            try:
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [orig])
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [relabeled], authoritative=auth)
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [relabeled], authoritative=auth)
+                rows = query_shadow_gym_sets(conn, "synthetic_device_A")
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].exercise, ExerciseKind.SHOULDER_PRESS)
+                self.assertEqual(rows[0].rep_count, 5)
+                self.assertEqual(len(rows[0].rep_events), 5)
+                self.assertEqual(rows[0].revision, 2)
+                self.assertEqual(rows[0].set_id, "set-01")
+                self.assertEqual(rows[0].session_id, "sess-01")
+
+                # 2. Stale revision (rev=1) and conflicting same-revision (rev=2, squat) rejected even if authoritative=True
+                stale = replace(orig, revision=1)
+                conflicting = replace(relabeled, exercise=ExerciseKind.SQUAT, rep_count=4, rep_events=reps_6[:4], revision=2)
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [stale, conflicting], authoritative=True)
+                after_reject = query_shadow_gym_sets(conn, "synthetic_device_A")
+                self.assertEqual(len(after_reject), 1)
+                self.assertEqual(after_reject[0].exercise, ExerciseKind.SHOULDER_PRESS)
+                self.assertEqual(after_reject[0].rep_count, 5)
+
+                # 3. Low-provenance r22 cannot clobber r21 even with higher revision when authoritative=False
+                low_prov = replace(relabeled, exercise=ExerciseKind.SQUAT, rep_count=7, source="r22_tag6_fallback", provenance="r22_tag6_fallback", revision=3)
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [low_prov], authoritative=False)
+                self.assertEqual(query_shadow_gym_sets(conn, "synthetic_device_A")[0].exercise, ExerciseKind.SHOULDER_PRESS)
+
+                # 4. Higher-provenance user_correction upgrades rev=2, blocks subsequent r21 rev=3, and allows rev=3 user relabel
+                user_v2 = replace(relabeled, exercise=ExerciseKind.CHEST_PRESS, rep_count=5, provenance="user_correction", revision=2)
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [user_v2])
+                r21_v3 = replace(relabeled, exercise=ExerciseKind.BENCH_PRESS, rep_count=6, provenance="r21_primary_100hz", revision=3)
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [r21_v3], authoritative=False)
+                cur_row = query_shadow_gym_sets(conn, "synthetic_device_A")[0]
+                self.assertEqual(cur_row.exercise, ExerciseKind.CHEST_PRESS)
+                self.assertEqual(cur_row.provenance, "user_correction")
+
+                user_v3_shifted = replace(
+                    user_v2,
+                    start_unix=base_t + 120.0,
+                    end_unix=base_t + 130.0,
+                    exercise=ExerciseKind.BENCH_PRESS,
+                    rep_count=4,
+                    rep_events=reps_6[:4],
+                    revision=3,
+                )
+                persist_shadow_gym_sets(conn, "synthetic_device_A", [user_v3_shifted], authoritative=True)
+                shifted_rows = query_shadow_gym_sets(conn, "synthetic_device_A")
+                self.assertEqual(len(shifted_rows), 1)
+                self.assertEqual(shifted_rows[0].exercise, ExerciseKind.BENCH_PRESS)
+                self.assertEqual(shifted_rows[0].rep_count, 4)
+                self.assertEqual(shifted_rows[0].start_unix, base_t + 120.0)
+            finally:
+                conn.close()
+
+        # 5. Adjacent sets, distinct sessions (never dedup by overlap alone), and device isolation
+        adj_a = orig
+        adj_b = replace(
+            orig,
+            start_unix=base_t + 12.0,
+            end_unix=base_t + 24.0,
+            exercise=ExerciseKind.BENCH_PRESS,
+            set_id="set-02",
+        )
+        overlap_distinct_id = replace(orig, set_id="set-03", start_unix=base_t + 1.0, end_unix=base_t + 11.0)
+        distinct_sess = replace(orig, session_id="sess-02", start_unix=base_t + 50.0, end_unix=base_t + 62.0)
+        merged_adj = merge_shadow_gym_sets([adj_a], [adj_b, overlap_distinct_id, distinct_sess])
+        self.assertEqual(len(merged_adj), 4)
+
+        conn_iso = sqlite3.connect(":memory:")
+        try:
+            persist_shadow_gym_sets(conn_iso, "synthetic_device_A", [adj_a, adj_b])
+            persist_shadow_gym_sets(conn_iso, "synthetic_device_B", [relabeled])
+            self.assertEqual(len(query_shadow_gym_sets(conn_iso, "synthetic_device_A")), 2)
+            dev_b = query_shadow_gym_sets(conn_iso, "synthetic_device_B")
+            self.assertEqual(len(dev_b), 1)
+            self.assertEqual(dev_b[0].exercise, ExerciseKind.SHOULDER_PRESS)
+        finally:
+            conn_iso.close()
+
+        # 6. Interrupted persistence rolls back atomically leaving prior committed sets intact
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "interrupted.sqlite")
+            conn = sqlite3.connect(db_path)
+            try:
+                persist_shadow_gym_sets(conn, "dev_int", [orig])
+                conn.execute(
+                    "CREATE TEMP TRIGGER abort_relabel_write BEFORE INSERT ON shadow_gym_set "
+                    "WHEN NEW.exercise = 'shoulder_press' "
+                    "BEGIN SELECT RAISE(ABORT, 'simulated interrupt'); END;"
+                )
+                with self.assertRaises(sqlite3.DatabaseError):
+                    persist_shadow_gym_sets(conn, "dev_int", [relabeled], authoritative=True)
+                conn.execute("DROP TRIGGER temp.abort_relabel_write")
+                preserved = query_shadow_gym_sets(conn, "dev_int")
+                self.assertEqual(len(preserved), 1)
+                self.assertEqual(preserved[0].exercise, ExerciseKind.BENCH_PRESS)
+                self.assertEqual(preserved[0].rep_count, 6)
+            finally:
+                conn.close()
+
+            # 7. Backward-compatible migration from 4-column v2 schema with legacy ambiguous & identified payloads
+            v2_path = os.path.join(tmpdir, "legacy_v2.sqlite")
+            raw = sqlite3.connect(v2_path)
+            try:
+                raw.execute(
+                    "CREATE TABLE shadow_gym_set ("
+                    "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL, "
+                    "PRIMARY KEY(source, start_unix, exercise)) WITHOUT ROWID"
+                )
+                raw.execute(
+                    "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+                    ("mig-dev", 1000, "bench_press", b'{"startUnix":1000,"endUnix":1015,"exercise":"bench_press","repCount":6,"confidence":0.91,"source":"r21_primary_100hz"}'),
+                )
+                raw.execute(
+                    "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+                    ("mig-dev", 1000, "squat", b'{"startUnix":1000,"endUnix":1015,"exercise":"squat","repCount":5,"confidence":0.89,"source":"r21_primary_100hz"}'),
+                )
+                raw.execute(
+                    "INSERT INTO shadow_gym_set (source, start_unix, exercise, payload) VALUES (?, ?, ?, ?)",
+                    ("mig-dev", 2000, "bench_press", b'{"startUnix":2000,"endUnix":2012,"exercise":"bench_press","repCount":6,"confidence":0.70,"source":"r21_primary_100hz","setID":"set-2000","sessionID":"sess-mig","revision":1,"provenance":"r21_primary_100hz"}'),
+                )
+                raw.commit()
+            finally:
+                raw.close()
+
+            reopened = sqlite3.connect(v2_path)
+            try:
+                ensure_shadow_gym_set_table(reopened)
+                ensure_shadow_gym_set_table(reopened)
+                loaded = query_shadow_gym_sets(reopened, "mig-dev")
+                self.assertEqual(len(loaded), 3)
+                mig_relabel = ExerciseSetSegment(
+                    2000.0, 2012.0, ExerciseKind.SHOULDER_PRESS, 5, 0.94, "r21_primary_100hz",
+                    set_id="set-2000", session_id="sess-mig", revision=2, provenance="r21_primary_100hz",
+                )
+                persist_shadow_gym_sets(reopened, "mig-dev", [mig_relabel], authoritative=True)
+                after_mig = query_shadow_gym_sets(reopened, "mig-dev")
+                self.assertEqual(len(after_mig), 3)
+                self.assertEqual([(r.start_unix, r.exercise, r.rep_count) for r in after_mig], [
+                    (1000.0, ExerciseKind.BENCH_PRESS, 6),
+                    (1000.0, ExerciseKind.SQUAT, 5),
+                    (2000.0, ExerciseKind.SHOULDER_PRESS, 5),
+                ])
+            finally:
+                reopened.close()
+
+            # 7b. Distinct set identities sharing the exact same legacy SQLite key (source, start_unix, exercise)
+            # must all survive without clobbering, support 4-tuple cursor pagination, late-arriving boundary changes,
+            # stale boundary rejection, and atomic overflow rollback.
+            shared_path = os.path.join(tmpdir, "shared_legacy_key.sqlite")
+            conn_shared = sqlite3.connect(shared_path)
+            try:
+                shared_a = ExerciseSetSegment(
+                    1000.1, 1012.0, ExerciseKind.BENCH_PRESS, 6, 0.90, "r21_primary_100hz",
+                    set_id="set-shared-a", session_id="sess-01", revision=1, provenance="r21_primary_100hz",
+                )
+                shared_b = ExerciseSetSegment(
+                    1000.4, 1014.0, ExerciseKind.BENCH_PRESS, 5, 0.91, "r21_primary_100hz",
+                    set_id="set-shared-b", session_id="sess-01", revision=1, provenance="r21_primary_100hz",
+                )
+                shared_other_sess = ExerciseSetSegment(
+                    1000.0, 1011.0, ExerciseKind.BENCH_PRESS, 7, 0.92, "r21_primary_100hz",
+                    set_id="set-shared-a", session_id="sess-02", revision=1, provenance="r21_primary_100hz",
+                )
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_a, shared_b])
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_other_sess])
+                loaded_shared = query_shadow_gym_sets(conn_shared, "dev-shared")
+                self.assertEqual(len(loaded_shared), 3)
+                self.assertEqual(
+                    {(r.session_id, r.set_id, r.rep_count) for r in loaded_shared},
+                    {("sess-01", "set-shared-a", 6), ("sess-01", "set-shared-b", 5), ("sess-02", "set-shared-a", 7)},
+                )
+
+                # 4-tuple keyset pagination across shared legacy key returns every item with limit=1
+                paged_ids: list[tuple[str | None, str | None]] = []
+                cu: int | None = None
+                cex: ExerciseKind | None = None
+                csess: str | None = None
+                csid: str | None = None
+                while True:
+                    pg = query_shadow_gym_sets(
+                        conn_shared, "dev-shared", limit=1,
+                        before_start_unix=cu, before_exercise=cex,
+                        before_session_id=csess, before_set_id=csid,
+                    )
+                    if not pg:
+                        break
+                    paged_ids.append((pg[0].session_id, pg[0].set_id))
+                    cu = int(round(pg[0].start_unix))
+                    cex = pg[0].exercise
+                    csess = pg[0].session_id
+                    csid = pg[0].set_id
+                self.assertEqual(
+                    paged_ids,
+                    [("sess-02", "set-shared-a"), ("sess-01", "set-shared-b"), ("sess-01", "set-shared-a")],
+                )
+
+                # Late-arriving boundary change + relabel moves shared_a to 1120s (outside 60s window) without dropping shared_b
+                moved_a = replace(
+                    shared_a, start_unix=1120.0, end_unix=1130.0,
+                    exercise=ExerciseKind.SHOULDER_PRESS, rep_count=4, revision=2,
+                )
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [moved_a], authoritative=True)
+                # Stale rev=1 at old boundary 1000.1 must be rejected and must not resurrect or overwrite rev=2
+                persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_a], authoritative=True)
+                after_move = query_shadow_gym_sets(conn_shared, "dev-shared")
+                self.assertEqual(
+                    {(r.session_id, r.set_id, r.exercise, r.start_unix, r.rep_count, r.revision) for r in after_move},
+                    {
+                        ("sess-01", "set-shared-b", ExerciseKind.BENCH_PRESS, 1000.4, 5, 1),
+                        ("sess-02", "set-shared-a", ExerciseKind.BENCH_PRESS, 1000.0, 7, 1),
+                        ("sess-01", "set-shared-a", ExerciseKind.SHOULDER_PRESS, 1120.0, 4, 2),
+                    },
+                )
+
+                # Rollback on overflow write failure preserves all prior rows atomically
+                conn_shared.execute(
+                    "CREATE TEMP TRIGGER abort_overflow BEFORE INSERT ON shadow_gym_set_overflow "
+                    "BEGIN SELECT RAISE(ABORT, 'simulated overflow interrupt'); END;"
+                )
+                shared_c = replace(shared_b, set_id="set-shared-c", rep_count=8)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    persist_shadow_gym_sets(conn_shared, "dev-shared", [shared_c])
+                conn_shared.execute("DROP TRIGGER temp.abort_overflow")
+                self.assertEqual(len(query_shadow_gym_sets(conn_shared, "dev-shared")), 3)
+            finally:
+                conn_shared.close()
+
+        # 8. Identical-input Python/Swift parity waveform emits deterministic set_id, session_id, revision, provenance
+        n = int(6 * 1.5 * 100)
+        wave = [0.5 * math.sin(2.0 * math.pi * i / (1.5 * 100.0)) for i in range(n)]
+        ax = wave + [0.0] * 1100 + wave
+        ay = [0.0] * len(ax)
+        az = [1.0] * len(ax)
+        parity_report = analyze_gym_session(ax, ay, az, sample_rate_hz=100.0, start_unix=base_t, strict_periodic_gate=True)
+        self.assertEqual(
+            [(s.set_id, s.session_id, s.revision, s.provenance, s.exercise, s.rep_count, len(s.rep_events)) for s in parity_report.sets],
+            [
+                ("set-1798100001440-1798100008430", "gym-1798100000000", 1, "r21_primary_100hz", ExerciseKind.DUMBBELL_ROW, 5, 5),
+                ("set-1798100019890-1798100028430", "gym-1798100000000", 1, "r21_primary_100hz", ExerciseKind.DUMBBELL_ROW, 6, 6),
+            ],
+        )
+        self.assertEqual(parity_report.total_reps, 11)
+        self.assertEqual(len(parity_report.rests), 1)
+
+    def test_gym_rejected_candidate_does_not_mutate_previous_set_ownership(self) -> None:
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        import whoop.gym_exercise_intelligence as gei
+        from whoop.gym_exercise_intelligence import RepEvent
+
+        b, sp = ExerciseKind.BENCH_PRESS, ExerciseKind.SHOULDER_PRESS
+        seed = [1, 2, 3, 12, 13, 14, 15, 16, 17]
+        labels = [(b, 0.9)] * 3 + [(sp, 0.9)] * 3 + [(b, 0.9), (b, 0.9), (sp, 0.9)]
+        cc_global = [[0.3, 1.1, 1.9, 2.7, 3.5], [11.0, 12.0, 13.2, 14.4], [14.6, 16.0, 17.0]]
+        origins = [0.0, 9.5, 12.5]
+
+        def make_cc(times: list[float], base: float):
+            rel = [t - base for t in times]
+            return rel, 0, [RepEvent(max(0.0, t - 0.5), max(0.0, t - 0.2), t, t + 0.1, 0.3) for t in rel]
+
+        good = (5, {"is_periodic_set": True, "acf": 0.8, "ibi_cv": 0.05, "dyn_rms": 0.2, "ang_rom_deg": 30.0})
+        bad = (0, {"is_periodic_set": False, "acf": 0.1, "ibi_cv": 1.0, "dyn_rms": 0.01, "ang_rom_deg": 0.0})
+
+        def run_case(reject_index: int | None):
+            gate = [good] * 6
+            if reject_index is not None:
+                gate[2 * reject_index + 1] = bad
+            with ExitStack() as stack:
+                specs = {
+                    "_count_reps_detailed": {"return_value": (seed, 0)},
+                    "classify_exercise_window": {"side_effect": labels},
+                    "classify_shadow_70d": {"return_value": (b, 0.9)},
+                    "classify_canonical_shadow_56d": {"return_value": (b, 0.9)},
+                    "classify_hierarchical_shadow_65d": {"return_value": (ExerciseFamily.PRESS, b, 0.9)},
+                    "assess_r21_window_quality_v2": {"return_value": (True, None, None)},
+                    "count_reps_physics_v2": {"side_effect": gate},
+                    "load_default_titan_v2_bundle": {"return_value": None},
+                    "_detect_rep_events_internal": {"side_effect": [make_cc(x, y) for x, y in zip(cc_global, origins)]},
+                }
+                mocks = {k: stack.enter_context(patch.object(gei, k, **v)) for k, v in specs.items()}
+                summary = gei.analyze_gym_session([0.0] * 2200, [0.0] * 2200, [1.0] * 2200, sample_rate_hz=100, strict_periodic_gate=True)
+                self.assertEqual(mocks["count_reps_physics_v2"].call_count, 6)
+                return [
+                    (s.start_unix, s.end_unix, s.exercise, s.rep_count, len(s.rep_events), [e.return_s for e in s.rep_events])
+                    for s in summary.sets
+                ]
+
+        self.assertEqual(
+            run_case(None),
+            [
+                (0.0, 3.0, b, 5, 5, [0.3, 1.1, 1.9, 2.7, 3.5]),
+                (11.0, 14.0, b, 3, 3, [11.0, 12.0, 13.2]),
+                (14.0, 17.0, sp, 3, 3, [14.6, 16.0, 17.0]),
+            ],
+        )
+        self.assertEqual(
+            run_case(0),
+            [
+                (11.0, 14.0, b, 3, 3, [11.0, 12.0, 13.2]),
+                (14.0, 17.0, sp, 3, 3, [14.6, 16.0, 17.0]),
+            ],
+        )
+        self.assertEqual(
+            run_case(1),
+            [
+                (0.0, 3.0, b, 5, 5, [0.3, 1.1, 1.9, 2.7, 3.5]),
+                (14.0, 17.0, sp, 3, 3, [14.6, 16.0, 17.0]),
+            ],
+        )
+        self.assertEqual(
+            run_case(2),
+            [
+                (0.0, 3.0, b, 5, 5, [0.3, 1.1, 1.9, 2.7, 3.5]),
+                (11.0, 14.0, b, 4, 4, [11.0, 12.0, 13.2, 14.4]),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -544,7 +544,82 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var recoveryIncomplete: Bool = false
     @Published private(set) var lastRecoveryAudit: HistoricalArchiveWriter.RecoveryAuditReport?
     @Published private(set) var assessmentIdentity = AssessmentIdentity(deviceID: nil, archiveRevision: 0)
-    private var archiveRevisionCounter = 0
+    private var archiveRevisionCounter = 0 {
+        didSet { syncShadowFenceSnapshot() }
+    }
+    private var shadowCommitEpoch: Int? = nil
+    private let shadowCommitQueue = DispatchQueue(label: "strap.shadow.commit", qos: .utility)
+    private let shadowFenceLock = NSLock()
+    private struct ShadowFenceSnapshot: Equatable {
+        var epoch: Int = 0
+        var hydrationGeneration: Int = 0
+        var deviceID: String? = nil
+        var archiveRevision: Int = 0
+        var canonicalSleepGeneration: Int = 0
+        var lifecycleID: String? = nil
+    }
+    private var shadowFenceSnapshot = ShadowFenceSnapshot()
+    var deepReportBeforePersistHookForTesting: ((Int) -> Void)?
+    var shadowCommitBeforePersistHookForTesting: ((Int) -> Void)?
+    var shadowCommitBeforeAuthorizationHookForTesting: ((Int) -> Void)?
+    /// Called on main only once this report publishes or definitively rejects.
+    var deepReportCompletionHookForTesting: ((Int, Bool) -> Void)?
+    var shadowArchiveRevisionForTesting: Int { archiveRevisionCounter }
+    var shadowReportOwnsLaneForTesting: Bool { deepReportRunning && deepReportCancellation != nil }
+
+    private func syncShadowFenceSnapshot() {
+        let next = ShadowFenceSnapshot(
+            epoch: shadowCommitEpoch ?? 0,
+            hydrationGeneration: revisionHydrationGeneration,
+            deviceID: activeRevisionDeviceID,
+            archiveRevision: archiveRevisionCounter,
+            canonicalSleepGeneration: canonicalSleepGeneration,
+            lifecycleID: summary?.latestSleepSession?.lifecycleID
+        )
+        shadowFenceLock.lock()
+        shadowFenceSnapshot = next
+        shadowFenceLock.unlock()
+    }
+
+    private func matchesShadowCommitFence(
+        cancellation: HistoryAnalysisCancellation,
+        testing: Bool,
+        epochAtStart: Int,
+        generationAtStart: Int,
+        expectedDeviceID: String,
+        archiveRevAtStart: Int,
+        canonicalSleepGenAtStart: Int,
+        expectedSessionID: String?
+    ) -> Bool {
+        guard !cancellation.isCancelled, (testing || allowsHistoryResearch) else { return false }
+        return (shadowCommitEpoch ?? 0) == epochAtStart
+            && revisionHydrationGeneration == generationAtStart
+            && activeRevisionDeviceID == expectedDeviceID
+            && archiveRevisionCounter == archiveRevAtStart
+            && canonicalSleepGeneration == canonicalSleepGenAtStart
+            && summary?.latestSleepSession?.lifecycleID == expectedSessionID
+    }
+
+    private func matchesLockedShadowFence(
+        cancellation: HistoryAnalysisCancellation,
+        epochAtStart: Int,
+        generationAtStart: Int,
+        expectedDeviceID: String,
+        archiveRevAtStart: Int,
+        canonicalSleepGenAtStart: Int,
+        expectedSessionID: String?
+    ) -> Bool {
+        guard !cancellation.isCancelled else { return false }
+        shadowFenceLock.lock()
+        let snap = shadowFenceSnapshot
+        shadowFenceLock.unlock()
+        return snap.epoch == epochAtStart
+            && snap.hydrationGeneration == generationAtStart
+            && snap.deviceID == expectedDeviceID
+            && snap.archiveRevision == archiveRevAtStart
+            && snap.canonicalSleepGeneration == canonicalSleepGenAtStart
+            && snap.lifecycleID == expectedSessionID
+    }
     private var oxygenWindowEvidenceSessionID: String?
     private var oxygenWindowEvidenceArchiveRevision: Int?
 
@@ -586,7 +661,9 @@ final class BandLink: NSObject, ObservableObject {
     private var revisionPersistenceFailed: Bool {
         pendingRevisionEntries.contains { $0.persistenceFailed }
     }
-    private var revisionHydrationGeneration = 0
+    private var revisionHydrationGeneration = 0 {
+        didSet { syncShadowFenceSnapshot() }
+    }
     private var revisionHydrationInFlight = false
     private var revisionHydrationCancellation: HistoryAnalysisCancellation?
     private var revisionHydrationPending = false
@@ -1092,7 +1169,9 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var liveSamples: [LiveSample] = []
     @Published private(set) var sessionStartedUnix: Int?
     @Published private(set) var lastLiveSession: LiveSessionSummary?
-    @Published private(set) var summary: CaptureSummary?
+    @Published private(set) var summary: CaptureSummary? {
+        didSet { syncShadowFenceSnapshot() }
+    }
     @Published private(set) var lastSleepAnalysis: SleepAnalysis?
     @Published private(set) var estimatedSleepPerformance: Double?
     @Published private(set) var immediateRecoveryDay: DayMetrics?
@@ -1105,7 +1184,9 @@ final class BandLink: NSObject, ObservableObject {
     private var upgradeReconciliationPending = false
     private var upgradeWithholdsStaleScores = false
     private var upgradeSettlementToken = 0
-    private var canonicalSleepGeneration = 0
+    private var canonicalSleepGeneration = 0 {
+        didSet { syncShadowFenceSnapshot() }
+    }
     private var retainedHistoryRevision = 0
     private var validatedCurrentNightGeneration: Int?
     /// Exact sleep and retained-history revisions observed at the latest
@@ -10071,6 +10152,11 @@ final class BandLink: NSObject, ObservableObject {
         let capturedBurstEpoch = opticalBurstLedger.currentEpoch
         let capturedDeviceID = deviceID
         let workoutDatabaseURL = archiveWriter.databaseURL
+        if shadowCommitEpoch == nil {
+            shadowCommitEpoch = (try? HistoryDatabase(url: workoutDatabaseURL).allocateShadowCommitEpoch()) ?? 1
+            syncShadowFenceSnapshot()
+        }
+        let epochAtStart = shadowCommitEpoch ?? 1
         let horizonSeconds = Int64(PhysiologicalFeatureProvider.maxRetainedSeconds)
         let sleepEndUnix = (summary?.sleepSessions ?? []).map { $0.endUnix }.max() ?? 0
         let activityEndUnix = (summary?.activities ?? []).map { $0.endUnix }.max() ?? 0
@@ -10258,6 +10344,11 @@ final class BandLink: NSObject, ObservableObject {
         let framesCopy = deepFrames
         let imuSummariesCopy = retainedIMUSummariesDeviceID == expectedDeviceID ? retainedIMUSummaries : []
         let workoutDatabaseURL = archiveWriter.databaseURL
+        if shadowCommitEpoch == nil {
+            shadowCommitEpoch = (try? HistoryDatabase(url: workoutDatabaseURL).allocateShadowCommitEpoch()) ?? 1
+            syncShadowFenceSnapshot()
+        }
+        let epochAtStart = shadowCommitEpoch ?? 1
 
         analysisQueue.async(qos: .utility) { [weak self] in
             var delivered = false
@@ -10265,10 +10356,17 @@ final class BandLink: NSObject, ObservableObject {
                 if !delivered {
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
+                        // A cancelled older run cannot release the lane owned
+                        // by a newer calculation or clear its cancellation token.
+                        guard self.deepReportCancellation === cancellation else {
+                            self.deepReportCompletionHookForTesting?(archiveRevAtStart, false)
+                            return
+                        }
                         self.deepReportRunning = false
                         self.deepReportCancellation = nil
                         self.clearRetainedDeepBuffersIfIdle()
                         self.updateHistoryResearchAvailability()
+                        self.deepReportCompletionHookForTesting?(archiveRevAtStart, false)
                     }
                 }
             }
@@ -10337,56 +10435,146 @@ final class BandLink: NSObject, ObservableObject {
                 minArchiveRevision: archiveRevAtStart,
                 deepFrames: framesCopy
             )
-            var allPersistedContinuous: [ContinuousActivityIntelligence.ContinuousSession] = continuousReport?.continuousSessions ?? []
-            var allPersistedGymSets: [GymExerciseIntelligence.ExerciseSetSegment] = continuousReport?.gymSummary?.sets ?? []
-            if let db = try? HistoryDatabase(url: workoutDatabaseURL) {
-                if let continuousReport, !continuousReport.continuousSessions.isEmpty {
-                    try? db.persistContinuousWorkouts(source: expectedDeviceID, sessions: continuousReport.continuousSessions)
-                }
-                allPersistedContinuous = (try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.continuousSessions ?? [])
-                if let sets = continuousReport?.gymSummary?.sets, !sets.isEmpty {
-                    try? db.persistShadowGymSets(source: expectedDeviceID, sets: sets)
-                }
-                allPersistedGymSets = (try? db.queryShadowGymSets(source: expectedDeviceID, limit: 128)) ?? (continuousReport?.gymSummary?.sets ?? [])
-            }
             _ = calendar
-
             delivered = true
-            DispatchQueue.main.async { [weak self] in
+            let proceedToCommit: () -> Void = { [weak self] in
                 guard let self else { return }
-                self.deepReportRunning = false
-                self.deepReportCancellation = nil
-                defer { self.updateHistoryResearchAvailability() }
-                guard !cancellation.isCancelled, (testing || self.allowsHistoryResearch),
-                      self.revisionHydrationGeneration == generationAtStart,
-                      self.activeRevisionDeviceID == expectedDeviceID,
-                      self.archiveRevisionCounter == archiveRevAtStart,
-                      self.canonicalSleepGeneration == canonicalSleepGenAtStart,
-                      self.summary?.latestSleepSession?.lifecycleID == expectedSessionID else {
-                    return
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard self.deepReportCancellation === cancellation else {
+                        self.deepReportCompletionHookForTesting?(archiveRevAtStart, false)
+                        return
+                    }
+                    self.deepReportRunning = false
+                    self.deepReportCancellation = nil
+                    defer { self.updateHistoryResearchAvailability() }
+                    guard self.matchesShadowCommitFence(
+                        cancellation: cancellation,
+                        testing: testing,
+                        epochAtStart: epochAtStart,
+                        generationAtStart: generationAtStart,
+                        expectedDeviceID: expectedDeviceID,
+                        archiveRevAtStart: archiveRevAtStart,
+                        canonicalSleepGenAtStart: canonicalSleepGenAtStart,
+                        expectedSessionID: expectedSessionID
+                    ) else {
+                        self.clearRetainedDeepBuffersIfIdle()
+                        self.deepReportCompletionHookForTesting?(archiveRevAtStart, false)
+                        return
+                    }
+                    self.syncShadowFenceSnapshot()
+                    self.featureProviderSnapshot = provider
+                    if let imuReport { self.nativeIMUClassifierReport = imuReport }
+                    if let fusion { self.opticalRRFusion = fusion }
+                    if let comparison { self.opticalRRComparison = comparison }
+                    if let oxygen {
+                        self.oxygenWindowEvidence = oxygen
+                        self.oxygenWindowEvidenceSessionID = expectedSessionID
+                        self.oxygenWindowEvidenceArchiveRevision = archiveRevAtStart
+                    }
+                    self.multimodalSleepReport = sleepShadow
+                    self.respiratoryEvidenceSummary = respSummary
+                    self.oxygenPipelineAssessment = oxyAssessment
+                    self.activityMotionReport = activityReport
+                    self.continuousActivityReport = continuousReport
+                    self.clearRetainedDeepBuffersIfIdle()
+
+                    self.shadowCommitQueue.async { [weak self] in
+                        guard let self else { return }
+                        func rejectReport() {
+                            DispatchQueue.main.async { [weak self] in
+                                self?.deepReportCompletionHookForTesting?(archiveRevAtStart, false)
+                            }
+                        }
+                        self.shadowCommitBeforePersistHookForTesting?(archiveRevAtStart)
+                        guard self.matchesLockedShadowFence(
+                            cancellation: cancellation,
+                            epochAtStart: epochAtStart,
+                            generationAtStart: generationAtStart,
+                            expectedDeviceID: expectedDeviceID,
+                            archiveRevAtStart: archiveRevAtStart,
+                            canonicalSleepGenAtStart: canonicalSleepGenAtStart,
+                            expectedSessionID: expectedSessionID
+                        ) else {
+                            rejectReport()
+                            return
+                        }
+                        let fence = HistoryDatabase.ShadowWriteFence(
+                            epoch: epochAtStart,
+                            archiveRevision: archiveRevAtStart,
+                            generation: generationAtStart
+                        )
+                        guard let db = try? HistoryDatabase(url: workoutDatabaseURL) else {
+                            rejectReport()
+                            return
+                        }
+                        let cSessions = continuousReport?.continuousSessions ?? []
+                        let gSets = continuousReport?.gymSummary?.sets ?? []
+                        if !cSessions.isEmpty || !gSets.isEmpty {
+                            guard (try? db.persistDeepShadowOutputs(
+                                source: expectedDeviceID, continuousSessions: cSessions, gymSets: gSets, fence: fence,
+                                stillCurrent: {
+                                    // Short in-memory check at SQLite commit
+                                    // authorization, never hold the lock over fsync.
+                                    self.matchesLockedShadowFence(
+                                        cancellation: cancellation,
+                                        epochAtStart: epochAtStart,
+                                        generationAtStart: generationAtStart,
+                                        expectedDeviceID: expectedDeviceID,
+                                        archiveRevAtStart: archiveRevAtStart,
+                                        canonicalSleepGenAtStart: canonicalSleepGenAtStart,
+                                        expectedSessionID: expectedSessionID
+                                    )
+                                },
+                                beforeCommitAuthorizationForTesting: {
+                                    self.shadowCommitBeforeAuthorizationHookForTesting?(archiveRevAtStart)
+                                }
+                            )) == true else {
+                                rejectReport()
+                                return
+                            }
+                        }
+                        // Persisted UI collections must come from a successful
+                        // durable read, not from uncommitted calculated arrays.
+                        guard let allPersistedContinuous = try? db.queryContinuousWorkouts(source: expectedDeviceID, limit: 128),
+                              let allPersistedGymSets = try? db.queryShadowGymSets(source: expectedDeviceID, limit: 128) else {
+                            rejectReport()
+                            return
+                        }
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self else { return }
+                            guard self.matchesShadowCommitFence(
+                                cancellation: cancellation,
+                                testing: testing,
+                                epochAtStart: epochAtStart,
+                                generationAtStart: generationAtStart,
+                                expectedDeviceID: expectedDeviceID,
+                                archiveRevAtStart: archiveRevAtStart,
+                                canonicalSleepGenAtStart: canonicalSleepGenAtStart,
+                                expectedSessionID: expectedSessionID
+                            ) else {
+                                self.deepReportCompletionHookForTesting?(archiveRevAtStart, false)
+                                return
+                            }
+                            if !allPersistedContinuous.isEmpty {
+                                self.persistedContinuousWorkouts = allPersistedContinuous
+                                self.hasMoreContinuousWorkouts = allPersistedContinuous.count >= 128
+                            }
+                            if !allPersistedGymSets.isEmpty {
+                                self.persistedShadowGymSets = allPersistedGymSets
+                            }
+                            self.deepReportCompletionHookForTesting?(archiveRevAtStart, true)
+                        }
+                    }
                 }
-                self.featureProviderSnapshot = provider
-                if let imuReport { self.nativeIMUClassifierReport = imuReport }
-                if let fusion { self.opticalRRFusion = fusion }
-                if let comparison { self.opticalRRComparison = comparison }
-                if let oxygen {
-                    self.oxygenWindowEvidence = oxygen
-                    self.oxygenWindowEvidenceSessionID = expectedSessionID
-                    self.oxygenWindowEvidenceArchiveRevision = archiveRevAtStart
+            }
+            if let hook = self?.deepReportBeforePersistHookForTesting {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    hook(archiveRevAtStart)
+                    proceedToCommit()
                 }
-                self.multimodalSleepReport = sleepShadow
-                self.respiratoryEvidenceSummary = respSummary
-                self.oxygenPipelineAssessment = oxyAssessment
-                self.activityMotionReport = activityReport
-                self.continuousActivityReport = continuousReport
-                if !allPersistedContinuous.isEmpty {
-                    self.persistedContinuousWorkouts = allPersistedContinuous
-                    self.hasMoreContinuousWorkouts = allPersistedContinuous.count >= 128
-                }
-                if !allPersistedGymSets.isEmpty {
-                    self.persistedShadowGymSets = allPersistedGymSets
-                }
-                self.clearRetainedDeepBuffersIfIdle()
+            } else {
+                proceedToCommit()
             }
         }
     }
@@ -10463,6 +10651,20 @@ final class BandLink: NSObject, ObservableObject {
             activitiesOverride: activities.isEmpty ? nil : activities,
             testing: true
         )
+    }
+
+    func advanceArchiveRevisionAndInvalidateDeepReportForTesting() {
+        deepReportCancellation?.cancel()
+        deepReportCancellation = nil
+        deepReportRunning = false
+        archiveRevisionCounter += 1
+        revisionHydrationGeneration += 1
+        syncAssessmentIdentity()
+    }
+
+    func drainShadowCommitQueueForTesting() {
+        analysisQueue.sync {}
+        shadowCommitQueue.sync {}
     }
 
     func setHistorySamplesForTesting(_ samples: [V18Sample], sleepSessions: [SleepSession] = []) {
