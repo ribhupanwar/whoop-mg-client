@@ -326,7 +326,7 @@ struct LiveMeasurementShadowWindow: Equatable {
                     stats.staleBufferedRejected += 1
                     return .rejectedStaleBuffered
                 }
-                guard prov.clockVerified, let mUnix = prov.measurementUnix, mUnix.isFinite else {
+                guard prov.clockSynchronized, let mUnix = prov.measurementUnix, mUnix.isFinite else {
                     stats.invalidClockRejected += 1
                     return .rejectedInvalidOrUnsyncedClock
                 }
