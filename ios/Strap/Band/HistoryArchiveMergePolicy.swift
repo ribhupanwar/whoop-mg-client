@@ -38,7 +38,8 @@ enum HistoryArchiveMergePolicy {
         !extendedHydrationWithheld || requestedSeconds <= steadyWindowSeconds
     }
 
-    static func route(foregroundActive: Bool, drainActive: Bool) -> HistoryArchiveMergeRoute {
-        (foregroundActive && !drainActive) ? .persistAndHydrate : .persistOnly
+    static func route(foregroundActive: Bool, drainActive: Bool,
+                      canonicalWorkerActive: Bool = false) -> HistoryArchiveMergeRoute {
+        (foregroundActive && !drainActive && !canonicalWorkerActive) ? .persistAndHydrate : .persistOnly
     }
 }

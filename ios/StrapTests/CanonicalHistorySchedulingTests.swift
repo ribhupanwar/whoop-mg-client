@@ -1,0 +1,151 @@
+import Foundation
+import XCTest
+#if canImport(Strap)
+@testable import Strap
+#endif
+
+final class CanonicalHistorySchedulingTests: XCTestCase {
+    private let peer = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+    private func identity(peer: UUID? = nil, connection: UInt64 = 5,
+                          generation: Int = 8, clock: Int = 2) -> ForegroundHistoryIntent.ReceiptIdentity {
+        .init(peer: peer ?? self.peer, connectionGeneration: connection,
+              historyGeneration: generation, clockRevision: clock)
+    }
+    private func receipt(at completed: TimeInterval = 100) -> ForegroundHistoryIntent.CleanReceipt {
+        .init(identity: identity(), completedUptime: completed)
+    }
+
+    func testActualWorkerOwnerCannotBeReplacedOrReleasedByAnotherRequest() {
+        var lease = CanonicalHistoryWorkerLease()
+        XCTAssertFalse(lease.isActive)
+        XCTAssertTrue(lease.acquire(request: 23))
+        XCTAssertFalse(lease.acquire(request: 24))
+        XCTAssertFalse(lease.release(request: 24))
+        XCTAssertEqual(lease.owner, 23)
+        // A UI edit or generation supersession does not release physical ownership.
+        XCTAssertTrue(lease.release(request: 23))
+        XCTAssertFalse(lease.release(request: 23))
+        XCTAssertTrue(lease.acquire(request: 24))
+        XCTAssertFalse(lease.release(request: 23))
+        XCTAssertEqual(lease.owner, 24)
+        XCTAssertTrue(lease.release(request: 24))
+        XCTAssertFalse(lease.isActive)
+    }
+
+    func testActualSerialFenceWaitsForWorkerAndEarlierResultCallback() {
+        let worker = DispatchQueue(label: "synthetic.worker")
+        let callback = DispatchQueue(label: "synthetic.result")
+        let workerEntered = DispatchSemaphore(value: 0)
+        let resultEntered = DispatchSemaphore(value: 0)
+        let workerMayReturn = DispatchSemaphore(value: 0)
+        let resultMayReturn = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0)
+        defer { workerMayReturn.signal(); resultMayReturn.signal() }
+        worker.async {
+            callback.async {
+                resultEntered.signal()
+                _ = resultMayReturn.wait(timeout: .now() + 5)
+            }
+            CanonicalHistoryWorkerLease.enqueueReleaseFence(on: worker, callbackQueue: callback) {
+                released.signal()
+            }
+            workerEntered.signal()
+            _ = workerMayReturn.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(workerEntered.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(resultEntered.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(released.wait(timeout: .now() + 0.03), .timedOut)
+        workerMayReturn.signal()
+        XCTAssertEqual(released.wait(timeout: .now() + 0.03), .timedOut)
+        resultMayReturn.signal()
+        XCTAssertEqual(released.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(released.wait(timeout: .now() + 0.03), .timedOut)
+    }
+
+    func testForegroundIntentUsesFixedReceiptDeadlineAcrossBounces() {
+        var intent = ForegroundHistoryIntent()
+        let initial = Date(timeIntervalSince1970: 1_790_000_000)
+        XCTAssertTrue(intent.activate(at: initial))
+        let bound = 100 + HistorySyncPolicy.foregroundSeconds
+        for now in [100.0, 125.0, 170.0, bound - 0.01] {
+            intent.sceneBecameInactive()
+            XCTAssertTrue(intent.activate(at: initial.addingTimeInterval(now)))
+            XCTAssertEqual(intent.pendingAt, initial)
+            XCTAssertEqual(intent.deferralDeadline(nowUptime: now, receipt: receipt(),
+                currentIdentity: identity(), clean: true, canonicalWorkPending: true), bound)
+        }
+        XCTAssertNil(intent.deferralDeadline(nowUptime: bound, receipt: receipt(),
+            currentIdentity: identity(), clean: true, canonicalWorkPending: true))
+        // Actual normal beginDrain consumes exactly once, not the hold decision.
+        XCTAssertEqual(intent.beginDrain(), initial)
+        XCTAssertNil(intent.beginDrain())
+    }
+
+    func testUnknownOrDifferentAuthenticatedReceiptAndUnsafeWorkNeverHold() {
+        var intent = ForegroundHistoryIntent()
+        XCTAssertTrue(intent.activate(at: Date()))
+        for mismatch in [nil, identity(peer: UUID()), identity(connection: 6),
+                         identity(generation: 9), identity(clock: 3)] {
+            XCTAssertNil(intent.deferralDeadline(nowUptime: 110, receipt: receipt(),
+                currentIdentity: mismatch, clean: true, canonicalWorkPending: true))
+        }
+        XCTAssertNil(intent.deferralDeadline(nowUptime: 110, receipt: nil,
+            currentIdentity: identity(), clean: true, canonicalWorkPending: true))
+        XCTAssertNil(intent.deferralDeadline(nowUptime: 110, receipt: receipt(),
+            currentIdentity: identity(), clean: false, canonicalWorkPending: true))
+        XCTAssertNil(intent.deferralDeadline(nowUptime: 110, receipt: receipt(),
+            currentIdentity: identity(), clean: true, canonicalWorkPending: false))
+        for invalid in [99.0, .nan, .infinity, -.infinity] {
+            XCTAssertNil(intent.deferralDeadline(nowUptime: invalid, receipt: receipt(),
+                currentIdentity: identity(), clean: true, canonicalWorkPending: true))
+        }
+        for invalidReceipt in [-1.0, .nan, .infinity] {
+            XCTAssertNil(intent.deferralDeadline(nowUptime: 110, receipt: receipt(at: invalidReceipt),
+                currentIdentity: identity(), clean: true, canonicalWorkPending: true))
+        }
+        intent.deactivate()
+        XCTAssertNil(intent.pendingAt)
+        XCTAssertNil(intent.deferralDeadline(nowUptime: 110, receipt: receipt(),
+            currentIdentity: identity(), clean: true, canonicalWorkPending: true))
+    }
+
+    func testActualArchiveRoutingNeverBlocksDurabilityForWorkerOwnership() {
+        for foreground in [false, true] {
+            for drain in [false, true] {
+                for worker in [false, true] {
+                    let expected: HistoryArchiveMergeRoute = foreground && !drain && !worker
+                        ? .persistAndHydrate : .persistOnly
+                    XCTAssertEqual(HistoryArchiveMergePolicy.route(foregroundActive: foreground,
+                        drainActive: drain, canonicalWorkerActive: worker), expected)
+                }
+            }
+        }
+    }
+
+    func testExistingRevisionGuardRejectsSameTailLateInsertAndBoundsRetries() {
+        // Synthetic acquisition seconds: late durable arrival is older than
+        // the immutable worker snapshot's last acquisition time.
+        var retained = [100, 102, 103]
+        let captured = retained
+        let oldRevision = 1
+        retained.insert(101, at: 1)
+        let currentRevision = 2
+        XCTAssertEqual(captured, [100, 102, 103])
+        XCTAssertEqual(retained.last, captured.last)
+        var attempts = SleepPublicationGuard.initialFullRecalcRetryAttempts(isInternalRetry: false, currentAttempts: 50)
+        XCTAssertEqual(attempts, 0)
+        for _ in 0..<SleepPublicationGuard.maxFullRecalcRetries {
+            XCTAssertEqual(SleepPublicationGuard.fullResultDecision(
+                sleepGenerationChanged: oldRevision != currentRevision,
+                tailStale: false, retainedAdvanced: false, retryAttempts: attempts), .retryFromFreshSnapshot)
+            attempts += 1
+            attempts = SleepPublicationGuard.initialFullRecalcRetryAttempts(isInternalRetry: true, currentAttempts: attempts)
+        }
+        XCTAssertEqual(SleepPublicationGuard.fullResultDecision(sleepGenerationChanged: true,
+            tailStale: false, retainedAdvanced: false, retryAttempts: attempts), .deferToNextTrigger)
+        let fresh = retained
+        XCTAssertEqual(fresh, [100, 101, 102, 103])
+        XCTAssertEqual(SleepPublicationGuard.fullResultDecision(sleepGenerationChanged: false,
+            tailStale: false, retainedAdvanced: false, retryAttempts: attempts), .publish)
+    }
+}

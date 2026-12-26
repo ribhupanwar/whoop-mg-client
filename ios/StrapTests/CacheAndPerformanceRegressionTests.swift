@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 #if canImport(UIKit)
 import UIKit
@@ -248,6 +249,115 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
             var container = encoder.singleValueContainer()
             try container.encode(value)
         }
+    }
+
+    func testCheckpointReceiptsReportActualL1L2MissAndNoTicket() throws {
+        let url = directory.appendingPathComponent("receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let ticket = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "A"))
+        let changed = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "B"))
+        XCTAssertNotEqual(ticket.fingerprint, changed.fingerprint)
+        XCTAssertEqual(cache.loadReportingOutcome([Int].self, ticket: nil).outcome, .noTicket)
+        XCTAssertEqual(cache.save([1, 2], ticket: nil), .noTicket)
+        XCTAssertEqual(cache.loadReportingOutcome([Int].self, ticket: ticket).outcome, .miss)
+        XCTAssertEqual(cache.save([1, 2], ticket: ticket), .persisted)
+        let cached = cache.loadReportingOutcome([Int].self, ticket: ticket)
+        XCTAssertEqual(cached.value, [1, 2])
+        XCTAssertEqual(cached.outcome, .l1)
+        let reopened = try HistoryAnalysisCache(url: url)
+        let saved = reopened.loadReportingOutcome([Int].self, ticket: ticket)
+        XCTAssertEqual(saved.value, [1, 2])
+        XCTAssertEqual(saved.outcome, .l2)
+        XCTAssertEqual(reopened.loadReportingOutcome([Int].self, ticket: changed).outcome, .miss)
+        XCTAssertEqual(cache.telemetrySnapshot().noTicketReads, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().noTicketWrites, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 0)
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 1)
+    }
+
+    func testCheckpointFailedSQLiteWriteDoesNotClaimDurability() throws {
+        let url = directory.appendingPathComponent("failed-receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let ticket = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "A"))
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let db = try XCTUnwrap(connection)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER reject_checkpoint BEFORE INSERT ON analysis_checkpoint
+            BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(cache.save([3, 4], ticket: ticket), .failed)
+        XCTAssertNotNil(cache.lastError)
+        let computedOnly = cache.loadReportingOutcome([Int].self, ticket: ticket)
+        // The existing reconstructible in-process value remains usable, not durable.
+        XCTAssertEqual(computedOnly.value, [3, 4])
+        XCTAssertEqual(computedOnly.outcome, .l1)
+        let reopened = try HistoryAnalysisCache(url: url)
+        XCTAssertEqual(reopened.loadReportingOutcome([Int].self, ticket: ticket).outcome, .miss)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 1)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER reject_checkpoint", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(cache.save([3, 4], ticket: ticket), .persisted)
+        let retried = try HistoryAnalysisCache(url: url).loadReportingOutcome([Int].self, ticket: ticket)
+        XCTAssertEqual(retried.value, [3, 4])
+        XCTAssertEqual(retried.outcome, .l2)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 1)
+    }
+
+    func testCheckpointDecodeMissDoesNotCountAsL1Hit() throws {
+        let url = directory.appendingPathComponent("decode-receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let ticket = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "A"))
+        XCTAssertEqual(cache.save("wrong type", ticket: ticket), .persisted)
+        let invalid = cache.loadReportingOutcome(Int.self, ticket: ticket)
+        XCTAssertNil(invalid.value)
+        XCTAssertEqual(invalid.outcome, .miss)
+        XCTAssertEqual(cache.telemetrySnapshot().l1Hits, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().misses, 1)
+        XCTAssertEqual(cache.loadReportingOutcome(String.self, ticket: ticket).outcome, .l1)
+    }
+
+    func testDailyCheckpointDiagnosticsSeparateComputedFromDurableResults() throws {
+        let url = directory.appendingPathComponent("daily-receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let rows = (0..<120).map { cacheSample(1_800_000_000 + $0) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        func run(_ cache: HistoryAnalysisCache?) -> ([DayMetrics], [String]) {
+            var stages: [String] = []
+            let days = DailyAnalysis.metrics(from: rows, sex: .unspecified, maxHR: 190,
+                                             calendar: calendar, analyzedSleepSessions: [],
+                                             analysisCache: cache,
+                                             diagnostic: { _, stage, _ in stages.append(stage) })
+            return (days, stages)
+        }
+        let uncached = run(nil)
+        XCTAssertFalse(uncached.0.isEmpty)
+        XCTAssertTrue(uncached.1.contains("checkpoint computed dayWrite=unavailable incrementalWrite=not_requested"))
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let db = try XCTUnwrap(connection)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER reject_checkpoint BEFORE INSERT ON analysis_checkpoint
+            BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END
+            """, nil, nil, nil), SQLITE_OK)
+        let failed = run(cache)
+        XCTAssertEqual(failed.0, uncached.0)
+        XCTAssertTrue(failed.1.contains("checkpoint computed dayWrite=failed incrementalWrite=failed"))
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 2)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER reject_checkpoint", nil, nil, nil), SQLITE_OK)
+        let retry = run(try HistoryAnalysisCache(url: url))
+        XCTAssertEqual(retry.0, uncached.0)
+        XCTAssertTrue(retry.1.contains("checkpoint computed dayWrite=persisted incrementalWrite=persisted"))
+        let durable = run(try HistoryAnalysisCache(url: url))
+        XCTAssertEqual(durable.0, uncached.0)
+        XCTAssertTrue(durable.1.contains("cache hit dayRead=l2 incrementalRead=l2 incrementalWrite=not_requested"))
     }
 
     func testHistoryCheckpointEncodesOnceAndDiskHitReusesOriginalBytes() throws {

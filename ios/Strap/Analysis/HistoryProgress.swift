@@ -3,6 +3,34 @@ import Foundation
 /// One foreground request per activation. Only an actual drain consumes it:
 /// connecting, waiting for clock preflight or saving another pass leaves it queued.
 struct ForegroundHistoryIntent {
+    /// Exact volatile identity of a clean, current-link completion. This never
+    /// inherits the persisted last-history timestamp across another peer or link.
+    struct ReceiptIdentity: Equatable {
+        let peer: UUID
+        let connectionGeneration: UInt64
+        let historyGeneration: Int
+        let clockRevision: Int
+    }
+
+    struct CleanReceipt: Equatable {
+        let identity: ReceiptIdentity
+        let completedUptime: TimeInterval
+    }
+
+    /// The receipt fixes the deadline; repeated activations cannot extend it.
+    /// Callers must independently establish current authentication, clean
+    /// durability and no urgent, recovery or known-backlog obligation.
+    func deferralDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                          currentIdentity: ReceiptIdentity?, clean: Bool,
+                          canonicalWorkPending: Bool) -> TimeInterval? {
+        guard isActive, pendingAt != nil, clean, canonicalWorkPending,
+              let receipt, let currentIdentity, receipt.identity == currentIdentity,
+              receipt.completedUptime.isFinite, receipt.completedUptime >= 0,
+              nowUptime.isFinite, nowUptime >= receipt.completedUptime else { return nil }
+        let deadline = receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+        return deadline.isFinite && nowUptime < deadline ? deadline : nil
+    }
+
     private(set) var isActive = false
     private var sceneIsActive = false
     private(set) var pendingAt: Date?
@@ -29,6 +57,40 @@ struct ForegroundHistoryIntent {
     mutating func beginDrain() -> Date? {
         defer { pendingAt = nil }
         return pendingAt
+    }
+}
+
+/// Memory ownership, not a presentation flag. A cancelled/superseded
+/// worker owns its captured rows until both its body and any earlier enqueued
+/// result callback have returned. The main queue exclusively owns the token.
+struct CanonicalHistoryWorkerLease {
+    private(set) var owner: Int?
+    var isActive: Bool { owner != nil }
+
+    @discardableResult
+    mutating func acquire(request: Int) -> Bool {
+        guard owner == nil else { return false }
+        owner = request
+        return true
+    }
+
+    @discardableResult
+    mutating func release(request: Int) -> Bool {
+        guard owner == request else { return false }
+        owner = nil
+        return true
+    }
+
+    /// Called in the worker's defer on its serial queue, AFTER enqueueing a
+    /// submitted result on the serial callback queue. The fence cannot execute
+    /// until the worker closure returns; FIFO callback ordering also puts
+    /// release behind the result callback, including every rejected result.
+    static func enqueueReleaseFence(on workerQueue: DispatchQueue,
+                                    callbackQueue: DispatchQueue = .main,
+                                    completion: @escaping () -> Void) {
+        workerQueue.async {
+            callbackQueue.async { completion() }
+        }
     }
 }
 
@@ -77,6 +139,21 @@ struct HistoryProgress: Equatable {
         case retainedSessions = "Reconciling retained sleep sessions"
         case dailyIndex = "Preparing daily metric ranges"
         case firstDay = "Checking the first day's metrics"
+        case historicalSleepRepair = "Checking older sleep sessions"
+        case canonicalStrainReconciliation = "Reconciling daily strain"
+        case dailyMetricsMerge = "Reconciling daily metrics"
+        case stressCalibration = "Checking stress calibration"
+        case awakeStressShare = "Summarizing awake stress"
+        case outsideWorkoutStressShare = "Summarizing stress outside workouts"
+        case stressSeries = "Preparing stress history"
+        case retainedLiveRR = "Checking retained heart rhythm evidence"
+        case stressV2 = "Analyzing stress history"
+        case stressV3Reference = "Checking stress research reference"
+        case stressV3 = "Analyzing stress research evidence"
+        case incrementalSummary = "Preparing metric checkpoints"
+        case latestSleepReport = "Preparing latest sleep report"
+        case restDiagnostics = "Checking resting signal quality"
+        case dailySleepReports = "Preparing daily sleep reports"
 
         var isPostNight: Bool {
             switch self {
@@ -160,7 +237,7 @@ struct HistoryProgress: Equatable {
     }
     func detail(now: Date) -> String {
         let age = max(0, Int(now.timeIntervalSince(lastStepAt)))
-        if stage == .preparing {
+        if stage == .preparing || (stage == .finishing && preparation != nil) {
             let action = preparation?.rawValue ?? "Waiting for local analysis to start"
             return age >= 120 ? "\(action). Last progress \(age)s ago." : action
         }

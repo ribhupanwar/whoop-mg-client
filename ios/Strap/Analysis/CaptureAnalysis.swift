@@ -623,9 +623,14 @@ enum DailyAnalysis {
             // Both values have the same dependency context and raw rows.
             // Reuse the fingerprint, not the value or its storage namespace.
             let incrementalTicket = analysisCache?.pairedTicket(from: ticket, key: HistoryAnalysisCache.incrementalDailyKey(key))
-            if let saved = analysisCache?.load(DayMetrics.self, ticket: ticket) {
-                if let incrementalTicket,
-                   let reusedCheckpoint = analysisCache?.load(HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket) {
+            let dayLookup = analysisCache?.loadReportingOutcome(DayMetrics.self, ticket: ticket)
+                ?? (value: nil, outcome: .unavailable)
+            if let saved = dayLookup.value {
+                let incrementalLookup = analysisCache?.loadReportingOutcome(
+                    HistoryAnalysisCache.DailyIncrementalCheckpoint.self, ticket: incrementalTicket
+                ) ?? (value: nil, outcome: .unavailable)
+                var incrementalWrite = HistoryAnalysisCache.WriteOutcome.notRequested
+                if let reusedCheckpoint = incrementalLookup.value {
                     checkpointObserver?(reusedCheckpoint, true)
                 } else if incrementalTicket != nil || checkpointObserver != nil {
                     let daySamples = dayRanges.flatMap { ordered[$0] }
@@ -643,17 +648,15 @@ enum DailyAnalysis {
                         key: key, daySamples: daySamples, sleepRows: sleepRows,
                         relatedSessions: related, enmoSummary: enmo
                     )
-                    if let incrementalTicket {
-                        analysisCache?.save(checkpoint, ticket: incrementalTicket)
-                    }
+                    incrementalWrite = analysisCache?.save(checkpoint, ticket: incrementalTicket) ?? .unavailable
                     checkpointObserver?(checkpoint, false)
                 }
-                mark("cache hit")
+                mark("cache hit dayRead=\(dayLookup.outcome.rawValue) incrementalRead=\(incrementalLookup.outcome.rawValue) incrementalWrite=\(incrementalWrite.rawValue)")
                 result.append(saved)
                 progress?(result.count, byDay.count, true)
                 continue
             }
-            mark("cache miss; starting nightly biometrics")
+            mark("cache miss dayRead=\(dayLookup.outcome.rawValue); starting nightly biometrics")
             let daySamples = dayRanges.flatMap { ordered[$0] }
             let daySleep = scoredSessions.filter {
                 JournalStore.dayKey(
@@ -768,20 +771,19 @@ enum DailyAnalysis {
             )
             mark("daily metrics; saving checkpoint")
             if let day = result.last {
-                analysisCache?.save(day, ticket: ticket)
+                let dayWrite = analysisCache?.save(day, ticket: ticket) ?? .unavailable
+                var incrementalWrite = HistoryAnalysisCache.WriteOutcome.notRequested
                 if incrementalTicket != nil || checkpointObserver != nil {
                     let enmo = daySamples.isEmpty ? (0, nil, nil) : checkpointEnmoSummary(in: ordered, from: first, through: last)
                     let checkpoint = Self.buildIncrementalCheckpoint(
                         key: key, daySamples: daySamples, sleepRows: primaryRows,
                         relatedSessions: related, enmoSummary: enmo
                     )
-                    if let incrementalTicket {
-                        analysisCache?.save(checkpoint, ticket: incrementalTicket)
-                    }
+                    incrementalWrite = analysisCache?.save(checkpoint, ticket: incrementalTicket) ?? .unavailable
                     checkpointObserver?(checkpoint, false)
                 }
+                mark("checkpoint computed dayWrite=\(dayWrite.rawValue) incrementalWrite=\(incrementalWrite.rawValue)")
             }
-            mark("checkpoint complete")
             progress?(result.count, byDay.count, false)
         }
         return result.sorted { $0.dateKey < $1.dateKey }

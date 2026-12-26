@@ -2,6 +2,20 @@ import XCTest
 @testable import Strap
 
 final class HistoryProgressTests: XCTestCase {
+    func testPostDayPhaseKeepsFinalizationStageAndHonestDetail() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let progress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                                       startedAt: start, lastStepAt: start, preparation: .stressV2)
+        XCTAssertEqual(progress.title, "Finalizing your metrics")
+        XCTAssertNil(progress.fraction)
+        XCTAssertEqual(progress.detail(now: start), "Analyzing stress history")
+        XCTAssertEqual(progress.detail(now: start.addingTimeInterval(121)),
+                       "Analyzing stress history. Last progress 121s ago.")
+        let generic = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                                      startedAt: start, lastStepAt: start)
+        XCTAssertEqual(generic.detail(now: start), "Your results update here automatically.")
+    }
+
     func testForegroundIntentSurvivesStartupUntilTheDrainActuallyBegins() {
         var intent = ForegroundHistoryIntent()
         let launch = Date(timeIntervalSince1970: 1000)

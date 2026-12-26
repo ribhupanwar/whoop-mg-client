@@ -676,9 +676,13 @@ enum Hrv {
         }
 
         let eligible = samples
-            .filter {
-                $0.wearing && (35...220).contains($0.heartRate)
-                    && $0.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
+            .filter { sample in
+                let inPeriod = periods.map { p in
+                    p.isEmpty || p.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+                } ?? true
+                return inPeriod
+                    && sample.wearing && (35...220).contains(sample.heartRate)
+                    && sample.dynamicAccelG.map { $0.isFinite && (0...quietAccelG).contains($0) } == true
             }
             .sorted { $0.unix < $1.unix }
         let runs = contiguousRuns(eligible).filter { $0.count >= minWindowS }

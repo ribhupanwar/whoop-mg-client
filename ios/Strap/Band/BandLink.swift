@@ -431,7 +431,7 @@ final class BandLink: NSObject, ObservableObject {
         HistoryResearchAdmission.allowsOptional(
             foregroundOrForegroundOnly: historyForegroundActive || !backgroundSyncEnabled,
             drainActive: drainStartedAt != nil, pressureActive: memoryPressureRelief != nil,
-            canonicalActive: isAnalyzingHistory, morningActive: morningPassRunning,
+            canonicalActive: isAnalyzingHistory || canonicalWorkerLease.isActive, morningActive: morningPassRunning,
             recoveryActive: historyRecoveryRunning || canonicalProjectionProbeInFlight, savingActive: isSavingHistory)
     }
 
@@ -1220,10 +1220,19 @@ final class BandLink: NSObject, ObservableObject {
         captureDirectory: capturesDirectoryURL
     )
     private var analysisCancellation: HistoryAnalysisCancellation?
+    private var canonicalWorkerLease = CanonicalHistoryWorkerLease()
+    // Only a result rejection's existing bounded internal retry uses this
+    // single handoff. Keep its retry budget until actual worker release.
+    private var canonicalRetryAfterWorkerExit: (request: Int, action: () -> Void)?
+    private var cleanForegroundReceipt: ForegroundHistoryIntent.CleanReceipt?
+    // Distinct from memory ownership: a low-priority foreground replay may
+    // allow the already-accepted current canonical snapshot to persist first.
+    private var canonicalSnapshotRequest: Int?
     private var recoveryCancellation: HistoryAnalysisCancellation?
     private var foregroundHistoryIntent = ForegroundHistoryIntent()
     private var historyForegroundActive: Bool { foregroundHistoryIntent.isActive }
     private var foregroundMaintenanceWork: DispatchWorkItem?
+    private var foregroundMaintenanceGeneration: UInt64 = 0
     private var foregroundDrainActivationAt: Date?
     private var foregroundProtocolReadyAt: Date?
     @Published private(set) var lastPublishedHistorySyncAt: Date?
@@ -2129,7 +2138,7 @@ final class BandLink: NSObject, ObservableObject {
         // During an active historical drain, checkpoints only persist rows.
         // A full 72-hour JSON hydration is unnecessary until the drain ends.
         if persistOnly || withholdsExtendedHydration || HistoryArchiveMergePolicy.route(foregroundActive: historyForegroundActive,
-                                           drainActive: drainStartedAt != nil) == .persistOnly {
+            drainActive: drainStartedAt != nil, canonicalWorkerActive: canonicalWorkerLease.isActive) == .persistOnly {
             // Commit decoded records without hydrating the 72-hour analysis
             // window while backgrounded or while a drain is running.
             historyNeedsHydration = true
@@ -3024,13 +3033,12 @@ final class BandLink: NSObject, ObservableObject {
         let now = Date()
         guard foregroundHistoryIntent.activate(at: now) else { return }
         hydratePersistedStressMinutesIfNeeded(force: persistedStressMinutes.isEmpty, now: now)
-        foregroundMaintenanceWork?.cancel()
-        foregroundMaintenanceWork = nil
+        cancelForegroundHistoryMaintenance()
         if !isConnected { autoConnectIfNeeded() }
         _ = sensorLeaseRegistry.setForeground(true)
         // Let the existing authenticated link enter preflight before lower
         // priority startup commands or archive work are queued.
-        resumePendingForegroundHistory()
+        let foregroundHeld = resumePendingForegroundHistory()
         if (preferredBandID != nil || isConnected), foregroundLeaseToken == nil {
             foregroundLeaseToken = acquireSensorLease(.foregroundDashboard, reason: "foreground_active")
         } else {
@@ -3042,35 +3050,89 @@ final class BandLink: NSObject, ObservableObject {
             metricsRefreshPending = true
             return
         }
+        // The existing maintenance item is also the bounded wake-up for this
+        // exact clean completion. Do not replace it with a force-morning pass.
+        if foregroundHeld { return }
         // With a saved band, give BLE the first opportunity to enter preflight.
         // Cached metrics are already installed. Local work must still run if the
         // band is unavailable, so bound this deferral independently of BLE.
-        let work = DispatchWorkItem { [weak self] in self?.runForegroundHistoryMaintenance() }
-        foregroundMaintenanceWork = work
         let delay = preferredBandID.flatMap(UUID.init(uuidString:)) == nil ? 0.0 : 5.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        scheduleForegroundHistoryMaintenance(after: delay)
     }
 
     func historySceneDidBecomeInactive() {
         foregroundHistoryIntent.sceneBecameInactive()
     }
 
-    private func resumePendingForegroundHistory() {
+    private func cancelForegroundHistoryMaintenance() {
+        foregroundMaintenanceGeneration &+= 1
+        foregroundMaintenanceWork?.cancel()
+        foregroundMaintenanceWork = nil
+    }
+
+    private func scheduleForegroundHistoryMaintenance(after delay: TimeInterval) {
+        cancelForegroundHistoryMaintenance()
+        let generation = foregroundMaintenanceGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.foregroundMaintenanceGeneration == generation else { return }
+            self.runForegroundHistoryMaintenance()
+        }
+        foregroundMaintenanceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: work)
+    }
+
+    private var currentForegroundReceiptIdentity: ForegroundHistoryIntent.ReceiptIdentity? {
+        guard let scope = authenticatedContactScope else { return nil }
+        return .init(peer: scope.peer, connectionGeneration: scope.generation,
+                     historyGeneration: historySyncGeneration, clockRevision: scope.clockRevision)
+    }
+
+    private func foregroundDeferralDeadline(nowUptime: TimeInterval) -> TimeInterval? {
+        let currentWorker = canonicalWorkerLease.owner == metricsRequest && analysisCancellation?.isCancelled == false
+        let currentSnapshotPending = canonicalSnapshotRequest == metricsRequest
+        // Only an already-clean recent authenticated transfer can wait.
+        // Positive backlog (even conservatively retained), required persistence,
+        // repair and explicit sync all retain their normal priority.
+        let clean = upgradeReconciliationPending && upgradeWithholdsStaleScores
+            && !hasIncompleteHistory && !hasUnsavedArchiveRecords
+            && !historyPersistenceStalled && !revisionPersistenceFailed && pendingRevisionEntries.isEmpty
+            && !historyRecoveryPending && !historyRecoveryRunning && !historyNeedsHydration
+            && !isSavingHistory && drainStartedAt == nil && urgentFollowUpReason == nil
+            && (conditionPagesBehind ?? 0) <= 0 && firmwareBLELease == nil
+            && historyAbortReason == nil && historyRestartWork == nil && historyRepairCooldownUntil == nil
+            && !historySequenceRetryParked && !clockPreflightPendingHistoryStart
+            && clockPreflightCompletedGeneration == connectionGeneration
+            && memoryPressureRelief == nil && !morningPassRunning && !morningPassPending
+        return foregroundHistoryIntent.deferralDeadline(
+            nowUptime: nowUptime, receipt: cleanForegroundReceipt,
+            currentIdentity: currentForegroundReceiptIdentity, clean: clean,
+            canonicalWorkPending: currentWorker || currentSnapshotPending)
+    }
+
+    @discardableResult
+    private func resumePendingForegroundHistory() -> Bool {
         guard foregroundHistoryIntent.pendingAt != nil, status.isReady,
               !explicitlyDisconnected, !pickerMode, pendingPairID == nil,
               hrBondConfirmed, let peripheral, peripheral.state == .connected,
-              peripheral.identifier.uuidString == preferredBandID, commandCharacteristic != nil else { return }
-        if isAnalyzingHistory {
-            metricsRefreshPending = true
-            BLEDiagnosticLog.shared.log("foreground drain deferred: canonical analysis in progress")
-            return
+              peripheral.identifier.uuidString == preferredBandID, commandCharacteristic != nil else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let deadline = foregroundDeferralDeadline(nowUptime: now) {
+            scheduleForegroundHistoryMaintenance(after: deadline - now)
+            BLEDiagnosticLog.shared.log("foreground drain deferred: recent clean canonical work remainingMs=\(Int((deadline - now) * 1000))")
+            return true
         }
         startDraining()
+        return false
     }
 
     private func runForegroundHistoryMaintenance() {
         foregroundMaintenanceWork = nil
         guard historyForegroundActive, drainStartedAt == nil else { return }
+        // Recheck all prerequisites at the fixed receipt deadline, or after an
+        // earlier terminal callback. While held, the redundant automatic
+        // morning pass must not cancel the canonical worker it is protecting.
+        if foregroundHistoryIntent.pendingAt != nil, resumePendingForegroundHistory() { return }
+        guard drainStartedAt == nil else { return }
         let cached = latestSleepSession
         let today = JournalStore.dayKey(for: Date())
         let cachedToday = cached.map {
@@ -3263,6 +3325,44 @@ final class BandLink: NSObject, ObservableObject {
     var sleepPlanningImports: [String: WhoopImportedDay] = [:]
     var isDetectedActivityDeleted: (ActivitySession) -> Bool = { _ in false }
 
+    private func deferCanonicalRetryUntilWorkerExit(request: Int, action: @escaping () -> Void) {
+        guard metricsRequest == request else { return }
+        if canonicalWorkerLease.owner == request {
+            canonicalRetryAfterWorkerExit = (request, action)
+        } else {
+            action()
+        }
+    }
+
+    /// Exactly once after the actual serial analysis closure and its earlier
+    /// result callback return. Do not equate cancellation/UI dismissal with
+    /// release of the captured sensor window.
+    private func canonicalWorkerDidExit(request: Int, submitted: Bool, cancelled: Bool) {
+        guard canonicalWorkerLease.release(request: request) else { return }
+        let retry = canonicalRetryAfterWorkerExit
+        canonicalRetryAfterWorkerExit = nil
+        analysisCancellation = nil
+        if !submitted, metricsRequest == request {
+            isAnalyzingHistory = false
+            historyProgress = nil
+            metricsRefreshPending = true
+        }
+        defer { updateHistoryResearchAvailability() }
+        // This flag is archive work, not an analysis request: never leave
+        // unsaved raw data waiting for a second metrics computation.
+        if historyForegroundActive, hasUnsavedArchiveRecords, !isSavingHistory, drainStartedAt == nil {
+            resumeHistoryProcessing()
+        }
+        resumePendingForegroundHistory()
+        if let retry, retry.request == request, metricsRequest == request {
+            retry.action()
+        } else if metricsRefreshPending && (submitted || cancelled) {
+            recalculateRetainedMetrics()
+        }
+        // Unexpected non-submission remains visibly pending; do not create
+        // an endless immediate retry loop without an external trigger.
+    }
+
     func recalculateRetainedMetrics() {
         guard historyForegroundActive else {
             metricsRefreshPending = true
@@ -3274,6 +3374,10 @@ final class BandLink: NSObject, ObservableObject {
             if morningPassRunning { canonicalDeferredForMorning = true }
             return
         }
+        guard !canonicalWorkerLease.isActive, !isAnalyzingHistory else {
+            metricsRefreshPending = true
+            return
+        }
         if historyRecoveryRunning {
             metricsRefreshPending = true
             return
@@ -3281,10 +3385,6 @@ final class BandLink: NSObject, ObservableObject {
         if historyRecoveryPending, drainStartedAt == nil, !isAnalyzingHistory,
            consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
             recoverSavedCaptures()
-            return
-        }
-        guard !isAnalyzingHistory else {
-            metricsRefreshPending = true
             return
         }
         if historyNeedsHydration {
@@ -3334,6 +3434,10 @@ final class BandLink: NSObject, ObservableObject {
         )
         nextFullRecalcIsInternalRetry = false
         let request = metricsRequest
+        guard canonicalWorkerLease.acquire(request: request) else {
+            metricsRefreshPending = true
+            return
+        }
         let sleepGenerationAtStart = sleepPublicationGeneration
         let correctionRevision = sleepCorrectionRevision
         let wakeRevision = manualWakeRevision
@@ -3371,21 +3475,17 @@ final class BandLink: NSObject, ObservableObject {
             as? [String: [Int]] ?? [:]
         let cancellation = HistoryAnalysisCancellation()
         analysisCancellation = cancellation
-        analysisQueue.async(qos: .utility) { [weak self] in
+        let workerQueue = analysisQueue
+        workerQueue.async(qos: .utility) { [weak self] in
             var submittedResult = false
             defer {
-                let outcome = submittedResult ? "submitted" : (cancellation.isCancelled ? "cancelled" : "not_submitted")
+                let submitted = submittedResult
+                let cancelled = cancellation.isCancelled
+                let outcome = submitted ? "submitted" : (cancelled ? "cancelled" : "not_submitted")
                 let footprint = HistoryProcessResources.read().map { String($0.footprintBytes) } ?? "unavailable"
                 BLEDiagnosticLog.shared.log("history analysis request=\(request) workerOutcome=\(outcome) footprintBytes=\(footprint)")
-                if cancellation.isCancelled && !submittedResult {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.metricsRequest == request else { return }
-                        self.isAnalyzingHistory = false
-                        defer { self.updateHistoryResearchAvailability() }
-                        self.historyProgress = nil
-                        self.metricsRefreshPending = true
-                        self.recalculateRetainedMetrics()
-                    }
+                CanonicalHistoryWorkerLease.enqueueReleaseFence(on: workerQueue) { [weak self] in
+                    self?.canonicalWorkerDidExit(request: request, submitted: submitted, cancelled: cancelled)
                 }
             }
             guard !cancellation.isCancelled else { return }
@@ -3503,6 +3603,14 @@ final class BandLink: NSObject, ObservableObject {
                 }
             )
             guard outerTrace.end(shouldContinue: continuing) else { return }
+            let showPostDayPhase: (HistoryProgress.Preparation) -> Void = { [weak self] phase in
+                let snapshot = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
+                    startedAt: began, lastStepAt: Date(), preparation: phase)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
+                    self.historyProgress = snapshot
+                }
+            }
             // isEdited is a legacy presentation flag, not proof of an explicit
             // user correction. Only a persisted SleepCorrectionStore entry
             // may prevent a later complete-history recalculation replacing a
@@ -3519,6 +3627,7 @@ final class BandLink: NSObject, ObservableObject {
             let activeCompleteKeys = Set(freshDays.filter {
                 $0.sleepDurationReliable == true && $0.sleepHours >= 2.5
             }.map(\.dateKey))
+            guard outerTrace.begin(.historicalSleepRepair, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let sleepRepairResult = DailyAnalysis.reconcileHistoricalBrokenSleep(
                 daysSnapshot,
                 excludingDateKeys: activeCompleteKeys,
@@ -3531,6 +3640,7 @@ final class BandLink: NSObject, ObservableObject {
                 guard !cancellation.isCancelled, let roDB else { return [] }
                 return (try? roDB.samples(from: queryStart, through: queryEnd)) ?? []
             }
+            guard !cancellation.isCancelled else { return }
             let repairedOlderDays = sleepRepairResult.days
             let repairedOlderSleepKeys = Set(repairedOlderDays.map(\.dateKey))
             if !repairedOlderDays.isEmpty {
@@ -3589,7 +3699,8 @@ final class BandLink: NSObject, ObservableObject {
                 fresh.sleepStaging = fresh.latestSleepSession?.staging
                 scoredSessions = mergedSessions.filter { !excludedSleepIDs.contains($0.lifecycleID) }
             }
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.canonicalStrainReconciliation, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let strainResult = DailyAnalysis.reconcileCanonicalStrain(
                 freshDays,
                 against: daysSnapshot,
@@ -3604,12 +3715,13 @@ final class BandLink: NSObject, ObservableObject {
             }
             freshDays = strainResult.days
             let authoritativeStrainKeys = strainResult.authoritativeKeys
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
                 self.historyProgress = HistoryProgress(stage: .finishing, completed: 0, total: 0, reused: 0,
                                                       startedAt: began, lastStepAt: Date())
             }
+            guard outerTrace.begin(.dailyMetricsMerge, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let editedDays = Set(freshDays.filter { day in
                 fresh.sleepSessions?.contains {
                     hasSavedCorrection($0) && $0.startUnix == day.sleepStartUnix
@@ -3636,6 +3748,8 @@ final class BandLink: NSObject, ObservableObject {
             let dailyAwakeNorm = DailyAnalysis.awakeBaseline(from: allDays, before: JournalStore.dayKey(for: Date(), calendar: calendar))
             let sleepWindows = (fresh.sleepSessions ?? []).map { (start: $0.startUnix, end: $0.endUnix - 1) }
             let workoutWindows = fresh.activities.filter { !isActivityDeleted($0) }.map { (start: $0.startUnix, end: $0.endUnix) }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.stressCalibration, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let awakeNorm: Baseline?
             if let norm = dailyAwakeNorm, norm.days >= Recovery.minBaselineDays,
                norm.lnRMSSDSD.isFinite, norm.lnRMSSDSD > 0 {
@@ -3645,18 +3759,25 @@ final class BandLink: NSObject, ObservableObject {
                     now: Date(), calendar: calendar) ?? dailyAwakeNorm
             }
             fresh.stressCalibration = awakeNorm
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.awakeStressShare, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             fresh.awakeStress = StressWindows.share(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.outsideWorkoutStressShare, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             fresh.outsideWorkoutStress = StressWindows.outsideWorkouts(
                 samples: samples, baseline: awakeNorm, sleep: sleepWindows,
                 activities: fresh.activities, isDeleted: isActivityDeleted
             )
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.stressSeries, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let stressPoints = StressWindows.series(samples: samples, baseline: awakeNorm, excluded: sleepWindows)
             fresh.stressSeries = stressPoints.isEmpty ? nil : stressPoints
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             let priorV3Reference = summarySnapshotV3Reference
             let nowUnix = Int(Date().timeIntervalSince1970)
             // Build V2 once with reconciled calibration days, canonical sleep exclusions,
             // and bounded retained live RR records (when V18 lags or lacks beats).
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.begin(.retainedLiveRR, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             var retainedLiveRecords: [LiveRRRecord] = []
             if let roDB, stressDeviceSnapshot != nil {
                 let liveStart = max((samples.first?.unix ?? (nowUnix - 86_400)) - 180, nowUnix - 14 * 86_400)
@@ -3664,15 +3785,18 @@ final class BandLink: NSObject, ObservableObject {
                     database: roDB, samples: samples, from: liveStart, through: nowUnix,
                     deviceID: stressDeviceSnapshot, shouldContinue: { !cancellation.isCancelled })) ?? []
             }
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.stressV2, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             fresh.stressEngineV2 = StressEngineV2.buildPersonalArchive(
                 samples: samples, liveRecords: retainedLiveRecords, sleepWindows: sleepWindows,
                 workoutWindows: workoutWindows, priorDays: allDays,
                 nowUnix: nowUnix, calendar: calendar, liveEvidenceDeviceID: stressDeviceSnapshot,
                 deferCalibrationWrite: true)
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             let workoutSpans = fresh.activities.map { (start: $0.startUnix, end: $0.endUnix) }
             // V3 research uses the retained, corrected sleep sessions plus a cached 14-day
             // calibration reference so bounded 72h rolling windows still unlock V3 scoring.
+            guard outerTrace.begin(.stressV3Reference, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             var resolvedV3Ref = StressEngineV3.isValidCachedReference(priorV3Reference, nowUnix: nowUnix)
                 ? priorV3Reference : nil
             if resolvedV3Ref == nil,
@@ -3691,15 +3815,18 @@ final class BandLink: NSObject, ObservableObject {
                     return (try? roDB.samples(from: dayStart, through: dayEnd)) ?? []
                 }
             }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.stressV3, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             fresh.stressEngineV3 = StressEngineV3.build(
                 samples: samples, sleep: sleepWindows,
                 workouts: workoutSpans,
                 nowUnix: nowUnix, calendar: calendar,
                 cachedReference: resolvedV3Ref
             )
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             // Use the newly analyzed nights for sleep consistency. The
             // previously persisted day can still describe the pre-edit bounds.
+            guard outerTrace.begin(.incrementalSummary, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let nights = Array(allDays.map { day in
                 freshDays.first(where: { $0.dateKey == day.dateKey }) ?? day
             }.suffix(14)).compactMap(\.night)
@@ -3718,30 +3845,39 @@ final class BandLink: NSObject, ObservableObject {
                     "incrementalHydration days=\(allDays.count) checkpointsReused=\(reusedCheckpoints) checkpointsBuilt=\(builtCheckpoints) rollingAwake=\(rollingSeries.count) pooledBeats=\(archiveSummary.totalSleepBeats) l1=\(cacheStats.l1Hits) l2=\(cacheStats.l2Hits) miss=\(cacheStats.misses) store=\(cacheStats.stores) fingerprintedRows=\(cacheStats.fingerprintedSampleCount)"
                 )
             }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             func target(for session: SleepSession) -> SleepNeedBreakdown {
                 SleepCoach.scoredNightNeed(baseNeedHours: needSnapshot, days: allDays,
                     sessions: scoredSessions, imported: importedNights, corrections: corrections,
                     session: session, calendar: calendar)
             }
-            let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session in
+            guard outerTrace.begin(.latestSleepReport, shouldContinue: continuing, progress: showPostDayPhase) else { return }
+            let report = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession).flatMap { session -> SleepAnalysis? in
                 let need = target(for: session)
+                guard !cancellation.isCancelled else { return nil }
                 return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
                     nights: nights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
                     nocturnalStressV2: fresh.stressEngineV2?.sleepSplit, calendar: calendar)
             }
+            guard !cancellation.isCancelled else { return }
             let estimatedPerformance = (fresh.latestSleepPublicationPending ? nil : fresh.latestSleepSession)
                 .flatMap { session -> Double? in
                     guard report == nil, session.nearCompleteAsleepHours != nil else { return nil }
                     let need = target(for: session)
+                    guard !cancellation.isCancelled else { return nil }
                     return SleepReport.analyze(samples: samples, session: session, needHours: need.totalHours,
                         nights: nights, sleepBaseline: sleepBaseline, allowNearCompleteEstimate: true,
                         calendar: calendar)?.performancePct
                 }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
+            guard outerTrace.begin(.restDiagnostics, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let diagnosticPeriods = fresh.sleepPeriods
             let restReason = (diagnosticPeriods.isEmpty ? "Sleep session not detected; " : "")
                 + Hrv.restingQualityReason(samples, inPeriods: diagnosticPeriods.isEmpty ? nil : diagnosticPeriods.map { ($0.startUnix, $0.endUnix) })
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             // Persist the same night-bound report used by Sleep Analysis, so
             // weekly Recovery charts never substitute a different sleep score.
+            guard outerTrace.begin(.dailySleepReports, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let oxygenArchive = try? HistoryDatabase(url: databaseURL, readOnly: true)
             var daysWithCompleteOxygenCoverage = Set<String>()
             for index in freshDays.indices {
@@ -3756,28 +3892,34 @@ final class BandLink: NSObject, ObservableObject {
                 } else {
                     reportSamples = samples
                 }
+                guard !cancellation.isCancelled else { return }
                 let segment = reportSamples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+                guard !cancellation.isCancelled else { return }
                 if session.isComplete, let night = day.night, let oxygenArchive {
                     let analyzedSeconds = Set(segment.map(\.unix)).count
+                    guard !cancellation.isCancelled else { return }
                     if (try? oxygenArchive.hasCompleteOxygenCoverage(in: night, analyzedSeconds: analyzedSeconds)) == true {
                         daysWithCompleteOxygenCoverage.insert(day.dateKey)
                     }
                 }
                 // The exact-night respiratory group is already checkpointed by DailyAnalysis.metrics.
+                guard !cancellation.isCancelled else { return }
                 let datedNights = Array(allDays.map { existing in
                     freshDays.first(where: { $0.dateKey == existing.dateKey }) ?? existing
                 }.filter { $0.dateKey <= day.dateKey }.suffix(14)).compactMap(\.night)
                 let need = target(for: session)
+                guard !cancellation.isCancelled else { return }
                 let datedReport = SleepReport.analyze(samples: reportSamples, session: session,
                     needHours: need.totalHours, nights: datedNights, sleepBaseline: sleepBaseline, sleepNeedBreakdown: need,
                     nocturnalStressV2: fresh.stressEngineV2?.sleepSplit, calendar: calendar)
+                guard !cancellation.isCancelled else { return }
                 if let datedReport {
                     freshDays[index].sleepPerformancePct = datedReport.performancePct
                 } else if !repairedOlderSleepKeys.contains(day.dateKey) {
                     freshDays[index].sleepPerformancePct = nil
                 }
             }
-            guard !cancellation.isCancelled else { return }
+            guard outerTrace.end(shouldContinue: continuing) else { return }
             let scoredDays = freshDays
             let verifiedOxygenDays = daysWithCompleteOxygenCoverage
             let finalFresh = fresh
@@ -3830,46 +3972,49 @@ final class BandLink: NSObject, ObservableObject {
                     BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=deferred decision=\(decision)")
                     self.isAnalyzingHistory = false
                     self.historyProgress = nil
-                    switch decision {
-                    case .retryFromFreshSnapshot:
-                        self.fullRecalcRetryAttempts += 1
-                        self.nextFullRecalcIsInternalRetry = true
-                        self.metricsRefreshPending = false
-                        self.recalculateRetainedMetrics()
-                        if self.nextFullRecalcIsInternalRetry {
-                            // Returned before starting; clear retry state so it cannot leak.
-                            self.nextFullRecalcIsInternalRetry = false
-                            self.fullRecalcRetryAttempts = 0
-                        }
-                    case .deferToNextTrigger:
-                        // Bounded: hydrate newer SQLite rows before the next episode runs.
-                        if tailStale && !retainedAdvanced
-                            && self.fullRecalcRetryAttempts < SleepPublicationGuard.maxFullRecalcRetries
-                            && self.historyForegroundActive
-                            && self.drainStartedAt == nil
-                            && !self.isSavingHistory {
+                    self.deferCanonicalRetryUntilWorkerExit(request: request) { [weak self] in
+                        guard let self, self.metricsRequest == request else { return }
+                        switch decision {
+                        case .retryFromFreshSnapshot:
                             self.fullRecalcRetryAttempts += 1
-                            self.historyNeedsHydration = false
+                            self.nextFullRecalcIsInternalRetry = true
                             self.metricsRefreshPending = false
-                            self.mergeHistoricalArchive([]) { [weak self] outcome in
-                                guard let self else { return }
-                                self.continueAfterHydratedArchive(outcome) {
-                                    self.nextFullRecalcIsInternalRetry = true
-                                    self.recalculateRetainedMetrics()
-                                    if self.nextFullRecalcIsInternalRetry {
-                                        self.nextFullRecalcIsInternalRetry = false
-                                        self.fullRecalcRetryAttempts = 0
+                            self.recalculateRetainedMetrics()
+                            if self.nextFullRecalcIsInternalRetry {
+                                // Returned before starting; clear retry state so it cannot leak.
+                                self.nextFullRecalcIsInternalRetry = false
+                                self.fullRecalcRetryAttempts = 0
+                            }
+                        case .deferToNextTrigger:
+                            // Bounded: hydrate newer SQLite rows before the next episode runs.
+                            if tailStale && !retainedAdvanced
+                                && self.fullRecalcRetryAttempts < SleepPublicationGuard.maxFullRecalcRetries
+                                && self.historyForegroundActive
+                                && self.drainStartedAt == nil
+                                && !self.isSavingHistory {
+                                self.fullRecalcRetryAttempts += 1
+                                self.historyNeedsHydration = false
+                                self.metricsRefreshPending = false
+                                self.mergeHistoricalArchive([]) { [weak self] outcome in
+                                    guard let self else { return }
+                                    self.continueAfterHydratedArchive(outcome) {
+                                        self.nextFullRecalcIsInternalRetry = true
+                                        self.recalculateRetainedMetrics()
+                                        if self.nextFullRecalcIsInternalRetry {
+                                            self.nextFullRecalcIsInternalRetry = false
+                                            self.fullRecalcRetryAttempts = 0
+                                        }
                                     }
                                 }
+                            } else {
+                                self.fullRecalcRetryAttempts = 0
+                                self.historyNeedsHydration = true
+                                self.metricsRefreshPending = true
                             }
-                        } else {
+                        case .publish:
                             self.fullRecalcRetryAttempts = 0
-                            self.historyNeedsHydration = true
                             self.metricsRefreshPending = true
                         }
-                    case .publish:
-                        self.fullRecalcRetryAttempts = 0
-                        self.metricsRefreshPending = true
                     }
                     return
                 }
@@ -3937,7 +4082,8 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
                 BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=accepted_in_memory canonicalGeneration=\(self.canonicalSleepGeneration)")
-                self.persistSnapshotAndAttemptUpgradeSettlement(samples: samples, expectedSyncAt: settledSyncAt)
+                self.persistSnapshotAndAttemptUpgradeSettlement(
+                    samples: samples, expectedSyncAt: settledSyncAt, canonicalRequest: request)
                 self.syncRecoveryAuditState()
                 if let activeID = self.activeRevisionDeviceID, !self.retainedHistoricalSamples.isEmpty {
                     let cachedFrames = self.retainedDeepFramesDeviceID == activeID ? self.retainedDeepFrames : []
@@ -4843,13 +4989,11 @@ final class BandLink: NSObject, ObservableObject {
     func resumeHistoryProcessing() {
         if drainStartedAt != nil {
             tickDrain(forceCheckpoint: true)
-        } else if hasUnsavedArchiveRecords && !isSavingHistory && !isAnalyzingHistory {
+        } else if hasUnsavedArchiveRecords && !isSavingHistory {
             mergeHistoricalArchive([]) { [weak self] outcome in
                 guard let self else { return }
                 self.continueAfterHydratedArchive(outcome) { self.recalculateRetainedMetrics() }
             }
-        } else if hasUnsavedArchiveRecords && isAnalyzingHistory {
-            metricsRefreshPending = true
         } else if status.isReady, isConnected,
                   HistorySyncPolicy.shouldResumeIncompleteForeground(
                     hasIncompleteHistory: hasIncompleteHistory,
@@ -6183,8 +6327,7 @@ final class BandLink: NSObject, ObservableObject {
 
     func handleApplicationDidEnterBackground() {
         foregroundHistoryIntent.deactivate()
-        foregroundMaintenanceWork?.cancel()
-        foregroundMaintenanceWork = nil
+        cancelForegroundHistoryMaintenance()
         if let session = firmwareBLELease { retireFirmwareBLE(session) }
         updateHistoryResearchAvailability()
         _ = sensorLeaseRegistry.setForeground(false)
@@ -7039,6 +7182,10 @@ final class BandLink: NSObject, ObservableObject {
         previousBareHistoryEnd = nil
         historySilentOffloadFailures = 0
         lastHistorySyncAt = now
+        cleanForegroundReceipt = currentForegroundReceiptIdentity.map {
+            ForegroundHistoryIntent.CleanReceipt(
+                identity: $0, completedUptime: ProcessInfo.processInfo.systemUptime)
+        }
         UserDefaults.standard.set(now, forKey: "strap.history.lastComplete.v1")
         metricsRefreshPending = true
         historySyncError = nil
@@ -7093,8 +7240,7 @@ final class BandLink: NSObject, ObservableObject {
         foregroundDrainActivationAt = foregroundHistoryIntent.beginDrain()
         foregroundProtocolReadyAt = nil
         if foregroundDrainActivationAt != nil { metricsRefreshPending = true }
-        foregroundMaintenanceWork?.cancel()
-        foregroundMaintenanceWork = nil
+        cancelForegroundHistoryMaintenance()
         analysisCancellation?.cancel()
         if historyRecoveryRunning {
             historyRecoveryPending = true
@@ -8924,7 +9070,10 @@ final class BandLink: NSObject, ObservableObject {
         persistSnapshotAndAttemptUpgradeSettlement(samples: samples)
     }
 
-    private func persistSnapshotAndAttemptUpgradeSettlement(samples: [V18Sample], expectedSyncAt: Date? = nil) {
+    private func persistSnapshotAndAttemptUpgradeSettlement(
+        samples: [V18Sample], expectedSyncAt: Date? = nil, canonicalRequest: Int? = nil
+    ) {
+        if let canonicalRequest { canonicalSnapshotRequest = canonicalRequest }
         upgradeSettlementToken &+= 1
         let settlementToken = upgradeSettlementToken
         let publishedGeneration = sleepPublicationGeneration
@@ -8941,7 +9090,16 @@ final class BandLink: NSObject, ObservableObject {
             canonicalPublicationCurrent: upgradeCanonicalPublicationCurrent
         )
         persistMetricsSnapshot { [weak self] saved in
-            guard let self, self.upgradeSettlementToken == settlementToken,
+            guard let self else { return }
+            defer {
+                if let canonicalRequest, self.canonicalSnapshotRequest == canonicalRequest {
+                    self.canonicalSnapshotRequest = nil
+                    // Run on success, failure or obsolete callback. A missing
+                    // callback still cannot extend the fixed receipt deadline.
+                    self.resumePendingForegroundHistory()
+                }
+            }
+            guard self.upgradeSettlementToken == settlementToken,
                   self.sleepPublicationGeneration == publishedGeneration,
                   self.canonicalSleepGeneration == canonicalGeneration,
                   self.lastCanonicalReconciliation == expectedCanonicalStamp else {
