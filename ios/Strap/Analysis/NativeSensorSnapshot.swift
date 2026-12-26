@@ -226,31 +226,39 @@ struct NativeSensorSnapshot: Equatable, Codable {
         fallbackWristObservedAt: Date? = nil
     ) -> NativeSensorSnapshot? {
         let sampleDate = latestSample.map { Date(timeIntervalSince1970: TimeInterval($0.unix)) }
-        let contactDate = [statusObservedAt, fallbackWristObservedAt].compactMap { $0 }.max()
+        // Overall snapshot age includes battery status; contact age below does not.
+        let statusOrContactDate = [statusObservedAt, fallbackWristObservedAt].compactMap { $0 }.max()
         let observedAt: Date
         let source: String
-        if let sampleDate, let contactDate {
-            observedAt = max(sampleDate, contactDate)
+        if let sampleDate, let statusOrContactDate {
+            observedAt = max(sampleDate, statusOrContactDate)
             source = "V18 + StatusPacket"
         } else if let sampleDate {
             observedAt = sampleDate
             source = "V18"
-        } else if let contactDate {
-            observedAt = contactDate
+        } else if let statusOrContactDate {
+            observedAt = statusOrContactDate
             source = "StatusPacket"
         } else {
             return nil
         }
 
+        // Battery-only and unqualified condition reports do not contain
+        // contact evidence. Their receipt cannot overwrite an authoritative
+        // wrist observation or refresh its age. Keep overall snapshot time
+        // separate from the selected contact observation time.
+        let statusContact = statusPacket?.contactState ?? .unknown
         let preferFallbackContact: Bool = {
-            guard fallbackWristState != .unknown, let fallbackWristObservedAt else { return false }
+            guard fallbackWristState != .unknown else { return false }
+            guard statusContact != .unknown else { return true }
+            guard let fallbackWristObservedAt else { return false }
             guard let statusObservedAt else { return true }
             return fallbackWristObservedAt > statusObservedAt
         }()
-        let wristContact = preferFallbackContact ? fallbackWristState : (statusPacket?.contactState ?? fallbackWristState)
+        let wristContact = preferFallbackContact ? fallbackWristState : statusContact
         let wristStateRaw = preferFallbackContact ? nil : statusPacket?.wristStateRaw
-        let selectedContactDate = preferFallbackContact ? fallbackWristObservedAt
-            : (statusPacket == nil ? fallbackWristObservedAt : statusObservedAt)
+        let selectedContactDate: Date? = wristContact == .unknown ? nil
+            : (preferFallbackContact ? fallbackWristObservedAt : statusObservedAt)
         return NativeSensorSnapshot(
             observedAt: observedAt,
             sampleObservedAt: sampleDate,

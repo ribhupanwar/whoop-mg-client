@@ -16,6 +16,9 @@ struct BandHardwareEventPacket: Equatable {
     let timestamp: UInt32?
     let subsecQ15: UInt16?
     let payload: [UInt8]
+    // The live decoder accepts transport tails; ordering evidence requires an exact frame.
+    let sequenceRaw: UInt8?
+    let hasExactFramedEnvelope: Bool
     let declaredBodyLength: Int?
     let envelopeComplete: Bool
     let isValidLiveMutation: Bool
@@ -33,6 +36,8 @@ struct BandHardwareEventPacket: Equatable {
         timestamp: UInt32?,
         subsecQ15: UInt16? = nil,
         payload: [UInt8],
+        sequenceRaw: UInt8? = nil,
+        hasExactFramedEnvelope: Bool = false,
         declaredBodyLength: Int? = nil,
         envelopeComplete: Bool = true,
         isValidLiveMutation: Bool? = nil
@@ -43,6 +48,8 @@ struct BandHardwareEventPacket: Equatable {
         self.timestamp = timestamp
         self.subsecQ15 = subsecQ15
         self.payload = payload
+        self.sequenceRaw = sequenceRaw
+        self.hasExactFramedEnvelope = hasExactFramedEnvelope
         self.declaredBodyLength = declaredBodyLength
         self.envelopeComplete = envelopeComplete
         self.isValidLiveMutation = isValidLiveMutation ?? (envelopeComplete && event != nil)
@@ -108,6 +115,8 @@ struct BandHardwareEventPacket: Equatable {
                 timestamp: ts,
                 subsecQ15: subsec,
                 payload: payload,
+                sequenceRaw: inner[1],
+                hasExactFramedEnvelope: declaredLen.map { inner.count == 12 + $0 } ?? false,
                 declaredBodyLength: declaredLen,
                 envelopeComplete: complete,
                 isValidLiveMutation: validEnums
@@ -451,8 +460,89 @@ struct WhoopStatusPacket: Equatable {
 }
 
 
+/// Source-order telemetry only. The shared byte sequence cannot prove packet
+/// loss or event order, and history-clock availability is not RTC calibration.
+/// No decision from this type is applied to wearing, scoring, or history.
+struct ContactEventShadow: Equatable {
+    enum Verdict: String, Equatable {
+        case first, newer, incomparable
+        case sourceTimeRegression = "source_time_regression"
+        case contradictorySourceRegression = "contradictory_source_regression"
+        case sameTickConflict = "same_tick_conflict"
+        case repeatCompatible = "repeat_compatible"
+        case sameTickCompatible = "same_tick_compatible"
+    }
+
+    struct Observation: Equatable {
+        let eventID: UInt16
+        let sequenceRaw: UInt8?
+        let unix: UInt32?
+        let subsecQ15: UInt16?
+        let receivedAt: Date
+        let generation: UInt64?
+        let clockRevision: Int?
+
+        var tick: UInt64? {
+            guard let unix, unix > 0, let subsecQ15, subsecQ15 < 32768 else { return nil }
+            return UInt64(unix) * 32768 + UInt64(subsecQ15)
+        }
+    }
+
+    // Keep the peer only as a private comparison scope. Never export its ID.
+    private struct Scope: Equatable {
+        let peer: UUID
+        let generation: UInt64
+        let revision: Int
+    }
+
+    private var scope: Scope?
+    private var frontier: Observation?
+    private(set) var last: Observation?
+
+    @discardableResult
+    mutating func observe(_ packet: BandHardwareEventPacket, at receivedAt: Date,
+                          peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                          clockAvailable: Bool) -> Verdict? {
+        let row = Observation(eventID: packet.rawEventID, sequenceRaw: packet.sequenceRaw,
+                              unix: packet.timestamp, subsecQ15: packet.subsecQ15,
+                              receivedAt: receivedAt, generation: generation, clockRevision: clockRevision)
+        last = row
+        let nextScope: Scope?
+        if let peer, let generation, let clockRevision {
+            nextScope = Scope(peer: peer, generation: generation, revision: clockRevision)
+        } else {
+            nextScope = nil
+        }
+        let qualifiedClockEvent = packet.hasExactFramedEnvelope && [13, 15, 16].contains(Int(row.eventID))
+        if nextScope != scope || !clockAvailable || qualifiedClockEvent {
+            scope = nextScope
+            frontier = nil
+        }
+        guard row.eventID == 9 || row.eventID == 10 else { return nil }
+        // The reference emits an empty contact body. Retain other forms as
+        // observations, without guessing their chronology or semantics.
+        guard nextScope != nil, clockAvailable, packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              row.sequenceRaw != nil, let tick = row.tick else { return .incomparable }
+        guard let previous = frontier, let previousTick = previous.tick else {
+            frontier = row
+            return .first
+        }
+        if tick < previousTick {
+            return row.eventID == previous.eventID ? .sourceTimeRegression : .contradictorySourceRegression
+        }
+        if tick == previousTick {
+            if row.eventID != previous.eventID { return .sameTickConflict }
+            return row.sequenceRaw == previous.sequenceRaw ? .repeatCompatible : .sameTickCompatible
+        }
+        frontier = row
+        return .newer
+    }
+}
+
+
 /// Bounded, connection-local transport diagnostics. Counts are observations,
-/// not unique sensor records. No raw ECG, crash payload, or identifying data.
+/// not unique sensor records. No raw ECG or crash payload. Peer identity in
+/// contact shadow is a private comparison scope, not an exported observation.
 struct RemainingNativeRoutes: Equatable {
     private(set) var memfaultChunks = 0
     private(set) var memfaultBytes = 0
@@ -465,6 +555,7 @@ struct RemainingNativeRoutes: Equatable {
     private(set) var hardwareEvents = 0
     private(set) var lastEventOpcode: UInt8?
     private(set) var lastEventReceivedAt: Date?
+    private(set) var contactShadow = ContactEventShadow()
     private(set) var unknownHardwareEvents = 0
     private(set) var advertised08 = false
     private(set) var advertised09 = false
@@ -487,6 +578,13 @@ struct RemainingNativeRoutes: Equatable {
         ecgPackets += 1
         lastECGSampleCount = packet.samples.count
         lastECGReceivedAt = date
+    }
+
+    mutating func observeFramedEvent(_ packet: BandHardwareEventPacket, at date: Date,
+                                      peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                                      clockAvailable: Bool) -> ContactEventShadow.Verdict? {
+        contactShadow.observe(packet, at: date, peer: peer, generation: generation,
+                              clockRevision: clockRevision, clockAvailable: clockAvailable)
     }
 
     mutating func recordEvent(_ packet: BandHardwareEventPacket, at date: Date) {
