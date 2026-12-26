@@ -58,6 +58,14 @@ enum HistorySyncPresentation: Equatable {
 
 /// Counters describe measured work. Network progress has no invented percentage.
 struct HistoryProgress: Equatable {
+    /// Each label marks entry into real work. These units have no known percentage.
+    enum Preparation: String {
+        case sampleSummary = "Reading the local sample window"
+        case restingHR = "Analyzing resting heart rate"
+        case restingHRV = "Analyzing resting HRV"
+        case sleepPeriods = "Checking sleep periods"
+        case sleepSessions = "Preparing sleep sessions"
+    }
     enum Stage: String {
         case preparing, nights, days, finishing
 
@@ -76,6 +84,7 @@ struct HistoryProgress: Equatable {
     let reused: Int
     let startedAt: Date
     let lastStepAt: Date
+    var preparation: Preparation? = nil
 
     var title: String {
         switch stage {
@@ -91,7 +100,11 @@ struct HistoryProgress: Equatable {
     }
     func detail(now: Date) -> String {
         let age = max(0, Int(now.timeIntervalSince(lastStepAt)))
-        if age >= 120 { return "Last progress \(age)s ago. Your saved checkpoints are safe." }
+        if stage == .preparing {
+            let action = preparation?.rawValue ?? "Waiting for local analysis to start"
+            return age >= 120 ? "\(action). Last progress \(age)s ago." : action
+        }
+        if age >= 120 { return "Last progress \(age)s ago." }
         guard total > 0 else { return "Your results update here automatically." }
         let unit = stage == .nights ? "nights" : "days"
         var text = "\(completed) of \(total) \(unit) · \(reused) reused"

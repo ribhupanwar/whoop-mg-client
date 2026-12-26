@@ -502,6 +502,11 @@ final class HistoryProgressTests: XCTestCase {
         let preparing = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
                                         startedAt: began, lastStepAt: began)
         XCTAssertNil(preparing.fraction)
+        var hashing = preparing
+        hashing.preparation = .sleepPeriods
+        XCTAssertEqual(hashing.detail(now: began.addingTimeInterval(119)), "Checking sleep periods")
+        XCTAssertEqual(hashing.detail(now: began.addingTimeInterval(120)), "Checking sleep periods. Last progress 120s ago.")
+        XCTAssertNil(hashing.fraction)
         XCTAssertTrue(preparing.detail(now: began.addingTimeInterval(120)).contains("Last progress 120s ago"))
         let days = HistoryProgress(stage: .days, completed: 3, total: 6, reused: 0,
                                   startedAt: began, lastStepAt: began.addingTimeInterval(30))

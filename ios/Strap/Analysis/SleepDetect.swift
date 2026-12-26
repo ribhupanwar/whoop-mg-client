@@ -26,6 +26,16 @@ enum SleepDetect {
     /// Off-wrist fractional backstop: drop run only when off-wrist fraction >= threshold
     static let maxOffWristSleepFraction = 0.5
     
+    /// SQLite emits unique seconds in ascending order. Only skip deduplication
+    /// after verifying that invariant on the supplied rows. All other callers
+    /// retain the original whole-record selection, including conflicting ties.
+    static func orderedEvidence(_ rows: [V18Sample]) -> [V18Sample] {
+        for index in rows.indices.dropFirst() where rows[index - 1].unix >= rows[index].unix {
+            return HistoricalCaptureRecovery.merged(rows).values.sorted { $0.unix < $1.unix }
+        }
+        return rows
+    }
+
     /// Diagnostic trace callback for forensic gate analysis
     /// Emits structured JSON-like dictionaries per gate decision
     typealias TraceSink = ([String: Any]) -> Void
@@ -52,13 +62,14 @@ enum SleepDetect {
         traceSink: TraceSink? = nil
     ) -> [SleepPeriod] {
         // Replayed records must not increase the duration of evidence or bias HR.
-        let ordered = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        let ordered = orderedEvidence(samples)
         guard !ordered.isEmpty else { return [] }
         
         // Sparse gravity detection (NOOP P0): when gravity coverage < 50% of HR coverage
-        let gravSeconds = ordered.filter { $0.wearing && (35...220).contains($0.heartRate)
+        let gravSeconds = ordered.lazy.filter { $0.wearing && (35...220).contains($0.heartRate)
             && ($0.dynamicAccelG.map { $0.isFinite && $0 >= 0 } ?? false) }.count
-        let hrSeconds = Set(ordered.filter { $0.wearing }.map(\.unix)).count
+        // orderedEvidence guarantees one row per second; no second Set is needed.
+        let hrSeconds = ordered.lazy.filter { $0.wearing }.count
         let sparse = hrSeconds > 0 && Double(gravSeconds) / Double(hrSeconds) < sparseGravityCoverageThreshold
         if sparse {
             traceSink?(["gate": "sparseBridge", "verdict": "sparse", "gravityCoverageRatio": hrSeconds > 0 ? Double(gravSeconds) / Double(hrSeconds) : 0])

@@ -3361,7 +3361,16 @@ final class BandLink: NSObject, ObservableObject {
             var rebuilt = CaptureSummary.make(
                 samples: samples, sex: sexSnapshot, maxHR: maxSnapshot,
                 awakeBaseline: baselineSnapshot, sleepCorrections: corrections,
-                analysisCache: cache, sleepProgress: { completed, total, reused in
+                analysisCache: cache, preparationProgress: { phase in
+                    let stamp = Date()
+                    BLEDiagnosticLog.shared.log("history analysis preparation=\(phase) elapsedMs=\(Int(stamp.timeIntervalSince(began) * 1000))")
+                    let snapshot = HistoryProgress(stage: .preparing, completed: 0, total: 0, reused: 0,
+                        startedAt: began, lastStepAt: stamp, preparation: phase)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.metricsRequest == request, !cancellation.isCancelled else { return }
+                        self.historyProgress = snapshot
+                    }
+                }, sleepProgress: { completed, total, reused in
                     if reused { reusedNights += 1 }
                     let snapshot = HistoryProgress(stage: .nights, completed: completed, total: total,
                                                    reused: reusedNights, startedAt: began, lastStepAt: Date())

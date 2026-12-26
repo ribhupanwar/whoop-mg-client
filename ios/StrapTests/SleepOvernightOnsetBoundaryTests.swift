@@ -26,6 +26,41 @@ final class SleepOvernightOnsetBoundaryTests: XCTestCase {
         )
     }
 
+    func testFastPreparationKeepsWholeRecordSelectionAndBufferIdentity() {
+        let a = row(1000, seconds: 0, sleeping: false, sleepState: 3)
+        let b = row(1002, seconds: 2, sleeping: true, sleepState: 2)
+        let conflict = row(1002, seconds: 7, sleeping: false, sleepState: nil)
+        let c = row(1040, seconds: 40, sleeping: false, sleepState: 3)
+        let sorted = [a, b, c]
+        for rows in [[], [a], sorted, [b, a, c], [a, b, conflict], [a, conflict, b], [b, b, a]] {
+            let expected = HistoricalCaptureRecovery.merged(rows).values.sorted { $0.unix < $1.unix }
+            XCTAssertEqual(SleepDetect.orderedEvidence(rows), expected)
+        }
+        let fast = SleepDetect.orderedEvidence(sorted)
+        sorted.withUnsafeBufferPointer { input in
+            fast.withUnsafeBufferPointer { output in
+                XCTAssertEqual(input.baseAddress, output.baseAddress, "unique SQLite rows must share storage")
+            }
+        }
+    }
+
+    func testPreparationReportsOnlyEnteredStagesAndHonorsRestingHRCancellation() {
+        let rows = [row(1000, seconds: 0, sleeping: false, sleepState: 3)]
+        var active = true
+        var seen: [HistoryProgress.Preparation] = []
+        let summary = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil,
+            preparationProgress: { phase in
+                seen.append(phase)
+                if phase == .restingHR { active = false }
+            }, shouldContinue: { active })
+        XCTAssertEqual(seen, [.sampleSummary, .restingHR])
+        XCTAssertEqual(summary.sampleCount, 0)
+        seen.removeAll()
+        _ = CaptureSummary.make(samples: rows, sex: .unspecified, maxHR: nil,
+                                preparationProgress: { seen.append($0) })
+        XCTAssertEqual(seen, [.sampleSummary, .restingHR, .restingHRV, .sleepPeriods, .sleepSessions])
+    }
+
     private func capture(startHour: Int, startMinute: Int,
                          totalMinutes: Int = 75,
                          sleepStateDelay: Int = 14 * 60,

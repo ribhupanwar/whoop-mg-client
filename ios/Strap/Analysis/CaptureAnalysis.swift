@@ -168,6 +168,7 @@ struct CaptureSummary: Codable, Equatable {
         awakeBaseline: Baseline? = nil,
         sleepCorrections: [String: [Int]] = [:],
         analysisCache: HistoryAnalysisCache? = nil,
+        preparationProgress: ((HistoryProgress.Preparation) -> Void)? = nil,
         sleepProgress: ((Int, Int, Bool) -> Void)? = nil,
         sleepTraceSink: SleepDetect.TraceSink? = nil,
         reuseStressCalibration: Bool = false,
@@ -178,6 +179,7 @@ struct CaptureSummary: Codable, Equatable {
         shouldContinue: () -> Bool = { true }
     ) -> CaptureSummary {
         guard !samples.isEmpty, shouldContinue() else { return .empty }
+        preparationProgress?(.sampleSummary)
         let ordered = chronological(samples)
         var heartRate = SummaryStats()
         var temperature = SummaryStats()
@@ -207,14 +209,19 @@ struct CaptureSummary: Codable, Equatable {
         if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
 
         guard shouldContinue() else { return .empty }
+        preparationProgress?(.restingHR)
         let resting = Hrv.restingHeartRate(ordered)
+        guard shouldContinue() else { return .empty }
+        preparationProgress?(.restingHRV)
         let restingWindow = Hrv.restingHRV(ordered)
 
         guard shouldContinue() else { return .empty }
+        preparationProgress?(.sleepPeriods)
         let periods = analysisCache?.sleepPeriods(samples: ordered, calendar: sleepCalendar,
             traceSink: sleepTraceSink, shouldContinue: shouldContinue).periods
             ?? SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
         guard shouldContinue() else { return .empty }
+        preparationProgress?(.sleepSessions)
         let sessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
                                             cache: analysisCache, progress: sleepProgress,
                                             previous: previousSleepSessions, calendar: sleepCalendar)
