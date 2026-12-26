@@ -1122,9 +1122,17 @@ final class StressEngineV2Tests: XCTestCase {
             rejectedMinutes: 0, totalMinutes: 1, sources: [.historical],
             modelVersion: StressEngineV2.modelVersion - 1
         )
-        let oldResult = StressEngineV2.Result(minutes: [], awakeSplit: .empty,
-            outsideWorkoutSplit: .empty, sleepSplit: .empty, reference: nil,
-            diagnostics: oldDiag, reason: "old")
+        let emptySplit = StressEngineV2.StressSplitV2(
+            lowPct: nil, mediumPct: nil, highPct: nil, windows: 0,
+            measuredDurationSeconds: 0, estimatedDurationSeconds: 0,
+            reason: "old", dateKey: "", coveragePct: 0
+        )
+        let oldResult = StressEngineV2.Result(
+            minutes: [], latest: nil, live: nil, lastMeasured: nil,
+            awakeSplit: emptySplit, sleepSplit: emptySplit,
+            outsideWorkoutSplit: emptySplit, reference: nil, calibration: nil,
+            reason: "old", diagnostics: oldDiag
+        )
         let staleMinute = StressEngineV2.StressMinute(
             unix: nowUnix - StressEngineV2.freshnessSeconds - 300,
             index: 1.4, unclampedScore: 1.4, method: .hrv, confidence: .high,
