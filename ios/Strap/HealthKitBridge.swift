@@ -40,6 +40,7 @@ final class HealthKitBridge: ObservableObject {
     var isDetectedActivityDeleted: (ActivitySession) -> Bool = { _ in false }
 
     struct ExportSampleRecord {
+        let recordID: UUID
         let object: HKObject?
         let externalUUID: String?
         let sourceTag: String?
@@ -49,6 +50,7 @@ final class HealthKitBridge: ObservableObject {
         let quantityDoubleValue: Double?
 
         init(sample: HKSample) {
+            self.recordID = sample.uuid
             self.object = sample
             self.externalUUID = sample.metadata?[HKMetadataKeyExternalUUID] as? String
             self.sourceTag = sample.metadata?[HealthKitBridge.sourceKey] as? String
@@ -70,6 +72,7 @@ final class HealthKitBridge: ObservableObject {
             categoryValue: Int? = nil,
             quantityDoubleValue: Double? = nil
         ) {
+            self.recordID = UUID()
             self.object = nil
             self.externalUUID = externalUUID
             self.sourceTag = sourceTag
@@ -77,6 +80,67 @@ final class HealthKitBridge: ObservableObject {
             self.endDate = endDate
             self.categoryValue = categoryValue
             self.quantityDoubleValue = quantityDoubleValue
+        }
+    }
+
+    struct ExportWorkoutRecord: Equatable {
+        let object: HKObject?
+        let externalUUID: String?
+        let syncIdentifier: String?
+        let syncVersion: Int?
+        let sourceTag: String?
+        let startDate: Date
+        let endDate: Date
+        let activityType: HKWorkoutActivityType
+        let steps: Int?
+        let meanHR: Int?
+
+        init(workout: HKWorkout) {
+            self.object = workout
+            self.externalUUID = workout.metadata?[HKMetadataKeyExternalUUID] as? String
+            self.syncIdentifier = workout.metadata?[HKMetadataKeySyncIdentifier] as? String
+            self.syncVersion = (workout.metadata?[HKMetadataKeySyncVersion] as? NSNumber)?.intValue
+            self.sourceTag = workout.metadata?[HealthKitBridge.sourceKey] as? String
+            self.startDate = workout.startDate
+            self.endDate = workout.endDate
+            self.activityType = workout.workoutActivityType
+            self.steps = (workout.metadata?["com.ribhupanwar.strap.steps"] as? NSNumber)?.intValue
+            self.meanHR = (workout.metadata?["com.ribhupanwar.strap.meanHR"] as? NSNumber)?.intValue
+        }
+
+        init(
+            externalUUID: String?,
+            syncIdentifier: String? = nil,
+            syncVersion: Int? = nil,
+            sourceTag: String?,
+            startDate: Date,
+            endDate: Date,
+            activityType: HKWorkoutActivityType,
+            steps: Int? = nil,
+            meanHR: Int? = nil
+        ) {
+            self.object = nil
+            self.externalUUID = externalUUID
+            self.syncIdentifier = syncIdentifier
+            self.syncVersion = syncVersion
+            self.sourceTag = sourceTag
+            self.startDate = startDate
+            self.endDate = endDate
+            self.activityType = activityType
+            self.steps = steps
+            self.meanHR = meanHR
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.externalUUID == rhs.externalUUID
+                && lhs.syncIdentifier == rhs.syncIdentifier
+                && lhs.syncVersion == rhs.syncVersion
+                && lhs.sourceTag == rhs.sourceTag
+                && lhs.startDate == rhs.startDate
+                && lhs.endDate == rhs.endDate
+                && lhs.activityType == rhs.activityType
+                && lhs.steps == rhs.steps
+                && lhs.meanHR == rhs.meanHR
         }
     }
 
@@ -90,15 +154,118 @@ final class HealthKitBridge: ObservableObject {
         var ownedSourcePredicate: () -> NSPredicate = { HKQuery.predicateForObjects(from: HKSource.default()) }
     }
 
+    struct WorkoutExportBackend {
+        var isHealthDataAvailable: () -> Bool
+        var workoutAuthorized: () -> Bool
+        var existingWorkouts: (_ predicate: NSPredicate) async -> [ExportWorkoutRecord]?
+        var saveWorkout: (_ start: Date, _ end: Date, _ type: HKWorkoutActivityType, _ metadata: [String: Any]) async -> Bool
+        var deleteRecords: (_ records: [ExportWorkoutRecord]) async -> Bool
+        var ownedSourcePredicate: () -> NSPredicate = { HKQuery.predicateForObjects(from: HKSource.default()) }
+    }
+
+    enum ExportItemOutcome: Equatable {
+        case unchanged
+        case saved
+        case queryFailed
+        case ownershipConflict
+        case saveFailed
+        case deleteFailed
+        case cancelled
+    }
+
+    struct ExportReconciliationReport: Equatable {
+        enum Status: Equatable {
+            case idle, unavailable, blocked, partial, succeeded, cancelled
+        }
+
+        let status: Status
+        let processed: Int
+        let saved: Int
+        let unchanged: Int
+        let queryFailures: Int
+        let ownershipConflicts: Int
+        let saveFailures: Int
+        let deleteFailures: Int
+
+        var hadFailures: Bool { queryFailures + ownershipConflicts + saveFailures + deleteFailures > 0 }
+
+        static func summarize(
+            available: Bool,
+            ready: Bool,
+            cancelled: Bool,
+            outcomes: [ExportItemOutcome]
+        ) -> Self {
+            if cancelled || outcomes.contains(.cancelled) {
+                return summarize(status: .cancelled, outcomes: outcomes)
+            }
+            guard available, ready else {
+                return summarize(status: .unavailable, outcomes: outcomes)
+            }
+            if outcomes.isEmpty {
+                return summarize(status: .idle, outcomes: outcomes)
+            }
+            let saved = outcomes.filter { $0 == .saved }.count
+            let unchanged = outcomes.filter { $0 == .unchanged }.count
+            let qFail = outcomes.filter { $0 == .queryFailed }.count
+            let conflicts = outcomes.filter { $0 == .ownershipConflict }.count
+            let sFail = outcomes.filter { $0 == .saveFailed }.count
+            let dFail = outcomes.filter { $0 == .deleteFailed }.count
+            let status: Status
+            if qFail + conflicts + sFail + dFail == 0 {
+                status = .succeeded
+            } else if saved == 0 && unchanged == 0 && dFail == 0 {
+                status = .blocked
+            } else {
+                status = .partial
+            }
+            return ExportReconciliationReport(
+                status: status,
+                processed: outcomes.count,
+                saved: saved,
+                unchanged: unchanged,
+                queryFailures: qFail,
+                ownershipConflicts: conflicts,
+                saveFailures: sFail,
+                deleteFailures: dFail
+            )
+        }
+
+        private static func summarize(status: Status, outcomes: [ExportItemOutcome]) -> Self {
+            ExportReconciliationReport(
+                status: status,
+                processed: outcomes.count,
+                saved: outcomes.filter { $0 == .saved }.count,
+                unchanged: outcomes.filter { $0 == .unchanged }.count,
+                queryFailures: outcomes.filter { $0 == .queryFailed }.count,
+                ownershipConflicts: outcomes.filter { $0 == .ownershipConflict }.count,
+                saveFailures: outcomes.filter { $0 == .saveFailed }.count,
+                deleteFailures: outcomes.filter { $0 == .deleteFailed }.count
+            )
+        }
+    }
+
     private let store = HKHealthStore()
     private var exportBackendOverride: NightlyExportBackend?
+    private var workoutBackendOverride: WorkoutExportBackend?
     private var activeExportTask: Task<Void, Never>?
     private var pendingExportSnapshot: (days: [DayMetrics], sessions: [SleepSession])?
     private(set) var completedSerializedExportPasses = 0
+    @Published private(set) var lastNightlyExportReport: ExportReconciliationReport?
+    @Published private(set) var lastWorkoutExportReport: ExportReconciliationReport?
 
     @MainActor
     func configureExportBackendForTesting(_ backend: NightlyExportBackend?, ready: Bool = true) {
         exportBackendOverride = backend.map { backend in
+            var testBackend = backend
+            testBackend.ownedSourcePredicate = { NSPredicate(value: true) }
+            return testBackend
+        }
+        if ready { state = .ready }
+    }
+
+    @MainActor
+    func configureWorkoutBackendForTesting(_ backend: WorkoutExportBackend?, ready: Bool = true) {
+        workoutBackendOverride = backend.map { backend in
             var testBackend = backend
             testBackend.ownedSourcePredicate = { NSPredicate(value: true) }
             return testBackend
@@ -184,10 +351,28 @@ final class HealthKitBridge: ObservableObject {
     /// session is "other" because the band did not say what it was.
     static func activityType(for kind: String) -> HKWorkoutActivityType {
         switch kind.lowercased() {
-        case "run": return .running
-        case "walk": return .walking
-        case "lift": return .traditionalStrengthTraining
-        default: return .other
+        case "run", "trailrun", "outdoorrun", "indoorrun", "intervalrun", "treadmill":
+            return .running
+        case "walk", "indoorwalk", "commuting", "dogwalking", "strollerwalking":
+            return .walking
+        case "lift", "strengthtraining", "weightlifting", "powerlifting":
+            return .traditionalStrengthTraining
+        case "cycling", "spin", "cyclingindoor", "mountainbiking":
+            return .cycling
+        case "swimming":
+            return .swimming
+        case "hiking":
+            return .hiking
+        case "yoga", "hotyoga":
+            return .yoga
+        case "rowing":
+            return .rowing
+        case "elliptical":
+            return .elliptical
+        case "hiit":
+            return .highIntensityIntervalTraining
+        default:
+            return .other
         }
     }
 
@@ -214,42 +399,150 @@ final class HealthKitBridge: ObservableObject {
 
     @MainActor
     func export(_ sessions: [ActivitySession]) async {
-        guard state == .ready else { return }
+        guard state == .ready else {
+            lastWorkoutExportReport = ExportReconciliationReport.summarize(
+                available: resolvedWorkoutBackend().isHealthDataAvailable(),
+                ready: false,
+                cancelled: Task.isCancelled,
+                outcomes: []
+            )
+            return
+        }
         // Multiple sync passes may return the same workout in one batch.
         var seen = Set<Int>()
+        var outcomes: [ExportItemOutcome] = []
         for session in sessions.sorted(by: { $0.startUnix < $1.startUnix }) {
+            if Task.isCancelled || state != .ready {
+                outcomes.append(.cancelled)
+                break
+            }
             guard seen.insert(session.startUnix).inserted else { continue }
-            await export(session)
+            if let outcome = await exportDetectedWorkout(session) {
+                outcomes.append(outcome)
+            }
         }
+        lastWorkoutExportReport = ExportReconciliationReport.summarize(
+            available: resolvedWorkoutBackend().isHealthDataAvailable(),
+            ready: state == .ready,
+            cancelled: Task.isCancelled,
+            outcomes: outcomes
+        )
     }
 
     @MainActor
     func export(_ session: ActivitySession) async {
+        let outcome = await exportDetectedWorkout(session)
+        let outcomes = outcome.map { [$0] } ?? []
+        lastWorkoutExportReport = ExportReconciliationReport.summarize(
+            available: resolvedWorkoutBackend().isHealthDataAvailable(),
+            ready: state == .ready,
+            cancelled: Task.isCancelled,
+            outcomes: outcomes
+        )
+    }
+
+    @MainActor
+    private func exportDetectedWorkout(_ session: ActivitySession) async -> ExportItemOutcome? {
         guard state == .ready, session.endUnix > session.startUnix,
-              !isDetectedActivityDeleted(session) else { return }
+              !isDetectedActivityDeleted(session) else { return nil }
+        guard !Task.isCancelled else { return .cancelled }
+        let backend = resolvedWorkoutBackend()
+        guard backend.isHealthDataAvailable(), backend.workoutAuthorized() else { return .cancelled }
+
         let id = Self.externalID(startUnix: session.startUnix)
-        guard workoutsInFlight.insert(id).inserted else { return }
+        guard workoutsInFlight.insert(id).inserted else { return nil }
         defer { workoutsInFlight.remove(id) }
-        guard let alreadySaved = await exists(id), !alreadySaved,
-              state == .ready, !isDetectedActivityDeleted(session) else { return }
+
+        let syncID = "strap-detected-\(session.startUnix)"
+        let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: backend.ownedSourcePredicate(),
+                                                   syncID: syncID)
+        guard let existingAll = await backend.existingWorkouts(predicate) else {
+            return .queryFailed
+        }
+        guard state == .ready, !Task.isCancelled, !isDetectedActivityDeleted(session) else {
+            return .cancelled
+        }
+
+        // External UUID remains the legacy lookup key; HealthKit itself reconciles by
+        // SyncIdentifier/version, not by our custom source tag.
+        func hasOwnershipConflict(_ records: [ExportWorkoutRecord]) -> Bool {
+            records.contains {
+                ($0.syncIdentifier == syncID && ($0.sourceTag != Self.detectedSource || $0.externalUUID != id))
+                    || ($0.externalUUID == id && $0.sourceTag == nil)
+            }
+        }
+        guard !hasOwnershipConflict(existingAll) else { return .ownershipConflict }
+        func owned(_ records: [ExportWorkoutRecord]) -> [ExportWorkoutRecord] {
+            records.filter { $0.externalUUID == id && $0.sourceTag == Self.detectedSource }
+        }
+        let detectedOwned = owned(existingAll)
+
         let start = Date(timeIntervalSince1970: TimeInterval(session.startUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(session.endUnix + 1))
+        let type = Self.activityType(for: session.kind)
+        let targetSteps: Int? = session.steps > 0 ? session.steps : nil
+        let targetMeanHR: Int? = session.meanHR.map { Int($0.rounded()) }
+
+        func matchesTarget(_ record: ExportWorkoutRecord) -> Bool {
+            abs(record.startDate.timeIntervalSince(start)) <= 1
+                && abs(record.endDate.timeIntervalSince(end)) <= 1
+                && record.activityType == type
+                && record.steps == targetSteps
+                && record.meanHR == targetMeanHR
+        }
+
+        func canonicalIndex(in records: [ExportWorkoutRecord]) -> Int? {
+            let latest = records.filter { $0.syncIdentifier == syncID }.compactMap(\.syncVersion).max()
+            return records.firstIndex {
+                $0.syncIdentifier == syncID && ($0.syncVersion ?? 0) > 0
+                    && $0.syncVersion == latest && matchesTarget($0)
+            }
+        }
+        @MainActor
+        func cleanExtras(_ records: [ExportWorkoutRecord], keeping index: Int, saved: Bool) async -> ExportItemOutcome {
+            let extras = records.enumerated().compactMap { $0.offset == index ? nil : $0.element }
+            guard !extras.isEmpty else { return saved ? .saved : .unchanged }
+            guard state == .ready, !Task.isCancelled, !isDetectedActivityDeleted(session) else { return .cancelled }
+            return await backend.deleteRecords(extras) ? .saved : .deleteFailed
+        }
+        if let index = canonicalIndex(in: detectedOwned) {
+            return await cleanExtras(detectedOwned, keeping: index, saved: false)
+        }
+
+        let prior = detectedOwned.filter { $0.syncIdentifier == syncID }.compactMap(\.syncVersion).max() ?? 0
+        guard prior < Int.max else { return .saveFailed }
+        let nextSyncVersion = max(1, prior + 1)
+
         var metadata: [String: Any] = [
             HKMetadataKeyExternalUUID: id,
-            HKMetadataKeySyncIdentifier: id,
-            HKMetadataKeySyncVersion: 1,
+            HKMetadataKeySyncIdentifier: syncID,
+            HKMetadataKeySyncVersion: nextSyncVersion,
             Self.sourceKey: Self.detectedSource
         ]
-        if session.steps > 0 {
-            metadata["com.ribhupanwar.strap.steps"] = session.steps
+        if let targetSteps {
+            metadata["com.ribhupanwar.strap.steps"] = targetSteps
         }
-        if let meanHR = session.meanHR {
-            metadata["com.ribhupanwar.strap.meanHR"] = Int(meanHR.rounded())
+        if let targetMeanHR {
+            metadata["com.ribhupanwar.strap.meanHR"] = targetMeanHR
         }
-        await save(start: start, end: end, type: Self.activityType(for: session.kind), metadata: metadata)
+
+        let savedOk = await backend.saveWorkout(start, end, type, metadata)
+        guard savedOk else { return .saveFailed }
+
         if isDetectedActivityDeleted(session) {
             await deleteDetectedWorkouts(startTimes: [session.startUnix])
+            return .cancelled
         }
+        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        // A successful builder call does not prove this revision won. HealthKit may
+        // already have replaced the previous object; never delete from the stale query.
+        guard let refreshed = await backend.existingWorkouts(predicate) else { return .queryFailed }
+        guard state == .ready, !Task.isCancelled, !isDetectedActivityDeleted(session) else { return .cancelled }
+        guard !hasOwnershipConflict(refreshed) else { return .ownershipConflict }
+        let current = owned(refreshed)
+        guard let index = canonicalIndex(in: current), (current[index].syncVersion ?? 0) >= nextSyncVersion
+        else { return .saveFailed }
+        return await cleanExtras(current, keeping: index, saved: true)
     }
 
     static func detectedWorkoutDeletionPredicate(startTimes: [Int], sourcePredicate: NSPredicate) -> NSPredicate {
@@ -281,7 +574,13 @@ final class HealthKitBridge: ObservableObject {
         let id = Self.externalID(startUnix: record.startedUnix)
         guard workoutsInFlight.insert(id).inserted else { return }
         defer { workoutsInFlight.remove(id) }
-        guard let alreadySaved = await exists(id), !alreadySaved, state == .ready else { return }
+        let backend = resolvedWorkoutBackend()
+        guard backend.isHealthDataAvailable(), backend.workoutAuthorized() else { return }
+        let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: backend.ownedSourcePredicate())
+        // Preserve the old duplicate policy across all app-owned workout sources.
+        // A failed query is not evidence that the workout is absent.
+        guard let existing = await backend.existingWorkouts(predicate),
+              existing.isEmpty, state == .ready, !Task.isCancelled else { return }
         let start = Date(timeIntervalSince1970: TimeInterval(record.startedUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(record.endedUnix))
         guard end > start else { return }
@@ -296,58 +595,42 @@ final class HealthKitBridge: ObservableObject {
         }
         // Live records do not currently preserve a verified sport classification.
         // Export as .other rather than mislabeling them as runs for WHOOP/Strava.
-        await save(start: start, end: end, type: .other, metadata: metadata)
+        _ = await backend.saveWorkout(start, end, .other, metadata)
     }
 
-    @MainActor
-    private func save(
-        start: Date,
-        end: Date,
-        type: HKWorkoutActivityType,
-        metadata: [String: Any]
-    ) async {
-        guard end > start else { return }
-        let configuration = HKWorkoutConfiguration()
-        configuration.activityType = type
-        configuration.locationType = .unknown
-        let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: .local())
-        do {
-            try await builder.beginCollection(at: start)
-            try await builder.addMetadata(metadata)
-            try await builder.endCollection(at: end)
-            guard state == .ready, !Task.isCancelled else {
-                builder.discardWorkout()
-                return
-            }
-            _ = try await builder.finishWorkout()
-        } catch {
-            if state == .ready { state = .failed(error.localizedDescription) }
+    static func workoutLookupPredicate(id: String, sourcePredicate: NSPredicate, syncID: String? = nil) -> NSPredicate {
+        let external = HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
+                                                    operatorType: .equalTo, value: id)
+        var identity: NSPredicate = external
+        if let syncID {
+            identity = NSCompoundPredicate(orPredicateWithSubpredicates: [
+                external, HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeySyncIdentifier,
+                                                       operatorType: .equalTo, value: syncID)
+            ])
         }
-    }
-
-    static func workoutLookupPredicate(id: String, sourcePredicate: NSPredicate) -> NSPredicate {
-        NSCompoundPredicate(andPredicateWithSubpredicates: [
-            sourcePredicate,
-            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
-                                        operatorType: .equalTo, value: id)
-        ])
+        return NSCompoundPredicate(andPredicateWithSubpredicates: [sourcePredicate, identity])
     }
 
     /// Keep compatibility with workouts saved before HealthKit sync IDs were added.
     @MainActor
-    private func exists(_ id: String) async -> Bool? {
+    private func existingWorkouts(predicate: NSPredicate) async -> [ExportWorkoutRecord]? {
         guard Bundle.main.bundleIdentifier != nil else { return nil }
-        let source = HKQuery.predicateForObjects(from: HKSource.default())
-        let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: source)
         for attempt in 0..<3 {
             guard state == .ready, !Task.isCancelled else { return nil }
             do {
                 return try await withCheckedThrowingContinuation { continuation in
-                    let query = HKSampleQuery(sampleType: HKObjectType.workoutType(),
-                                              predicate: predicate, limit: 1, sortDescriptors: nil) {
-                        _, samples, error in
-                        if let error { continuation.resume(throwing: error) }
-                        else { continuation.resume(returning: samples?.isEmpty == false) }
+                    let query = HKSampleQuery(
+                        sampleType: HKObjectType.workoutType(),
+                        predicate: predicate,
+                        limit: HKObjectQueryNoLimit,
+                        sortDescriptors: nil
+                    ) { _, samples, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            let rows = (samples as? [HKWorkout] ?? []).map(ExportWorkoutRecord.init(workout:))
+                            continuation.resume(returning: rows)
+                        }
                     }
                     store.execute(query)
                 }
@@ -358,6 +641,60 @@ final class HealthKitBridge: ObservableObject {
             }
         }
         return nil
+    }
+
+    private func resolvedWorkoutBackend() -> WorkoutExportBackend {
+        if let override = workoutBackendOverride { return override }
+        let storeRef = store
+        return WorkoutExportBackend(
+            isHealthDataAvailable: { HKHealthStore.isHealthDataAvailable() },
+            workoutAuthorized: {
+                storeRef.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized
+            },
+            existingWorkouts: { [weak self] predicate in
+                guard let self else { return nil }
+                return await self.existingWorkouts(predicate: predicate)
+            },
+            saveWorkout: { [weak self] start, end, type, metadata in
+                guard let self else { return false }
+                return await self.saveReturningSuccess(start: start, end: end, type: type, metadata: metadata)
+            },
+            deleteRecords: { [weak self] records in
+                guard let self else { return false }
+                let objects = records.compactMap(\.object)
+                guard objects.count == records.count else { return false }
+                guard !objects.isEmpty else { return true }
+                return await self.deleteExactObjects(objects)
+            }
+        )
+    }
+
+    @MainActor
+    private func saveReturningSuccess(
+        start: Date,
+        end: Date,
+        type: HKWorkoutActivityType,
+        metadata: [String: Any]
+    ) async -> Bool {
+        guard end > start else { return false }
+        let configuration = HKWorkoutConfiguration()
+        configuration.activityType = type
+        configuration.locationType = .unknown
+        let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: .local())
+        do {
+            try await builder.beginCollection(at: start)
+            try await builder.addMetadata(metadata)
+            try await builder.endCollection(at: end)
+            guard state == .ready, !Task.isCancelled else {
+                builder.discardWorkout()
+                return false
+            }
+            _ = try await builder.finishWorkout()
+            return true
+        } catch {
+            if state == .ready { state = .failed(error.localizedDescription) }
+            return false
+        }
     }
 
     // MARK: - OpenStrap Native Nightly RMSSD & Sleep Writer (Phase 14, AGPL-3.0 Attribution)
@@ -424,9 +761,23 @@ final class HealthKitBridge: ObservableObject {
         return JournalStore.dayKey(for: inclusiveEnd, calendar: cal)
     }
 
-    /// Stable logical sleep export identity surviving bedtime/wake boundary refinements
-    /// and manual corrections without generating duplicate or orphaned Apple Health series.
+    /// Stable logical sleep export identity anchored to each session's source
+    /// start second rather than a coarse time bucket, keeping disjoint naps and
+    /// fragmented overnight segments isolated across relaunches and exports.
     static func sleepExternalUUID(for session: SleepSession, calendar baseCalendar: Calendar = .current) -> String {
+        let cal = calendarForSession(session, base: baseCalendar)
+        let dayKey = logicalSleepDayKey(for: session, calendar: cal)
+        let anchorStart = session.sourceStartUnix > 0 ? session.sourceStartUnix : session.startUnix
+        switch session.classification {
+        case .nap:
+            return "strap-sleep-nap-\(dayKey)-\(anchorStart)"
+        case .overnight, .pendingCandidate:
+            return "strap-sleep-overnight-\(dayKey)-\(anchorStart)"
+        }
+    }
+
+    // Read-side migration only. Never write the coarse historical identity.
+    static func legacySleepExternalUUID(for session: SleepSession, calendar baseCalendar: Calendar = .current) -> String {
         let cal = calendarForSession(session, base: baseCalendar)
         let dayKey = logicalSleepDayKey(for: session, calendar: cal)
         switch session.classification {
@@ -542,6 +893,7 @@ final class HealthKitBridge: ObservableObject {
             deleteRecords: { [weak self] records in
                 guard let self else { return false }
                 let objects = records.compactMap(\.object)
+                guard objects.count == records.count else { return false }
                 guard !objects.isEmpty else { return true }
                 return await self.deleteExactObjects(objects)
             }
@@ -552,6 +904,11 @@ final class HealthKitBridge: ObservableObject {
     /// snapshot so overlapping writes/deletes cannot race across HealthKit queries.
     @MainActor
     func exportNightlyMetrics(days: [DayMetrics], sessions: [SleepSession]) async {
+        guard !Task.isCancelled else {
+            lastNightlyExportReport = .summarize(available: resolvedExportBackend().isHealthDataAvailable(),
+                                                 ready: state == .ready, cancelled: true, outcomes: [])
+            return
+        }
         pendingExportSnapshot = (days, sessions)
         if let running = activeExportTask {
             await running.value
@@ -572,7 +929,14 @@ final class HealthKitBridge: ObservableObject {
     @MainActor
     private func runSerializedExportPass(days: [DayMetrics], sessions: [SleepSession]) async {
         let backend = resolvedExportBackend()
-        guard state == .ready, backend.isHealthDataAvailable() else { return }
+        let available = backend.isHealthDataAvailable()
+        guard state == .ready, available else {
+            lastNightlyExportReport = ExportReconciliationReport.summarize(
+                available: available, ready: state == .ready, cancelled: Task.isCancelled, outcomes: []
+            )
+            return
+        }
+        var outcomes: [ExportItemOutcome] = []
         if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
            backend.sleepAuthorized() {
             let qualified = sessions.filter {
@@ -580,22 +944,60 @@ final class HealthKitBridge: ObservableObject {
                     && $0.endUnix > $0.startUnix
                     && ($0.bandSleepConfirmed == true || $0.isEdited)
             }
+            // Protect every active identity, not just the suffix being exported.
+            // Distinct edited sessions may have overlapping source envelopes.
+            let activeExternalUUIDs = Set(sessions.map { Self.sleepExternalUUID(for: $0) })
+            var verifiedIDs = Set<String>()
+            var retirements: [(index: Int, records: [ExportSampleRecord])] = []
             for session in qualified.suffix(14) {
+                if Task.isCancelled || state != .ready {
+                    outcomes.append(.cancelled)
+                    break
+                }
                 let extUUID = Self.sleepExternalUUID(for: session)
                 let samples = Self.sleepSamples(for: session, sleepType: sleepType)
                 guard !samples.isEmpty else { continue }
-                _ = await reconcileSleepExport(
+                let outcome = await reconcileSleepExport(
                     session: session,
                     sleepType: sleepType,
                     externalUUID: extUUID,
+                    activeExternalUUIDs: activeExternalUUIDs,
                     with: samples,
-                    backend: backend
+                    backend: backend,
+                    deferSuperseded: { retirements.append((outcomes.count, $0)) }
                 )
+                outcomes.append(outcome)
+                if outcome == .saved || outcome == .unchanged { verifiedIDs.insert(extUUID) }
+            }
+            // Cross-ID retirements are a second phase: neither an overlapping first
+            // save nor a failed/cancelled second save can erase a sibling's legacy rows.
+            if !outcomes.contains(where: { $0 != .saved && $0 != .unchanged }) {
+                let protectedLegacy = Set<String>(sessions.compactMap { session -> String? in
+                    verifiedIDs.contains(Self.sleepExternalUUID(for: session))
+                        ? nil : Self.legacySleepExternalUUID(for: session)
+                })
+                var retired = Set<UUID>()
+                for item in retirements {
+                    guard state == .ready, !Task.isCancelled else {
+                        outcomes[item.index] = .cancelled
+                        break
+                    }
+                    let obsolete = item.records.filter { row in
+                        guard let id = row.externalUUID, !protectedLegacy.contains(id) else { return false }
+                        return retired.insert(row.recordID).inserted
+                    }
+                    guard !obsolete.isEmpty else { continue }
+                    outcomes[item.index] = await backend.deleteRecords(obsolete) ? .saved : .deleteFailed
+                }
             }
         }
         // Native HealthKit RMSSD (distinct from SDNN — never writes RMSSD into SDNN).
         if let rmssdType = Self.rmssdQuantityType(), backend.rmssdAuthorized() {
             for day in days.suffix(14) {
+                if Task.isCancelled || state != .ready {
+                    outcomes.append(.cancelled)
+                    break
+                }
                 guard let ms = Self.qualifiedRmssdMilliseconds(for: day),
                       let endUnix = day.sleepEndUnix,
                       let window = Self.noonToNoonWindow(endingAtUnix: endUnix + 1),
@@ -612,46 +1014,62 @@ final class HealthKitBridge: ObservableObject {
                         Self.sourceKey: "strap-rmssd"
                     ]
                 )
-                _ = await saveReplacingExternalID(
+                let outcome = await saveReplacingExternalID(
                     of: rmssdType,
                     externalUUID: extUUID,
+                    expectedSourceTag: "strap-rmssd",
                     with: [sample],
                     backend: backend
                 )
+                outcomes.append(outcome)
             }
         }
+        lastNightlyExportReport = ExportReconciliationReport.summarize(
+            available: available,
+            ready: state == .ready,
+            cancelled: Task.isCancelled,
+            outcomes: outcomes
+        )
     }
 
     /// Reconciles STRAP-owned sleep records across stable logical identities AND
-    /// superseded pre-refinement identities sharing the same classification tag
-    /// (`strap-sleep-overnight` vs `strap-sleep-nap`) in the canonical window,
-    /// saving replacements BEFORE deleting superseded objects so save failure never loses data.
+    /// superseded overlapping identities sharing the same classification tag
+    /// (`strap-sleep-overnight` vs `strap-sleep-nap`). Aborts cleanly if existing
+    /// samples cannot be queried, saves replacements BEFORE deleting superseded
+    /// records, and avoids writing duplicate copies when retrying cleanup.
     @MainActor
     private func reconcileSleepExport(
         session: SleepSession,
         sleepType: HKCategoryType,
         externalUUID: String,
+        activeExternalUUIDs: Set<String>,
         with samples: [HKCategorySample],
-        backend: NightlyExportBackend
-    ) async -> Bool {
-        guard !samples.isEmpty else { return false }
+        backend: NightlyExportBackend,
+        deferSuperseded: ([ExportSampleRecord]) -> Void
+    ) async -> ExportItemOutcome {
+        guard !samples.isEmpty else { return .unchanged }
+        guard state == .ready, !Task.isCancelled else { return .cancelled }
         let expectedSourceTag = session.classification == .nap ? "strap-sleep-nap" : "strap-sleep-overnight"
         let start = Date(timeIntervalSince1970: TimeInterval(session.startUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(session.endUnix))
+        let overlapStartUnix = min(session.startUnix, session.sourceStartUnix > 0 ? session.sourceStartUnix : session.startUnix)
+        let overlapEndUnix = max(session.endUnix, session.sourceEndUnix ?? session.endUnix)
+        let overlapStart = Date(timeIntervalSince1970: TimeInterval(overlapStartUnix))
+        let overlapEnd = Date(timeIntervalSince1970: TimeInterval(overlapEndUnix))
         let searchStart: Date
         let searchEnd: Date
         if session.classification == .nap {
-            searchStart = start.addingTimeInterval(-3600)
-            searchEnd = end.addingTimeInterval(3600)
+            searchStart = overlapStart.addingTimeInterval(-3600)
+            searchEnd = overlapEnd.addingTimeInterval(3600)
         } else if let window = Self.noonToNoonWindow(
             endingAtUnix: session.endUnix,
             timezoneIdentifier: session.timezoneIdentifier
         ) {
-            searchStart = min(start, window.start)
-            searchEnd = max(end, window.end)
+            searchStart = min(overlapStart, window.start)
+            searchEnd = max(overlapEnd, window.end)
         } else {
-            searchStart = start.addingTimeInterval(-6 * 3600)
-            searchEnd = end.addingTimeInterval(6 * 3600)
+            searchStart = overlapStart.addingTimeInterval(-6 * 3600)
+            searchEnd = overlapEnd.addingTimeInterval(6 * 3600)
         }
 
         let sourcePred = backend.ownedSourcePredicate()
@@ -666,36 +1084,55 @@ final class HealthKitBridge: ObservableObject {
             options: []
         )
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [sourcePred, tagPred, windowPred])
-        let queried = await backend.existingSamples(sleepType, predicate)
-        let matchingOwned = queried?.filter { record in
-            record.sourceTag == expectedSourceTag
-                && (record.externalUUID == externalUUID || (record.startDate < end && record.endDate > start))
+        guard let queried = await backend.existingSamples(sleepType, predicate) else {
+            return .queryFailed
         }
+        guard state == .ready, !Task.isCancelled else { return .cancelled }
 
-        if let matchingOwned, !matchingOwned.isEmpty,
-           matchingOwned.allSatisfy({ $0.externalUUID == externalUUID }),
-           recordsMatch(matchingOwned, samples) {
-            return true
+        let matchingOwned = queried.filter { record in
+            guard record.sourceTag == expectedSourceTag else { return false }
+            if record.externalUUID == externalUUID { return true }
+            // Overlap can identify obsolete records, but it cannot supersede
+            // a distinct identity still present in the current snapshot.
+            if let otherID = record.externalUUID, activeExternalUUIDs.contains(otherID) {
+                return false
+            }
+            return record.startDate < overlapEnd && record.endDate > overlapStart
         }
-        let savedOk = await backend.saveSamples(samples)
-        guard savedOk else { return false }
-        if let matchingOwned, !matchingOwned.isEmpty {
-            _ = await backend.deleteRecords(matchingOwned)
+        let result = await reconcileMatchedRecords(
+            matchingOwned: matchingOwned.filter { $0.externalUUID == externalUUID },
+            externalUUID: externalUUID,
+            incoming: samples,
+            backend: backend
+        )
+        if result == .saved || result == .unchanged {
+            let superseded = matchingOwned.filter { $0.externalUUID != nil && $0.externalUUID != externalUUID }
+            if !superseded.isEmpty {
+                if result == .saved {
+                    guard state == .ready, !Task.isCancelled else { return .cancelled }
+                    guard let refreshed = await backend.existingSamples(sleepType, predicate) else { return .queryFailed }
+                    let own = refreshed.filter { $0.sourceTag == expectedSourceTag && $0.externalUUID == externalUUID }
+                    guard unmatchedExtrasIfSubsetPresent(in: own, matching: samples) != nil else { return .saveFailed }
+                }
+                deferSuperseded(superseded)
+            }
         }
-        return true
+        return result
     }
 
-    /// Queries existing app-owned objects for `externalUUID` ONLY, skips identical
-    /// payloads, saves new samples BEFORE deleting superseded copies so a save
-    /// failure never erases existing Apple Health records.
+    /// Queries existing app-owned objects for `externalUUID` ONLY, aborts if the
+    /// query fails, skips redundant saves on retry, and saves new samples BEFORE
+    /// deleting superseded copies.
     @MainActor
     private func saveReplacingExternalID(
         of type: HKSampleType,
         externalUUID: String,
+        expectedSourceTag: String,
         with samples: [HKSample],
         backend: NightlyExportBackend
-    ) async -> Bool {
-        guard !samples.isEmpty else { return false }
+    ) async -> ExportItemOutcome {
+        guard !samples.isEmpty else { return .unchanged }
+        guard state == .ready, !Task.isCancelled else { return .cancelled }
         let sourcePred = backend.ownedSourcePredicate()
         let idPred = HKQuery.predicateForObjects(
             withMetadataKey: HKMetadataKeyExternalUUID,
@@ -704,14 +1141,82 @@ final class HealthKitBridge: ObservableObject {
         )
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [sourcePred, idPred])
 
-        let existing = await backend.existingSamples(type, predicate)
-        if let existing, recordsMatch(existing, samples) {
-            return true
+        guard let queried = await backend.existingSamples(type, predicate) else {
+            return .queryFailed
         }
-        let savedOk = await backend.saveSamples(samples)
-        guard savedOk else { return false }
-        if let existing, !existing.isEmpty {
-            _ = await backend.deleteRecords(existing)
+        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        let matchingOwned = queried.filter {
+            $0.externalUUID == externalUUID && $0.sourceTag == expectedSourceTag
+        }
+        return await reconcileMatchedRecords(
+            matchingOwned: matchingOwned,
+            externalUUID: externalUUID,
+            incoming: samples,
+            backend: backend
+        )
+    }
+
+    @MainActor
+    private func reconcileMatchedRecords(
+        matchingOwned: [ExportSampleRecord],
+        externalUUID: String,
+        incoming: [HKSample],
+        backend: NightlyExportBackend
+    ) async -> ExportItemOutcome {
+        let currentExact = matchingOwned.filter { $0.externalUUID == externalUUID }
+        let superseded = matchingOwned.filter { $0.externalUUID != externalUUID }
+
+        if let leftoverDuplicates = unmatchedExtrasIfSubsetPresent(in: currentExact, matching: incoming) {
+            let toDelete = superseded + leftoverDuplicates
+            if toDelete.isEmpty {
+                return .unchanged
+            }
+            guard state == .ready, !Task.isCancelled else { return .cancelled }
+            let deleteOk = await backend.deleteRecords(toDelete)
+            return deleteOk ? .saved : .deleteFailed
+        }
+
+        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        let savedOk = await backend.saveSamples(incoming)
+        guard savedOk else { return .saveFailed }
+
+        if !matchingOwned.isEmpty {
+            guard state == .ready, !Task.isCancelled else { return .cancelled }
+            let deleteOk = await backend.deleteRecords(matchingOwned)
+            return deleteOk ? .saved : .deleteFailed
+        }
+        return .saved
+    }
+
+    private func unmatchedExtrasIfSubsetPresent(
+        in currentExact: [ExportSampleRecord],
+        matching incoming: [HKSample]
+    ) -> [ExportSampleRecord]? {
+        guard currentExact.count >= incoming.count else { return nil }
+        var remaining = currentExact
+        for sample in incoming {
+            guard let idx = remaining.firstIndex(where: { recordMatchesSample($0, sample) }) else {
+                return nil
+            }
+            remaining.remove(at: idx)
+        }
+        return remaining
+    }
+
+    private func recordMatchesSample(_ a: ExportSampleRecord, _ b: HKSample) -> Bool {
+        if abs(a.startDate.timeIntervalSince(b.startDate)) > 1 ||
+           abs(a.endDate.timeIntervalSince(b.endDate)) > 1 {
+            return false
+        }
+        if let qb = b as? HKQuantitySample {
+            let incomingVal = qb.quantity.doubleValue(for: .secondUnit(with: .milli))
+            guard let existingVal = a.quantityDoubleValue,
+                  abs(existingVal - incomingVal) <= 1e-6 else {
+                return false
+            }
+        }
+        if let cb = b as? HKCategorySample, a.categoryValue != cb.value {
+            return false
         }
         return true
     }

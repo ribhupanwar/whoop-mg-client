@@ -69,21 +69,32 @@ struct JournalView: View {
             }
             .pickerStyle(.segmented)
             let rows = JournalQuestion.allCases.compactMap { question in
-                JournalBehaviorComparison.make(question: question,
-                    entries: Array(store.journalEntries.values), days: store.band.days, metric: comparisonMetric)
+                JournalBehaviorComparison.make(
+                    question: question,
+                    entries: Array(store.journalEntries.values),
+                    days: store.band.days,
+                    metric: comparisonMetric,
+                    sleepNeedHours: store.settings.sleepNeedHours,
+                    windowDays: JournalBehaviorComparison.defaultWindowDays,
+                    asOf: Date()
+                )
             }
             if rows.isEmpty {
-                Hint("Needs 14 matched recorded days, including at least 5 explicitly answered Yes and 5 No days for a behavior. Unanswered questions are excluded.")
+                Hint("Needs 14 matched recorded days within the rolling 90-day window, including at least 5 explicitly answered Yes and 5 No days for a behavior. Unanswered entries and days with missing next-day outcomes are excluded.")
             } else {
                 ForEach(rows, id: \.question) { row in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(row.question.label).font(StrapTypography.body(13, weight: .bold))
-                        Text("Yes: \(comparisonMetric.format(row.yesMean)) (n=\(row.yesCount)) · No: \(comparisonMetric.format(row.noMean)) (n=\(row.noCount))")
+                        Text("Yes: \(comparisonMetric.format(row.yesMean)) (n=\(row.yesCount)) · No: \(comparisonMetric.format(row.noMean)) (n=\(row.noCount)) · Δ \(comparisonMetric.formatSignedDelta(row.delta))")
                             .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
+                        if row.excludedMissingOutcomeCount > 0 {
+                            Text("\(row.excludedMissingOutcomeCount) logged day(s) excluded due to missing next-day \(comparisonMetric.rawValue) evidence.")
+                                .font(StrapTypography.body(11)).foregroundStyle(Color.appMuted)
+                        }
                     }
                     .padding(.vertical, 5)
                 }
-                Hint("Compares the next calendar day’s recorded metrics with explicitly logged answers. Observational association only; not a causal effect or score adjustment.")
+                Hint("Rolling 90-day comparison pairing explicit Yes/No logs with the next calendar day’s qualified STRAP metrics. Observational association only (sleep, stress, illness, or training load may confound); not causal and never alters scores.")
             }
         }
     }
@@ -218,57 +229,121 @@ enum JournalDatePresentation {
 }
 
 enum JournalComparisonMetric: String, CaseIterable {
-    case sleep = "Sleep", hrv = "HRV", rhr = "RHR"
+    case recovery = "Recovery", sleep = "Sleep", hrv = "HRV", rhr = "RHR"
+
     func format(_ value: Double) -> String {
         switch self {
-        case .sleep: return String(format: "%.0f%%", value)
+        case .recovery, .sleep: return String(format: "%.0f%%", value)
         case .hrv: return String(format: "%.1f ms", value)
         case .rhr: return String(format: "%.1f bpm", value)
         }
     }
+
+    func formatSignedDelta(_ delta: Double) -> String {
+        switch self {
+        case .recovery, .sleep: return String(format: "%+.0f%%", delta)
+        case .hrv: return String(format: "%+.1f ms", delta)
+        case .rhr: return String(format: "%+.1f bpm", delta)
+        }
+    }
+
     func value(_ day: DayMetrics) -> Double? {
+        value(day, priorDays: [], date: nil, sleepNeedHours: SleepCoach.defaultBaselineHours, calendar: .current)
+    }
+
+    func value(
+        _ day: DayMetrics,
+        priorDays: [DayMetrics],
+        date: Date?,
+        sleepNeedHours: Double = SleepCoach.defaultBaselineHours,
+        calendar: Calendar = .current
+    ) -> Double? {
         guard day.state == "sleep", day.sleepDurationReliable == true else { return nil }
         switch self {
-        case .sleep: return day.sleepPerformancePct.flatMap { $0.isFinite && (0...100).contains($0) ? $0 : nil }
+        case .recovery:
+            guard let date else { return nil }
+            let result = DatedRecovery.evaluate(
+                day: day,
+                priorDays: priorDays,
+                date: date,
+                sleepNeedHours: sleepNeedHours,
+                calendar: calendar
+            ).result
+            return result.score.flatMap { $0.isFinite && (0...100).contains($0) ? $0 : nil }
+        case .sleep:
+            return day.sleepPerformancePct.flatMap { $0.isFinite && (0...100).contains($0) ? $0 : nil }
         case .hrv:
-            guard day.hrvWindowSeconds >= 300, let ln = day.lnRMSSD, ln.isFinite else { return nil }
-            let result = exp(ln)
-            return result.isFinite && result > 0 ? result : nil
+            return DailyMetricPresentation.qualifiedHRV(day)
         case .rhr:
-            guard (day.restingHRWindowSeconds ?? 0) >= 300 else { return nil }
-            return day.restingHR.flatMap { $0.isFinite && (35...220).contains($0) ? $0 : nil }
+            return DailyMetricPresentation.qualifiedRHR(day)
         }
     }
 }
 
 struct JournalBehaviorComparison {
+    static let defaultWindowDays = 90
+
     let question: JournalQuestion
     let yesMean: Double
     let noMean: Double
     let yesCount: Int
     let noCount: Int
+    var excludedMissingOutcomeCount: Int = 0
+    var windowDays: Int? = defaultWindowDays
+    var delta: Double { yesMean - noMean }
 
-    static func make(question: JournalQuestion, entries: [JournalEntry], days: [DayMetrics],
-                     metric: JournalComparisonMetric = .sleep, calendar: Calendar = .current) -> Self? {
+    static func make(
+        question: JournalQuestion,
+        entries: [JournalEntry],
+        days: [DayMetrics],
+        metric: JournalComparisonMetric = .sleep,
+        sleepNeedHours: Double = SleepCoach.defaultBaselineHours,
+        windowDays: Int? = defaultWindowDays,
+        asOf: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Self? {
         let dated = Dictionary(grouping: days, by: \.dateKey)
         let answers = Dictionary(grouping: entries, by: \.dateKey)
         var yes: [Double] = [], no: [Double] = []
+        var excludedMissingOutcome = 0
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.timeZone = calendar.timeZone
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+
+        let windowEnd = calendar.startOfDay(for: asOf)
+        let windowStart = windowDays.flatMap { daysCount -> Date? in
+            guard daysCount > 0 else { return nil }
+            return calendar.date(byAdding: .day, value: -(daysCount - 1), to: windowEnd)
+        }
+
         for (key, group) in answers {
             guard group.count == 1, let answer = group.first?.answers[question.rawValue],
-                  let date = formatter.date(from: key), formatter.string(from: date) == key,
-                  let next = calendar.date(byAdding: .day, value: 1, to: date),
-                  let matches = dated[formatter.string(from: next)], matches.count == 1,
-                  let day = matches.first, let value = metric.value(day) else { continue }
+                  let date = formatter.date(from: key), formatter.string(from: date) == key else { continue }
+            if let windowStart, date < windowStart { continue }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: date),
+                  next <= windowEnd else { continue }
+            guard let matches = dated[formatter.string(from: next)], matches.count == 1,
+                  let day = matches.first,
+                  let value = metric.value(day, priorDays: days, date: next,
+                                           sleepNeedHours: sleepNeedHours, calendar: calendar) else {
+                excludedMissingOutcome += 1
+                continue
+            }
             if answer { yes.append(value) } else { no.append(value) }
         }
         guard yes.count >= 5, no.count >= 5, yes.count + no.count >= 14 else { return nil }
-        return Self(question: question, yesMean: Stats.mean(yes), noMean: Stats.mean(no),
-                    yesCount: yes.count, noCount: no.count)
+        return Self(
+            question: question,
+            yesMean: Stats.mean(yes),
+            noMean: Stats.mean(no),
+            yesCount: yes.count,
+            noCount: no.count,
+            excludedMissingOutcomeCount: excludedMissingOutcome,
+            windowDays: windowDays
+        )
     }
 }
 

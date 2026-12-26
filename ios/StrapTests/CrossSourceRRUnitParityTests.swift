@@ -14,6 +14,7 @@ final class CrossSourceRRUnitParityTests: XCTestCase {
     private func type40Inner(hr: Int, rrMS: [Int]) -> [UInt8] {
         var inner = [UInt8](repeating: 0, count: 10 + rrMS.count * 2)
         inner[0] = 0x28
+        inner[1] = 2
         inner[8] = UInt8(hr)
         inner[9] = UInt8(rrMS.count)
         for (i, ms) in rrMS.enumerated() {
@@ -79,5 +80,75 @@ final class CrossSourceRRUnitParityTests: XCTestCase {
         XCTAssertEqual(sig, beatsMS)
         XCTAssertEqual(type40, v18)
         XCTAssertEqual(type40, sig)
+    }
+
+    func testType40HardeningRevisionsPaddingOffWristAndDiscontinuityRMSSD() throws {
+        func make20(rev: UInt8 = 2, hr: UInt8 = 75, declared: UInt8, rrWords: [UInt16], wearing: UInt8 = 1) -> [UInt8] {
+            var inner = [UInt8](repeating: 0, count: 20)
+            inner[0] = 0x28
+            inner[1] = rev
+            inner[8] = hr
+            inner[9] = declared
+            for (idx, word) in rrWords.prefix(4).enumerated() {
+                inner[10 + 2 * idx] = UInt8(word & 0xFF)
+                inner[10 + 2 * idx + 1] = UInt8(word >> 8)
+            }
+            inner[18] = wearing
+            return inner
+        }
+
+        // Valid rev 1 and rev 2 accepted
+        XCTAssertEqual(Type40HeartRate.parseEnvelope(make20(rev: 1, declared: 2, rrWords: [800, 810]))?.rrMS, [800, 810])
+        XCTAssertEqual(Type40HeartRate.parseEnvelope(make20(rev: 2, declared: 2, rrWords: [800, 810]))?.rrMS, [800, 810])
+
+        // Unsupported revisions 0, 3, 255 rejected
+        for badRev: UInt8 in [0, 3, 255] {
+            XCTAssertNil(Type40HeartRate.parseEnvelope(make20(rev: badRev, declared: 2, rrWords: [800, 810])))
+        }
+
+        // Truncated declared RR rejected (never prefixed)
+        let truncated: [UInt8] = [0x28, 2, 0, 0, 0, 0, 0, 0, 75, 2, 0x20, 0x03]
+        let decTrunc = try XCTUnwrap(Type40HeartRate.parseEnvelope(truncated))
+        XCTAssertEqual(decTrunc.rrMS, [])
+        XCTAssertFalse(decTrunc.rrPaddingValid)
+        XCTAssertEqual(decTrunc.rrRejectionReason, "truncated_rr")
+
+        // Nonzero unused RR slot rejected
+        var dirtyPad = make20(declared: 1, rrWords: [800])
+        dirtyPad[12] = 0x2A
+        dirtyPad[13] = 0x03
+        let decPad = try XCTUnwrap(Type40HeartRate.parseEnvelope(dirtyPad))
+        XCTAssertEqual(decPad.rrMS, [])
+        XCTAssertFalse(decPad.rrPaddingValid)
+        XCTAssertEqual(decPad.rrRejectionReason, "nonzero_unused_padding")
+
+        // Explicit off-wrist with HR=75 and valid RR rejects wearing & RR
+        let offWrist = make20(hr: 75, declared: 2, rrWords: [800, 810], wearing: 0)
+        let decOff = try XCTUnwrap(Type40HeartRate.parseEnvelope(offWrist))
+        XCTAssertEqual(decOff.wearing, false)
+        XCTAssertEqual(decOff.rrMS, [])
+        XCTAssertEqual(decOff.rrRejectionReason, "off_wrist")
+        XCTAssertNil(Type40HeartRate.parse(offWrist))
+
+        // Invalid middle slot [800, 0, 820] preserves discontinuity boundary for RMSSD
+        let middleBad = make20(declared: 3, rrWords: [800, 0, 820])
+        let decMid = try XCTUnwrap(Type40HeartRate.parseEnvelope(middleBad))
+        XCTAssertEqual(decMid.rrMS, [800, 820])
+        XCTAssertEqual(decMid.rrWithInvalidBoundaries, [800, 0, 820])
+
+        let gappedSample = LiveSample(
+            unix: 1_800_000_100,
+            heartRate: 75,
+            rrIntervalsMS: decMid.rrMS,
+            rrDeclaredCount: decMid.rrDeclaredCount,
+            rrInvalidSlotMask: decMid.rrInvalidSlotMask
+        )
+        let gappedHrv = Hrv.fromLiveSamples([gappedSample])
+        XCTAssertNil(gappedHrv.rmssdMS, "Discontinuity between [800, 0, 820] must prevent bridging across missing beat")
+        XCTAssertEqual(gappedHrv.validRRCount, 2)
+
+        // Clean same-second retransmission replaces discontinuous sample
+        let cleanSample = LiveSample(unix: 1_800_000_100, heartRate: 75, rrIntervalsMS: [800, 820])
+        XCTAssertTrue(Hrv.preferRetransmittedRR(cleanSample.rrWithInvalidBoundaries, over: gappedSample.rrWithInvalidBoundaries))
     }
 }

@@ -46,12 +46,32 @@ enum StrapBackup {
             || name == "sleep-recovery" || name.hasPrefix("sleep-recovery/")
             || name == "Strap"
     }
+    // Keep manual ZIP publication and restore admission on the same limits.
+    // Automatic chunked snapshots do not use the ZIP per-entry cap.
+    static let manualZIPMaxEntries = 100_000
+    static let manualZIPMaxEntryBytes: UInt64 = 1_000_000_000
+    static let manualZIPMaxExpandedBytes: UInt64 = 16 * 1024 * 1024 * 1024
+
+    static func validateManualZIPEntries(_ sizes: [UInt64]) throws {
+        guard sizes.count <= manualZIPMaxEntries else {
+            throw failure("Manual ZIP exceeds the supported restore entry count. Use an automatic backup snapshot.")
+        }
+        var total: UInt64 = 0
+        for size in sizes {
+            guard size <= manualZIPMaxEntryBytes, size <= manualZIPMaxExpandedBytes,
+                  total <= manualZIPMaxExpandedBytes - size else {
+                throw failure("Manual ZIP exceeds supported restore size. Use an automatic backup snapshot; existing data is unchanged.")
+            }
+            total += size
+        }
+    }
+
     // Bound expanded data by free storage as well as an absolute safety ceiling.
     // The previous 2 GB aggregate limit rejected legitimately retained history.
     // The per-entry limit stays unchanged pending large-entry/ZIP64 validation.
     static func extractionBudget(availableBytes: Int64?) throws -> UInt64 {
         let reserve: Int64 = 512 * 1024 * 1024
-        let ceiling: UInt64 = 16 * 1024 * 1024 * 1024
+        let ceiling = manualZIPMaxExpandedBytes
         guard let availableBytes, availableBytes > reserve else {
             throw failure("Insufficient or unknown free storage for safe backup verification.")
         }
@@ -129,13 +149,13 @@ enum StrapBackup {
             var count = 0
             for entry in archive {
                 count += 1
-                guard count <= 100_000, entry.type != .symlink else { throw failure("Unsupported backup entries.") }
+                guard count <= manualZIPMaxEntries, entry.type != .symlink else { throw failure("Unsupported backup entries.") }
                 if entry.type == .directory { continue }
                 guard entry.path == "manifest.json" || allowedPath(entry.path), paths.insert(entry.path).inserted else {
                     throw failure("Unsafe, unknown or duplicate backup path: " + entry.path)
                 }
                 let bytes = UInt64(entry.uncompressedSize)
-                guard bytes <= 1_000_000_000, bytes <= budget, size <= budget - bytes else {
+                guard bytes <= manualZIPMaxEntryBytes, bytes <= budget, size <= budget - bytes else {
                     throw failure("Backup exceeds available staging space or supported archive limits.")
                 }
                 size += bytes
@@ -186,7 +206,10 @@ enum StrapBackup {
         decoder.dateDecodingStrategy = .iso8601
         let manifest = try decoder.decode(PersistenceDiagnostics.Manifest.self,
             from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))
-        guard manifest.formatVersion == 1, manifest.purpose == "strap-backup" else { throw failure("Not a supported full STRAP backup.") }
+        // A date-scoped projection is diagnostic evidence, never a restore
+        // source, even when its purpose field contradictorily says backup.
+        guard manifest.formatVersion == 1, manifest.purpose == "strap-backup",
+              manifest.scopedDiagnostic == nil else { throw failure("Not a supported full STRAP backup.") }
         var paths = Set<String>()
         for record in manifest.files where !record.path.hasPrefix("source-inventory/") {
             guard allowedPath(record.path), paths.insert(record.path).inserted else { throw failure("Invalid backup manifest path.") }
@@ -401,7 +424,6 @@ enum StrapBackup {
             }, revisionArchive: fm.fileExists(atPath: source.path) ? source : nil,
                documentsCapturesDirectory: documents.appendingPathComponent("captures", isDirectory: true),
                backupCapturesDirectory: pending.appendingPathComponent("captures", isDirectory: true),
-               legacyLiveRRImported: preview.manifest.database?.liveRRRecords != nil,
                legacyJSON: fm.fileExists(atPath: legacy.path) ? legacy : nil,
                allowMalformedLegacy: fm.fileExists(atPath: source.path)) {
                 for file in files {
@@ -409,11 +431,35 @@ enum StrapBackup {
                     try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,
                                         relativePath: file.path, token: journal.token)
                 }
-                try forEachPreference(pending, wanted: absentSet) { key, value in defaults.set(value, forKey: key) }
+                try forEachPreference(pending, wanted: absentSet) { key, value in
+                    // This preference was absent locally. Reconcile only the adopted
+                    // backup's RR cache; an existing local cache has its own receipt.
+                    if key == "strap.live.rr.samples.v1" {
+                        guard let data = value as? Data else {
+                            throw HistoryDatabase.RejectedRRPreference(message: "Invalid legacy R-R backup preference.")
+                        }
+                        do {
+                            try database.restoreAdoptedLiveRRPreference(data,
+                                source: fm.fileExists(atPath: source.path) ? source : nil)
+                        } catch let error as LegacyJSONArrayReader.Failure {
+                            throw HistoryDatabase.RejectedRRPreference(message: error.localizedDescription)
+                        }
+                    }
+                    defaults.set(value, forKey: key)
+                }
                 guard defaults.synchronize() else { throw failure("Cannot persist restored preferences; SQLite restore rolled back.") }
             }
         } catch {
             try rollback(journal)
+            if let permanent = error as? HistoryDatabase.RejectedRRPreference,
+               try database.rolledBackRestore(token: journal.token) {
+                // The payload/receipt cannot improve on relaunch. Only after both
+                // SQLite and accompanying writes rolled back, retain the archive
+                // for diagnosis outside the startup path rather than blocking forever.
+                let rejected = support.appendingPathComponent("restore-rejected-" + journal.token, isDirectory: true)
+                try fm.moveItem(at: pending, to: rejected)
+                throw failure("Backup was set aside after rollback. " + permanent.message)
+            }
             throw error
         }
         try finish(journal.token)

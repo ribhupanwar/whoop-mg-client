@@ -47,7 +47,11 @@ final class FitnessAgeModelTests: XCTestCase {
             DayMetrics(dateKey: $0, state: "sleep", restingHR: 54,
                        lnRMSSD: 4.0, hrvWindowSeconds: 120,
                        sleepHours: 7.5, sleepStartUnix: nil,
-                       sleepEndUnix: nil, strain: 10, steps: 9000)
+                       sleepEndUnix: nil, strain: 10, steps: 9000,
+                       restingHRWindowSeconds: 300,
+                       stepValidSeconds: 16 * 3600,
+                       stepMaxGapSeconds: 600,
+                       stepCoverageSource: StepCounter.sourceIdentifier)
         }
     }
 
@@ -131,10 +135,11 @@ final class FitnessAgeModelTests: XCTestCase {
 
         let days = recordedDays()
         let firstThree = Array(days.prefix(3))
-        func fourth(state: String = "sleep", steps: Int?) -> DayMetrics {
+        func fourth(state: String = "sleep", steps: Int?, rhrWindow: Int? = 300) -> DayMetrics {
             DayMetrics(dateKey: days[3].dateKey, state: state, restingHR: 54,
                 lnRMSSD: 4, hrvWindowSeconds: 120, sleepHours: 7.5,
-                sleepStartUnix: nil, sleepEndUnix: nil, strain: 10, steps: steps)
+                sleepStartUnix: nil, sleepEndUnix: nil, strain: 10, steps: steps,
+                restingHRWindowSeconds: rhrWindow)
         }
         XCTAssertEqual(evaluate(days: days, detected: [session()], confirmed: false), .blocked(.missingProfile))
         XCTAssertEqual(evaluate(days: days, detected: [session()], sex: .unspecified), .blocked(.missingProfile))
@@ -198,6 +203,111 @@ final class FitnessAgeModelTests: XCTestCase {
         )
         XCTAssertEqual(result?.physicalActivityIndex,
                        alone?.physicalActivityIndex)
+    }
+
+    func testUnqualifiedRestingWindowIsRejectedMatchingDailyMetricPresentation() {
+        // Four sleep days with numeric RHR 54, hrvWindowSeconds 120, and no dedicated
+        // restingHRWindowSeconds: DailyMetricPresentation.qualifiedRHR rejects them,
+        // and FitnessAgeModel must agree rather than admitting unqualified RHR.
+        let unqualified = ["2026-11-08", "2026-11-09", "2026-11-10", "2026-11-11"].map {
+            DayMetrics(dateKey: $0, state: "sleep", restingHR: 54,
+                       lnRMSSD: 4.0, hrvWindowSeconds: 120,
+                       sleepHours: 7.5, sleepStartUnix: nil,
+                       sleepEndUnix: nil, strain: 10, steps: 9000,
+                       stepValidSeconds: 16 * 3600, stepMaxGapSeconds: 600)
+        }
+        XCTAssertTrue(unqualified.allSatisfy { DailyMetricPresentation.qualifiedRHR($0) == nil })
+        let breakdown = FitnessAgeModel.coverageBreakdown(days: unqualified, asOf: referenceDate())
+        XCTAssertEqual(breakdown.restingNights, 0)
+        XCTAssertEqual(breakdown.unqualifiedRestingNights, 4)
+        XCTAssertEqual(breakdown.stepDays, 4)
+        XCTAssertEqual(breakdown.completeStepDays, 4)
+        XCTAssertEqual(
+            FitnessAgeModel.evaluate(age: 35, sex: .male, ageConfirmed: true,
+                                     days: unqualified, detected: [runningSession()],
+                                     live: [], asOf: referenceDate()),
+            .blocked(.insufficientCoverage(restingNights: 0, stepDays: 4))
+        )
+    }
+
+    func testProvenPartialZeroStepDaysAreExcludedWhileLegacyUnknownAndCompleteRowsRemainAdmitted() {
+        let partialZeroDays = ["2026-11-08", "2026-11-09", "2026-11-10", "2026-11-11"].map {
+            DayMetrics(dateKey: $0, state: "sleep", restingHR: 54,
+                       lnRMSSD: 4.0, hrvWindowSeconds: 300,
+                       sleepHours: 7.5, sleepStartUnix: nil,
+                       sleepEndUnix: nil, strain: 10, steps: 0,
+                       restingHRWindowSeconds: 300,
+                       stepValidSeconds: 1800,
+                       stepMaxGapSeconds: 0,
+                       stepCoverageSource: StepCounter.sourceIdentifier)
+        }
+        XCTAssertTrue(partialZeroDays.allSatisfy { $0.stepCoverageClassification == .partial })
+        let partialBreakdown = FitnessAgeModel.coverageBreakdown(days: partialZeroDays, asOf: referenceDate())
+        XCTAssertEqual(partialBreakdown.restingNights, 4)
+        XCTAssertEqual(partialBreakdown.stepDays, 0)
+        XCTAssertEqual(partialBreakdown.partialStepDays, 4)
+        XCTAssertEqual(
+            FitnessAgeModel.evaluate(age: 35, sex: .male, ageConfirmed: true,
+                                     days: partialZeroDays, detected: [runningSession()],
+                                     live: [], asOf: referenceDate()),
+            .blocked(.insufficientCoverage(restingNights: 4, stepDays: 0))
+        )
+
+        // Mix: 2 legacy rows (hrvWindowSeconds: 300, restingHRWindowSeconds: nil, unknown step coverage),
+        // 2 modern complete rows, 1 proven partial zero-step day, 1 unavailable step day in window.
+        let mixed = [
+            DayMetrics(dateKey: "2026-11-05", state: "sleep", restingHR: 54, lnRMSSD: 4.0,
+                       hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: nil, steps: 4200),
+            DayMetrics(dateKey: "2026-11-06", state: "sleep", restingHR: 54, lnRMSSD: 4.0,
+                       hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: nil, steps: 0),
+            DayMetrics(dateKey: "2026-11-07", state: "sleep", restingHR: 54, lnRMSSD: 120,
+                       hrvWindowSeconds: 120, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: nil, steps: 0, restingHRWindowSeconds: 300,
+                       stepValidSeconds: 900, stepMaxGapSeconds: 0),
+            DayMetrics(dateKey: "2026-11-08", state: "sleep", restingHR: 54, lnRMSSD: 120,
+                       hrvWindowSeconds: 120, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: nil, steps: nil, restingHRWindowSeconds: 300),
+            DayMetrics(dateKey: "2026-11-09", state: "sleep", restingHR: 54, lnRMSSD: 120,
+                       hrvWindowSeconds: 120, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: nil, steps: 9500, restingHRWindowSeconds: 300,
+                       stepValidSeconds: 16 * 3600, stepMaxGapSeconds: 600),
+            DayMetrics(dateKey: "2026-11-10", state: "sleep", restingHR: 54, lnRMSSD: 120,
+                       hrvWindowSeconds: 120, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+                       strain: nil, steps: 8800, restingHRWindowSeconds: 300,
+                       stepValidSeconds: 15 * 3600, stepMaxGapSeconds: 300)
+        ]
+        let mixedBreakdown = FitnessAgeModel.coverageBreakdown(days: mixed, asOf: referenceDate())
+        XCTAssertEqual(mixedBreakdown.restingNights, 6)
+        XCTAssertEqual(mixedBreakdown.dedicatedWindowRestingNights, 4)
+        XCTAssertEqual(mixedBreakdown.legacyWindowRestingNights, 2)
+        XCTAssertEqual(mixedBreakdown.stepDays, 4)
+        XCTAssertEqual(mixedBreakdown.completeStepDays, 2)
+        XCTAssertEqual(mixedBreakdown.legacyUnknownStepDays, 2)
+        XCTAssertEqual(mixedBreakdown.partialStepDays, 1)
+        XCTAssertEqual(mixedBreakdown.unavailableStepDays, 1)
+        XCTAssertNotNil(
+            FitnessAgeModel.evaluate(age: 35, sex: .male, ageConfirmed: true,
+                                     days: mixed, detected: [runningSession()],
+                                     live: [], asOf: referenceDate()).snapshot
+        )
+    }
+
+    func testDayMetricsWithStrainPreservesStepCoverageMetadata() {
+        let base = DayMetrics(
+            dateKey: "2026-11-11", state: "sleep", restingHR: 54, lnRMSSD: 4.0,
+            hrvWindowSeconds: 300, sleepHours: 7.5, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 8.0, steps: 9000, restingHRWindowSeconds: 300,
+            stepValidSeconds: 16 * 3600, stepMaxGapSeconds: 600,
+            stepCoverageSource: StepCounter.sourceIdentifier
+        )
+        let updated = base.withStrain(12.5)
+        XCTAssertEqual(updated.strain, 12.5)
+        XCTAssertEqual(updated.stepValidSeconds, 16 * 3600)
+        XCTAssertEqual(updated.stepMaxGapSeconds, 600)
+        XCTAssertEqual(updated.stepCoverageSource, StepCounter.sourceIdentifier)
+        XCTAssertEqual(updated.stepCoverageClassification, .complete)
     }
 }
 

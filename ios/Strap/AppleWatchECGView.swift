@@ -57,9 +57,13 @@ private struct AppleWatchECGDetail: View {
         List {
             Section("Apple Watch recording") {
                 LabeledContent("Recorded", value: recording.startDate.formatted())
+                LabeledContent("Apple Health result", value: AppleWatchECGReader.classificationLabel(recording.classification))
                 if let bpm = recording.averageHeartRate?.doubleValue(for: HKUnit.count().unitDivided(by: .minute())),
                    bpm.isFinite, bpm > 0 {
                     LabeledContent("Average heart rate", value: "\(Int(bpm.rounded())) bpm")
+                }
+                if let hz = recording.samplingFrequency?.doubleValue(for: .hertz()), hz.isFinite, hz > 0 {
+                    LabeledContent("Sample rate", value: "\(Int(hz.rounded())) Hz")
                 }
             }
             Section("Voltage (µV)") {
@@ -115,6 +119,20 @@ final class AppleWatchECGReader {
 
     static func isAppleWatch(productType: String?) -> Bool {
         productType?.hasPrefix("Watch") == true
+    }
+
+    static func classificationLabel(_ classification: HKElectrocardiogram.Classification) -> String {
+        switch classification {
+        case .notSet: return "Not classified by Apple Health"
+        case .sinusRhythm: return "Sinus rhythm (Apple Watch)"
+        case .atrialFibrillation: return "Atrial fibrillation (Apple Watch)"
+        case .inconclusiveLowHeartRate: return "Inconclusive · low heart rate"
+        case .inconclusiveHighHeartRate: return "Inconclusive · high heart rate"
+        case .inconclusivePoorReading: return "Inconclusive · poor recording"
+        case .inconclusiveOther: return "Inconclusive"
+        case .unrecognized: return "Unrecognized"
+        @unknown default: return "Unavailable"
+        }
     }
 
     @MainActor

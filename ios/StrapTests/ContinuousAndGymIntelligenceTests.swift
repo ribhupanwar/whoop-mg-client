@@ -275,6 +275,127 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(Double(summary.totalReps), 12.0, accuracy: 2.0)
     }
 
+    private func persistedWorkout(
+        _ start: Int, _ end: Int,
+        provenance: FirmwareMotionTelemetry.MotionSourceProvenance = .r21Primary,
+        sport: ContinuousActivityIntelligence.SportKind = .walking
+    ) -> ContinuousActivityIntelligence.ContinuousSession {
+        .init(startUnix: start, endUnix: end, sport: sport, confidence: 0.86,
+              provenance: provenance, meanHRBPM: 112, meanDynAccelG: 0.14,
+              pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil)
+    }
+
+    func testContinuousWorkoutDelayedReplayBeyondFixedLookback() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let old = persistedWorkout(10_000, 13_600, provenance: .unavailable)
+        let other = persistedWorkout(13_601, 14_800)
+        for shift in [600, 601, 900] {
+            let source = "device-\(shift)"
+            let corrected = persistedWorkout(10_000 + shift, 13_600, sport: .running)
+            try db.persistContinuousWorkouts(source: source, sessions: [old, other])
+            try db.persistContinuousWorkouts(source: source, sessions: [corrected])
+            // Read using a fresh connection and replay both revisions.
+            let reopened = try HistoryDatabase(url: url)
+            XCTAssertEqual(try reopened.queryContinuousWorkouts(source: source), [corrected, other])
+            try reopened.persistContinuousWorkouts(source: source, sessions: [corrected, old])
+            XCTAssertEqual(try reopened.queryContinuousWorkouts(source: source), [corrected, other])
+        }
+        try db.persistContinuousWorkouts(source: "independent", sessions: [old])
+        XCTAssertEqual(try db.queryContinuousWorkouts(source: "independent"), [old])
+    }
+
+    func testContinuousWorkoutLookupRetainsDisjointAndExactKeySessions() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+        // Short adjacent durable fragments must not be collapsed merely because
+        // their starts are within the legacy jitter tolerance.
+        let a = persistedWorkout(1_000, 1_029)
+        let b = persistedWorkout(1_030, 1_059)
+        try db.persistContinuousWorkouts(source: "adjacent", sessions: [a, b])
+        XCTAssertEqual(try db.queryContinuousWorkouts(source: "adjacent"), [a, b])
+
+        // Legacy overlapping rows may be distinct. When a correction targets
+        // one exact primary key, do not delete another overlapping session.
+        let earlier = persistedWorkout(10_000, 20_000, provenance: .unavailable)
+        let partial = persistedWorkout(12_000, 12_500)
+        let corrected = persistedWorkout(12_000, 20_000, sport: .running)
+        try db.persistContinuousWorkouts(source: "exact", sessions: [earlier, partial])
+        XCTAssertEqual(try db.queryContinuousWorkouts(source: "exact"), [earlier, partial])
+        try db.persistContinuousWorkouts(source: "exact", sessions: [corrected])
+        XCTAssertEqual(try db.queryContinuousWorkouts(source: "exact"), [earlier, corrected])
+    }
+
+    func testContinuousWorkoutLookupBoundCoversAllQualifyingStarts() throws {
+        // Independently compute integer intersection/union; a matching row
+        // cannot fall outside the indexed lookup. Exercise boundary and
+        // very long workouts without constructing any sensor samples.
+        for start in [0, 50, 200, 20_000] {
+            for duration in [1, 30, 60, 120, 601, 2_700, 86_400] {
+                let end = start + duration - 1
+                let bounds = try HistoryDatabase.continuousWorkoutCandidateStarts(start: start, end: end)
+                let starts = Set([0, start, max(0, start - duration), max(0, start - duration - 1),
+                                  max(0, start - 60), max(0, start - 61), end, end + 1,
+                                  start + 60, start + 61])
+                for prevStart in starts {
+                    for prevDuration in [1, duration / 2 + 1, duration, duration * 2] {
+                        let prevEnd = prevStart + prevDuration - 1
+                        let intersection = max(0, min(prevEnd, end) - max(prevStart, start) + 1)
+                        let union = max(prevEnd, end) - min(prevStart, start) + 1
+                        if intersection > 0 && (abs(prevStart - start) <= 60 || intersection * 2 >= union) {
+                            XCTAssertTrue(bounds.contains(prevStart))
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(try HistoryDatabase.continuousWorkoutCandidateStarts(start: Int.max - 1, end: Int.max - 1),
+                       (Int.max - 61)...Int.max)
+        XCTAssertThrowsError(try HistoryDatabase.continuousWorkoutCandidateStarts(start: 0, end: Int.max))
+        XCTAssertThrowsError(try HistoryDatabase.continuousWorkoutCandidateStarts(start: 20, end: 19))
+    }
+
+    func testContinuousWorkoutCorruptPayloadRollsBackBatchWithoutTouchingDistantRows() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("history.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let old = persistedWorkout(10_000, 13_600, provenance: .unavailable)
+        let corrected = persistedWorkout(10_900, 13_600)
+        try db.persistContinuousWorkouts(source: "device", sessions: [old])
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &rawDB), SQLITE_OK)
+        let connection = try XCTUnwrap(rawDB)
+        defer { sqlite3_close(connection) }
+        let badPayload = #"{"startUnix":70000,"sport":"unknown"}"#
+        let corruptSQL = "INSERT INTO continuous_activity_session VALUES ('device', 70000, 'unknown', CAST('\(badPayload)' AS BLOB))"
+        XCTAssertEqual(sqlite3_exec(connection, corruptSQL, nil, nil, nil), SQLITE_OK)
+
+        // The first candidate would replace old; the second must fail to
+        // decode a possible match. Neither earlier replacement nor deletion
+        // may survive the failed transaction, including after reopening.
+        XCTAssertThrowsError(try db.persistContinuousWorkouts(
+            source: "device", sessions: [corrected, persistedWorkout(70_000, 70_300)]))
+        let reopened = try HistoryDatabase(url: url)
+        XCTAssertEqual(try reopened.queryContinuousWorkouts(source: "device", beforeStartUnix: 70_000), [old])
+        // A disjoint valid replay should not decode or erase a distant row.
+        try reopened.persistContinuousWorkouts(source: "device", sessions: [corrected])
+        XCTAssertEqual(try reopened.queryContinuousWorkouts(source: "device", beforeStartUnix: 70_000), [corrected])
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(connection,
+            "SELECT payload FROM continuous_activity_session WHERE source='device' AND start_unix=70000",
+            -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_bytes(statement, 0), Int32(badPayload.utf8.count))
+    }
+
     func testHistoryDatabasePersistsAndDeduplicatesContinuousWorkouts() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

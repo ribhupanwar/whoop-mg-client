@@ -427,6 +427,39 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         let summaryHR = run.watchMetrics?.meanHeartRate.flatMap {
             $0.isFinite && (30...240).contains(Int($0.rounded())) ? Int($0.rounded()) : nil
         }
+        let rawSegments = run.effectiveRouteSegments
+        let workoutSegments: [StravaWorkoutSegment] = rawSegments.count >= 2
+            ? rawSegments.enumerated().compactMap { idx, seg in
+                let validPts = seg.filter {
+                    $0.unix.isFinite && $0.latitude.isFinite && (-90...90).contains($0.latitude)
+                        && $0.longitude.isFinite && (-180...180).contains($0.longitude)
+                }.sorted { $0.unix < $1.unix }
+                guard let first = validPts.first, let last = validPts.last else { return nil }
+                var dist = 0.0
+                for pIdx in 1..<validPts.count {
+                    let a = validPts[pIdx - 1], b = validPts[pIdx]
+                    let lat1 = a.latitude * .pi / 180.0
+                    let lat2 = b.latitude * .pi / 180.0
+                    let dLat = (b.latitude - a.latitude) * .pi / 180.0
+                    let dLon = (b.longitude - a.longitude) * .pi / 180.0
+                    let sLat = sin(dLat / 2.0), sLon = sin(dLon / 2.0)
+                    let h = sLat * sLat + cos(lat1) * cos(lat2) * sLon * sLon
+                    dist += 2.0 * 6_371_000.0 * atan2(sqrt(h), sqrt(max(0.0, 1.0 - h)))
+                }
+                let segHRs = validPts.compactMap { hrBySecond[Int($0.unix.rounded())] }
+                let segAvg = segHRs.isEmpty ? nil : Int((Double(segHRs.reduce(0, +)) / Double(segHRs.count)).rounded())
+                return StravaWorkoutSegment(
+                    startUnix: first.unix,
+                    endUnix: max(first.unix, last.unix),
+                    label: "Segment \(idx + 1)",
+                    sport: sport,
+                    distanceMeters: dist,
+                    avgHeartRateBPM: segAvg ?? summaryHR,
+                    maxHeartRateBPM: segHRs.max(),
+                    repCount: nil
+                )
+            }
+            : []
         return StravaCanonicalWorkout(
             canonicalID: StravaCanonicalWorkout.canonicalRunID(for: run.id),
             source: run.watchMetrics != nil ? .watchRun : .phoneGPSRun,
@@ -441,23 +474,46 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             isIndoor: !hasGPS,
             savedToHealthKit: run.watchMetrics?.savedToAppleHealth ?? false,
             samples: sorted,
-            segments: [],
+            segments: workoutSegments,
             summaryAvgHeartRateBPM: summaryHR,
             summaryMaxHeartRateBPM: nil,
             summaryHeartRateSampleCount: run.watchMetrics?.heartRateSampleCount
         )
     }
 
+    /// The two stores share timestamps, not a device-generated workout UUID.
+    /// Both record types derive their ID from startUnix alone. An exact interval
+    /// wins; otherwise both records must describe a majority of the same time.
+    /// Conflicting plausible sports are ambiguous, regardless of SQL row order.
+    nonisolated static func matchedBandSport(
+        session: ActivitySession, candidates: [ContinuousActivityIntelligence.ContinuousSession]
+    ) -> String {
+        let start = session.startUnix, end = session.endUnix
+        guard end > start else { return session.kind }
+        var exact = Set<String>(), plausible = Set<String>()
+        for c in candidates where c.endUnix > c.startUnix {
+            if c.startUnix == start && c.endUnix == end { exact.insert(c.sport.rawValue); continue }
+            let overlap = Double(min(end, c.endUnix)) - Double(max(start, c.startUnix))
+            let union = Double(max(end, c.endUnix)) - Double(min(start, c.startUnix))
+            if overlap > union / 2 { plausible.insert(c.sport.rawValue) }
+        }
+        let kinds = exact.isEmpty ? plausible : exact
+        guard kinds.count == 1, let kind = kinds.first,
+              kind != ContinuousActivityIntelligence.SportKind.unknown.rawValue,
+              kind != ContinuousActivityIntelligence.SportKind.stationaryRest.rawValue else { return session.kind }
+        return kind
+    }
+
     static func canonicalWorkout(
         from bandSession: ActivitySession,
         heartRates: [(unix: Int, bpm: Int)],
         gymSets: [GymExerciseIntelligence.ExerciseSetSegment] = [],
-        continuousHint: ContinuousActivityIntelligence.ContinuousSession? = nil
+        continuousCandidates: [ContinuousActivityIntelligence.ContinuousSession] = []
     ) -> StravaCanonicalWorkout? {
         guard bandSession.endUnix > bandSession.startUnix, bandSession.durationS >= 60 else { return nil }
         let startU = Double(bandSession.startUnix)
         let endU = Double(bandSession.endUnix)
-        let effectiveKindRaw = continuousHint?.sport.rawValue ?? bandSession.kind
+        let effectiveKindRaw = matchedBandSport(session: bandSession, candidates: continuousCandidates)
         let sport = StravaSportKind(strapActivityKind: effectiveKindRaw, hasGPS: false)
 
         var byUnix: [Int: Int] = [:]
@@ -531,7 +587,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         bandSession: ActivitySession,
         heartRates: [(unix: Int, bpm: Int)],
         gymSets: [GymExerciseIntelligence.ExerciseSetSegment] = [],
-        continuousHint: ContinuousActivityIntelligence.ContinuousSession? = nil,
+        continuousCandidates: [ContinuousActivityIntelligence.ContinuousSession] = [],
         now: Date = Date()
     ) async -> Bool {
         guard let creds = credentials, creds.isConfigured, creds.autoUploadBandWorkouts else { return false }
@@ -541,7 +597,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             from: bandSession,
             heartRates: heartRates,
             gymSets: gymSets,
-            continuousHint: continuousHint
+            continuousCandidates: continuousCandidates
         ) else { return false }
         return await enqueueAndFlush(workout, format: .fit)
     }

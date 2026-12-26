@@ -49,7 +49,7 @@ final class LiveHeartRateStateTests: XCTestCase {
         XCTAssertEqual(LiveHeartRateState.indicatorFraction(bpm: 230), 1)
     }
     func testType40OffsetsRRUnitsAndHistoryExclusion() {
-        var frame: [UInt8] = [0x28, 0, 0, 0, 0, 0, 0, 0, 82, 2, 0x84, 0x03, 0x8e, 0x03]
+        var frame: [UInt8] = [0x28, 2, 0, 0, 0, 0, 0, 0, 82, 2, 0x84, 0x03, 0x8e, 0x03]
         XCTAssertEqual(Type40HeartRate.parse(frame), Type40HeartRate.Reading(bpm: 82, rrMS: [900, 910]))
         frame[0] = 0x2f
         XCTAssertNil(Type40HeartRate.parse(frame), "A historical packet is not a live packet")
@@ -62,7 +62,7 @@ final class LiveHeartRateStateTests: XCTestCase {
     }
     func testType40RRBoundariesAndTruncatedPayloadDoNotInventBeats() {
         // Synthetic protocol fixtures: assert parser safety, not device-level validation.
-        let prefix: [UInt8] = [0x28, 0, 0, 0, 0, 0, 0, 0, 82]
+        let prefix: [UInt8] = [0x28, 2, 0, 0, 0, 0, 0, 0, 82]
         let fourBeats = prefix + [4, 0xC8, 0x00, 0x20, 0x03, 0xB8, 0x0B, 0xB9, 0x0B]
         XCTAssertEqual(Type40HeartRate.parse(fourBeats)?.rrMS, [200, 800, 3000])
         XCTAssertEqual(Type40HeartRate.parse(fourBeats)?.bpm, 82)
@@ -77,7 +77,7 @@ final class LiveHeartRateStateTests: XCTestCase {
     }
 
     func testType40ZeroCountAndInvalidIntervalsKeepOnlyMeasuredBPM() {
-        let prefix: [UInt8] = [0x28, 0, 0, 0, 0, 0, 0, 0, 82]
+        let prefix: [UInt8] = [0x28, 2, 0, 0, 0, 0, 0, 0, 82]
         XCTAssertEqual(Type40HeartRate.parse(prefix + [0])?.rrMS, [])
         // Zero, 199 ms, and 3001 ms are not valid measured RR intervals.
         let invalid = prefix + [3, 0x00, 0x00, 0xC7, 0x00, 0xB9, 0x0B]
@@ -89,7 +89,7 @@ final class LiveHeartRateStateTests: XCTestCase {
     }
 
     func testType40DoesNotTreatHistoryOrInvalidHeartRateAsLive() {
-        let frame: [UInt8] = [0x28, 0, 0, 0, 0, 0, 0, 0, 82, 1, 0x20, 0x03]
+        let frame: [UInt8] = [0x28, 2, 0, 0, 0, 0, 0, 0, 82, 1, 0x20, 0x03]
         XCTAssertEqual(Type40HeartRate.parse(frame)?.rrMS, [800])
         var history = frame
         history[0] = 0x2F

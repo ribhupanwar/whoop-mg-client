@@ -56,8 +56,11 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     var liveStepSessionSnapshot: ((UUID, Date) -> LiveStepSummary?)?
     var liveStepSessionFinalizer: ((UUID, Bool, Date) -> LiveStepSummary?)?
 
+    private var pendingFinish: WorkoutSession?
+    private var recoveredFinishOnly = false
     private let history: WorkoutHistory
     private let now: () -> Date
+    private let notifyStrava: (WorkoutSession, Bool) -> Void
     private let exportRunToHealth: Bool
     private let manager = CLLocationManager()
     private var activeSince: Date?
@@ -99,8 +102,17 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         history: WorkoutHistory,
         now: @escaping () -> Date = { Date() },
         exportRunToHealth: Bool = true,
-        voiceSpeakOverride: ((String) -> Void)? = nil
+        voiceSpeakOverride: ((String) -> Void)? = nil,
+        notifyStrava: @escaping (WorkoutSession, Bool) -> Void = { session, exportsHealth in
+            Task { @MainActor in
+                await StravaDirectSyncManager.shared.enqueueIfPermitted(
+                    workoutSession: session,
+                    savedToHealthKit: exportsHealth && RecordedRunHealthRelay.shared.hasCompletedOrPartialExport(sessionID: session.id)
+                )
+            }
+        }
     ) {
+        self.notifyStrava = notifyStrava
         self.history = history
         self.now = now
         self.exportRunToHealth = exportRunToHealth
@@ -114,6 +126,25 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
         manager.delegate = self
+        // Recovery never auto-exports, and does not synthesize missing active-recorder state.
+        do {
+            if let intent = try history.pendingFinish() {
+                if savedWorkouts.contains(intent) {
+                    _ = history.clearPendingFinish(id: intent.id)
+                } else {
+                    pendingFinish = intent
+                    currentSession = intent
+                    elapsedSeconds = intent.metrics.elapsedSeconds
+                    distanceMeters = intent.metrics.distanceMeters
+                    recoveredFinishOnly = true
+                    saveFailed = true
+                    phase = .paused
+                    status = "Workout finish recovered. Retry saving or discard."
+                }
+            }
+        } catch {
+            status = "Workout finish archive unavailable; existing data preserved."
+        }
     }
 
     func updateProfile(weightKg: Double?, maxHR: Double?, restingHR: Double?, sex: Sex?, heightCm: Double?, age: Int?) {
@@ -217,7 +248,11 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     func resume(automatic: Bool) {
-        guard phase == .paused else { return }
+        guard phase == .paused, !recoveredFinishOnly else { return }
+        if let intent = pendingFinish {
+            guard !automatic, history.clearPendingFinish(id: intent.id) else { return }
+            pendingFinish = nil
+        }
         if !automatic {
             autoPauseMonitor.markManualResume()
         }
@@ -252,7 +287,11 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
 
     func stop(save: Bool = true) {
         guard phase == .recording || phase == .paused else { return }
-        let endDate = now()
+        let endDate = pendingFinish?.endedAt ?? now()
+        if !save, let intent = pendingFinish, !history.clearPendingFinish(id: intent.id) {
+            status = "Could not discard the saved finish request."
+            return
+        }
         if phase == .recording {
             freezeTime(at: endDate)
             exportPauseStarted = endDate
@@ -262,42 +301,48 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         breakEnergyInterval()
         reconcileGPS()
 
-        if save, var session = currentSession {
-            session.endedAt = endDate
-            session.phase = .saved
+        if save, let original = currentSession {
+            var session = pendingFinish ?? original
             let kind = WorkoutActivityAttributes.displayKind(session.activityKind)
             let eligibleForStepEstimate = (kind == .walking || kind == .running)
-            let finalizedSteps = eligibleForStepEstimate
-                ? liveStepSessionSnapshot?(session.id, endDate) ?? liveStepSummary
-                : nil
-            session.metrics = WorkoutMetrics(
-                elapsedSeconds: elapsedSeconds,
-                distanceMeters: distanceMeters,
-                averageHeartRate: liveHeartRateSummary.average,
-                maximumHeartRate: liveHeartRateSummary.maximum,
-                calories: liveCalories,
-                activityStrain: liveActivityStrain,
-                splits: buildSplits(),
-                steps: finalizedSteps?.steps,
-                cadenceSPM: finalizedSteps?.cadenceSPM,
-                stepsAreEstimated: finalizedSteps?.isEstimated
-            )
-            session.route = route.map { loc in
-                WorkoutRoutePoint(
-                    latitude: loc.coordinate.latitude,
-                    longitude: loc.coordinate.longitude,
-                    unix: loc.timestamp.timeIntervalSince1970,
-                    accuracyMeters: loc.horizontalAccuracy,
-                    heartRate: nil // HR is sampled separately
+            if pendingFinish == nil {
+                session.endedAt = endDate
+                session.phase = .saved
+                let finalizedSteps = eligibleForStepEstimate
+                    ? liveStepSessionSnapshot?(session.id, endDate) ?? liveStepSummary
+                    : nil
+                session.metrics = WorkoutMetrics(
+                    elapsedSeconds: elapsedSeconds,
+                    distanceMeters: distanceMeters,
+                    averageHeartRate: liveHeartRateSummary.average,
+                    maximumHeartRate: liveHeartRateSummary.maximum,
+                    calories: liveCalories,
+                    activityStrain: liveActivityStrain,
+                    splits: buildSplits(),
+                    steps: finalizedSteps?.steps,
+                    cadenceSPM: finalizedSteps?.cadenceSPM,
+                    stepsAreEstimated: finalizedSteps?.isEstimated
                 )
+                session.route = route.map { loc in
+                    WorkoutRoutePoint(
+                        latitude: loc.coordinate.latitude,
+                        longitude: loc.coordinate.longitude,
+                        unix: loc.timestamp.timeIntervalSince1970,
+                        accuracyMeters: loc.horizontalAccuracy,
+                        heartRate: nil // HR is sampled separately
+                    )
+                }
+                session.exportHeartRate = exportHeartRate
+                var pauses = exportPauses
+                if let pause = exportPauseStarted, endDate > pause {
+                    pauses.append(.init(start: pause, end: endDate))
+                }
+                session.exportPauses = pauses
+                pendingFinish = session
+                if let finalizedSteps { liveStepSummary = finalizedSteps }
             }
-            session.exportHeartRate = exportHeartRate
-            var pauses = exportPauses
-            if let pause = exportPauseStarted, endDate > pause {
-                pauses.append(.init(start: pause, end: endDate))
-            }
-            session.exportPauses = pauses
-            guard history.save(session) else {
+            let commit = history.commitFinish(session)
+            guard commit != .rejected else {
                 saveFailed = true
                 status = "Workout couldn’t be saved."
                 phase = .paused
@@ -305,10 +350,14 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             }
             saveFailed = false
             exportPauseStarted = nil
-            _ = liveStepSessionFinalizer?(session.id, eligibleForStepEstimate, endDate)
-            if let finalizedSteps { liveStepSummary = finalizedSteps }
+            _ = history.clearPendingFinish(id: session.id)
+            pendingFinish = nil
+            recoveredFinishOnly = false
+            if commit == .inserted {
+                _ = liveStepSessionFinalizer?(session.id, eligibleForStepEstimate, endDate)
+            }
             // Separate diagnostic evidence, after the ordinary workout save succeeds.
-            if exportRunToHealth, let evidence = calorieShadow.evidence(for: session),
+            if commit == .inserted, exportRunToHealth, let evidence = calorieShadow.evidence(for: session),
                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
                 do { try WorkoutCalorieShadowCapture.write(evidence, support: support) }
                 catch { BLEDiagnosticLog.shared.log("Calorie shadow diagnostic write failed; workout preserved") }
@@ -317,7 +366,7 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             // Deliver saved runs to the opt-in Health relay without opening Integrations.
             // WorkoutPort can then auto-sync the Health workout to Strava when configured.
             // The relay owns deduplication, authorization and failure status; local save is final.
-            if exportRunToHealth {
+            if commit == .inserted, exportRunToHealth {
                 Task { @MainActor in
                     if RecordedRunHealthRelay.activityType(session.activityKind) == .running {
                         await RecordedRunHealthRelay.shared.export(session)
@@ -327,15 +376,10 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             currentSession = session
             phase = .saved
             status = String(format: "Saved · %.2f km · %d:%02d", distanceMeters / 1000, elapsedSeconds / 60, elapsedSeconds % 60)
-            Task { @MainActor [session] in
-                var savedSession = session
-                savedSession.phase = .saved
-                await StravaDirectSyncManager.shared.enqueueIfPermitted(
-                    workoutSession: savedSession,
-                    savedToHealthKit: exportRunToHealth && RecordedRunHealthRelay.shared.hasCompletedOrPartialExport(sessionID: savedSession.id)
-                )
-            }
+            if commit == .inserted { notifyStrava(session, exportRunToHealth) }
         } else {
+            pendingFinish = nil
+            recoveredFinishOnly = false
             if let discardedID = currentSession?.id {
                 _ = liveStepSessionFinalizer?(discardedID, false, endDate)
             }

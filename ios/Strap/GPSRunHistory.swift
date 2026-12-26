@@ -40,6 +40,15 @@ struct GPSRunRecord: Codable, Identifiable, Equatable {
     let route: [GPSRunPoint]
     var watchMetrics: WatchMetrics? = nil
     var vo2Observation: RunningVO2Observation? = nil
+    var routeSegments: [[GPSRunPoint]]? = nil
+
+    var effectiveRouteSegments: [[GPSRunPoint]] {
+        if let routeSegments {
+            let nonEmpty = routeSegments.filter { !$0.isEmpty }
+            if !nonEmpty.isEmpty { return nonEmpty }
+        }
+        return route.isEmpty ? [] : [route]
+    }
 
     var paceSecondsPerKM: Double? {
         guard distanceMeters >= 100, movingSeconds > 0 else { return nil }

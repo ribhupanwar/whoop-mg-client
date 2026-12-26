@@ -77,6 +77,18 @@ final class BLEDiagnosticLog {
 
     func rotatedBackupURL() -> URL { backupURL }
 
+    /// A bounded diagnostics read must not race rotation or a half-written
+    /// line. The production log is serialized with its writer; test/fixture
+    /// directories use their own immutable files, never the live container.
+    func withStableExportFiles<T>(documents: URL, _ body: ([URL]) throws -> T) rethrows -> T {
+        let requested = documents.appendingPathComponent("ble-diagnostics.log")
+        let rotated = documents.appendingPathComponent("ble-diagnostics.log.1")
+        if requested.standardizedFileURL == url.standardizedFileURL {
+            return try queue.sync { try body([backupURL, url]) }
+        }
+        return try body([rotated, requested])
+    }
+
     func fileSizes() -> (primaryBytes: Int, backupBytes: Int) {
         queue.sync {
             (Self.fileSize(at: url), Self.fileSize(at: backupURL))

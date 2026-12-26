@@ -15,9 +15,15 @@ import random
 import struct
 import unittest
 
-from whoop.constants import HardwareEvent, PacketType
+from whoop.constants import Command, CommandResult, HardwareEvent, PacketType
 from whoop.framing import GEN4_PROFILE, GEN5_PROFILE, build_frame, parse_frame
-from whoop.packets import EVENT_NAMES, decode_event, decode_gen5_hello_body
+from whoop.packets import (
+    EVENT_NAMES,
+    decode_command_response,
+    decode_event,
+    decode_gen5_hello_body,
+    decode_puffin_event,
+)
 
 
 def _event_frame(eid: int, body: bytes, unix: int = 1_795_000_000, subsec: int = 16384) -> bytes:
@@ -196,6 +202,72 @@ class TestFirmwareEventDiagnostics(unittest.TestCase):
             corrupted = bytearray(frame)
             corrupted[bit_idx] ^= 1 << rng.randint(0, 7)
             self.assertIsNone(parse_frame(bytes(corrupted), GEN5_PROFILE))
+
+    def test_event_01_live_mutation_gates_puffin_pack0x97_and_hello_unknown_wrist(self) -> None:
+        # 1. Truncated declared=20 / body=10 battery event preserves diagnostic record but blocks live mutation
+        hdr_trunc = struct.pack("<BBH IHH", PacketType.EVENT, 1, 3, 1_795_000_010, 0, 20)
+        body_10 = bytes([2]) + struct.pack("<I", 337) + b"\x00\x00\x00\x00\x01"
+        ev_trunc = decode_event(hdr_trunc + body_10)
+        self.assertIsNotNone(ev_trunc)
+        self.assertFalse(ev_trunc.envelope_complete)
+        self.assertNotIn("battery_pct", ev_trunc.decoded)
+
+        # 2. Incomplete type-48 wrist event does not mutate wrist state
+        hdr_wrist = struct.pack("<BBH IHH", PacketType.EVENT, 2, HardwareEvent.WRIST_OFF, 1_795_000_011, 0, 4)
+        ev_wrist_trunc = decode_event(hdr_wrist + b"\x01\x02")
+        self.assertIsNotNone(ev_wrist_trunc)
+        self.assertFalse(ev_wrist_trunc.envelope_complete)
+        self.assertNotIn("on_wrist", ev_wrist_trunc.decoded)
+
+        # 3. Charger 117 with 255 stays unknown; valid status 2 stays True
+        ev_chg_255 = decode_event(_event_frame(HardwareEvent.CHARGER_STATUS_CHANGED, bytes([1, 255, 0, 0])))
+        self.assertIsNotNone(ev_chg_255)
+        self.assertNotIn("charging", ev_chg_255.decoded)
+        ev_chg_2 = decode_event(_event_frame(HardwareEvent.CHARGER_STATUS_CHANGED, bytes([1, 2, 0, 0])))
+        self.assertTrue(ev_chg_2.decoded["charging"])
+
+        # 4. Pack 0x97 unsupported revision 255 and ambiguous status 2
+        resp_rev255 = bytes([PacketType.COMMAND_RESPONSE, 1, Command.GET_BATTERY_PACK_INFO, 1, CommandResult.SUCCESS, 255]) + bytes(27)
+        dec_255 = decode_command_response(resp_rev255)
+        self.assertIsNotNone(dec_255)
+        self.assertFalse(dec_255.decoded["revision_supported"])
+        self.assertNotIn("attached", dec_255.decoded)
+
+        body_st2 = bytearray(28)
+        body_st2[0] = 1
+        body_st2[1] = 1
+        body_st2[27] = 2
+        dec_st2 = decode_command_response(bytes([PacketType.COMMAND_RESPONSE, 2, Command.GET_BATTERY_PACK_INFO, 2, CommandResult.SUCCESS]) + bytes(body_st2))
+        self.assertIsNotNone(dec_st2)
+        self.assertTrue(dec_st2.decoded["attached"])
+        self.assertFalse(dec_st2.decoded["status_known"])
+
+        # 5. Puffin unknown subtype and attach-only without valid SoC
+        p_unk = decode_puffin_event(struct.pack("<BBHIHH", PacketType.PUFFIN_EVENTS, 1, 0x0099, 1_795_000_020, 0, 4) + b"\x01\x02\x03\x04")
+        self.assertIsNotNone(p_unk)
+        self.assertTrue(p_unk.envelope_complete)
+        self.assertIsNone(p_unk.battery_pct)
+        self.assertIsNone(p_unk.serial)
+
+        p_body = bytearray(32)
+        p_body[2:7] = b"PK123"
+        struct.pack_into("<H", p_body, 30, 0xFFFF)  # invalid SoC sentinel
+        p_att = decode_puffin_event(struct.pack("<BBHIHH", PacketType.PUFFIN_EVENTS, 2, 0x0014, 1_795_000_021, 0, 32) + bytes(p_body))
+        self.assertIsNotNone(p_att)
+        self.assertTrue(p_att.envelope_complete)
+        self.assertEqual(p_att.serial, "PK123")
+        self.assertIsNone(p_att.battery_pct)
+
+        # 6. HELLO unknown revision rejected; unknown wrist byte stays None
+        bad_hello = bytearray(104)
+        bad_hello[0] = 255
+        self.assertIsNone(decode_gen5_hello_body(bytes(bad_hello)))
+        unk_wrist = bytearray(104)
+        unk_wrist[0] = 1
+        unk_wrist[102] = 2
+        info = decode_gen5_hello_body(bytes(unk_wrist))
+        self.assertIsNotNone(info)
+        self.assertIsNone(info.wrist_on)
 
 
 if __name__ == "__main__":

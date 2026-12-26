@@ -508,6 +508,87 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
         XCTAssertEqual(DailyAnalysis.recoveryDay(for: newer, in: days)?.sleepEndUnix, nextWake - 1)
     }
 
+    func testManualWakeReceiptSurvivesFullyContainedPreTapRefinementAcrossRefreshAndRelaunch() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let base = Int(try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 25, hour: 0))).timeIntervalSince1970)
+        let wake = base + 7 * 3600
+        let tap = wake + 300
+        func session(start: Int, end: Int, edited: Bool = false) -> SleepSession {
+            SleepSession(version: SleepSession.algorithmVersion,
+                sourceStartUnix: start, startUnix: start, endUnix: end,
+                staging: .unavailable, heartRate: [], movementBouts: 0,
+                isEdited: edited, sourceEndUnix: end, timezoneIdentifier: "UTC")
+        }
+        let original = session(start: base + 3 * 3600, end: wake)
+        let early = session(start: base, end: wake)
+        let latePreTap = session(start: base, end: wake + 120)
+        XCTAssertFalse(early.matchesSameLogicalNight(expectedSessionID: original.lifecycleID),
+                       "Ordinary two-hour identity guard must remain unchanged")
+        XCTAssertTrue(early.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap))
+        XCTAssertTrue(latePreTap.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap))
+        let suite = "SleepWakeContained-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(original.lifecycleID, forKey: "strap.manuallyEndedSleepSessionID")
+        defaults.set(tap, forKey: "strap.manuallyEndedSleepAtUnix")
+
+        // Exercise actual summary boundary reset and the relaunch receipt
+        // reconciliation repeatedly. These are known synthetic canonical
+        // sessions (not a new detector/physiological accuracy claim).
+        for candidate in [original, early, latePreTap, early, latePreTap] {
+            var refreshed = CaptureSummary.empty
+            refreshed.sleepSessions = [candidate]
+            refreshed.refreshLatestSleepBoundaryEvidence(samples: [])
+            XCTAssertTrue(refreshed.latestSleepWakePending)
+            let saved = SavedBandMetrics(days: [], summary: refreshed,
+                sleepAnalysis: nil, estimatedSleepPerformance: nil)
+            let reloaded = try JSONDecoder().decode(SavedBandMetrics.self,
+                from: JSONEncoder().encode(saved))
+            let restored = try XCTUnwrap(SavedBandMetrics.restoringManualWake(
+                in: reloaded.summary, defaults: defaults))
+            XCTAssertEqual(restored.latestSleepSession, candidate)
+            XCTAssertEqual(restored.confirmedWakeSessionID, candidate.lifecycleID)
+            XCTAssertNil(restored.confirmedOnsetSessionID, "Manual wake is not onset evidence")
+            XCTAssertFalse(restored.latestSleepWakePending)
+            XCTAssertFalse(HomeSleepPresentation.shouldOfferEndSleep(session: restored.latestSleepSession,
+                wakePending: restored.latestSleepWakePending))
+            XCTAssertEqual(HomeSleepPresentation.resolve(isCurrentDay: true, isPreview: false,
+                phase: .idle, wakePending: restored.latestSleepWakePending,
+                onsetPending: restored.latestSleepOnsetPending), .onsetPending)
+            XCTAssertEqual(defaults.string(forKey: "strap.manuallyEndedSleepSessionID"), original.lifecycleID)
+            XCTAssertEqual(defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int, tap)
+        }
+
+        let postTap = session(start: base, end: tap + 600)
+        let ambiguous = session(start: base, end: wake - 60)
+        let newNight = session(start: base + 19 * 3600, end: base + 25 * 3600)
+        let tooLong = session(start: base - 19 * 3600, end: wake)
+        let edited = session(start: base, end: wake, edited: true)
+        for candidate in [postTap, ambiguous, newNight, tooLong, edited] {
+            XCTAssertFalse(candidate.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap))
+        }
+        XCTAssertFalse(early.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: nil),
+                       "Incomplete legacy receipt must not authorize broadened identity")
+        XCTAssertFalse(early.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: wake - 1))
+        XCTAssertFalse(early.matchesManualWake(sessionID: "invalid-receipt", confirmedAtUnix: tap))
+
+        // Genuinely extended and disjoint sessions still need their own End
+        // action. A manual edit remains authoritative, not re-acknowledged.
+        for candidate in [postTap, newNight] {
+            var summary = CaptureSummary.empty
+            summary.sleepSessions = [candidate]
+            summary.refreshLatestSleepBoundaryEvidence(samples: [])
+            let restored = try XCTUnwrap(SavedBandMetrics.restoringManualWake(in: summary, defaults: defaults))
+            XCTAssertTrue(restored.latestSleepWakePending)
+            XCTAssertTrue(HomeSleepPresentation.shouldOfferEndSleep(session: restored.latestSleepSession,
+                wakePending: restored.latestSleepWakePending))
+        }
+        XCTAssertFalse(HomeSleepPresentation.shouldOfferEndSleep(session: edited, wakePending: true))
+        XCTAssertFalse(HomeSleepPresentation.shouldOfferEndSleep(session: nil, wakePending: true))
+    }
+
     func testMorningWakeAcknowledgementSurvivesBoundaryChurnButNotNewNight() throws {
         let start = 1_800_000_000
         let end = start + 6 * 3600

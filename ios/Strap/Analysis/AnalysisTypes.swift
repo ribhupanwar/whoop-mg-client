@@ -516,7 +516,10 @@ struct DayMetrics: Identifiable, Equatable, Codable {
             oxygenCandidatePct: oxygenCandidatePct,
             oxygenCandidateRecipe: oxygenCandidateRecipe,
             zoneCoverageStartUnix: newCoverageStart ?? zoneCoverageStartUnix,
-            zoneCoverageEndUnix: newCoverageEnd ?? zoneCoverageEndUnix
+            zoneCoverageEndUnix: newCoverageEnd ?? zoneCoverageEndUnix,
+            stepValidSeconds: stepValidSeconds,
+            stepMaxGapSeconds: stepMaxGapSeconds,
+            stepCoverageSource: stepCoverageSource
         )
     }
 

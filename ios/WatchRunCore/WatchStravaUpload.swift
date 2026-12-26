@@ -296,12 +296,17 @@ enum WatchStravaGPXEncoder {
     }
 
     static func canonicalWorkout(from run: WatchRun) -> StravaCanonicalWorkout {
-        let validFixes = run.segments
-            .flatMap { $0 }
-            .filter {
+        let gpsSegments: [[WatchFix]] = run.segments.compactMap { seg in
+            let valid = seg.filter {
                 $0.latitude.isFinite && (-90...90).contains($0.latitude)
                     && $0.longitude.isFinite && (-180...180).contains($0.longitude)
+                    && $0.date.timeIntervalSince1970.isFinite
             }
+            .sorted { $0.date < $1.date }
+            return valid.isEmpty ? nil : valid
+        }
+        let validFixes = gpsSegments
+            .flatMap { $0 }
             .sorted { $0.date < $1.date }
         let hasGPS = validFixes.count >= 2
         let summaryHR: Int? = {
@@ -326,6 +331,25 @@ enum WatchStravaGPXEncoder {
             ))
             lastUnix = u
         }
+        let workoutSegments: [StravaWorkoutSegment] = gpsSegments.count >= 2
+            ? gpsSegments.enumerated().compactMap { idx, seg in
+                guard let first = seg.first, let last = seg.last else { return nil }
+                var dist = 0.0
+                for pIdx in 1..<seg.count {
+                    dist += seg[pIdx - 1].distance(to: seg[pIdx])
+                }
+                return StravaWorkoutSegment(
+                    startUnix: first.date.timeIntervalSince1970,
+                    endUnix: max(first.date.timeIntervalSince1970, last.date.timeIntervalSince1970),
+                    label: "Segment \(idx + 1)",
+                    sport: .run,
+                    distanceMeters: dist,
+                    avgHeartRateBPM: summaryHR,
+                    maxHeartRateBPM: nil,
+                    repCount: nil
+                )
+            }
+            : []
         let endUnix = (run.endedAt ?? run.startedAt).timeIntervalSince1970
         let sport: StravaSportKind = hasGPS ? .run : .indoorRun
         return StravaCanonicalWorkout(
@@ -342,7 +366,7 @@ enum WatchStravaGPXEncoder {
             isIndoor: !hasGPS,
             savedToHealthKit: run.healthSaved,
             samples: samples,
-            segments: [],
+            segments: workoutSegments,
             summaryAvgHeartRateBPM: summaryHR,
             summaryMaxHeartRateBPM: nil,
             summaryHeartRateSampleCount: run.heartRateSampleCount
@@ -388,6 +412,40 @@ final class WatchStravaUploadQueue {
         var legacyWatchRun: WatchRun?
         var format: StravaUploadFormat
         var createdAtUnix: TimeInterval
+        var revision: Int = 1
+        var ownerAthleteID: Int? = nil
+
+        init(
+            storageKey: String,
+            canonicalID: String,
+            workout: StravaCanonicalWorkout,
+            legacyWatchRun: WatchRun?,
+            format: StravaUploadFormat,
+            createdAtUnix: TimeInterval,
+            revision: Int = 1,
+            ownerAthleteID: Int? = nil
+        ) {
+            self.storageKey = storageKey
+            self.canonicalID = canonicalID
+            self.workout = workout
+            self.legacyWatchRun = legacyWatchRun
+            self.format = format
+            self.createdAtUnix = createdAtUnix
+            self.revision = revision
+            self.ownerAthleteID = ownerAthleteID
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            storageKey = try c.decode(String.self, forKey: .storageKey)
+            canonicalID = try c.decode(String.self, forKey: .canonicalID)
+            workout = try c.decode(StravaCanonicalWorkout.self, forKey: .workout)
+            legacyWatchRun = try c.decodeIfPresent(WatchRun.self, forKey: .legacyWatchRun)
+            format = try c.decode(StravaUploadFormat.self, forKey: .format)
+            createdAtUnix = try c.decode(TimeInterval.self, forKey: .createdAtUnix)
+            revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 1
+            ownerAthleteID = try c.decodeIfPresent(Int.self, forKey: .ownerAthleteID)
+        }
     }
 
     struct InFlightAttempt: Codable, Equatable {
@@ -609,7 +667,9 @@ final class WatchStravaUploadQueue {
 
     func enqueue(
         _ workout: StravaCanonicalWorkout,
-        format: StravaUploadFormat = .fit
+        format: StravaUploadFormat = .fit,
+        revision: Int = 1,
+        ownerAthleteID: Int? = nil
     ) throws -> Bool {
         try workout.validateForUpload()
         let existingIDs = try readUploadedIDs()
@@ -630,14 +690,30 @@ final class WatchStravaUploadQueue {
         if FileManager.default.fileExists(atPath: url.path) {
             return false
         }
+        let resolvedOwner = ownerAthleteID ?? (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
         let job = QueuedJob(
             storageKey: workout.canonicalID,
             canonicalID: workout.canonicalID,
             workout: workout,
             legacyWatchRun: nil,
             format: format,
-            createdAtUnix: nowProvider().timeIntervalSince1970
+            createdAtUnix: nowProvider().timeIntervalSince1970,
+            revision: revision,
+            ownerAthleteID: resolvedOwner
         )
+        try files.write(job, to: url)
+        return true
+    }
+
+    /// Explicitly authorizes transferring a pending workout owned by another
+    /// Strava athlete to `athleteID`. Without explicit call, another account's
+    /// queued workout is never uploaded on account switch.
+    func authorizeQueuedJob(canonicalID: String, forAthleteID athleteID: Int) throws -> Bool {
+        let sanitized = canonicalID.replacingOccurrences(of: "/", with: "_")
+        let url = jobsDir.appendingPathComponent(sanitized + ".json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        var job = try files.read(QueuedJob.self, at: url)
+        job.ownerAthleteID = athleteID
         try files.write(job, to: url)
         return true
     }
@@ -652,8 +728,38 @@ final class WatchStravaUploadQueue {
         startedAtUnix: Double,
         endedAtUnix: Double,
         distanceMeters: Double,
-        legacyRunID: String? = nil
+        legacyRunID: String? = nil,
+        revision: Int? = nil,
+        athleteID: Int? = nil
     ) throws {
+        if let athleteID {
+            _ = try switchAccount(to: athleteID)
+        }
+        let activeAthleteID = athleteID ?? (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
+
+        // Locate exact matching outbox storage keys BEFORE persisting uploaded IDs
+        // so matching files are actually deleted once the durable receipt succeeds.
+        var matchingStorageKeys: [String] = []
+        if let urls = try? FileManager.default.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: nil) {
+            for url in urls where url.pathExtension == "json" {
+                guard let job = try? files.read(QueuedJob.self, at: url) else { continue }
+                if job.canonicalID == canonicalID || job.storageKey == canonicalID ||
+                    (legacyRunID != nil && job.storageKey == legacyRunID) {
+                    matchingStorageKeys.append(job.storageKey)
+                }
+            }
+        }
+        if let urls = try? FileManager.default.contentsOfDirectory(at: legacyQueueDir, includingPropertiesForKeys: nil) {
+            for url in urls where url.pathExtension == "json" {
+                guard let run = try? files.read(WatchRun.self, at: url) else { continue }
+                let runCanonical = StravaCanonicalWorkout.canonicalRunID(for: run.id)
+                if runCanonical == canonicalID || run.id.uuidString == canonicalID ||
+                    (legacyRunID != nil && run.id.uuidString == legacyRunID) {
+                    matchingStorageKeys.append(run.id.uuidString)
+                }
+            }
+        }
+
         var ids = try readUploadedIDs()
         ids.insert(canonicalID)
         if let legacyRunID { ids.insert(legacyRunID) }
@@ -670,14 +776,25 @@ final class WatchStravaUploadQueue {
             startedAtUnix: startedAtUnix,
             endedAtUnix: endedAtUnix,
             distanceMeters: distanceMeters,
-            uploadedAtUnix: nowProvider().timeIntervalSince1970
+            uploadedAtUnix: nowProvider().timeIntervalSince1970,
+            revision: revision,
+            athleteID: activeAthleteID
         )
         try files.write(receipts, to: receiptsLedgerURL)
 
-        // Remove matching pending files atomically
-        for candidate in pendingJobs() where candidate.canonicalID == canonicalID
-            || (legacyRunID != nil && candidate.storageKey == legacyRunID) {
-            removeQueuedFile(for: candidate.storageKey)
+        // Verify durable persisted receipt is readable on disk BEFORE removing any outbox file.
+        let persistedIDs = try readUploadedIDs()
+        let persistedReceipts = try uploadedReceipts()
+        guard persistedIDs.contains(canonicalID),
+              let savedReceipt = persistedReceipts[canonicalID],
+              savedReceipt.canonicalID == canonicalID,
+              savedReceipt.revision == revision,
+              savedReceipt.athleteID == activeAthleteID else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+
+        for key in Set(matchingStorageKeys) {
+            removeQueuedFile(for: key)
         }
     }
 
@@ -712,14 +829,18 @@ final class WatchStravaUploadQueue {
         pendingJobs().count
     }
 
-    private func pendingJobs() -> [QueuedJob] {
+    private func pendingJobs(activeAthleteID: Int? = nil) -> [QueuedJob] {
         let uploaded = uploadedIDs()
         let receipts = (try? uploadedReceipts()) ?? [:]
+        let currentAthleteID = activeAthleteID ?? (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
         var jobsByKey: [String: QueuedJob] = [:]
 
         if let urls = try? FileManager.default.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: nil) {
             for url in urls where url.pathExtension == "json" {
                 if let job = try? files.read(QueuedJob.self, at: url) {
+                    if let owner = job.ownerAthleteID, let current = currentAthleteID, owner != current {
+                        continue
+                    }
                     guard !isAlreadyUploaded(
                         storageKey: job.storageKey,
                         canonicalID: job.canonicalID,
@@ -812,6 +933,7 @@ final class WatchStravaUploadQueue {
         ids.insert(job.canonicalID)
         try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
 
+        let activeAthleteID = (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
         var receipts = try uploadedReceipts()
         let receipt = StravaUploadedReceipt(
             canonicalID: job.canonicalID,
@@ -823,10 +945,19 @@ final class WatchStravaUploadQueue {
             startedAtUnix: job.workout.startedAtUnix,
             endedAtUnix: job.workout.endedAtUnix,
             distanceMeters: job.workout.distanceMeters,
-            uploadedAtUnix: nowProvider().timeIntervalSince1970
+            uploadedAtUnix: nowProvider().timeIntervalSince1970,
+            revision: job.revision,
+            athleteID: activeAthleteID
         )
         receipts[job.canonicalID] = receipt
         try files.write(receipts, to: receiptsLedgerURL)
+
+        let verifiedIDs = try readUploadedIDs()
+        let verifiedReceipts = try uploadedReceipts()
+        guard verifiedIDs.contains(job.canonicalID),
+              verifiedReceipts[job.canonicalID]?.revision == job.revision else {
+            throw CocoaError(.fileWriteUnknown)
+        }
 
         var accepted = try readAccepted()
         if accepted.removeValue(forKey: job.storageKey) != nil || accepted.removeValue(forKey: job.canonicalID) != nil {

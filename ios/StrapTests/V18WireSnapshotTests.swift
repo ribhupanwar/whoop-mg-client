@@ -57,7 +57,8 @@ final class V18WireSnapshotTests: XCTestCase {
         XCTAssertEqual(evidence.statusWordsRaw, [0, 1, 2])
         XCTAssertEqual(evidence.oxygenRaw74, 98)
         XCTAssertNil(snapshot.psnrB)
-        XCTAssertTrue(evidence.opticalSummary.contains("0x80 (unavailable)"))
+        XCTAssertTrue(evidence.opticalSummary.contains("0x80 (unavailable or lower rail)"))
+        XCTAssertTrue(evidence.cardiacSummary.contains("byte 29: 65 (raw; model age unknown)"))
         XCTAssertEqual(snapshot.sampleObservedAt, measuredAt)
         XCTAssertTrue(snapshot.isContactFresh(at: now))
         XCTAssertFalse(snapshot.isSampleFresh(at: now))
@@ -68,6 +69,58 @@ final class V18WireSnapshotTests: XCTestCase {
         old.wireEvidence = nil
         XCTAssertNil(try JSONDecoder().decode(NativeSensorSnapshot.self,
             from: JSONEncoder().encode(old)).wireEvidence)
+    }
+
+
+    func testOpticalDiagnosticsUseDisjointPopulationsAndPreserveUnknownStatus() throws {
+        let known: [UInt16] = [0x50, 0x51, 0x52]
+        let noSatQualification: [UInt16] = [0x50, 0x0C01, 0x0C06]
+        // Match Python actual-wire test vectors and the same pre-existing thresholds.
+        let cases: [(name: String, quality: UInt8, psnr: Int, motion: Float, words: [UInt16],
+                     hr: UInt8, expected: [Int])] = [
+            ("old contradiction", 40, 3, 0.20, known, 120, [0, 60, 0, 60, 0, 0]),
+            ("pSNR conflict", 200, 3, 0.20, noSatQualification, 120, [0, 60, 0, 0, 0, 60]),
+            ("clean control", 255, 35, 0.01, known, 120, [60, 0, 0, 60, 0, 0]),
+            ("saturated control", 255, 35, 0.20, [0x4050, 0x51, 0x52], 120, [0, 60, 0, 0, 60, 0]),
+            ("quiet poor quality", 40, 3, 0.01, known, 120, [0, 0, 60, 60, 0, 0]),
+            ("unknown saturation", 255, 35, 0.01, noSatQualification, 120, [0, 0, 60, 0, 0, 60]),
+            ("ambiguous signed floor", 255, -128, 0.01, known, 120, [0, 0, 60, 60, 0, 0]),
+            ("off wrist", 255, 35, 0.01, known, 0, [0, 0, 60, 60, 0, 0]),
+            ("missing motion", 255, 35, .nan, known, 120, [0, 0, 60, 60, 0, 0])
+        ]
+        for c in cases {
+            var rows: [V18Sample] = []
+            for second in 0..<60 {
+                var bytes = [UInt8](repeating: 0, count: 112)
+                bytes[0] = 47; bytes[1] = 18; bytes[2] = 128
+                put32(UInt32(second), at: 3, into: &bytes)
+                put32(unix + UInt32(second), at: 7, into: &bytes)
+                bytes[14] = c.hr; bytes[15] = 1
+                put16(500, at: 16, into: &bytes)
+                bytes[28] = 128; bytes[29] = 120; bytes[32] = c.quality
+                put32(c.motion.bitPattern, at: 33, into: &bytes)
+                put32(Float(-1).bitPattern, at: 41, into: &bytes)
+                put16(3400, at: 65, into: &bytes)
+                for (i, word) in c.words.enumerated() {
+                    put16(word, at: 67 + 2*i, into: &bytes)
+                }
+                bytes[100] = UInt8(truncatingIfNeeded: c.psnr)
+                bytes[101] = bytes[100]
+                let row = try XCTUnwrap(V18Decoder.decode(bytes))
+                XCTAssertEqual(row.heartRate, Int(c.hr), c.name)
+                XCTAssertEqual(row.heartRateAlt, 120, c.name)
+                if c.psnr == -128 { XCTAssertNil(row.availablePSNRA, c.name) }
+                rows.append(row)
+            }
+            let report = DataQuality.opticalDiagnostics(rows)
+            XCTAssertEqual(report.total, 60, c.name)
+            XCTAssertEqual([report.qualified, report.contaminated, report.unqualified,
+                            report.nonSaturated, report.saturated, report.saturationUnknown],
+                           c.expected, c.name)
+            XCTAssertEqual(report.qualified + report.contaminated + report.unqualified, report.total, c.name)
+            XCTAssertEqual(report.nonSaturated + report.saturated + report.saturationUnknown, report.total, c.name)
+        }
+        XCTAssertEqual(DataQuality.opticalDiagnostics([]).total, 0)
     }
 
     func testLegacyAndStatusOnlyEvidenceDoNotInventMissingWireFields() throws {

@@ -16,6 +16,9 @@ struct BandHardwareEventPacket: Equatable {
     let timestamp: UInt32?
     let subsecQ15: UInt16?
     let payload: [UInt8]
+    let declaredBodyLength: Int?
+    let envelopeComplete: Bool
+    let isValidLiveMutation: Bool
 
     var isKnown: Bool { event != nil }
 
@@ -29,7 +32,10 @@ struct BandHardwareEventPacket: Equatable {
         event: BandHardwareEvent?,
         timestamp: UInt32?,
         subsecQ15: UInt16? = nil,
-        payload: [UInt8]
+        payload: [UInt8],
+        declaredBodyLength: Int? = nil,
+        envelopeComplete: Bool = true,
+        isValidLiveMutation: Bool? = nil
     ) {
         self.rawOpcode = rawOpcode
         self.rawEventID = rawEventID ?? UInt16(rawOpcode)
@@ -37,6 +43,9 @@ struct BandHardwareEventPacket: Equatable {
         self.timestamp = timestamp
         self.subsecQ15 = subsecQ15
         self.payload = payload
+        self.declaredBodyLength = declaredBodyLength
+        self.envelopeComplete = envelopeComplete
+        self.isValidLiveMutation = isValidLiveMutation ?? (envelopeComplete && event != nil)
     }
 
     /// Decode inner payload after CRC-validated Format-1 frame extraction.
@@ -67,14 +76,30 @@ struct BandHardwareEventPacket: Equatable {
                 ? (UInt16(inner[8]) | (UInt16(inner[9]) << 8))
                 : nil
             let payload: [UInt8]
+            let declaredLen: Int?
+            let complete: Bool
             if inner.count >= 12 {
                 let declaredBodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
+                declaredLen = declaredBodyLen
+                complete = inner.count >= 12 + declaredBodyLen
                 let bodyEnd = min(inner.count, 12 + declaredBodyLen)
                 payload = Array(inner[12..<bodyEnd])
             } else if inner.count > 8 {
+                declaredLen = nil
+                complete = false
                 payload = Array(inner.dropFirst(8))
             } else {
+                declaredLen = nil
+                complete = false
                 payload = []
+            }
+            var validEnums = complete && resolvedEvent != nil
+            if complete && (eventID == 110 || eventID == 117) {
+                if eventID == 110 {
+                    validEnums = payload.count == 8 && payload[0] == 1 && payload[2] <= 1
+                } else {
+                    validEnums = payload.count == 4 && payload[0] == 1 && payload[1] <= 3
+                }
             }
             return BandHardwareEventPacket(
                 rawOpcode: opcode,
@@ -82,7 +107,10 @@ struct BandHardwareEventPacket: Equatable {
                 event: resolvedEvent,
                 timestamp: ts,
                 subsecQ15: subsec,
-                payload: payload
+                payload: payload,
+                declaredBodyLength: declaredLen,
+                envelopeComplete: complete,
+                isValidLiveMutation: validEnums
             )
         } else if inner[0] == 0x36 {
             // Puffin battery-pack event frames use PacketType 0x36 (handled separately).
@@ -95,13 +123,17 @@ struct BandHardwareEventPacket: Equatable {
             // These IDs overlap other packet namespaces. Recognize them only
             // in the explicit framed 0x30 event envelope, not legacy bytes.
             let event = candidate?.sensorIntegrityDiagnostic == nil ? candidate : nil
+            let legacyComplete = inner.count == 1
             return BandHardwareEventPacket(
                 rawOpcode: opcode,
                 rawEventID: UInt16(opcode),
                 event: event,
                 timestamp: nil,
                 subsecQ15: nil,
-                payload: payload
+                payload: payload,
+                declaredBodyLength: nil,
+                envelopeComplete: legacyComplete,
+                isValidLiveMutation: legacyComplete && event != nil
             )
         }
     }
@@ -243,6 +275,7 @@ struct PuffinPackEvent: Equatable {
     let batteryPercent: Double?
     let serial: String?
     let btAddress: String?
+    let envelopeComplete: Bool
 
     static func decode(_ inner: [UInt8]) -> PuffinPackEvent? {
         guard inner.count >= 12, inner[0] == 0x36 else { return nil }
@@ -250,8 +283,19 @@ struct PuffinPackEvent: Equatable {
         let unix = UInt32(inner[4]) | (UInt32(inner[5]) << 8) | (UInt32(inner[6]) << 16) | (UInt32(inner[7]) << 24)
         let subsec = UInt16(inner[8]) | (UInt16(inner[9]) << 8)
         let bodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
-        let bodyEnd = min(inner.count, 12 + bodyLen)
-        let body = Array(inner[12..<bodyEnd])
+        let complete = inner.count >= 12 + bodyLen
+        guard complete else {
+            return PuffinPackEvent(
+                subEventID: subEventID,
+                strapUnix: unix,
+                subsecQ15: subsec,
+                batteryPercent: nil,
+                serial: nil,
+                btAddress: nil,
+                envelopeComplete: false
+            )
+        }
+        let body = Array(inner[12..<(12 + bodyLen)])
 
         var pct: Double? = nil
         var serial: String? = nil
@@ -276,7 +320,8 @@ struct PuffinPackEvent: Equatable {
             subsecQ15: subsec,
             batteryPercent: pct,
             serial: serial,
-            btAddress: btAddr
+            btAddress: btAddr,
+            envelopeComplete: true
         )
     }
 }
@@ -298,6 +343,7 @@ struct WhoopStatusPacket: Equatable {
     let contactState: WristContactState
     let conditionPagesBehind: Int?
     let conditionWristStateRaw: UInt8?
+    let envelopeComplete: Bool
 
     init(
         rawBatteryTenths: Int?,
@@ -307,7 +353,8 @@ struct WhoopStatusPacket: Equatable {
         wristStateRaw: UInt16?,
         contactState: WristContactState,
         conditionPagesBehind: Int? = nil,
-        conditionWristStateRaw: UInt8? = nil
+        conditionWristStateRaw: UInt8? = nil,
+        envelopeComplete: Bool = true
     ) {
         self.rawBatteryTenths = rawBatteryTenths
         self.batteryPercent = batteryPercent
@@ -317,11 +364,15 @@ struct WhoopStatusPacket: Equatable {
         self.contactState = contactState
         self.conditionPagesBehind = conditionPagesBehind
         self.conditionWristStateRaw = conditionWristStateRaw
+        self.envelopeComplete = envelopeComplete
     }
 
     static func decode(_ inner: [UInt8]) -> WhoopStatusPacket? {
         guard inner.count >= 12, inner[0] == 0x30 else { return nil }
         let eventID = UInt16(inner[2]) | (UInt16(inner[3]) << 8)
+
+        let declaredLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
+        let complete = inner.count >= 12 + declaredLen
 
         if eventID == 0x0003 {
             guard inner.count >= 17, inner[12] == 0x02 else { return nil }
@@ -343,14 +394,24 @@ struct WhoopStatusPacket: Equatable {
                     mv = Int(rawMV)
                 }
             }
-            let charging: Bool? = inner.count >= 22 ? (inner[21] != 0) : nil
+            let charging: Bool?
+            if inner.count >= 22 {
+                switch inner[21] {
+                case 0: charging = false
+                case 1: charging = true
+                default: charging = nil
+                }
+            } else {
+                charging = nil
+            }
             return WhoopStatusPacket(
                 rawBatteryTenths: tenths,
                 batteryPercent: batteryPct,
                 batteryMV: mv,
                 isCharging: charging,
                 wristStateRaw: nil,
-                contactState: .unknown
+                contactState: .unknown,
+                envelopeComplete: complete
             )
         } else if eventID == 0x001D, inner.count >= 20 {
             let pagesBehind = Int(
@@ -362,7 +423,16 @@ struct WhoopStatusPacket: Equatable {
             let socRaw = Int(inner[18]) | (Int(inner[19]) << 8)
             let tenths = socRaw <= 1000 ? socRaw : nil
             let batteryPct = tenths.map { Double($0) / 10.0 }
-            let charging: Bool? = inner.count >= 22 ? (inner[21] != 0) : nil
+            let charging: Bool?
+            if inner.count >= 22 {
+                switch inner[21] {
+                case 0: charging = false
+                case 1: charging = true
+                default: charging = nil
+                }
+            } else {
+                charging = nil
+            }
             let wristCondRaw: UInt8? = inner.count >= 23 ? inner[22] : nil
             return WhoopStatusPacket(
                 rawBatteryTenths: tenths,
@@ -372,7 +442,8 @@ struct WhoopStatusPacket: Equatable {
                 wristStateRaw: nil,
                 contactState: .unknown,
                 conditionPagesBehind: pagesBehind,
-                conditionWristStateRaw: wristCondRaw
+                conditionWristStateRaw: wristCondRaw,
+                envelopeComplete: complete
             )
         }
         return nil
