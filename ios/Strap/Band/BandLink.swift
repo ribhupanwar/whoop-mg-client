@@ -5498,7 +5498,7 @@ final class BandLink: NSObject, ObservableObject {
         let reference: StressEngineV2.QuietAwakeReference?
         if hrBondConfirmed, let peerID = peripheral?.identifier.uuidString,
            let personal = personalStressReferenceSnapshot?.reference {
-            reference = StressEngineV2.admittedReference(
+            reference = StressEngineV2.personalArchiveReferenceForVerifiedLive(
                 personalReference: personal,
                 personalModelVersion: personalStressReferenceSnapshot?.modelVersion,
                 nowUnix: nowUnix,
