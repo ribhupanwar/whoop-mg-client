@@ -3,6 +3,63 @@ import XCTest
 @testable import Strap
 
 final class ReconnectBackoffPolicyTests: XCTestCase {
+    func testCooldownWakeRearmsAfterRadioInterruptionWithoutChargingExtraAttempt() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let delay = ReconnectBackoffPolicy.reconnectDelay(
+            wasAuthenticated: false, fastFailure: true, attempt: 1)
+        XCTAssertEqual(delay, 30)
+        let deadline = start.addingTimeInterval(delay)
+        typealias Policy = ReconnectBackoffPolicy
+        // Initial failure, then radio OFF at t+5 cancels the scheduled wake
+        // without discarding the deadline. Neither OFF nor unknown may arm.
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline, now: start,
+            wakeArmed: false, eligible: true), .arm(after: 30))
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: start.addingTimeInterval(5), wakeArmed: false, eligible: false), .hold)
+        // This used to return without rearming. Restore exactly one wake
+        // with the original deadline even across duplicated poweredOn events.
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: start.addingTimeInterval(10), wakeArmed: false, eligible: true), .arm(after: 20))
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: start.addingTimeInterval(11), wakeArmed: true, eligible: true), .keepExisting)
+        // An early wake after a backward wall-clock adjustment must not dial.
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: start.addingTimeInterval(29), wakeArmed: false, eligible: true), .arm(after: 1))
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: deadline, wakeArmed: true, eligible: true), .noActiveFloor)
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: deadline.addingTimeInterval(30), wakeArmed: false, eligible: true), .noActiveFloor)
+        // Explicit forget clears the floor, but the separate caller eligibility
+        // guard prevents any dialing. A retained floor while ineligible holds.
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: deadline,
+            now: start.addingTimeInterval(15), wakeArmed: false, eligible: false), .hold)
+        XCTAssertEqual(Policy.cooldownWakeAction(notBefore: nil,
+            now: deadline, wakeArmed: false, eligible: false), .noActiveFloor)
+    }
+
+    func testCooldownWakeRejectsOldWorkEvenForSamePeerAndDeadline() {
+        typealias Policy = ReconnectBackoffPolicy
+        let deadline = Date(timeIntervalSince1970: 1000)
+        let old = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let replacement = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+        func matches(_ currentDeadline: Date?, _ currentPeer: String?, _ currentID: UUID?) -> Bool {
+            Policy.matchesCooldownWake(deadline: deadline, peer: "band-a", wakeID: old,
+                currentDeadline: currentDeadline, currentPeer: currentPeer, currentWakeID: currentID)
+        }
+        XCTAssertTrue(matches(deadline, "band-a", old))
+        XCTAssertFalse(matches(deadline, "band-a", replacement), "OFF/ON can rearm exactly the same floor")
+        XCTAssertFalse(matches(deadline, "band-b", old))
+        XCTAssertFalse(matches(deadline.addingTimeInterval(1), "band-a", old))
+        XCTAssertFalse(matches(nil, nil, nil))
+        XCTAssertFalse(matches(deadline, "band-a", nil))
+        var gate = BandConnectionGenerationGate()
+        let generation = gate.generation
+        XCTAssertTrue(gate.accept(callbackGeneration: generation))
+        gate.advance()
+        XCTAssertFalse(gate.accept(callbackGeneration: generation))
+        XCTAssertTrue(gate.accept(callbackGeneration: gate.generation))
+    }
+
 
     func testFirstAuthenticatedDropAndFastFailurePolicy() {
         XCTAssertEqual(ReconnectBackoffPolicy.reconnectDelay(wasAuthenticated: true, fastFailure: false, attempt: 1), 0)
