@@ -13,6 +13,9 @@ provider is needed.
   and missing observations are not guessed. Explicitly identified %RDA
   headings/percentages do not become nutrient amounts. OCR
   is not authoritative: every draft value and edible portion is editable.
+  More than 120 recognized text observations or a line longer than 300
+  characters permits a bounded review preview only, not an automatic nutrition
+  draft; clipped text can conceal a competing nutrition basis.
 * General Vision classification is only a possible image-name suggestion,
   not identification of every dish, ingredients, weight, portion or calories.
   Select a matching reference or manually enter the actual label/recipe. There is

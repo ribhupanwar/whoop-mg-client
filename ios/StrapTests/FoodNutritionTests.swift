@@ -322,4 +322,56 @@ final class FoodNutritionTests: XCTestCase {
         XCTAssertNil(option.nutrients[.energy]); XCTAssertNil(option.nutrients[.protein])
         XCTAssertEqual(option.nutrients[.fat], 0)
     }
+
+    func testOverLimitRecognitionCannotPopulateAutomaticNutritionDraft() throws {
+        let valid = ["Nutrition per 100g", "Energy 115 kcal", "Protein 0 g"]
+        let atLineLimit = valid + Array(repeating: "Ingredient information", count: 117)
+        XCTAssertEqual(atLineLimit.count, 120)
+        let admitted = FoodLabelParser.parse(atLineLimit)
+        XCTAssertFalse(admitted.inputLimitExceeded)
+        XCTAssertEqual(admitted.basis, .per100g)
+        XCTAssertEqual(admitted.nutrients[.energy], 115)
+        XCTAssertEqual(admitted.nutrients[.protein], 0)
+        XCTAssertNil(admitted.nutrients[.fat])
+
+        let competing = atLineLimit + ["Per serving 25 g", "Energy 25 kcal"]
+        let exactlyOneExtra = atLineLimit + ["Ingredient information"]
+        let longHeader = "Nutrition per 100g"
+        let exactlyLongEnough = longHeader + String(repeating: " ", count: 300 - longHeader.count)
+        let atCharacterLimit = FoodLabelParser.parse([exactlyLongEnough, "Energy 115 kcal", "Protein 0 g"])
+        XCTAssertFalse(atCharacterLimit.inputLimitExceeded)
+        XCTAssertEqual(atCharacterLimit.basis, .per100g)
+        XCTAssertEqual(atCharacterLimit.nutrients[.energy], 115)
+        XCTAssertEqual(atCharacterLimit.nutrients[.protein], 0)
+        let longCompeting = exactlyLongEnough + " per serving 25 g"
+        let longNonHeader = String(repeating: "x", count: 301)
+        let cases = [competing, exactlyOneExtra,
+                     [longCompeting, "Energy 115 kcal", "Protein 0 g"],
+                     [exactlyLongEnough + " ", "Energy 115 kcal", "Protein 0 g"],
+                     valid + [longNonHeader]]
+        func assertBlocked(_ result: FoodLabelResult, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertTrue(result.inputLimitExceeded, file: file, line: line)
+            XCTAssertNil(result.basis, file: file, line: line)
+            XCTAssertFalse(result.nutrients.isValid, file: file, line: line)
+            XCTAssertTrue(result.nutrients.values.isEmpty, file: file, line: line)
+            XCTAssertNil(result.nutrients[.energy], file: file, line: line)
+            XCTAssertNil(result.nutrients[.protein], file: file, line: line)
+            XCTAssertNil(result.servingDefinition, file: file, line: line)
+        }
+        for lines in cases {
+            assertBlocked(FoodLabelParser.parse(lines))
+            let preview = FoodLabelParser.boundedInput(lines)
+            XCTAssertTrue(preview.limitExceeded)
+            XCTAssertLessThanOrEqual(preview.lines.count, 120)
+            XCTAssertTrue(preview.lines.allSatisfy { $0.count <= 300 })
+            assertBlocked(FoodLabelParser.parse(preview))
+        }
+        // Scanner truncation took place before topCandidates supplied the
+        // actual strings. The bounded observations look entirely legitimate.
+        let scannerPreview = FoodLabelParser.boundedInput(valid, sourceWasTruncated: true)
+        XCTAssertEqual(scannerPreview.lines, valid)
+        assertBlocked(FoodLabelParser.parse(scannerPreview))
+        XCTAssertFalse(FoodLabelParser.parse(valid).inputLimitExceeded)
+    }
+
 }

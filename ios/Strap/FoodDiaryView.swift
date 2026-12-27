@@ -201,6 +201,9 @@ struct FoodDiaryView: View {
                         apply(scan.label.nutrients, basis: labelBasis, name: nil, source: .label, ref: nil,
                               serving: scan.label.servingDefinition)
                     }
+                } else if scan.label.inputLimitExceeded {
+                    Text("The recognized label exceeds the scan limit. Try a closer photo or enter the printed values manually.")
+                        .font(.footnote)
                 } else if scan.label.ambiguousPreparation {
                     Text("Prepared and as-sold nutrition can differ. Enter the correct printed column manually.")
                         .font(.footnote)

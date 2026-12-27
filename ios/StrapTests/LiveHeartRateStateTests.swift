@@ -73,7 +73,16 @@ final class LiveHeartRateStateTests: XCTestCase {
 
         // Out-of-range intervals and an unsupported count must not become HRV inputs.
         XCTAssertEqual(Type40HeartRate.parse(prefix + [1, 0xC7, 0x00])?.rrMS, [])
-        XCTAssertEqual(Type40HeartRate.parse(prefix + [5] + [UInt8](repeating: 0, count: 10))?.rrMS, [])
+        // The full envelope has eight RR-slot bytes followed by wearing and location.
+        // A fifth declared slot is invalid, but separately measured on-wrist HR survives.
+        let unsupportedCount = prefix + [5] + [UInt8](repeating: 0, count: 8) + [1, 0]
+        XCTAssertEqual(Type40HeartRate.parseEnvelope(unsupportedCount)?.rrRejectionReason, "count_too_large")
+        XCTAssertEqual(Type40HeartRate.parse(unsupportedCount)?.rrMS, [])
+        XCTAssertEqual(Type40HeartRate.parse(unsupportedCount)?.bpm, 82)
+        var offWrist = unsupportedCount
+        offWrist[18] = 0
+        XCTAssertEqual(Type40HeartRate.parseEnvelope(offWrist)?.rrRejectionReason, "off_wrist")
+        XCTAssertNil(Type40HeartRate.parse(offWrist))
     }
 
     func testType40ZeroCountAndInvalidIntervalsKeepOnlyMeasuredBPM() {

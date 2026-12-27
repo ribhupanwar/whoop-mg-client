@@ -67,18 +67,22 @@ enum FoodPhotoScanner {
         // for EAN-8; users may type the expanded UPC-A instead.
         barcode.symbologies = [.ean8, .ean13, .itf14]
         try handler.perform([text, barcode])
-        let lines = (text.results ?? []).sorted {
+        let observations = text.results ?? []
+        let recognized = observations.sorted {
             $0.boundingBox.midY == $1.boundingBox.midY
                 ? $0.boundingBox.minX < $1.boundingBox.minX
                 : $0.boundingBox.midY > $1.boundingBox.midY
-        }.prefix(120).compactMap { $0.topCandidates(1).first?.string }
-            .map { String($0.prefix(300)) }
+        }.prefix(FoodLabelParser.maximumLines).compactMap { $0.topCandidates(1).first?.string }
+        // Record clipping before bounding the preview. A discarded observation
+        // or line suffix may identify a different nutrition basis.
+        let labelInput = FoodLabelParser.boundedInput(recognized,
+            sourceWasTruncated: observations.count > FoodLabelParser.maximumLines)
         // A label with separately detected cells may be ambiguous; retain its
         // ephemeral text for review rather than assigning values by proximity.
         let codes = Array(Set((barcode.results ?? []).compactMap {
             $0.payloadStringValue.flatMap(FoodBarcode.valid)
         })).sorted()
-        let parsed = FoodLabelParser.parse(lines)
+        let parsed = FoodLabelParser.parse(labelInput)
         var suggestions: [String] = []
         if parsed.nutrients.values.isEmpty, codes.isEmpty {
             // General-purpose image labels, not a calibrated food or portion
@@ -90,7 +94,7 @@ enum FoodPhotoScanner {
                 })
             }
         }
-        return FoodScanResult(label: parsed, lines: Array(lines), barcodes: Array(codes.prefix(10)),
+        return FoodScanResult(label: parsed, lines: labelInput.lines, barcodes: Array(codes.prefix(10)),
                               possibleImageNames: suggestions)
     }
 

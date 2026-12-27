@@ -255,6 +255,7 @@ struct FoodLabelResult: Equatable, Sendable {
     let multipleBases: Bool
     let servingDefinition: FoodServingDefinition?
     let ambiguousPreparation: Bool
+    let inputLimitExceeded: Bool
 }
 
 /// Conservative single-column OCR parser. Missing units, mixed columns, %RDA,
@@ -285,9 +286,43 @@ enum FoodLabelParser {
         }
     }
 
+    static let maximumLines = 120
+    static let maximumCharactersPerLine = 300
+
+    /// Keep a bounded preview, but never treat a clipped OCR input as a
+    /// complete label: the omitted portion can contain another nutrition basis.
+    struct BoundedInput {
+        let lines: [String]
+        let limitExceeded: Bool
+
+        fileprivate init(lines: [String], limitExceeded: Bool) {
+            self.lines = lines
+            self.limitExceeded = limitExceeded
+        }
+    }
+
+    static func boundedInput(_ lines: [String], sourceWasTruncated: Bool = false) -> BoundedInput {
+        var limitExceeded = sourceWasTruncated || lines.count > maximumLines
+        let preview = lines.prefix(maximumLines).map { line in
+            let bounded = line.prefix(maximumCharactersPerLine + 1)
+            if bounded.count > maximumCharactersPerLine { limitExceeded = true }
+            return String(bounded.prefix(maximumCharactersPerLine))
+        }
+        return BoundedInput(lines: preview, limitExceeded: limitExceeded)
+    }
+
     static func parse(_ lines: [String]) -> FoodLabelResult {
-        let normalized = lines.prefix(120).map {
-            String($0.prefix(300)).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        parse(boundedInput(lines))
+    }
+
+    static func parse(_ input: BoundedInput) -> FoodLabelResult {
+        guard !input.limitExceeded else {
+            return FoodLabelResult(basis: nil, nutrients: .init(), ambiguous: [],
+                                   multipleBases: false, servingDefinition: nil,
+                                   ambiguousPreparation: false, inputLimitExceeded: true)
+        }
+        let normalized = input.lines.map {
+            $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         }
         var headers: Set<Header> = []
         var headerCount = 0
@@ -303,7 +338,8 @@ enum FoodLabelParser {
               let massRegex = try? NSRegularExpression(pattern: #"\bper\s*100\s*g(?:rams?)?\b"#),
               let volumeRegex = try? NSRegularExpression(pattern: #"\bper\s*100\s*ml\b"#) else {
             return FoodLabelResult(basis: nil, nutrients: .init(), ambiguous: [],
-                                   multipleBases: true, servingDefinition: nil, ambiguousPreparation: false)
+                                   multipleBases: true, servingDefinition: nil, ambiguousPreparation: false,
+                                   inputLimitExceeded: false)
         }
         for line in normalized {
             // Only a clearly labeled RDA/DV percentage heading may be ignored.
@@ -379,7 +415,7 @@ enum FoodLabelParser {
         guard headers.count == 1, headerCount == 1, !invalidHeader, !ambiguousPreparation, let header = headers.first else {
             return FoodLabelResult(basis: nil, nutrients: .init(), ambiguous: [],
                 multipleBases: headers.count > 1 || headerCount > 1 || invalidHeader, servingDefinition: nil,
-                ambiguousPreparation: ambiguousPreparation)
+                ambiguousPreparation: ambiguousPreparation, inputLimitExceeded: false)
         }
         let basis = header.basis
         var values = FoodNutrients()
@@ -405,7 +441,7 @@ enum FoodLabelParser {
         }
         return FoodLabelResult(basis: basis, nutrients: values, ambiguous: ambiguous,
                                multipleBases: false, servingDefinition: header.serving,
-                               ambiguousPreparation: false)
+                               ambiguousPreparation: false, inputLimitExceeded: false)
     }
 
     private static func parseTail(_ raw: String, nutrient: FoodNutrient) -> Double? {
