@@ -489,11 +489,13 @@ final class VisualCaptureTests: XCTestCase {
         assertHittable(start, "Start activity must be reachable before a workout begins")
         for identifier in ["tab.home", "tab.health", "tab.humans", "tab.more", "nav.aiCoach"] {
             let navigationButton = app.buttons[identifier]
-            if navigationButton.exists && navigationButton.isHittable {
-                let overlap = start.frame.intersection(navigationButton.frame)
-                XCTAssertTrue(overlap.isNull || overlap.isEmpty,
-                              "Start activity must not be covered by \(identifier)")
-            }
+            XCTAssertTrue(navigationButton.exists, "Pushed activity must retain \(identifier)")
+            XCTAssertTrue(navigationButton.isHittable, "Pushed activity must keep \(identifier) reachable")
+            let startFrame = start.frame
+            let navigationFrame = navigationButton.frame
+            let overlap = startFrame.intersection(navigationFrame)
+            XCTAssertTrue(overlap.isNull || overlap.isEmpty,
+                          "Start activity must not be covered by \(identifier): start=\(startFrame), navigation=\(navigationFrame)")
         }
         try capture("activity-prestart", in: app, anchors: ["start": start,
                     "picker": picker, "history": history])

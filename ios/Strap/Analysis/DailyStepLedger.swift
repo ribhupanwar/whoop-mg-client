@@ -178,14 +178,35 @@ actor DailyStepLedger {
             }
         }
 
+        return Self.snapshot(bySecond.values.sorted { $0.unix < $1.unix })
+    }
+
+    /// The durable source-qualified projection uses the same counter math and
+    /// continuity rules as the existing ledger. Unproven raw rows are supplied
+    /// as barriers by the archive query, not attributed to the selected band.
+    static func durableSnapshot(_ evidence: [DurableStepObservation], source: String) -> TodaySnapshot {
+        guard let source = DurableStepObservation.verifiedSource(source) else {
+            return .init(steps: nil, lastObservedAt: nil, lastIncreaseAt: nil)
+        }
+        return snapshot(evidence.compactMap { row in
+            guard row.source == source else {
+                return Observation(unix: row.unix, counter: nil, sourceRaw: nil)
+            }
+            if row.state == .noCounter { return nil }
+            return Observation(unix: row.unix, counter: row.state == .counter ? row.counter : nil,
+                               sourceRaw: row.state == .counter ? row.selector : nil)
+        }.sorted { $0.unix < $1.unix })
+    }
+
+    private static func snapshot(_ observations: [Observation]) -> TodaySnapshot {
         var previous: (unix: Int, counter: Int, sourceRaw: Int?)?
         var captured = 0
         var sawValid = false
         var lastObservedAt: Date?
         var lastIncreaseAt: Date?
-        for unix in bySecond.keys.sorted() {
-            guard let observation = bySecond[unix],
-                  let counter = observation.counter,
+        for observation in observations {
+            let unix = observation.unix
+            guard let counter = observation.counter,
                   StepCounter.isQualifiedStepSource(observation.sourceRaw) else {
                 previous = nil
                 continue

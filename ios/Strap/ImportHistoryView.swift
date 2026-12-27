@@ -249,10 +249,10 @@ struct StravaIntegrationView: View {
     @ObservedObject private var relay = RecordedRunHealthRelay.shared
     @ObservedObject private var directStrava = StravaDirectSyncManager.shared
     @AppStorage(RecordedRunHealthRelay.enabledKey) private var relayEnabled = false
-    @State private var clientIdInput = WatchStravaKeychain.load()?.clientId ?? ""
-    @State private var clientSecretInput = WatchStravaKeychain.load()?.clientSecret ?? ""
-    @State private var tokenBrokerInput = WatchStravaKeychain.load()?.tokenEndpointURL ?? ""
-    @State private var consentAccepted = WatchStravaKeychain.load()?.consentGranted ?? false
+    @State private var clientIdInput = StravaDirectSyncManager.shared.credentials?.clientId ?? ""
+    @State private var clientSecretInput = StravaDirectSyncManager.shared.credentials?.clientSecret ?? ""
+    @State private var tokenBrokerInput = StravaDirectSyncManager.shared.credentials?.tokenEndpointURL ?? ""
+    @State private var consentAccepted = StravaDirectSyncManager.shared.credentials?.consentGranted ?? false
     @State private var selectedID: UUID?
     @State private var exported: URL?
     @State private var error: String?

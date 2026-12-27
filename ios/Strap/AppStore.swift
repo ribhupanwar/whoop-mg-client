@@ -641,21 +641,32 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private func isCurrentStravaDetectedSession(_ session: ActivitySession, generation: Int) -> Bool {
+        detectedGeneration == generation && detectedBandActivities.contains(session)
+            && !activities.isDetectedDeleted(session)
+    }
+
     private func queueSettledBandWorkoutsForStrava(_ sessions: [ActivitySession]) {
         guard !sessions.isEmpty else { return }
+        let generation = detectedGeneration
         let gymSets = band.persistedShadowGymSets
         let continuous = band.persistedContinuousWorkouts
         let now = Date()
         for session in sessions where now.timeIntervalSince1970 - Double(session.endUnix) >= 300 {
-            band.readHeartRateSamples(from: session.startUnix, through: session.endUnix) { samples in
+            guard isCurrentStravaDetectedSession(session, generation: generation) else { continue }
+            band.readHeartRateSamples(from: session.startUnix, through: session.endUnix) { [weak self] samples in
                 guard !samples.isEmpty else { return }
-                Task { @MainActor in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isCurrentStravaDetectedSession(session, generation: generation) else { return }
                     await StravaDirectSyncManager.shared.enqueueIfPermitted(
                         bandSession: session,
                         heartRates: samples,
                         gymSets: gymSets,
                         continuousCandidates: continuous,
-                        now: now
+                        now: now,
+                        admissionStillValid: { [weak self] in
+                            self?.isCurrentStravaDetectedSession(session, generation: generation) == true
+                        }
                     )
                 }
             }

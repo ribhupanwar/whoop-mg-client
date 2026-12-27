@@ -1465,7 +1465,8 @@ final class BandLink: NSObject, ObservableObject {
     private var lastCheckpointAt = Date.distantPast
     private lazy var archiveWriter = HistoricalArchiveWriter(
         url: historicalArchiveURL,
-        captureDirectory: capturesDirectoryURL
+        captureDirectory: capturesDirectoryURL,
+        onStepEvidenceCommitted: { [weak self] in self?.refreshRecordedTodaySteps() }
     )
     private var analysisCancellation: HistoryAnalysisCancellation?
     private var canonicalWorkerLease = CanonicalHistoryWorkerLease()
@@ -1550,14 +1551,25 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var capturedTodayStepAt: Date?
     @Published private(set) var capturedTodayIncreaseAt: Date?
     @Published private(set) var capturedTodayLedgerDayKey: String?
-    private let dailyStepLedger = DailyStepLedger()
-    private var stepLedgerTask: Task<Void, Never>?
+    private let stepLedgerReadQueue = DispatchQueue(label: "strap.steps.durable", qos: .utility)
     private let stepWidgetCoalescer = WidgetReloadCoalescer(minimumInterval: 60)
     private var stepLedgerUpdateGeneration = 0
-    private var stepLedgerArchiveHydrated = false
+    private var stepLedgerReadInFlight = false
+    private var stepLedgerRefreshPending = false
+    private var capturedTodayLedgerSource: String?
+    private var capturedTodayLedgerTimeZone: TimeZone?
+
+    // A saved verified association is useful offline, but an in-progress
+    // pairing and an unpaired state cannot certify another peer's ledger.
+    private var stepLedgerPresentationSource: String? {
+        guard pendingPairID == nil else { return nil }
+        return DurableStepObservation.verifiedSource(preferredBandID)
+    }
 
     var recordedTodayFromLedger: Int? {
-        guard capturedTodayLedgerDayKey == JournalStore.dayKey(for: Date()) else { return nil }
+        guard let source = stepLedgerPresentationSource, source == capturedTodayLedgerSource,
+              capturedTodayLedgerTimeZone == Calendar.current.timeZone,
+              capturedTodayLedgerDayKey == JournalStore.dayKey(for: Date()) else { return nil }
         return capturedTodayFromLedger
     }
 
@@ -1912,6 +1924,9 @@ final class BandLink: NSObject, ObservableObject {
 
     private var captureWriter: CaptureWriter?
     private var activeCaptureSource: String?
+    // Authenticated ownership at this drain admission, never inferred when
+    // an archive callback returns or a retry commits pending raw rows.
+    private var activeStepEvidenceSource: String?
     private var historyDecoder: HistoryNotificationDecoder?
     private var pendingHistoryFlushes = 0
     private var historyPersistenceStalled = false
@@ -2259,46 +2274,82 @@ final class BandLink: NSObject, ObservableObject {
         )
     }
 
-    /// Read the persisted capture across app relaunch, calendar midnight and
-    /// timezone change. A stale previous-day value is not shown as today's.
+    /// Read transaction-owned source receipts across relaunch, calendar
+    /// midnight and timezone change. The old preference ledger remains intact
+    /// but is not proof of a current device or a successfully committed retry.
     func refreshRecordedTodaySteps() {
-        stepLedgerUpdateGeneration += 1
-        let generation = stepLedgerUpdateGeneration
+        stepLedgerUpdateGeneration &+= 1
+        let source = stepLedgerPresentationSource
         let now = Date()
         let calendar = Calendar.current
-        let deviceScope = activeRevisionDeviceID
-        let previous = stepLedgerTask
-        stepLedgerTask = Task { [weak self] in
-            await previous?.value
-            guard let self else { return }
-            await self.dailyStepLedger.setDeviceScope(deviceScope)
-            let snapshot = await self.dailyStepLedger.todaySnapshot(now: now, calendar: calendar)
-            await MainActor.run {
-                guard self.stepLedgerUpdateGeneration == generation else { return }
-                self.applyCapturedStepSnapshot(snapshot, now: now)
+        let day = JournalStore.dayKey(for: now, calendar: calendar)
+        if capturedTodayLedgerSource != source || capturedTodayLedgerTimeZone != calendar.timeZone ||
+            capturedTodayLedgerDayKey != day {
+            capturedTodayLedgerSource = source
+            capturedTodayLedgerTimeZone = calendar.timeZone
+            capturedTodayFromLedger = nil
+            capturedTodayStepAt = nil
+            capturedTodayIncreaseAt = nil
+            capturedTodayLedgerDayKey = day
+            // A nil-only clear is not a read result. A repeated refresh of
+            // this same scope must not strand the preceding widget reading.
+            // Never overwrite a subsequently accepted current result.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.stepLedgerPresentationSource == source,
+                      self.capturedTodayLedgerSource == source,
+                      self.capturedTodayLedgerTimeZone == calendar.timeZone,
+                      Calendar.current.timeZone == calendar.timeZone,
+                      self.capturedTodayLedgerDayKey == day,
+                      JournalStore.dayKey(for: Date()) == day,
+                      self.capturedTodayFromLedger == nil, self.capturedTodayStepAt == nil else { return }
+                self.applyCapturedStepSnapshot(.init(steps: nil, lastObservedAt: nil, lastIncreaseAt: nil), now: now)
             }
         }
+        guard source != nil else {
+            stepLedgerRefreshPending = false
+            return
+        }
+        if stepLedgerReadInFlight {
+            stepLedgerRefreshPending = true
+            return
+        }
+        startDurableStepRead()
     }
 
-    /// The ledger consumes ONLY records durably committed by the history
-    /// writer (including off-wrist tombstones with nil stepCounter).
-    private func ingestDurableStepSamples(_ samples: [V18Sample]) {
-        guard samples.contains(where: { $0.stepCounter != nil || !$0.wearing }) else { return }
-        stepLedgerUpdateGeneration += 1
+    private func startDurableStepRead() {
+        guard !stepLedgerReadInFlight, let source = stepLedgerPresentationSource else { return }
+        stepLedgerReadInFlight = true
+        stepLedgerRefreshPending = false
         let generation = stepLedgerUpdateGeneration
         let now = Date()
         let calendar = Calendar.current
-        let deviceScope = activeRevisionDeviceID
-        let previous = stepLedgerTask
-        stepLedgerTask = Task { [weak self] in
-            await previous?.value
-            guard let self else { return }
-            await self.dailyStepLedger.setDeviceScope(deviceScope)
-            await self.dailyStepLedger.ingest(samples, calendar: calendar, now: now)
-            let snapshot = await self.dailyStepLedger.todaySnapshot(now: now, calendar: calendar)
-            await MainActor.run {
-                guard self.stepLedgerUpdateGeneration == generation else { return }
-                self.applyCapturedStepSnapshot(snapshot, now: now)
+        let day = JournalStore.dayKey(for: now, calendar: calendar)
+        let databaseURL = archiveWriter.databaseURL
+        // A bounded WAL read never blocks the ACK owner's serial writer.
+        stepLedgerReadQueue.async { [weak self] in
+            let result = Result {
+                try HistoryDatabase(url: databaseURL, readOnly: true)
+                    .durableStepSnapshot(source: source, now: now, calendar: calendar)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.stepLedgerReadInFlight = false
+                if self.stepLedgerUpdateGeneration == generation,
+                   self.stepLedgerPresentationSource == source,
+                   Calendar.current.timeZone == calendar.timeZone,
+                   JournalStore.dayKey(for: Date()) == day {
+                    self.capturedTodayLedgerSource = source
+                    self.capturedTodayLedgerTimeZone = calendar.timeZone
+                    switch result {
+                    case .success(let snapshot):
+                        self.applyCapturedStepSnapshot(snapshot, now: now)
+                    case .failure:
+                        // Missing old schema or an unavailable read cannot
+                        // certify stale source evidence. Raw sync is separate.
+                        self.applyCapturedStepSnapshot(.init(steps: nil, lastObservedAt: nil, lastIncreaseAt: nil), now: now)
+                    }
+                }
+                if self.stepLedgerRefreshPending { self.startDurableStepRead() }
             }
         }
     }
@@ -2339,7 +2390,7 @@ final class BandLink: NSObject, ObservableObject {
     /// the latest archive so recovery and a live drain cannot overwrite each other.
     private func mergeHistoricalArchive(
         _ incoming: [V18Sample], retriesRemaining: Int = 2, historyGeneration: Int? = nil,
-        persistOnly: Bool = false, emptyDrainDeviceID: String? = nil,
+        stepEvidenceSource: String? = nil, persistOnly: Bool = false, emptyDrainDeviceID: String? = nil,
         emptyDrainRecheck: HistoricalArchiveWriter.WarmEmptyDrainRecheck? = nil,
         completion: @escaping (HistoryArchiveMergeOutcome) -> Void
     ) {
@@ -2366,8 +2417,8 @@ final class BandLink: NSObject, ObservableObject {
                 // Keep the slot reserved until its replacement is enqueued.
                 owner.pendingArchiveWrites -= 1
                 owner.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
-                    historyGeneration: historyGeneration, persistOnly: persistOnly,
-                    emptyDrainDeviceID: emptyDrainDeviceID, emptyDrainRecheck: emptyDrainRecheck,
+                    historyGeneration: historyGeneration, stepEvidenceSource: stepEvidenceSource,
+                    persistOnly: persistOnly, emptyDrainDeviceID: emptyDrainDeviceID, emptyDrainRecheck: emptyDrainRecheck,
                     completion: completion)
             }
             if delayed {
@@ -2392,7 +2443,6 @@ final class BandLink: NSObject, ObservableObject {
             if progress.newestInserted != nil || progress.changed > 0 || !incoming.isEmpty {
                 owner.retainedHistoryRevision &+= 1
             }
-            owner.ingestDurableStepSamples(incoming)
             if historyGeneration == owner.historySyncGeneration { owner.noteInsertedHistory(progress) }
             if revisionHandoff.hasBatches {
                 owner.hydrateRevisionEvidenceSnapshot(force: true)
@@ -2425,7 +2475,7 @@ final class BandLink: NSObject, ObservableObject {
             let revisionHandoff = snapshotPendingRevisionBatchesForArchiveEnqueue()
             archiveWriter.persistRecordsReportingProgress(
                 incoming,
-                revisionBatches: revisionHandoff.batches,
+                revisionBatches: revisionHandoff.batches, stepEvidenceSource: stepEvidenceSource,
                 emptyDrainDeviceID: emptyDrainDeviceID, emptyDrainRecheck: emptyDrainRecheck
             ) { [weak self] result in
                 guard let self else {
@@ -2461,7 +2511,7 @@ final class BandLink: NSObject, ObservableObject {
         )
         archiveWriter.mergeReportingCommitAndHydrationProgress(
             incoming,
-            revisionBatches: revisionHandoff.batches,
+            revisionBatches: revisionHandoff.batches, stepEvidenceSource: stepEvidenceSource,
             windowSeconds: hydrationWindow, incremental: true
         ) { [weak self] result in
             guard let self else {
@@ -2523,15 +2573,9 @@ final class BandLink: NSObject, ObservableObject {
                     || merged.samples.last?.unix != previousLast {
                     self.retainedHistoryRevision &+= 1
                 }
-                // On startup, hydrate from durable history even if no new
-                // packets arrived. Subsequent checkpoints ingest only new
-                // packets; replays are idempotent inside DailyStepLedger.
-                if !self.stepLedgerArchiveHydrated {
-                    self.stepLedgerArchiveHydrated = true
-                    self.ingestDurableStepSamples(merged.samples)
-                } else {
-                    self.ingestDurableStepSamples(incoming)
-                }
+                // The global raw hydration has no per-row band ownership.
+                // Only transaction-owned source receipts feed the step ledger.
+                self.refreshRecordedTodaySteps()
                 if historyGeneration == self.historySyncGeneration {
                     self.noteInsertedHistory(merged.progress)
                 }
@@ -6150,6 +6194,7 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         pendingPairID = band.id
+        refreshRecordedTodaySteps()
         if let current = peripheral, current.identifier == target.identifier,
            current.state == .connected || current.state == .connecting {
             armPendingPairDeadline()
@@ -6216,6 +6261,7 @@ final class BandLink: NSObject, ObservableObject {
         pendingPairDeadline?.cancel()
         pendingPairDeadline = nil
         pendingPairID = nil
+        refreshRecordedTodaySteps()
         bondRecoveryPausedAt = nil
         let failed = peripheral
         peripheral = nil
@@ -6250,6 +6296,7 @@ final class BandLink: NSObject, ObservableObject {
         UserDefaults.standard.removeObject(forKey: HomeSleepPresentation.ManualWakeActionReceipt.defaultsKey)
         clearHistoryOffloadIncident()
         preferredBandID = nil
+        refreshRecordedTodaySteps()
         if let forgottenID {
             persistRecoveryPause(nil, for: forgottenID)
         }
@@ -6321,6 +6368,7 @@ final class BandLink: NSObject, ObservableObject {
         status = .unpaired
         transportLifecycle = .unpaired
         lastMessage = "Band unpaired. Double-tap your WHOOP to enter pairing mode when ready to pair."
+        refreshRecordedTodaySteps()
     }
 
     /// Automatically restore and maintain connection to the saved WHOOP band without manual taps.
@@ -7559,6 +7607,7 @@ final class BandLink: NSObject, ObservableObject {
         closeHistoryCaptureForArchive()
         captureWriter = nil
         activeCaptureSource = nil
+        activeStepEvidenceSource = nil
         historyDecoder = nil
     }
 
@@ -7702,6 +7751,7 @@ final class BandLink: NSObject, ObservableObject {
                 historySilentOffloadFailures = 0
                 resetPublishedRevisionTelemetry(incrementGeneration: true)
                 hydrateRevisionEvidenceIfNeeded()
+                refreshRecordedTodaySteps()
             }
         }
         if let hello = decodedHello {
@@ -8990,6 +9040,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         captureWriter = CaptureWriter(directory: customCaptureDirectory, format: .compact)
         activeCaptureSource = activeRevisionDeviceID
+        activeStepEvidenceSource = authenticatedContactScope?.peer.uuidString
         historyDecoder = HistoryNotificationDecoder()
         lastCapturePath = captureWriter?.url.path
         if let path = lastCapturePath {
@@ -9077,7 +9128,8 @@ final class BandLink: NSObject, ObservableObject {
             let incoming = capturedSamples.suffix(from: checkpointPrefix)
             lastCheckpointCount = capturedSamples.count
             lastCheckpointAt = now
-            mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration) { _ in }
+            mergeHistoricalArchive(incoming, historyGeneration: historySyncGeneration,
+                stepEvidenceSource: activeStepEvidenceSource) { _ in }
         }
         if historyDecoder?.hasPendingNotifications == true { return }
         if historicalRecordFrames == 0, let timeout = HistorySyncPolicy.initialDrainTimeout(
@@ -9269,6 +9321,7 @@ final class BandLink: NSObject, ObservableObject {
         let reportedStrapNewest = strapReportedNewestUnix
         let rangePreflightConfirmed = historyRangePreflight?.isConfirmed == true
         let completedRecordFrames = historicalRecordFrames
+        let stepEvidenceSource = activeStepEvidenceSource
         let rawCompletionDurable = historyCompletionCaptureDurable
         let completedDeviceID = peripheral?.identifier.uuidString
         let preferredBandAtFinish = preferredBandID
@@ -9321,6 +9374,7 @@ final class BandLink: NSObject, ObservableObject {
         closeHistoryCaptureForArchive()
         captureWriter = nil
         activeCaptureSource = nil
+        activeStepEvidenceSource = nil
         historyDecoder = nil
         defer { resumePendingForegroundHistory() }
 
@@ -9541,7 +9595,8 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
-        mergeHistoricalArchive(remaining, historyGeneration: generation, persistOnly: true) { [weak self] outcome in
+        mergeHistoricalArchive(remaining, historyGeneration: generation, stepEvidenceSource: stepEvidenceSource,
+            persistOnly: true) { [weak self] outcome in
             guard let self else {
                 pendingBgCompletion?(false)
                 return
@@ -9657,6 +9712,7 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         let generation = historySyncGeneration
+        let stepEvidenceSource = activeStepEvidenceSource
         let chunkStart = lastChunkCount
         let chunkEnd = capturedSamples.count
         let incoming = capturedSamples.suffix(from: chunkStart)
@@ -9714,12 +9770,13 @@ final class BandLink: NSObject, ObservableObject {
             if let burst, let tokenStr = checkpointToken {
                 self.archiveWriter.persistBurst(
                     incoming, token: tokenStr, checkpoint: syncCheckpoint,
-                    revisionBatches: revisionHandoff.batches, input: burst, completion: completion
+                    revisionBatches: revisionHandoff.batches, stepEvidenceSource: stepEvidenceSource,
+                    input: burst, completion: completion
                 )
             } else {
                 self.archiveWriter.persistRecordsReportingProgress(
                     incoming, checkpoint: syncCheckpoint, revisionBatches: revisionHandoff.batches,
-                    completion: completion
+                    stepEvidenceSource: stepEvidenceSource, completion: completion
                 )
             }
         }
@@ -9781,7 +9838,6 @@ final class BandLink: NSObject, ObservableObject {
             // hardware ACK before derived work when the burst is eligible.
             // Ineligible bursts publish locally but never send a trim ACK.
             func publishDurableChunk() {
-                self.ingestDurableStepSamples(incoming)
                 if progress.newestInserted != nil { self.scheduleMorningMetrics(reason: "durable_chunk") }
                 if revisionHandoff.hasBatches {
                     self.hydrateRevisionEvidenceSnapshot(force: true)

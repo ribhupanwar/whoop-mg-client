@@ -6,6 +6,7 @@ final class HistoricalArchiveWriter {
     let databaseURL: URL
     private let legacyURL: URL
     private let captureDirectory: URL?
+    private let onStepEvidenceCommitted: (() -> Void)?
     private let queue = DispatchQueue(label: "strap.history.archive", qos: .userInitiated, autoreleaseFrequency: .workItem)
     struct RevisionBatch: Equatable {
         let source: String
@@ -39,6 +40,9 @@ final class HistoricalArchiveWriter {
     private var hydratedWindow: HydrationWindow?
     private var earliestHydrationChange: Int?
     private var pending: [Int: V18Sample] = [:]
+    // Same serial ownership and retry lifetime as pending raw rows. No
+    // completion-time device inference, and no publication before commit.
+    private var pendingStepEvidence: [Int: DurableStepObservation] = [:]
     private var pendingRevisions: [String: [[UInt8]]] = [:]
     private var pendingRevisionKeys: [String: Set<[UInt8]>] = [:]
     private var pendingLiveRR: [String: LiveRRRecord] = [:]
@@ -108,7 +112,9 @@ final class HistoricalArchiveWriter {
         return _captureSourceConflictCount
     }
 
-    init(url: URL, captureDirectory: URL? = nil) {
+    init(url: URL, captureDirectory: URL? = nil,
+         onStepEvidenceCommitted: (() -> Void)? = nil) {
+        self.onStepEvidenceCommitted = onStepEvidenceCommitted
         legacyURL = url
         self.captureDirectory = captureDirectory
         databaseURL = url.deletingPathExtension().appendingPathExtension("sqlite")
@@ -151,10 +157,12 @@ final class HistoricalArchiveWriter {
     func mergeReportingProgress(_ incoming: [V18Sample],
                                 checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                 revisionBatches: [RevisionBatch] = [],
+                                stepEvidenceSource: String? = nil,
                                 windowSeconds: Int = 72 * 3600, incremental: Bool = false,
                                 completion: @escaping (Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>) -> Void) {
         mergeReportingCommitAndHydrationProgress(incoming, checkpoint: checkpoint,
-            revisionBatches: revisionBatches, windowSeconds: windowSeconds, incremental: incremental) { result in
+            revisionBatches: revisionBatches, stepEvidenceSource: stepEvidenceSource,
+            windowSeconds: windowSeconds, incremental: incremental) { result in
             completion(result.flatMap { report in
                 report.hydration.map { (samples: $0, progress: report.progress) }
             })
@@ -171,11 +179,13 @@ final class HistoricalArchiveWriter {
     func mergeReportingCommitAndHydrationProgress(_ incoming: [V18Sample],
                                 checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                 revisionBatches: [RevisionBatch] = [],
+                                stepEvidenceSource: String? = nil,
                                 windowSeconds: Int = 72 * 3600, incremental: Bool = false,
                                 completion: @escaping (Result<CommitAndHydrationProgress, Error>) -> Void) {
         queue.async {
             let result: Result<CommitAndHydrationProgress, Error> = Result {
-                let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
+                let progress = try self.commit(incoming, token: nil, checkpoint: checkpoint,
+                    revisionBatches: revisionBatches, stepEvidenceSource: stepEvidenceSource)
                 let hydration: Result<[V18Sample], Error> = Result {
                     let db = try self.open()
                     let boundedWindow = min(max(0, windowSeconds),
@@ -290,12 +300,14 @@ final class HistoricalArchiveWriter {
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
                                          checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                          revisionBatches: [RevisionBatch] = [],
+                                         stepEvidenceSource: String? = nil,
                                          emptyDrainDeviceID: String? = nil,
                                          emptyDrainRecheck: WarmEmptyDrainRecheck? = nil,
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
             let result = Result {
-                var progress = try self.commit(incoming, token: nil, checkpoint: checkpoint, revisionBatches: revisionBatches)
+                var progress = try self.commit(incoming, token: nil, checkpoint: checkpoint,
+                    revisionBatches: revisionBatches, stepEvidenceSource: stepEvidenceSource)
                 if let deviceID = emptyDrainDeviceID {
                     // Query after the serial durable transaction, before the
                     // main-queue completion. No 72-hour window hydration.
@@ -341,9 +353,11 @@ final class HistoricalArchiveWriter {
     func persistChunkReportingProgress(_ incoming: [V18Sample], token: String,
                                        checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                        revisionBatches: [RevisionBatch] = [],
+                                       stepEvidenceSource: String? = nil,
                                        completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.commit(incoming, token: token, checkpoint: checkpoint, revisionBatches: revisionBatches) }
+            let result = Result { try self.commit(incoming, token: token, checkpoint: checkpoint,
+                revisionBatches: revisionBatches, stepEvidenceSource: stepEvidenceSource) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -355,7 +369,7 @@ final class HistoricalArchiveWriter {
 
     func persistBurst(
         _ incoming: [V18Sample], token: String, checkpoint: HistoryDatabase.SyncCheckpoint,
-        revisionBatches: [RevisionBatch], input: BurstInput,
+        revisionBatches: [RevisionBatch], stepEvidenceSource: String? = nil, input: BurstInput,
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void
     ) {
         queue.async {
@@ -376,7 +390,8 @@ final class HistoricalArchiveWriter {
                     else {
                         // No verified burst. An empty retry must not replace
                         // the original pass's durable counts or gap evidence.
-                        return try self.commit(incoming, token: nil, revisionBatches: revisionBatches)
+                        return try self.commit(incoming, token: nil, revisionBatches: revisionBatches,
+                            stepEvidenceSource: stepEvidenceSource)
                     }
                     receipt = pending
                     frames = []
@@ -394,7 +409,8 @@ final class HistoricalArchiveWriter {
                 }
                 return try self.commit(incoming, token: token, checkpoint: checkpoint, revisionBatches: revisionBatches,
                     burst: HistoryDatabase.BurstCommit(receipt: receipt, currentFrames: frames,
-                                                       archiveCandidates: candidates, recoveredMarker: recoveredMarker))
+                                                       archiveCandidates: candidates, recoveredMarker: recoveredMarker),
+                    stepEvidenceSource: stepEvidenceSource)
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -694,6 +710,7 @@ final class HistoricalArchiveWriter {
                 if audit.recoveredSamples > 0 {
                     self.hydratedWindow = nil
                     self.earliestHydrationChange = nil
+                    self.notifyDurableStepEvidence()
                 }
                 if !audit.opticalDirtySources.isEmpty {
                     for src in audit.opticalDirtySources {
@@ -853,6 +870,11 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+    private func notifyDurableStepEvidence() {
+        guard let onStepEvidenceCommitted else { return }
+        DispatchQueue.main.async(execute: onStepEvidenceCommitted)
+    }
+
     private func flushArchiveWork() throws -> Int {
         _ = try commit([], token: nil)
         let liveCount = try commitLiveRR([])
@@ -1140,8 +1162,15 @@ final class HistoricalArchiveWriter {
     private func commit(_ incoming: [V18Sample], token: String?,
                         checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                         revisionBatches: [RevisionBatch] = [],
-                        burst: HistoryDatabase.BurstCommit? = nil) throws -> HistoryDatabase.CommitProgress {
+                        burst: HistoryDatabase.BurstCommit? = nil,
+                        stepEvidenceSource: String? = nil) throws -> HistoryDatabase.CommitProgress {
         for sample in incoming {
+            // Retain the actual admission owner even for an old replay.
+            // SQLite decides whether a receipt already exists or its
+            // timestamp is within the bounded new-receipt horizon.
+            let admitted = DurableStepObservation.admitted(sample, source: stepEvidenceSource)
+            pendingStepEvidence[sample.unix] =
+                pendingStepEvidence[sample.unix].map { $0.merging(admitted) } ?? admitted
             if let old = pending[sample.unix], !HistoricalRecordSelection.prefers(sample, over: old) { continue }
             pending[sample.unix] = sample
         }
@@ -1198,7 +1227,8 @@ final class HistoricalArchiveWriter {
                 token: token,
                 checkpoint: anchored,
                 revisionBatches: orderedRevisionBatches,
-                burst: burst
+                burst: burst,
+                stepEvidence: pendingStepEvidence
             )
             // PRAGMA data_version excludes commits on this connection.
             // Track inserts and replacements, including out-of-order replay,
@@ -1207,6 +1237,8 @@ final class HistoricalArchiveWriter {
                 earliestHydrationChange = min(earliestHydrationChange ?? changed, changed)
             }
             pending.removeAll(keepingCapacity: pending.count < 8192)
+            pendingStepEvidence.removeAll(keepingCapacity: pendingStepEvidence.count < 8192)
+            if progress.stepEvidenceChanged { notifyDurableStepEvidence() }
             pendingRevisions.removeAll(keepingCapacity: revisionCount < 4096)
             pendingRevisionKeys.removeAll(keepingCapacity: revisionCount < 4096)
             historyBacklog.reset()

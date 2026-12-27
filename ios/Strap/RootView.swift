@@ -98,6 +98,7 @@ struct RootView: View {
     private var store: AppStore { owner.store }
     @State private var tab: AppTab = .home
     @State private var navigationViewportWidth = StrapDesign.Navigation.referenceViewportWidth
+    @State private var rootNavigationBarTop: CGFloat?
 
     private var navigationHeight: CGFloat {
         StrapDesign.Navigation.referenceBarHeight(viewportWidth: navigationViewportWidth)
@@ -192,7 +193,7 @@ struct RootView: View {
             NavigationStack(path: $homePath) {
                 HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true },
                          openMore: { tab = .more })
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.home.label, systemImage: AppTab.home.icon) }
@@ -200,7 +201,7 @@ struct RootView: View {
 
             NavigationStack(path: $healthPath) {
                 HealthHubView()
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.health.label, systemImage: AppTab.health.icon) }
@@ -208,7 +209,7 @@ struct RootView: View {
 
             NavigationStack {
                 HumansView()
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.humans.label, systemImage: AppTab.humans.icon) }
@@ -216,7 +217,7 @@ struct RootView: View {
 
             NavigationStack(path: $morePath) {
                 MoreView(openCoach: { showCoach = true })
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.more.label, systemImage: AppTab.more.icon) }
@@ -224,7 +225,15 @@ struct RootView: View {
         }
         .preferredColorScheme(preferredAppearance)
         .toolbar(.hidden, for: .tabBar)
-        .safeAreaInset(edge: .bottom, spacing: 0) { navigationBar }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            navigationBar
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.frame(in: .global).minY
+                } action: { top in
+                    rootNavigationBarTop = top.isFinite ? top : nil
+                }
+        }
+        .environment(\.workoutRootNavigationBarTop, rootNavigationBarTop)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
@@ -532,14 +541,14 @@ private struct FloatingTabGlyph: Shape {
 
 extension View {
     /// Registers every pushed destination on each tab's navigation stack.
-    func strapDestinations() -> some View {
+    func strapDestinations(reservesRootNavigationBar: Bool = false) -> some View {
         toolbar(.hidden, for: .tabBar)
             .toolbarBackground(Color.appCanvasTop, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .navigationDestination(for: Route.self) { route in
             switch route {
             case .health: HealthView()
-            case .gpsRun: GPSRunView()
+            case .gpsRun: GPSRunView(reservesRootNavigationBar: reservesRootNavigationBar)
             case .recovery: MetricDetailView(recoveryMode: true)
             case .strain: MetricDetailView(recoveryMode: false)
             case .stress: StressView()
