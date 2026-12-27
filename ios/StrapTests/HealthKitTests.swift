@@ -209,6 +209,54 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingHeldWakeEvaluationDoesNotReplaceOrRetireQualifiedHealthKitStages() async {
+        let base = 1_796_904_000 - 12 * 3600
+        let prior = sleepSession(startUnix: base, endUnix: base + 7 * 3600, stage: .deep)
+        let unrelated = sleepSession(startUnix: base - 86400, endUnix: base - 86400 + 7 * 3600)
+        let held = SleepSession(version: prior.version, sourceStartUnix: prior.sourceStartUnix,
+            startUnix: prior.startUnix, endUnix: prior.endUnix, staging: .unavailable,
+            heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: prior.sourceEndUnix,
+            bandSleepConfirmed: true, timezoneIdentifier: prior.timezoneIdentifier)
+        let store = StatefulSleepStore()
+        let bridge = HealthKitBridge()
+        bridge.configureExportBackendForTesting(store.backend())
+        await bridge.exportNightlyMetrics(days: [], sessions: [unrelated, prior])
+        XCTAssertEqual(store.records.count, 4)
+        let originalIDs = Set(store.records.map(\.recordID))
+        let saves = store.saveCalls, deletes = store.deleteCalls
+        // Incomplete band-confirmed same identity would otherwise export an
+        // inBed-only replacement and destroy previously exported stage evidence.
+        await bridge.exportNightlyMetrics(days: [], sessions: [unrelated, held],
+            excludedSleepSessionIDs: [held.lifecycleID])
+        XCTAssertEqual(Set(store.records.map(\.recordID)), originalIDs)
+        XCTAssertEqual(store.saveCalls, saves); XCTAssertEqual(store.deleteCalls, deletes)
+        // A malformed/refined decoded current start with the same source and
+        // wake identity still protects prior exact active export bounds.
+        let refined = SleepSession(version: held.version, sourceStartUnix: held.sourceStartUnix,
+            startUnix: held.startUnix + 60, endUnix: held.endUnix, staging: .unavailable,
+            heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: held.sourceEndUnix,
+            bandSleepConfirmed: true, timezoneIdentifier: held.timezoneIdentifier)
+        await bridge.exportNightlyMetrics(days: [], sessions: [unrelated, refined],
+            excludedSleepSessionIDs: [refined.lifecycleID], excludedPendingBounds: [prior])
+        XCTAssertEqual(Set(store.records.map(\.recordID)), originalIDs)
+        XCTAssertEqual(store.saveCalls, saves); XCTAssertEqual(store.deleteCalls, deletes)
+        // Relaunch keeps old evidence protected; a genuine qualified correction
+        // resumes normal export and a failed write may not retire old stages.
+        let relaunched = HealthKitBridge()
+        relaunched.configureExportBackendForTesting(store.backend())
+        await relaunched.exportNightlyMetrics(days: [], sessions: [unrelated, held],
+            excludedSleepSessionIDs: [held.lifecycleID])
+        XCTAssertEqual(Set(store.records.map(\.recordID)), originalIDs)
+        let edited = sleepSession(startUnix: prior.startUnix, endUnix: prior.endUnix - 60,
+            sourceStartUnix: prior.sourceStartUnix, sourceEndUnix: prior.endUnix, stage: .light, isEdited: true)
+        store.saveFailuresRemaining = 1
+        await relaunched.exportNightlyMetrics(days: [], sessions: [unrelated, edited])
+        XCTAssertEqual(Set(store.records.map(\.recordID)), originalIDs)
+        await relaunched.exportNightlyMetrics(days: [], sessions: [unrelated, edited])
+        XCTAssertEqual(relaunched.lastNightlyExportReport?.status, .succeeded)
+    }
+
+    @MainActor
     func testDisjointNapsInSameFourHourBucketAndFragmentedOvernightsSurviveRelaunchAndSupersession() async {
         // 2026-12-10 12:00:00 UTC = 1_796_904_000
         let noonUTC = 1_796_904_000

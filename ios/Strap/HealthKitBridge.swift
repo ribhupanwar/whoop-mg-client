@@ -248,7 +248,7 @@ final class HealthKitBridge: ObservableObject {
     private var exportBackendOverride: NightlyExportBackend?
     private var workoutBackendOverride: WorkoutExportBackend?
     private var activeExportTask: Task<Void, Never>?
-    private var pendingExportSnapshot: (days: [DayMetrics], sessions: [SleepSession])?
+    private var pendingExportSnapshot: (days: [DayMetrics], sessions: [SleepSession], excludedSleepIDs: Set<String>, pendingBounds: [SleepSession])?
     private(set) var completedSerializedExportPasses = 0
     @Published private(set) var lastNightlyExportReport: ExportReconciliationReport?
     @Published private(set) var lastWorkoutExportReport: ExportReconciliationReport?
@@ -903,13 +903,15 @@ final class HealthKitBridge: ObservableObject {
     /// Serialized HealthKit export: concurrent callers coalesce onto the latest
     /// snapshot so overlapping writes/deletes cannot race across HealthKit queries.
     @MainActor
-    func exportNightlyMetrics(days: [DayMetrics], sessions: [SleepSession]) async {
+    func exportNightlyMetrics(days: [DayMetrics], sessions: [SleepSession],
+                              excludedSleepSessionIDs: Set<String> = [],
+                              excludedPendingBounds: [SleepSession] = []) async {
         guard !Task.isCancelled else {
             lastNightlyExportReport = .summarize(available: resolvedExportBackend().isHealthDataAvailable(),
                                                  ready: state == .ready, cancelled: true, outcomes: [])
             return
         }
-        pendingExportSnapshot = (days, sessions)
+        pendingExportSnapshot = (days, sessions, excludedSleepSessionIDs, excludedPendingBounds)
         if let running = activeExportTask {
             await running.value
             return
@@ -917,7 +919,9 @@ final class HealthKitBridge: ObservableObject {
         let task = Task { @MainActor [weak self] in
             while let self, let snapshot = self.pendingExportSnapshot {
                 self.pendingExportSnapshot = nil
-                await self.runSerializedExportPass(days: snapshot.days, sessions: snapshot.sessions)
+                await self.runSerializedExportPass(days: snapshot.days, sessions: snapshot.sessions,
+                                                   excludedSleepSessionIDs: snapshot.excludedSleepIDs,
+                                                   excludedPendingBounds: snapshot.pendingBounds)
                 self.completedSerializedExportPasses += 1
             }
             self?.activeExportTask = nil
@@ -927,7 +931,8 @@ final class HealthKitBridge: ObservableObject {
     }
 
     @MainActor
-    private func runSerializedExportPass(days: [DayMetrics], sessions: [SleepSession]) async {
+    private func runSerializedExportPass(days: [DayMetrics], sessions: [SleepSession],
+                                         excludedSleepSessionIDs: Set<String>, excludedPendingBounds: [SleepSession]) async {
         let backend = resolvedExportBackend()
         let available = backend.isHealthDataAvailable()
         guard state == .ready, available else {
@@ -940,7 +945,8 @@ final class HealthKitBridge: ObservableObject {
         if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
            backend.sleepAuthorized() {
             let qualified = sessions.filter {
-                $0.classification != .pendingCandidate
+                !excludedSleepSessionIDs.contains($0.lifecycleID)
+                    && $0.classification != .pendingCandidate
                     && $0.endUnix > $0.startUnix
                     && ($0.bandSleepConfirmed == true || $0.isEdited)
             }
@@ -991,6 +997,18 @@ final class HealthKitBridge: ObservableObject {
                 }
             }
         }
+        // Do not re-export a prior qualified same-night value while its fresh
+        // evaluation is pending, including callers still holding older days.
+        let activeExcludedNights = sessions.filter {
+            excludedSleepSessionIDs.contains($0.lifecycleID) && $0.startUnix > 0 && $0.endUnix > $0.startUnix
+        }
+        let activeExcludedIDs = Set(activeExcludedNights.map(\.lifecycleID))
+        // BandLink's valid prior-record bounds remain protected only while the
+        // same pending lifecycle is active. A separate qualified primary on
+        // this date does not lose its own RMSSD export.
+        let excludedNights = activeExcludedNights + excludedPendingBounds.filter {
+            activeExcludedIDs.contains($0.lifecycleID) && SleepSession.validConfirmedWakeBounds($0)
+        }
         // Native HealthKit RMSSD (distinct from SDNN — never writes RMSSD into SDNN).
         if let rmssdType = Self.rmssdQuantityType(), backend.rmssdAuthorized() {
             for day in days.suffix(14) {
@@ -998,7 +1016,8 @@ final class HealthKitBridge: ObservableObject {
                     outcomes.append(.cancelled)
                     break
                 }
-                guard let ms = Self.qualifiedRmssdMilliseconds(for: day),
+                guard !ProvisionalHeldWakeEvaluation.masksDay(day, primaryPendingDays: [], pendingSessions: excludedNights),
+                      let ms = Self.qualifiedRmssdMilliseconds(for: day),
                       let endUnix = day.sleepEndUnix,
                       let window = Self.noonToNoonWindow(endingAtUnix: endUnix + 1),
                       window.end > window.start else { continue }

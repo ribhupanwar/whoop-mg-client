@@ -57,6 +57,8 @@ final class AppStore: ObservableObject {
     private struct PublishedMetrics {
         let daily: DailyMetricPublication
         let monitor: HealthMonitorSnapshot
+        let assessmentIdentity: BandLink.AssessmentIdentity
+        let sleepGeneration: Int
     }
 
     @Published private var metricsPresentation: PublishedMetrics?
@@ -66,6 +68,12 @@ final class AppStore: ObservableObject {
     var healthMonitor: HealthMonitorSnapshot {
         guard let metricsPresentation,
               metricsPresentation.daily.todayKey == JournalStore.dayKey(for: Date()) else {
+            return Self.emptyHealthMonitor
+        }
+        if band.summary?.latestHeldWakeEvaluationPending == true,
+           (metricsPresentation.assessmentIdentity != band.assessmentIdentity ||
+            metricsPresentation.sleepGeneration != band.sleepPresentationGeneration ||
+            metricsPresentation.daily.latestNight?.pending != true) {
             return Self.emptyHealthMonitor
         }
         return metricsPresentation.monitor
@@ -267,7 +275,9 @@ final class AppStore: ObservableObject {
                       !self.band.isAnalyzingHistory else { return }
                 let sessions = summary?.sleepSessions ?? []
                 Task { [weak self] in
-                    await self?.health.exportNightlyMetrics(days: days, sessions: sessions)
+                    await self?.health.exportNightlyMetrics(days: days, sessions: sessions,
+                        excludedSleepSessionIDs: summary?.provisionalHeldWakeSessionIDs ?? [],
+                        excludedPendingBounds: summary?.provisionalHeldWakeBoundSessions ?? [])
                 }
             }
         HabitReminderStore.rescheduleAll()
@@ -668,13 +678,15 @@ final class AppStore: ObservableObject {
         guard let fresh, let session = fresh.latestSleepSession else { return }
         let sessionID = session.lifecycleID
         let nowUnix = Int(Date().timeIntervalSince1970)
-        let boundariesPending = fresh.latestSleepPublicationPending
+        // Staging pending is not evidence that the wearer is still asleep.
+        let boundariesPending = fresh.latestSleepOnsetPending || fresh.latestSleepWakePending
         let isOngoing = !fresh.latestSleepOnsetPending && boundariesPending && session.canEndNow(lastObservedUnix: fresh.lastUnix, nowUnix: nowUnix)
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.band.latestSleepSession?.lifecycleID == sessionID,
                   self.band.summary?.latestSleepWakePending == fresh.latestSleepWakePending,
-                  self.band.summary?.latestSleepOnsetPending == fresh.latestSleepOnsetPending else { return }
+                  self.band.summary?.latestSleepOnsetPending == fresh.latestSleepOnsetPending,
+                  self.band.summary?.latestHeldWakeEvaluationPending == fresh.latestHeldWakeEvaluationPending else { return }
             let previous = self.sleepLifecycle
             let reconciledActive = self.sleepLifecycle.reconcileDetectedWindow(session.sourcePeriod, id: sessionID)
             let reconciledEnded = self.sleepLifecycle.reconcileAutomaticExtension(
@@ -701,7 +713,9 @@ final class AppStore: ObservableObject {
                 // finalization before all data has arrived.
                 guard !isOngoing else { return }
                 self.sleepLifecycle.end(sessionID: sessionID, at: session.endUnix)
-                self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
+                if !fresh.latestHeldWakeEvaluationPending {
+                    self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
+                }
             } else if !boundariesPending, session.isEdited, self.sleepLifecycle.phase == .processing {
                 self.sleepLifecycle.finishProcessing(sessionID: sessionID, hasJournalQuestions: !self.journalEntries.isEmpty)
             }
@@ -810,6 +824,7 @@ final class AppStore: ObservableObject {
         let days = band.days
         let immediate = band.immediateRecoveryDay
         let identity = band.assessmentIdentity
+        let sleepGeneration = band.sleepPresentationGeneration
         let reconciling = band.isReconcilingSleepUpgrade
         let pending = reconciling || summary?.latestSleepPublicationPending == true
         let sleep = SleepUpgradeReconciliation.displaySleepPerformance(
@@ -824,21 +839,91 @@ final class AppStore: ObservableObject {
             oxygenAssessment: band.oxygenPipelineAssessment, respiratoryAssessment: band.respiratoryEvidenceSummary,
             expectedDeviceID: identity.deviceID, expectedArchiveRevision: identity.archiveRevision,
             dailyVitals: daily.byDate[daily.todayKey])
-        metricsPresentation = PublishedMetrics(daily: daily, monitor: monitor)
+        metricsPresentation = PublishedMetrics(daily: daily, monitor: monitor,
+            assessmentIdentity: identity, sleepGeneration: sleepGeneration)
         refreshHealthWidget()
         checkRestingHRTrend()
         checkRecoveryRecap()
     }
 
+    /// Check the live pending projection, not a potentially stale cached
+    /// publication. Actual active/recorded primary aliases qualify; an old
+    /// exact linked bound or session ID is also withheld, without blocking an
+    /// independent nonpending primary on that same date.
+    private func pendingArchivePresentationKeys() -> Set<String> {
+        let summary = band.summary
+        let pendingSessions = summary?.provisionalHeldWakeBoundSessions ?? []
+        return (summary?.provisionalHeldWakeDayKeys ?? []).union(band.days.compactMap { day in
+            day.state == "sleep_pending" || ProvisionalHeldWakeEvaluation.masksDay(day,
+                primaryPendingDays: [], pendingSessions: pendingSessions) ? day.dateKey : nil
+        })
+    }
+
+    private func pendingArchivePresentationAffected(_ key: String, presented: DailyMetricPresentation?,
+                                                    knownPendingKeys: Set<String>? = nil) -> Bool {
+        let summary = band.summary
+        let pendingSessions = summary?.provisionalHeldWakeBoundSessions ?? []
+        if (knownPendingKeys ?? pendingArchivePresentationKeys()).contains(key) { return true }
+        if let presented, presented.dateKey == key {
+            if let sessionID = presented.sleepSessionID,
+               summary?.provisionalHeldWakeSessionIDs.contains(sessionID) == true { return true }
+            if let day = presented.day,
+               ProvisionalHeldWakeEvaluation.masksDay(day, primaryPendingDays: [], pendingSessions: pendingSessions) { return true }
+        }
+        return false
+    }
+
     func dailyVitals(on key: String) -> DailyMetricPresentation? {
-        metricsPresentation?.daily.byDate[key]
+        let publication = metricsPresentation
+        let presented = publication?.daily.byDate[key]
+        if pendingArchivePresentationAffected(key, presented: presented),
+           !(publication.map { qualifiedLatestMatchesPendingArchive($0, key: key) } ?? false) {
+            return DailyMetricPresentation(dateKey: key, sleepSessionID: nil,
+                archiveRevision: band.assessmentIdentity.archiveRevision, measuredAt: nil, day: nil, pending: true)
+        }
+        return presented
     }
 
     func dailyComparison(on date: Date) -> (Baseline, days: Int)? {
-        metricsPresentation?.daily.comparison(for: date)
+        guard let publication = metricsPresentation else { return nil }
+        let key = JournalStore.dayKey(for: date)
+        if pendingArchivePresentationAffected(key, presented: publication.daily.byDate[key]),
+           !qualifiedLatestMatchesPendingArchive(publication, key: key) { return nil }
+        return publication.daily.comparison(for: date)
     }
 
-    var latestNightDisplay: LatestNightDisplay? { metricsPresentation?.daily.latestNight }
+    private func qualifiedLatestMatchesPendingArchive(_ publication: PublishedMetrics, key: String) -> Bool {
+        guard let source = band.verifiedPendingArchivePresentationSource, !source.isEmpty,
+              publication.assessmentIdentity.deviceID == source,
+              let session = band.latestSleepSession, session.endUnix > 0,
+              let presented = publication.daily.byDate[key], let latest = publication.daily.latestNight else { return false }
+        let wake = Date(timeIntervalSince1970: Double(session.endUnix - 1))
+        let recordedKey = JournalStore.dayKey(for: wake, calendar: SleepReliabilityV5.wakeDayCalendar(for: session))
+        guard key == recordedKey || key == JournalStore.dayKey(for: wake) else { return false }
+        return ProvisionalHeldWakeEvaluation.acceptsQualifiedLatestPublication(currentSessionID: session.lifecycleID,
+            presentedSessionID: presented.sleepSessionID, currentDateKey: key, presentedDateKey: latest.dateKey,
+            currentPending: band.summary?.latestSleepPublicationPending != false || band.isReconcilingSleepUpgrade,
+            presentedPending: presented.pending || latest.pending,
+            sourceAndArchiveMatch: publication.assessmentIdentity == band.assessmentIdentity
+                && presented.archiveRevision == band.assessmentIdentity.archiveRevision && presented.dateKey == key && latest.dateKey == key,
+            generationMatch: publication.sleepGeneration == band.sleepPresentationGeneration)
+    }
+
+    var latestNightDisplay: LatestNightDisplay? {
+        if band.summary?.latestHeldWakeEvaluationPending == true {
+            guard let session = band.latestSleepSession, session.endUnix > 0 else { return nil }
+            let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix - 1)),
+                calendar: SleepReliabilityV5.wakeDayCalendar(for: session))
+            return LatestNightDisplay(dateKey: key, pending: true, recoveryScore: nil, sleepPerformance: nil, day: nil)
+        }
+        guard let publication = metricsPresentation, let latest = publication.daily.latestNight else { return nil }
+        if pendingArchivePresentationAffected(latest.dateKey, presented: publication.daily.byDate[latest.dateKey]),
+           !qualifiedLatestMatchesPendingArchive(publication, key: latest.dateKey) {
+            return LatestNightDisplay(dateKey: latest.dateKey, pending: true,
+                recoveryScore: nil, sleepPerformance: nil, day: nil)
+        }
+        return latest
+    }
 
     func currentNightValue(_ metric: DetailMetric, on date: Date = Date()) -> Double? {
         guard let latest = latestNightDisplay,
@@ -858,8 +943,24 @@ final class AppStore: ObservableObject {
         let daily = metricsPresentation?.daily ?? DailyMetricPublication.make(
             days: [], summary: nil, immediateDay: nil, reconciling: false,
             archiveRevision: 0, recovery: nil, sleepPerformance: nil)
+        let pendingKeys = pendingArchivePresentationKeys()
+        let projected = daily.applying(to: points).map { value -> MetricDay in
+            var point = value
+            if pendingArchivePresentationAffected(point.key, presented: daily.byDate[point.key], knownPendingKeys: pendingKeys) {
+                let qualified = metricsPresentation.map { qualifiedLatestMatchesPendingArchive($0, key: point.key) } ?? false
+                point.qualifiedLatestMatchesPendingArchive = qualified
+                if !qualified {
+                    point.latestNight = LatestNightDisplay(dateKey: point.key, pending: true,
+                        recoveryScore: nil, sleepPerformance: nil, day: nil)
+                    point.dailyVitals = DailyMetricPresentation(dateKey: point.key, sleepSessionID: nil,
+                        archiveRevision: band.assessmentIdentity.archiveRevision, measuredAt: nil, day: nil, pending: true)
+                    point.recovery = nil
+                }
+            }
+            return point
+        }
         let now = Date()
-        return MetricTimeline.applyingCurrentStrain(daily.applying(to: points),
+        return MetricTimeline.applyingCurrentStrain(projected,
             todayKey: JournalStore.dayKey(for: now), localStrain: currentLocalStrain(on: now))
     }
 
@@ -876,7 +977,9 @@ final class AppStore: ObservableObject {
     func historicalDashboardRecovery(on date: Date, key: String, calendar: Calendar) -> Double? {
         dashboardHistoryMemoizer.recovery(revision: dashboardHistoryRevision,
             sleepNeedHours: settings.sleepNeedHours, calendar: calendar, date: date) {
-            let result = DatedRecovery.evaluate(day: band.days.last { $0.dateKey == key },
+            let local = band.days.last { $0.dateKey == key }
+            guard local?.state != "sleep_pending" else { return nil }
+            let result = DatedRecovery.evaluate(day: local,
                 priorDays: band.days, date: date, sleepNeedHours: settings.sleepNeedHours,
                 calendar: calendar).result
             return result.score ?? whoopImportedDays[key]?.recovery
@@ -1093,7 +1196,9 @@ final class AppStore: ObservableObject {
         }
         await health.exportNightlyMetrics(
             days: band.days,
-            sessions: band.summary?.sleepSessions ?? []
+            sessions: band.summary?.sleepSessions ?? [],
+            excludedSleepSessionIDs: band.summary?.provisionalHeldWakeSessionIDs ?? [],
+            excludedPendingBounds: band.summary?.provisionalHeldWakeBoundSessions ?? []
         )
     }
 

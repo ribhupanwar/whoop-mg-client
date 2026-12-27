@@ -37,6 +37,9 @@ struct SleepAnalysisView: View {
     }
 
     private var session: SleepSession? { demo ? nil : store.band.latestSleepSession }
+    private var heldEvaluationPending: Bool {
+        !demo && store.band.summary?.latestHeldWakeEvaluationPending == true
+    }
 
     private var periods: [SleepPeriod] {
         demo ? [] : (store.band.summary?.sleepPeriods ?? [])
@@ -327,6 +330,7 @@ struct SleepAnalysisView: View {
 
     private var performanceCaption: String {
         if demo { return "Sample night" }
+        if heldEvaluationPending { return "Current sleep evaluation pending. Waiting for sufficient sensor evidence." }
         if wakeAwaitingAdditionalEvidence {
             return "Wake acknowledged. Verifying additional band history. Confirm again only if you slept again."
         }
@@ -429,15 +433,16 @@ struct SleepAnalysisView: View {
 
     // MARK: Last night
 
-    private var lastNightDurationText: String { session?.displayAsleepDuration ?? "—" }
-    private var asleepHours: Double? { session?.asleepHours }
-    private var awakeHours: Double? { session?.awakeHours }
+    private var lastNightDurationText: String { heldEvaluationPending ? "—" : (session?.displayAsleepDuration ?? "—") }
+    private var asleepHours: Double? { heldEvaluationPending ? nil : session?.asleepHours }
+    private var awakeHours: Double? { heldEvaluationPending ? nil : session?.awakeHours }
     private var reconciledHoursVsNeededPct: Double? { analysis?.hoursVsNeededPct }
-    private var reconciledEfficiencyPct: Double? { session?.efficiencyPct }
+    private var reconciledEfficiencyPct: Double? { heldEvaluationPending ? nil : session?.efficiencyPct }
 
     private var editablePeriod: SleepPeriod? {
         // A corrected session may replace several detector fragments; edit its source, not the last fragment.
         if let session {
+            if heldEvaluationPending { return session.sourcePeriod }
             return periods.first { $0.startUnix == session.sourceStartUnix } ?? session.sourcePeriod
         }
         return periods.max(by: { $0.endUnix < $1.endUnix })
@@ -626,6 +631,7 @@ struct SleepAnalysisView: View {
                 SplitBar.Segment(fraction: SampleData.awakeMinutes / total, color: .appWarn)
             ]
         }
+        if heldEvaluationPending { return [SplitBar.Segment(fraction: 1.0, color: .appRaised)] }
         if let session, session.timeInBedHours > 0 {
             return [
                 SplitBar.Segment(fraction: session.classifiedAsleepHours / session.timeInBedHours, color: .appSleep),
@@ -661,7 +667,7 @@ struct SleepAnalysisView: View {
     // MARK: Sleep stages
 
     private var staging: SleepStaging? {
-        session?.staging
+        heldEvaluationPending ? nil : session?.staging
     }
 
     private var demoStageMinutes: [SleepStage: Double] {
@@ -672,6 +678,18 @@ struct SleepAnalysisView: View {
         VStack(alignment: .leading, spacing: 0) {
             if demo {
                 stageValues(demoStageMinutes)
+            } else if heldEvaluationPending {
+                EmptyState(title: "Current stages pending", detail: "A fresh evaluation of this saved sleep window needs more qualifying evidence. Previous validated stages are retained separately, not shown as new results.")
+                if let prior = store.band.lastValidatedHeldWakeEvaluation {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Last validated before re-evaluation: \(prior.validated.displayAsleepDuration ?? "—") asleep, \(clock(prior.validated.startUnix))–\(clock(prior.validated.endUnix)). Historical result only.")
+                        let old = prior.validated.staging
+                        Text("Previous stage estimates: Light \(CoachFormat.duration(old.lightMinutes / 60)), Deep \(CoachFormat.duration(old.deepMinutes / 60)), REM \(CoachFormat.duration(old.remMinutes / 60)), Awake \(CoachFormat.duration(old.wakeMinutes / 60)).")
+                    }
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .padding(.top, 8)
+                }
             } else if let staging, !staging.segments.isEmpty {
                 if session?.isEdited == true {
                     Hint("Recalculated from retained sensor data for your edited bed/wake times.")
@@ -780,7 +798,9 @@ struct SleepAnalysisView: View {
                     HStack {
                         Text("Time in bed \(CoachFormat.duration(session.timeInBedHours))")
                         Spacer()
-                        if session.unclassifiedHours >= 30.0 / 3600 {
+                        if heldEvaluationPending {
+                            Text("Current stages unclassified")
+                        } else if session.unclassifiedHours >= 30.0 / 3600 {
                             Text("Unknown \(CoachFormat.duration(session.unclassifiedHours))")
                         }
                     }
@@ -1281,12 +1301,21 @@ struct SleepAnalysisView: View {
         let calendar = Calendar.current
         let imported = demo ? [:] : store.whoopImportedDays
         let sessions = demo ? [] : store.band.summary?.sleepSessions ?? []
+        let heldPendingIDs = store.band.summary?.provisionalHeldWakeSessionIDs ?? []
         let dayMetrics = demo ? [] : store.historyDays
+        let pendingLocalDays = Set(dayMetrics.filter { $0.state == "sleep_pending" }.map(\.dateKey))
         let recordedByDay = Dictionary(recorded.map { ($0.dateKey, $0) }, uniquingKeysWith: { first, _ in first })
         let performance = Dictionary(dayMetrics.map { ($0.dateKey, $0.sleepPerformancePct) }, uniquingKeysWith: { first, _ in first })
-        let sessionByDay = Dictionary(sessions.map { session in
+        var sessionByDay = Dictionary(sessions.map { session in
             (JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix)), calendar: calendar), session)
         }, uniquingKeysWith: { first, second in first.timeInBedHours < second.timeInBedHours ? second : first })
+        if let summary = store.band.summary, !heldPendingIDs.isEmpty {
+            // The same actual primary and exclusive-wake aliases as the pending
+            // projection, rather than a longest-window fallback that could hide
+            // an unrelated qualified same-day record or a midnight boundary.
+            sessionByDay = sessionByDay.filter { !heldPendingIDs.contains($0.value.lifecycleID) }
+            sessionByDay.merge(summary.heldEvaluationAffectedDayPrimaries(calendar: calendar)) { _, primary in primary }
+        }
         let keys = Set(recordedByDay.keys).union(sessionByDay.keys).union(imported.keys)
         let formatter = DateFormatter()
         formatter.calendar = calendar
@@ -1304,7 +1333,8 @@ struct SleepAnalysisView: View {
         let canGoBack = dates.first.map { first in oldest.map { $0 < first } ?? false } ?? false
         let readings = demo ? sampleHistory(dates: dates) : historyReadings(
             dates: dates, calendar: calendar, recordedByDay: recordedByDay, performance: performance,
-            sessionByDay: sessionByDay, complete: sessions.filter(\.isComplete), imported: imported)
+            sessionByDay: sessionByDay, complete: sessions.filter { $0.isComplete && !heldPendingIDs.contains($0.lifecycleID) },
+            imported: imported, heldPendingIDs: heldPendingIDs, pendingLocalDays: pendingLocalDays)
         let debt = readings.map(\.debtMinutes)
         let needMax = max(12, readings.compactMap(\.need).max() ?? 0, readings.compactMap(\.sleep).max() ?? 0)
         let restorativeMax = max(6, readings.compactMap { value -> Double? in
@@ -1402,7 +1432,8 @@ struct SleepAnalysisView: View {
 
     private func historyReadings(dates: [Date], calendar: Calendar, recordedByDay: [String: RecordedNight],
                                  performance: [String: Double?], sessionByDay: [String: SleepSession],
-                                 complete: [SleepSession], imported: [String: WhoopImportedDay]) -> [HistoryReading] {
+                                 complete: [SleepSession], imported: [String: WhoopImportedDay],
+                                 heldPendingIDs: Set<String>, pendingLocalDays: Set<String>) -> [HistoryReading] {
         var consistencyEnd = 0
         return dates.map { date in
             let key = JournalStore.dayKey(for: date, calendar: calendar)
@@ -1421,6 +1452,9 @@ struct SleepAnalysisView: View {
             var reading = HistoryReading(sleep: night?.actualHours, need: need,
                                          performance: performance[key] ?? nil, debtMinutes: debt.map { $0 * 60 })
             if let session = sessionByDay[key] {
+                if heldPendingIDs.contains(session.lifecycleID) {
+                    return HistoryReading(sleep: nil, need: nil, performance: nil, debtMinutes: nil)
+                }
                 // The store orders sessions by their exclusive wake timestamp.
                 let cutoff = Int(date.addingTimeInterval(86400).timeIntervalSince1970)
                 while consistencyEnd < complete.count && complete[consistencyEnd].endUnix < cutoff {
@@ -1437,7 +1471,7 @@ struct SleepAnalysisView: View {
                 }
                 let bed = Double((SleepReport.minutesOfDay(session.startUnix) - 1080 + 1440) % 1440)
                 reading.bedWake = (bed, bed + session.timeInBedHours * 60)
-            } else if let record = imported[key] {
+            } else if !pendingLocalDays.contains(key), let record = imported[key] {
                 reading.consistency = record.consistency
                 reading.efficiency = record.efficiency
                 reading.deep = record.deepMinutes.map { $0 / 60 }

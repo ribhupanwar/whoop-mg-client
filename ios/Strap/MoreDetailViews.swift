@@ -814,7 +814,7 @@ struct DataManagementView: View {
                     scope = try DiagnosticDateScope.make(diagnosticSelection,
                         from: diagnosticFrom, through: diagnosticThrough)
                 }
-                if fullBackup { try await store.band.flushPersistedCaches() }
+                let backupProof = fullBackup ? try await store.band.flushPersistedCaches() : nil
                 let context = fullBackup ? nil : makeDiagnosticContext(store: store, anonymized: true)
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -822,7 +822,8 @@ struct DataManagementView: View {
                 exportURL = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
                         preferenceSource: { .defaults(excluding: fullBackup ? [] : PersistenceDiagnostics.anonymizedExclusions) },
-                        fullBackup: fullBackup, diagnosticScope: scope, skipSummary: context)
+                        fullBackup: fullBackup, diagnosticScope: scope, skipSummary: context,
+                        backupCaptureVerification: backupProof)
                 }.value
             } catch { exportError = error.localizedDescription }
             preparingExport = false

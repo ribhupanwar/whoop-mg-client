@@ -97,6 +97,9 @@ final class HistoricalArchiveWriter {
     private var pendingCaptureRegistrations: [PendingCaptureRegistration] = []
     private var pendingCaptureCheckpoints: [PendingCaptureCheckpoint] = []
     private var _captureSourceConflictCount = 0
+    // Only strict backup admission consumes this flag. A failed issue-receipt
+    // write cannot fail an ordinary raw commit or retire its pending records.
+    private var backupCaptureMetadataJournalUncertain = false
     private var scheduledOpticalRebuildWorkItem: DispatchWorkItem?
     private var lastOpticalRebuildErrorBySource: [String: Error] = [:]
 
@@ -412,6 +415,66 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    private func rememberBackupCaptureIssue(using database: HistoryDatabase, filename: String,
+                                            source: String, kind: HistoryDatabase.BackupCaptureMetadataKind,
+                                            requiredPrefixBytes: Int64 = 0,
+                                            anchors: [HistoryDatabase.BackupCapturePrefixAnchor] = [],
+                                            failure: HistoryDatabase.BackupCaptureMetadataFailure) {
+        do {
+            try database.recordBackupCaptureMetadataIssue(filename: filename, source: source, kind: kind,
+                requiredPrefixBytes: requiredPrefixBytes, anchors: anchors, failure: failure)
+        } catch {
+            // Cannot assert that an unresolved intent is durable. Keep this
+            // process fail-closed for backup; never interrupt raw ingestion.
+            backupCaptureMetadataJournalUncertain = true
+            BLEDiagnosticLog.shared.log("backup capture metadata receipt deferred")
+        }
+    }
+
+    private func resolveBackupCaptureIssue(using database: HistoryDatabase, filename: String,
+                                           source: String, kind: HistoryDatabase.BackupCaptureMetadataKind,
+                                           file: URL? = nil, verifiedPrefixBytes: Int64 = 0,
+                                           verifiedPrefixSha256: String? = nil,
+                                           verifiedPriorBytes: Int64 = 0,
+                                           verifiedPriorSha256: String? = nil) {
+        do {
+            guard let receipt = try database.backupCaptureMetadataIssue(filename: filename, kind: kind),
+                  !receipt.issue.requiresReview,
+                  receipt.issue.sourceDigest == HistoryDatabase.backupCaptureDigest(source),
+                  let entry = try database.captureInventoryEntry(filename: filename),
+                  entry.source == source,
+                  BackupCaptureVerification.trustedConfidences.contains(entry.sourceConfidence) else { return }
+            if kind == .checkpoint {
+                guard let file, verifiedPrefixBytes >= receipt.issue.requiredPrefixBytes,
+                      entry.prefixBytes == verifiedPrefixBytes,
+                      let verifiedPrefixSha256, entry.prefixSha256 == verifiedPrefixSha256 else { return }
+                // A larger successful checkpoint does not on its own prove an
+                // earlier failed intent's exact prefix. Validate every stored
+                // bounded anchor against the actual file before clearing.
+                for anchor in receipt.issue.anchors {
+                    guard anchor.bytes <= verifiedPrefixBytes else { return }
+                    // The successful checkpoint already hashed these exact two
+                    // ranges. Reuse only a byte-for-byte identical digest; any
+                    // other retained anchor still requires full verification.
+                    if anchor.bytes == verifiedPrefixBytes {
+                        guard anchor.digest == verifiedPrefixSha256 else { return }
+                    } else if verifiedPriorBytes > 0 && anchor.bytes == verifiedPriorBytes {
+                        guard anchor.digest == verifiedPriorSha256 else { return }
+                    } else {
+                        _ = try HistoryDatabase.verifiedPrefixSnapshot(of: file,
+                            expectedPriorBytes: anchor.bytes, expectedPriorSha256: anchor.digest,
+                            targetPrefixBytes: anchor.bytes)
+                    }
+                }
+            }
+            try database.clearVerifiedBackupCaptureMetadataIssue(filename: filename, source: source, kind: kind,
+                receipt: receipt, verifiedPrefixBytes: verifiedPrefixBytes, verifiedPrefixSha256: verifiedPrefixSha256)
+        } catch {
+            backupCaptureMetadataJournalUncertain = true
+            BLEDiagnosticLog.shared.log("backup capture metadata receipt remains unverified")
+        }
+    }
+
     private func flushPendingCaptureMetadata(using existingDatabase: HistoryDatabase?) {
         guard !pendingCaptureRegistrations.isEmpty || !pendingCaptureCheckpoints.isEmpty else { return }
         let opened: HistoryDatabase
@@ -435,10 +498,14 @@ final class HistoricalArchiveWriter {
                     confidence: item.confidence
                 )
                 pendingCaptureRegistrations.removeFirst()
+                resolveBackupCaptureIssue(using: opened, filename: item.filename, source: item.source, kind: .registration)
             } catch {
                 let message = error.localizedDescription
                 BLEDiagnosticLog.shared.log("capture source registration error file=\(item.filename): \(message)")
-                if message.contains("Conflicting capture source") || message.contains("Invalid capture") {
+                let rejected = message.contains("Conflicting capture source") || message.contains("Invalid capture")
+                rememberBackupCaptureIssue(using: opened, filename: item.filename, source: item.source,
+                    kind: .registration, failure: rejected ? .rejectedSource : .retryable)
+                if rejected {
                     pendingCaptureRegistrations.removeFirst()
                     hydrationLock.lock()
                     _captureSourceConflictCount += 1
@@ -451,16 +518,23 @@ final class HistoricalArchiveWriter {
 
         while !pendingCaptureCheckpoints.isEmpty {
             let item = pendingCaptureCheckpoints[0]
+            var anchors: [HistoryDatabase.BackupCapturePrefixAnchor] = []
             do {
                 let existing = try opened.captureInventoryEntry(filename: item.filename)
                 let expectedPriorBytes = existing?.prefixBytes ?? 0
                 let expectedPriorSha = existing?.prefixSha256
+                if expectedPriorBytes > 0, let expectedPriorSha {
+                    anchors.append(.init(bytes: expectedPriorBytes, digest: expectedPriorSha))
+                }
                 let snapshot = try HistoryDatabase.verifiedPrefixSnapshot(
                     of: item.url,
                     expectedPriorBytes: expectedPriorBytes,
                     expectedPriorSha256: expectedPriorSha,
                     targetPrefixBytes: item.fileSize
                 )
+                if let digest = snapshot.prefixSha256 {
+                    anchors.append(.init(bytes: snapshot.prefixBytes, digest: digest))
+                }
                 try opened.checkpointCaptureFileMetadata(
                     filename: item.filename,
                     source: item.source,
@@ -472,19 +546,29 @@ final class HistoricalArchiveWriter {
                     priorPrefixVerified: true
                 )
                 pendingCaptureCheckpoints.removeFirst()
+                resolveBackupCaptureIssue(using: opened, filename: item.filename, source: item.source, kind: .registration)
+                resolveBackupCaptureIssue(using: opened, filename: item.filename, source: item.source, kind: .checkpoint,
+                    file: item.url, verifiedPrefixBytes: snapshot.prefixBytes,
+                    verifiedPrefixSha256: snapshot.prefixSha256, verifiedPriorBytes: expectedPriorBytes,
+                    verifiedPriorSha256: expectedPriorSha)
             } catch {
                 let message = error.localizedDescription
                 BLEDiagnosticLog.shared.log("capture checkpoint metadata error file=\(item.filename): \(message)")
-                if message.contains("Conflicting capture source")
+                let sourceConflict = message.contains("Conflicting capture source")
+                let rejected = sourceConflict
                     || message.contains("shrunk")
                     || message.contains("Invalid capture")
                     || message.contains("mismatch")
                     || message.contains("replaced")
                     || message.contains("truncated")
                     || message.contains("Prefix")
-                    || message.contains("prefix") {
+                    || message.contains("prefix")
+                rememberBackupCaptureIssue(using: opened, filename: item.filename, source: item.source,
+                    kind: .checkpoint, requiredPrefixBytes: item.fileSize, anchors: anchors,
+                    failure: sourceConflict ? .rejectedSource : (rejected ? .rejectedPrefix : .retryable))
+                if rejected {
                     pendingCaptureCheckpoints.removeFirst()
-                    if message.contains("Conflicting capture source") {
+                    if sourceConflict {
                         hydrationLock.lock()
                         _captureSourceConflictCount += 1
                         hydrationLock.unlock()
@@ -704,14 +788,58 @@ final class HistoricalArchiveWriter {
             DispatchQueue.main.async { completion(result) }
         }
     }
+    private func flushArchiveWork() throws -> Int {
+        _ = try commit([], token: nil)
+        let liveCount = try commitLiveRR([])
+        flushPendingCaptureMetadata(using: nil)
+        try drainPendingOpticalBurstRebuilds(throwingOnFailure: true)
+        return liveCount
+    }
+
     func flush(completion: @escaping (Result<Int, Error>) -> Void) {
         queue.async {
+            let result = Result { try self.flushArchiveWork() }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    struct BackupMetadataOutcome {
+        let pendingRegistrations: Int
+        let pendingCheckpoints: Int
+        let retryableReceipts: Int
+        let rejectedReceipts: Int
+        let journalUncertain: Bool
+
+        var failure: BackupCaptureVerification.Reason? {
+            if journalUncertain { return .metadataJournalUnavailable }
+            if rejectedReceipts > 0 { return .metadataRejected }
+            if pendingRegistrations > 0 || pendingCheckpoints > 0 || retryableReceipts > 0 {
+                return .metadataPending
+            }
+            return nil
+        }
+    }
+
+    /// Stronger backup-only fence. Never change the best-effort raw writer or ACK
+    /// path on a provenance rejection. An incomplete proof cannot publish a full
+    /// manual backup; copied archive verification follows on the export worker.
+    func flushForBackup(completion: @escaping (Result<BackupCaptureVerification, Error>) -> Void) {
+        queue.async(qos: .utility) {
             let result = Result {
-                _ = try self.commit([], token: nil)
-                let liveCount = try self.commitLiveRR([])
-                self.flushPendingCaptureMetadata(using: nil)
-                try self.drainPendingOpticalBurstRebuilds(throwingOnFailure: true)
-                return liveCount
+                _ = try self.flushArchiveWork()
+                let opened = try self.open()
+                let receipts = try opened.backupCaptureMetadataIssueSummary()
+                let outcome = BackupMetadataOutcome(
+                    pendingRegistrations: self.pendingCaptureRegistrations.count,
+                    pendingCheckpoints: self.pendingCaptureCheckpoints.count,
+                    retryableReceipts: receipts.retryable, rejectedReceipts: receipts.rejected,
+                    journalUncertain: self.backupCaptureMetadataJournalUncertain)
+                if let failure = outcome.failure {
+                    throw BackupCaptureVerification.Failure(reason: failure)
+                }
+                return try BackupCaptureVerification.prepare(
+                    directory: self.captureDirectory, database: opened,
+                    registry: CaptureSourceRegistry.snapshot())
             }
             DispatchQueue.main.async { completion(result) }
         }

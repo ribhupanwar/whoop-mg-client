@@ -1123,6 +1123,212 @@ final class BandLink: NSObject, ObservableObject {
     /// canonical full-history publication. Durable settlement requires all of
     /// them to remain current through persistence completion.
     private var lastCanonicalReconciliation: SleepUpgradeReconciliation.CanonicalReconciliationStamp?
+
+    // An original direct observation must be accepted and durably saved
+    // before it can become runtime boundary authority. A descendant only
+    // describes an already accepted same-bound evaluation of that original
+    // witness, not new physiological wake confirmation or a durable save.
+    private struct ConfirmedWakeSourceScope: Equatable {
+        let owner: CanonicalProjectionOwner
+        let sourceToken: String
+        let connection: UInt64
+    }
+    private struct WakeAuthoritySubject: Equatable {
+        let validated: SleepSession
+        let current: SleepSession
+    }
+    private struct WakeAuthorityKey: Equatable {
+        let source: ConfirmedWakeSourceScope
+        let version: Int
+        let sourceStart: Int
+        let start: Int
+        let end: Int
+        let sourceEnd: Int?
+        let timezone: String?
+        let resumption: Int?
+
+        init(source: ConfirmedWakeSourceScope, session: SleepSession) {
+            self.source = source
+            version = session.version
+            sourceStart = session.sourceStartUnix
+            start = session.startUnix
+            end = session.endUnix
+            sourceEnd = session.sourceEndUnix
+            timezone = session.timezoneIdentifier
+            resumption = session.resumptionWakeUnix
+        }
+    }
+    private struct DirectMeasuredWakeOrigin: Equatable {
+        let key: WakeAuthorityKey
+        let observed: SleepSession
+        let canonicalGeneration: Int
+        let sleepGeneration: Int
+        let retainedRevision: Int
+        let syncGeneration: Int
+    }
+    private struct MeasuredWakeAuthority: Equatable {
+        let origin: DirectMeasuredWakeOrigin
+        let subject: WakeAuthoritySubject
+        let canonicalGeneration: Int
+        let sleepGeneration: Int
+        let correctionRevision: Int
+        let wakeRevision: Int
+        let retainedRevision: Int
+        let syncGeneration: Int
+    }
+    private struct WakeAuthoritySnapshot {
+        let key: WakeAuthorityKey
+        let subject: WakeAuthoritySubject
+        let measured: MeasuredWakeAuthority?
+    }
+    // An enqueued direct observation is not an authority. Only the existing
+    // clean, current, successful snapshot callback can install its origin.
+    private struct DirectWakeAcceptanceCandidate {
+        let key: WakeAuthorityKey
+        let observed: SleepSession
+        let canonicalGeneration: Int
+        let sleepGeneration: Int
+        let correctionRevision: Int
+        let wakeRevision: Int
+        let retainedRevision: Int
+        let syncGeneration: Int
+    }
+    private var measuredWakeAuthority: MeasuredWakeAuthority?
+
+    private var confirmedWakeSourceScope: ConfirmedWakeSourceScope? {
+        guard let sourceToken = manualWakeActionSourceToken, !sourceToken.isEmpty else { return nil }
+        return .init(owner: canonicalProjectionOwner, sourceToken: sourceToken, connection: connectionGeneration)
+    }
+
+    private func currentHeldWakeSubject(source: ConfirmedWakeSourceScope) -> WakeAuthoritySubject? {
+        // Do not newly invoke primary selection's duration arithmetic on
+        // impossible persisted bounds merely to acquire optional authority.
+        guard let summary, let sessions = summary.sleepSessions,
+              sessions.allSatisfy({
+                  $0.startUnix > 0 && $0.endUnix > $0.startUnix &&
+                      $0.endUnix <= Int(UInt32.max) + 1
+              }),
+              let subject = summary.heldWakeAuthoritySubject(sourceToken: source.sourceToken),
+              SleepSession.validConfirmedWakeBounds(subject.validated), subject.validated.isComplete,
+              SleepSession.validConfirmedWakeBounds(subject.current),
+              WakeAuthorityKey(source: source, session: subject.validated) ==
+                  WakeAuthorityKey(source: source, session: subject.current) else { return nil }
+        return WakeAuthoritySubject(validated: subject.validated, current: subject.current)
+    }
+
+    private func currentMeasuredWakeAuthority(
+        source: ConfirmedWakeSourceScope, subject: WakeAuthoritySubject
+    ) -> MeasuredWakeAuthority? {
+        guard let measured = measuredWakeAuthority,
+              measured.origin.key == WakeAuthorityKey(source: source, session: subject.validated),
+              measured.subject == subject,
+              measured.canonicalGeneration == canonicalSleepGeneration,
+              measured.sleepGeneration == sleepPublicationGeneration,
+              measured.correctionRevision == sleepCorrectionRevision,
+              measured.wakeRevision == manualWakeRevision,
+              measured.retainedRevision <= retainedHistoryRevision,
+              measured.syncGeneration <= historySyncGeneration else { return nil }
+        return measured
+    }
+
+    /// Match source-bound exact manual receipt or original durable direct
+    /// witness plus exact current runtime lineage. A restored generic ID
+    /// cannot establish authority, nor can the caller supply a source token.
+    private func wakeAuthoritySnapshot() -> WakeAuthoritySnapshot? {
+        guard let source = confirmedWakeSourceScope,
+              let subject = currentHeldWakeSubject(source: source) else { return nil }
+        let key = WakeAuthorityKey(source: source, session: subject.validated)
+        let measured = currentMeasuredWakeAuthority(source: source, subject: subject)
+        let defaults = UserDefaults.standard
+        typealias Receipt = HomeSleepPresentation.ManualWakeActionReceipt
+        if defaults.string(forKey: "strap.manuallyEndedSleepSessionID") == subject.validated.lifecycleID,
+           let tap = defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int,
+           let receipt = Receipt.load(from: defaults),
+           let exact = Receipt.make(session: subject.validated, confirmedAtUnix: tap, sourceToken: source.sourceToken),
+           receipt == exact {
+            return WakeAuthoritySnapshot(key: key, subject: subject, measured: measured)
+        }
+        guard measured != nil else { return nil }
+        return WakeAuthoritySnapshot(key: key, subject: subject, measured: measured)
+    }
+
+    /// A first durable direct mint can arrive during another worker's actual
+    /// calculation. Only a changed effective boundary that may alter this
+    /// result requires the existing bounded retry, not another identical
+    /// descendant of the same boundary. No invisible generation increments.
+    private static func wakeAuthorityRequiresReevaluation(
+        captured: WakeAuthorityKey?, current: WakeAuthorityKey?,
+        heldResult: Bool, evaluated: [SleepSession], evaluatedBeforeRetention: [SleepSession] = []
+    ) -> Bool {
+        guard captured != current else { return false }
+        if heldResult { return true }
+        guard let current else { return false }
+        func containsExpandedWindow(_ sessions: [SleepSession]) -> Bool {
+            sessions.contains {
+                !$0.isEdited && $0.endUnix > current.end &&
+                    max($0.startUnix, current.start) < min($0.endUnix, current.end)
+            }
+        }
+        // The pre-retention windows actually fed activity/strain calculations.
+        // A later retained old boundary does not make those inputs equivalent.
+        return containsExpandedWindow(evaluatedBeforeRetention) || containsExpandedWindow(evaluated)
+    }
+
+    /// Advance descendant synchronously at the existing main publication
+    /// boundary, after its actual generation update. Retain only the fixed
+    /// original durable origin and exact same accepted subject; a failed or
+    /// delayed later save cannot revoke the old durable evidence or create
+    /// new durable evidence. Never modify confirmed wake or score state.
+    private func advanceMeasuredWakeLineage(
+        from prior: MeasuredWakeAuthority?, evaluated: SleepSession?,
+        canonical: Int, sleep: Int
+    ) {
+        guard let prior, measuredWakeAuthority == prior,
+              canonicalSleepGeneration == canonical, sleepPublicationGeneration == sleep,
+              canonical == prior.canonicalGeneration || canonical == prior.canonicalGeneration + 1,
+              sleep == prior.sleepGeneration || sleep == prior.sleepGeneration + 1,
+              let source = confirmedWakeSourceScope,
+              let subject = currentHeldWakeSubject(source: source),
+              prior.origin.key == WakeAuthorityKey(source: source, session: subject.validated),
+              subject == prior.subject || evaluated == subject.current,
+              prior.correctionRevision == sleepCorrectionRevision,
+              prior.wakeRevision == manualWakeRevision,
+              prior.retainedRevision <= retainedHistoryRevision,
+              prior.syncGeneration <= historySyncGeneration else {
+            measuredWakeAuthority = nil
+            return
+        }
+        measuredWakeAuthority = MeasuredWakeAuthority(origin: prior.origin, subject: subject,
+            canonicalGeneration: canonical, sleepGeneration: sleep,
+            correctionRevision: sleepCorrectionRevision, wakeRevision: manualWakeRevision,
+            retainedRevision: retainedHistoryRevision, syncGeneration: historySyncGeneration)
+    }
+
+    private func acceptDirectWakeOriginIfCurrent(_ candidate: DirectWakeAcceptanceCandidate?) {
+        guard let candidate, !hasIncompleteHistory, !hasUnsavedArchiveRecords,
+              confirmedWakeSourceScope == candidate.key.source,
+              let subject = currentHeldWakeSubject(source: candidate.key.source),
+              summary?.latestHeldWakeEvaluationPending != true,
+              subject.current == candidate.observed, subject.validated == candidate.observed,
+              summary?.confirmedWakeSessionID == candidate.observed.lifecycleID,
+              candidate.key == WakeAuthorityKey(source: candidate.key.source, session: candidate.observed),
+              canonicalSleepGeneration == candidate.canonicalGeneration,
+              sleepPublicationGeneration == candidate.sleepGeneration,
+              sleepCorrectionRevision == candidate.correctionRevision,
+              manualWakeRevision == candidate.wakeRevision,
+              retainedHistoryRevision == candidate.retainedRevision,
+              historySyncGeneration == candidate.syncGeneration else { return }
+        if currentMeasuredWakeAuthority(source: candidate.key.source, subject: subject) != nil {
+            return // Already the exact effective bound; no new authority key.
+        }
+        let origin = DirectMeasuredWakeOrigin(key: candidate.key, observed: candidate.observed,
+            canonicalGeneration: candidate.canonicalGeneration, sleepGeneration: candidate.sleepGeneration,
+            retainedRevision: candidate.retainedRevision, syncGeneration: candidate.syncGeneration)
+        measuredWakeAuthority = MeasuredWakeAuthority(origin: origin, subject: subject,
+            canonicalGeneration: candidate.canonicalGeneration, sleepGeneration: candidate.sleepGeneration,
+            correctionRevision: candidate.correctionRevision, wakeRevision: candidate.wakeRevision,
+            retainedRevision: candidate.retainedRevision, syncGeneration: candidate.syncGeneration)
+    }
     private var immediateSleepRequest = 0
     private var manualWakeRevision = 0
     private var morningPassRunning = false
@@ -1148,8 +1354,44 @@ final class BandLink: NSObject, ObservableObject {
             failed: historySyncError != nil || (hasIncompleteHistory && lastHistoryOffloadIncident != nil),
             incomplete: hasIncompleteHistory,
             hasDurableCompletion: lastHistorySyncAt != nil,
-            metricsPending: isCanonicalMetricsPending
+            metricsPending: isCanonicalMetricsPending,
+            awaitingSleepEvidence: canPresentSavedHistoryAwaitingSleepEvidence
         )
+    }
+
+    /// The transfer and canonical snapshot can be saved while the latest
+    /// night still lacks qualifying sleep boundary evidence. Only the UI
+    /// distinguishes that wait; canonical settlement and scoring stay pending.
+    private var canPresentSavedHistoryAwaitingSleepEvidence: Bool {
+        guard let receipt = sleepEvidenceWaitReceipt else { return false }
+        let work = upgradeSettlementLocalWorkPending || isHistoricalUpgradeReconciling
+            || canonicalWorkerLease.isActive || canonicalSnapshotRequest != nil
+            || canonicalRetryAfterWorkerExit != nil || pendingCanonicalProjectionOwner != nil
+            || canonicalDeferredForMorning || morningRecoveryWork != nil
+            || stressHydrationPending || memoryPressureRelief != nil
+            || !historyForegroundActive || !status.isReady
+            || foregroundHistoryIntent.pendingAt != nil || foregroundMaintenanceWork != nil
+            || urgentFollowUpReason != nil || (conditionPagesBehind ?? 0) > 0
+            || clockPreflightPendingHistoryStart || clockPreflightCompletedGeneration != connectionGeneration
+            || firmwareBLELease != nil || historyAbortReason != nil || historyRestartWork != nil
+            || historyRepairCooldownUntil != nil || historySequenceRetryParked
+        let clean = !hasIncompleteHistory && !hasUnsavedArchiveRecords && historySyncError == nil
+            && !historyPersistenceStalled && !revisionPersistenceFailed && pendingRevisionEntries.isEmpty
+            && pendingArchiveWrites == 0 && pendingHistoryFlushes == 0 && !historyCompletionFlushPending
+        return receipt.canDisplay(current: currentSleepEvidenceWaitIdentity(),
+            publishedAt: lastPublishedHistorySyncAt, acceptedRevision: acceptedMetricRevision,
+            canonicalCurrent: upgradeCanonicalPublicationCurrent,
+            upgradePending: upgradeReconciliationPending,
+            boundaryPending: summary?.latestSleepPublicationPending == true,
+            operationalWorkPending: work, cleanArchive: clean)
+    }
+
+    private func currentSleepEvidenceWaitIdentity() -> HistorySyncPresentation.SleepEvidenceWaitReceipt? {
+        guard let transfer = currentForegroundReceiptIdentity,
+              cleanForegroundReceipt?.identity == transfer, let completedAt = lastHistorySyncAt,
+              HistoryArchiveMergePolicy.publicationElapsedMilliseconds(since: completedAt) != nil else { return nil }
+        return .init(request: metricsRequest, canonicalGeneration: canonicalSleepGeneration,
+                     settlementToken: upgradeSettlementToken, transfer: transfer, completedAt: completedAt)
     }
 
     /// True whenever durable archive state or in-flight/deferred analysis has not
@@ -1189,6 +1431,9 @@ final class BandLink: NSObject, ObservableObject {
     /// Advances only after a meaningful change to published sleep state. A full-history
     /// result captured before such a change must not overwrite it, even at the same tail.
     private var sleepPublicationGeneration = 0
+    // Read-only identity for the existing published UI snapshot, not a new
+    // durable epoch or scheduler.
+    var sleepPresentationGeneration: Int { sleepPublicationGeneration }
     /// Bounded reruns after a full-history result is rejected in one trigger episode.
     private var fullRecalcRetryAttempts = 0
     /// True only while dispatching an immediate internal retry of recalculateRetainedMetrics.
@@ -1233,6 +1478,7 @@ final class BandLink: NSObject, ObservableObject {
     // Distinct from memory ownership: a low-priority foreground replay may
     // allow the already-accepted current canonical snapshot to persist first.
     private var canonicalSnapshotRequest: Int?
+    @Published private var sleepEvidenceWaitReceipt: HistorySyncPresentation.SleepEvidenceWaitReceipt?
     private var recoveryCancellation: HistoryAnalysisCancellation?
     private var foregroundHistoryIntent = ForegroundHistoryIntent()
     private var historyForegroundActive: Bool { foregroundHistoryIntent.isActive }
@@ -3569,6 +3815,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         // Unexpected non-submission remains visibly pending; do not create
         // an endless immediate retry loop without an external trigger.
+        if canPresentSavedHistoryAwaitingSleepEvidence { objectWillChange.send() }
     }
 
     func recalculateRetainedMetrics() {
@@ -3670,6 +3917,13 @@ final class BandLink: NSObject, ObservableObject {
         let isActivityDeleted = isDetectedActivityDeleted
         let daysSnapshot = days
         let sessionsSnapshot = summary?.sleepSessions ?? []
+        let wakeAuthorityAtStart = wakeAuthoritySnapshot()
+        let heldWakeAuthority = wakeAuthorityAtStart?.subject.validated
+        let wakeAuthorityKeyAtStart = wakeAuthorityAtStart?.key
+        let wakeSourceAtStart = confirmedWakeSourceScope
+        let wakeOwnerAtStart = canonicalProjectionOwner
+        let wakeConnectionAtStart = connectionGeneration
+        let wakeCanonicalGenerationAtStart = canonicalSleepGeneration
         let summarySnapshotV3Reference = summary?.stressEngineV3?.reference
         let stressDeviceSnapshot = stressDeviceID
         let wakeConfirmation = summary?.confirmedWakeSessionID
@@ -3679,6 +3933,7 @@ final class BandLink: NSObject, ObservableObject {
         let manuallyEndedAt = UserDefaults.standard.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int
         let onsetConfirmation = summary?.confirmedOnsetSessionID
         let previousPendingSleepIDs = summary?.unscoredSleepSessionIDs ?? []
+        let priorHeldSummary = summary
         let corrections = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey)
             as? [String: [Int]] ?? [:]
         let cancellation = HistoryAnalysisCancellation()
@@ -3728,6 +3983,8 @@ final class BandLink: NSObject, ObservableObject {
             defer { outerTrace.finish(.cancelled) }
             let continuing = { !cancellation.isCancelled }
             var reusedNights = 0
+            var heldWakeRestage: SleepSession?
+            var heldWakeRestagePending = false
             var rebuilt = CaptureSummary.make(
                 samples: samples, sex: sexSnapshot, maxHR: maxSnapshot,
                 awakeBaseline: baselineSnapshot, sleepCorrections: corrections,
@@ -3750,24 +4007,76 @@ final class BandLink: NSObject, ObservableObject {
                     BLEDiagnosticLog.shared.log("sleepDetect gate=\(gate) verdict=\(verdict)\(detail.isEmpty ? "" : " " + detail)")
                 }, reuseStressCalibration: true,
                 previousSleepSessions: sessionsSnapshot, sleepCalendar: calendar,
+                reconcileConfirmedWake: { detected, rows in
+                    let disposition = SleepSession.restagingConfirmedWake(authority: heldWakeAuthority,
+                        previous: sessionsSnapshot, fresh: detected, samples: rows, overrides: corrections)
+                    switch disposition {
+                    case .unchanged: return detected
+                    case .insufficientCurrentEvidence:
+                        // No new authority or stale stage is published by this
+                        // narrow complete-restage path. Legacy insufficient
+                        // evidence handling remains unchanged by this candidate.
+                        BLEDiagnosticLog.shared.log("sleepWakeRestage lane=canonical outcome=insufficient_current_evidence")
+                        return detected
+                    case .restaged(let refreshed), .provisional(let refreshed):
+                        guard let proposed = CaptureSummary.latestPrimaryOvernight(detected),
+                              proposed.sourceStartUnix == refreshed.sourceStartUnix,
+                              proposed.startUnix == refreshed.startUnix,
+                              proposed.endUnix >= refreshed.endUnix else { return detected }
+                        let restaged = detected.map {
+                            max($0.startUnix, refreshed.startUnix) < min($0.endUnix, refreshed.endUnix)
+                                ? refreshed : $0
+                        }
+                        guard CaptureSummary.latestPrimaryOvernight(restaged) == refreshed else { return detected }
+                        heldWakeRestage = refreshed
+                        if case .provisional = disposition { heldWakeRestagePending = true }
+                        return restaged
+                    }
+                },
                 priorDays: daysSnapshot, deferStressV2: true, deferStressWindows: true,
                 shouldContinue: { !cancellation.isCancelled }
             )
             guard outerTrace.begin(.retainedSessions, shouldContinue: continuing, progress: showPhase) else { return }
+            let currentEvaluationSessions = rebuilt.sleepSessions ?? []
             rebuilt.sleepSessions = SleepSession.retainingUncovered(
                 previous: sessionsSnapshot, fresh: rebuilt.sleepSessions ?? [],
                 coverageStart: rebuilt.firstUnix, coverageEnd: rebuilt.lastUnix,
                 samples: samples, overrides: corrections, cache: cache,
                 upgradeReconcile: upgradeReconcile
             )
-            rebuilt.refreshLatestSleepBoundaryEvidence(samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
+            // A separate retained session must never overwrite the freshly
+            // restaged authoritative period after dependent calculations ran.
+            if let held = heldWakeRestage {
+                // The generic retention policy deliberately preserves an old
+                // complete night against incomplete replay. This approved lane
+                // instead publishes the actual current pending evaluation while
+                // keeping the complete prior result separately, never as fresh.
+                guard let corrected = SleepSession.retainingHeldEvaluation(rebuilt.sleepSessions ?? [],
+                    held: held, requiresPending: heldWakeRestagePending) else {
+                    BLEDiagnosticLog.shared.log("sleepWakeRestage lane=canonical outcome=retention_conflict")
+                    return
+                }
+                rebuilt.sleepSessions = corrected
+            }
+            let directlyObservedWake = rebuilt.refreshLatestSleepBoundaryEvidence(
+                samples: samples, priorOnset: onsetConfirmation, priorWake: wakeConfirmation)
             if let session = rebuilt.latestSleepSession,
                session.matchesManualWake(sessionID: manuallyEndedSleepID, confirmedAtUnix: manuallyEndedAt) {
                 rebuilt.confirmedWakeSessionID = session.lifecycleID
             }
             rebuilt.retainPendingSleepHistory(from: previousPendingSleepIDs, samples: samples)
             rebuilt.sleepStaging = rebuilt.latestSleepSession?.staging
+            rebuilt.reconcileHeldWakeEvaluations(previous: priorHeldSummary,
+                sourceToken: wakeSourceAtStart?.sourceToken, authority: heldWakeAuthority,
+                held: heldWakeRestage, requiresPending: heldWakeRestagePending,
+                freshlyEvaluated: currentEvaluationSessions, priorDays: daysSnapshot, samples: samples)
             var fresh = rebuilt
+            let pendingHeldWakeDays = fresh.provisionalHeldWakeDayKeys(calendar: calendar)
+            let pendingHeldWakeSessions = fresh.provisionalHeldWakeBoundSessions
+            func masksPendingDay(_ day: DayMetrics) -> Bool {
+                ProvisionalHeldWakeEvaluation.masksDay(day, primaryPendingDays: pendingHeldWakeDays,
+                    pendingSessions: pendingHeldWakeSessions)
+            }
             let excludedSleepIDs = fresh.unscoredSleepSessionIDs
             var scoredSessions = (fresh.sleepSessions ?? []).filter { !excludedSleepIDs.contains($0.lifecycleID) }
             var reusedDays = 0
@@ -3833,9 +4142,17 @@ final class BandLink: NSObject, ObservableObject {
             // Share a single read-only SQLite handle across historical sleep repair,
             // canonical strain reconciliation, and StressEngineV3 calibration.
             let roDB = try? HistoryDatabase(url: databaseURL, readOnly: true)
-            let activeCompleteKeys = Set(freshDays.filter {
+            var activeCompleteKeys = Set(freshDays.filter {
                 $0.sleepDurationReliable == true && $0.sleepHours >= 2.5
             }.map(\.dateKey))
+            activeCompleteKeys.formUnion(pendingHeldWakeDays)
+            // The current exact complete held window was just restaged. An
+            // independent legacy broken-day repair must not replace it (or its
+            // same-day canonical metrics) with the rejected expanded period.
+            if let held = heldWakeRestage {
+                let wake = Date(timeIntervalSince1970: Double(held.endUnix - 1))
+                activeCompleteKeys.insert(JournalStore.dayKey(for: wake, calendar: calendar))
+            }
             guard outerTrace.begin(.historicalSleepRepair, shouldContinue: continuing, progress: showPostDayPhase) else { return }
             let sleepRepairResult = DailyAnalysis.reconcileHistoricalBrokenSleep(
                 daysSnapshot,
@@ -3850,7 +4167,29 @@ final class BandLink: NSObject, ObservableObject {
                 return (try? roDB.samples(from: queryStart, through: queryEnd)) ?? []
             }
             guard !cancellation.isCancelled else { return }
-            let repairedOlderDays = sleepRepairResult.days
+            // Repair uses the current calendar, but merging also compares
+            // each session's recorded wake day. Filter any actual conflicting
+            // session and its paired daily repair, not an unrelated date key.
+            let protectedHeld = (fresh.sleepSessions ?? []).filter {
+                fresh.provisionalHeldWakeSessionIDs.contains($0.lifecycleID) || $0 == heldWakeRestage
+            }
+            let rejectedHeldRepairKeys = pendingHeldWakeDays.union(sleepRepairResult.sessions.compactMap { candidate in
+                let candidateWake = Date(timeIntervalSince1970: Double(candidate.endUnix - 1))
+                let candidateDay = JournalStore.dayKey(for: candidateWake,
+                    calendar: SleepReliabilityV5.wakeDayCalendar(for: candidate))
+                guard protectedHeld.contains(where: { held in
+                    let heldWakeDay = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(held.endUnix - 1)),
+                        calendar: SleepReliabilityV5.wakeDayCalendar(for: held))
+                    return max(candidate.startUnix, held.startUnix) < min(candidate.endUnix, held.endUnix)
+                        || candidateDay == heldWakeDay
+                }) else { return nil }
+                return JournalStore.dayKey(for: candidateWake, calendar: calendar)
+            })
+            let repairedOlderDays = sleepRepairResult.days.filter { !rejectedHeldRepairKeys.contains($0.dateKey) }
+            let repairedSessions = sleepRepairResult.sessions.filter {
+                !rejectedHeldRepairKeys.contains(JournalStore.dayKey(
+                    for: Date(timeIntervalSince1970: Double($0.endUnix - 1)), calendar: calendar))
+            }
             let repairedOlderSleepKeys = Set(repairedOlderDays.map(\.dateKey))
             if !repairedOlderDays.isEmpty {
                 var freshByKey = Dictionary(freshDays.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
@@ -3882,9 +4221,9 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 freshDays = freshByKey.values.sorted { $0.dateKey < $1.dateKey }
             }
-            if !sleepRepairResult.sessions.isEmpty {
+            if !repairedSessions.isEmpty {
                 var mergedSessions = fresh.sleepSessions ?? []
-                for repairedSession in sleepRepairResult.sessions {
+                for repairedSession in repairedSessions {
                     let repairedDayKey = JournalStore.dayKey(
                         for: Date(timeIntervalSince1970: TimeInterval(repairedSession.endUnix - 1)),
                         calendar: SleepReliabilityV5.wakeDayCalendar(for: repairedSession)
@@ -3905,8 +4244,13 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 mergedSessions.sort { $0.endUnix < $1.endUnix }
                 fresh.sleepSessions = mergedSessions
-                fresh.sleepStaging = fresh.latestSleepSession?.staging
+                fresh.sleepStaging = fresh.latestHeldWakeEvaluationPending ? nil : fresh.latestSleepSession?.staging
                 scoredSessions = mergedSessions.filter { !excludedSleepIDs.contains($0.lifecycleID) }
+            }
+            if let held = heldWakeRestage,
+               SleepSession.retainingHeldEvaluation(fresh.sleepSessions ?? [], held: held, requiresPending: false) == nil {
+                BLEDiagnosticLog.shared.log("sleepWakeRestage lane=canonical outcome=historical_repair_conflict")
+                return
             }
             guard outerTrace.end(shouldContinue: continuing) else { return }
             guard outerTrace.begin(.canonicalStrainReconciliation, shouldContinue: continuing, progress: showPostDayPhase) else { return }
@@ -3922,7 +4266,16 @@ final class BandLink: NSObject, ObservableObject {
                 guard !cancellation.isCancelled, let roDB else { return [] }
                 return (try? roDB.samples(from: dayStart, through: dayEnd)) ?? []
             }
-            freshDays = strainResult.days
+            freshDays = strainResult.days.map { day in
+                masksPendingDay(day) ? day.awaitingHeldWakeEvaluation() : day
+            }
+            // An older active projection may have no row in this particular
+            // rolling window. Do not leave its previously qualified score active.
+            let freshKeys = Set(freshDays.map(\.dateKey))
+            freshDays.append(contentsOf: daysSnapshot.filter {
+                masksPendingDay($0) && !freshKeys.contains($0.dateKey)
+            }.map { $0.awaitingHeldWakeEvaluation() })
+            freshDays.sort { $0.dateKey < $1.dateKey }
             let authoritativeStrainKeys = strainResult.authoritativeKeys
             guard outerTrace.end(shouldContinue: continuing) else { return }
             DispatchQueue.main.async { [weak self] in
@@ -3938,8 +4291,14 @@ final class BandLink: NSObject, ObservableObject {
                 } ?? false
             }.map(\.dateKey))
             var byDay: [String: DayMetrics] = [:]
-            for day in daysSnapshot { byDay[day.dateKey] = day }
+            for day in daysSnapshot {
+                byDay[day.dateKey] = masksPendingDay(day) ? day.awaitingHeldWakeEvaluation() : day
+            }
             for day in freshDays {
+                if pendingHeldWakeDays.contains(day.dateKey) {
+                    byDay[day.dateKey] = day.awaitingHeldWakeEvaluation()
+                    continue
+                }
                 let previousIsEdited = previousEditedDays.contains(day.dateKey)
                 if repairedOlderSleepKeys.contains(day.dateKey) && previousIsEdited { continue }
                 if let previous = byDay[day.dateKey], previous.sleepStartUnix != nil,
@@ -4143,7 +4502,12 @@ final class BandLink: NSObject, ObservableObject {
                 guard !cancellation.isCancelled, self.sleepCorrectionRevision == correctionRevision,
                       self.manualWakeRevision == wakeRevision,
                       self.historySyncGeneration == syncGeneration, self.drainStartedAt == nil,
-                      self.stressDeviceID == stressDeviceSnapshot else {
+                      self.stressDeviceID == stressDeviceSnapshot,
+                      (heldWakeRestage == nil || wakeSourceAtStart != nil),
+                      ((heldWakeRestage == nil && finalFresh.provisionalHeldWakeSessionIDs.isEmpty) ||
+                       (self.confirmedWakeSourceScope == wakeSourceAtStart &&
+                        self.canonicalProjectionOwner == wakeOwnerAtStart && self.connectionGeneration == wakeConnectionAtStart &&
+                        self.canonicalSleepGeneration == wakeCanonicalGenerationAtStart)) else {
                     BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=cancelled_or_superseded")
                     // Never publish/persist a calculation begun before a new edit.
                     self.isAnalyzingHistory = false
@@ -4171,8 +4535,17 @@ final class BandLink: NSObject, ObservableObject {
                     morningTail: morningTail
                 )
                 let historyRevisionChanged = self.retainedHistoryRevision != historyRevisionAtStart
+                let currentWakeAuthority = self.wakeAuthoritySnapshot()
+                let changedWakeAuthority = Self.wakeAuthorityRequiresReevaluation(
+                    captured: wakeAuthorityKeyAtStart, current: currentWakeAuthority?.key,
+                    heldResult: heldWakeRestage != nil || !finalFresh.provisionalHeldWakeSessionIDs.isEmpty, evaluated: finalFresh.sleepSessions ?? [],
+                    evaluatedBeforeRetention: currentEvaluationSessions)
+                if changedWakeAuthority {
+                    BLEDiagnosticLog.shared.log("history analysis request=\(request) wakeAuthorityOutcome=stale_effective_bound")
+                }
                 let decision = SleepPublicationGuard.fullResultDecision(
-                    sleepGenerationChanged: (self.sleepPublicationGeneration != sleepGenerationAtStart) || historyRevisionChanged,
+                    sleepGenerationChanged: (self.sleepPublicationGeneration != sleepGenerationAtStart)
+                        || historyRevisionChanged || changedWakeAuthority,
                     tailStale: tailStale,
                     retainedAdvanced: retainedAdvanced,
                     retryAttempts: self.fullRecalcRetryAttempts
@@ -4233,7 +4606,9 @@ final class BandLink: NSObject, ObservableObject {
                            editedDays: editedDays, upgradeReconcile: upgradeReconcile,
                            repairedHistoricalSleepDays: repairedOlderSleepKeys,
                            canonicalStrainDays: authoritativeStrainKeys,
-                           daysWithCompleteOxygenCoverage: verifiedOxygenDays)
+                           daysWithCompleteOxygenCoverage: verifiedOxygenDays,
+                           provisionalHeldWakeDays: pendingHeldWakeDays,
+                           provisionalHeldWakeSessions: pendingHeldWakeSessions)
                 var accepted = finalFresh
                 if var stress = accepted.stressEngineV2 {
                     StressEngineV2.acceptPersonalCalibration(&stress)
@@ -4264,6 +4639,12 @@ final class BandLink: NSObject, ObservableObject {
                     self.lastMorningEvaluatedTailUnix = max(self.lastMorningEvaluatedTailUnix ?? Int.min, resultTail)
                 }
                 self.canonicalSleepGeneration += 1
+                let acceptedWakeEvaluation = accepted.latestSleepSession.flatMap {
+                    currentEvaluationSessions.contains($0) ? $0 : nil
+                }
+                self.advanceMeasuredWakeLineage(from: currentWakeAuthority?.measured,
+                    evaluated: acceptedWakeEvaluation, canonical: wakeCanonicalGenerationAtStart + 1,
+                    sleep: sleepGenerationAtStart)
                 self.archiveRevisionCounter += 1
                 self.syncAssessmentIdentity()
                 self.immediateSleepRequest += 1
@@ -4292,8 +4673,25 @@ final class BandLink: NSObject, ObservableObject {
                     }
                 }
                 BLEDiagnosticLog.shared.log("history analysis request=\(request) resultOutcome=accepted_in_memory canonicalGeneration=\(self.canonicalSleepGeneration)")
+                let directWakeCandidate: DirectWakeAcceptanceCandidate?
+                if !finalFresh.latestHeldWakeEvaluationPending, let observed = directlyObservedWake,
+                   SleepSession.validConfirmedWakeBounds(observed), observed.isComplete,
+                   let source = wakeSourceAtStart, self.confirmedWakeSourceScope == source,
+                   finalFresh.latestSleepSession == observed,
+                   finalFresh.confirmedWakeSessionID == observed.lifecycleID,
+                   self.canonicalSleepGeneration == wakeCanonicalGenerationAtStart + 1 {
+                    directWakeCandidate = DirectWakeAcceptanceCandidate(
+                        key: WakeAuthorityKey(source: source, session: observed), observed: observed,
+                        canonicalGeneration: self.canonicalSleepGeneration,
+                        sleepGeneration: self.sleepPublicationGeneration,
+                        correctionRevision: correctionRevision, wakeRevision: wakeRevision,
+                        retainedRevision: historyRevisionAtStart, syncGeneration: syncGeneration)
+                } else {
+                    directWakeCandidate = nil
+                }
                 self.persistSnapshotAndAttemptUpgradeSettlement(
-                    samples: samples, expectedSyncAt: settledSyncAt, canonicalRequest: request)
+                    samples: samples, expectedSyncAt: settledSyncAt, canonicalRequest: request,
+                    directWakeCandidate: directWakeCandidate)
                 self.syncRecoveryAuditState()
                 if let activeID = self.activeRevisionDeviceID, !self.retainedHistoricalSamples.isEmpty {
                     let cachedFrames = self.retainedDeepFramesDeviceID == activeID ? self.retainedDeepFrames : []
@@ -4434,7 +4832,12 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Corrected bounds select the sensor samples used for nightly metrics;
     /// neither the heart rates nor R-R measurements are modified.
-    var lastNightHours: Double? { latestSleepSession?.asleepHours }
+    var lastNightHours: Double? { summary?.latestHeldWakeEvaluationPending == true ? nil : latestSleepSession?.asleepHours }
+
+    var lastValidatedHeldWakeEvaluation: ProvisionalHeldWakeEvaluation? {
+        guard let token = manualWakeActionSourceToken else { return nil }
+        return summary?.latestValidatedHeldWakeEvaluation(sourceToken: token)
+    }
 
     var sleepCorrectionSourcePeriods: [SleepPeriod] {
         (summary?.sleepPeriods ?? []) + (summary?.sleepSessions ?? []).map(\.sourcePeriod)
@@ -4479,7 +4882,7 @@ final class BandLink: NSObject, ObservableObject {
                 UserDefaults.standard.set(updated, forKey: SleepCorrectionStore.defaultsKey)
                 sessions[index] = session.resettingCorrection()
                 saved.sleepSessions = sessions
-                saved.sleepStaging = saved.latestSleepSession?.staging
+                saved.sleepStaging = saved.latestHeldWakeEvaluationPending ? nil : saved.latestSleepSession?.staging
                 // Restore the independent user wake receipt only if it still
                 // qualifies against the now-automatic session. This does not
                 // apply correction bounds or provide onset/staging evidence.
@@ -4542,7 +4945,7 @@ final class BandLink: NSObject, ObservableObject {
         let updated = sessions.map { $0.applyingSavedBounds(overrides) }
         guard updated != sessions else { return }
         saved.sleepSessions = updated
-        saved.sleepStaging = saved.latestSleepSession?.staging
+        saved.sleepStaging = saved.latestHeldWakeEvaluationPending ? nil : saved.latestSleepSession?.staging
         summary = saved
         noteWakeActionPublication(.correction)
         lastSleepAnalysis = nil
@@ -4574,6 +4977,15 @@ final class BandLink: NSObject, ObservableObject {
         guard pendingPairID == nil, let preferredBandID,
               activeRevisionDeviceID == preferredBandID else { return nil }
         return LiveRRRecord.stressDeviceToken(preferredBandID)
+    }
+
+    // For the new pending-archive presentation override only: the current
+    // assessment must belong to the saved, non-candidate band association.
+    // Ordinary offline/nonpending publications keep their existing behavior.
+    var verifiedPendingArchivePresentationSource: String? {
+        guard manualWakeActionSourceToken != nil, let source = activeRevisionDeviceID,
+              !source.isEmpty, assessmentIdentity.deviceID == source else { return nil }
+        return source
     }
 
     private func manualWakeActionDecision(forLatest latest: SleepSession?,
@@ -4876,6 +5288,14 @@ final class BandLink: NSObject, ObservableObject {
         let databaseURL = archiveWriter.databaseURL
         let currentSession = cachedToday ? cached : nil
         let previousSummary = summary
+        let wakeAuthorityAtStart = wakeAuthoritySnapshot()
+        let heldWakeAuthority = wakeAuthorityAtStart?.subject.validated
+        let wakeAuthorityKeyAtStart = wakeAuthorityAtStart?.key
+        let wakeSourceAtStart = confirmedWakeSourceScope
+        let wakeOwnerAtStart = canonicalProjectionOwner
+        let wakeConnectionAtStart = connectionGeneration
+        let syncGenerationAtStart = historySyncGeneration
+        let retainedRevisionAtStart = retainedHistoryRevision
         let priorDays = days
         let calendar = Calendar.current
         let sexSnapshot = sex
@@ -4982,6 +5402,8 @@ final class BandLink: NSObject, ObservableObject {
                     SleepCorrectionStore.times(for: $0.sourcePeriod, overrides: corrections) != nil
                 }
                 let detected: SleepSession?
+                let detectedSessions: [SleepSession]
+                let didRedetect: Bool
                 if let currentSession,
                    !SleepReliabilityV5.shouldReDetectMorningSession(
                         cached: currentSession, rows: rows, nowUnix: nowUnix,
@@ -4991,6 +5413,8 @@ final class BandLink: NSObject, ObservableObject {
                         publicationPending: previousSummary?.latestSleepPublicationPending ?? false
                    ) {
                     detected = currentSession
+                    detectedSessions = [currentSession]
+                    didRedetect = false
                 } else {
                     let periods = SleepDetect.detect(rows, calendar: calendar)
                     let candidates = SleepSession.makeAll(samples: rows, periods: periods, overrides: corrections,
@@ -5002,9 +5426,42 @@ final class BandLink: NSObject, ObservableObject {
                                 calendar: SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
                             ) == today
                         }
+                    detectedSessions = candidates
                     detected = DailyAnalysis.primaryNight(candidates)
+                    didRedetect = true
                 }
-                guard let session = detected, SleepReliabilityV5.canPublishMorningWindow(session) else { return }
+                guard let proposed = detected, SleepReliabilityV5.canPublishMorningWindow(proposed) else { return }
+                let session: SleepSession
+                let restagedHeldWake: Bool
+                let heldEvaluationPending: Bool
+                let heldDisposition = SleepSession.restagingConfirmedWake(
+                    authority: wakeAuthorityAtStart?.subject.current == currentSession ? heldWakeAuthority : nil,
+                    previous: previousSummary?.sleepSessions ?? [], fresh: detectedSessions,
+                    samples: rows, overrides: corrections)
+                switch heldDisposition {
+                case .restaged(let refreshed), .provisional(let refreshed):
+                    if refreshed.startUnix == proposed.startUnix && refreshed.sourceStartUnix == proposed.sourceStartUnix
+                        && refreshed.endUnix <= proposed.endUnix {
+                        session = refreshed
+                        restagedHeldWake = true
+                        if case .provisional = heldDisposition { heldEvaluationPending = true }
+                        else { heldEvaluationPending = false }
+                    } else {
+                        session = proposed
+                        restagedHeldWake = false
+                        heldEvaluationPending = false
+                    }
+                case .insufficientCurrentEvidence:
+                    BLEDiagnosticLog.shared.log("sleepWakeRestage lane=morning outcome=insufficient_current_evidence")
+                    session = proposed
+                    restagedHeldWake = false
+                    heldEvaluationPending = false
+                default:
+                    session = proposed
+                    restagedHeldWake = false
+                    heldEvaluationPending = false
+                }
+                guard SleepReliabilityV5.canPublishMorningWindow(session) else { return }
                 let onset = session.isEdited || session.bandSleepConfirmed == true ||
                     SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: rows) ||
                     (session.matchesPreviouslyObservedOnset(previousSummary?.confirmedOnsetSessionID) &&
@@ -5018,11 +5475,28 @@ final class BandLink: NSObject, ObservableObject {
                 }
                 sessions.append(session)
                 let completedSessions = sessions.sorted { $0.endUnix < $1.endUnix }
+                var morningEvaluation = previousSummary ?? .empty
+                morningEvaluation.sleepSessions = completedSessions
+                morningEvaluation.sleepStaging = session.staging
+                morningEvaluation.confirmedOnsetSessionID = onset ? session.lifecycleID : nil
+                morningEvaluation.confirmedWakeSessionID = wake ? session.lifecycleID : nil
+                morningEvaluation.reconcileHeldWakeEvaluations(previous: previousSummary,
+                    sourceToken: wakeSourceAtStart?.sourceToken, authority: heldWakeAuthority,
+                    held: restagedHeldWake ? session : nil, requiresPending: heldEvaluationPending,
+                    freshlyEvaluated: didRedetect || restagedHeldWake ? [session] : [], priorDays: priorDays, samples: rows)
+                let pendingMorningEvaluation = morningEvaluation.latestHeldWakeEvaluationPending
+                let morningRecords = morningEvaluation.provisionalHeldWakeEvaluations
+                let morningPendingDays = morningEvaluation.provisionalHeldWakeDayKeys(calendar: calendar)
+                let morningPendingSessions = morningEvaluation.provisionalHeldWakeBoundSessions
+                func masksMorningDay(_ day: DayMetrics) -> Bool {
+                    ProvisionalHeldWakeEvaluation.masksDay(day, primaryPendingDays: morningPendingDays,
+                        pendingSessions: morningPendingSessions)
+                }
 
                 // If boundaries are still pending (e.g. cold launch / active drain),
                 // publish the provisional session cleanly so duration & End Sleep
                 // appear immediately without fabricating scores or wake confirmation.
-                guard onset && wake else {
+                guard onset && wake && !pendingMorningEvaluation else {
                     BLEDiagnosticLog.shared.log("morningMetrics reason=\(reason) outcome=provisional_published onset=\(onset) wake=\(wake) fetchMs=\(fetchMS)")
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
@@ -5031,6 +5505,15 @@ final class BandLink: NSObject, ObservableObject {
                                 reason: reason,
                                 isExternal: SleepPublicationGuard.isExternalTrigger(reason: reason, retryAttempt: retryAttempt)
                             )
+                            return
+                        }
+                        if (restagedHeldWake && wakeSourceAtStart == nil) ||
+                           ((restagedHeldWake || !morningPendingSessions.isEmpty) &&
+                            (self.confirmedWakeSourceScope != wakeSourceAtStart ||
+                             self.canonicalProjectionOwner != wakeOwnerAtStart || self.connectionGeneration != wakeConnectionAtStart ||
+                             self.historySyncGeneration != syncGenerationAtStart ||
+                             self.retainedHistoryRevision != retainedRevisionAtStart)) {
+                            self.requestMorningRetry(reason: reason)
                             return
                         }
                         if !SleepUpgradeReconciliation.shouldCommitMorningPass(
@@ -5062,9 +5545,18 @@ final class BandLink: NSObject, ObservableObject {
                             self.requestMorningRetry(reason: reason)
                             return
                         }
+                        let currentWakeAuthority = self.wakeAuthoritySnapshot()
+                        if Self.wakeAuthorityRequiresReevaluation(captured: wakeAuthorityKeyAtStart,
+                            current: currentWakeAuthority?.key, heldResult: restagedHeldWake || !morningPendingSessions.isEmpty,
+                            evaluated: [session]) {
+                            BLEDiagnosticLog.shared.log("morningMetrics outcome=stale_wake_authority")
+                            self.requestMorningRetry(reason: reason)
+                            return
+                        }
                         var fresh = self.summary ?? .empty
                         fresh.sleepSessions = completedSessions
-                        fresh.sleepStaging = session.staging
+                        fresh.sleepStaging = pendingMorningEvaluation ? nil : session.staging
+                        fresh.provisionalHeldWakeEvaluations = morningRecords
                         fresh.confirmedOnsetSessionID = onset ? session.lifecycleID : nil
                         fresh.confirmedWakeSessionID = wake ? session.lifecycleID : nil
                         guard fresh.latestSleepSession == session else {
@@ -5076,30 +5568,45 @@ final class BandLink: NSObject, ObservableObject {
                             return
                         }
                         let previousSummarySnapshot = self.summary
-                        let clearedScoreOrRecovery = (self.latestSleepSession != session) && (
+                        let maskedDays = ProvisionalHeldWakeEvaluation.maskingDays(self.days,
+                            primaryPendingDays: morningPendingDays, pendingSessions: morningPendingSessions)
+                        let pendingDayChanged = maskedDays != self.days
+                        let clearedScoreOrRecovery = (self.latestSleepSession != session || pendingMorningEvaluation) && (
                             self.lastSleepAnalysis != nil ||
                             self.estimatedSleepPerformance != nil ||
                             self.immediateRecoveryDay != nil
                         )
+                        let changedProjection = pendingDayChanged || clearedScoreOrRecovery
                         defer {
                             if SleepPublicationGuard.shouldAdvanceSleepGeneration(
                                 summaryChanged: self.summary != previousSummarySnapshot,
-                                scoreOrRecoveryChanged: clearedScoreOrRecovery
+                                scoreOrRecoveryChanged: changedProjection
                             ) {
                                 self.sleepPublicationGeneration += 1
                             }
+                            self.advanceMeasuredWakeLineage(from: currentWakeAuthority?.measured,
+                                evaluated: session, canonical: canonicalGeneration,
+                                sleep: self.sleepPublicationGeneration)
                             self.refreshUpgradePresentationFlags()
                             self.cancelMorningRecovery(resetEpisodes: true)
                         }
                         self.lastMorningEvaluatedTailUnix = rowTailUnix
-                        if self.latestSleepSession != session {
+                        if self.latestSleepSession != session || pendingMorningEvaluation {
                             self.lastSleepAnalysis = nil
                             self.estimatedSleepPerformance = nil
                             self.immediateRecoveryDay = nil
                         }
-                        if self.summary != fresh {
+                        if pendingDayChanged { self.days = maskedDays }
+                        let summaryChanged = self.summary != fresh
+                        if summaryChanged {
                             self.summary = fresh
                             self.noteWakeActionPublication(.morningProvisional)
+                        }
+                        // A previously persisted projection can be stale while
+                        // the summary is byte-identical. Store the actual
+                        // masked days/cleared results in that case as well.
+                        if ProvisionalHeldWakeEvaluation.shouldPersistMorningProjection(summaryChanged: summaryChanged,
+                            hasPendingSessions: !morningPendingSessions.isEmpty, projectionChanged: changedProjection) {
                             self.persistMetricsSnapshot()
                         }
                     }
@@ -5134,7 +5641,7 @@ final class BandLink: NSObject, ObservableObject {
                     $0.dateKey < wakeKey ||
                     ($0.dateKey == wakeKey && $0.sleepStartUnix == session.startUnix &&
                         $0.sleepEndUnix == session.endUnix - 1)
-                }
+                }.map { masksMorningDay($0) ? $0.awaitingHeldWakeEvaluation() : $0 }
                 if let nightlyDay {
                     combinedDays.removeAll { $0.dateKey == wakeKey }
                     combinedDays.append(nightlyDay)
@@ -5161,6 +5668,15 @@ final class BandLink: NSObject, ObservableObject {
                             reason: reason,
                             isExternal: SleepPublicationGuard.isExternalTrigger(reason: reason, retryAttempt: retryAttempt)
                         )
+                        return
+                    }
+                    if (restagedHeldWake && wakeSourceAtStart == nil) ||
+                       ((restagedHeldWake || !morningPendingSessions.isEmpty) &&
+                        (self.confirmedWakeSourceScope != wakeSourceAtStart ||
+                         self.canonicalProjectionOwner != wakeOwnerAtStart || self.connectionGeneration != wakeConnectionAtStart ||
+                         self.historySyncGeneration != syncGenerationAtStart ||
+                         self.retainedHistoryRevision != retainedRevisionAtStart)) {
+                        self.requestMorningRetry(reason: reason)
                         return
                     }
                     if !SleepUpgradeReconciliation.shouldCommitMorningPass(
@@ -5192,11 +5708,20 @@ final class BandLink: NSObject, ObservableObject {
                         self.requestMorningRetry(reason: reason)
                         return
                     }
+                    let currentWakeAuthority = self.wakeAuthoritySnapshot()
+                    if Self.wakeAuthorityRequiresReevaluation(captured: wakeAuthorityKeyAtStart,
+                        current: currentWakeAuthority?.key, heldResult: restagedHeldWake || !morningPendingSessions.isEmpty,
+                        evaluated: [session]) {
+                        BLEDiagnosticLog.shared.log("morningMetrics outcome=stale_wake_authority")
+                        self.requestMorningRetry(reason: reason)
+                        return
+                    }
                     var fresh = self.summary ?? .empty
                     // Publish only the bounded night, never replace a newer
                     // session or the complete archive's unrelated metrics.
                     fresh.sleepSessions = completedSessions
                     fresh.sleepStaging = session.staging
+                    fresh.provisionalHeldWakeEvaluations = morningRecords
                     fresh.confirmedOnsetSessionID = session.lifecycleID
                     fresh.confirmedWakeSessionID = session.lifecycleID
                     guard fresh.latestSleepSession == session else {
@@ -5212,19 +5737,25 @@ final class BandLink: NSObject, ObservableObject {
                     let previousAnalysis = self.lastSleepAnalysis
                     let previousEstimatedPerformance = self.estimatedSleepPerformance
                     let previousImmediateRecovery = self.immediateRecoveryDay
+                    let maskedDays = ProvisionalHeldWakeEvaluation.maskingDays(self.days,
+                        primaryPendingDays: morningPendingDays, pendingSessions: morningPendingSessions)
+                    let pendingDayChanged = maskedDays != self.days
                     defer {
                         let summaryChanged = self.summary != previousSummarySnapshot ||
                             self.latestSleepSession != previousSession
                         let scoreOrRecoveryChanged =
                             self.lastSleepAnalysis != previousAnalysis ||
                             self.estimatedSleepPerformance != previousEstimatedPerformance ||
-                            self.immediateRecoveryDay != previousImmediateRecovery
+                            self.immediateRecoveryDay != previousImmediateRecovery || pendingDayChanged
                         if SleepPublicationGuard.shouldAdvanceSleepGeneration(
                             summaryChanged: summaryChanged,
                             scoreOrRecoveryChanged: scoreOrRecoveryChanged
                         ) {
                             self.sleepPublicationGeneration += 1
                         }
+                        self.advanceMeasuredWakeLineage(from: currentWakeAuthority?.measured,
+                            evaluated: session, canonical: canonicalGeneration,
+                            sleep: self.sleepPublicationGeneration)
                         self.recordValidatedCurrentNightIfEligible()
                         self.cancelMorningRecovery(resetEpisodes: true)
                     }
@@ -5234,6 +5765,7 @@ final class BandLink: NSObject, ObservableObject {
                         self.estimatedSleepPerformance = nil
                         self.immediateRecoveryDay = nil
                     }
+                    if pendingDayChanged { self.days = maskedDays }
                     if self.summary != fresh {
                         self.summary = fresh
                         self.noteWakeActionPublication(.morningFinal)
@@ -5289,7 +5821,8 @@ final class BandLink: NSObject, ObservableObject {
                                   hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)
         }
         if summary?.latestSleepPublicationPending == true {
-            return RecoveryResult(score: nil, reason: "Waiting for band history to confirm sleep",
+            return RecoveryResult(score: nil, reason: summary?.latestHeldWakeEvaluationPending == true
+                ? "Waiting for qualifying evidence for the current sleep evaluation" : "Waiting for band history to confirm sleep",
                                   hrvComponent: nil, rhrComponent: nil, sleepComponent: nil)
         }
         return recoveryAssessment(for: latestSleepSession).result
@@ -9182,7 +9715,12 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
-    func flushPersistedCaches() async throws {
+    func flushPersistedCaches() async throws -> BackupCaptureVerification {
+        // Do not certify an open runtime capture whose writer may still append
+        // after its last durable prefix. Ordinary sync and raw work are unchanged.
+        guard drainStartedAt == nil, captureWriter == nil, rawCaptureWriter == nil else {
+            throw BackupCaptureVerification.Failure(reason: .metadataPending)
+        }
         persistLiveRRArchive(force: true)
         await withCheckedContinuation { continuation in
             preferencesWriter.flush { continuation.resume() }
@@ -9205,14 +9743,17 @@ final class BandLink: NSObject, ObservableObject {
                 }
             }
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            archiveWriter.flush { result in
-                switch result {
-                case .success: continuation.resume(returning: ())
-                case .failure(let error): continuation.resume(throwing: error)
-                }
+        let proof = try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<BackupCaptureVerification, Error>) in
+            archiveWriter.flushForBackup { result in
+                continuation.resume(with: result)
             }
         }
+        try Task.checkCancellation()
+        guard drainStartedAt == nil, captureWriter == nil, rawCaptureWriter == nil else {
+            throw BackupCaptureVerification.Failure(reason: .metadataPending)
+        }
+        return proof
     }
 
     /// Explicit recovery only; archived evidence remains available for reversal.
@@ -9244,7 +9785,7 @@ final class BandLink: NSObject, ObservableObject {
         sessions.removeAll { max($0.startUnix, restored.startUnix) < min($0.endUnix, restored.endUnix) }
         sessions.append(restored)
         updated.sleepSessions = sessions.sorted { $0.endUnix < $1.endUnix }
-        updated.sleepStaging = updated.latestSleepSession?.staging
+        updated.sleepStaging = updated.latestHeldWakeEvaluationPending ? nil : updated.latestSleepSession?.staging
         // An explicit saved-window recovery can refine an already acknowledged
         // night before reanalysis. Keep edited bounds and unrelated receipts
         // subject to the same existing evidence policy.
@@ -9374,7 +9915,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func persistSnapshotAndAttemptUpgradeSettlement(
-        samples: [V18Sample], expectedSyncAt: Date? = nil, canonicalRequest: Int? = nil
+        samples: [V18Sample], expectedSyncAt: Date? = nil, canonicalRequest: Int? = nil,
+        directWakeCandidate: DirectWakeAcceptanceCandidate? = nil
     ) {
         if let canonicalRequest { canonicalSnapshotRequest = canonicalRequest }
         upgradeSettlementToken &+= 1
@@ -9395,6 +9937,9 @@ final class BandLink: NSObject, ObservableObject {
             onBlocker: { initialBlocker = $0 }
         )
         logUpgradeSettlementQualification(phase: "enqueue", reason: initialBlocker?.rawValue ?? "ready")
+        let waitReceipt = upgradeReconciliationPending && initialBlocker == .latestSleepPending
+            && canonicalRequest == metricsRequest && expectedSyncAt == lastHistorySyncAt
+            ? currentSleepEvidenceWaitIdentity() : nil
         persistMetricsSnapshot { [weak self] saved in
             guard let self else { return }
             defer {
@@ -9403,6 +9948,7 @@ final class BandLink: NSObject, ObservableObject {
                     // Run on success, failure or obsolete callback. A missing
                     // callback still cannot extend the fixed receipt deadline.
                     self.resumePendingForegroundHistory()
+                    if self.canPresentSavedHistoryAwaitingSleepEvidence { self.objectWillChange.send() }
                 }
             }
             guard self.upgradeSettlementToken == settlementToken,
@@ -9421,6 +9967,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             BLEDiagnosticLog.shared.log("history analysis snapshotOutcome=saved canonicalGeneration=\(canonicalGeneration) archiveClean=\(!self.hasIncompleteHistory && !self.hasUnsavedArchiveRecords) settlementCandidate=\(initialSettlement.persistReconciledStamp)")
             if !self.hasIncompleteHistory, !self.hasUnsavedArchiveRecords {
+                self.acceptDirectWakeOriginIfCurrent(directWakeCandidate)
                 self.acceptedMetricRevision = canonicalGeneration
                 UserDefaults.standard.set(canonicalGeneration, forKey: Keys.publishedMetricRevision)
                 if let syncedAt = expectedSyncAt, syncedAt == self.lastHistorySyncAt,
@@ -9436,6 +9983,12 @@ final class BandLink: NSObject, ObservableObject {
                         BLEDiagnosticLog.shared.log("history canonicalMetricsPublicationReceipt outcome=invalid_timestamp")
                     }
                 }
+            }
+            if let waitReceipt, self.currentSleepEvidenceWaitIdentity() == waitReceipt,
+               self.upgradeCanonicalPublicationCurrent, !self.hasIncompleteHistory,
+               !self.hasUnsavedArchiveRecords, self.acceptedMetricRevision == canonicalGeneration,
+               self.lastPublishedHistorySyncAt == waitReceipt.completedAt {
+                self.sleepEvidenceWaitReceipt = waitReceipt
             }
             guard initialSettlement.persistReconciledStamp else {
                 // Record the current flags without running a new eligibility
@@ -9508,7 +10061,8 @@ final class BandLink: NSObject, ObservableObject {
         upgradeReconcile: Bool = false,
         repairedHistoricalSleepDays: Set<String> = [],
         canonicalStrainDays: Set<String> = [],
-        daysWithCompleteOxygenCoverage: Set<String>
+        daysWithCompleteOxygenCoverage: Set<String>,
+        provisionalHeldWakeDays: Set<String> = [], provisionalHeldWakeSessions: [SleepSession] = []
     ) {
         guard !fresh.isEmpty else { return }
         let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
@@ -9519,13 +10073,20 @@ final class BandLink: NSObject, ObservableObject {
                 calendar: SleepReliabilityV5.wakeDayCalendar(for: session)
             )
         })
-        var map = Dictionary(uniqueKeysWithValues: days.map { ($0.dateKey, $0) })
+        func masksPendingDay(_ day: DayMetrics) -> Bool {
+            ProvisionalHeldWakeEvaluation.masksDay(day, primaryPendingDays: provisionalHeldWakeDays,
+                pendingSessions: provisionalHeldWakeSessions)
+        }
+        var map = Dictionary(uniqueKeysWithValues: days.map { day in
+            (day.dateKey, masksPendingDay(day) ? day.awaitingHeldWakeEvaluation() : day)
+        })
         // A short subsequent capture must not erase a fuller day's steps.
         // This is a conservative lower bound, NOT an additive daily total:
         // overlapping capture windows must never be double-counted.
         for day in fresh {
             guard let previous = map[day.dateKey] else {
-                map[day.dateKey] = day
+                map[day.dateKey] = masksPendingDay(day)
+                    ? day.awaitingHeldWakeEvaluation() : day
                 continue
             }
             let isPrevEdited = previousEditedDays.contains(day.dateKey)
@@ -9542,12 +10103,13 @@ final class BandLink: NSObject, ObservableObject {
             // This proves timestamp rows only. mergeDay checks actual RR
             // payload completeness separately before granting authority.
             let exactNightCoverage = daysWithCompleteOxygenCoverage.contains(day.dateKey)
-            map[day.dateKey] = DailyAnalysis.mergeDay(previous: previous, fresh: day,
+            let merged = DailyAnalysis.mergeDay(previous: previous, fresh: day,
                 replacesSleep: replacesSleep,
                 oxygenCoverageIsComplete: exactNightCoverage,
                 temperatureCoverageIsComplete: exactNightCoverage,
                 respiratoryCoverageIsComplete: exactNightCoverage,
                 canonicalStrainIsAuthoritative: canonicalStrainDays.contains(day.dateKey))
+            map[day.dateKey] = masksPendingDay(merged) ? merged.awaitingHeldWakeEvaluation() : merged
         }
         days = map.values.sorted { $0.dateKey < $1.dateKey }
         // Publish the final analyzed daily minimum after the persisted sensor

@@ -35,6 +35,8 @@ final class CanonicalPublicationReceiptTests: XCTestCase {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         try withRestoredReceipt(completed: date, published: date) { band in
             XCTAssertFalse(band.archiveHydrationPendingForTesting)
+            XCTAssertNotEqual(band.historySyncPresentation, .awaitingSleepEvidence,
+                "Restored publication preferences cannot fabricate an in-runtime saved snapshot receipt")
             band.configure(sex: .unspecified, maxHR: nil, needHours: 8)
             XCTAssertFalse(band.archiveHydrationPendingForTesting)
         }

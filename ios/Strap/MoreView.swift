@@ -271,6 +271,7 @@ struct MoreView: View {
  
 /// Explicit backup controls, with no claim of guaranteed background execution.
 private struct BackupRestoreSettingsView: View {
+    @EnvironmentObject private var store: AppStore
     @AppStorage(DailyLocalBackup.enabledKey) private var enabled = false
     @AppStorage(DailyLocalBackup.intervalKey) private var cadence = 86_400
     @AppStorage(DailyLocalBackup.retentionKey) private var retention = 30
@@ -298,7 +299,7 @@ private struct BackupRestoreSettingsView: View {
                     Text("30 days").tag(30)
                     Text("Until I delete them").tag(0)
                 }
-                Text("Scheduled backups are kept inside STRAP and run when the app is active. iOS does not guarantee exact background timing. The newest archive is protected.")
+                Text("Scheduled backups preserve committed records and retained evidence inside STRAP when the app is active. They do not verify the live capture fence. Use Create & export backup after sync finishes for that verification. iOS does not guarantee exact background timing. The newest archive is protected.")
                     .font(.footnote)
             }
             Section("Files / iCloud Drive") {
@@ -365,8 +366,13 @@ private struct BackupRestoreSettingsView: View {
 
     @MainActor private func createBackup() async {
         busy = true
+        exported = nil
+        message = nil
         defer { busy = false }
         do {
+            // Use the same strict, asynchronous writer fence as Data Management.
+            // The file copy and staged provenance verification stay off main.
+            let backupProof = try await store.band.flushPersistedCaches()
             let fm = FileManager.default
             guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
                   let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
@@ -375,7 +381,8 @@ private struct BackupRestoreSettingsView: View {
             let archive = try await Task.detached(priority: .userInitiated) {
                 let archive = try PersistenceDiagnostics.write(
                     support: support, documents: documents,
-                    preferenceSource: { .defaults() }, fullBackup: true)
+                    preferenceSource: { .defaults() }, fullBackup: true,
+                    backupCaptureVerification: backupProof)
                 let inspected = try StrapBackup.inspect(archive)
                 try? FileManager.default.removeItem(at: inspected.folder)
                 return archive

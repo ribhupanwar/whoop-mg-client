@@ -484,6 +484,19 @@ struct DayMetrics: Identifiable, Equatable, Codable {
 
     var id: String { dateKey }
 
+    /// The active projection has no qualified night. Preserve actual daytime
+    /// fields while refusing sleep calculations; zero is a storage placeholder,
+    /// NOT a verified awake day. The old qualified day is kept separately.
+    func awaitingHeldWakeEvaluation() -> DayMetrics {
+        DayMetrics(dateKey: dateKey, state: "sleep_pending", restingHR: nil, lnRMSSD: nil,
+            hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: strain, steps: steps, sleepDurationReliable: false,
+            zoneSeconds: zoneSeconds, awakeLnRMSSD: awakeLnRMSSD, awakeRestingHR: awakeRestingHR,
+            zoneCoverageStartUnix: zoneCoverageStartUnix, zoneCoverageEndUnix: zoneCoverageEndUnix,
+            stepValidSeconds: stepValidSeconds, stepMaxGapSeconds: stepMaxGapSeconds,
+            stepCoverageSource: stepCoverageSource)
+    }
+
     func withStrain(
         _ newStrain: Double?,
         zoneCoverageStartUnix newCoverageStart: Int? = nil,

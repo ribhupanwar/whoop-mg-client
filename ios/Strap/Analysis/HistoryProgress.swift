@@ -95,16 +95,39 @@ struct CanonicalHistoryWorkerLease {
 }
 
 enum HistorySyncPresentation: Equatable {
-    case idle, preparing, receiving, validating, saving, analyzing, complete, failed
+    case idle, preparing, receiving, validating, saving, analyzing, awaitingSleepEvidence, complete, failed
+
+    /// Volatile proof of a successful canonical snapshot save for a specific
+    /// completed transfer. This does NOT certify sleep evidence or the durable
+    /// upgrade build stamp, and is never restored from saved preferences.
+    struct SleepEvidenceWaitReceipt: Equatable {
+        let request: Int
+        let canonicalGeneration: Int
+        let settlementToken: Int
+        let transfer: ForegroundHistoryIntent.ReceiptIdentity
+        let completedAt: Date
+
+        func canDisplay(current: Self?, publishedAt: Date?, acceptedRevision: Int,
+                        canonicalCurrent: Bool, upgradePending: Bool, boundaryPending: Bool,
+                        operationalWorkPending: Bool, cleanArchive: Bool) -> Bool {
+            self == current && canonicalGeneration > 0 && acceptedRevision == canonicalGeneration
+                && publishedAt == completedAt && canonicalCurrent && upgradePending && boundaryPending
+                && !operationalWorkPending && cleanArchive
+        }
+    }
 
     init(preparing: Bool, receiving: Bool, validating: Bool, saving: Bool,
          analyzing: Bool, failed: Bool, incomplete: Bool, hasDurableCompletion: Bool,
-         metricsPending: Bool = false) {
+         metricsPending: Bool = false, awaitingSleepEvidence: Bool = false) {
         if validating { self = .validating }
         else if receiving { self = .receiving }
         else if preparing { self = .preparing }
         else if saving { self = .saving }
-        else if analyzing || (metricsPending && !failed && !incomplete) { self = .analyzing }
+        else if analyzing { self = .analyzing }
+        else if awaitingSleepEvidence && metricsPending && hasDurableCompletion && !failed && !incomplete {
+            self = .awaitingSleepEvidence
+        }
+        else if metricsPending && !failed && !incomplete { self = .analyzing }
         else if failed { self = .failed }
         else if hasDurableCompletion && !incomplete { self = .complete }
         else { self = .idle }
@@ -113,7 +136,7 @@ enum HistorySyncPresentation: Equatable {
     var isWorking: Bool {
         switch self {
         case .preparing, .receiving, .validating, .saving, .analyzing: return true
-        case .idle, .complete, .failed: return false
+        case .idle, .awaitingSleepEvidence, .complete, .failed: return false
         }
     }
 }

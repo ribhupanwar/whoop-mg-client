@@ -1099,3 +1099,318 @@ extension SleepSessionTests {
     }
 
 }
+
+
+extension SleepSessionTests {
+    private func confirmedWakeFixture() -> (old: SleepSession, proposed: SleepSession, rows: [V18Sample], period: SleepPeriod) {
+        // Deliberately UTC midnight, not a daytime pendingCandidate.
+        let nightStart = start - 8 * 3600
+        let length = 7 * 3600, tail = 26 * 60
+        let original = (0..<length).map { sample(nightStart + $0) }
+        let rows = original + (0..<tail).map { sample(nightStart + length + $0) }
+        let held = SleepPeriod(startUnix: nightStart, endUnix: nightStart + length - 1,
+            quietFraction: 0, meanHR: 55, wakeEvents: 0)
+        let expanded = SleepPeriod(startUnix: nightStart, endUnix: nightStart + length + tail - 1,
+            quietFraction: 0, meanHR: 55, wakeEvents: 0)
+        return (SleepSession.make(samples: original, period: held, timezoneIdentifier: "UTC"),
+                SleepSession.make(samples: rows, period: expanded, timezoneIdentifier: "UTC"), rows, held)
+    }
+
+    func testCurrentConfirmedWakeRestagesChangedRowsBeforeBothRetentionLanes() throws {
+        let f = confirmedWakeFixture()
+        XCTAssertTrue(f.old.isComplete)
+        XCTAssertTrue(f.proposed.isComplete)
+        let rows = f.rows.map {
+            $0.unix < f.old.startUnix + 3600 ? sample($0.unix, hr: 98, accel: 0.14) : $0
+        }
+        let proposed = SleepSession.make(samples: rows, period: f.proposed.sourcePeriod, timezoneIdentifier: "UTC")
+        let expected = SleepSession.make(samples: rows, period: f.period, timezoneIdentifier: "UTC")
+        XCTAssertTrue(expected.isComplete)
+        XCTAssertNotEqual(expected.staging, f.old.staging)
+        guard case .restaged(let actual) = SleepSession.restagingConfirmedWake(
+            authority: f.old, previous: [f.old], fresh: [proposed], samples: rows, overrides: [:])
+        else { return XCTFail("Fully covered proven old bound must be restaged.") }
+        XCTAssertEqual(actual, expected)
+        for upgrade in [false, true] {
+            let result = SleepSession.retainingUncovered(previous: [f.old], fresh: [actual],
+                coverageStart: rows.first?.unix, coverageEnd: rows.last?.unix,
+                samples: rows, upgradeReconcile: upgrade)
+            XCTAssertEqual(result, [expected])
+            // A subsequent exact replay must preserve the same complete
+            // restaged bounds after authority was durably carried by BandLink.
+            guard case .restaged(let repeated) = SleepSession.restagingConfirmedWake(
+                authority: actual, previous: result, fresh: [proposed], samples: rows, overrides: [:])
+            else { return XCTFail("Identical second replay must preserve the held window.") }
+            XCTAssertEqual(repeated, expected)
+        }
+    }
+
+    func testConfirmedWakeHoldDoesNotClaimMissingOrAmbiguousEvidence() {
+        let f = confirmedWakeFixture()
+        let missing = f.rows.filter { !(f.old.startUnix + 600..<f.old.startUnix + 7200).contains($0.unix) }
+        let partial = SleepSession.make(samples: missing, period: f.proposed.sourcePeriod, timezoneIdentifier: "UTC")
+        guard case .provisional(let evaluation) = SleepSession.restagingConfirmedWake(
+            authority: f.old, previous: [f.old], fresh: [partial], samples: missing, overrides: [:])
+        else { return XCTFail("Actual incomplete held-window evaluation is required, not stale stages or an expanded candidate.") }
+        XCTAssertEqual(evaluation, SleepSession.make(samples: missing, period: f.period, timezoneIdentifier: "UTC"))
+        XCTAssertEqual(evaluation.endUnix, f.old.endUnix)
+        XCTAssertFalse(evaluation.isComplete)
+        XCTAssertNotEqual(evaluation.staging, f.old.staging)
+        XCTAssertEqual(SleepSession.retainingHeldEvaluation([f.old], held: evaluation, requiresPending: true), [evaluation])
+        XCTAssertNil(SleepSession.retainingHeldEvaluation([f.old], held: evaluation, requiresPending: false))
+        XCTAssertNil(SleepSession.retainingHeldEvaluation([f.old, f.old], held: evaluation, requiresPending: true))
+        XCTAssertNil(SleepSession.retainingHeldEvaluation([evaluation, f.old], held: evaluation, requiresPending: true))
+        XCTAssertNil(SleepSession.retainingHeldEvaluation([evaluation, evaluation], held: evaluation, requiresPending: true))
+        XCTAssertEqual(SleepSession.retainingHeldEvaluation([evaluation], held: evaluation, requiresPending: false), [evaluation])
+        guard case .unchanged = SleepSession.restagingConfirmedWake(authority: nil, previous: [f.old],
+            fresh: [f.proposed], samples: f.rows, overrides: [:])
+        else { return XCTFail("Unknown restored authority must retain the ordinary lane.") }
+        guard case .insufficientCurrentEvidence = SleepSession.restagingConfirmedWake(
+            authority: f.old, previous: [f.old, f.old], fresh: [f.proposed], samples: f.rows, overrides: [:])
+        else { return XCTFail("Competing prior windows cannot mint held authority.") }
+        for marker in [f.old.startUnix - 1, f.old.startUnix, f.old.endUnix + 181, f.old.endUnix + 400] {
+            var old = f.old, proposed = f.proposed
+            old.resumptionWakeUnix = marker
+            proposed.resumptionWakeUnix = marker
+            guard case .unchanged = SleepSession.restagingConfirmedWake(authority: old, previous: [old],
+                fresh: [proposed], samples: f.rows, overrides: [:])
+            else { return XCTFail("Impossible old marker must not be incorporated into a restaged night.") }
+        }
+    }
+
+    func testHeldWakeIncompleteProjectionPersistsSeparateValidatedEvidenceAndResolvesOnlyWithFreshExactInput() throws {
+        let f = confirmedWakeFixture()
+        let source = "synthetic-source-A"
+        let missing = f.rows.filter { !(f.old.startUnix + 600..<f.old.startUnix + 7200).contains($0.unix) }
+        let expanded = SleepSession.make(samples: missing, period: f.proposed.sourcePeriod, timezoneIdentifier: "UTC")
+        guard case .provisional(let actual) = SleepSession.restagingConfirmedWake(
+            authority: f.old, previous: [f.old], fresh: [expanded], samples: missing, overrides: [:]) else {
+            return XCTFail("actual fresh incomplete disposition is required")
+        }
+        let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(f.old.endUnix - 1)),
+            calendar: SleepReliabilityV5.wakeDayCalendar(for: f.old))
+        let day = DayMetrics(dateKey: key, state: "sleep", restingHR: 55, lnRMSSD: 4, hrvWindowSeconds: 300,
+            sleepHours: 7, sleepStartUnix: f.old.startUnix, sleepEndUnix: f.old.endUnix - 1,
+            strain: 9, steps: 1223, sleepDurationReliable: true, respiratoryRate: 16,
+            sleepPerformancePct: 93, zoneSeconds: [1, 2, 3, 4, 5], awakeLnRMSSD: 3.4, awakeRestingHR: 70,
+            respiratoryWindows: 4, rrCoverageSeconds: 25300, skinTemperatureC: 34,
+            stepValidSeconds: 5000, stepMaxGapSeconds: 30, stepCoverageSource: "synthetic")
+        var old = CaptureSummary.empty
+        old.sleepSessions = [f.old]
+        old.sleepStaging = f.old.staging
+        old.confirmedWakeSessionID = f.old.lifecycleID
+        old.confirmedOnsetSessionID = f.old.lifecycleID
+        XCTAssertFalse(old.latestSleepPublicationPending)
+        // Optional field must decode absent on historical JSON snapshots.
+        XCTAssertNil(try JSONDecoder().decode(CaptureSummary.self, from: JSONEncoder().encode(old)).provisionalHeldWakeEvaluations)
+        var pending = old
+        pending.sleepSessions = [actual]
+        pending.sleepStaging = actual.staging
+        pending.reconcileHeldWakeEvaluations(previous: old, sourceToken: source, authority: f.old,
+            held: actual, requiresPending: true, freshlyEvaluated: [actual], priorDays: [day], samples: missing)
+        XCTAssertTrue(pending.latestSleepPublicationPending)
+        XCTAssertFalse(pending.latestSleepWakePending)
+        XCTAssertFalse(pending.latestSleepOnsetPending)
+        XCTAssertNil(pending.sleepStaging)
+        XCTAssertEqual(pending.unscoredSleepSessionIDs, [actual.lifecycleID])
+        XCTAssertEqual(pending.heldWakeAuthoritySubject(sourceToken: source)?.validated, f.old)
+        XCTAssertEqual(pending.heldWakeAuthoritySubject(sourceToken: source)?.current, actual)
+        XCTAssertNil(pending.heldWakeAuthoritySubject(sourceToken: "another-source"))
+        XCTAssertNil(pending.latestValidatedHeldWakeEvaluation(sourceToken: "another-source"))
+        XCTAssertEqual(pending.latestValidatedHeldWakeEvaluation(sourceToken: source)?.lastValidatedDay, day)
+        let impossible = DayMetrics(dateKey: key, state: "sleep", restingHR: 55, lnRMSSD: 4,
+            hrvWindowSeconds: 300, sleepHours: 0, sleepStartUnix: f.old.startUnix, sleepEndUnix: f.old.endUnix - 1,
+            strain: nil, steps: nil, sleepDurationReliable: true)
+        XCTAssertGreaterThan(f.old.asleepHours ?? 0, 0)
+        XCTAssertFalse(ProvisionalHeldWakeEvaluation.qualifiedDay(impossible, for: f.old))
+        let masked = day.awaitingHeldWakeEvaluation()
+        XCTAssertEqual(masked.state, "sleep_pending")
+        XCTAssertNil(masked.reliableSleepHours)
+        XCTAssertNil(masked.sleepStartUnix); XCTAssertNil(masked.sleepEndUnix)
+        XCTAssertNil(masked.restingHR); XCTAssertNil(masked.lnRMSSD)
+        XCTAssertNil(masked.qualifiedRespiratoryRate); XCTAssertNil(masked.sleepPerformancePct)
+        XCTAssertNil(masked.qualifiedSkinTemperature); XCTAssertNil(masked.qualifiedOxygenCandidate)
+        XCTAssertEqual(masked.strain, day.strain); XCTAssertEqual(masked.steps, day.steps)
+        XCTAssertEqual(masked.zoneSeconds, day.zoneSeconds); XCTAssertEqual(masked.awakeLnRMSSD, day.awakeLnRMSSD)
+        XCTAssertEqual(masked.stepValidSeconds, day.stepValidSeconds)
+        let saved = SavedBandMetrics(days: [masked], summary: pending, sleepAnalysis: nil, estimatedSleepPerformance: nil)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try BandMetricsStorage.save(saved, support: directory, removeLegacy: false)
+        let loaded = try XCTUnwrap(BandMetricsStorage.load(support: directory))
+        XCTAssertEqual(loaded.summary, pending); XCTAssertEqual(loaded.days, [masked])
+        XCTAssertNil(loaded.sleepAnalysis); XCTAssertNil(loaded.estimatedSleepPerformance)
+        let raw = try XCTUnwrap(BandMetricsStorage.rawPreferences(support: directory))
+        let exportedSummary = try JSONDecoder().decode(CaptureSummary.self,
+            from: XCTUnwrap(raw[BandMetricsStorage.summaryKey]))
+        XCTAssertEqual(exportedSummary, pending)
+        XCTAssertEqual(try JSONDecoder().decode([DayMetrics].self,
+            from: XCTUnwrap(raw[BandMetricsStorage.daysKey])), [masked])
+        var duplicate = pending
+        let record = try XCTUnwrap(pending.provisionalHeldWakeEvaluations?.first)
+        duplicate.provisionalHeldWakeEvaluations = [record, record]
+        XCTAssertNil(duplicate.heldWakeAuthoritySubject(sourceToken: source))
+        XCTAssertTrue(duplicate.latestSleepPublicationPending)
+        XCTAssertEqual(duplicate.unscoredSleepSessionIDs, [actual.lifecycleID])
+        var malformed = pending
+        malformed.provisionalHeldWakeEvaluations = [.init(sourceToken: "", validated: record.validated,
+            current: record.current, lastValidatedDay: record.lastValidatedDay)]
+        XCTAssertNil(malformed.heldWakeAuthoritySubject(sourceToken: source))
+        XCTAssertTrue(malformed.latestSleepPublicationPending)
+        // An exact same-bound second evaluation must remain eligible for the
+        // original bound, but cannot borrow the previous stage result.
+        guard case .provisional(let repeated) = SleepSession.restagingConfirmedWake(
+            authority: f.old, previous: [actual], fresh: [actual], samples: missing, overrides: [:]) else {
+            return XCTFail("same-bound incomplete replay must remain pending")
+        }
+        XCTAssertEqual(repeated, actual)
+        var next = pending
+        next.sleepSessions = [f.old]
+        // A retained old value is not fresh evidence.
+        next.reconcileHeldWakeEvaluations(previous: pending, sourceToken: source, authority: nil, held: nil,
+            requiresPending: false, freshlyEvaluated: [], priorDays: [masked], samples: f.rows)
+        XCTAssertTrue(next.latestSleepPublicationPending)
+        // Another peer cannot retire the pending record.
+        next.reconcileHeldWakeEvaluations(previous: pending, sourceToken: "another-source", authority: nil, held: nil,
+            requiresPending: false, freshlyEvaluated: [f.old], priorDays: [masked], samples: f.rows)
+        XCTAssertTrue(next.latestSleepPublicationPending)
+        next.reconcileHeldWakeEvaluations(previous: pending, sourceToken: source, authority: nil, held: nil,
+            requiresPending: false, freshlyEvaluated: [f.old], priorDays: [masked], samples: f.rows)
+        XCTAssertFalse(next.latestSleepPublicationPending)
+        XCTAssertNil(next.provisionalHeldWakeEvaluations)
+        var edited = pending
+        edited.sleepSessions = [SleepSession.make(samples: f.rows, period: f.period,
+            correctedTimes: [f.old.startUnix, f.old.endUnix], timezoneIdentifier: "UTC")]
+        XCTAssertFalse(edited.latestHeldWakeEvaluationPending)
+        XCTAssertNil(edited.heldWakeAuthoritySubject(sourceToken: source))
+        XCTAssertEqual(edited.provisionalHeldWakeEvaluations?.first?.validated, f.old)
+    }
+
+    func testHeldPendingDayUsesActualTimezoneAndKeepsIndependentSameDayPrimary() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let midnight = Int(utc.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000)).timeIntervalSince1970)
+        func night(_ start: Int, _ end: Int, complete: Bool, zone: String = "UTC") -> SleepSession {
+            let stage = complete ? SleepStaging(segments: [.init(startUnix: start, endUnix: end, stage: .light)],
+                deepMinutes: 0, lightMinutes: Double(end - start) / 60, remMinutes: 0, wakeMinutes: 0,
+                epochs: (end - start) / 30, hrCoverage: 1, reason: nil) : .unavailable
+            return SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: start, startUnix: start,
+                endUnix: end, staging: stage, heartRate: [], movementBouts: 0, isEdited: false,
+                sourceEndUnix: end, bandSleepConfirmed: true, timezoneIdentifier: zone)
+        }
+        let old = night(midnight + 3600, midnight + 9000, complete: true)
+        let waiting = night(old.startUnix, old.endUnix, complete: false)
+        let other = night(midnight + 4 * 3600, midnight + 10 * 3600, complete: true)
+        var state = CaptureSummary.empty
+        state.sleepSessions = [waiting, other]
+        state.confirmedWakeSessionID = other.lifecycleID; state.confirmedOnsetSessionID = other.lifecycleID
+        state.provisionalHeldWakeEvaluations = [.init(sourceToken: "synthetic-A", validated: old,
+            current: waiting, lastValidatedDay: nil)]
+        let key = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(other.endUnix - 1)), calendar: utc)
+        XCTAssertEqual(state.latestSleepSession, other)
+        XCTAssertFalse(state.latestSleepPublicationPending)
+        XCTAssertEqual(state.unscoredSleepSessionIDs, [waiting.lifecycleID])
+        XCTAssertEqual(state.heldEvaluationAffectedDayPrimaries(calendar: utc)[key], other)
+        let pendingDays = state.provisionalHeldWakeDayKeys(calendar: utc)
+        XCTAssertFalse(pendingDays.contains(key))
+        let pendingRow = DayMetrics(dateKey: key, state: "sleep", restingHR: 55, lnRMSSD: 4, hrvWindowSeconds: 300,
+            sleepHours: 1.5, sleepStartUnix: old.startUnix, sleepEndUnix: old.endUnix - 1,
+            strain: 6, steps: 900, sleepDurationReliable: true)
+        let validRow = DayMetrics(dateKey: key, state: "sleep", restingHR: 50, lnRMSSD: 4.1, hrvWindowSeconds: 300,
+            sleepHours: 6, sleepStartUnix: other.startUnix, sleepEndUnix: other.endUnix - 1,
+            strain: 8, steps: 1223, sleepDurationReliable: true)
+        let pendingSessions = state.provisionalHeldWakeSessions
+        XCTAssertTrue(ProvisionalHeldWakeEvaluation.masksDay(pendingRow, primaryPendingDays: pendingDays, pendingSessions: pendingSessions))
+        XCTAssertFalse(ProvisionalHeldWakeEvaluation.masksDay(validRow, primaryPendingDays: pendingDays, pendingSessions: pendingSessions))
+        XCTAssertFalse(ProvisionalHeldWakeEvaluation.masksDay(validRow, primaryPendingDays: [], pendingSessions: pendingSessions), "HealthKit exact-bound deny must preserve unrelated qualified night")
+        let refined = SleepSession(version: waiting.version, sourceStartUnix: waiting.sourceStartUnix,
+            startUnix: waiting.startUnix + 60, endUnix: waiting.endUnix, staging: .unavailable,
+            heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: waiting.sourceEndUnix,
+            bandSleepConfirmed: true, timezoneIdentifier: waiting.timezoneIdentifier)
+        var decoded = state; decoded.sleepSessions = [refined, other]
+        XCTAssertEqual(decoded.unscoredSleepSessionIDs, [waiting.lifecycleID])
+        XCTAssertNotEqual(decoded.heldWakeAuthoritySubject(sourceToken: "synthetic-A")?.current, refined)
+        let linked = decoded.provisionalHeldWakeBoundSessions
+        XCTAssertTrue(ProvisionalHeldWakeEvaluation.masksDay(pendingRow,
+            primaryPendingDays: decoded.provisionalHeldWakeDayKeys(calendar: utc), pendingSessions: linked))
+        XCTAssertTrue(ProvisionalHeldWakeEvaluation.masksDay(pendingRow, primaryPendingDays: [], pendingSessions: linked),
+            "HealthKit must deny exact prior bound of current active pending lifecycle")
+        XCTAssertFalse(ProvisionalHeldWakeEvaluation.masksDay(validRow, primaryPendingDays: [], pendingSessions: linked))
+        // Inconsistent record metadata cannot create a trusted prior bound.
+        decoded.provisionalHeldWakeEvaluations = [.init(sourceToken: "", validated: old, current: waiting, lastValidatedDay: nil)]
+        XCTAssertEqual(decoded.provisionalHeldWakeBoundSessions, [refined])
+        XCTAssertEqual(decoded.unscoredSleepSessionIDs, [refined.lifecycleID])
+        let maskedRows = ProvisionalHeldWakeEvaluation.maskingDays([pendingRow, validRow],
+            primaryPendingDays: pendingDays, pendingSessions: pendingSessions)
+        XCTAssertEqual(maskedRows, [pendingRow.awaitingHeldWakeEvaluation(), validRow])
+        XCTAssertTrue(ProvisionalHeldWakeEvaluation.shouldPersistMorningProjection(summaryChanged: false,
+            hasPendingSessions: true, projectionChanged: true))
+        XCTAssertFalse(ProvisionalHeldWakeEvaluation.shouldPersistMorningProjection(summaryChanged: false,
+            hasPendingSessions: true, projectionChanged: false))
+        XCTAssertFalse(ProvisionalHeldWakeEvaluation.shouldPersistMorningProjection(summaryChanged: false,
+            hasPendingSessions: false, projectionChanged: true))
+        let maskedOld = pendingRow.awaitingHeldWakeEvaluation()
+        XCTAssertTrue(DailyAnalysis.replacesSleep(previous: maskedOld, fresh: validRow, coverageStart: other.startUnix,
+            coverageEnd: other.endUnix - 1))
+        let merged = DailyAnalysis.mergeDay(previous: maskedOld, fresh: validRow, replacesSleep: true)
+        XCTAssertEqual(merged.sleepStartUnix, validRow.sleepStartUnix)
+        XCTAssertEqual(merged.reliableSleepHours, validRow.reliableSleepHours)
+        // Stored record's UTC zone cannot choose the wrong active alias.
+        let drift = night(waiting.startUnix, waiting.endUnix, complete: false, zone: "Pacific/Pago_Pago")
+        state.sleepSessions = [drift]
+        let wake = Date(timeIntervalSince1970: Double(drift.endUnix - 1))
+        let expected: Set<String> = [JournalStore.dayKey(for: wake, calendar: utc),
+            JournalStore.dayKey(for: wake, calendar: SleepReliabilityV5.wakeDayCalendar(for: drift, fallback: utc))]
+        XCTAssertEqual(expected.count, 2)
+        XCTAssertEqual(state.provisionalHeldWakeDayKeys(calendar: utc), expected)
+        XCTAssertNil(state.heldWakeAuthoritySubject(sourceToken: "synthetic-A"))
+    }
+
+    func testConfirmedWakeHoldRejectsMalformedStageableBoundsBeforeDurationArithmetic() {
+        let f = confirmedWakeFixture()
+        let malformed = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: Int.min, startUnix: Int.min, endUnix: Int.max,
+            staging: f.old.staging, heartRate: f.old.heartRate, movementBouts: 0, isEdited: false,
+            sourceEndUnix: Int.max, timezoneIdentifier: "UTC")
+        guard case .unchanged = SleepSession.restagingConfirmedWake(
+            authority: malformed, previous: [malformed], fresh: [f.proposed], samples: f.rows, overrides: [:])
+        else { return XCTFail("Invalid stageable persisted bounds must be rejected before isComplete.") }
+    }
+
+    func testConfirmedWakeHoldPreservesPositiveReturnAndExplicitEdit() {
+        let f = confirmedWakeFixture()
+        let rows = f.rows.map { $0.unix >= f.old.endUnix ? confirmedSleepSample($0.unix) : $0 }
+        let positive = SleepSession.make(samples: rows, period: f.proposed.sourcePeriod, timezoneIdentifier: "UTC")
+        guard case .unchanged = SleepSession.restagingConfirmedWake(authority: f.old, previous: [f.old],
+            fresh: [positive], samples: rows, overrides: [:])
+        else { return XCTFail("Five minutes of continuous positive sleep retains the existing acceptance.") }
+        var resumed = f.proposed
+        resumed.resumptionWakeUnix = f.old.endUnix + 60
+        guard case .unchanged = SleepSession.restagingConfirmedWake(authority: f.old, previous: [f.old],
+            fresh: [resumed], samples: f.rows, overrides: [:])
+        else { return XCTFail("Valid corroborated resumption remains eligible.") }
+        let edits = [String(f.old.sourceStartUnix): [f.old.startUnix, f.old.endUnix]]
+        guard case .unchanged = SleepSession.restagingConfirmedWake(authority: f.old, previous: [f.old],
+            fresh: [f.proposed], samples: f.rows, overrides: edits)
+        else { return XCTFail("Saved correction remains authoritative.") }
+    }
+
+    func testConfirmedWakeReconciliationPrecedesActivityAndStrainInputs() throws {
+        let f = confirmedWakeFixture()
+        var called = false
+        let result = CaptureSummary.make(samples: f.rows, sex: .unspecified, maxHR: 190,
+            reconcileConfirmedWake: { _, current in
+                called = true
+                XCTAssertEqual(current, f.rows)
+                return [f.old]
+            })
+        XCTAssertTrue(called)
+        XCTAssertEqual(result.sleepSessions, [f.old])
+        let resting = try XCTUnwrap(result.restingHeartRate)
+        XCTAssertEqual(result.strain, WhoopDerivedStrain.score(f.rows, excludingSleepPeriods: [f.period],
+            restingHR: resting, maxHR: 190))
+        XCTAssertEqual(result.activities, ActivityDetect.detect(f.rows, sleepPeriods: [f.period],
+            restingHR: resting, maxHR: 190))
+    }
+}

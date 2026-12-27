@@ -350,6 +350,132 @@ struct SleepSession: Codable, Equatable {
         return results.sorted { $0.endUnix < $1.endUnix }
     }
 
+    /// Source authority is admitted by BandLink, not inferred from a cached
+    /// confirmed ID. This helper only changes an exact, completely restageable
+    /// same-onset window. No detector threshold, stage recipe or edit is changed.
+    enum ConfirmedWakeRestage {
+        case unchanged
+        case restaged(SleepSession)
+        case provisional(SleepSession)
+        case insufficientCurrentEvidence
+    }
+
+    static func validConfirmedWakeBounds(_ session: SleepSession) -> Bool {
+        guard session.version == algorithmVersion, !session.isEdited,
+              session.sourceStartUnix == session.startUnix,
+              session.sourceEndUnix == session.endUnix,
+              session.startUnix > 0, session.endUnix > session.startUnix,
+              session.endUnix <= Int(UInt32.max) + 1,
+              session.endUnix - session.startUnix <= 24 * 3600,
+              let zone = session.timezoneIdentifier, TimeZone(identifier: zone) != nil else {
+            return false
+        }
+        if let wake = session.resumptionWakeUnix {
+            return session.startUnix < wake && wake < session.endUnix
+        }
+        return true
+    }
+
+    static func sameConfirmedWakeBounds(_ a: SleepSession, _ b: SleepSession) -> Bool {
+        validConfirmedWakeBounds(a) && validConfirmedWakeBounds(b)
+            && a.startUnix == b.startUnix && a.endUnix == b.endUnix
+            && a.sourceStartUnix == b.sourceStartUnix && a.sourceEndUnix == b.sourceEndUnix
+            && a.timezoneIdentifier == b.timezoneIdentifier && a.resumptionWakeUnix == b.resumptionWakeUnix
+    }
+
+    static func restagingConfirmedWake(
+        authority old: SleepSession?, previous: [SleepSession], fresh: [SleepSession],
+        samples: [V18Sample], overrides: [String: [Int]]
+    ) -> ConfirmedWakeRestage {
+        guard let old, validConfirmedWakeBounds(old), old.isComplete,
+              old.classification == .overnight,
+              SleepCorrectionStore.times(for: old.sourcePeriod, overrides: overrides) == nil else {
+            return .unchanged
+        }
+        let overlapping = fresh.filter {
+            max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
+        }
+        guard overlapping.count == 1, let proposed = overlapping.first,
+              !proposed.isEdited, proposed.endUnix >= old.endUnix else { return .unchanged }
+        guard validConfirmedWakeBounds(proposed),
+              SleepCorrectionStore.times(for: proposed.sourcePeriod, overrides: overrides) == nil,
+              proposed.startUnix == old.startUnix, proposed.sourceStartUnix == old.sourceStartUnix,
+              proposed.timezoneIdentifier == old.timezoneIdentifier,
+              let first = samples.first?.unix, let last = samples.last?.unix,
+              zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix })
+        else { return .insufficientCurrentEvidence }
+        let cal = SleepReliabilityV5.wakeDayCalendar(for: old)
+        guard cal.isDate(Date(timeIntervalSince1970: Double(old.endUnix - 1)),
+                         inSameDayAs: Date(timeIntervalSince1970: Double(proposed.endUnix - 1))) else {
+            return .insufficientCurrentEvidence
+        }
+        // Exactly the existing canonical positive tail evidence. A new
+        // corroborated resumption near the old wake is not a rejected tail.
+        let tail = samples.filter {
+            $0.unix >= old.endUnix && $0.unix < proposed.endUnix
+                && $0.wearing && $0.sleepState == 2
+                && (35...220).contains($0.heartRate)
+                && ($0.dynamicAccelG.map { $0.isFinite && $0 >= 0 && $0 <= 0.015 } ?? false)
+        }
+        if Hrv.contiguousRuns(tail).contains(where: { $0.count >= 300 }) {
+            return .unchanged
+        }
+        if proposed.startUnix <= old.endUnix - 20 * 60,
+           let wake = proposed.resumptionWakeUnix,
+           SleepCorrectionStore.sourceDistance(wake, old.endUnix, toleranceS: 3 * 60) != nil {
+            return .unchanged
+        }
+        // Do not choose between competing prior nights, source windows or an
+        // unrelated resumption. The legacy lane remains independently gated.
+        let overlappingPrior = previous.filter {
+            max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
+            || max($0.sourceStartUnix, old.startUnix) < min($0.sourceEndUnix ?? $0.endUnix, old.endUnix)
+        }
+        guard proposed.resumptionWakeUnix == old.resumptionWakeUnix,
+              overlappingPrior.count == 1, let prior = overlappingPrior.first,
+              sameConfirmedWakeBounds(prior, old) else {
+            return .insufficientCurrentEvidence
+        }
+        // A genuinely fresh same-bound complete evaluation already took the
+        // ordinary lane; no new hold is needed. Incomplete same-bound inputs
+        // must not masquerade as previously validated stages via retention.
+        if proposed.endUnix == old.endUnix, proposed.isComplete,
+           first <= old.startUnix, last >= old.endUnix - 1 { return .unchanged }
+        var period = old.sourcePeriod
+        period.resumptionWakeUnix = old.resumptionWakeUnix
+        let refreshed = make(samples: samples, period: period, timezoneIdentifier: old.timezoneIdentifier)
+        guard validConfirmedWakeBounds(refreshed),
+              refreshed.lifecycleID == old.lifecycleID,
+              refreshed.startUnix == old.startUnix, refreshed.endUnix == old.endUnix,
+              refreshed.resumptionWakeUnix == old.resumptionWakeUnix else {
+            return .insufficientCurrentEvidence
+        }
+        // Missing current coverage or an unstageable evaluation never returns
+        // stale stages or lets the confirmed wake expand just because its tail
+        // is quiet. Keep the actual fresh value separate and explicitly pending.
+        guard proposed.isComplete, first <= old.startUnix, last >= proposed.endUnix - 1,
+              refreshed.isComplete else { return .provisional(refreshed) }
+        return .restaged(refreshed)
+    }
+
+    /// The accepted worker's current evaluation may be incomplete. Generic
+    /// retention can preserve an old complete result, but the held evaluation
+    /// lane must publish the freshly evaluated value and keep the validated
+    /// stages separately. Ambiguous overlapping sessions remain a rejection.
+    static func retainingHeldEvaluation(_ retained: [SleepSession], held: SleepSession,
+                                        requiresPending: Bool) -> [SleepSession]? {
+        guard validConfirmedWakeBounds(held) else { return nil }
+        let overlaps = retained.indices.filter {
+            max(retained[$0].startUnix, held.startUnix) < min(retained[$0].endUnix, held.endUnix)
+        }
+        guard overlaps.count == 1, let index = overlaps.first else { return nil }
+        if retained[index] == held { return retained }
+        guard requiresPending, sameConfirmedWakeBounds(retained[index], held) else { return nil }
+        var corrected = retained
+        corrected[index] = held
+        return corrected
+    }
+
     /// A complete-looking retained tail is not a newly measured full night.
     /// Preserve the saved canonical window/result unless all of it can be reanalyzed,
     /// or the user explicitly changed its bounds.

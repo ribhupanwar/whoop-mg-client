@@ -16,13 +16,14 @@ struct HistorySyncCard: View {
     private var failed: Bool { stage == .failed }
 
     private var visible: Bool {
-        !store.isPreview && (stage.isWorking || failed)
+        !store.isPreview && (stage.isWorking || failed || stage == .awaitingSleepEvidence)
     }
 
     var body: some View {
         if visible {
             BandDevicePanel {
-                Label(title, systemImage: failed ? "exclamationmark.circle" : "arrow.trianglehead.clockwise")
+                Label(title, systemImage: failed ? "exclamationmark.circle"
+                    : (stage == .awaitingSleepEvidence ? "clock" : "arrow.trianglehead.clockwise"))
                     .font(StrapTypography.body(14, weight: .semibold))
                     .foregroundStyle(failed ? Color.appWarn : Color.appFG)
                     .accessibilityAddTraits(.isHeader)
@@ -56,7 +57,7 @@ struct HistorySyncCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if !failed {
+                if stage.isWorking {
                     if stage == .analyzing,
                        let progress = band.historyProgress, let fraction = progress.fraction {
                         ProgressView(value: fraction) {
@@ -71,7 +72,7 @@ struct HistorySyncCard: View {
                     } else if !reduceMotion {
                         ProgressView().tint(Color.appAccent)
                     }
-                } else if band.connectionPresentation == .ready {
+                } else if failed && band.connectionPresentation == .ready {
                     Button("Retry sync") {
                         guard band.canRetryHistoryRecovery else { return }
                         band.retryHistorySync()
@@ -94,6 +95,7 @@ struct HistorySyncCard: View {
         case .validating: return "Validating band history"
         case .saving: return "Saving band history"
         case .analyzing: return band.historyProgress?.title ?? "Analyzing band history"
+        case .awaitingSleepEvidence: return "Latest history saved"
         case .idle, .complete: return ""
         }
     }
@@ -110,6 +112,11 @@ struct HistorySyncCard: View {
         }
         if stage == .saving {
             return "STRAP is saving the transferred data to this iPhone."
+        }
+        if stage == .awaitingSleepEvidence {
+            return band.summary?.latestHeldWakeEvaluationPending == true
+                ? "Waiting for qualifying evidence for the current sleep evaluation. Sleep and Recovery remain pending."
+                : "Waiting for qualifying sleep boundary evidence. Sleep and Recovery remain pending."
         }
         return "Your metrics will update as processing finishes."
     }

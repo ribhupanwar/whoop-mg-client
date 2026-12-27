@@ -106,7 +106,7 @@ enum SleepCoach {
         var acceptedBounds: [Range<Int>] = []
         let editedStarts = Set(sessions.filter(\.isEdited).map(\.startUnix))
         let local = days.compactMap { day -> (DayMetrics, Range<Int>, Double)? in
-            guard let hours = day.reliableSleepHours, let start = day.sleepStartUnix,
+            guard day.state != "sleep_pending", let hours = day.reliableSleepHours, let start = day.sleepStartUnix,
                   let end = day.sleepEndUnix, start > 0, end >= start, end < Int.max,
                   matchesSavedCorrection(start: start, end: end, corrections: corrections)
             else { return nil }
@@ -127,7 +127,7 @@ enum SleepCoach {
                 actualHours: hours, efficiency: session.flatMap(\.efficiencyPct).map { $0 / 100 })
             acceptedBounds.append(bounds)
         }
-        var protected = Set(days.filter { $0.sleepStartUnix != nil }.map(\.dateKey))
+        var protected = Set(days.filter { $0.sleepStartUnix != nil || $0.state == "sleep_pending" }.map(\.dateKey))
         var protectedBounds: [Range<Int>] = days.compactMap { day in
             guard let start = day.sleepStartUnix, let end = day.sleepEndUnix,
                   end >= start, end < Int.max else { return nil }

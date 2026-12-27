@@ -76,6 +76,72 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(stage(incomplete: true), .idle)
     }
 
+    func testSavedHistoryAwaitingSleepEvidenceIsNeitherWorkingNorComplete() {
+        let waiting = HistorySyncPresentation(preparing: false, receiving: false,
+            validating: false, saving: false, analyzing: false, failed: false,
+            incomplete: false, hasDurableCompletion: true, metricsPending: true,
+            awaitingSleepEvidence: true)
+        XCTAssertEqual(waiting, .awaitingSleepEvidence)
+        XCTAssertFalse(waiting.isWorking)
+        XCTAssertNotEqual(waiting, .complete)
+        func stage(preparing: Bool = false, receiving: Bool = false,
+                   validating: Bool = false, saving: Bool = false, analyzing: Bool = false,
+                   failed: Bool = false, incomplete: Bool = false,
+                   durable: Bool = true, pending: Bool = true) -> HistorySyncPresentation {
+            .init(preparing: preparing, receiving: receiving, validating: validating,
+                saving: saving, analyzing: analyzing, failed: failed, incomplete: incomplete,
+                hasDurableCompletion: durable, metricsPending: pending, awaitingSleepEvidence: true)
+        }
+        XCTAssertEqual(stage(preparing: true), .preparing)
+        XCTAssertEqual(stage(receiving: true, validating: true), .validating)
+        XCTAssertEqual(stage(receiving: true), .receiving)
+        XCTAssertEqual(stage(saving: true), .saving)
+        XCTAssertEqual(stage(analyzing: true), .analyzing)
+        XCTAssertEqual(stage(failed: true), .failed)
+        XCTAssertEqual(stage(incomplete: true), .idle)
+        XCTAssertEqual(stage(durable: false), .analyzing)
+        XCTAssertEqual(stage(pending: false), .complete)
+    }
+
+    func testSleepEvidenceWaitingRequiresExactVolatileSavedReceiptAndNoActualWork() {
+        typealias Receipt = HistorySyncPresentation.SleepEvidenceWaitReceipt
+        let peer = UUID(), otherPeer = UUID(), at = Date(timeIntervalSince1970: 1_800_000_000)
+        func receipt(request: Int = 7, revision: Int = 5, token: Int = 3,
+                     peerID: UUID = UUID(), connection: UInt64 = 2, history: Int = 4,
+                     clock: Int = 6, completedAt: Date = Date(timeIntervalSince1970: 1_800_000_000)) -> Receipt {
+            .init(request: request, canonicalGeneration: revision, settlementToken: token,
+                transfer: .init(peer: peerID, connectionGeneration: connection,
+                                historyGeneration: history, clockRevision: clock),
+                completedAt: completedAt)
+        }
+        let saved = receipt(peerID: peer)
+        func display(current: Receipt?, published: Date? = Date(timeIntervalSince1970: 1_800_000_000), accepted: Int = 5,
+                     canonical: Bool = true, upgrade: Bool = true, pending: Bool = true,
+                     work: Bool = false, clean: Bool = true) -> Bool {
+            saved.canDisplay(current: current, publishedAt: published, acceptedRevision: accepted,
+                canonicalCurrent: canonical, upgradePending: upgrade, boundaryPending: pending,
+                operationalWorkPending: work, cleanArchive: clean)
+        }
+        XCTAssertTrue(display(current: saved))
+        XCTAssertFalse(display(current: nil), "No volatile receipt on relaunch or missing source")
+        XCTAssertFalse(display(current: receipt(request: 8, peerID: peer)))
+        XCTAssertFalse(display(current: receipt(revision: 6, peerID: peer)))
+        XCTAssertFalse(display(current: receipt(token: 4, peerID: peer)))
+        XCTAssertFalse(display(current: receipt(peerID: otherPeer)))
+        XCTAssertFalse(display(current: receipt(peerID: peer, connection: 3)))
+        XCTAssertFalse(display(current: receipt(peerID: peer, history: 5)))
+        XCTAssertFalse(display(current: receipt(peerID: peer, clock: 7)))
+        XCTAssertFalse(display(current: receipt(peerID: peer, completedAt: at.addingTimeInterval(1))))
+        XCTAssertFalse(display(current: saved, published: nil))
+        XCTAssertFalse(display(current: saved, published: at.addingTimeInterval(1)))
+        XCTAssertFalse(display(current: saved, accepted: 4))
+        XCTAssertFalse(display(current: saved, canonical: false))
+        XCTAssertFalse(display(current: saved, upgrade: false))
+        XCTAssertFalse(display(current: saved, pending: false))
+        XCTAssertFalse(display(current: saved, work: true))
+        XCTAssertFalse(display(current: saved, clean: false))
+    }
+
     func testInitialHistoryTimeoutDistinguishesSubscriptionQueueAndFirstFrame() {
         let start = Date(timeIntervalSince1970: 1000)
         func timeout(_ elapsed: TimeInterval, queued: TimeInterval? = nil,

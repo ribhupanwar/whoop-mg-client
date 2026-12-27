@@ -4989,6 +4989,264 @@ final class HistoryDatabase {
         try transaction { try setMetadata(key, value: fingerprint) }
     }
 
+    // Backup provenance only. These private history_meta receipts never authorize a
+    // history ACK, change capture attribution, or affect normal raw transaction admission.
+    enum BackupCaptureMetadataKind: String, Codable { case registration, checkpoint }
+    enum BackupCaptureMetadataFailure: String, Codable { case retryable, rejectedSource, rejectedPrefix }
+    struct BackupCapturePrefixAnchor: Codable, Equatable {
+        let bytes: Int64
+        let digest: String
+
+        var valid: Bool {
+            bytes > 0 && digest.utf8.count == 64
+                && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+    }
+    struct BackupCaptureMetadataIssue: Codable {
+        private(set) var version = 1
+        let sourceDigest: String
+        private(set) var requiredPrefixBytes: Int64
+        private(set) var anchors: [BackupCapturePrefixAnchor]
+        private(set) var requiresReview: Bool
+        private(set) var failure: BackupCaptureMetadataFailure
+
+        static let maximumAnchors = 4
+
+        var valid: Bool {
+            version == 1 && sourceDigest.utf8.count == 64 && requiredPrefixBytes >= 0
+                && sourceDigest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                && anchors.count <= Self.maximumAnchors && anchors.allSatisfy { $0.valid }
+        }
+
+        init(sourceDigest: String, requiredPrefixBytes: Int64, anchors: [BackupCapturePrefixAnchor],
+             failure: BackupCaptureMetadataFailure) {
+            self.sourceDigest = sourceDigest
+            self.requiredPrefixBytes = requiredPrefixBytes
+            self.anchors = []
+            self.failure = failure
+            self.requiresReview = false
+            merge(sourceDigest: sourceDigest, requiredPrefixBytes: requiredPrefixBytes,
+                  anchors: anchors, failure: failure)
+        }
+
+        mutating func merge(sourceDigest: String, requiredPrefixBytes: Int64,
+                            anchors: [BackupCapturePrefixAnchor], failure: BackupCaptureMetadataFailure) {
+            // A different asserted owner is not resolved by a later assertion that
+            // merely happens to match one of the competing sources.
+            if sourceDigest != self.sourceDigest { requiresReview = true }
+            self.requiredPrefixBytes = max(self.requiredPrefixBytes, requiredPrefixBytes)
+            for anchor in anchors {
+                guard anchor.valid else { requiresReview = true; continue }
+                if self.anchors.contains(anchor) { continue }
+                if self.anchors.contains(where: { $0.bytes == anchor.bytes && $0.digest != anchor.digest }) {
+                    requiresReview = true
+                }
+                // Bounded evidence; overflowing cannot turn uncertainty into success.
+                guard self.anchors.count < Self.maximumAnchors else { requiresReview = true; continue }
+                self.anchors.append(anchor)
+            }
+            if failure != .retryable { self.failure = failure }
+            if failure == .rejectedPrefix,
+               !anchors.contains(where: { $0.bytes == requiredPrefixBytes && $0.valid }) {
+                // The rejected target's original content was never verified.
+                // A later file of the same length alone cannot resolve that evidence.
+                requiresReview = true
+            }
+        }
+    }
+
+    struct BackupCaptureMetadataIssueReceipt {
+        let issue: BackupCaptureMetadataIssue
+        fileprivate let key: String
+        fileprivate let encoded: String
+    }
+
+    private static let backupCaptureIssuePrefix = "backup-capture-metadata-v1:"
+
+    static func backupCaptureDigest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func backupCaptureIssueKey(filename: String, kind: BackupCaptureMetadataKind) -> String {
+        backupCaptureIssuePrefix + kind.rawValue + ":" + backupCaptureDigest(filename)
+    }
+
+    func backupCaptureMetadataIssue(filename: String, kind: BackupCaptureMetadataKind) throws
+        -> BackupCaptureMetadataIssueReceipt? {
+        let key = Self.backupCaptureIssueKey(filename: filename, kind: kind)
+        let statement = try prepare("SELECT value FROM history_meta WHERE key = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let bytes = Int(sqlite3_column_bytes(statement, 0))
+        guard bytes <= 4096, let raw = sqlite3_column_text(statement, 0) else {
+            throw Failure(message: "Unverified backup capture metadata receipt.")
+        }
+        let encoded = String(cString: raw)
+        guard encoded.utf8.count == bytes,
+              let issue = try? decoder.decode(BackupCaptureMetadataIssue.self, from: Data(encoded.utf8)),
+              issue.valid,
+              kind == .registration
+                  ? issue.requiredPrefixBytes == 0 && issue.anchors.isEmpty && issue.failure != .rejectedPrefix
+                  : issue.requiredPrefixBytes > 0 else {
+            throw Failure(message: "Unverified backup capture metadata receipt.")
+        }
+        return BackupCaptureMetadataIssueReceipt(issue: issue, key: key, encoded: encoded)
+    }
+
+    /// The receipt preserves failed metadata requirements without overwriting a raw
+    /// row or an earlier, contradictory assertion. One small row per file and kind.
+    func recordBackupCaptureMetadataIssue(filename: String, source: String, kind: BackupCaptureMetadataKind,
+                                          requiredPrefixBytes: Int64, anchors: [BackupCapturePrefixAnchor],
+                                          failure reason: BackupCaptureMetadataFailure) throws {
+        guard Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source),
+              kind == .registration
+                  ? requiredPrefixBytes == 0 && anchors.isEmpty && reason != .rejectedPrefix
+                  : requiredPrefixBytes > 0 else {
+            throw Failure(message: "Invalid backup capture metadata requirement.")
+        }
+        let sourceDigest = Self.backupCaptureDigest(source)
+        let key = Self.backupCaptureIssueKey(filename: filename, kind: kind)
+        try transaction {
+            var issue = try backupCaptureMetadataIssue(filename: filename, kind: kind)?.issue
+                ?? BackupCaptureMetadataIssue(sourceDigest: sourceDigest,
+                    requiredPrefixBytes: requiredPrefixBytes, anchors: [], failure: .retryable)
+            issue.merge(sourceDigest: sourceDigest, requiredPrefixBytes: requiredPrefixBytes,
+                        anchors: anchors, failure: reason)
+            guard issue.valid,
+                  let encoded = String(data: try encoder.encode(issue), encoding: .utf8),
+                  encoded.utf8.count <= 4096 else {
+                throw Failure(message: "Cannot retain backup capture metadata requirement.")
+            }
+            try setMetadata(key, value: encoded)
+        }
+    }
+
+    /// Caller has verified the exact durable source/prefix, including saved anchors.
+    /// CAS prevents a later unresolved assertion from being accidentally removed.
+    func clearVerifiedBackupCaptureMetadataIssue(filename: String, source: String,
+                                                  kind: BackupCaptureMetadataKind,
+                                                  receipt: BackupCaptureMetadataIssueReceipt,
+                                                  verifiedPrefixBytes: Int64 = 0,
+                                                  verifiedPrefixSha256: String? = nil) throws {
+        let key = Self.backupCaptureIssueKey(filename: filename, kind: kind)
+        guard !receipt.issue.requiresReview, receipt.key == key,
+              receipt.issue.sourceDigest == Self.backupCaptureDigest(source) else { return }
+        try transaction {
+            // Recheck the durable proof in the same transaction that clears the
+            // marker; another connection cannot swap the verified metadata under us.
+            guard let entry = try captureInventoryEntry(filename: filename), entry.source == source,
+                  BackupCaptureVerification.trustedConfidences.contains(entry.sourceConfidence) else { return }
+            if kind == .checkpoint {
+                guard verifiedPrefixBytes >= receipt.issue.requiredPrefixBytes,
+                      entry.prefixBytes == verifiedPrefixBytes,
+                      let verifiedPrefixSha256, entry.prefixSha256 == verifiedPrefixSha256 else { return }
+            }
+            let statement = try prepare("DELETE FROM history_meta WHERE key = ? AND value = ?")
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 2, receipt.encoded, -1, transient) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+        }
+    }
+
+    /// Read-only archives predating history_meta have no recorded issue receipts.
+    /// Unknown/corrupt issue contents still count as unresolved rather than success.
+    func unresolvedBackupCaptureMetadataCount() throws -> Int {
+        guard !(try tableColumns("history_meta")).isEmpty else { return 0 }
+        let statement = try prepare("SELECT COUNT(*) FROM history_meta WHERE substr(key, 1, ?) = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int(statement, 1, Int32(Self.backupCaptureIssuePrefix.utf8.count)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 2, Self.backupCaptureIssuePrefix, -1, transient) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// Older backups can have no capture inventory or the known predecessor
+    /// schema (before the six prefix/offset additions). Do not manufacture
+    /// current proof for those legacy rows, or treat an unknown schema/SQL
+    /// failure as a valid empty inventory. Present prefix evidence or a runtime
+    /// source assertion requires the current complete schema; malformed pairs
+    /// are never classified as prefixless legacy evidence.
+    func backupCaptureInventoryEntry(filename: String, requiresCurrentSchema: Bool) throws -> CaptureInventoryEntry? {
+        let columns = try tableColumns("capture_inventory")
+        if columns.isEmpty {
+            if requiresCurrentSchema { throw BackupCaptureVerification.Failure(reason: .unverifiedCapture) }
+            return nil
+        }
+        let legacy: Set<String> = [
+            "filename", "source", "source_confidence", "file_size", "modified_unix", "byte_offset",
+            "v18_complete", "revision_complete", "status", "attempted_records", "valid_records",
+            "newly_inserted_records", "exact_duplicates", "cross_transport_duplicates",
+            "conflicting_payloads", "rejected_records", "failed_transactions", "unattributed_records",
+            "durably_persisted_records", "last_error", "updated_unix"
+        ]
+        let additions: Set<String> = [
+            "retained_bytes", "prefix_bytes", "prefix_sha256", "decoded_offset",
+            "committed_offset", "anchor_checked_revision_count"
+        ]
+        let current = legacy.union(additions)
+        let isCurrent = columns == current
+        guard isCurrent || (!requiresCurrentSchema && legacy.isSubset(of: columns) && columns.isSubset(of: current)) else {
+            throw BackupCaptureVerification.Failure(reason: .unverifiedCapture)
+        }
+        let prefixColumn = columns.contains("prefix_bytes") ? "prefix_bytes" : "0"
+        let digestColumn = columns.contains("prefix_sha256") ? "prefix_sha256" : "NULL"
+        let statement = try prepare("SELECT source, last_error, \(prefixColumn), \(digestColumn) FROM capture_inventory WHERE filename = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let lastError = sqlite3_column_text(statement, 1).map { String(cString: $0) }
+        if BackupCaptureVerification.hasRejectedProvenanceError(lastError) {
+            throw BackupCaptureVerification.Failure(reason: .metadataRejected)
+        }
+        if let source = sqlite3_column_text(statement, 0), !String(cString: source).isEmpty {
+            // Check the original SQL pair before the ordinary inventory decoder
+            // normalizes empty digest strings. Only integer zero and NULL are
+            // genuinely prefixless; a malformed half-pair is not legacy.
+            let lengthType = sqlite3_column_type(statement, 2)
+            let length = sqlite3_column_int64(statement, 2)
+            let digestType = sqlite3_column_type(statement, 3)
+            let genuinelyPrefixless = lengthType == SQLITE_INTEGER && length == 0 && digestType == SQLITE_NULL
+            let currentPrefixShape = isCurrent && lengthType == SQLITE_INTEGER && length > 0 && digestType == SQLITE_TEXT
+            guard genuinelyPrefixless || currentPrefixShape else {
+                throw BackupCaptureVerification.Failure(reason: .unverifiedCapture)
+            }
+        }
+        return isCurrent ? try captureInventoryEntry(filename: filename) : nil
+    }
+
+    /// Fixed-category, redacted summary used solely for strict backup admission.
+    /// Read one bounded receipt at a time; a corrupt receipt is unresolved,
+    /// never a reason to ignore provenance.
+    func backupCaptureMetadataIssueSummary() throws -> (retryable: Int, rejected: Int) {
+        guard !(try tableColumns("history_meta")).isEmpty else { return (0, 0) }
+        let statement = try prepare("SELECT value FROM history_meta WHERE substr(key, 1, ?) = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int(statement, 1, Int32(Self.backupCaptureIssuePrefix.utf8.count)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 2, Self.backupCaptureIssuePrefix, -1, transient) == SQLITE_OK else {
+            throw failure()
+        }
+        var retryable = 0, rejected = 0
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return (retryable, rejected) }
+            guard status == SQLITE_ROW else { throw failure() }
+            if sqlite3_column_bytes(statement, 0) <= 4096,
+               let raw = sqlite3_column_text(statement, 0),
+               let issue = try? decoder.decode(BackupCaptureMetadataIssue.self, from: Data(String(cString: raw).utf8)),
+               issue.valid, !issue.requiresReview, issue.failure == .retryable {
+                retryable += 1
+            } else {
+                rejected += 1
+            }
+        }
+    }
+
     private func setMetadata(_ key: String, value: String) throws {
         let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE history_meta.value IS NOT excluded.value")
         defer { sqlite3_finalize(s) }

@@ -291,7 +291,7 @@ struct HomeView: View {
         }
         .onChange(of: store.band.historySyncPresentation) { _, stage in
             switch stage {
-            case .preparing, .receiving, .validating, .failed:
+            case .preparing, .receiving, .validating, .awaitingSleepEvidence, .failed:
                 syncSuccessDismissal?.cancel()
                 syncSuccessAt = nil
             case .idle, .saving, .analyzing, .complete:
@@ -979,10 +979,14 @@ struct HomeView: View {
         let session = store.band.latestSleepSession
         let wakeAction = store.band.manualWakeActionState(for: session)
         return HomeSleepStatusCard(style: .pending(onsetPending: store.band.summary?.latestSleepOnsetPending == true),
-            durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
+            durationText: session.map {
+                (store.band.summary?.latestHeldWakeEvaluationPending == true ? nil : $0.displayAsleepDuration)
+                    ?? CoachFormat.duration($0.timeInBedHours) + " in bed"
+            },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
             isProcessing: store.sleepLifecycle.phase == .processing,
-            wakeAcknowledgedAwaitingEvidence: wakeAction == .acknowledgedAwaitingEvidence) {
+            wakeAcknowledgedAwaitingEvidence: wakeAction == .acknowledgedAwaitingEvidence,
+            heldEvaluationPending: store.band.summary?.latestHeldWakeEvaluationPending == true) {
             if let session, store.band.shouldOfferManualSleepEnd(for: session),
                wakeAction == .offerConfirmation {
                 endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.pendingEndSleep")
@@ -996,10 +1000,14 @@ struct HomeView: View {
         let session = store.band.latestSleepSession
         let wakeAction = store.band.manualWakeActionState(for: session)
         return HomeSleepStatusCard(style: .detected,
-            durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
+            durationText: session.map {
+                (store.band.summary?.latestHeldWakeEvaluationPending == true ? nil : $0.displayAsleepDuration)
+                    ?? CoachFormat.duration($0.timeInBedHours) + " in bed"
+            },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
             isProcessing: store.sleepLifecycle.phase == .processing,
-            wakeAcknowledgedAwaitingEvidence: wakeAction == .acknowledgedAwaitingEvidence) {
+            wakeAcknowledgedAwaitingEvidence: wakeAction == .acknowledgedAwaitingEvidence,
+            heldEvaluationPending: store.band.summary?.latestHeldWakeEvaluationPending == true) {
             if let session, store.band.shouldOfferManualSleepEnd(for: session),
                wakeAction == .offerConfirmation {
                 endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.endSleep")
@@ -1050,7 +1058,7 @@ struct HomeView: View {
                 let provisional = !demo && store.band.summary?.latestSleepPublicationPending == true
                 let processing = !demo && store.sleepLifecycle.phase == .processing
                 let session = store.band.latestSleepSession
-                let duration = session?.displayAsleepDuration
+                let duration = store.band.summary?.latestHeldWakeEvaluationPending == true ? nil : session?.displayAsleepDuration
                 let name = demo ? "Sleep" : (duration == nil ? "Time in bed" : (processing ? "Sleep processing" : (provisional ? "Sleep pending" : "Sleep")))
                 activityTile(icon: ActivityIconRegistry.sleep, name: name,
                              value: demo ? SampleData.lastNightSleep : (duration ?? session.map { CoachFormat.duration($0.timeInBedHours) } ?? "—"),
@@ -1481,12 +1489,14 @@ struct HomeView: View {
     }
 
     private var lastNightText: String {
-        store.band.isReconcilingSleepUpgrade ? "—" : (store.band.latestSleepSession?.displayAsleepDuration ?? "—")
+        store.band.isReconcilingSleepUpgrade || store.band.summary?.latestHeldWakeEvaluationPending == true
+            ? "—" : (store.band.latestSleepSession?.displayAsleepDuration ?? "—")
     }
 
     private var latestSleepPeriod: SleepPeriod? {
         let periods = store.lastCapture?.sleepPeriods ?? []
         if let session = store.band.latestSleepSession {
+            if store.band.summary?.latestHeldWakeEvaluationPending == true { return session.sourcePeriod }
             return periods.first { $0.startUnix == session.sourceStartUnix } ?? session.sourcePeriod
         }
         return periods.max(by: { $0.endUnix < $1.endUnix })
@@ -1849,7 +1859,9 @@ enum HomeHistoryRefresh {
     }
 
     static func canRequest(status: BandStatus, stage: HistorySyncPresentation) -> Bool {
-        guard !stage.isWorking else { return false }
+        // Evidence waiting is a distinct non-animated presentation, not new
+        // permission for repeated pulls before canonical settlement.
+        guard !stage.isWorking, stage != .awaitingSleepEvidence else { return false }
         switch status {
         case .authenticating, .draining, .scanning, .connecting, .reconnecting:
             return false

@@ -379,6 +379,7 @@ enum PersistenceDiagnostics {
                       cancellation: Progress? = nil,
                       skipSummary: SkipAndAvailabilitySummary? = nil,
                       report: (Stage) -> Void = { _ in },
+                      backupCaptureVerification: BackupCaptureVerification? = nil,
                       packager: ((URL, Manifest) throws -> URL)? = nil) throws -> URL {
         func checkCancellation() throws {
             if cancellation?.isCancelled == true { throw CancellationError() }
@@ -387,6 +388,9 @@ enum PersistenceDiagnostics {
         if cancellation?.isCancelled == true { throw CancellationError() }
         guard !fullBackup || diagnosticScope == nil else {
             throw Failure(message: "A full restorable backup cannot be date-filtered.")
+        }
+        guard fullBackup || backupCaptureVerification == nil else {
+            throw Failure(message: "Manual backup verification belongs only to a full backup.")
         }
         guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
         defer { exportLock.unlock() }
@@ -624,11 +628,37 @@ enum PersistenceDiagnostics {
             checkpoint: checkpoint)
         let inventoryRecords = preferenceEvidence.records
         try checkCancellation()
+        if fullBackup {
+            let copiedDatabase = folder.appendingPathComponent("history.sqlite")
+            let copied = fm.fileExists(atPath: copiedDatabase.path)
+                ? try HistoryDatabase(url: copiedDatabase, readOnly: true) : nil
+            if let copied {
+                let issues = try copied.backupCaptureMetadataIssueSummary()
+                if issues.rejected > 0 { throw BackupCaptureVerification.Failure(reason: .metadataRejected) }
+                if issues.retryable > 0 { throw BackupCaptureVerification.Failure(reason: .metadataPending) }
+            }
+            let registry = CaptureSourceRegistry.snapshot(defaults: defaults)
+            if let backupCaptureVerification {
+                try backupCaptureVerification.verifyCopiedFiles(files, database: copied,
+                    registry: registry, checkCancellation: checkCancellation)
+            } else {
+                try BackupCaptureVerification.verifyKnownCopiedFiles(files,
+                    database: copied, registry: registry, checkCancellation: checkCancellation)
+            }
+        }
+        let backupProvenanceNote: String
+        if fullBackup {
+            backupProvenanceNote = backupCaptureVerification == nil
+                ? " Automatic or offline snapshots do not verify the live runtime capture fence."
+                : " Manual backup verification compared required runtime capture ownership and checkpoints to the copied archive."
+        } else {
+            backupProvenanceNote = ""
+        }
         let manifest = Manifest(formatVersion: 1, purpose: fullBackup ? "strap-backup" : "diagnostics", createdAt: Date(),
             bundleIdentifier: Bundle.main.bundleIdentifier ?? "unknown", build: BuildInfo.revision,
             algorithmVersion: SleepSession.algorithmVersion, database: database,
             files: files.sorted { $0.path < $1.path }, persistedRecords: inventoryRecords, missing: missing,
-            note: diagnosticScope != nil ? "Time-scoped diagnostic projection; not restorable. Scope and omissions are recorded in scopedDiagnostic. Raw evidence may contain identifying information." : "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed.",
+            note: diagnosticScope != nil ? "Time-scoped diagnostic projection; not restorable. Scope and omissions are recorded in scopedDiagnostic. Raw evidence may contain identifying information." : "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed. Unattributed legacy capture files and older files without verified checkpoints are preserved as evidence, not newly certified for source-associated revision replay." + backupProvenanceNote,
             deviceIdentity: deviceIdentity, scopedDiagnostic: scopedReceipt)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
