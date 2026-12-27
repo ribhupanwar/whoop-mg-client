@@ -1155,7 +1155,25 @@ final class HistoricalArchiveWriter {
                 try reopened.migrateLegacyJSON(at: legacyURL)
                 database = reopened
                 return reopened
+            case .authorityBlocked:
+                // Recovery normally throws this failure; even if an audit
+                // classification is returned in future, never reopen it.
+                throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery authority is unverified")
             }
+        } catch let error as HistoryCorruptionRecovery.AuthorityBlocked {
+            // No stage was promoted. Expose the failed recovery itself rather
+            // than leaving a nil or stale successful audit. Staged rows and
+            // replay attempts are not recovered active-archive rows.
+            let audit = RecoveryAuditReport(outcome: .authorityBlocked,
+                recoveredSamples: 0, recoveredRevisionFrames: 0, recoveredLiveRR: 0,
+                skippedUntaggedFiles: [], partialCaptureFiles: [], internalGapCount: 0,
+                incomplete: true, reason: error.errorDescription)
+            hydrationLock.lock()
+            _lastRecoveryOutcome = .authorityBlocked
+            _lastRecoveryAudit = audit
+            hydrationLock.unlock()
+            BLEDiagnosticLog.shared.log("history database recovery authority blocked; no promotion verified; incomplete=true")
+            throw error
         }
     }
 

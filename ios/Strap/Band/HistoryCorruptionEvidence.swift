@@ -177,34 +177,41 @@ enum HistoryCorruptionEvidence {
     static func verifyLiveOriginalForPromotion(at url: URL, evidenceDirectory: URL, evidenceNames: [String]) throws {
         let failed = HistoryCorruptionRecovery.AuthorityBlocked(
             reason: "History recovery cannot verify the current original database and journal against retained evidence")
-        let files = FileManager.default
-        let wal = URL(fileURLWithPath: url.path + "-wal")
-        let rollback = URL(fileURLWithPath: url.path + "-journal")
-        let shm = URL(fileURLWithPath: url.path + "-shm")
-        try requireRegularIfPresent([url, wal, rollback, shm], or: failed)
-        if files.fileExists(atPath: rollback.path) {
-            guard try size(of: rollback) == 0 else { throw failed }
-        }
-        var liveWALDigest: String?
-        if files.fileExists(atPath: wal.path), try size(of: wal) > 0 {
-            liveWALDigest = try digest(wal)
-        }
-        guard files.fileExists(atPath: url.path) else {
-            // An orphan nonempty WAL is unexplained raw evidence.
-            guard liveWALDigest == nil else { throw failed }
-            return
-        }
-        let liveDigest = try digest(url)
-        for name in evidenceNames where name.hasPrefix("evidence-\(liveDigest.prefix(16))-") {
-            let prior = evidenceDirectory.appendingPathComponent(name)
-            guard try digest(prior) == liveDigest else { continue }
-            if let liveWALDigest {
-                let priorWAL = URL(fileURLWithPath: prior.path + "-wal")
-                guard files.fileExists(atPath: priorWAL.path), try digest(priorWAL) == liveWALDigest else { continue }
+        do {
+            let files = FileManager.default
+            let wal = URL(fileURLWithPath: url.path + "-wal")
+            let rollback = URL(fileURLWithPath: url.path + "-journal")
+            let shm = URL(fileURLWithPath: url.path + "-shm")
+            try requireRegularIfPresent([url, wal, rollback, shm], or: failed)
+            if files.fileExists(atPath: rollback.path) {
+                guard try size(of: rollback) == 0 else { throw failed }
             }
-            return
+            var liveWALDigest: String?
+            if files.fileExists(atPath: wal.path), try size(of: wal) > 0 {
+                liveWALDigest = try digest(wal)
+            }
+            guard files.fileExists(atPath: url.path) else {
+                // An orphan nonempty WAL is unexplained raw evidence.
+                guard liveWALDigest == nil else { throw failed }
+                return
+            }
+            let liveDigest = try digest(url)
+            for name in evidenceNames where name.hasPrefix("evidence-\(liveDigest.prefix(16))-") {
+                let prior = evidenceDirectory.appendingPathComponent(name)
+                guard try digest(prior) == liveDigest else { continue }
+                if let liveWALDigest {
+                    let priorWAL = URL(fileURLWithPath: prior.path + "-wal")
+                    guard files.fileExists(atPath: priorWAL.path), try digest(priorWAL) == liveWALDigest else { continue }
+                }
+                return
+            }
+            throw failed
+        } catch {
+            // A failed metadata/read/hash check is not verified original
+            // authority. In particular a path replaced by a directory after
+            // sealing cannot surface as an unrelated Cocoa file-read error.
+            throw failed
         }
-        throw failed
     }
 
     /// A genuine evidence-empty legacy V18-only stage may have no original,
@@ -231,14 +238,20 @@ enum HistoryCorruptionEvidence {
     }
 
     private static func requireRegularIfPresent(_ paths: [URL], or failure: Error) throws {
-        let files = FileManager.default
         for path in paths {
-            // fileExists follows a symlink and can report false when dangling.
-            guard (try? files.destinationOfSymbolicLink(atPath: path.path)) == nil else { throw failure }
-            if files.fileExists(atPath: path.path) {
-                let values = try path.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard values.isRegularFile == true && values.isSymbolicLink != true else { throw failure }
+            // URL resource values can cache the old file kind on Apple
+            // platforms. Recovery must check the actual path, without
+            // following even a dangling symlink. Only ENOENT proves absence.
+            var information = stat()
+            let (status, errorCode) = path.path.withCString { name -> (Int32, Int32) in
+                let result = Darwin.lstat(name, &information)
+                return (result, errno)
             }
+            if status != 0 {
+                guard errorCode == ENOENT else { throw failure }
+                continue
+            }
+            guard (information.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { throw failure }
         }
     }
 

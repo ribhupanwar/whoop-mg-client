@@ -432,6 +432,39 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
     }
 
 
+    func testLivePromotionGuardUsesFreshNonFollowingPathAndRetainsEvidence() throws {
+        let original = Data(repeating: 0xAB, count: 512)
+        try original.write(to: databaseURL)
+        let retained = try HistoryCorruptionEvidence.preserve(databaseURL: databaseURL)
+        let names = [retained.lastPathComponent]
+        let moved = directory.appendingPathComponent("guard-original.sqlite")
+        XCTAssertEqual(try databaseURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile, true)
+        XCTAssertNoThrow(try HistoryCorruptionEvidence.verifyLiveOriginalForPromotion(at: databaseURL,
+            evidenceDirectory: quarantine, evidenceNames: names))
+        try FileManager.default.moveItem(at: databaseURL, to: moved)
+        try FileManager.default.createDirectory(at: databaseURL, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try HistoryCorruptionEvidence.verifyLiveOriginalForPromotion(at: databaseURL,
+            evidenceDirectory: quarantine, evidenceNames: names)) {
+            XCTAssertTrue($0 is HistoryCorruptionRecovery.AuthorityBlocked, String(describing: $0))
+        }
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: databaseURL.path)[.type] as? FileAttributeType, .typeDirectory)
+        try FileManager.default.removeItem(at: databaseURL)
+        let missing = directory.appendingPathComponent("nonexistent.sqlite")
+        try FileManager.default.createSymbolicLink(at: databaseURL, withDestinationURL: missing)
+        let linkTarget = try FileManager.default.destinationOfSymbolicLink(atPath: databaseURL.path)
+        XCTAssertThrowsError(try HistoryCorruptionEvidence.verifyLiveOriginalForPromotion(at: databaseURL,
+            evidenceDirectory: quarantine, evidenceNames: names)) {
+            XCTAssertTrue($0 is HistoryCorruptionRecovery.AuthorityBlocked, String(describing: $0))
+        }
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: databaseURL.path), linkTarget)
+        XCTAssertEqual(try Data(contentsOf: retained), original)
+        XCTAssertEqual(try Data(contentsOf: moved), original)
+        try FileManager.default.removeItem(at: databaseURL)
+        try FileManager.default.moveItem(at: moved, to: databaseURL)
+        XCTAssertNoThrow(try HistoryCorruptionEvidence.verifyLiveOriginalForPromotion(at: databaseURL,
+            evidenceDirectory: quarantine, evidenceNames: names))
+    }
+
     /// Exercise the real recovery's interruption after the promoting marker
     /// was sealed, not a manually fabricated current-policy receipt.
     private func makeSealInterruptedBeforeRename() throws -> URL {
@@ -445,6 +478,9 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
         }
         try damageIndexPage()
         let original = try Data(contentsOf: databaseURL)
+        // Apple URL metadata may be cached until a later run-loop turn. The
+        // live guard must inspect the actual on-disk replacement.
+        XCTAssertEqual(try databaseURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile, true)
         let moved = directory.appendingPathComponent("retained-test-original.sqlite")
         // Fault injection on the synthetic fixture only: an empty directory
         // at the destination forces the current-original guard to hold once
@@ -454,7 +490,7 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
                 try FileManager.default.moveItem(at: self.databaseURL, to: moved)
                 try FileManager.default.createDirectory(at: self.databaseURL, withIntermediateDirectories: false)
             })) {
-                XCTAssertTrue($0 is HistoryCorruptionRecovery.AuthorityBlocked)
+                XCTAssertTrue($0 is HistoryCorruptionRecovery.AuthorityBlocked, "Unexpected recovery error: \(type(of: $0)): \($0.localizedDescription)")
             }
         try FileManager.default.removeItem(at: databaseURL)
         try FileManager.default.moveItem(at: moved, to: databaseURL)

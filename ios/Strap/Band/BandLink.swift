@@ -711,6 +711,7 @@ final class BandLink: NSObject, ObservableObject {
             case .failure(let error):
                 self.completeRevisionHandoff(revisionHandoff, succeeded: false)
                 self.hasUnsavedArchiveRecords = true
+                self.syncBlockedRecoveryAudit(error)
                 self.historySyncError = "Live sensor revision persistence failed; buffered frames retained: " + error.localizedDescription
             }
             completion?()
@@ -2489,6 +2490,7 @@ final class BandLink: NSObject, ObservableObject {
                 case .failure(let error):
                     self.completeRevisionHandoff(revisionHandoff, succeeded: false)
                     self.hasUnsavedArchiveRecords = true
+                    self.syncBlockedRecoveryAudit(error)
                     self.historySyncError = "History save failed; raw records retained: " + error.localizedDescription
                     if retriesRemaining > 0 {
                         retry(self, delayed: true)
@@ -2525,7 +2527,8 @@ final class BandLink: NSObject, ObservableObject {
                 switch report.hydration {
                 case .success(let samples):
                     merged = (samples, report.progress)
-                case .failure:
+                case .failure(let error):
+                    self.syncBlockedRecoveryAudit(error)
                     // The writer delivered a successful durable commit receipt.
                     // Retire only its handoff, retain the original analysis
                     // window, and retry hydration under the same slot reservation.
@@ -2614,6 +2617,7 @@ final class BandLink: NSObject, ObservableObject {
                 self.completeRevisionHandoff(revisionHandoff, succeeded: false)
                 self.historyNeedsHydration = true
                 self.hasUnsavedArchiveRecords = true
+                self.syncBlockedRecoveryAudit(error)
                 self.lastMessage = "History archive save failed: \(error.localizedDescription)"
                 self.historySyncError = "History save failed: \(error.localizedDescription). Saved raw data will be retried."
                 if retriesRemaining > 0 {
@@ -6763,6 +6767,7 @@ final class BandLink: NSObject, ObservableObject {
                 if let recentCache { self?.preferencesWriter.write(recentCache, forKey: Keys.liveRRArchive) }
             case .failure(let error):
                 if recentCache != nil { self?.hasDirtyLiveRRUserDefaults = true }
+                self?.syncBlockedRecoveryAudit(error)
                 self?.historySyncError = "Live R-R save failed; pending records retained for retry: " + error.localizedDescription
                 // Retry even after migration, with no new packet or UI tail.
                 self?.scheduleLiveRRStorageRetry()
@@ -9948,6 +9953,7 @@ final class BandLink: NSObject, ObservableObject {
             self.hasUnsavedArchiveRecords = true
             self.recordHistoryOffloadIncident(.persistence)
             self.transferIntegrityTracker.markTokenPersistenceOrAckFailed(token, reason: error.localizedDescription)
+            self.syncBlockedRecoveryAudit(error)
             self.historySyncError = "History database save failed: \(error.localizedDescription). Band history is preserved for retry."
             self.finishCompletedDrainIfReady()
         }
@@ -11592,8 +11598,16 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
-    func syncRecoveryAuditState() {
-        guard let audit = archiveWriter.lastRecoveryAudit else { return }
+    private func syncBlockedRecoveryAudit(_ error: Error) {
+        // The existing operation has already failed. Publish only the latest
+        // matching incomplete audit; this cannot acknowledge or settle data.
+        guard error is HistoryCorruptionRecovery.AuthorityBlocked else { return }
+        syncRecoveryAuditState(blockedOnly: true)
+    }
+
+    func syncRecoveryAuditState(blockedOnly: Bool = false) {
+        guard let audit = archiveWriter.lastRecoveryAudit,
+              !blockedOnly || audit.outcome == .authorityBlocked else { return }
         if lastRecoveryAudit != audit {
             lastRecoveryAudit = audit
         }

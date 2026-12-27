@@ -821,6 +821,9 @@ final class HistoryDatabase {
     enum SafeRecoveryOutcome: Equatable {
         case healthy
         case transientLockPreserved
+        /// Failure-only audit classification. Recovery must still throw its
+        /// typed authority error; this is never a promoted database or rows.
+        case authorityBlocked
         case recovered(quarantinedURL: URL, restoredRows: Int)
     }
 
