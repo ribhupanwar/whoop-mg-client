@@ -342,43 +342,47 @@ struct GPSRunView: View {
     private var prestartView: some View {
         GeometryReader { geometry in
             let diameter = min(geometry.size.width * 0.52, 238)
-            ZStack {
-                Map(position: $mapPosition) { UserAnnotation() }
-                    .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
-                    .environment(\.colorScheme, .light)
-                    .ignoresSafeArea()
-                    .accessibilityIdentifier("running.prestartMap")
+            VStack(spacing: 0) {
+                prestartHeader
+                if showPicker {
+                    // The picker has its own passive map background. Do not
+                    // leave an interactive full-screen map under its controls.
+                    prestartActivityPicker
+                } else {
+                    ZStack {
+                        // Keep the UIKit-backed map inside the actual middle
+                        // region. Drawing a header over a full-screen map does
+                        // not establish disjoint touch regions for its buttons.
+                        Map(position: $mapPosition) { UserAnnotation() }
+                            .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+                            .environment(\.colorScheme, .light)
+                            .clipped()
+                            .contentShape(Rectangle())
+                            .accessibilityIdentifier("running.prestartMap")
 
-                VStack(spacing: 0) {
-                    prestartHeader
-                    if showPicker {
-                        prestartActivityPicker
-                    } else {
-                        ZStack {
-                            prestartHeartRate(diameter: diameter)
-                            HStack(spacing: 8) {
-                                Spacer()
-                                recenterButton("running.recenterPrestartMap", position: $mapPosition)
-                                Toggle("Track Route", isOn: Binding(
-                                    get: { trackingRoute },
-                                    set: { trackRoute = $0 }
-                                ))
-                                .font(.system(size: 13, weight: .semibold))
-                                .toggleStyle(TransparentPrestartToggleStyle())
-                                .fixedSize()
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 10)
-                                .background(.white, in: Capsule())
-                                .disabled(!canRecordGPS)
-                                .accessibilityIdentifier("running.trackRouteToggle")
-                            }
-                            .frame(maxHeight: .infinity, alignment: .topTrailing)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 16)
+                        prestartHeartRate(diameter: diameter)
+                        HStack(spacing: 8) {
+                            Spacer()
+                            recenterButton("running.recenterPrestartMap", position: $mapPosition)
+                            Toggle("Track Route", isOn: Binding(
+                                get: { trackingRoute },
+                                set: { trackRoute = $0 }
+                            ))
+                            .font(.system(size: 13, weight: .semibold))
+                            .toggleStyle(TransparentPrestartToggleStyle())
+                            .fixedSize()
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .background(.white, in: Capsule())
+                            .disabled(!canRecordGPS)
+                            .accessibilityIdentifier("running.trackRouteToggle")
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        prestartActions
+                        .frame(maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    prestartActions
                 }
             }
         }

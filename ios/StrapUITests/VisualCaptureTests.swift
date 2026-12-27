@@ -471,8 +471,32 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(history.frame.width, 44)
         XCTAssertGreaterThanOrEqual(history.frame.height, 44)
         XCTAssertEqual(app.buttons.matching(identifier: "running.history").count, 1)
+        let map = element("running.prestartMap", in: app)
+        let picker = app.buttons["running.activityPicker"]
+        let close = app.buttons["running.closePicker"]
+        let strainTarget = app.buttons["running.strainTarget"]
+        XCTAssertTrue(map.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.frame.contains(map.frame))
+        XCTAssertFalse(map.frame.isEmpty, "Prestart must retain an interactive map region")
+        for control in [history, picker, close, strainTarget, start] {
+            XCTAssertTrue(control.exists)
+            XCTAssertFalse(control.frame.isEmpty)
+            let overlap = map.frame.intersection(control.frame)
+            XCTAssertTrue(overlap.isNull || overlap.isEmpty,
+                          "Interactive Map must not overlap the \(control.identifier) touch region")
+        }
+        XCTAssertTrue(app.frame.contains(start.frame))
+        assertHittable(start, "Start activity must be reachable before a workout begins")
+        for identifier in ["tab.home", "tab.health", "tab.humans", "tab.more", "nav.aiCoach"] {
+            let navigationButton = app.buttons[identifier]
+            if navigationButton.exists && navigationButton.isHittable {
+                let overlap = start.frame.intersection(navigationButton.frame)
+                XCTAssertTrue(overlap.isNull || overlap.isEmpty,
+                              "Start activity must not be covered by \(identifier)")
+            }
+        }
         try capture("activity-prestart", in: app, anchors: ["start": start,
-                    "picker": app.buttons["running.activityPicker"], "history": history])
+                    "picker": picker, "history": history])
         // Do not start a sensor/GPS workout merely to manufacture a live screen.
         history.tap()
         let saved = element("running.savedActivities", in: app)
@@ -482,10 +506,11 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
         assertHittable(start, "History dismissal must return to prestart")
 
-        let picker = app.buttons["running.activityPicker"]
         picker.tap()
         let search = app.textFields["running.activityPicker.search"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(map.waitForNonExistence(timeout: 5),
+                      "The activity picker must not retain a competing interactive map")
         XCTAssertTrue(search.isHittable)
         XCTAssertEqual(app.textFields.matching(identifier: "running.activityPicker.search").count, 1)
         XCTAssertTrue(history.isHittable, "Saved activities must remain reachable while choosing an activity")
@@ -496,7 +521,8 @@ final class VisualCaptureTests: XCTestCase {
         assertHittable(search, "Returning from history must preserve the activity picker")
         app.buttons["running.closePicker"].tap()
         assertHittable(start, "Closing the picker must return to prestart")
-        let close = app.buttons["running.closePicker"]
+        XCTAssertTrue(map.waitForExistence(timeout: 5),
+                      "Closing the picker restores the interactive map")
         XCTAssertEqual(close.label, "Close activity")
         close.tap()
         XCTAssertTrue(start.waitForNonExistence(timeout: 5))
