@@ -564,8 +564,8 @@ extension CacheAndPerformanceRegressionTests {
         // End-to-end cache invalidation across reopen when only auxiliary byte 56 or 97 changes.
         _ = cache.night(samples: presentSamples, period: period, correctedTimes: nil, timezoneIdentifier: "UTC")
         let reopened = try HistoryAnalysisCache(url: dbURL, maxMemoryEntries: 8)
-        XCTAssertTrue(reopened.night(samples: presentSamples, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").reused)
-        XCTAssertFalse(reopened.night(samples: mutated56, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").reused)
-        XCTAssertFalse(reopened.night(samples: mutated97, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").reused)
+        XCTAssertTrue(reopened.night(samples: presentSamples, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").1)
+        XCTAssertFalse(reopened.night(samples: mutated56, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").1)
+        XCTAssertFalse(reopened.night(samples: mutated97, period: period, correctedTimes: nil, timezoneIdentifier: "UTC").1)
     }
 }
