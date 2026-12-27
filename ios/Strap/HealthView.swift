@@ -39,6 +39,7 @@ struct HealthView: View {
                         .padding(.bottom, 10)
                         .accessibilityIdentifier("health.metrics.updating")
                 }
+                if !demo { healthComparisonSummary }
                 fiveMetricGrid
                 shareSummary
                 NavigationLink {
@@ -81,22 +82,43 @@ struct HealthView: View {
         }
     }
 
+    private var healthComparisonSummary: some View {
+        let summary = HealthMonitorPresentationSummary(monitor)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(summary.comparedText)
+                .font(StrapTypography.body(13, weight: .semibold))
+                .foregroundStyle(Color.appFG)
+            if let comparison = summary.comparisonText {
+                Text(comparison).font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appFG)
+            }
+            if let availability = summary.availabilityText {
+                Text(availability).font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(summary.accessibilityText)
+        .accessibilityIdentifier("health.metrics.comparisonSummary")
+        .padding(.bottom, 12)
+    }
+
     private var fiveMetricGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible())], spacing: 12) {
-            healthMetric("RESPIRATORY RATE", symbol: StrapIcon.Metric.respiration, value: demo ? "18.4" : monitor[.respiration].monitorValueText ?? "—",
+            healthMetric("RESPIRATORY RATE", symbol: StrapIcon.Metric.respiration, value: demo ? "18.4" : HealthMonitorReadingPresentation(monitor[.respiration]).valueText ?? "—",
                          unit: "rpm", reading: monitor[.respiration])
             // Use the same large metric typography for the qualified band estimate,
             // without making it a measured percentage or a verified range reading.
             let oxygen = monitor[.oxygen]
-            let oxygenEstimate = demo ? nil : oxygen.roundedOxygenCandidateDisplayText
+            let oxygenEstimate = demo ? nil : HealthMonitorReadingPresentation(oxygen).valueText
             healthMetric("BLOOD OXYGEN (SpO₂)", symbol: StrapIcon.Metric.bloodOxygen,
                          value: oxygenEstimate ?? "—",
                          unit: "", reading: oxygen,
-                         status: oxygenEstimate.map { _ in "Band estimate · unverified" },
                          valueIdentifier: oxygenEstimate == nil ? nil : "health.oxygen.estimatedValue")
-            healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : monitor[.rhr].monitorValueText ?? "—",
+            healthMetric("RHR", symbol: StrapIcon.Metric.restingHeartRate, value: demo ? "62" : HealthMonitorReadingPresentation(monitor[.rhr]).valueText ?? "—",
                          unit: "bpm", reading: monitor[.rhr])
-            healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : monitor[.hrv].monitorValueText ?? "—",
+            healthMetric("HRV", symbol: StrapIcon.Metric.hrv, value: demo ? "58" : HealthMonitorReadingPresentation(monitor[.hrv]).valueText ?? "—",
                          unit: "ms", reading: monitor[.hrv])
             skinTemperatureCard
         }
@@ -107,11 +129,11 @@ struct HealthView: View {
     // nights exist. Until then, explicitly distinguish the nightly estimate.
     private var skinTemperatureCard: some View {
         let reading = monitor[.temperature]
+        let value = HealthMonitorReadingPresentation(reading).valueText ?? "—"
         let hasDelta = reading.temperatureDeltaDisplayText != nil
-        let hasNightlyEstimate = !hasDelta && temperatureValue(reading) != "—"
+        let hasNightlyEstimate = !hasDelta && value != "—"
         return healthMetric(hasNightlyEstimate ? "SKIN TEMP\n(NIGHTLY ESTIMATE)" : "SKIN TEMP\n(FROM BASELINE)",
-                            symbol: "thermometer", value: temperatureValue(reading), unit: "°C", reading: reading,
-                            status: hasNightlyEstimate ? "Baseline \(reading.baselineDays)/7" : nil,
+                            symbol: "thermometer", value: value, unit: "°C", reading: reading,
                             valueIdentifier: "health.skinTemperature.delta")
     }
 
@@ -196,9 +218,10 @@ struct HealthView: View {
     }
 
     private func healthMetric(_ title: String, symbol: String, value: String,
-                              unit: String, reading: HealthReading, status: String? = nil,
+                              unit: String, reading: HealthReading,
                               valueIdentifier: String? = nil) -> some View {
-        Button {
+        let presentation = HealthMonitorReadingPresentation(reading)
+        return Button {
             selectedMetric = HealthMetricSelection(vital: reading.vital)
         } label: {
             VStack(alignment: .leading, spacing: 7) {
@@ -231,8 +254,22 @@ struct HealthView: View {
                     }
                 }
                 .frame(minHeight: 36, alignment: .bottomLeading)
-                metricStatus(reading, override: status)
+                metricStatus(reading)
                     .frame(minHeight: 20, alignment: .leading)
+                if !demo, let range = presentation.rangeText {
+                    Text(range)
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appFG)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).range")
+                }
+                if !demo, let baseline = presentation.baselineText {
+                    Text(baseline)
+                        .font(StrapTypography.body(10))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).baseline")
+                }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 13)
@@ -255,18 +292,24 @@ struct HealthView: View {
         .accessibilityHint("Show \(metricName(reading.vital)) details")
     }
 
-    private func metricStatus(_ reading: HealthReading, override: String? = nil) -> some View {
-        let positive = reading.verifiedWithinRange || reading.monitorShowsPositiveDirection
-            || reading.monitorTemperatureWithinRange
-        let tint = demo ? Color.appMuted : (positive ? Color.healthMonitorGood :
-            ((reading.monitorShowsWarning || reading.monitorTemperatureOutsideRange) ? Color.appWarn : Color.appMuted))
+    private func metricStatus(_ reading: HealthReading) -> some View {
+        let presentation = HealthMonitorReadingPresentation(reading)
+        let updating = monitor.freshness == .recalculating
+        let tone = demo || updating ? HealthMonitorPresentationTone.neutral : presentation.category.tone
+        let tint: Color
+        switch tone {
+        case .positive: tint = .healthMonitorGood
+        case .caution: tint = .appWarn
+        case .neutral: tint = .appMuted
+        }
         return HStack(spacing: 5) {
-            if !demo && positive {
-                Image(systemName: "checkmark")
-            } else {
+            if demo {
                 Circle().fill(tint).frame(width: 7, height: 7)
+            } else {
+                Image(systemName: updating ? "clock" : presentation.category.symbol)
+                    .accessibilityHidden(true)
             }
-            Text(demo ? "SAMPLE" : override ?? reading.monitorStatusText)
+            Text(demo ? "SAMPLE" : presentation.status)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("health.metric.\(reading.vital.rawValue).status")
         }
@@ -296,11 +339,18 @@ struct HealthView: View {
                     Text(metricName(vital))
                         .font(StrapTypography.body(20, weight: .bold))
                     metricStatus(reading)
-                    Text(demo ? "Design preview only. Sample cards are not your measurements." : reading.referenceText)
+                    let presentation = HealthMonitorReadingPresentation(reading)
+                    Text(demo ? "Design preview only. Sample cards are not your measurements." :
+                            presentation.rangeText ?? reading.referenceText)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("health.metric.\(vital.rawValue).detail")
-                    if !demo, vital == .temperature, reading.value == nil {
-                        Text("Personal baseline: \(reading.baselineDays)/7 prior nights")
+                    if !demo, let baseline = presentation.baselineText {
+                        Text(baseline)
+                        Text("The range uses up to 30 qualifying prior nights; at least seven are needed. Comparisons use full recorded precision.")
+                    }
+                    if !demo, reading.value == nil, let reason = reading.unavailableReason,
+                       presentation.rangeText != nil {
+                        Text(reason)
                     }
                     switch vital {
                     case .respiration:
@@ -343,7 +393,7 @@ struct HealthView: View {
             Panel {
                 VStack(alignment: .leading, spacing: 12) {
                     SectionTitle("Personal ranges")
-                    Text("Personal ranges need seven qualifying prior nights. Green checks indicate a personal in-range reading or a favourable HRV/RHR direction, not clinical normality.")
+                    Text("Personal ranges use up to 30 distinct qualifying prior nights, with at least seven needed. Green indicates a qualified in-range reading or a favorable HRV/RHR direction. Favorable departures are still outside the personal range. Estimates are separate, not verified readings. Personal ranges are not clinical limits; green does not imply clinical normality.")
                     Text("Respiratory rate is an RSA estimate; SpO₂ and skin temperature are unverified sensor estimates.")
                     Text("Tap a metric card for its range, availability and signal details.")
                 }

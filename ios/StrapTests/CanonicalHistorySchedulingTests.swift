@@ -109,6 +109,80 @@ final class CanonicalHistorySchedulingTests: XCTestCase {
             currentIdentity: identity(), clean: true, canonicalWorkPending: true))
     }
 
+    func testOrdinaryLockUnlockCooldownIsFixedAndNeverConsumesIntent() {
+        let activation = Date(timeIntervalSince1970: 1_790_000_000)
+        for (saved, running) in [(true, false), (false, true), (true, true)] {
+            var intent = ForegroundHistoryIntent()
+            XCTAssertTrue(intent.activate(at: activation))
+            let bound = 100 + HistorySyncPolicy.foregroundSeconds
+            for elapsed in [3.0, 25.0, 89.0] {
+                intent.sceneBecameInactive()
+                XCTAssertTrue(intent.activate(at: activation.addingTimeInterval(elapsed)))
+                XCTAssertEqual(intent.pendingAt, activation)
+                XCTAssertEqual(intent.ordinaryDeferralDeadline(nowUptime: 100 + elapsed,
+                    receipt: receipt(), currentIdentity: identity(), clean: true,
+                    savedCurrent: saved, canonicalWorkCurrent: running), bound)
+            }
+            XCTAssertNil(intent.ordinaryDeferralDeadline(nowUptime: bound,
+                receipt: receipt(), currentIdentity: identity(), clean: true,
+                savedCurrent: saved, canonicalWorkCurrent: running))
+            XCTAssertEqual(intent.beginDrain(), activation)
+            XCTAssertNil(intent.beginDrain(), "Only an actual drain consumes the queued request")
+        }
+    }
+
+    func testOrdinaryCooldownRejectsDirtyUnknownOrWorkerlessPendingAndKeepsBackgroundDeadline() {
+        let activation = Date(timeIntervalSince1970: 1_790_000_000)
+        var intent = ForegroundHistoryIntent()
+        XCTAssertTrue(intent.activate(at: activation))
+        func deadline(clean: Bool = true, saved: Bool = true, running: Bool = false,
+                      scope: ForegroundHistoryIntent.ReceiptIdentity? = nil,
+                      at: TimeInterval = 125) -> TimeInterval? {
+            intent.ordinaryDeferralDeadline(nowUptime: at, receipt: receipt(),
+                currentIdentity: scope ?? identity(), clean: clean,
+                savedCurrent: saved, canonicalWorkCurrent: running)
+        }
+        XCTAssertNil(deadline(clean: false))
+        XCTAssertNil(deadline(saved: false, running: false))
+        XCTAssertNil(deadline(scope: identity(peer: UUID())))
+        XCTAssertNil(deadline(scope: identity(connection: 6)))
+        XCTAssertNil(deadline(scope: identity(generation: 9)))
+        XCTAssertNil(deadline(scope: identity(clock: 3)))
+        for invalid in [99.0, .nan, .infinity, -.infinity, 190.0] { XCTAssertNil(deadline(at: invalid)) }
+        XCTAssertNil(intent.ordinaryDeferralDeadline(nowUptime: 125, receipt: nil,
+            currentIdentity: identity(), clean: true, savedCurrent: true, canonicalWorkCurrent: false))
+        XCTAssertNil(intent.ordinaryDeferralDeadline(nowUptime: 125, receipt: receipt(),
+            currentIdentity: nil, clean: true, savedCurrent: true, canonicalWorkCurrent: false))
+        intent.deactivate()
+        XCTAssertNil(deadline())
+        XCTAssertTrue(intent.activate(at: activation.addingTimeInterval(25)))
+        XCTAssertEqual(deadline(), 100 + HistorySyncPolicy.foregroundSeconds)
+        XCTAssertEqual(intent.beginDrain(), activation.addingTimeInterval(25))
+        XCTAssertNil(deadline())
+    }
+
+    func testOrdinaryCanonicalScopeIsBoundToTheExactInputAndCompletion() {
+        typealias Scope = ForegroundHistoryIntent.CanonicalInputScope
+        let completed = Date(timeIntervalSince1970: 1_790_000_000)
+        func scope(receiptValue: ForegroundHistoryIntent.CleanReceipt? = nil,
+                   completedAt: Date? = nil, request: Int = 4, retained: Int = 8,
+                   first: Int = 100, last: Int = 109, sleep: Int = 2,
+                   correction: Int = 3, wake: Int = 5) -> Scope {
+            .init(receipt: receiptValue ?? receipt(), completedAt: completedAt ?? completed,
+                  request: request, retainedRevision: retained, retainedFirstUnix: first,
+                  retainedLastUnix: last, sleepGeneration: sleep,
+                  correctionRevision: correction, wakeRevision: wake)
+        }
+        let original = scope()
+        XCTAssertEqual(original, scope())
+        for changed in [scope(receiptValue: receipt(at: 101)),
+                        scope(completedAt: completed.addingTimeInterval(1)),
+                        scope(request: 5), scope(retained: 9), scope(first: 99), scope(last: 110),
+                        scope(sleep: 3), scope(correction: 4), scope(wake: 6)] {
+            XCTAssertNotEqual(original, changed)
+        }
+    }
+
     func testActualArchiveRoutingNeverBlocksDurabilityForWorkerOwnership() {
         for foreground in [false, true] {
             for drain in [false, true] {

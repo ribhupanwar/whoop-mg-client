@@ -1088,6 +1088,86 @@ final class HistoryDatabase {
         return rows.count == 1 && rows.first?.unix == frontier ? frontier : nil
     }
 
+    /// One row of immutable prior positive checkpoint evidence, scoped only to
+    /// an adjacent warm authenticated drain. This is not an ACK receipt.
+    struct PriorEmptyDrainFrontier: Equatable, Sendable {
+        let deviceID: String
+        let checkpointSequence: UInt64
+        let frontierUnix: Int
+        let payloadDigest: Data
+    }
+
+    struct EmptyDrainFrontierRecheck: Equatable, Sendable {
+        let prior: PriorEmptyDrainFrontier
+        let emptyCheckpointSequence: UInt64
+        let acknowledgedToken: String
+    }
+
+    /// Read the old positive checkpoint and its exact SQLite row under one
+    /// statement snapshot, before the next empty transfer overwrites the
+    /// transport counters. All original positive-frontier conditions remain.
+    func priorEmptyDrainFrontier(for deviceID: String, checkpointSequence: UInt64) throws -> PriorEmptyDrainFrontier? {
+        guard !deviceID.isEmpty, checkpointSequence > 0, checkpointSequence <= UInt64(Int64.max) else { return nil }
+        let statement = try prepare("""
+            SELECT c.contiguous_durable_unix, s.payload
+            FROM history_sync_checkpoint AS c
+            JOIN history_sample AS s ON s.unix = c.contiguous_durable_unix
+            WHERE c.id = 1 AND c.device_identifier = ? AND c.checkpoint_sequence = ?
+              AND c.durable_records > 0 AND c.received_records >= c.durable_records
+              AND c.missing_packets = 0 AND c.sequence_gaps = 0
+              AND c.corrupt_frames = 0 AND c.unknown_records = 0 AND c.incomplete_reason IS NULL
+              AND c.contiguous_durable_unix > 0 AND c.newest_unix = c.contiguous_durable_unix
+              AND c.oldest_unix <= c.contiguous_durable_unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, deviceID, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 2, Int64(checkpointSequence)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let frontierUnix = Int(sqlite3_column_int64(statement, 0))
+        let payload = try blob(statement, column: 1)
+        let sample = try decoder.decode(V18Sample.self, from: payload)
+        guard sample.header.version == 18, sample.unix == frontierUnix else { return nil }
+        return .init(deviceID: deviceID, checkpointSequence: checkpointSequence, frontierUnix: frontierUnix,
+                     payloadDigest: Data(SHA256.hash(data: payload)))
+    }
+
+    /// A validated current empty checkpoint must still be the exact one
+    /// acknowledged by the active transfer; even a same-second row replacement
+    /// invalidates the earlier proof. No transport checkpoint is rewritten here.
+    func reverifiedEmptyDrainFrontier(_ recheck: EmptyDrainFrontierRecheck) throws -> Int? {
+        let prior = recheck.prior
+        guard !prior.deviceID.isEmpty, prior.frontierUnix > 0, prior.payloadDigest.count == 32,
+              prior.checkpointSequence > 0,
+              recheck.emptyCheckpointSequence > prior.checkpointSequence,
+              recheck.emptyCheckpointSequence <= UInt64(Int64.max),
+              !recheck.acknowledgedToken.isEmpty else { return nil }
+        let statement = try prepare("""
+            SELECT s.payload
+            FROM history_sync_checkpoint AS c
+            JOIN history_sample AS s ON s.unix = c.contiguous_durable_unix
+            WHERE c.id = 1 AND c.device_identifier = ? AND c.checkpoint_sequence = ?
+              AND c.last_token = ? AND c.received_records = 0 AND c.durable_records = 0
+              AND c.missing_packets = 0 AND c.sequence_gaps = 0
+              AND c.corrupt_frames = 0 AND c.unknown_records = 0 AND c.incomplete_reason IS NULL
+              AND c.contiguous_durable_unix = ? AND c.newest_unix = c.contiguous_durable_unix
+              AND c.oldest_unix <= c.contiguous_durable_unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, prior.deviceID, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 2, Int64(recheck.emptyCheckpointSequence)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 3, recheck.acknowledgedToken, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 4, Int64(prior.frontierUnix)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let payload = try blob(statement, column: 0)
+        guard Data(SHA256.hash(data: payload)) == prior.payloadDigest else { return nil }
+        let sample = try decoder.decode(V18Sample.self, from: payload)
+        return sample.header.version == 18 && sample.unix == prior.frontierUnix ? prior.frontierUnix : nil
+    }
+
     func samples(from start: Int, through end: Int) throws -> [V18Sample] {
         let statement = try historyStatement(.range)
         defer { reset(statement) }

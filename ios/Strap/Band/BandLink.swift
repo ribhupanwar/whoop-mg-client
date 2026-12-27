@@ -1475,9 +1475,24 @@ final class BandLink: NSObject, ObservableObject {
     // single handoff. Keep its retry budget until actual worker release.
     private var canonicalRetryAfterWorkerExit: (request: Int, action: () -> Void)?
     private var cleanForegroundReceipt: ForegroundHistoryIntent.CleanReceipt?
+    // Separate volatile positive-frontier proof; never restore it across a
+    // process, pairing, link or intervening history generation.
+    private var priorPositiveHistoryCompletion: WarmEmptyDrainScope.PositiveCompletion?
+    private var warmEmptyDrainScope: WarmEmptyDrainScope?
+    private var warmPriorEmptyDrainFrontier: HistoricalArchiveWriter.WarmPriorEmptyDrainFrontier?
+    private var warmEmptyDrainRecheck: HistoricalArchiveWriter.WarmEmptyDrainRecheck?
+    private var acknowledgedNewZeroCheckpoint = false
+    private var emptyRangeObservationFence = EmptyRangeObservationFence()
+    private var historyZeroRangeReceipt: EmptyRangeObservationFence.Receipt?
     // Distinct from memory ownership: a low-priority foreground replay may
     // allow the already-accepted current canonical snapshot to persist first.
     private var canonicalSnapshotRequest: Int?
+    // Volatile input proof for the ordinary foreground hold; not a worker
+    // lease or a persisted completion receipt.
+    private var ordinaryForegroundCanonicalScope: ForegroundHistoryIntent.CanonicalInputScope?
+    // Only an actual ordinary hold can release a positive status backlog
+    // ahead of the independent status-poll cooldown.
+    private var ordinaryForegroundHoldArmed = false
     @Published private var sleepEvidenceWaitReceipt: HistorySyncPresentation.SleepEvidenceWaitReceipt?
     private var recoveryCancellation: HistoryAnalysisCancellation?
     private var foregroundHistoryIntent = ForegroundHistoryIntent()
@@ -2325,6 +2340,7 @@ final class BandLink: NSObject, ObservableObject {
     private func mergeHistoricalArchive(
         _ incoming: [V18Sample], retriesRemaining: Int = 2, historyGeneration: Int? = nil,
         persistOnly: Bool = false, emptyDrainDeviceID: String? = nil,
+        emptyDrainRecheck: HistoricalArchiveWriter.WarmEmptyDrainRecheck? = nil,
         completion: @escaping (HistoryArchiveMergeOutcome) -> Void
     ) {
         pendingArchiveWrites += 1
@@ -2351,7 +2367,8 @@ final class BandLink: NSObject, ObservableObject {
                 owner.pendingArchiveWrites -= 1
                 owner.mergeHistoricalArchive([], retriesRemaining: retriesRemaining - 1,
                     historyGeneration: historyGeneration, persistOnly: persistOnly,
-                    emptyDrainDeviceID: emptyDrainDeviceID, completion: completion)
+                    emptyDrainDeviceID: emptyDrainDeviceID, emptyDrainRecheck: emptyDrainRecheck,
+                    completion: completion)
             }
             if delayed {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: enqueue)
@@ -2409,7 +2426,7 @@ final class BandLink: NSObject, ObservableObject {
             archiveWriter.persistRecordsReportingProgress(
                 incoming,
                 revisionBatches: revisionHandoff.batches,
-                emptyDrainDeviceID: emptyDrainDeviceID
+                emptyDrainDeviceID: emptyDrainDeviceID, emptyDrainRecheck: emptyDrainRecheck
             ) { [weak self] result in
                 guard let self else {
                     completion(.failed)
@@ -3420,6 +3437,7 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func cancelForegroundHistoryMaintenance() {
+        ordinaryForegroundHoldArmed = false
         foregroundMaintenanceGeneration &+= 1
         foregroundMaintenanceWork?.cancel()
         foregroundMaintenanceWork = nil
@@ -3442,14 +3460,10 @@ final class BandLink: NSObject, ObservableObject {
                      historyGeneration: historySyncGeneration, clockRevision: scope.clockRevision)
     }
 
-    private func foregroundDeferralDeadline(nowUptime: TimeInterval) -> TimeInterval? {
-        let currentWorker = canonicalWorkerLease.owner == metricsRequest && analysisCancellation?.isCancelled == false
-        let currentSnapshotPending = canonicalSnapshotRequest == metricsRequest
-        // Only an already-clean recent authenticated transfer can wait.
-        // Positive backlog (even conservatively retained), required persistence,
-        // repair and explicit sync all retain their normal priority.
-        let clean = upgradeReconciliationPending && upgradeWithholdsStaleScores
-            && !hasIncompleteHistory && !hasUnsavedArchiveRecords
+    // The shared transfer cleanliness gate is the existing upgrade hold's
+    // predicate. Ordinary work must satisfy additional steady-state proofs.
+    private var foregroundReceiptIsClean: Bool {
+        !hasIncompleteHistory && !hasUnsavedArchiveRecords
             && !historyPersistenceStalled && !revisionPersistenceFailed && pendingRevisionEntries.isEmpty
             && !historyRecoveryPending && !historyRecoveryRunning && !historyNeedsHydration
             && !isSavingHistory && drainStartedAt == nil && urgentFollowUpReason == nil
@@ -3458,10 +3472,66 @@ final class BandLink: NSObject, ObservableObject {
             && !historySequenceRetryParked && !clockPreflightPendingHistoryStart
             && clockPreflightCompletedGeneration == connectionGeneration
             && memoryPressureRelief == nil && !morningPassRunning && !morningPassPending
+    }
+
+    private func foregroundDeferralDeadline(nowUptime: TimeInterval) -> TimeInterval? {
+        let currentWorker = canonicalWorkerLease.owner == metricsRequest && analysisCancellation?.isCancelled == false
+        let currentSnapshotPending = canonicalSnapshotRequest == metricsRequest
+        // Preserve the original upgrade-only hold and its priority.
+        let clean = upgradeReconciliationPending && upgradeWithholdsStaleScores
+            && foregroundReceiptIsClean
         return foregroundHistoryIntent.deferralDeadline(
             nowUptime: nowUptime, receipt: cleanForegroundReceipt,
             currentIdentity: currentForegroundReceiptIdentity, clean: clean,
             canonicalWorkPending: currentWorker || currentSnapshotPending)
+    }
+
+    private var currentOrdinaryForegroundCanonicalScope: ForegroundHistoryIntent.CanonicalInputScope? {
+        guard let receipt = cleanForegroundReceipt,
+              receipt.identity == currentForegroundReceiptIdentity,
+              let completedAt = lastHistorySyncAt,
+              HistoryArchiveMergePolicy.publicationElapsedMilliseconds(since: completedAt) != nil,
+              let first = retainedHistoricalSamples.first?.unix,
+              let last = retainedHistoricalSamples.last?.unix, last >= first else { return nil }
+        return .init(receipt: receipt, completedAt: completedAt, request: metricsRequest,
+                     retainedRevision: retainedHistoryRevision, retainedFirstUnix: first, retainedLastUnix: last,
+                     sleepGeneration: sleepPublicationGeneration,
+                     correctionRevision: sleepCorrectionRevision, wakeRevision: manualWakeRevision)
+    }
+
+    private func ordinaryForegroundDeferralDeadline(nowUptime: TimeInterval) -> TimeInterval? {
+        // Never suppress first steady hydration after upgrade settlement,
+        // workerless dirty work, an unverified snapshot or a real replay need.
+        guard !upgradeReconciliationPending, !upgradeWithholdsStaleScores,
+              foregroundReceiptIsClean, !isHistoricalUpgradeReconciling,
+              !metricsRefreshPending, !stressHydrationPending,
+              !canonicalProjectionProbeInFlight, pendingCanonicalProjectionOwner == nil,
+              canonicalRetryAfterWorkerExit == nil, !canonicalDeferredForMorning, morningRecoveryWork == nil,
+              !revisionHydrationPending, !revisionHydrationInFlight, !liveRRRetryPending,
+              historySyncError == nil, !ingestQuarantined,
+              pendingArchiveWrites == 0, pendingHistoryFlushes == 0, !historyCompletionFlushPending,
+              summary?.latestSleepPublicationPending == false,
+              let currentScope = currentOrdinaryForegroundCanonicalScope,
+              let completedAt = lastHistorySyncAt else { return nil }
+        let canonicalInputCurrent = upgradeCanonicalPublicationCurrent
+            && summary?.firstUnix == currentScope.retainedFirstUnix
+            && summary?.lastUnix == currentScope.retainedLastUnix
+        let savedCurrent = !canonicalWorkerLease.isActive && !isAnalyzingHistory
+            && canonicalSnapshotRequest == nil && canonicalInputCurrent
+            && canonicalSleepGeneration > 0 && acceptedMetricRevision == canonicalSleepGeneration
+            && lastPublishedHistorySyncAt == completedAt
+        // The current request's exact input proof (including the transfer's
+        // monotonic receipt) must still match. Before saving, the accepted
+        // canonical stamp must also cover the current retained input window.
+        let currentWorker = isAnalyzingHistory && canonicalWorkerLease.owner == metricsRequest
+            && analysisCancellation?.isCancelled == false
+        let currentSnapshot = canonicalSnapshotRequest == metricsRequest && canonicalInputCurrent
+        let canonicalWorkCurrent = ordinaryForegroundCanonicalScope == currentScope
+            && (currentWorker || currentSnapshot)
+        return foregroundHistoryIntent.ordinaryDeferralDeadline(
+            nowUptime: nowUptime, receipt: cleanForegroundReceipt,
+            currentIdentity: currentForegroundReceiptIdentity, clean: true,
+            savedCurrent: savedCurrent, canonicalWorkCurrent: canonicalWorkCurrent)
     }
 
     // Snapshot only boolean/enum causes before a possible drain mutates state.
@@ -3531,6 +3601,12 @@ final class BandLink: NSObject, ObservableObject {
             BLEDiagnosticLog.shared.log("foreground drain deferred: recent clean canonical work remainingMs=\(Int((deadline - now) * 1000))")
             return true
         }
+        if let deadline = ordinaryForegroundDeferralDeadline(nowUptime: now) {
+            scheduleForegroundHistoryMaintenance(after: deadline - now)
+            ordinaryForegroundHoldArmed = true
+            BLEDiagnosticLog.shared.log("foreground drain deferred: recent clean steady history remainingMs=\(Int((deadline - now) * 1000))")
+            return true
+        }
         let denial = foregroundHoldDenialDiagnostic(nowUptime: now, linkEligible: true)
         startDraining()
         if let denial { BLEDiagnosticLog.shared.log(denial) }
@@ -3539,6 +3615,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func runForegroundHistoryMaintenance() {
         foregroundMaintenanceWork = nil
+        ordinaryForegroundHoldArmed = false
         guard historyForegroundActive, drainStartedAt == nil else { return }
         // Recheck all prerequisites at the fixed receipt deadline, or after an
         // earlier terminal callback. While held, the redundant automatic
@@ -3899,6 +3976,7 @@ final class BandLink: NSObject, ObservableObject {
         let historyRevisionAtStart = retainedHistoryRevision
         let syncGeneration = historySyncGeneration
         let syncAtStart = lastHistorySyncAt
+        ordinaryForegroundCanonicalScope = currentOrdinaryForegroundCanonicalScope
         let upgradeReconcile = upgradeReconciliationPending
         metricsRefreshPending = false
         isAnalyzingHistory = true
@@ -7258,6 +7336,13 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func resetLink() {
+        priorPositiveHistoryCompletion = nil
+        warmEmptyDrainScope = nil
+        warmPriorEmptyDrainFrontier = nil
+        warmEmptyDrainRecheck = nil
+        acknowledgedNewZeroCheckpoint = false
+        emptyRangeObservationFence = EmptyRangeObservationFence()
+        historyZeroRangeReceipt = nil
         firmwareBLELease?.finish(nil)
         firmwareBLELease = nil
         firmwareIdentityReads.removeAll()
@@ -7982,7 +8067,7 @@ final class BandLink: NSObject, ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func recordCompletedHistorySync() {
+    private func recordCompletedHistorySync(positiveCheckpointSequence: UInt64? = nil) {
         let now = Date()
         hasIncompleteHistory = false
         UserDefaults.standard.removeObject(forKey: Keys.incompleteHistory)
@@ -7996,6 +8081,13 @@ final class BandLink: NSObject, ObservableObject {
         cleanForegroundReceipt = currentForegroundReceiptIdentity.map {
             ForegroundHistoryIntent.CleanReceipt(
                 identity: $0, completedUptime: ProcessInfo.processInfo.systemUptime)
+        }
+        // A successful empty transfer does not manufacture a new positive
+        // checkpoint. Only an actual completed nonempty pass can mint this scope.
+        if let receipt = cleanForegroundReceipt, let sequence = positiveCheckpointSequence, sequence > 0 {
+            priorPositiveHistoryCompletion = .init(receipt: receipt, checkpointSequence: sequence)
+        } else {
+            priorPositiveHistoryCompletion = nil
         }
         UserDefaults.standard.set(now, forKey: "strap.history.lastComplete.v1")
         metricsRefreshPending = true
@@ -8048,6 +8140,18 @@ final class BandLink: NSObject, ObservableObject {
             beginClockPreflightAndDrain(continuing: continuing)
             return
         }
+        // Evaluate the preceding raw-clean completion before startCaptureFile
+        // advances the generation and this new drain marks history incomplete.
+        // Derived hydration alone is not an unsaved raw record.
+        let rawCleanForWarmFrontier = !continuing && !hasIncompleteHistory
+            && !hasUnsavedArchiveRecords && historySyncError == nil && !historyPersistenceStalled
+            && !revisionPersistenceFailed && pendingRevisionEntries.isEmpty
+            && pendingArchiveWrites == 0 && pendingHistoryFlushes == 0 && !historyCompletionFlushPending
+            && !historyRecoveryPending && !historyRecoveryRunning
+            && historyRepairCooldownUntil == nil && !historySequenceRetryParked
+        let warmScope = WarmEmptyDrainScope.next(prior: priorPositiveHistoryCompletion,
+            cleanReceipt: cleanForegroundReceipt, beforeDrain: currentForegroundReceiptIdentity,
+            rawClean: rawCleanForWarmFrontier, nowUptime: ProcessInfo.processInfo.systemUptime)
         foregroundDrainActivationAt = foregroundHistoryIntent.beginDrain()
         foregroundProtocolReadyAt = nil
         if foregroundDrainActivationAt != nil { metricsRefreshPending = true }
@@ -8068,7 +8172,7 @@ final class BandLink: NSObject, ObservableObject {
             isStrapStuck = false
         }
         resubscribeNotifyCharacteristics()
-        startCaptureFile()
+        startCaptureFile(warmScope: warmScope)
         lastSyncAttempt = Date()
         // Retrying is not success. Preserve the previous sync failure until
         // recordCompletedHistorySync confirms an integrity-clean transfer.
@@ -8126,6 +8230,22 @@ final class BandLink: NSObject, ObservableObject {
         // Do not send 0x16 merely because 0x22 entered the command queue.
         guard let preflight = historyRangePreflight, preflight.maySendHistory(now: now) else { return }
         historyRequestQueuedAt = now
+        if WarmEmptyDrainScope.explicitZeroRange(confirmed: preflight.isConfirmed,
+            pages: historyRangePages, usedRecords: historyRangeUsedRecords),
+           let scope = warmEmptyDrainScope, scope.matches(currentForegroundReceiptIdentity),
+           emptyRangeObservationFence.accepts(historyZeroRangeReceipt, identity: currentForegroundReceiptIdentity) {
+            // Queue the read before SEND; subsequent burst commits use this
+            // same serial archive queue. Do not wait for it before BLE.
+            archiveWriter.readPriorEmptyDrainFrontier(deviceID: scope.current.peer.uuidString,
+                checkpointSequence: scope.prior.checkpointSequence) { [weak self] proof in
+                guard let self, self.drainStartedAt != nil,
+                      self.warmEmptyDrainScope == scope,
+                      scope.matches(self.currentForegroundReceiptIdentity),
+                      self.emptyRangeObservationFence.accepts(self.historyZeroRangeReceipt,
+                           identity: self.currentForegroundReceiptIdentity) else { return }
+                self.warmPriorEmptyDrainFrontier = proof
+            }
+        }
         if foregroundProtocolReadyAt == nil { foregroundProtocolReadyAt = now }
         if let activation = foregroundDrainActivationAt, let ready = foregroundProtocolReadyAt {
             BLEDiagnosticLog.shared.log("historyForeground scheduled activationMs=\(Int(now.timeIntervalSince(activation) * 1000)) readyMs=\(Int(now.timeIntervalSince(ready) * 1000))")
@@ -8632,6 +8752,7 @@ final class BandLink: NSObject, ObservableObject {
             historySawDataAfterDispatch = false
         }
         if drainStartedAt != nil, next.opcode == BandCommand.getDataRange.rawValue {
+            historyZeroRangeReceipt = nil
             historyRangePages = nil
             historyRangeUsedRecords = nil
             historyRangePreflight?.noteDispatch(sequence: commandSeq)
@@ -8759,8 +8880,13 @@ final class BandLink: NSObject, ObservableObject {
 
     // MARK: - Drain lifecycle
 
-    private func startCaptureFile() {
+    private func startCaptureFile(warmScope: WarmEmptyDrainScope? = nil) {
         historySyncGeneration += 1
+        warmEmptyDrainScope = warmScope.flatMap { $0.matches(currentForegroundReceiptIdentity) ? $0 : nil }
+        warmPriorEmptyDrainFrontier = nil
+        warmEmptyDrainRecheck = nil
+        acknowledgedNewZeroCheckpoint = false
+        historyZeroRangeReceipt = nil
         historyCompletionFlushPending = false
         historyCompletionCaptureDurable = false
         historyRequestQueuedAt = nil
@@ -9137,6 +9263,7 @@ final class BandLink: NSObject, ObservableObject {
         let generation = historySyncGeneration
         let connection = connectionGeneration
         let clockRevision = historyClock.revision
+        let completedCheckpointSequence = checkpointSequence
         let reportedRangePages = historyRangePages
         let reportedRangeUsedRecords = historyRangeUsedRecords
         let reportedStrapNewest = strapReportedNewestUnix
@@ -9147,6 +9274,29 @@ final class BandLink: NSObject, ObservableObject {
         let preferredBandAtFinish = preferredBandID
         let emptyDrainDeviceID = completedDeviceID == preferredBandID && pendingPairID == nil
             ? completedDeviceID : nil
+        let explicitZeroRange = WarmEmptyDrainScope.explicitZeroRange(confirmed: rangePreflightConfirmed,
+            pages: reportedRangePages, usedRecords: reportedRangeUsedRecords)
+        let zeroRangeReceipt = historyZeroRangeReceipt
+        let rangeStillCurrent = emptyRangeObservationFence.accepts(zeroRangeReceipt,
+            identity: currentForegroundReceiptIdentity)
+        let emptyFrontierRecheck: HistoricalArchiveWriter.WarmEmptyDrainRecheck?
+        if explicitZeroRange, rangeStillCurrent, let scope = warmEmptyDrainScope,
+           scope.matches(currentForegroundReceiptIdentity),
+           let recheck = warmEmptyDrainRecheck,
+           recheck.prior.frontier.deviceID == emptyDrainDeviceID,
+           recheck.localEmptyCheckpointSequence == completedCheckpointSequence {
+            emptyFrontierRecheck = recheck
+        } else {
+            emptyFrontierRecheck = nil
+        }
+        let mayQueryFinalFrontier = (!explicitZeroRange || rangeStillCurrent) && WarmEmptyDrainScope.mayQueryFinalFrontier(
+            acknowledgedNewZeroCheckpoint: acknowledgedNewZeroCheckpoint,
+            hasWarmRecheck: emptyFrontierRecheck != nil)
+        warmEmptyDrainScope = nil
+        warmPriorEmptyDrainFrontier = nil
+        warmEmptyDrainRecheck = nil
+        acknowledgedNewZeroCheckpoint = false
+        historyZeroRangeReceipt = nil
         let finishedAt = Date()
         sampleHistoryProcessFootprint(finishing: true)
         transferResourcesAtStart = nil
@@ -9293,8 +9443,9 @@ final class BandLink: NSObject, ObservableObject {
             let hasPendingRevisionWork = !pendingRevisionEntries.isEmpty || revisionPersistenceFailed
             if hasUnsavedArchiveRecords || hasPendingRevisionWork || (completed && completedRecordFrames == 0) {
                 let frontierDeviceID = completed && completedRecordFrames == 0 && rawCompletionDurable
-                    ? emptyDrainDeviceID : nil
-                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID) { [weak self] outcome in
+                    && mayQueryFinalFrontier ? emptyDrainDeviceID : nil
+                mergeHistoricalArchive([], persistOnly: true, emptyDrainDeviceID: frontierDeviceID,
+                    emptyDrainRecheck: emptyFrontierRecheck) { [weak self] outcome in
                     guard let self else {
                         pendingBgCompletion?(false)
                         return
@@ -9313,6 +9464,10 @@ final class BandLink: NSObject, ObservableObject {
                         && self.peripheral?.identifier.uuidString == frontierDeviceID
                         && self.preferredBandID == frontierDeviceID && self.pendingPairID == nil
                         && self.isConnected && self.hrBondConfirmed
+                    // The final serial database read can outlive a new status
+                    // observation; do not certify a contradicted zero range.
+                    let zeroRangeStillCurrent = self.emptyRangeObservationFence.accepts(zeroRangeReceipt,
+                        identity: self.currentForegroundReceiptIdentity)
                     let emptyConfirmed = HistorySyncPolicy.canConfirmEmptyDrainAsUpToDate(
                         now: Date(),
                         completed: completed && completedRecordFrames == 0 && rawCompletionDurable,
@@ -9322,9 +9477,9 @@ final class BandLink: NSObject, ObservableObject {
                         connectionMatches: self.connectionGeneration == connection,
                         clockRevisionMatches: self.historyClock.revision == clockRevision,
                         authenticated: sameAuthenticatedDevice,
-                        rangePreflightConfirmed: rangePreflightConfirmed,
+                        rangePreflightConfirmed: rangePreflightConfirmed && zeroRangeStillCurrent,
                         reportedPages: reportedRangePages,
-                        reportedUsedRecords: reportedRangeUsedRecords ?? 0,
+                        reportedUsedRecords: reportedRangeUsedRecords ?? -1,
                         strapReportedNewestUnix: reportedStrapNewest,
                         durableFrontierUnix: durableFrontier
                     )
@@ -9336,7 +9491,13 @@ final class BandLink: NSObject, ObservableObject {
                             "history empty-drain NOT confirmed current: rangeConfirmed=\(rangePreflightConfirmed) frontier=\(durableFrontier ?? 0) pages=\(reportedRangePages ?? -1) strapNewest=\(reportedStrapNewest ?? 0)"
                         )
                         if persistClean {
-                            self.historySyncError = "Empty history transfer; archive freshness could not be verified. Saved records are retained."
+                            let newerPositiveBacklog = zeroRangeReceipt.map {
+                                $0.positiveOrdinal != self.emptyRangeObservationFence.positiveOrdinal
+                            } ?? false
+                            self.historySyncError = explicitZeroRange
+                                ? (newerPositiveBacklog ? HistorySyncWarningPresentation.unverifiedChangedZeroRange
+                                    : HistorySyncWarningPresentation.unverifiedZeroRange)
+                                : "Empty history transfer; archive freshness could not be verified. Saved records are retained."
                             self.lastMessage = self.historySyncError ?? self.lastMessage
                         }
                     }
@@ -9407,7 +9568,8 @@ final class BandLink: NSObject, ObservableObject {
             }
             UserDefaults.standard.set(self.lastHistoryRecordCount, forKey: Keys.retainedHistoryCount)
             if completed, tailDurable, integrityClean {
-                self.recordCompletedHistorySync()
+                self.recordCompletedHistorySync(positiveCheckpointSequence: completedRecordFrames > 0
+                    ? completedCheckpointSequence : nil)
             }
             let bgSuccess = tailDurable && completed && integrityClean
             self.completeBackgroundSyncIfNeeded(pendingBgCompletion, success: bgSuccess)
@@ -9545,7 +9707,8 @@ final class BandLink: NSObject, ObservableObject {
             let completion: (Result<HistoryDatabase.CommitProgress, Error>) -> Void = { [weak self] result in
                 self?.handlePersistChunkResult(
                     result, incoming: incoming, token: token, chunkStart: chunkStart, chunkEnd: chunkEnd,
-                    generation: generation, writer: writer, burst: burst, revisionHandoff: revisionHandoff
+                    generation: generation, checkpointSequence: syncCheckpoint.checkpointSequence,
+                    writer: writer, burst: burst, revisionHandoff: revisionHandoff
                 )
             }
             if let burst, let tokenStr = checkpointToken {
@@ -9569,6 +9732,7 @@ final class BandLink: NSObject, ObservableObject {
         chunkStart: Int,
         chunkEnd: Int,
         generation: Int,
+        checkpointSequence: UInt64,
         writer: CaptureWriter,
         burst: HistoricalArchiveWriter.BurstInput?,
         revisionHandoff: RevisionHandoff
@@ -9697,6 +9861,24 @@ final class BandLink: NSObject, ObservableObject {
                 self.performanceMetrics.historyAckLatencySeconds = Date().timeIntervalSince(ackQueuedAt)
                 self.transferIntegrityTracker.markTokenAcknowledged(token)
                 self.performanceMetrics.acknowledgedRecords += acknowledgedDelta
+                // A no-data freshness receipt is optional, and is acquired
+                // only AFTER the existing correlated firmware ACK succeeds.
+                // It does not affect the ACK or trim admission above.
+                if case .validated = burst, scopedFrames == 0, chunkStart == 0, chunkEnd == 0,
+                   WarmEmptyDrainScope.explicitZeroRange(confirmed: self.historyRangePreflight?.isConfirmed == true,
+                    pages: self.historyRangePages, usedRecords: self.historyRangeUsedRecords) {
+                    self.acknowledgedNewZeroCheckpoint = true
+                    if let scope = self.warmEmptyDrainScope, scope.matches(self.currentForegroundReceiptIdentity),
+                       self.emptyRangeObservationFence.accepts(self.historyZeroRangeReceipt,
+                            identity: self.currentForegroundReceiptIdentity),
+                       let prior = self.warmPriorEmptyDrainFrontier,
+                       prior.localCheckpointSequence == scope.prior.checkpointSequence,
+                       prior.frontier.deviceID == scope.current.peer.uuidString,
+                       checkpointSequence > prior.localCheckpointSequence {
+                        self.warmEmptyDrainRecheck = .init(prior: prior, localEmptyCheckpointSequence: checkpointSequence,
+                            acknowledgedToken: token.map { String(format: "%02x", $0) }.joined())
+                    }
+                }
                 self.lastFrameAt = Date()
                 if !self.historyPersistenceStalled {
                     self.capturedSamples.evictDurablePrefix(through: self.durableChunkPrefix)
@@ -10949,6 +11131,9 @@ final class BandLink: NSObject, ObservableObject {
                     if response.hasUsableRange {
                         historyRangePages = response.validatedPagesBehind
                         historyRangeUsedRecords = Int(response.usedRecords)
+                        historyZeroRangeReceipt = emptyRangeObservationFence.observeZeroRange(
+                            identity: currentForegroundReceiptIdentity, pages: historyRangePages,
+                            usedRecords: historyRangeUsedRecords)
                         dataRangeFallbackDater.setDataRange(response)
                     } else {
                         historyRangePages = nil
@@ -11094,11 +11279,19 @@ final class BandLink: NSObject, ObservableObject {
             applyWearingStateTransition(packet.contactState, source: "statusPacket (raw=0x\(String(format: "%04X", packet.wristStateRaw ?? 0)))")
         }
         if let pages = packet.conditionPagesBehind {
+            emptyRangeObservationFence.noteStatusPages(pages)
             conditionPagesBehind = pages
             if pages > 0, status.isReady, drainStartedAt == nil, !historyPersistenceStalled, !isSavingHistory {
                 let syncCooldown = lastSyncAttempt.map { now.timeIntervalSince($0) >= HistorySyncPolicy.foregroundSeconds } ?? true
                 let triggerCooldown = lastConditionBacklogSyncAt.map { now.timeIntervalSince($0) >= HistorySyncPolicy.foregroundSeconds } ?? true
-                if syncCooldown && triggerCooldown {
+                // A new positive status backlog outranks only an actual
+                // ordinary hold. Manual, urgent and other existing paths are
+                // unchanged; beginDrain consumes the queued intent normally.
+                let releasesOrdinaryHold = ordinaryForegroundHoldArmed
+                    && historyForegroundActive && foregroundHistoryIntent.pendingAt != nil
+                    && currentForegroundReceiptIdentity != nil
+                    && cleanForegroundReceipt?.identity == currentForegroundReceiptIdentity
+                if releasesOrdinaryHold || (syncCooldown && triggerCooldown) {
                     lastConditionBacklogSyncAt = now
                     BLEDiagnosticLog.shared.log("statusPacket conditionPagesBehind=\(pages); triggering backlog sync")
                     readHistory()

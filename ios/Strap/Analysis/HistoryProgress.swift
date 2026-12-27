@@ -17,13 +17,44 @@ struct ForegroundHistoryIntent {
         let completedUptime: TimeInterval
     }
 
+    /// Volatile identity of an actual canonical input admitted after a clean
+    /// transfer. A live lease alone cannot prove that its inputs are current.
+    struct CanonicalInputScope: Equatable {
+        let receipt: CleanReceipt
+        let completedAt: Date
+        let request: Int
+        let retainedRevision: Int
+        let retainedFirstUnix: Int
+        let retainedLastUnix: Int
+        let sleepGeneration: Int
+        let correctionRevision: Int
+        let wakeRevision: Int
+    }
+
     /// The receipt fixes the deadline; repeated activations cannot extend it.
     /// Callers must independently establish current authentication, clean
     /// durability and no urgent, recovery or known-backlog obligation.
     func deferralDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
                           currentIdentity: ReceiptIdentity?, clean: Bool,
                           canonicalWorkPending: Bool) -> TimeInterval? {
-        guard isActive, pendingAt != nil, clean, canonicalWorkPending,
+        fixedReceiptDeadline(nowUptime: nowUptime, receipt: receipt,
+            currentIdentity: currentIdentity, clean: clean, eligible: canonicalWorkPending)
+    }
+
+    /// Ordinary settled reopen does not create new work before the same fixed
+    /// deadline. Only proven steady saved/current work can use this lane.
+    func ordinaryDeferralDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                                  currentIdentity: ReceiptIdentity?, clean: Bool,
+                                  savedCurrent: Bool, canonicalWorkCurrent: Bool) -> TimeInterval? {
+        fixedReceiptDeadline(nowUptime: nowUptime, receipt: receipt,
+            currentIdentity: currentIdentity, clean: clean,
+            eligible: savedCurrent || canonicalWorkCurrent)
+    }
+
+    private func fixedReceiptDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                                      currentIdentity: ReceiptIdentity?, clean: Bool,
+                                      eligible: Bool) -> TimeInterval? {
+        guard isActive, pendingAt != nil, clean, eligible,
               let receipt, let currentIdentity, receipt.identity == currentIdentity,
               receipt.completedUptime.isFinite, receipt.completedUptime >= 0,
               nowUptime.isFinite, nowUptime >= receipt.completedUptime else { return nil }
@@ -695,5 +726,102 @@ struct FailedHistoryCapture: Equatable {
 
     func belongs(to preferredPeerID: String?, pairing: Bool) -> Bool {
         !pairing && peerID == preferredPeerID
+    }
+}
+
+/// Volatile scope for a prior positive, integrity-clean transfer. It is never
+/// restored from preferences and cannot survive a peer, link, clock or
+/// intervening history-generation change.
+struct WarmEmptyDrainScope: Equatable {
+    struct PositiveCompletion: Equatable {
+        let receipt: ForegroundHistoryIntent.CleanReceipt
+        let checkpointSequence: UInt64
+    }
+
+    let prior: PositiveCompletion
+    let current: ForegroundHistoryIntent.ReceiptIdentity
+
+    static func next(prior: PositiveCompletion?, cleanReceipt: ForegroundHistoryIntent.CleanReceipt?,
+                     beforeDrain: ForegroundHistoryIntent.ReceiptIdentity?,
+                     rawClean: Bool, nowUptime: TimeInterval) -> Self? {
+        guard rawClean, let prior, let cleanReceipt, let beforeDrain,
+              prior.receipt == cleanReceipt, cleanReceipt.identity == beforeDrain,
+              beforeDrain.historyGeneration > 0,
+              prior.checkpointSequence > 0, prior.checkpointSequence <= UInt64(Int64.max),
+              nowUptime.isFinite, cleanReceipt.completedUptime.isFinite,
+              cleanReceipt.completedUptime >= 0, nowUptime >= cleanReceipt.completedUptime,
+              nowUptime - cleanReceipt.completedUptime <= HistorySyncPolicy.recentEmptyFrontierMaxAgeSeconds
+        else { return nil }
+        let (generation, overflow) = beforeDrain.historyGeneration.addingReportingOverflow(1)
+        guard !overflow else { return nil }
+        return Self(prior: prior, current: .init(peer: beforeDrain.peer,
+            connectionGeneration: beforeDrain.connectionGeneration, historyGeneration: generation,
+            clockRevision: beforeDrain.clockRevision))
+    }
+
+    func matches(_ identity: ForegroundHistoryIntent.ReceiptIdentity?) -> Bool {
+        identity == current
+    }
+
+    static func explicitZeroRange(confirmed: Bool, pages: Int?, usedRecords: Int?) -> Bool {
+        confirmed && pages == 0 && usedRecords == 0
+    }
+
+    /// A new validated empty checkpoint erased the positive counters. Only
+    /// the exact warm recheck may prove its frontier; a later unrelated
+    /// positive checkpoint must not silently rescue it. Other legacy/direct
+    /// zero-result routes retain their existing verified-frontier read.
+    static func mayQueryFinalFrontier(acknowledgedNewZeroCheckpoint: Bool, hasWarmRecheck: Bool) -> Bool {
+        !acknowledgedNewZeroCheckpoint || hasWarmRecheck
+    }
+}
+
+/// Connection-local sequence of observed positive backlog reports. A zero
+/// range response observes a point in this sequence, not the last cached
+/// status value. A later positive followed by a later zero still invalidates
+/// the earlier range. Overflow fails closed until a new link owns the fence.
+struct EmptyRangeObservationFence {
+    struct Receipt: Equatable {
+        let identity: ForegroundHistoryIntent.ReceiptIdentity
+        let positiveOrdinal: UInt64
+    }
+
+    private(set) var positiveOrdinal: UInt64?
+
+    init(positiveOrdinal: UInt64? = 0) {
+        self.positiveOrdinal = positiveOrdinal
+    }
+
+    mutating func noteStatusPages(_ pages: Int) {
+        guard pages > 0, let ordinal = positiveOrdinal else { return }
+        let (next, overflow) = ordinal.addingReportingOverflow(1)
+        positiveOrdinal = overflow ? nil : next
+    }
+
+    // Capture at the correlated usable response, even before its ATT write
+    // completion; existing confirmation still requires both observations.
+    func observeZeroRange(identity: ForegroundHistoryIntent.ReceiptIdentity?, pages: Int?,
+                          usedRecords: Int?) -> Receipt? {
+        guard let identity, pages == 0, usedRecords == 0, let positiveOrdinal else { return nil }
+        return .init(identity: identity, positiveOrdinal: positiveOrdinal)
+    }
+
+    func accepts(_ receipt: Receipt?, identity: ForegroundHistoryIntent.ReceiptIdentity?) -> Bool {
+        guard let receipt, let positiveOrdinal else { return false }
+        return receipt.identity == identity && receipt.positiveOrdinal == positiveOrdinal
+    }
+}
+
+/// The retained diagnostic incident remains available in Firmware Lab, but
+/// must not describe a different, current, explicitly zero-range transfer.
+enum HistorySyncWarningPresentation {
+    static let unverifiedZeroRange = "The band reported no stored records. Archive freshness could not be verified. Saved records are retained."
+    static let unverifiedChangedZeroRange = "The band reported backlog after an empty range. Archive freshness could not be verified. Saved records are retained."
+
+    static func incidentForCard(_ incident: HistoryOffloadIncident?, incomplete: Bool,
+                                currentError: String?) -> HistoryOffloadIncident? {
+        guard incomplete, currentError != unverifiedZeroRange,
+              currentError != unverifiedChangedZeroRange else { return nil }
+        return incident
     }
 }

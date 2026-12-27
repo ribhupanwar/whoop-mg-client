@@ -241,11 +241,57 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    /// A process-local ordinal is not the durable database checkpoint
+    /// sequence. Keep both namespaces explicit in the optional freshness proof.
+    struct WarmPriorEmptyDrainFrontier: Equatable, Sendable {
+        let localCheckpointSequence: UInt64
+        let checkpointBase: UInt64
+        let frontier: HistoryDatabase.PriorEmptyDrainFrontier
+    }
+
+    struct WarmEmptyDrainRecheck: Equatable, Sendable {
+        let prior: WarmPriorEmptyDrainFrontier
+        let localEmptyCheckpointSequence: UInt64
+        let acknowledgedToken: String
+    }
+
+    private static func durableEmptyDrainCheckpointSequence(local: UInt64, base: UInt64?) -> UInt64? {
+        guard let base, local > 0, base <= UInt64(Int64.max),
+              local <= UInt64(Int64.max) - base else { return nil }
+        return base + local
+    }
+
+    /// Enqueued before SEND for a confirmed zero-range warm drain. The same
+    /// serial queue owns subsequent burst commits; a read failure cannot block
+    /// or authorize the existing BLE acknowledgement path.
+    func readPriorEmptyDrainFrontier(deviceID: String, checkpointSequence: UInt64,
+                                    completion: @escaping (WarmPriorEmptyDrainFrontier?) -> Void) {
+        queue.async {
+            let proof: WarmPriorEmptyDrainFrontier?
+            do {
+                // A real preceding commit must already have established this
+                // writer's immutable base. Never initialize it from a read.
+                if let base = self.checkpointBase,
+                   let sequence = Self.durableEmptyDrainCheckpointSequence(local: checkpointSequence, base: base),
+                   let frontier = try self.open().priorEmptyDrainFrontier(for: deviceID, checkpointSequence: sequence) {
+                    proof = .init(localCheckpointSequence: checkpointSequence, checkpointBase: base, frontier: frontier)
+                } else {
+                    proof = nil
+                }
+            } catch {
+                proof = nil
+                BLEDiagnosticLog.shared.log("history prior durable frontier verification unavailable")
+            }
+            DispatchQueue.main.async { completion(proof) }
+        }
+    }
+
     /// Persist without loading the analysis window, especially in background.
     func persistRecordsReportingProgress(_ incoming: [V18Sample],
                                          checkpoint: HistoryDatabase.SyncCheckpoint? = nil,
                                          revisionBatches: [RevisionBatch] = [],
                                          emptyDrainDeviceID: String? = nil,
+                                         emptyDrainRecheck: WarmEmptyDrainRecheck? = nil,
         completion: @escaping (Result<HistoryDatabase.CommitProgress, Error>) -> Void) {
         queue.async {
             let result = Result {
@@ -254,7 +300,26 @@ final class HistoricalArchiveWriter {
                     // Query after the serial durable transaction, before the
                     // main-queue completion. No 72-hour window hydration.
                     do {
-                        progress.verifiedEmptyDrainFrontierUnix = try self.open().verifiedEmptyDrainFrontier(for: deviceID)
+                        let database = try self.open()
+                        if let emptyDrainRecheck {
+                            // A supplied warm receipt must match the current
+                            // exact acknowledged zero checkpoint, not some
+                            // later positive checkpoint from another operation.
+                            let prior = emptyDrainRecheck.prior
+                            if prior.frontier.deviceID == deviceID,
+                               self.checkpointBase == prior.checkpointBase,
+                               Self.durableEmptyDrainCheckpointSequence(local: prior.localCheckpointSequence,
+                                    base: self.checkpointBase) == prior.frontier.checkpointSequence,
+                               emptyDrainRecheck.localEmptyCheckpointSequence > prior.localCheckpointSequence,
+                               let sequence = Self.durableEmptyDrainCheckpointSequence(
+                                    local: emptyDrainRecheck.localEmptyCheckpointSequence, base: self.checkpointBase) {
+                                progress.verifiedEmptyDrainFrontierUnix = try database.reverifiedEmptyDrainFrontier(
+                                    .init(prior: prior.frontier, emptyCheckpointSequence: sequence,
+                                          acknowledgedToken: emptyDrainRecheck.acknowledgedToken))
+                            }
+                        } else {
+                            progress.verifiedEmptyDrainFrontierUnix = try database.verifiedEmptyDrainFrontier(for: deviceID)
+                        }
                     } catch {
                         // A failed diagnostic read must never certify freshness
                         // or misreport a successfully committed transaction.

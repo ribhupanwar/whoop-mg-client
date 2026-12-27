@@ -9,8 +9,8 @@ struct HistorySyncCard: View {
     private var stage: HistorySyncPresentation { band.historySyncPresentation }
 
     private var unresolvedIncident: HistoryOffloadIncident? {
-        guard band.hasIncompleteHistoryForContract else { return nil }
-        return band.lastHistoryOffloadIncident
+        HistorySyncWarningPresentation.incidentForCard(band.lastHistoryOffloadIncident,
+            incomplete: band.hasIncompleteHistoryForContract, currentError: band.historySyncError)
     }
 
     private var failed: Bool { stage == .failed }

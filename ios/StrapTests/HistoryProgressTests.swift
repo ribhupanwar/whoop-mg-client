@@ -596,6 +596,118 @@ final class HistoryProgressTests: XCTestCase {
                                     startedAt: began, lastStepAt: began.addingTimeInterval(30))
         XCTAssertFalse(cached.detail(now: began.addingTimeInterval(30)).contains("left"))
     }
+    func testWarmEmptyDrainScopeRequiresExactImmediatePositiveCompletion() throws {
+        let peer = UUID()
+        let identity = ForegroundHistoryIntent.ReceiptIdentity(peer: peer, connectionGeneration: 3,
+            historyGeneration: 9, clockRevision: 2)
+        let receipt = ForegroundHistoryIntent.CleanReceipt(identity: identity, completedUptime: 100)
+        let positive = WarmEmptyDrainScope.PositiveCompletion(receipt: receipt, checkpointSequence: 11)
+        func scope(prior: WarmEmptyDrainScope.PositiveCompletion? = positive,
+                   clean: ForegroundHistoryIntent.CleanReceipt? = receipt,
+                   before: ForegroundHistoryIntent.ReceiptIdentity? = identity,
+                   rawClean: Bool = true, now: TimeInterval = 101) -> WarmEmptyDrainScope? {
+            WarmEmptyDrainScope.next(prior: prior, cleanReceipt: clean, beforeDrain: before,
+                rawClean: rawClean, nowUptime: now)
+        }
+        let next = try XCTUnwrap(scope())
+        XCTAssertTrue(next.matches(.init(peer: peer, connectionGeneration: 3, historyGeneration: 10, clockRevision: 2)))
+        XCTAssertFalse(next.matches(identity))
+        XCTAssertFalse(next.matches(.init(peer: UUID(), connectionGeneration: 3, historyGeneration: 10, clockRevision: 2)))
+        XCTAssertFalse(next.matches(.init(peer: peer, connectionGeneration: 4, historyGeneration: 10, clockRevision: 2)))
+        XCTAssertFalse(next.matches(.init(peer: peer, connectionGeneration: 3, historyGeneration: 10, clockRevision: 3)))
+        XCTAssertFalse(next.matches(.init(peer: peer, connectionGeneration: 3, historyGeneration: 11, clockRevision: 2)))
+        XCTAssertNil(scope(prior: nil)); XCTAssertNil(scope(clean: nil)); XCTAssertNil(scope(before: nil))
+        XCTAssertNil(scope(rawClean: false)); XCTAssertNil(scope(now: .infinity))
+        XCTAssertNil(scope(now: 99)); XCTAssertNil(scope(now: 100 + HistorySyncPolicy.recentEmptyFrontierMaxAgeSeconds + 1))
+        XCTAssertNil(scope(prior: .init(receipt: receipt, checkpointSequence: 0)))
+        XCTAssertNil(scope(prior: .init(receipt: receipt, checkpointSequence: UInt64.max)))
+        let overflowIdentity = ForegroundHistoryIntent.ReceiptIdentity(peer: peer, connectionGeneration: 3,
+            historyGeneration: Int.max, clockRevision: 2)
+        let overflow = ForegroundHistoryIntent.CleanReceipt(identity: overflowIdentity, completedUptime: 100)
+        XCTAssertNil(scope(prior: .init(receipt: overflow, checkpointSequence: 11),
+            clean: overflow, before: overflowIdentity))
+        let negativeIdentity = ForegroundHistoryIntent.ReceiptIdentity(peer: peer, connectionGeneration: 3,
+            historyGeneration: -1, clockRevision: 2)
+        let negative = ForegroundHistoryIntent.CleanReceipt(identity: negativeIdentity, completedUptime: 100)
+        XCTAssertNil(scope(prior: .init(receipt: negative, checkpointSequence: 11),
+            clean: negative, before: negativeIdentity))
+        for acknowledged in [false, true] {
+            for recheck in [false, true] {
+                XCTAssertEqual(WarmEmptyDrainScope.mayQueryFinalFrontier(
+                    acknowledgedNewZeroCheckpoint: acknowledged, hasWarmRecheck: recheck),
+                    !acknowledged || recheck)
+            }
+        }
+        for pages: Int? in [nil, -1, 0, 1] {
+            for used: Int? in [nil, -1, 0, 1] {
+                for confirmed in [false, true] {
+                    XCTAssertEqual(WarmEmptyDrainScope.explicitZeroRange(confirmed: confirmed, pages: pages,
+                        usedRecords: used), confirmed && pages == 0 && used == 0)
+                }
+            }
+        }
+    }
+
+    func testCorrelatedZeroRangeObservationIgnoresOlderPositiveButRejectsAnyLaterPositive() {
+        let peer = UUID()
+        let identity = ForegroundHistoryIntent.ReceiptIdentity(peer: peer, connectionGeneration: 4,
+            historyGeneration: 6, clockRevision: 2)
+        var fence = EmptyRangeObservationFence()
+        fence.noteStatusPages(3)
+        let zero = fence.observeZeroRange(identity: identity, pages: 0, usedRecords: 0)
+        XCTAssertNotNil(zero)
+        XCTAssertTrue(fence.accepts(zero, identity: identity), "Old positive does not contradict newly correlated zero")
+        fence.noteStatusPages(0)
+        XCTAssertTrue(fence.accepts(zero, identity: identity))
+        for pages: Int? in [nil, 0, 1] {
+            for used: Int? in [nil, 0, 1] {
+                XCTAssertEqual(fence.observeZeroRange(identity: identity, pages: pages, usedRecords: used) != nil,
+                    pages == 0 && used == 0)
+            }
+        }
+        XCTAssertFalse(fence.accepts(zero, identity: nil))
+        for other in [
+            ForegroundHistoryIntent.ReceiptIdentity(peer: UUID(), connectionGeneration: 4, historyGeneration: 6, clockRevision: 2),
+            .init(peer: peer, connectionGeneration: 5, historyGeneration: 6, clockRevision: 2),
+            .init(peer: peer, connectionGeneration: 4, historyGeneration: 7, clockRevision: 2),
+            .init(peer: peer, connectionGeneration: 4, historyGeneration: 6, clockRevision: 3)
+        ] { XCTAssertFalse(fence.accepts(zero, identity: other)) }
+        // A positive can occur before SEND, while draining, or while the
+        // serial completion read is in flight; all use the same live fence.
+        fence.noteStatusPages(1)
+        XCTAssertFalse(fence.accepts(zero, identity: identity))
+        fence.noteStatusPages(0)
+        XCTAssertFalse(fence.accepts(zero, identity: identity), "Later zero status alone cannot resurrect the older range")
+        let newer = fence.observeZeroRange(identity: identity, pages: 0, usedRecords: 0)
+        XCTAssertTrue(fence.accepts(newer, identity: identity))
+        var exhausted = EmptyRangeObservationFence(positiveOrdinal: UInt64.max)
+        let beforeOverflow = exhausted.observeZeroRange(identity: identity, pages: 0, usedRecords: 0)
+        XCTAssertTrue(exhausted.accepts(beforeOverflow, identity: identity))
+        exhausted.noteStatusPages(5)
+        XCTAssertNil(exhausted.positiveOrdinal)
+        XCTAssertNil(exhausted.observeZeroRange(identity: identity, pages: 0, usedRecords: 0))
+        XCTAssertFalse(exhausted.accepts(beforeOverflow, identity: identity))
+        exhausted.noteStatusPages(1)
+        XCTAssertNil(exhausted.positiveOrdinal)
+    }
+
+    func testCurrentZeroRangeWarningDoesNotAttributeOldPositiveIncidentToNewTransfer() {
+        let incident = HistoryOffloadIncident(peerID: "synthetic", observedAt: Date(timeIntervalSince1970: 100),
+            firmware: nil, stage: .backlogWithoutRecords, requestWritten: true, requestAccepted: true,
+            reportedPages: 2, dataBytesDuringPass: 100, dataBytesAfterAcceptance: 100, rejectedDataCallbacks: 0,
+            historicalFrames: 0)
+        XCTAssertNil(HistorySyncWarningPresentation.incidentForCard(incident, incomplete: true,
+            currentError: HistorySyncWarningPresentation.unverifiedZeroRange))
+        XCTAssertNil(HistorySyncWarningPresentation.incidentForCard(incident, incomplete: true,
+            currentError: HistorySyncWarningPresentation.unverifiedChangedZeroRange))
+        XCTAssertEqual(HistorySyncWarningPresentation.incidentForCard(incident, incomplete: true,
+            currentError: "Empty history transfer; archive freshness could not be verified. Saved records are retained."), incident)
+        XCTAssertEqual(HistorySyncWarningPresentation.incidentForCard(incident, incomplete: true,
+            currentError: nil), incident)
+        XCTAssertNil(HistorySyncWarningPresentation.incidentForCard(incident, incomplete: false, currentError: nil))
+        XCTAssertEqual(incident.reportedPages, 2, "The archived diagnostic is not mutated")
+    }
+
     func testIncompleteNightResumesDespiteForegroundCooldown() {
         // Regression: a timed-out drain persisted an incomplete night whose
         // saved wake (06:08) preceded the real end (06:38). The foreground

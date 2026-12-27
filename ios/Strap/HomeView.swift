@@ -794,26 +794,12 @@ struct HomeView: View {
     }
 
     private func monitorDuoContent(now: Date) -> some View {
-        let health = store.healthMonitor
-        let outside = health.readings.filter { $0.status == .outsideRange }.count
-        let within = health.withinCount
-        let healthState: String
+        let health = HealthMonitorPresentationSummary(store.healthMonitor)
         let healthColor: Color
-        if demo {
-            healthState = "WITHIN RANGE"
-            healthColor = .appGood
-        } else if health.freshness == .recalculating {
-            healthState = "UPDATING…"
-            healthColor = .appMuted
-        } else if outside > 0 {
-            healthState = "\(outside) OUTSIDE RANGE"
-            healthColor = .appWarn
-        } else if within > 0 {
-            healthState = "\(within) IN RANGE"
-            healthColor = .appGood
-        } else {
-            healthState = health.availableCount == 0 ? "UNAVAILABLE" : "BASELINE PENDING"
-            healthColor = .appMuted
+        switch health.tone {
+        case .positive: healthColor = .appGood
+        case .caution: healthColor = .appWarn
+        case .neutral: healthColor = .appMuted
         }
 
         let stress = store.band.stressPresentation(now: now)
@@ -827,16 +813,15 @@ struct HomeView: View {
 
         return HStack(alignment: .top, spacing: 10) {
             NavigationLink(value: Route.health) {
-                tapCard(
-                    title: "Health monitor",
-                    pill: demo ? "✓" : "\(within)/\(HealthVital.allCases.count)",
-                    pillColor: healthColor,
-                    state: healthState,
-                    stateColor: healthColor,
-                    detail: demo ? "5 metrics · sample" : "\(health.availableCount)/\(HealthVital.allCases.count) available"
-                )
+                if demo {
+                    tapCard(title: "Health monitor", pill: "✓", pillColor: .appGood,
+                            state: "WITHIN RANGE", stateColor: .appGood, detail: "5 metrics · sample")
+                } else {
+                    healthMonitorSummaryCard(health, color: healthColor)
+                }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(demo ? "Health monitor, sample metrics" : "Health monitor. " + health.accessibilityText)
             .accessibilityIdentifier("home.monitor.health")
 
             NavigationLink(value: Route.stress) {
@@ -846,7 +831,8 @@ struct HomeView: View {
                     pillColor: stressColor,
                     state: demo ? "LOW" : stress.band,
                     stateColor: stressColor,
-                    detail: demo ? "11:49 · sample" : stress.homeDetail
+                    detail: demo ? "11:49 · sample" : stress.homeDetail,
+                    minimumHeight: demo ? 85 : 112
                 )
             }
             .buttonStyle(.plain)
@@ -855,7 +841,49 @@ struct HomeView: View {
         .padding(.bottom, 14)
     }
 
-    private func tapCard(title: String, pill: String, pillColor: Color, state: String, stateColor: Color, detail: String) -> some View {
+    private func healthMonitorSummaryCard(_ health: HealthMonitorPresentationSummary, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("HEALTH MONITOR")
+                    .font(StrapTypography.body(12 * homeFontScale, weight: .bold))
+                    .tracking(0.6)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(Color.appFG)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Color.appMuted)
+            }
+            Text(health.comparedText)
+                .font(StrapTypography.body(12, weight: .semibold))
+                .foregroundStyle(Color.appMuted)
+                .accessibilityIdentifier("home.monitor.health.compared")
+            Text(health.headline)
+                .font(StrapTypography.body(12, weight: .bold))
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+            if let comparison = health.comparisonText {
+                Text(comparison)
+                    .font(StrapTypography.body(10))
+                    .foregroundStyle(Color.appFG)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let availability = health.availabilityText {
+                Text(availability)
+                    .font(StrapTypography.body(10))
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+        .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
+    }
+
+    private func tapCard(title: String, pill: String, pillColor: Color, state: String, stateColor: Color,
+                         detail: String, minimumHeight: CGFloat = 85) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title.uppercased())
@@ -902,7 +930,7 @@ struct HomeView: View {
             }
         }
         .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 85, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: minimumHeight, alignment: .leading)
         .background(Color.appCanvasCard, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine.opacity(0.35), lineWidth: 1))
     }

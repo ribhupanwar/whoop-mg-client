@@ -21,14 +21,27 @@ class TestHealthSpo2DisplayContract(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "ios/Strap/HealthView.swift").read_text(encoding="utf-8")
         model = (root / "ios/Strap/Analysis/HealthMonitor.swift").read_text(encoding="utf-8")
+        presentation = (root / "ios/Strap/HealthMonitorPresentation.swift").read_text(encoding="utf-8")
         start = source.index('healthMetric("BLOOD OXYGEN (SpO₂)"')
         end = source.index('healthMetric("RHR"', start)
         tile = source[start:end]
         self.assertIn('value: oxygenEstimate ?? "—"', tile)
         self.assertIn('unit: ""', tile)
-        self.assertIn('status: oxygenEstimate.map { _ in "Band estimate · unverified" }', tile)
         self.assertIn('health.oxygen.estimatedValue', tile)
-        self.assertIn('let oxygenEstimate = demo ? nil : oxygen.roundedOxygenCandidateDisplayText', source)
+        self.assertIn('let oxygenEstimate = demo ? nil : HealthMonitorReadingPresentation(oxygen).valueText', source)
+        # The same active presentation helper supplies the status and value;
+        # the qualified candidate never enters a measured/range-positive case.
+        oxygen_branch = presentation.split('if reading.vital == .oxygen {', 1)[1].split(
+            '} else if reading.vital == .temperature {', 1)[0]
+        self.assertIn('if let estimate = reading.roundedOxygenCandidateDisplayText', oxygen_branch)
+        self.assertIn('category = .estimate', oxygen_branch)
+        self.assertIn('status = "Band estimate · unverified"', oxygen_branch)
+        self.assertIn('valueText = estimate', oxygen_branch)
+        self.assertNotIn('category = .withinRange', oxygen_branch)
+        self.assertNotIn('category = .favorableDeparture', oxygen_branch)
+        self.assertIn('case .estimate, .baselinePending, .unavailable: return .neutral', presentation)
+        self.assertIn('if reading.vital != .oxygen, enoughBaseline, let range', presentation)
+        self.assertIn('Text(demo ? "SAMPLE" : presentation.status)', source)
         self.assertIn('oxygenCandidateForDisplay.map { String(Int($0.rounded())) }', model)
         self.assertIn('.font(StrapTypography.metric(32, weight: .bold))', source)
         self.assertIn('Blood oxygen, unverified band estimate', source)
