@@ -229,8 +229,8 @@ struct MoreView: View {
         guard WakeAlarm.isEnabled else { return "Alarm off" }
         guard let next = WakeAlarm.nextWakeDate() else { return "Alarm off" }
         let timeStr = DateFormatter.localizedString(from: next, dateStyle: .none, timeStyle: .short)
-        if WakeAlarm.isBandConfirmed(for: next) {
-            return "Armed on band · \(timeStr)"
+        if store.band.isCurrentBandAlarmAcknowledged(for: next) {
+            return "Band acknowledged · \(timeStr)"
         } else {
             return "Pending sync · \(timeStr)"
         }

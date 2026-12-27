@@ -1382,10 +1382,32 @@ final class BandLink: NSObject, ObservableObject {
     private var alarmAwaitingConfirmation: PendingAlarmConfirmation?
     private var alarmCommandExchange: HistoryCommandExchange?
     private var alarmConfirmationDeadline: DispatchWorkItem?
-    private var alarmQueryExchange: HistoryCommandExchange?
-    private var alarmQueryDeviceID: String?
+    // Runtime-only: legacy saved alarm confirmations may include the
+    // unverified readback fixture. Only a correlated SET response on this
+    // authenticated link can support a current acknowledgement badge.
+    private var currentAlarmAcknowledgement: PendingAlarmConfirmation?
     private var lastBuzzAt: Date?
     private var lastAlarmAttempt: Date?
+
+    var currentBandAlarmAcknowledgedEpoch: Int? {
+        guard hrBondConfirmed, pendingPairID == nil,
+              simulatedCommandChannelForTesting || (peripheral?.state == .connected && commandCharacteristic != nil),
+              !alarmWritePending, alarmAwaitingConfirmation == nil,
+              let ack = currentAlarmAcknowledgement,
+              ack.opcode == BandHaptics.alarmOpcode, ack.isArmed,
+              ack.generation == connectionGeneration,
+              let source = stressDeviceID ?? peripheral?.identifier.uuidString,
+              !source.isEmpty, ack.deviceID == source,
+              let epoch = ack.targetEpoch, epoch > 0,
+              Date(timeIntervalSince1970: TimeInterval(epoch)) > Date() else { return nil }
+        return epoch
+    }
+
+    func isCurrentBandAlarmAcknowledged(for date: Date?) -> Bool {
+        guard let date, let current = currentBandAlarmAcknowledgedEpoch,
+              let target = Int(exactly: date.timeIntervalSince1970.rounded(.towardZero)) else { return false }
+        return target == current
+    }
 
     var canTestBuzz: Bool {
         peripheral?.state == .connected && commandCharacteristic != nil && hrBondConfirmed && !testingBuzz
@@ -1494,6 +1516,7 @@ final class BandLink: NSObject, ObservableObject {
                 self?.alarmWritePending = false
                 self?.alarmAwaitingConfirmation = nil
                 self?.alarmCommandExchange = nil
+                self?.currentAlarmAcknowledgement = nil
                 WakeAlarm.bandConfirmedEpoch = nil
                 self?.bandAlarmMessage = "Band alarm could not be sent: " + error
             }
@@ -1518,6 +1541,7 @@ final class BandLink: NSObject, ObservableObject {
         alarmAwaitingConfirmation = nil
         alarmCommandExchange = nil
         alarmWritePending = false
+        currentAlarmAcknowledgement = nil
         WakeAlarm.bandConfirmedEpoch = nil
         syncedAlarmEpoch = nil
         bandAlarmMessage = "Band did not confirm alarm response. Phone alert remains active."
@@ -6267,8 +6291,8 @@ final class BandLink: NSObject, ObservableObject {
         alarmConfirmationDeadline = nil
         alarmAwaitingConfirmation = nil
         alarmCommandExchange = nil
-        alarmQueryExchange = nil
-        alarmQueryDeviceID = nil
+        currentAlarmAcknowledgement = nil
+        bandAlarmMessage = "Connect your band to sync the wake alarm. Live readback is unavailable."
         lastRealtimeHRCommandedState = nil
         preparingHistoryAfterHello = false
         deferredStartupRealtimeHR = false
@@ -6619,10 +6643,6 @@ final class BandLink: NSObject, ObservableObject {
                 }
             }
             WakeAlarm.clearBandConfirmationIfDeviceChanged(currentDeviceID: stressDeviceID ?? peripheral.identifier.uuidString)
-            if WakeAlarm.hasPreference || WakeAlarm.bandConfirmedEpoch != nil {
-                alarmQueryDeviceID = stressDeviceID ?? peripheral.identifier.uuidString
-                enqueue(BandCommand.getAlarmTime.rawValue, body: [])
-            }
             sendBoundedPendingRawIMUStopIfNeeded()
             if hello.tsSeconds >= 1_700_000_000 {
                 let obs = clockDriftDetector.observe(
@@ -7590,9 +7610,6 @@ final class BandLink: NSObject, ObservableObject {
         }
         if next.opcode == BandHaptics.alarmOpcode || next.opcode == BandHaptics.disableOpcode {
             alarmCommandExchange = HistoryCommandExchange(sequence: commandSeq)
-        }
-        if next.opcode == BandCommand.getAlarmTime.rawValue {
-            alarmQueryExchange = HistoryCommandExchange(sequence: commandSeq)
         }
         if next.opcode == BandCommand.setIMUStream.rawValue, next.body.count == 2, next.body[0] == 0x01 {
             workoutIMULastSent = (commandSeq, next.body[1] == 0x01)
@@ -9910,36 +9927,21 @@ final class BandLink: NSObject, ObservableObject {
                     syncedAlarmMinutes = WakeAlarm.isEnabled ? WakeAlarm.wakeMinutes : nil
                     syncedAlarmEpoch = confirmedEpoch
                     alarmWasDisabled = !pending.isArmed
+                    let hasCurrentAuthenticatedChannel = hrBondConfirmed && pendingPairID == nil &&
+                        (simulatedCommandChannelForTesting || (peripheral?.state == .connected && commandCharacteristic != nil))
+                    currentAlarmAcknowledgement = hasCurrentAuthenticatedChannel && !pending.deviceID.isEmpty &&
+                        pending.isArmed && pending.opcode == BandHaptics.alarmOpcode ? pending : nil
                     bandAlarmMessage = pending.targetDate.map {
-                        "Alarm confirmed on band for " + $0.formatted(date: .abbreviated, time: .shortened) + "."
-                    } ?? "Band alarm cancellation confirmed."
+                        "Band acknowledged alarm for " + $0.formatted(date: .abbreviated, time: .shortened) + ". Live readback is unavailable."
+                    } ?? "Band acknowledged alarm cancellation. Live readback is unavailable."
                     let updatedNext = WakeAlarm.nextEffectiveWakeDate()
                     let updatedEpoch = updatedNext.map { Int($0.timeIntervalSince1970) }
                     if updatedEpoch != confirmedEpoch { syncWakeAlarm(force: true) }
                 } else {
+                    currentAlarmAcknowledgement = nil
                     WakeAlarm.bandConfirmedEpoch = nil
                     syncedAlarmEpoch = nil
                     bandAlarmMessage = "Band refused alarm command (code \(cmdResult.resultCode)). Phone alert remains active."
-                }
-            } else if cmdResult.commandOpcode == BandCommand.getAlarmTime.rawValue {
-                guard uuid == BandUUID.commandFrom,
-                      !cmdResult.isPending,
-                      let queryDev = alarmQueryDeviceID,
-                      queryDev == (stressDeviceID ?? peripheral?.identifier.uuidString ?? ""),
-                      alarmQueryExchange?.receive(sequence: cmdResult.originSequence, success: cmdResult.isSuccess) == true else {
-                    return
-                }
-                if cmdResult.isSuccess, let alarmResp = Gen5AlarmTimeResponse.decodeFromCommandResponse(inner) {
-                    if alarmResp.isArmed, let ep = alarmResp.epochSeconds {
-                        syncedAlarmEpoch = ep
-                        alarmWasDisabled = false
-                        WakeAlarm.confirmBandAlarm(deviceID: queryDev, generation: connectionGeneration, epoch: ep)
-                    } else {
-                        syncedAlarmEpoch = nil
-                        alarmWasDisabled = true
-                        WakeAlarm.bandConfirmedEpoch = nil
-                    }
-                    syncWakeAlarm(automatic: true)
                 }
             }
         }
@@ -10609,9 +10611,6 @@ final class BandLink: NSObject, ObservableObject {
             if cmd.opcode == BandHaptics.alarmOpcode || cmd.opcode == BandHaptics.disableOpcode {
                 alarmCommandExchange = HistoryCommandExchange(sequence: seq)
             }
-            if cmd.opcode == BandCommand.getAlarmTime.rawValue {
-                alarmQueryExchange = HistoryCommandExchange(sequence: seq)
-            }
             cmd.onWrite?()
         }
     }
@@ -10788,7 +10787,8 @@ final class BandLink: NSObject, ObservableObject {
         opcode: UInt8,
         targetEpoch: Int?,
         seq: UInt8,
-        simulateATTWriteCompleted: Bool = true
+        simulateATTWriteCompleted: Bool = true,
+        pendingGeneration: UInt64? = nil
     ) {
         preferredBandID = deviceID
         alarmConfirmationDeadline?.cancel()
@@ -10803,7 +10803,7 @@ final class BandLink: NSObject, ObservableObject {
         let targetDate = targetEpoch.map { Date(timeIntervalSince1970: TimeInterval($0)) }
         alarmAwaitingConfirmation = PendingAlarmConfirmation(
             deviceID: deviceID,
-            generation: connectionGeneration,
+            generation: pendingGeneration ?? connectionGeneration,
             opcode: opcode,
             targetEpoch: targetEpoch,
             targetDate: targetDate,
