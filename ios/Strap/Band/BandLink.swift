@@ -1103,6 +1103,7 @@ final class BandLink: NSObject, ObservableObject {
     @Published private(set) var sessionStartedUnix: Int?
     @Published private(set) var lastLiveSession: LiveSessionSummary?
     @Published private(set) var summary: CaptureSummary?
+    private var wakeActionPublicationLogGate = HomeSleepPresentation.WakeActionPublicationLogGate()
     @Published private(set) var lastSleepAnalysis: SleepAnalysis?
     @Published private(set) var estimatedSleepPerformance: Double?
     @Published private(set) var immediateRecoveryDay: DayMetrics?
@@ -2528,6 +2529,7 @@ final class BandLink: NSObject, ObservableObject {
             retainCanonicalProjectionPending()
         }
         preferredBandID = UserDefaults.standard.string(forKey: Keys.preferredBandID)
+        if summary != nil { noteWakeActionPublication(.restored) }
         if let data = UserDefaults.standard.data(forKey: LastBandBatteryReading.storageKey),
            let saved = try? JSONDecoder().decode(LastBandBatteryReading.self, from: data),
            saved.belongs(to: preferredBandID, at: Date()) {
@@ -3138,6 +3140,7 @@ final class BandLink: NSObject, ObservableObject {
     func historyForegroundDidBecomeActive() {
         let now = Date()
         guard foregroundHistoryIntent.activate(at: now) else { return }
+        wakeActionPublicationLogGate = .init()
         hydratePersistedStressMinutesIfNeeded(force: persistedStressMinutes.isEmpty, now: now)
         cancelForegroundHistoryMaintenance()
         if !isConnected { autoConnectIfNeeded() }
@@ -4246,6 +4249,7 @@ final class BandLink: NSObject, ObservableObject {
                     if retained != self.persistedStressMinutes { self.persistedStressMinutes = retained }
                 }
                 self.summary = accepted
+                self.noteWakeActionPublication(.canonical)
                 if let result = finalFresh.stressEngineV2, let reference = result.reference {
                     self.personalStressReferenceSnapshot = (reference, result.diagnostics.modelVersion)
                 } else {
@@ -4480,6 +4484,7 @@ final class BandLink: NSObject, ObservableObject {
                 // qualifies against the now-automatic session. This does not
                 // apply correction bounds or provide onset/staging evidence.
                 self.summary = SavedBandMetrics.restoringManualWake(in: saved, defaults: .standard)
+                self.noteWakeActionPublication(.correction)
                 self.lastSleepAnalysis = nil
                 self.estimatedSleepPerformance = nil
                 self.refreshUpgradePresentationFlags()
@@ -4539,6 +4544,7 @@ final class BandLink: NSObject, ObservableObject {
         saved.sleepSessions = updated
         saved.sleepStaging = saved.latestSleepSession?.staging
         summary = saved
+        noteWakeActionPublication(.correction)
         lastSleepAnalysis = nil
         estimatedSleepPerformance = nil
         persistMetricsSnapshot()
@@ -4570,16 +4576,47 @@ final class BandLink: NSObject, ObservableObject {
         return LiveRRRecord.stressDeviceToken(preferredBandID)
     }
 
-    func manualWakeActionState(for session: SleepSession?) -> HomeSleepPresentation.ManualWakeActionState {
-        guard let session, let latest = summary?.latestSleepSession,
-              session.lifecycleID == latest.lifecycleID else { return .unavailable }
+    private func manualWakeActionDecision(forLatest latest: SleepSession?,
+                                          includeReceiptDiagnostic: Bool = false) -> HomeSleepPresentation.ManualWakeActionDecision {
         let defaults = UserDefaults.standard
-        return HomeSleepPresentation.manualWakeActionState(session: latest,
+        typealias Receipt = HomeSleepPresentation.ManualWakeActionReceipt
+        let loaded = includeReceiptDiagnostic
+            ? Receipt.loadForDiagnostic(from: defaults)
+            : (receipt: Receipt.load(from: defaults), reason: nil)
+        return HomeSleepPresentation.manualWakeActionDecision(session: latest,
             wakePending: summary?.latestSleepWakePending == true,
             manualWakeSessionID: defaults.string(forKey: "strap.manuallyEndedSleepSessionID"),
             manualWakeAtUnix: defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int,
-            actionReceipt: HomeSleepPresentation.ManualWakeActionReceipt.load(from: defaults),
-            sourceToken: manualWakeActionSourceToken)
+            actionReceipt: loaded.receipt,
+            sourceToken: manualWakeActionSourceToken,
+            receiptUnavailableReason: loaded.reason ?? .receiptUnavailable)
+    }
+
+    func manualWakeActionState(for session: SleepSession?) -> HomeSleepPresentation.ManualWakeActionState {
+        guard let session, let latest = summary?.latestSleepSession,
+              session.lifecycleID == latest.lifecycleID else { return .unavailable }
+        return manualWakeActionDecision(forLatest: latest).state
+    }
+
+    /// Only after an actual published or restored summary. Never called by
+    /// a render getter; the signature contains fixed categories/booleans only.
+    private func noteWakeActionPublication(_ lane: HomeSleepPresentation.WakeActionPublicationLane) {
+        let decision = manualWakeActionDecision(forLatest: summary?.latestSleepSession, includeReceiptDiagnostic: true)
+        let signature = HomeSleepPresentation.WakeActionPublicationSignature(decision: decision,
+            wakePending: summary?.latestSleepWakePending == true,
+            onsetPending: summary?.latestSleepOnsetPending == true)
+        switch wakeActionPublicationLogGate.observe(signature) {
+        case .suppress: break
+        case .transition:
+            BLEDiagnosticLog.shared.log(
+                "sleepWakeAction publication=\(lane.rawValue) state=\(decision.state.rawValue) " +
+                "reason=\(decision.reason.rawValue) primaryEligible=\(decision.primaryActionEligible) " +
+                "explicitEligible=\(decision.explicitActionEligible) wakePending=\(signature.wakePending) " +
+                "onsetPending=\(signature.onsetPending)"
+            )
+        case .capReached:
+            BLEDiagnosticLog.shared.log("sleepWakeAction publication=\(lane.rawValue) outcome=transition_cap")
+        }
     }
 
     /// A user's explicit END SLEEP confirms the wake for publication, not
@@ -4630,6 +4667,7 @@ final class BandLink: NSObject, ObservableObject {
             estimatedSleepPerformance = nil
             immediateRecoveryDay = nil
             summary = fresh
+            noteWakeActionPublication(.manualWake)
             persistMetricsSnapshot()
         }
         BLEDiagnosticLog.shared.log("sleepPublication manualWakeConfirmed session=\(session.lifecycleID)")
@@ -5061,6 +5099,7 @@ final class BandLink: NSObject, ObservableObject {
                         }
                         if self.summary != fresh {
                             self.summary = fresh
+                            self.noteWakeActionPublication(.morningProvisional)
                             self.persistMetricsSnapshot()
                         }
                     }
@@ -5195,7 +5234,10 @@ final class BandLink: NSObject, ObservableObject {
                         self.estimatedSleepPerformance = nil
                         self.immediateRecoveryDay = nil
                     }
-                    if self.summary != fresh { self.summary = fresh }
+                    if self.summary != fresh {
+                        self.summary = fresh
+                        self.noteWakeActionPublication(.morningFinal)
+                    }
                     if let report, report.hours >= 0, (session.asleepHours != nil) {
                         self.lastSleepAnalysis = report
                         self.estimatedSleepPerformance = nil
@@ -9211,6 +9253,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         try SleepRecoveryVault.preserve(encoder.encode(updated), key: Keys.summary)
         summary = updated
+        noteWakeActionPublication(.savedWindow)
         lastSleepAnalysis = nil
         estimatedSleepPerformance = nil
         immediateRecoveryDay = nil

@@ -713,7 +713,6 @@ enum HistoricalCaptureRecovery {
         var sizer = AdaptiveBatchSizer(initial: min(4096, max(1, batchSize)), maximum: 4096,
                                        enabled: adaptiveBatching)
         var limit = sizer.size
-        let passStart = Date()
 
         func signature(size: Int, modified: Date) -> String {
             "\(size):\(modified.timeIntervalSince1970)"
@@ -972,6 +971,11 @@ enum HistoricalCaptureRecovery {
             if lhs.modified != rhs.modified { return lhs.modified > rhs.modified }
             return lhs.filename < rhs.filename
         }
+
+        // Finish required integrity discovery before starting the existing
+        // decode/replay allowance. Discovery is not yet a bounded wall-time
+        // stage, but must not consume all progress of the first replay record.
+        let passStart = Date()
 
         for (candidateIdx, candidate) in orderedCandidates.enumerated() {
             let remainingFiles = orderedCandidates.count - candidateIdx

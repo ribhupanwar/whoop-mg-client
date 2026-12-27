@@ -316,6 +316,123 @@ final class HomeSleepPresentationTests: XCTestCase {
         XCTAssertFalse(refined.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap))
     }
 
+    func testWakeActionDiagnosticReportsExactRejectionWithoutChangingEligibility() throws {
+        let (day, original, tap) = actionFixture()
+        typealias Receipt = HomeSleepPresentation.ManualWakeActionReceipt
+        typealias Reason = HomeSleepPresentation.ManualWakeActionReason
+        typealias State = HomeSleepPresentation.ManualWakeActionState
+        let receipt = try XCTUnwrap(Receipt.make(session: original, confirmedAtUnix: tap, sourceToken: "source-A"))
+        let expanded = syntheticSession(original.startUnix, tap + 60)
+        func decide(_ session: SleepSession?, receiptOverride: Receipt? = nil, omitReceipt: Bool = false,
+                    id: String? = nil, at: Int? = nil, source: String? = "source-A",
+                    pending: Bool = true, reason: Reason, state: State) {
+            let chosenReceipt = omitReceipt ? nil : (receiptOverride ?? receipt)
+            let d = HomeSleepPresentation.manualWakeActionDecision(session: session, wakePending: pending,
+                manualWakeSessionID: id ?? original.lifecycleID, manualWakeAtUnix: at ?? tap,
+                actionReceipt: chosenReceipt, sourceToken: source)
+            XCTAssertEqual(d.reason, reason)
+            XCTAssertEqual(d.state, state)
+            XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: session, wakePending: pending,
+                manualWakeSessionID: id ?? original.lifecycleID, manualWakeAtUnix: at ?? tap,
+                actionReceipt: chosenReceipt, sourceToken: source), state)
+            XCTAssertEqual(d.explicitActionEligible, state != .unavailable)
+            XCTAssertEqual(d.primaryActionEligible, state == .offerConfirmation)
+        }
+        decide(nil, reason: .noSession, state: .unavailable)
+        decide(original, reason: .legacyWakeMatches, state: .unavailable)
+        decide(expanded, pending: false, reason: .wakeNotPending, state: .unavailable)
+        decide(expanded, omitReceipt: true, reason: .receiptUnavailable, state: .offerConfirmation)
+        decide(expanded, source: nil, reason: .sourceUnavailable, state: .offerConfirmation)
+        decide(expanded, source: "source-B", reason: .sourceMismatch, state: .offerConfirmation)
+        decide(expanded, id: "1-2", reason: .legacyReceiptMismatch, state: .offerConfirmation)
+        decide(expanded, at: tap - 1, reason: .legacyReceiptMismatch, state: .offerConfirmation)
+        decide(syntheticSession(original.startUnix + 1, tap + 60), reason: .onsetMismatch, state: .offerConfirmation)
+        decide(syntheticSession(original.startUnix, day + 86_401), reason: .wakeDayMismatch, state: .offerConfirmation)
+        var altered = expanded
+        altered.timezoneIdentifier = nil
+        decide(altered, reason: .currentTimezoneUnavailable, state: .offerConfirmation)
+        altered.timezoneIdentifier = "Asia/Kolkata"
+        decide(altered, reason: .timezoneMismatch, state: .offerConfirmation)
+        altered.timezoneIdentifier = "UTC"
+        altered.resumptionWakeUnix = tap + 1
+        decide(altered, reason: .resumptionMismatch, state: .offerConfirmation)
+        altered.resumptionWakeUnix = tap + 61
+        decide(altered, reason: .currentResumptionInvalid, state: .offerConfirmation)
+        let changedVersion = SleepSession(version: original.version + 1, sourceStartUnix: expanded.startUnix,
+            startUnix: expanded.startUnix, endUnix: expanded.endUnix, staging: .unavailable, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: expanded.endUnix, timezoneIdentifier: "UTC")
+        decide(changedVersion, reason: .versionMismatch, state: .offerConfirmation)
+        let edited = SleepSession(version: original.version, sourceStartUnix: expanded.startUnix,
+            startUnix: expanded.startUnix, endUnix: expanded.endUnix, staging: .unavailable, heartRate: [],
+            movementBouts: 0, isEdited: true, sourceEndUnix: expanded.endUnix, timezoneIdentifier: "UTC")
+        decide(edited, reason: .edited, state: .unavailable)
+        let invalidBounds = SleepSession(version: original.version, sourceStartUnix: expanded.startUnix,
+            startUnix: expanded.startUnix + 1, endUnix: expanded.endUnix, staging: .unavailable, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: expanded.endUnix, timezoneIdentifier: "UTC")
+        decide(invalidBounds, reason: .currentBoundsInvalid, state: .offerConfirmation)
+        XCTAssertEqual(receipt.expandedPromptRejection(original, sourceToken: "source-A",
+            savedWakeSessionID: original.lifecycleID, savedWakeAtUnix: tap), .notExpandedAfterTap)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt)) as? [String: Any])
+        func modified(_ key: String, value: Int) throws -> Receipt {
+            var mutant = encoded
+            mutant[key] = value
+            return try JSONDecoder().decode(Receipt.self, from: JSONSerialization.data(withJSONObject: mutant))
+        }
+        let badBounds = try modified("acknowledgedEndUnix", value: original.startUnix)
+        XCTAssertEqual(badBounds.expandedPromptRejection(expanded, sourceToken: "source-A",
+            savedWakeSessionID: "\(original.startUnix)-\(original.startUnix)", savedWakeAtUnix: tap), .originalBoundsInvalid)
+        let badResume = try modified("resumptionWakeUnix", value: tap + 1)
+        altered = expanded
+        altered.resumptionWakeUnix = tap + 1
+        decide(altered, receiptOverride: badResume, reason: .originalResumptionInvalid, state: .offerConfirmation)
+        decide(expanded, reason: .acknowledged, state: .acknowledgedAwaitingEvidence)
+        XCTAssertFalse(expanded.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap))
+    }
+
+    func testWakeActionPublicationGateDeduplicatesAndBoundsDiagnosticTransitions() {
+        typealias H = HomeSleepPresentation
+        let offered = H.WakeActionPublicationSignature(decision: .init(state: .offerConfirmation, reason: .onsetMismatch),
+            wakePending: true, onsetPending: false)
+        let acknowledged = H.WakeActionPublicationSignature(decision: .init(state: .acknowledgedAwaitingEvidence, reason: .acknowledged),
+            wakePending: true, onsetPending: false)
+        var gate = H.WakeActionPublicationLogGate()
+        XCTAssertEqual(gate.observe(offered), .transition)
+        for _ in 0..<100 { XCTAssertEqual(gate.observe(offered), .suppress) }
+        XCTAssertEqual(gate.observe(acknowledged), .transition)
+        for i in 2..<H.WakeActionPublicationLogGate.limit {
+            XCTAssertEqual(gate.observe(i.isMultiple(of: 2) ? offered : acknowledged), .transition)
+        }
+        XCTAssertEqual(gate.observe(offered), .capReached)
+        XCTAssertEqual(gate.observe(offered), .suppress)
+        XCTAssertEqual(gate.observe(acknowledged), .suppress)
+        // A new real foreground activation starts a fresh diagnostic budget.
+        gate = .init()
+        XCTAssertEqual(gate.observe(acknowledged), .transition)
+    }
+
+    func testWakeActionReceiptLoadDiagnosticDistinguishesUnavailableWithoutAdmittingNewData() throws {
+        let (_, original, tap) = actionFixture()
+        typealias Receipt = HomeSleepPresentation.ManualWakeActionReceipt
+        let suite = "WakeReceiptDiagnostic-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNil(Receipt.load(from: defaults))
+        XCTAssertEqual(Receipt.loadForDiagnostic(from: defaults).reason, .receiptAbsent)
+        defaults.set("wrong type", forKey: Receipt.defaultsKey)
+        XCTAssertNil(Receipt.load(from: defaults))
+        XCTAssertEqual(Receipt.loadForDiagnostic(from: defaults).reason, .receiptMalformed)
+        defaults.set(Data("bad JSON".utf8), forKey: Receipt.defaultsKey)
+        XCTAssertNil(Receipt.load(from: defaults))
+        XCTAssertEqual(Receipt.loadForDiagnostic(from: defaults).reason, .receiptMalformed)
+        defaults.set(Data(repeating: 0, count: 4097), forKey: Receipt.defaultsKey)
+        XCTAssertNil(Receipt.load(from: defaults))
+        XCTAssertEqual(Receipt.loadForDiagnostic(from: defaults).reason, .receiptOversized)
+        Receipt.record(session: original, confirmedAtUnix: tap, sourceToken: "source-A", defaults: defaults)
+        let read = Receipt.loadForDiagnostic(from: defaults)
+        XCTAssertNil(read.reason)
+        XCTAssertEqual(read.receipt, Receipt.load(from: defaults))
+    }
+
     private func actionFixture() -> (Int, SleepSession, Int) {
         // A synthetic Gregorian midnight in UTC.
         let day = 1_800_000_000 - (1_800_000_000 % 86_400)

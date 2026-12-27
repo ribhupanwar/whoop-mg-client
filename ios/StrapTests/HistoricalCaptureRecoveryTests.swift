@@ -676,6 +676,74 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 5)
     }
 
+    func testEqualCapturePrefixDigestReusePreservesValidationAndAppendTargets() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("prefix.fixture")
+        // Cross the 256 KiB read boundary; these bytes are synthetic and are
+        // interpreted only by the existing streaming prefix verifier.
+        let original = Data(repeating: 0x5A, count: 256 * 1024 + 37)
+        try original.write(to: file)
+        let prior = Int64(original.count)
+        let digest = try XCTUnwrap(HistoryDatabase.prefixSHA256(of: file, byteCount: prior))
+        let equal = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: prior
+        )
+        XCTAssertEqual(equal.fileSize, prior)
+        XCTAssertEqual(equal.prefixBytes, prior)
+        XCTAssertEqual(equal.prefixSha256, digest)
+        let unbound = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: prior
+        )
+        XCTAssertEqual(unbound.prefixSha256, digest)
+
+        let appended = Data(repeating: 0x2F, count: 1024)
+        let handle = try FileHandle(forWritingTo: file)
+        _ = try handle.seekToEnd()
+        try handle.write(contentsOf: appended)
+        try handle.close()
+        let target = prior + Int64(appended.count)
+        let targetDigest = try XCTUnwrap(HistoryDatabase.prefixSHA256(of: file, byteCount: target))
+        let samePriorAfterAppend = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: prior
+        )
+        XCTAssertEqual(samePriorAfterAppend.fileSize, target)
+        XCTAssertEqual(samePriorAfterAppend.prefixSha256, digest)
+        let grown = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: target
+        )
+        XCTAssertEqual(grown.prefixBytes, target)
+        XCTAssertEqual(grown.prefixSha256, targetDigest)
+        let empty = try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: 0
+        )
+        XCTAssertEqual(empty.fileSize, target)
+        XCTAssertNil(empty.prefixSha256)
+        XCTAssertThrowsError(try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: nil, targetPrefixBytes: prior
+        ))
+        XCTAssertThrowsError(try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: prior - 1
+        ))
+        XCTAssertThrowsError(try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: target + 1
+        ))
+
+        let previousModified = try XCTUnwrap(file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        var changed = original + appended
+        changed[256 * 1024] ^= 1
+        try changed.write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: previousModified], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: prior
+        ), "An equal target length must never trust the prior digest without re-reading the bytes")
+        XCTAssertThrowsError(try HistoryDatabase.verifiedPrefixSnapshot(
+            of: file, expectedPriorBytes: prior, expectedPriorSha256: digest, targetPrefixBytes: target
+        ))
+        XCTAssertEqual(try Data(contentsOf: file), changed, "Verification must not modify evidence")
+    }
+
     func testPrefixIntegrityRejectsMismatchedPriorPrefixAndSameSizeReplacement() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let captures = root.appendingPathComponent("captures", isDirectory: true)
@@ -854,4 +922,89 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         XCTAssertLessThan(elapsed, 5.0)
         XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 240)
     }
+
+    func testReplayWallAllowanceStartsAfterRequiredCaptureDiscovery() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let captures = root.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = try HistoryDatabase(url: root.appendingPathComponent("history.sqlite"))
+        let source = "BAND-REPLAY-WALL-ALLOWANCE"
+        let channel = "fd4b0005-cce1-4033-93ce-002d5875f58a"
+
+        func createCapture(_ filename: String, unix: UInt32, sequence: UInt32) throws -> (URL, Data) {
+            var data = CaptureRecord.fileHeader
+            // The first complete marker advances a safe checkpoint but adds no
+            // decoded rows. An already-expired wall allowance used to stop here.
+            try CaptureRecord.append(.marker, channel: channel, seconds: 0,
+                                     payload: Data("synthetic marker".utf8), to: &data)
+            let frame = makeV26WireFrame(unix: unix, sequence: sequence, value: 11)
+            let wire = Gen5Frame.build(frame)
+            let split = wire.count / 2
+            for part in [Data(wire.prefix(split)), Data(wire.dropFirst(split))] {
+                try CaptureRecord.append(.chunk, channel: channel, seconds: 1,
+                                         payload: part, to: &data)
+            }
+            let file = captures.appendingPathComponent(filename)
+            try data.write(to: file)
+            try database.registerCaptureSource(filename: filename, source: source)
+            return (file, data)
+        }
+
+        let (completedFile, completedBytes) = try createCapture(
+            "complete.strapcap", unix: 1_797_800_000, sequence: 1)
+        let initial = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, rebuildOpticalBeforeReturn: false,
+            sourceResolver: { _ in source })
+        XCTAssertTrue(initial.completed)
+        XCTAssertEqual(initial.filesProcessed, 1)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 1)
+        let completedEntry = try XCTUnwrap(database.captureInventoryEntry(filename: completedFile.lastPathComponent))
+        XCTAssertEqual(completedEntry.prefixBytes, Int64(completedBytes.count))
+        XCTAssertEqual(completedEntry.committedOffset, Int64(completedBytes.count))
+
+        let (pending, pendingBytes) = try createCapture("pending.strapcap", unix: 1_797_800_100, sequence: 2)
+        let budget = HistoricalCaptureRecovery.ReplayBudget(maxFilesPerPass: 16,
+            maxBytesPerPass: 4 * 1024 * 1024, maxWallTimeSeconds: 0.75)
+        let started = ProcessInfo.processInfo.systemUptime
+        let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, budget: budget,
+            rebuildOpticalBeforeReturn: false,
+            sourceResolver: { filename in
+                // Existing source resolution is invoked inside discovery,
+                // before verified-prefix comparison and the completed-file skip.
+                if filename == completedFile.lastPathComponent {
+                    Thread.sleep(forTimeInterval: 0.85)
+                }
+                return source
+            })
+        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - started, 0.75)
+        XCTAssertTrue(audit.completed, "Required discovery must not consume the entire decode allowance")
+        XCTAssertEqual(audit.filesProcessed, 1)
+        XCTAssertEqual(audit.newlyInsertedRevisionRecords, 1)
+        XCTAssertEqual(audit.failedTransactions, 0)
+        let pendingEntry = try XCTUnwrap(database.captureInventoryEntry(filename: pending.lastPathComponent))
+        XCTAssertEqual(pendingEntry.committedOffset, Int64(pendingBytes.count))
+        XCTAssertEqual(pendingEntry.prefixBytes, Int64(pendingBytes.count))
+        XCTAssertTrue(pendingEntry.v18Complete && pendingEntry.revisionComplete)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 2)
+
+        // Cancellation is still incomplete and must not advance the next file.
+        let (cancelled, cancelledBytes) = try createCapture("cancelled.strapcap",
+            unix: 1_797_800_200, sequence: 3)
+        let cancelledAudit = try HistoricalCaptureRecovery.replayIntoAudited(
+            directory: captures, database: database, budget: budget,
+            rebuildOpticalBeforeReturn: false,
+            sourceResolver: { _ in source }, shouldContinue: { false })
+        XCTAssertFalse(cancelledAudit.completed)
+        XCTAssertEqual(cancelledAudit.filesProcessed, 0)
+        XCTAssertEqual(cancelledAudit.bytesProcessed, 0)
+        let cancelledEntry = try XCTUnwrap(database.captureInventoryEntry(filename: cancelled.lastPathComponent))
+        XCTAssertEqual(cancelledEntry.committedOffset, 0)
+        XCTAssertEqual(try database.revisionEvidenceCounts(source: source)[26], 2)
+        XCTAssertEqual(try Data(contentsOf: completedFile), completedBytes)
+        XCTAssertEqual(try Data(contentsOf: pending), pendingBytes)
+        XCTAssertEqual(try Data(contentsOf: cancelled), cancelledBytes)
+    }
+
 }

@@ -2245,6 +2245,11 @@ final class HistoryDatabase {
 
         var priorHasher = SHA256()
         var targetHasher = SHA256()
+        // Discovery commonly verifies the same committed prefix. Hash that
+        // exact byte range once, but reuse its digest only after the existing
+        // prior-digest comparison succeeds. Never skip reading or validation.
+        let equalPrefix = expectedPriorBytes > 0 && targetPrefixBytes == expectedPriorBytes
+        var verifiedPriorDigest: String?
         var offset: Int64 = 0
 
         while offset < targetPrefixBytes {
@@ -2261,13 +2266,14 @@ final class HistoryDatabase {
             if expectedPriorBytes > 0 && offset < expectedPriorBytes {
                 priorHasher.update(data: chunk)
             }
-            targetHasher.update(data: chunk)
+            if !equalPrefix { targetHasher.update(data: chunk) }
             offset += Int64(chunk.count)
             if expectedPriorBytes > 0 && offset == expectedPriorBytes {
                 let priorDigest = priorHasher.finalize().map { String(format: "%02x", $0) }.joined()
                 guard priorDigest == expectedPriorSha256 else {
                     throw Failure(message: "Capture prefix digest mismatch — existing prefix modified.")
                 }
+                verifiedPriorDigest = priorDigest
             }
         }
 
@@ -2281,7 +2287,13 @@ final class HistoryDatabase {
             throw Failure(message: "Capture file changed or shrunk during prefix verification.")
         }
 
-        let targetDigest = targetHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let targetDigest: String
+        if equalPrefix {
+            guard let verifiedPriorDigest else { throw Failure(message: "Missing or inconsistent prior prefix digest.") }
+            targetDigest = verifiedPriorDigest
+        } else {
+            targetDigest = targetHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }
         return (fileSize: sizeAfter, prefixBytes: targetPrefixBytes, prefixSha256: targetDigest)
     }
 
