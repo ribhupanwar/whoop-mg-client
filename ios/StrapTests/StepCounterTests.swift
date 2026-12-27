@@ -316,7 +316,8 @@ final class StepCounterTests: XCTestCase {
     func testStep01NilCounterTombstoneUnknownVsMeasuredZeroByte56AndDeviceScopedLedger() async throws {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
-        let now = Date(timeIntervalSince1970: 1_798_000_400)
+        // Keep the Dec 24 DayMetrics fixtures within the FitnessAge as-of window.
+        let now = Date(timeIntervalSince1970: 1_798_113_600) // 2026-12-24 12:00 UTC
         let start = Int(cal.startOfDay(for: now).timeIntervalSince1970)
 
         func auxSample(_ unix: Int, steps: Int?, hr: Int = 70, byte56: UInt8?) -> V18Sample {
