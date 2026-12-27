@@ -6,6 +6,7 @@ struct HealthHubView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showingECGArchive = false
+    @State private var showingFoodDiary = false
 
     private var demo: Bool { store.isPreview }
 
@@ -15,6 +16,7 @@ struct HealthHubView: View {
                 healthspanHero
                 healthMonitorCard
                 stressMonitorCard
+                foodDiaryCard
                 if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel)
                     || store.band.durableRevisionFrameCounts[16, default: 0] > 0
                     || store.band.durableRevisionFrameCounts[17, default: 0] > 0 {
@@ -33,6 +35,9 @@ struct HealthHubView: View {
             }
         }
         .strapTabTypography("Health")
+        .sheet(isPresented: $showingFoodDiary) {
+            NavigationStack { FoodDiaryView() }
+        }
         .sheet(isPresented: $showingECGArchive) {
             NavigationStack {
                 ECGArchiveView { try await store.band.archivedECGSegments() }
@@ -43,6 +48,30 @@ struct HealthHubView: View {
                     }
             }
         }
+    }
+
+    private var foodDiaryCard: some View {
+        Button { showingFoodDiary = true } label: {
+            Panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 6) {
+                        SectionTitle("FOOD DIARY")
+                        Text("Scan a label, barcode or meal photo")
+                            .font(StrapTypography.body(14, weight: .semibold))
+                            .foregroundStyle(Color.appFG)
+                        Text("Private intake estimates · no subscription")
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(Color.appMuted)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(demo)
+        .accessibilityIdentifier("healthHub.foodDiary")
+        .padding(.bottom, AppLayout.cardSpacing)
     }
 
     private var passiveECGCard: some View {
