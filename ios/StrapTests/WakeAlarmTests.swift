@@ -121,22 +121,27 @@ final class WakeAlarmTests: XCTestCase {
         XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
         XCTAssertNil(WakeAlarm.bandConfirmedDeviceID)
 
-        // GET_ALARM_TIME (0x43) armed vs disabled decoding
-        var armedFrame: [UInt8] = [0x24, 1, BandCommand.getAlarmTime.rawValue, 1, 0x01, 4, 1, 1]
+        // Candidate 0x43 fixture decoding must not expose a sendable command.
+        XCTAssertNil(BandCommand(rawValue: 0x43))
+        // Armed vs disabled decoding (synthetic responses only).
+        var armedFrame: [UInt8] = [0x24, 1, 0x43, 1, 0x01, 4, 1, 1]
         for shift in stride(from: 0, to: 32, by: 8) {
             armedFrame.append(UInt8(truncatingIfNeeded: UInt32(targetEpoch) >> shift))
         }
         let parsedArmed = try XCTUnwrap(Gen5AlarmTimeResponse.decodeFromCommandResponse(armedFrame))
         XCTAssertTrue(parsedArmed.isArmed)
         XCTAssertEqual(parsedArmed.epochSeconds, targetEpoch)
+        var wrongOpcode = armedFrame
+        wrongOpcode[2] = 0x44
+        XCTAssertNil(Gen5AlarmTimeResponse.decodeFromCommandResponse(wrongOpcode))
 
-        let disabledFrame: [UInt8] = [0x24, 2, BandCommand.getAlarmTime.rawValue, 2, 0x01, 1, 0]
+        let disabledFrame: [UInt8] = [0x24, 2, 0x43, 2, 0x01, 1, 0]
         let parsedDisabled = try XCTUnwrap(Gen5AlarmTimeResponse.decodeFromCommandResponse(disabledFrame))
         XCTAssertFalse(parsedDisabled.isArmed)
         XCTAssertNil(parsedDisabled.epochSeconds)
 
         // Failed result code does not decode as confirmed
-        let failedFrame: [UInt8] = [0x24, 3, BandCommand.getAlarmTime.rawValue, 3, 0x05, 4, 1, 1, 0, 0, 0, 0]
+        let failedFrame: [UInt8] = [0x24, 3, 0x43, 3, 0x05, 4, 1, 1, 0, 0, 0, 0]
         XCTAssertNil(Gen5AlarmTimeResponse.decodeFromCommandResponse(failedFrame))
     }
 
