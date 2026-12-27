@@ -264,12 +264,15 @@ struct SleepAnalysisView: View {
                 .fixedSize(horizontal: false, vertical: true)
             if !demo, canEndSleepNow {
                 Button(action: requestEndSleepNow) {
-                    Label("End Sleep Now", systemImage: "stop.circle")
+                    Label(wakeAwaitingAdditionalEvidence ? "Confirm Wake Again" : "End Sleep Now",
+                          systemImage: "stop.circle")
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.appSleep)
-                .accessibilityHint("Complete sleep processing while keeping automatic wake detection")
+                .accessibilityHint(wakeAwaitingAdditionalEvidence
+                    ? "Confirm again only if you went back to sleep"
+                    : "Complete sleep processing while keeping automatic wake detection")
                 .padding(.top, 12)
             }
         }
@@ -324,6 +327,9 @@ struct SleepAnalysisView: View {
 
     private var performanceCaption: String {
         if demo { return "Sample night" }
+        if wakeAwaitingAdditionalEvidence {
+            return "Wake acknowledged. Verifying additional band history. Confirm again only if you slept again."
+        }
         if store.band.isReconcilingSleepUpgrade { return "Updating the saved night…" }
         if sleepPending {
             return store.band.summary?.latestSleepWakePending == false
@@ -460,6 +466,10 @@ struct SleepAnalysisView: View {
         correctedSleepStart = Date(timeIntervalSince1970: Double(snapshot.displayed[0]))
         correctedSleepEnd = Date(timeIntervalSince1970: Double(snapshot.displayed[1]))
         showSleepEditor = true
+    }
+
+    private var wakeAwaitingAdditionalEvidence: Bool {
+        store.band.manualWakeActionState(for: session) == .acknowledgedAwaitingEvidence
     }
 
     private var canEndSleepNow: Bool {

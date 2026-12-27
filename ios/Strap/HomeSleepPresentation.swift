@@ -27,6 +27,127 @@ enum HomeSleepPresentation: Equatable {
         return !session.matchesManualWake(sessionID: manualWakeSessionID, confirmedAtUnix: manualWakeAtUnix)
     }
 
+    /// Acknowledging an action does not certify later sensor-derived sleep.
+    /// This receipt is used by presentation only, never by sleep publication,
+    /// the detector, scoring, history sync, or the physiological wake receipt.
+    struct ManualWakeActionReceipt: Codable, Equatable {
+        static let defaultsKey = "strap.sleep.manualWakeAction.v1"
+
+        let sourceStartUnix: Int
+        let acknowledgedEndUnix: Int
+        let confirmedAtUnix: Int
+        let sessionVersion: Int
+        let recordedTimezone: String
+        let wakeDayKey: String
+        let sourceToken: String
+        let resumptionWakeUnix: Int?
+
+        private var sessionID: String { "\(sourceStartUnix)-\(acknowledgedEndUnix)" }
+
+        // Historical row timestamps are UInt32 Unix seconds; the exclusive
+        // interval end may be one second beyond the last representable row.
+        private static func validUnix(_ unix: Int) -> Bool {
+            guard let value = UInt64(exactly: unix) else { return false }
+            return value > 0 && value <= UInt64(UInt32.max) + 1
+        }
+
+        private static func calendar(for session: SleepSession) -> Calendar? {
+            guard !session.isEdited, validUnix(session.sourceStartUnix),
+                  session.startUnix == session.sourceStartUnix,
+                  validUnix(session.endUnix), session.endUnix > session.startUnix,
+                  session.endUnix - session.startUnix <= 24 * 3600,
+                  let identifier = session.timezoneIdentifier,
+                  let zone = TimeZone(identifier: identifier) else { return nil }
+            if let resumed = session.resumptionWakeUnix,
+               !(session.startUnix < resumed && resumed < session.endUnix) { return nil }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            return calendar
+        }
+
+        private static func day(at unix: Int, calendar: Calendar) -> String {
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(unix)), calendar: calendar)
+        }
+
+        static func make(session: SleepSession, confirmedAtUnix: Int,
+                         sourceToken: String?) -> Self? {
+            guard let sourceToken, !sourceToken.isEmpty,
+                  let calendar = calendar(for: session),
+                  let timezone = session.timezoneIdentifier,
+                  validUnix(confirmedAtUnix), session.endUnix <= confirmedAtUnix else { return nil }
+            let wakeDay = day(at: session.endUnix - 1, calendar: calendar)
+            guard day(at: confirmedAtUnix, calendar: calendar) == wakeDay else { return nil }
+            return .init(sourceStartUnix: session.sourceStartUnix, acknowledgedEndUnix: session.endUnix,
+                         confirmedAtUnix: confirmedAtUnix, sessionVersion: session.version,
+                         recordedTimezone: timezone, wakeDayKey: wakeDay, sourceToken: sourceToken,
+                         resumptionWakeUnix: session.resumptionWakeUnix)
+        }
+
+        static func load(from defaults: UserDefaults) -> Self? {
+            guard let data = defaults.data(forKey: defaultsKey), data.count <= 4096 else { return nil }
+            return try? JSONDecoder().decode(Self.self, from: data)
+        }
+
+        /// One bounded value, recorded only by the existing accepted manual
+        /// action. The old wake receipt still owns publication eligibility.
+        static func record(session: SleepSession, confirmedAtUnix: Int,
+                           sourceToken: String?, defaults: UserDefaults) {
+            guard let receipt = make(session: session, confirmedAtUnix: confirmedAtUnix,
+                                     sourceToken: sourceToken),
+                  let data = try? JSONEncoder().encode(receipt) else {
+                defaults.removeObject(forKey: defaultsKey)
+                return
+            }
+            defaults.set(data, forKey: defaultsKey)
+        }
+
+        /// Fail closed on legacy/mismatched/torn receipts, unknown identity,
+        /// another wake day or onset, and changed corroborated resumption.
+        /// A same-onset frontier extension alone need not demand a repeated
+        /// action. Wake confirmation and score eligibility still remain pending.
+        func coversExpandedPrompt(_ session: SleepSession, sourceToken: String?,
+                                  savedWakeSessionID: String?, savedWakeAtUnix: Int?) -> Bool {
+            guard let calendar = Self.calendar(for: session),
+                  let sourceToken, !sourceToken.isEmpty, sourceToken == self.sourceToken,
+                  savedWakeSessionID == sessionID, savedWakeAtUnix == confirmedAtUnix,
+                  Self.validUnix(sourceStartUnix), Self.validUnix(acknowledgedEndUnix),
+                  Self.validUnix(confirmedAtUnix), sourceStartUnix < acknowledgedEndUnix,
+                  acknowledgedEndUnix <= confirmedAtUnix,
+                  session.sourceStartUnix == sourceStartUnix,
+                  session.version == sessionVersion,
+                  session.timezoneIdentifier == recordedTimezone,
+                  session.resumptionWakeUnix == resumptionWakeUnix,
+                  session.endUnix > confirmedAtUnix else { return false }
+            // A decoded receipt must also be valid for the original window,
+            // not just the longer current one. Impossible markers at or after
+            // its acknowledged end cannot suppress a genuine return-to-sleep.
+            if let resumed = resumptionWakeUnix,
+               !(sourceStartUnix < resumed && resumed < acknowledgedEndUnix) { return false }
+            return Self.day(at: acknowledgedEndUnix - 1, calendar: calendar) == wakeDayKey &&
+                   Self.day(at: confirmedAtUnix, calendar: calendar) == wakeDayKey &&
+                   Self.day(at: session.endUnix - 1, calendar: calendar) == wakeDayKey
+        }
+    }
+
+    enum ManualWakeActionState: Equatable {
+        case unavailable, offerConfirmation, acknowledgedAwaitingEvidence
+    }
+
+    static func manualWakeActionState(session: SleepSession?, wakePending: Bool,
+                                      manualWakeSessionID: String?, manualWakeAtUnix: Int?,
+                                      actionReceipt: ManualWakeActionReceipt?,
+                                      sourceToken: String?) -> ManualWakeActionState {
+        guard shouldOfferEndSleep(session: session, wakePending: wakePending,
+                                  manualWakeSessionID: manualWakeSessionID,
+                                  manualWakeAtUnix: manualWakeAtUnix), let session else { return .unavailable }
+        if actionReceipt?.coversExpandedPrompt(session, sourceToken: sourceToken,
+                                               savedWakeSessionID: manualWakeSessionID,
+                                               savedWakeAtUnix: manualWakeAtUnix) == true {
+            return .acknowledgedAwaitingEvidence
+        }
+        return .offerConfirmation
+    }
+
     /// Quick-mode bedtime is an intent marker, not a detected sleep boundary.
     /// Only an overlapping current, eligible session can be acknowledged by
     /// that explicit wake action; never choose an unrelated cached night.

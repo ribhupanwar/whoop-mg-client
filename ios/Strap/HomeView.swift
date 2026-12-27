@@ -977,11 +977,14 @@ struct HomeView: View {
 
     private var provisionalSleepNotice: some View {
         let session = store.band.latestSleepSession
+        let wakeAction = store.band.manualWakeActionState(for: session)
         return HomeSleepStatusCard(style: .pending(onsetPending: store.band.summary?.latestSleepOnsetPending == true),
             durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
-            isProcessing: store.sleepLifecycle.phase == .processing) {
-            if let session, store.band.shouldOfferManualSleepEnd(for: session) {
+            isProcessing: store.sleepLifecycle.phase == .processing,
+            wakeAcknowledgedAwaitingEvidence: wakeAction == .acknowledgedAwaitingEvidence) {
+            if let session, store.band.shouldOfferManualSleepEnd(for: session),
+               wakeAction == .offerConfirmation {
                 endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.pendingEndSleep")
             }
         }
@@ -991,11 +994,14 @@ struct HomeView: View {
 
     private var sleepDetectedCard: some View {
         let session = store.band.latestSleepSession
+        let wakeAction = store.band.manualWakeActionState(for: session)
         return HomeSleepStatusCard(style: .detected,
             durationText: session.map { $0.displayAsleepDuration ?? CoachFormat.duration($0.timeInBedHours) + " in bed" },
             startText: session.map { Date(timeIntervalSince1970: Double($0.startUnix)).formatted(date: .omitted, time: .shortened) },
-            isProcessing: store.sleepLifecycle.phase == .processing) {
-            if let session, store.band.shouldOfferManualSleepEnd(for: session) {
+            isProcessing: store.sleepLifecycle.phase == .processing,
+            wakeAcknowledgedAwaitingEvidence: wakeAction == .acknowledgedAwaitingEvidence) {
+            if let session, store.band.shouldOfferManualSleepEnd(for: session),
+               wakeAction == .offerConfirmation {
                 endSleepButton(sessionID: session.lifecycleID, identifier: "home.sleep.endSleep")
             }
         }

@@ -12,14 +12,17 @@ struct HomeSleepStatusCard<EndSleepAction: View>: View {
     let durationText: String?
     let startText: String?
     let isProcessing: Bool
+    let wakeAcknowledgedAwaitingEvidence: Bool
     private let endSleepAction: EndSleepAction
 
     init(style: HomeSleepStatusCardStyle, durationText: String?, startText: String?,
-         isProcessing: Bool, @ViewBuilder endSleepAction: () -> EndSleepAction) {
+         isProcessing: Bool, wakeAcknowledgedAwaitingEvidence: Bool = false,
+         @ViewBuilder endSleepAction: () -> EndSleepAction) {
         self.style = style
         self.durationText = durationText
         self.startText = startText
         self.isProcessing = isProcessing
+        self.wakeAcknowledgedAwaitingEvidence = wakeAcknowledgedAwaitingEvidence
         self.endSleepAction = endSleepAction()
     }
 
@@ -29,7 +32,8 @@ struct HomeSleepStatusCard<EndSleepAction: View>: View {
             case .detected:
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(isProcessing ? "Sleep Processing" : "Sleep Detected")
+                        Text(wakeAcknowledgedAwaitingEvidence ? "Wake Acknowledged" :
+                             (isProcessing ? "Sleep Processing" : "Sleep Detected"))
                             .font(StrapTypography.body(16, weight: .medium))
                             .foregroundStyle(Color.appFG)
                             .accessibilityIdentifier("home.sleep.status.title")
@@ -52,8 +56,9 @@ struct HomeSleepStatusCard<EndSleepAction: View>: View {
                         SleepCrescentGlyph(size: 16, color: Color.appSleep)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(isProcessing ? "SLEEP PROCESSING" :
-                                 (onsetPending ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING"))
+                            Text(wakeAcknowledgedAwaitingEvidence ? "WAKE ACKNOWLEDGED" :
+                                 (isProcessing ? "SLEEP PROCESSING" :
+                                 (onsetPending ? "SLEEP CONFIRMATION PENDING" : "WAKE CONFIRMATION PENDING")))
                                 .font(StrapTypography.body(12, weight: .bold))
                                 .foregroundStyle(Color.appSleep)
                             Text(message)
@@ -90,6 +95,9 @@ struct HomeSleepStatusCard<EndSleepAction: View>: View {
     }
 
     private var message: String {
+        if wakeAcknowledgedAwaitingEvidence {
+            return "Verifying additional band history. If you slept again, confirm wake in Sleep Details."
+        }
         if isProcessing {
             return "Calculating your sleep stats. Your results will appear automatically."
         }

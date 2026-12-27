@@ -119,6 +119,210 @@ final class HomeSleepPresentationTests: XCTestCase {
         XCTAssertEqual(target(midnight, midnight + 7 * 3600 + 300, nextNight), nextNight.lifecycleID)
     }
 
+    // Relative timing from the reproduced moving archive frontier, not
+    // personal capture data or an algorithm threshold.
+    func testActionReceiptSuppressesRepeatedHomePromptWithoutConfirmingExpandedWake() throws {
+        let (day, original, tap) = actionFixture()
+        let suite = "SleepWakeAction-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = HomeSleepPresentation.ManualWakeActionReceipt.defaultsKey
+        defaults.set(original.lifecycleID, forKey: "strap.manuallyEndedSleepSessionID")
+        defaults.set(tap, forKey: "strap.manuallyEndedSleepAtUnix")
+        HomeSleepPresentation.ManualWakeActionReceipt.record(session: original, confirmedAtUnix: tap,
+            sourceToken: "source-A", defaults: defaults)
+        let originalReceipt = try XCTUnwrap(defaults.data(forKey: key))
+        let relaunched = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let receipt = try XCTUnwrap(HomeSleepPresentation.ManualWakeActionReceipt.load(from: relaunched))
+
+        for offset in [58, 323, 429, 1300, 58] {
+            let expanded = syntheticSession(day + 37 * 60, tap + offset)
+            XCTAssertFalse(expanded.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap),
+                "A manual action cannot authorize physiological sleep after its tap")
+            var summary = CaptureSummary.empty
+            summary.sleepSessions = [expanded]
+            let restored = try XCTUnwrap(SavedBandMetrics.restoringManualWake(in: summary, defaults: relaunched))
+            XCTAssertTrue(restored.latestSleepWakePending)
+            XCTAssertNil(restored.confirmedWakeSessionID)
+            XCTAssertTrue(HomeSleepPresentation.shouldOfferEndSleep(session: expanded, wakePending: true,
+                manualWakeSessionID: original.lifecycleID, manualWakeAtUnix: tap),
+                "The explicit Sleep Details action remains available")
+            XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: expanded,
+                wakePending: restored.latestSleepWakePending, manualWakeSessionID: original.lifecycleID,
+                manualWakeAtUnix: tap, actionReceipt: receipt, sourceToken: "source-A"),
+                .acknowledgedAwaitingEvidence)
+            XCTAssertEqual(relaunched.data(forKey: key), originalReceipt,
+                "Refresh must not create a new tap or broaden the original receipt")
+            XCTAssertEqual(relaunched.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int, tap)
+        }
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey(key), "Do not export local device-bound action receipts")
+    }
+
+    func testExpandedAcknowledgmentIsBoundToCurrentSourceNightAndRecordedResumption() throws {
+        let (day, original, tap) = actionFixture()
+        let receipt = try XCTUnwrap(HomeSleepPresentation.ManualWakeActionReceipt.make(session: original,
+            confirmedAtUnix: tap, sourceToken: "source-A"))
+        let expanded = syntheticSession(original.startUnix, tap + 500)
+        func state(_ session: SleepSession?, source: String? = "source-A", pending: Bool = true,
+                   id: String? = nil, at: Int? = nil) -> HomeSleepPresentation.ManualWakeActionState {
+            HomeSleepPresentation.manualWakeActionState(session: session, wakePending: pending,
+                manualWakeSessionID: id ?? original.lifecycleID, manualWakeAtUnix: at ?? tap,
+                actionReceipt: receipt, sourceToken: source)
+        }
+        XCTAssertEqual(state(expanded), .acknowledgedAwaitingEvidence)
+        XCTAssertEqual(state(expanded, source: "source-B"), .offerConfirmation)
+        XCTAssertEqual(state(expanded, source: nil), .offerConfirmation)
+        XCTAssertEqual(state(expanded, pending: false), .unavailable)
+        XCTAssertEqual(state(expanded, id: "1-2"), .offerConfirmation)
+        XCTAssertEqual(state(expanded, at: tap - 1), .offerConfirmation)
+        XCTAssertEqual(state(original), .unavailable)
+        XCTAssertEqual(state(syntheticSession(original.startUnix, tap)), .unavailable)
+        XCTAssertEqual(state(syntheticSession(original.startUnix + 1, tap + 500)), .offerConfirmation)
+        XCTAssertEqual(state(syntheticSession(tap + 60, tap + 3601)), .offerConfirmation)
+        XCTAssertEqual(state(syntheticSession(original.startUnix, day + 24 * 3600 + 1)), .offerConfirmation)
+        XCTAssertEqual(state(nil), .unavailable)
+        var timezoneChanged = expanded
+        timezoneChanged.timezoneIdentifier = "Asia/Kolkata"
+        XCTAssertEqual(state(timezoneChanged), .offerConfirmation)
+        timezoneChanged.timezoneIdentifier = nil
+        XCTAssertEqual(state(timezoneChanged), .offerConfirmation)
+        var resumed = expanded
+        resumed.resumptionWakeUnix = tap + 60
+        XCTAssertEqual(state(resumed), .offerConfirmation)
+        resumed.resumptionWakeUnix = original.endUnix
+        XCTAssertEqual(state(resumed), .offerConfirmation,
+            "A newly corroborated return to sleep should keep the action available")
+        let versionChanged = SleepSession(version: original.version + 1, sourceStartUnix: expanded.startUnix,
+            startUnix: expanded.startUnix, endUnix: expanded.endUnix, staging: .unavailable, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: expanded.endUnix, timezoneIdentifier: "UTC")
+        XCTAssertEqual(state(versionChanged), .offerConfirmation)
+    }
+
+    func testMissingCancelledMalformedAndStaleActionReceiptsFailClosed() throws {
+        let (_, original, tap) = actionFixture()
+        let expanded = syntheticSession(original.startUnix, tap + 60)
+        let suite = "WakeActionMissing-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        typealias Receipt = HomeSleepPresentation.ManualWakeActionReceipt
+        func state() -> HomeSleepPresentation.ManualWakeActionState {
+            HomeSleepPresentation.manualWakeActionState(session: expanded, wakePending: true,
+                manualWakeSessionID: original.lifecycleID, manualWakeAtUnix: tap,
+                actionReceipt: Receipt.load(from: defaults), sourceToken: "source-A")
+        }
+        XCTAssertEqual(state(), .offerConfirmation, "No action or cancelled confirmation has no receipt")
+        defaults.set(Data("not a receipt".utf8), forKey: Receipt.defaultsKey)
+        XCTAssertEqual(state(), .offerConfirmation)
+        defaults.set(Data(repeating: 0x41, count: 4097), forKey: Receipt.defaultsKey)
+        XCTAssertNil(Receipt.load(from: defaults))
+        XCTAssertEqual(state(), .offerConfirmation)
+        Receipt.record(session: original, confirmedAtUnix: tap, sourceToken: nil, defaults: defaults)
+        XCTAssertNil(Receipt.load(from: defaults))
+        XCTAssertEqual(state(), .offerConfirmation)
+        Receipt.record(session: original, confirmedAtUnix: tap, sourceToken: "source-A", defaults: defaults)
+        XCTAssertEqual(state(), .acknowledgedAwaitingEvidence)
+        defaults.removeObject(forKey: Receipt.defaultsKey)
+        XCTAssertEqual(state(), .offerConfirmation, "Forget/re-pair must require fresh identity")
+        XCTAssertNil(Receipt.make(session: expanded, confirmedAtUnix: tap, sourceToken: "source-A"))
+        XCTAssertNil(Receipt.make(session: original, confirmedAtUnix: Int.max, sourceToken: "source-A"))
+        XCTAssertNil(Receipt.make(session: original, confirmedAtUnix: 0, sourceToken: "source-A"))
+    }
+
+    func testExplicitRepeatAfterNewResumptionRecordsOnlyTheNewIntent() throws {
+        let (_, original, tap) = actionFixture()
+        var resumed = syntheticSession(original.startUnix, tap + 600)
+        resumed.resumptionWakeUnix = tap + 60
+        let oldReceipt = try XCTUnwrap(HomeSleepPresentation.ManualWakeActionReceipt.make(session: original,
+            confirmedAtUnix: tap, sourceToken: "source-A"))
+        XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: resumed, wakePending: true,
+            manualWakeSessionID: original.lifecycleID, manualWakeAtUnix: tap,
+            actionReceipt: oldReceipt, sourceToken: "source-A"), .offerConfirmation)
+        let newTap = resumed.endUnix + 30
+        let newReceipt = try XCTUnwrap(HomeSleepPresentation.ManualWakeActionReceipt.make(session: resumed,
+            confirmedAtUnix: newTap, sourceToken: "source-A"))
+        var extendedResumption = syntheticSession(resumed.startUnix, newTap + 61)
+        extendedResumption.resumptionWakeUnix = resumed.resumptionWakeUnix
+        XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: extendedResumption, wakePending: true,
+            manualWakeSessionID: resumed.lifecycleID, manualWakeAtUnix: newTap,
+            actionReceipt: newReceipt, sourceToken: "source-A"), .acknowledgedAwaitingEvidence)
+        XCTAssertFalse(extendedResumption.matchesManualWake(sessionID: resumed.lifecycleID, confirmedAtUnix: newTap))
+        extendedResumption.resumptionWakeUnix = nil
+        XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: extendedResumption, wakePending: true,
+            manualWakeSessionID: resumed.lifecycleID, manualWakeAtUnix: newTap,
+            actionReceipt: newReceipt, sourceToken: "source-A"), .offerConfirmation)
+    }
+
+    func testDecodedImpossibleResumptionAndOriginalBoundsCannotSuppressWakePrompt() throws {
+        let (_, original, tap) = actionFixture()
+        typealias Receipt = HomeSleepPresentation.ManualWakeActionReceipt
+        let receipt = try XCTUnwrap(Receipt.make(session: original, confirmedAtUnix: tap, sourceToken: "source-A"))
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt)) as? [String: Any])
+        let suite = "WakeActionInvalidRange-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        func decoded(_ overrides: [String: Int]) throws -> Receipt {
+            var mutated = encoded
+            for (key, value) in overrides { mutated[key] = value }
+            defaults.set(try JSONSerialization.data(withJSONObject: mutated), forKey: Receipt.defaultsKey)
+            return try XCTUnwrap(Receipt.load(from: defaults))
+        }
+
+        // Each first five marker values is inside the expanded candidate but
+        // impossible inside the earlier acknowledged interval. A corrupt
+        // receipt cannot make a genuinely new corroborated resumption old.
+        let impossibleMarkers = [original.endUnix, original.endUnix + 1, tap, tap + 1, tap + 59,
+                                 original.startUnix, original.startUnix - 1, Int.min, Int.max]
+        for marker in impossibleMarkers {
+            let invalid = try decoded(["resumptionWakeUnix": marker])
+            var expanded = syntheticSession(original.startUnix, tap + 60)
+            expanded.resumptionWakeUnix = marker
+            XCTAssertFalse(invalid.coversExpandedPrompt(expanded, sourceToken: "source-A",
+                savedWakeSessionID: original.lifecycleID, savedWakeAtUnix: tap))
+            XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: expanded, wakePending: true,
+                manualWakeSessionID: original.lifecycleID, manualWakeAtUnix: tap,
+                actionReceipt: invalid, sourceToken: "source-A"), .offerConfirmation)
+        }
+
+        let expanded = syntheticSession(original.startUnix, tap + 60)
+        let badBounds: [(Int, Int, Int)] = [
+            (0, original.endUnix, tap),
+            (original.startUnix, original.startUnix, tap),
+            (original.startUnix, original.startUnix - 1, tap),
+            (original.startUnix, original.endUnix, original.endUnix - 1),
+            (original.startUnix, original.endUnix, 0),
+            (original.startUnix, original.endUnix, Int.max),
+            (original.startUnix, Int.max, tap),
+            (Int.min, original.endUnix, tap)
+        ]
+        for (start, end, confirmedAt) in badBounds {
+            let invalid = try decoded(["sourceStartUnix": start, "acknowledgedEndUnix": end,
+                                       "confirmedAtUnix": confirmedAt])
+            XCTAssertFalse(invalid.coversExpandedPrompt(expanded, sourceToken: "source-A",
+                savedWakeSessionID: "\(start)-\(end)", savedWakeAtUnix: confirmedAt))
+        }
+
+        // A genuine old marker that is strictly inside the original interval
+        // may be retained by the expanded candidate. Its receipt is not new.
+        var previouslyResumed = original
+        previouslyResumed.resumptionWakeUnix = original.startUnix + 60
+        let valid = try XCTUnwrap(Receipt.make(session: previouslyResumed,
+            confirmedAtUnix: tap, sourceToken: "source-A"))
+        var refined = expanded
+        refined.resumptionWakeUnix = previouslyResumed.resumptionWakeUnix
+        XCTAssertEqual(HomeSleepPresentation.manualWakeActionState(session: refined, wakePending: true,
+            manualWakeSessionID: original.lifecycleID, manualWakeAtUnix: tap,
+            actionReceipt: valid, sourceToken: "source-A"), .acknowledgedAwaitingEvidence)
+        XCTAssertFalse(refined.matchesManualWake(sessionID: original.lifecycleID, confirmedAtUnix: tap))
+    }
+
+    private func actionFixture() -> (Int, SleepSession, Int) {
+        // A synthetic Gregorian midnight in UTC.
+        let day = 1_800_000_000 - (1_800_000_000 % 86_400)
+        let tap = day + 9 * 3600 + 60
+        return (day, syntheticSession(day + 37 * 60, tap - 8273), tap)
+    }
+
     private func syntheticSession(_ start: Int, _ end: Int) -> SleepSession {
         SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: start,
             startUnix: start, endUnix: end, staging: .unavailable, heartRate: [],

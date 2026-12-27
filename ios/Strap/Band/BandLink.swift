@@ -2931,16 +2931,28 @@ final class BandLink: NSObject, ObservableObject {
         historyRecoveryRunning = true
         consecutiveForegroundRecoverySlices += 1
         updateHistoryResearchAvailability()
+        let ownerAtStart = canonicalProjectionOwner
+        let connectionAtStart = connectionGeneration
+        let syncAtStart = historySyncGeneration
         let cancellation = HistoryAnalysisCancellation()
         recoveryCancellation = cancellation
         let directory = capturesDirectoryURL
+        let sliceAttempt = consecutiveForegroundRecoverySlices
+        let sliceAdmittedUptime = ProcessInfo.processInfo.systemUptime
+        BLEDiagnosticLog.shared.log(
+            "history recovery slice outcome=admitted attempt=\(sliceAttempt) cap=\(Self.maxForegroundRecoverySlicesPerCycle) " +
+            "uptimeS=\(sliceAdmittedUptime) saving=\(isSavingHistory) canonicalLease=\(canonicalWorkerLease.isActive)"
+        )
         archiveWriter.replayCapturesSlice(
             directory: directory,
             budget: .backgroundDefault,
             scope: .recentOnly(maxAgeSeconds: 72 * 3600),
             shouldContinue: { !cancellation.isCancelled }
         ) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.recoveryCancellation === cancellation else { return }
+            let sliceCallbackUptime = ProcessInfo.processInfo.systemUptime
+            let pendingReasserted = self.historyRecoveryPending
+            let cancelledAtCallback = cancellation.isCancelled
             self.historyRecoveryRunning = false
             self.recoveryCancellation = nil
             defer { self.updateHistoryResearchAvailability() }
@@ -2971,6 +2983,15 @@ final class BandLink: NSObject, ObservableObject {
                         self.incompleteHistoryReason = "Saved capture replay had failed SQLite transactions (\(audit.failedTransactions))"
                     }
                 }
+                if !needsMoreRecent, !self.historyRecoveryPending, !cancellation.isCancelled,
+                   self.historyForegroundActive, self.drainStartedAt == nil,
+                   !self.hasIncompleteHistory, !self.hasUnsavedArchiveRecords, !self.historyPersistenceStalled,
+                   !self.historyNeedsHydration, !self.metricsRefreshPending,
+                   self.upgradeReconciliationPending, self.upgradeCanonicalPublicationCurrent,
+                   self.canonicalProjectionOwner == ownerAtStart,
+                   self.connectionGeneration == connectionAtStart, self.historySyncGeneration == syncAtStart {
+                    self.metricsRefreshPending = true
+                }
                 if self.historyRecoveryPending, !cancellation.isCancelled, audit.failedTransactions == 0,
                    self.historyForegroundActive, self.drainStartedAt == nil,
                    self.consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
@@ -2985,19 +3006,55 @@ final class BandLink: NSObject, ObservableObject {
                 self.historyRecoveryPending = true
                 if recoveryFailed { self.consecutiveForegroundRecoverySlices = 0 }
             }
+            // Diagnostic only: capture this slice's result before any synchronous
+            // re-admission changes the shared flags. Never log capture names, source
+            // identities, raw data or error text. Scanned bytes are not durable progress.
+            let pendingAfterAudit = self.historyRecoveryPending
+            let attemptAfterAudit = self.consecutiveForegroundRecoverySlices
+            var disposition = "projection"
+            defer {
+                let auditFields: String
+                switch result {
+                case .success(let audit):
+                    auditFields = "result=success completed=\(audit.completed) filesProcessed=\(audit.filesProcessed) " +
+                        "bytesProcessed=\(audit.bytesProcessed) remainingFiles=\(audit.remainingPendingFiles) " +
+                        "recoveredV18=\(audit.recoveredSamples) insertedRevisions=\(audit.newlyInsertedRevisionRecords) " +
+                        "failedTx=\(audit.failedTransactions) partialFiles=\(audit.partialCaptureFiles.count) " +
+                        "untaggedFiles=\(audit.skippedUntaggedRevisionFiles.count) replacedFiles=\(audit.skippedChangedOrReplacedFiles) " +
+                        "conflictingSourceFiles=\(audit.skippedConflictingSourceFiles) errorCount=\(audit.errors.count)"
+                case .failure:
+                    auditFields = "result=\(recoveryFailed ? "failure" : "cancelled")"
+                }
+                let elapsedMS = max(0, sliceCallbackUptime - sliceAdmittedUptime) * 1000
+                BLEDiagnosticLog.shared.log(
+                    "history recovery slice outcome=returned attempt=\(sliceAttempt) uptimeS=\(sliceAdmittedUptime) " +
+                    "elapsedMs=\(elapsedMS) cancelled=\(cancelledAtCallback) reasserted=\(pendingReasserted) " +
+                    "pendingAfterAudit=\(pendingAfterAudit) attemptAfterAudit=\(attemptAfterAudit) " +
+                    "disposition=\(disposition) \(auditFields)"
+                )
+            }
             guard !recoveryFailed else {
+                disposition = "deferred_failure"
                 // Keep the failed replay pending for a later independent trigger.
                 self.metricsRefreshPending = true
                 return
             }
-            guard self.historyForegroundActive, self.drainStartedAt == nil else { return }
+            guard self.historyForegroundActive, self.drainStartedAt == nil else {
+                disposition = self.historyForegroundActive ? "deferred_drain" : "deferred_background"
+                return
+            }
             if self.historyRecoveryPending, cancellation.isCancelled {
                 if self.consecutiveForegroundRecoverySlices < Self.maxForegroundRecoverySlicesPerCycle {
+                    disposition = "retry_cancelled"
                     self.recoverSavedCaptures()
-                } else { self.metricsRefreshPending = true }
+                } else {
+                    disposition = "deferred_cap"
+                    self.metricsRefreshPending = true
+                }
                 return
             }
             if scheduledFollowUp {
+                disposition = "followup_scheduled"
                 if recoveredRevisions { self.hydrateRevisionEvidenceIfNeeded() }
             } else {
                 // A previously committed row can survive relaunch with an
@@ -4505,6 +4562,26 @@ final class BandLink: NSObject, ObservableObject {
             manualWakeAtUnix: defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int)
     }
 
+    // A presentation receipt belongs to the saved association, not an
+    // unverified pairing candidate. No raw device identifier is persisted.
+    private var manualWakeActionSourceToken: String? {
+        guard pendingPairID == nil, let preferredBandID,
+              activeRevisionDeviceID == preferredBandID else { return nil }
+        return LiveRRRecord.stressDeviceToken(preferredBandID)
+    }
+
+    func manualWakeActionState(for session: SleepSession?) -> HomeSleepPresentation.ManualWakeActionState {
+        guard let session, let latest = summary?.latestSleepSession,
+              session.lifecycleID == latest.lifecycleID else { return .unavailable }
+        let defaults = UserDefaults.standard
+        return HomeSleepPresentation.manualWakeActionState(session: latest,
+            wakePending: summary?.latestSleepWakePending == true,
+            manualWakeSessionID: defaults.string(forKey: "strap.manuallyEndedSleepSessionID"),
+            manualWakeAtUnix: defaults.object(forKey: "strap.manuallyEndedSleepAtUnix") as? Int,
+            actionReceipt: HomeSleepPresentation.ManualWakeActionReceipt.load(from: defaults),
+            sourceToken: manualWakeActionSourceToken)
+    }
+
     /// A user's explicit END SLEEP confirms the wake for publication, not
     /// the sensor-derived sleep boundary. Re-analysis may refine the latter.
     @discardableResult
@@ -4537,8 +4614,12 @@ final class BandLink: NSObject, ObservableObject {
             return true
         }
         if !alreadyAcknowledged {
+            let confirmedAtUnix = Int(Date().timeIntervalSince1970)
             defaults.set(session.lifecycleID, forKey: "strap.manuallyEndedSleepSessionID")
-            defaults.set(Int(Date().timeIntervalSince1970), forKey: "strap.manuallyEndedSleepAtUnix")
+            defaults.set(confirmedAtUnix, forKey: "strap.manuallyEndedSleepAtUnix")
+            HomeSleepPresentation.ManualWakeActionReceipt.record(session: session,
+                confirmedAtUnix: confirmedAtUnix, sourceToken: manualWakeActionSourceToken,
+                defaults: defaults)
         }
         manualWakeRevision += 1
         sleepPublicationGeneration += 1
@@ -5513,6 +5594,7 @@ final class BandLink: NSObject, ObservableObject {
     /// Connect picks whichever strap answers first.
     func forgetPreferredBand() {
         let forgottenID = preferredBandID
+        UserDefaults.standard.removeObject(forKey: HomeSleepPresentation.ManualWakeActionReceipt.defaultsKey)
         clearHistoryOffloadIncident()
         preferredBandID = nil
         if let forgottenID {
@@ -6951,6 +7033,7 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
             UserDefaults.standard.set(modelNumber, forKey: Keys.cachedModel)
             if previousPreferred != preferredBandID {
+                UserDefaults.standard.removeObject(forKey: HomeSleepPresentation.ManualWakeActionReceipt.defaultsKey)
                 clearHistoryOffloadIncident()
                 historyRepairAttempts = 0
                 historyRepairCooldownUntil = nil
