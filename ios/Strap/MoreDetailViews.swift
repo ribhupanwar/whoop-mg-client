@@ -166,7 +166,7 @@ struct BandAlarmsView: View {
     }
 
     private var isBandConfirmed: Bool {
-        WakeAlarm.isBandConfirmed(for: nextWake)
+        store.band.isCurrentBandAlarmAcknowledged(for: nextWake)
     }
 
     var body: some View {
@@ -220,7 +220,7 @@ struct BandAlarmsView: View {
                                 Circle()
                                     .fill(isBandConfirmed ? Color.appGood : Color.appWarn)
                                     .frame(width: 7, height: 7)
-                                Text(isBandConfirmed ? "Armed on band" : "Pending sync")
+                                Text(isBandConfirmed ? "Band acknowledged" : "Pending sync")
                                     .font(StrapTypography.body(11, weight: .semibold))
                                     .foregroundStyle(isBandConfirmed ? Color.appGood : Color.appWarn)
                             }
