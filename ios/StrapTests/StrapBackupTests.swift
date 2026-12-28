@@ -523,6 +523,21 @@ final class StrapBackupTests: XCTestCase {
             preferences: [:], destinationDirectory: root, fullBackup: true)
         let preview = try StrapBackup.inspect(backup)
         defer { try? fm.removeItem(at: preview.folder) }
+        // A directory alias must not change the manifest-relative inventory.
+        // It also must not hide extra files or links in that inventory.
+        let alias = root.appendingPathComponent("preview-alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: preview.folder)
+        XCTAssertNoThrow(try StrapBackup.validate(alias))
+        let unexpected = preview.folder.appendingPathComponent("unlisted.bin")
+        try Data([1, 2, 3]).write(to: unexpected)
+        XCTAssertThrowsError(try StrapBackup.validate(alias)) { error in
+            XCTAssertTrue(String(describing: error).contains("unlisted.bin"))
+        }
+        try fm.removeItem(at: unexpected)
+        try fm.createSymbolicLink(at: unexpected, withDestinationURL: preview.folder.appendingPathComponent("manifest.json"))
+        XCTAssertThrowsError(try StrapBackup.validate(alias))
+        try fm.removeItem(at: unexpected)
+        XCTAssertNoThrow(try StrapBackup.validate(alias))
         try Data("corrupt".utf8).write(to: preview.folder.appendingPathComponent("persisted-records.plist"))
         XCTAssertThrowsError(try StrapBackup.validate(preview.folder))
         let diagnostic = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:], destinationDirectory: root)
