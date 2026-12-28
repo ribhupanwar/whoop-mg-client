@@ -155,11 +155,13 @@ struct HealthMonitorReadingPresentation {
 
 struct HealthMonitorPresentationSummary {
     let freshness: HealthMonitorSnapshot.Freshness
+    let observation: HealthMonitorObservationPresentation
     let categories: [HealthMonitorPresentationCategory]
     let total: Int
 
     init(_ snapshot: HealthMonitorSnapshot) {
         freshness = snapshot.freshness
+        observation = HealthMonitorObservationPresentation(snapshot)
         total = HealthVital.allCases.count
         categories = HealthVital.allCases.map { vital in
             let matches = snapshot.readings.filter { $0.vital == vital }
@@ -216,6 +218,155 @@ struct HealthMonitorPresentationSummary {
         let updating = freshness == .recalculating ? "Updating health metrics. " : ""
         return updating + "\(compared) of \(total) metrics compared. \(within) within personal range, "
             + "\(favorableOutside) favorable outside range, \(otherOutside) other outside range, "
-            + "\(estimates) unverified estimates, \(baselinePending) awaiting baseline, \(unavailable) unavailable."
+            + "\(estimates) unverified estimates, \(baselinePending) awaiting baseline, \(unavailable) unavailable. "
+            + observation.windowText + (observation.publicationText.map { ". " + $0 } ?? "")
+    }
+}
+
+
+/// The immutable selected window and the publication timestamp are different
+/// things. Neither is presented as a per-sample sensor measurement time.
+struct HealthMonitorObservationPresentation {
+    let compactText: String
+    let windowText: String
+    let publicationText: String?
+    let analysisText: String
+
+    init(_ snapshot: HealthMonitorSnapshot, locale: Locale = .current,
+         localZone: TimeZone = .current) {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        func dateText(_ date: Date, zone: TimeZone, compact: Bool = false) -> String {
+            formatter.timeZone = zone
+            formatter.dateStyle = compact ? .short : .medium
+            formatter.timeStyle = .short
+            return formatter.string(from: date)
+        }
+        switch snapshot.observation.night {
+        case .selected(let start, let end, let identifier, let recordedZone):
+            if start > 0, end > start, end <= Int(UInt32.max) + 1,
+               let zone = TimeZone(identifier: identifier) {
+                let first = Date(timeIntervalSince1970: Double(start))
+                let last = Date(timeIntervalSince1970: Double(end))
+                compactText = "Night ended " + dateText(last, zone: zone, compact: true)
+                windowText = "Selected sleep window: " + dateText(first, zone: zone) + " – " + dateText(last, zone: zone)
+                    + " (" + identifier + (recordedZone ? ", recorded zone)" : ", display-zone fallback)")
+            } else {
+                compactText = "Night window not recorded"
+                windowText = "Selected sleep window: not recorded"
+            }
+        case .awaitingAnalysis:
+            compactText = "Night analysis pending"
+            windowText = "Awaiting the current night's qualified analysis."
+        case .noCurrentNight:
+            compactText = "Awaiting current night"
+            windowText = "No confirmed sleep analysis for the current night is available."
+        case .notRecorded:
+            compactText = "Night window not recorded"
+            windowText = "Selected sleep window: not recorded"
+        }
+
+        if let published = snapshot.observation.publishedAt,
+           published.timeIntervalSince1970.isFinite {
+            publicationText = "Snapshot assembled: " + dateText(published, zone: localZone) + " (" + localZone.identifier + ")"
+        } else {
+            publicationText = nil
+        }
+        if snapshot.freshness == .recalculating {
+            analysisText = "Updating health metrics; some readings may remain unavailable."
+        } else {
+            switch snapshot.observation.night {
+            case .selected: analysisText = "Saved selected-night snapshot."
+            case .awaitingAnalysis: analysisText = "Waiting for qualified night analysis."
+            case .noCurrentNight, .notRecorded: analysisText = "Current-night evidence is not available."
+            }
+        }
+    }
+}
+
+/// Detail and share use the same applicable reason and preserve any genuine
+/// prior personal range. The legacy model's unavailableReason may describe a
+/// different exact-bounds row than the selected daily override.
+struct HealthMonitorDetailEvidencePresentation {
+    let referenceText: String
+    let supplementalReason: String?
+
+    init(_ reading: HealthReading, presentation: HealthMonitorReadingPresentation) {
+        let reason: String?
+        if let evidence = reading.signalEvidence {
+            reason = evidence.reason
+        } else {
+            // Compatibility for older/synthetic readings without linked metadata.
+            reason = reading.unavailableReason
+        }
+        if let range = presentation.rangeText {
+            referenceText = range
+        } else if reading.vital != .oxygen, reading.value == nil,
+                  reading.signalEvidence != nil {
+            referenceText = reason ?? presentation.baselineText ?? "Current measurement unavailable."
+        } else {
+            referenceText = reading.referenceText
+        }
+        supplementalReason = reason == referenceText ? nil : reason
+    }
+}
+
+/// The user-directed share sheet consumes one captured snapshot, including its
+/// own observation window, not a later independently mutable sleep selection.
+/// The unverified optical candidate stays omitted from the exported text.
+enum HealthMonitorSharePresentation {
+    static func text(_ snapshot: HealthMonitorSnapshot, generatedAt: Date,
+                     locale: Locale = .current, localZone: TimeZone = .current) -> String {
+        let observation = HealthMonitorObservationPresentation(snapshot, locale: locale, localZone: localZone)
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = localZone
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        var lines = ["STRAP health summary",
+                     "Generated: " + formatter.string(from: generatedAt) + " (" + localZone.identifier + ")",
+                     observation.windowText,
+                     "Analysis: " + observation.analysisText]
+        if let publication = observation.publicationText { lines.append(publication) }
+        lines.append("Source: STRAP Health Monitor's captured snapshot.")
+        for vital in HealthVital.allCases {
+            let matches = snapshot.readings.filter { $0.vital == vital }
+            let reading = matches.count == 1 ? matches[0] :
+                HealthReading(vital: vital, value: nil, status: .unavailable, baselineDays: 0, reference: nil)
+            let presentation = HealthMonitorReadingPresentation(reading)
+            let value: String
+            let name: String
+            switch vital {
+            case .oxygen:
+                name = "Blood oxygen"
+                value = "—"
+            case .temperature:
+                name = "Skin temperature"
+                let basis = reading.temperatureDeltaDisplayText != nil
+                    ? "from personal baseline; band estimate" : "nightly band estimate"
+                value = presentation.valueText.map { $0 + " °C (" + basis + ")" } ?? "—"
+            case .respiration, .rhr, .hrv:
+                name = vital == .respiration ? "Respiratory rate" : (vital == .rhr ? "Resting heart rate" : "Heart rate variability")
+                let unit = vital == .respiration ? "rpm" : (vital == .rhr ? "bpm" : "ms")
+                value = presentation.valueText.map { $0 + " " + unit } ?? "—"
+            }
+            lines.append("")
+            lines.append("\(name): \(value)")
+            lines.append("Status: " + presentation.status)
+            let evidence = HealthMonitorDetailEvidencePresentation(reading, presentation: presentation)
+            lines.append(evidence.referenceText)
+            if let baseline = presentation.baselineText, baseline != evidence.referenceText { lines.append(baseline) }
+            // Do not export the oxygen estimate or its raw diagnostic census.
+            // The user can inspect those explicitly in the local detail view.
+            if vital != .oxygen {
+                if let source = reading.signalEvidence?.source { lines.append(source) }
+                lines.append(contentsOf: reading.signalEvidence?.facts ?? [])
+                if let reason = evidence.supplementalReason { lines.append(reason) }
+            }
+        }
+        lines.append("")
+        lines.append("Respiratory rate is an estimate from R–R timing. SpO₂ has no validated percentage here; temperature remains an unverified sensor estimate. Personal ranges describe recorded history, not clinical limits.")
+        lines.append("This text summary is not a clinical report or a PDF.")
+        return lines.joined(separator: "\n")
     }
 }

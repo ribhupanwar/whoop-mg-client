@@ -84,7 +84,128 @@ final class HealthKitMappingTests: XCTestCase {
     }
 }
 
+/// Permission requests may complete after the user changes export intent.
+final class HealthKitAuthorizationIntentTests: XCTestCase {
+    @MainActor
+    private final class ControlledAuthorization {
+        var available = true
+        var authorized = false
+        var started = XCTestExpectation(description: "authorization request started")
+        var pending: [CheckedContinuation<Void, Error>?] = []
+
+        func backend() -> HealthKitBridge.AuthorizationBackend {
+            HealthKitBridge.AuthorizationBackend(
+                isHealthDataAvailable: { self.available },
+                requestAuthorization: {
+                    try await withCheckedThrowingContinuation {
+                        self.pending.append($0)
+                        self.started.fulfill()
+                    }
+                },
+                workoutAuthorized: { self.authorized }
+            )
+        }
+
+        func complete(_ index: Int, authorized: Bool, fails: Bool = false) {
+            self.authorized = authorized
+            guard let continuation = pending[index] else {
+                XCTFail("authorization request already completed")
+                return
+            }
+            pending[index] = nil
+            if fails {
+                continuation.resume(throwing: NSError(domain: "HealthKitAuthorizationIntentTest", code: 1))
+            } else {
+                continuation.resume()
+            }
+        }
+    }
+
+    @MainActor
+    func testOffInvalidatesOldSuccessAndFailure() async {
+        for fails in [false, true] {
+            let bridge = HealthKitBridge()
+            let authorization = ControlledAuthorization()
+            bridge.configureAuthorizationBackendForTesting(authorization.backend())
+            let pending = Task { await bridge.activate() }
+            await fulfillment(of: [authorization.started], timeout: 5)
+            guard authorization.pending.count == 1 else { pending.cancel(); return }
+            bridge.deactivate()
+            authorization.complete(0, authorized: true, fails: fails)
+            let result = await pending.value
+            XCTAssertFalse(result)
+            XCTAssertEqual(bridge.state, .off)
+        }
+    }
+
+    @MainActor
+    func testReenableKeepsOnlyNewestAuthorizationResult() async {
+        for latestAuthorized in [true, false] {
+            let bridge = HealthKitBridge()
+            let authorization = ControlledAuthorization()
+            bridge.configureAuthorizationBackendForTesting(authorization.backend())
+            let old = Task { await bridge.activate() }
+            await fulfillment(of: [authorization.started], timeout: 5)
+            guard authorization.pending.count == 1 else { old.cancel(); return }
+            bridge.deactivate()
+            authorization.started = XCTestExpectation(description: "new authorization request started")
+            let latest = Task { await bridge.activate() }
+            await fulfillment(of: [authorization.started], timeout: 5)
+            guard authorization.pending.count == 2 else {
+                old.cancel(); latest.cancel()
+                authorization.complete(0, authorized: false)
+                return
+            }
+            authorization.complete(1, authorized: latestAuthorized)
+            let latestResult = await latest.value
+            XCTAssertEqual(latestResult, latestAuthorized)
+            XCTAssertEqual(bridge.state, latestAuthorized ? .ready : .denied)
+            authorization.complete(0, authorized: !latestAuthorized, fails: latestAuthorized)
+            let oldResult = await old.value
+            XCTAssertFalse(oldResult)
+            XCTAssertEqual(bridge.state, latestAuthorized ? .ready : .denied)
+        }
+    }
+
+    @MainActor
+    func testCancelledAuthorizationCannotPublish() async {
+        let bridge = HealthKitBridge()
+        let authorization = ControlledAuthorization()
+        bridge.configureAuthorizationBackendForTesting(authorization.backend())
+        let pending = Task { await bridge.activate() }
+        await fulfillment(of: [authorization.started], timeout: 5)
+        guard authorization.pending.count == 1 else { pending.cancel(); return }
+        pending.cancel()
+        authorization.complete(0, authorized: true)
+        let result = await pending.value
+        XCTAssertFalse(result)
+        XCTAssertEqual(bridge.state, .off)
+    }
+
+    @MainActor
+    func testCurrentUnavailableAuthorizationStillReportsUnavailable() async {
+        let bridge = HealthKitBridge()
+        let authorization = ControlledAuthorization()
+        authorization.available = false
+        bridge.configureAuthorizationBackendForTesting(authorization.backend())
+        let result = await bridge.activate()
+        XCTAssertFalse(result)
+        XCTAssertEqual(bridge.state, .unavailable)
+        XCTAssertTrue(authorization.pending.isEmpty)
+    }
+}
+
 final class RecordedRunRelayTests: XCTestCase {
+    @MainActor
+    func testPendingRouteRequiresCurrentRelayConsentAndActiveTask() {
+        for enabled in [false, true] {
+            for cancelled in [false, true] {
+                XCTAssertEqual(RecordedRunHealthRelay.mayFinalizePendingRoute(relayEnabled: enabled, cancelled: cancelled),
+                               enabled && !cancelled)
+            }
+        }
+    }
+
     @MainActor
     func testExplicitRecordedSportMapping() {
         XCTAssertEqual(RecordedRunHealthRelay.activityType("run"), .running)
@@ -205,6 +326,190 @@ final class HealthKitReconciliationIntegrityTests: XCTestCase {
                     return true
                 }
             )
+        }
+    }
+
+    @MainActor
+    private final class SuspendedExportOperation {
+        let started = XCTestExpectation(description: "old operation suspended")
+        private var used = false
+        private var pending: CheckedContinuation<Void, Never>?
+        var isSuspended: Bool { pending != nil }
+
+        func suspendFirst() async {
+            guard !used else { return }
+            used = true
+            await withCheckedContinuation {
+                pending = $0
+                started.fulfill()
+            }
+        }
+
+        func release() {
+            guard let continuation = pending else { XCTFail("no suspended operation"); return }
+            pending = nil
+            continuation.resume()
+        }
+    }
+
+    @MainActor
+    private func reenable(_ bridge: HealthKitBridge) async {
+        bridge.deactivate()
+        bridge.configureAuthorizationBackendForTesting(.init(
+            isHealthDataAvailable: { true },
+            requestAuthorization: {},
+            workoutAuthorized: { true }
+        ))
+        let authorized = await bridge.activate()
+        XCTAssertTrue(authorized)
+    }
+
+    @MainActor
+    func testRevokedNightlyQueryCannotInheritNewGrantAndFreshSnapshotRuns() async {
+        let noon = 1_796_904_000
+        let old = sleepSession(startUnix: noon + 1800, endUnix: noon + 3000)
+        let fresh = sleepSession(startUnix: noon + 86_400 + 1800, endUnix: noon + 86_400 + 3000)
+        let original = HealthKitBridge.ExportSampleRecord(
+            externalUUID: HealthKitBridge.legacySleepExternalUUID(for: old),
+            sourceTag: "strap-sleep-nap",
+            startDate: Date(timeIntervalSince1970: TimeInterval(old.startUnix)),
+            endDate: Date(timeIntervalSince1970: TimeInterval(old.endUnix)),
+            categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue)
+        let store = StatefulSleepStore()
+        store.records = [original]
+        let bridge = HealthKitBridge()
+        let gate = SuspendedExportOperation()
+        var backend = store.backend()
+        let query = backend.existingSamples
+        backend.existingSamples = { type, predicate in
+            await gate.suspendFirst()
+            return await query(type, predicate)
+        }
+        bridge.configureExportBackendForTesting(backend)
+
+        let oldTask = Task { await bridge.exportNightlyMetrics(days: [], sessions: [old]) }
+        await fulfillment(of: [gate.started], timeout: 5)
+        guard gate.isSuspended else { oldTask.cancel(); return }
+        oldTask.cancel()
+        await reenable(bridge)
+
+        // A queued current snapshot survives while the old query still owns
+        // the serialized worker. No second writer is started concurrently.
+        let submitted = XCTestExpectation(description: "fresh snapshot submitted")
+        let newTask = Task { @MainActor in
+            submitted.fulfill()
+            await bridge.exportNightlyMetrics(days: [], sessions: [fresh])
+        }
+        await fulfillment(of: [submitted], timeout: 5)
+        XCTAssertEqual(store.saveCalls, 0)
+        gate.release()
+        await oldTask.value
+        await newTask.value
+
+        XCTAssertEqual(store.saveCalls, 1)
+        XCTAssertEqual(store.deleteCalls, 0)
+        XCTAssertTrue(store.records.contains { $0.recordID == original.recordID })
+        XCTAssertFalse(store.records.contains { $0.externalUUID == HealthKitBridge.sleepExternalUUID(for: old) })
+        XCTAssertEqual(store.records.filter { $0.externalUUID == HealthKitBridge.sleepExternalUUID(for: fresh) }.count, 2)
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .succeeded)
+    }
+
+    @MainActor
+    func testRevokedNightlySaveReadbackCannotRetirePriorOwnedRows() async {
+        let noon = 1_796_904_000
+        let old = sleepSession(startUnix: noon + 1800, endUnix: noon + 3000)
+        let fresh = sleepSession(startUnix: noon + 86_400 + 1800, endUnix: noon + 86_400 + 3000)
+        let original = HealthKitBridge.ExportSampleRecord(
+            externalUUID: HealthKitBridge.legacySleepExternalUUID(for: old),
+            sourceTag: "strap-sleep-nap",
+            startDate: Date(timeIntervalSince1970: TimeInterval(old.startUnix)),
+            endDate: Date(timeIntervalSince1970: TimeInterval(old.endUnix)),
+            categoryValue: HKCategoryValueSleepAnalysis.inBed.rawValue)
+        let store = StatefulSleepStore()
+        store.records = [original]
+        let bridge = HealthKitBridge()
+        let gate = SuspendedExportOperation()
+        var backend = store.backend()
+        let save = backend.saveSamples
+        backend.saveSamples = { samples in
+            let result = await save(samples)
+            await gate.suspendFirst()
+            return result
+        }
+        bridge.configureExportBackendForTesting(backend)
+        let oldTask = Task { await bridge.exportNightlyMetrics(days: [], sessions: [old]) }
+        await fulfillment(of: [gate.started], timeout: 5)
+        guard gate.isSuspended else { oldTask.cancel(); return }
+        XCTAssertEqual(store.saveCalls, 1, "Already issued save is not rolled back")
+        await reenable(bridge)
+        let submitted = XCTestExpectation(description: "fresh snapshot submitted")
+        let newTask = Task { @MainActor in
+            submitted.fulfill()
+            await bridge.exportNightlyMetrics(days: [], sessions: [fresh])
+        }
+        await fulfillment(of: [submitted], timeout: 5)
+        gate.release()
+        await oldTask.value
+        await newTask.value
+        XCTAssertEqual(store.saveCalls, 2)
+        XCTAssertEqual(store.deleteCalls, 0)
+        XCTAssertTrue(store.records.contains { $0.recordID == original.recordID })
+        XCTAssertEqual(store.records.filter { $0.externalUUID == HealthKitBridge.sleepExternalUUID(for: old) }.count, 2)
+        XCTAssertEqual(store.records.filter { $0.externalUUID == HealthKitBridge.sleepExternalUUID(for: fresh) }.count, 2)
+        XCTAssertEqual(bridge.lastNightlyExportReport?.status, .succeeded)
+    }
+
+    @MainActor
+    func testRevokedDetectedAndLiveQueriesCannotSaveUnderNewGrant() async {
+        let start = 1_796_900_000
+        let detected = ActivitySession(startUnix: start, endUnix: start + 1200, kind: "walk",
+                                      steps: 1000, meanHR: 108, walkTicks: 1200, runTicks: 0)
+        let live = LiveActivityRecord(dateKey: "2026-12-10", startedUnix: start, endedUnix: start + 1200,
+                                      meanHR: 108, maxHR: 130, beats: 1200, hrv: HrvResult.empty, zoneSeconds: [])
+        for liveOnly in [false, true] {
+            let bridge = HealthKitBridge()
+            let gate = SuspendedExportOperation()
+            var saved: [HealthKitBridge.ExportWorkoutRecord] = []
+            var saves = 0
+            var deletes = 0
+            bridge.configureWorkoutBackendForTesting(.init(
+                isHealthDataAvailable: { true },
+                workoutAuthorized: { true },
+                existingWorkouts: { _ in
+                    await gate.suspendFirst()
+                    return saved
+                },
+                saveWorkout: { startDate, endDate, type, metadata in
+                    saves += 1
+                    saved.append(.init(externalUUID: metadata[HKMetadataKeyExternalUUID] as? String,
+                                       syncIdentifier: metadata[HKMetadataKeySyncIdentifier] as? String,
+                                       syncVersion: metadata[HKMetadataKeySyncVersion] as? Int,
+                                       sourceTag: metadata[HealthKitBridge.sourceKey] as? String,
+                                       startDate: startDate, endDate: endDate, activityType: type,
+                                       steps: metadata["com.ribhupanwar.strap.steps"] as? Int,
+                                       meanHR: metadata["com.ribhupanwar.strap.meanHR"] as? Int))
+                    return true
+                },
+                deleteRecords: { _ in deletes += 1; return true }
+            ))
+            let oldTask = Task {
+                if liveOnly { await bridge.export(live: live) }
+                else { await bridge.export(detected) }
+            }
+            await fulfillment(of: [gate.started], timeout: 5)
+            guard gate.isSuspended else { oldTask.cancel(); return }
+            await reenable(bridge)
+            gate.release()
+            await oldTask.value
+            XCTAssertEqual(saves, 0)
+            XCTAssertEqual(deletes, 0)
+            XCTAssertTrue(saved.isEmpty)
+            // A fresh current request retains original save/reconciliation eligibility.
+            if liveOnly { await bridge.export(live: live) }
+            else { await bridge.export(detected) }
+            XCTAssertEqual(saves, 1)
+            XCTAssertEqual(deletes, 0)
+            XCTAssertEqual(saved.count, 1)
         }
     }
 

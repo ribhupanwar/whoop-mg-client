@@ -63,6 +63,9 @@ enum PersistenceDiagnostics {
         /// restore validation and the Python verifier stay compatible.
         let deviceIdentity: DeviceIdentityEvidence.Record?
         var scopedDiagnostic: ScopedDiagnostics.Receipt? = nil
+        // Diagnostics-only supplemental build evidence. Keep the legacy
+        // abbreviated build field and omit this from restorable backups.
+        var diagnosticBuild: QuickDiagnosticReport.BuildEvidence? = nil
     }
     struct SkipAndAvailabilitySummary: Codable, Equatable, Sendable {
         let generatedAt: Date
@@ -659,7 +662,8 @@ enum PersistenceDiagnostics {
             algorithmVersion: SleepSession.algorithmVersion, database: database,
             files: files.sorted { $0.path < $1.path }, persistedRecords: inventoryRecords, missing: missing,
             note: diagnosticScope != nil ? "Time-scoped diagnostic projection; not restorable. Scope and omissions are recorded in scopedDiagnostic. Raw evidence may contain identifying information." : "Versioned persisted-record snapshot; health data is private. Live SQLite source files are recorded by size only and are never opened or hashed; they are observations, not a cross-file snapshot. history.sqlite is a consistent committed snapshot. No authentication data is included. Restore merges missing raw seconds and missing storage keys; existing values and manual corrections take precedence. Derived caches remain evidence and may be recomputed. Unattributed legacy capture files and older files without verified checkpoints are preserved as evidence, not newly certified for source-associated revision replay." + backupProvenanceNote,
-            deviceIdentity: deviceIdentity, scopedDiagnostic: scopedReceipt)
+            deviceIdentity: deviceIdentity, scopedDiagnostic: scopedReceipt,
+            diagnosticBuild: fullBackup ? nil : QuickDiagnosticReport.BuildEvidence.capture(algorithmVersion: SleepSession.algorithmVersion))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601

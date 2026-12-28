@@ -2,6 +2,29 @@ import Foundation
 
 enum HealthVital: String, CaseIterable { case respiration, oxygen, rhr, hrv, temperature }
 
+/// Presentation evidence travels with the evaluated snapshot. The window
+/// is the selected overnight interval, not a claimed individual sample time.
+struct HealthMonitorObservation: Equatable {
+    enum Night: Equatable {
+        case notRecorded
+        case noCurrentNight
+        case awaitingAnalysis
+        case selected(startUnix: Int, endUnix: Int, timeZoneIdentifier: String, recordedZone: Bool)
+    }
+
+    var night: Night = .notRecorded
+    /// Set only by the actual publisher, never inferred from a sensor date.
+    var publishedAt: Date? = nil
+}
+
+/// Only facts already retained by the existing exact-night production inputs.
+/// These labels do not admit a measurement or change its qualification.
+struct HealthMonitorSignalEvidence: Equatable {
+    var source: String? = nil
+    var facts: [String] = []
+    var reason: String? = nil
+}
+
 struct HealthReading {
     enum Status: Equatable { case unavailable, calibrating, candidate, withinRange, outsideRange }
     let vital: HealthVital
@@ -13,6 +36,7 @@ struct HealthReading {
     // Research-only candidate; deliberately excluded from measured vital counts.
     var nightlyOxygenCandidate: Double? = nil
     var unavailableReason: String? = nil
+    var signalEvidence: HealthMonitorSignalEvidence? = nil
     var verifiedWithinRange: Bool { status == .withinRange }
     var statusText: String {
         switch status {
@@ -368,6 +392,7 @@ struct HealthMonitorSnapshot {
     var freshness: Freshness = .current
     var oxygenAssessment: OxygenPipelineAssessment? = nil
     var respiratoryAssessment: RespiratoryEvidenceSummary? = nil
+    var observation = HealthMonitorObservation()
     subscript(_ vital: HealthVital) -> HealthReading { readings.first { $0.vital == vital }! }
     var withinCount: Int { readings.filter(\.verifiedWithinRange).count }
     var availableCount: Int { readings.filter { $0.value != nil }.count }
@@ -381,7 +406,8 @@ enum HealthMonitor {
                      calendar: Calendar = .current,
                      oxygenAssessment: OxygenPipelineAssessment? = nil,
                      respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
-                     dailyVitals: DailyMetricPresentation? = nil) -> HealthMonitorSnapshot {
+                     dailyVitals: DailyMetricPresentation? = nil,
+                     respiratoryCoverageMayBeMixed: Bool = false) -> HealthMonitorSnapshot {
         let recordedCalendar = session.map {
             SleepReliabilityV5.wakeDayCalendar(for: $0, fallback: calendar)
         } ?? calendar
@@ -418,6 +444,16 @@ enum HealthMonitor {
             } else {
                 value = current.flatMap { measurement($0, vital: vital) }
             }
+            let usesDailyVitals = dailyVitals != nil && [.hrv, .rhr, .respiration].contains(vital)
+            let evidenceDay = usesDailyVitals
+                ? (dailyVitals?.pending == false && dailyVitals?.sleepSessionID == session?.lifecycleID
+                   ? dailyVitals?.day.flatMap { belongsToSession($0) ? $0 : nil } : nil)
+                : current
+            let evidence = signalEvidence(vital: vital, day: evidenceDay,
+                value: value, selectedSession: session,
+                pending: analyzing || dailyVitals?.pending == true,
+                oxygenAssessment: oxygenAssessment, respiratoryAssessment: respiratoryAssessment,
+                respiratoryCoverageMayBeMixed: respiratoryCoverageMayBeMixed)
             let values = baselineValues(prior, vital: vital)
             let enough = values.count >= 7
             let center = enough ? Stats.mean(values) : nil
@@ -429,14 +465,16 @@ enum HealthMonitor {
                 let oxyBlocker = oxygenAssessment?.blocker
                 return HealthReading(vital: vital, value: nil, status: value == nil ? .unavailable : .candidate,
                                      baselineDays: values.count, reference: nil,
-                                     nightlyOxygenCandidate: value, unavailableReason: oxyBlocker)
+                                     nightlyOxygenCandidate: value, unavailableReason: oxyBlocker,
+                                     signalEvidence: evidence)
             }
             if vital == .temperature {
                 let delta = value.flatMap { reading in center.map { reading - $0 } }
                 let deviationRange = range.flatMap { raw in center.map { (raw.lowerBound - $0)...(raw.upperBound - $0) } }
                 return HealthReading(vital: vital, value: delta,
                     status: value == nil ? .unavailable : (enough ? .candidate : .calibrating),
-                    baselineDays: values.count, reference: deviationRange, nightlyTemperatureCandidate: value)
+                    baselineDays: values.count, reference: deviationRange, nightlyTemperatureCandidate: value,
+                    signalEvidence: evidence)
             }
             let status: HealthReading.Status
             if let value { status = range.map { $0.contains(value) ? .withinRange : .outsideRange } ?? .calibrating }
@@ -445,12 +483,116 @@ enum HealthMonitor {
                 ? (current?.respiratoryReason ?? respiratoryAssessment?.safeFallbackReason)
                 : nil
             return HealthReading(vital: vital, value: value, status: status,
-                                 baselineDays: values.count, reference: range, unavailableReason: reason)
+                                 baselineDays: values.count, reference: range, unavailableReason: reason,
+                                 signalEvidence: evidence)
+        }
+        let night: HealthMonitorObservation.Night
+        if let session, session.startUnix > 0, session.endUnix > session.startUnix,
+           session.endUnix <= Int(UInt32.max) + 1 {
+            night = .selected(startUnix: session.startUnix, endUnix: session.endUnix,
+                              timeZoneIdentifier: recordedCalendar.timeZone.identifier,
+                              recordedZone: session.timezoneIdentifier.flatMap(TimeZone.init(identifier:)) != nil)
+        } else {
+            night = (analyzing || dailyVitals?.pending == true) ? .awaitingAnalysis : .noCurrentNight
         }
         return HealthMonitorSnapshot(readings: readings,
                                      freshness: analyzing ? .recalculating : .current,
                                      oxygenAssessment: oxygenAssessment,
-                                     respiratoryAssessment: respiratoryAssessment)
+                                     respiratoryAssessment: respiratoryAssessment,
+                                     observation: HealthMonitorObservation(night: night))
+    }
+
+    /// Explain recorded coverage/availability without recalculating any vital.
+    /// An unlinked daily override may not lend its duration to the selected night.
+    private static func signalEvidence(vital: HealthVital, day: DayMetrics?, value: Double?,
+                                       selectedSession: SleepSession?, pending: Bool,
+                                       oxygenAssessment: OxygenPipelineAssessment?,
+                                       respiratoryAssessment: RespiratoryEvidenceSummary?,
+                                       respiratoryCoverageMayBeMixed: Bool) -> HealthMonitorSignalEvidence {
+        guard let session = selectedSession else {
+            return .init(reason: pending
+                ? "Awaiting the current night's qualified analysis."
+                : "No confirmed sleep analysis for the current night is available.")
+        }
+        var facts: [String] = []
+        func appendCount(_ label: String, _ count: Int?, suffix: String = "") {
+            if let count, count >= 0 { facts.append("\(label): \(count)\(suffix)") }
+        }
+        // This is supplemental signal-quality evidence, not an alternate
+        // source of the stored candidate or a measured saturation percentage.
+        if vital == .oxygen {
+            let assessment = oxygenAssessment.flatMap { $0.sleepSessionID == session.lifecycleID ? $0 : nil }
+            if let assessment {
+                appendCount("Optical assessment candidate coverage", assessment.v18QualifiedSeconds, suffix: " s")
+                appendCount("Optical assessment accepted windows", assessment.evidenceCounts?.v18AcceptedWindows)
+                appendCount("Optical assessment observed windows", assessment.evidenceCounts?.v18ObservedWindows)
+            }
+            return .init(source: day != nil && value != nil ? "Source: saved band optical candidate (unverified)" : nil,
+                         facts: facts,
+                         reason: assessment?.blocker ?? (value == nil
+                            ? "No qualified optical candidate or calibrated oxygen reading is available."
+                            : "The saved band candidate has no independently validated oxygen calibration."))
+        }
+        guard let day else {
+            if value != nil {
+                return .init(reason: "The saved value's evidence is not linked to this selected sleep window.")
+            }
+            if vital == .respiration, let assessment = respiratoryAssessment,
+               assessment.sleepSessionID == session.lifecycleID, let reason = assessment.safeFallbackReason {
+                return .init(reason: reason)
+            }
+            return .init(reason: pending
+                ? "Awaiting the current night's qualified analysis."
+                : "No exact-night saved analysis is available for this reading.")
+        }
+        switch vital {
+        case .hrv:
+            appendCount("Saved resting HRV window", day.hrvWindowSeconds, suffix: " s")
+            return .init(source: "Source: saved overnight R–R (RMSSD) analysis", facts: facts,
+                         reason: value == nil
+                            ? (day.hrvWindowSeconds >= 0 && day.hrvWindowSeconds < 300
+                                ? "The saved resting HRV window is shorter than the existing 300-second qualification requirement."
+                                : "The saved overnight window has no qualified HRV result.")
+                            : nil)
+        case .rhr:
+            let seconds = day.restingHRWindowSeconds ?? day.hrvWindowSeconds
+            appendCount(day.restingHRWindowSeconds == nil ? "Legacy shared overnight window" : "Saved resting HR window",
+                        seconds, suffix: " s")
+            return .init(source: "Source: saved overnight resting-heart-rate analysis", facts: facts,
+                         reason: value == nil
+                            ? (seconds >= 0 && seconds < 300
+                                ? "The saved resting HR window is shorter than the existing 300-second qualification requirement."
+                                : "The saved overnight window has no qualified resting heart rate.")
+                            : nil)
+        case .respiration:
+            appendCount("Saved accepted respiratory windows", day.respiratoryWindows)
+            if respiratoryCoverageMayBeMixed {
+                // With an exact-night partial morning overlay, a matching row
+                // (including a duplicate daily override) does not establish
+                // that its archived RR coverage belongs to the selected rate.
+                facts.append("R–R coverage not shown: this night includes a morning respiratory overlay.")
+            } else {
+                appendCount("Saved valid R–R payload coverage", day.rrCoverageSeconds, suffix: " s")
+            }
+            let assessment = respiratoryAssessment.flatMap { $0.sleepSessionID == session.lifecycleID ? $0 : nil }
+            return .init(source: "Source: saved overnight R–R timing (RSA estimate)", facts: facts,
+                         reason: value == nil
+                            ? (day.respiratoryReason ?? assessment?.safeFallbackReason ?? "No qualified respiratory estimate was saved for this window.")
+                            : nil)
+        case .temperature:
+            appendCount("Saved skin-temperature evidence", day.skinTemperatureSeconds, suffix: " s")
+            let reason: String?
+            if value != nil { reason = nil }
+            else if day.sleepDurationReliable != true { reason = "The selected sleep window does not have the required reliable coverage for skin temperature." }
+            else if day.skinTemperatureSource != NightTemperature.source { reason = "The saved skin-temperature source has not qualified for this estimate." }
+            else if let seconds = day.skinTemperatureSeconds, seconds >= 0, seconds < 300 {
+                reason = "The saved skin-temperature coverage is shorter than the existing 300-second qualification requirement."
+            } else { reason = "No qualified skin-temperature estimate was saved for this window." }
+            return .init(source: day.skinTemperatureSource == NightTemperature.source
+                         ? "Source: saved band skin-temperature estimate" : nil, facts: facts, reason: reason)
+        case .oxygen:
+            return .init() // Handled above without treating optical estimates as measured.
+        }
     }
 
     private struct Window: Hashable {

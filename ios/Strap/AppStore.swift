@@ -46,6 +46,7 @@ final class AppStore: ObservableObject {
     private var sleepScoringCancellable: AnyCancellable?
     private var calendarZoneCancellable: AnyCancellable?
     private var healthCancellable: AnyCancellable?
+    private var healthKitActivationTask: Task<Void, Never>?
     private var monitorCancellable: AnyCancellable?
     private var healthWidgetCancellable: AnyCancellable?
     private var batteryNoticeCancellable: AnyCancellable?
@@ -263,7 +264,7 @@ final class AppStore: ObservableObject {
                 self?.refreshRunningVO2(runs: GPSRunRecorder.shared.savedRuns)
             }
         if settings.healthKitEnabled {
-            Task { [weak self] in
+            healthKitActivationTask = Task { [weak self] in
                 await self?.activateHealthKit(exportBacklog: true)
             }
         }
@@ -849,7 +850,7 @@ final class AppStore: ObservableObject {
             analyzing: band.isAnalyzingHistory || reconciling, immediateRecoveryDay: immediate,
             oxygenAssessment: band.oxygenPipelineAssessment, respiratoryAssessment: band.respiratoryEvidenceSummary,
             expectedDeviceID: identity.deviceID, expectedArchiveRevision: identity.archiveRevision,
-            dailyVitals: daily.byDate[daily.todayKey])
+            dailyVitals: daily.byDate[daily.todayKey], publishedAt: now)
         metricsPresentation = PublishedMetrics(daily: daily, monitor: monitor,
             assessmentIdentity: identity, sleepGeneration: sleepGeneration)
         refreshHealthWidget()
@@ -1182,29 +1183,39 @@ final class AppStore: ObservableObject {
 
     /// The toggle is the only entry point: it requests permission, then
     /// exports anything already logged so nothing measured is lost.
+    @MainActor
     func setHealthKit(_ enabled: Bool) {
+        healthKitActivationTask?.cancel()
+        healthKitActivationTask = nil
         settings.healthKitEnabled = enabled
         if enabled {
-            Task { [weak self] in
+            healthKitActivationTask = Task { [weak self] in
                 await self?.activateHealthKit(exportBacklog: true)
             }
         } else {
-            Task { [weak self] in
-                await self?.health.deactivate()
-            }
+            // Invalidate the pending authorization before another task can resume.
+            health.deactivate()
         }
     }
 
     var healthKitStatus: String { health.state.text }
 
+    @MainActor
     private func activateHealthKit(exportBacklog: Bool) async {
-        await health.activate()
-        guard health.state.isOn, exportBacklog else { return }
+        guard settings.healthKitEnabled, !Task.isCancelled else { return }
+        guard await health.activate(), settings.healthKitEnabled,
+              !Task.isCancelled, health.state.isOn, exportBacklog else { return }
+        func mayContinue() -> Bool {
+            settings.healthKitEnabled && health.state.isOn && !Task.isCancelled
+        }
         await health.deleteDetectedWorkouts(startTimes: activities.deletedDetectedStartTimes())
+        guard mayContinue() else { return }
         await health.export(detectedBandActivities.map(activitySessionForExport))
         for record in liveActivities {
+            guard mayContinue() else { return }
             await health.export(live: record)
         }
+        guard mayContinue() else { return }
         await health.exportNightlyMetrics(
             days: band.days,
             sessions: band.summary?.sleepSessions ?? [],

@@ -41,8 +41,12 @@ struct SleepSession: Codable, Equatable {
     var resumptionWakeUnix: Int? = nil
 
     enum Classification { case overnight, nap, pendingCandidate }
-    var classification: Classification {
-        var calendar = Calendar.current
+    var classification: Classification { classification(in: .current) }
+
+    /// Classification uses the recorded zone first, with the caller's
+    /// captured calendar as its exact fallback for legacy sessions.
+    func classification(in fallback: Calendar) -> Classification {
+        var calendar = fallback
         if let timezoneIdentifier, let zone = TimeZone(identifier: timezoneIdentifier) { calendar.timeZone = zone }
         let hour = calendar.component(.hour, from: Date(timeIntervalSince1970: Double(startUnix)))
         guard (8..<18).contains(hour) else { return .overnight }
@@ -230,10 +234,10 @@ struct SleepSession: Codable, Equatable {
     /// the existing behavior. This is shared by full and morning analysis.
     static func protectingObservedOnset(_ period: SleepPeriod,
                                        previous: [SleepSession],
-                                       samples: [V18Sample]) -> SleepPeriod {
+                                       samples: [V18Sample], classificationCalendar: Calendar = .current) -> SleepPeriod {
         let candidates = previous.filter { old in
             guard !old.isEdited && old.isComplete && old.bandSleepConfirmed == true
-                    && old.classification == .overnight
+                    && old.classification(in: classificationCalendar) == .overnight
                     && period.startUnix != old.startUnix
                     && period.endUnix >= old.startUnix else {
                 return false
@@ -295,7 +299,8 @@ struct SleepSession: Codable, Equatable {
     static func makeAll(
         samples: [V18Sample], periods: [SleepPeriod], overrides: [String: [Int]],
         cache: HistoryAnalysisCache? = nil, progress: ((Int, Int, Bool) -> Void)? = nil,
-        previous: [SleepSession] = [], calendar: Calendar = .current
+        previous: [SleepSession] = [], calendar: Calendar = .current,
+        classificationCalendar: Calendar = .current
     ) -> [SleepSession] {
         let ordered = periods.sorted { $0.endUnix < $1.endUnix }
         var assigned: [Int: (distance: Int, times: [Int])] = [:]
@@ -337,7 +342,8 @@ struct SleepSession: Codable, Equatable {
                 max(proposedPeriod.startUnix, $0[0]) < min(proposedPeriod.endUnix + 1, $0[1])
             }) { continue }
             let period = edit == nil
-                ? protectingObservedOnset(proposedPeriod, previous: previous, samples: samples)
+                ? protectingObservedOnset(proposedPeriod, previous: previous, samples: samples,
+                    classificationCalendar: classificationCalendar)
                 : proposedPeriod
             let start = edit?.first ?? period.startUnix
             let end = edit?.last ?? (period.endUnix + 1)
@@ -385,10 +391,11 @@ struct SleepSession: Codable, Equatable {
 
     static func restagingConfirmedWake(
         authority old: SleepSession?, previous: [SleepSession], fresh: [SleepSession],
-        samples: [V18Sample], overrides: [String: [Int]]
+        samples: [V18Sample], overrides: [String: [Int]],
+        classificationCalendar: Calendar = .current
     ) -> ConfirmedWakeRestage {
         guard let old, validConfirmedWakeBounds(old), old.isComplete,
-              old.classification == .overnight,
+              old.classification(in: classificationCalendar) == .overnight,
               SleepCorrectionStore.times(for: old.sourcePeriod, overrides: overrides) == nil else {
             return .unchanged
         }
@@ -404,7 +411,7 @@ struct SleepSession: Codable, Equatable {
               let first = samples.first?.unix, let last = samples.last?.unix,
               zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix })
         else { return .insufficientCurrentEvidence }
-        let cal = SleepReliabilityV5.wakeDayCalendar(for: old)
+        let cal = SleepReliabilityV5.wakeDayCalendar(for: old, fallback: classificationCalendar)
         guard cal.isDate(Date(timeIntervalSince1970: Double(old.endUnix - 1)),
                          inSameDayAs: Date(timeIntervalSince1970: Double(proposed.endUnix - 1))) else {
             return .insufficientCurrentEvidence
@@ -483,7 +490,8 @@ struct SleepSession: Codable, Equatable {
         previous: [SleepSession], fresh: [SleepSession], coverageStart: Int?, coverageEnd: Int?,
         samples: [V18Sample] = [], overrides: [String: [Int]] = [:],
         cache: HistoryAnalysisCache? = nil,
-        upgradeReconcile: Bool = false
+        upgradeReconcile: Bool = false,
+        classificationCalendar: Calendar = .current
     ) -> [SleepSession] {
         // No archive coverage must not erase a previously saved canonical night.
         guard let first = coverageStart, let last = coverageEnd else {
@@ -516,7 +524,7 @@ struct SleepSession: Codable, Equatable {
             if upgradeReconcile {
                 if SleepUpgradeReconciliation.shouldReplaceCachedSessionDuringUpgrade(
                     old: old, savedEdit: savedEdit, fresh: fresh,
-                    coverageStart: first, coverageEnd: last
+                    coverageStart: first, coverageEnd: last, classificationCalendar: classificationCalendar
                 ) {
                     continue
                 }

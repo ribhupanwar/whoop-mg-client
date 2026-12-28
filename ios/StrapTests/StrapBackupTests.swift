@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 import ZIPFoundation
 @testable import Strap
 
@@ -502,4 +503,187 @@ extension StrapBackupTests {
         XCTAssertEqual(freshEntry.prefixBytes, freshSnap.prefixBytes)
         XCTAssertEqual(freshEntry.prefixSha256, freshSnap.prefixSha256)
     }
+
+    private func revisionAuthorityFrame(sequence: UInt32 = 7, value: UInt8 = 0) -> [UInt8] {
+        var frame = [UInt8](repeating: 0, count: 228)
+        frame[0] = 0x2F; frame[1] = 17
+        let timestamp: UInt32 = 1_800_000_000
+        for offset in 0..<4 {
+            frame[3 + offset] = UInt8(truncatingIfNeeded: sequence >> (offset * 8))
+            frame[7 + offset] = UInt8(truncatingIfNeeded: timestamp >> (offset * 8))
+        }
+        frame[24] = 1; frame[30] = value
+        return frame
+    }
+
+    /// Deliberately malformed synthetic backup source only. No production
+    /// archive, capture or defaults is modified by these fixtures.
+    private func mutateRevisionBackup(_ url: URL, sql: String) throws {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            throw HistoryDatabase.Failure(message: "Cannot prepare synthetic backup authority fixture.")
+        }
+    }
+
+    func testRevisionRestoreRejectsExplicitBadAuthorityBeforeCompanionWrites() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let frame = revisionAuthorityFrame()
+        let mismatched = revisionAuthorityFrame(sequence: 8, value: 5)
+            .map { String(format: "%02x", $0) }.joined()
+        func generatedProvenance(_ storage: String) -> String {
+            """
+            ALTER TABLE revision_evidence RENAME TO predecessor;
+            CREATE TABLE revision_evidence(source TEXT NOT NULL, revision INTEGER NOT NULL,
+                epoch INTEGER NOT NULL, subsec INTEGER NOT NULL, sequence INTEGER NOT NULL,
+                payload BLOB NOT NULL, provenance TEXT GENERATED ALWAYS AS ('future_unverified') \(storage)
+                , PRIMARY KEY(source,revision,epoch,subsec,sequence,payload)) WITHOUT ROWID;
+            INSERT INTO revision_evidence(source,revision,epoch,subsec,sequence,payload)
+                SELECT source,revision,epoch,subsec,sequence,payload FROM predecessor;
+            DROP TABLE predecessor;
+            """
+        }
+        let fixtures: [(String, Bool, String)] = [
+            ("generated-virtual", false, generatedProvenance("VIRTUAL")),
+            ("generated-stored", false, generatedProvenance("STORED")),
+            ("unknown", false, "UPDATE revision_evidence SET provenance='future_unverified'"),
+            ("empty", false, "UPDATE revision_evidence SET provenance=''"),
+            ("nul", false, "UPDATE revision_evidence SET provenance='runtime'||char(0)||'unknown'"),
+            ("blob", false, "UPDATE revision_evidence SET provenance=CAST('runtime' AS BLOB)"),
+            ("digest", true, "UPDATE revision_evidence_conflict SET conflicting_payload_sha256='invalid'"),
+            ("packet", true, "UPDATE revision_evidence_conflict SET packet_type='unknown'"),
+            ("identity", false, "INSERT INTO revision_evidence(source,revision,epoch,subsec,sequence,payload,provenance) VALUES('A',17,1800000000,0,7,X'" + mismatched + "','runtime')"),
+            ("view", true, "ALTER TABLE revision_evidence_conflict RENAME TO retained_conflict; CREATE VIEW revision_evidence_conflict AS SELECT * FROM retained_conflict"),
+        ]
+        for (name, hasConflict, mutation) in fixtures {
+            let sourceURL = root.appendingPathComponent(name + "-source.sqlite")
+            let source = try HistoryDatabase(url: sourceURL)
+            try source.commitRevisionEvidence(source: "A", frames: [frame])
+            if hasConflict {
+                try source.commitRevisionEvidence(source: "A", frames: [revisionAuthorityFrame(value: 1)])
+            }
+            try mutateRevisionBackup(sourceURL, sql: mutation)
+            let sourceRows = try source.revisionEvidenceCounts(source: "A")
+            let sourceConflicts = try source.revisionEvidenceConflictCount(source: "A")
+            if name == "unknown" || name == "empty" || name.hasPrefix("generated-") {
+                XCTAssertEqual(try source.matchRevisionPayloadAnchor(frame), .none, name)
+            } else if hasConflict || name == "identity" {
+                XCTAssertEqual(try source.matchRevisionPayloadAnchor(frame), .conflictedOrAmbiguous, name)
+            }
+
+            let target = try HistoryDatabase(url: root.appendingPathComponent(name + "-target.sqlite"))
+            let original = sample(100)
+            try target.commit([original])
+            let localRevision = revisionAuthorityFrame(sequence: 71)
+            try target.commitRevisionEvidence(source: "local", frames: [localRevision])
+            var accompanied = false
+            XCTAssertThrowsError(try target.restoreMissing(token: name,
+                stream: { accept in try accept([self.sample(200)]) },
+                revisionArchive: sourceURL, accompanyingWrites: { accompanied = true })) {
+                XCTAssertTrue($0 is HistoryDatabase.RejectedRevisionAuthority, name)
+            }
+            XCTAssertFalse(accompanied, name)
+            XCTAssertEqual(try target.samples(from: 0, through: 300), [original], name)
+            XCTAssertEqual(try target.matchRevisionPayloadAnchor(frame), .none, name)
+            XCTAssertEqual(try target.latestRevisionFrames(source: "local", revisions: [17]), [localRevision], name)
+            XCTAssertEqual(try target.revisionEvidenceCounts(source: "A"), [:], name)
+            XCTAssertNil(try target.metadata("restore:" + name), name)
+            XCTAssertEqual(try source.revisionEvidenceCounts(source: "A"), sourceRows, name)
+            XCTAssertEqual(try source.revisionEvidenceConflictCount(source: "A"), sourceConflicts, name)
+        }
+    }
+
+    func testRevisionRestorePreservesRecognizedAndLegacyAuthority() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let frame = revisionAuthorityFrame()
+        let runtime = HistoryDatabase.PayloadAnchorMatch.matched(source: "A",
+            key: HistoryDatabase.RevisionAnchorKey(revision: 17, epoch: 1_800_000_000, subsec: 0, sequence: 7))
+        let fixtures: [(String, Bool, String?, HistoryDatabase.PayloadAnchorMatch)] = [
+            ("runtime", false, nil, runtime),
+            ("inferred", false, "UPDATE revision_evidence SET provenance='inferred_anchor'", .none),
+            ("legacy", false, "ALTER TABLE revision_evidence DROP COLUMN provenance", runtime),
+            ("valid-conflict", true, nil, .conflictedOrAmbiguous),
+            ("unsupported-legacy-evidence", false,
+             "INSERT INTO revision_evidence(source,revision,epoch,subsec,sequence,payload,provenance) VALUES('A',99,1800000000,0,72,X'01','runtime'); ALTER TABLE revision_evidence DROP COLUMN provenance", runtime),
+        ]
+        for (name, conflict, mutation, expected) in fixtures {
+            let sourceURL = root.appendingPathComponent(name + "-source.sqlite")
+            let source = try HistoryDatabase(url: sourceURL)
+            try source.commitRevisionEvidence(source: "A", frames: [frame])
+            if conflict { try source.commitRevisionEvidence(source: "A", frames: [revisionAuthorityFrame(value: 1)]) }
+            if let mutation { try mutateRevisionBackup(sourceURL, sql: mutation) }
+            let sourceRows = try source.revisionEvidenceCounts(source: "A")
+            let target = try HistoryDatabase(url: root.appendingPathComponent(name + "-target.sqlite"))
+            var accompanied = false
+            try target.restoreMissing(token: name, stream: { accept in try accept([self.sample(200)]) },
+                                      revisionArchive: sourceURL, accompanyingWrites: { accompanied = true })
+            XCTAssertTrue(accompanied, name)
+            XCTAssertEqual(try target.samples(from: 0, through: 300), [sample(200)], name)
+            XCTAssertEqual(try target.matchRevisionPayloadAnchor(frame), expected, name)
+            XCTAssertEqual(try target.revisionEvidenceCounts(source: "A")[17], 1, name)
+            XCTAssertEqual(try target.revisionEvidenceConflictCount(source: "A"), conflict ? 1 : 0, name)
+            XCTAssertEqual(try target.metadata("restore:" + name), "committed", name)
+            XCTAssertEqual(try source.revisionEvidenceCounts(source: "A"), sourceRows, name)
+        }
+    }
+
+    func testChecksummedBackupWithInvalidRevisionAuthorityIsSetAsideAfterRollback() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = root.appendingPathComponent("source")
+        let sourceDocuments = root.appendingPathComponent("source-documents")
+        let target = root.appendingPathComponent("target")
+        let targetDocuments = root.appendingPathComponent("target-documents")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: sourceDocuments.appendingPathComponent("captures"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let sourceURL = source.appendingPathComponent("strap-history-v18.sqlite")
+        let incoming = try HistoryDatabase(url: sourceURL)
+        try incoming.commit([sample(200)])
+        let frame = revisionAuthorityFrame()
+        try incoming.commitRevisionEvidence(source: "A", frames: [frame, revisionAuthorityFrame(value: 1)])
+        try mutateRevisionBackup(sourceURL, sql: "UPDATE revision_evidence_conflict SET conflicting_payload_sha256='invalid'")
+        XCTAssertEqual(try incoming.matchRevisionPayloadAnchor(frame), .conflictedOrAmbiguous)
+        let capture = Data([123, 34, 102, 105, 120, 116, 117, 114, 101, 34, 58, 116, 114, 117, 101, 125, 10])
+        try capture.write(to: sourceDocuments.appendingPathComponent("captures/fixture.jsonl"))
+        let suite = "RejectedBackupAuthority-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferenceKey = SleepCorrectionStore.defaultsKey
+        let backup = try PersistenceDiagnostics.write(support: source, documents: sourceDocuments,
+            preferences: [preferenceKey: ["100": [100, 201]]], destinationDirectory: root,
+            fullBackup: true, defaults: defaults)
+        let preview = try StrapBackup.inspect(backup)
+        let dbRecord = try XCTUnwrap(preview.manifest.files.first { $0.path == "history.sqlite" })
+        let existing = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
+        let original = sample(100)
+        try existing.commit([original])
+        try StrapBackup.stage(preview, support: target)
+        XCTAssertThrowsError(try StrapBackup.activatePending(support: target, documents: targetDocuments, defaults: defaults)) {
+            XCTAssertTrue($0.localizedDescription.contains("set aside after rollback"))
+        }
+        XCTAssertEqual(try existing.samples(from: 0, through: 300), [original])
+        XCTAssertEqual(try existing.matchRevisionPayloadAnchor(frame), .none)
+        XCTAssertNil(defaults.object(forKey: preferenceKey))
+        XCTAssertFalse(fm.fileExists(atPath: targetDocuments.appendingPathComponent("captures/fixture.jsonl").path))
+        XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("restore-pending").path))
+        let rejected = try XCTUnwrap(try fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.hasPrefix("restore-rejected-") })
+        let retained = try PersistenceDiagnostics.fileRecord(rejected.appendingPathComponent("history.sqlite"), relativePath: "history.sqlite")
+        XCTAssertEqual(retained.bytes, dbRecord.bytes)
+        XCTAssertEqual(retained.sha256, dbRecord.sha256)
+        XCTAssertEqual(try Data(contentsOf: rejected.appendingPathComponent("captures/fixture.jsonl")), capture)
+        XCTAssertTrue(fm.fileExists(atPath: backup.path))
+        XCTAssertEqual(try incoming.matchRevisionPayloadAnchor(frame), .conflictedOrAmbiguous)
+        XCTAssertNoThrow(try StrapBackup.activatePending(support: target, documents: targetDocuments, defaults: defaults))
+        XCTAssertEqual(try existing.samples(from: 0, through: 300), [original])
+    }
+
 }

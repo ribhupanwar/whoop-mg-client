@@ -96,6 +96,15 @@ struct HealthView: View {
                 Text(availability).font(StrapTypography.body(12))
                     .foregroundStyle(Color.appMuted)
             }
+            Text(summary.observation.windowText)
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+                .accessibilityIdentifier("health.metrics.observationWindow")
+            if let publication = summary.observation.publicationText {
+                Text(publication).font(StrapTypography.body(11))
+                    .foregroundStyle(Color.appMuted)
+                    .accessibilityIdentifier("health.metrics.publicationTime")
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .ignore)
@@ -171,40 +180,8 @@ struct HealthView: View {
     // cards. It never calculates a vital from raw data or exports a candidate
     // oxygen byte as a measured percentage. The user chooses the destination.
     private var healthSummaryText: String {
-        var lines = ["STRAP health summary",
-                     "Generated: \(Date().formatted(date: .abbreviated, time: .shortened))",
-                     "Times shown in \(TimeZone.current.identifier)."]
-        if let session = store.band.latestSleepSession {
-            let start = Date(timeIntervalSince1970: Double(session.startUnix))
-            let end = Date(timeIntervalSince1970: Double(session.endUnix))
-            lines.append("Selected sleep window: \(start.formatted(date: .abbreviated, time: .shortened)) – \(end.formatted(date: .abbreviated, time: .shortened))")
-        } else {
-            lines.append("Selected sleep window: unavailable")
-        }
-        lines.append("Analysis: \(monitor.freshness == .recalculating ? "Updating; some readings may remain unavailable" : "Current selected-night snapshot")")
-        lines.append("Source: STRAP Health Monitor's selected-night analysis.")
-        for vital in HealthVital.allCases {
-            let reading = monitor[vital]
-            let value: String
-            switch vital {
-            case .oxygen: value = "—"
-            case .temperature:
-                let basis = reading.temperatureDeltaDisplayText != nil
-                    ? "from personal baseline; band estimate" : "nightly band estimate"
-                value = temperatureValue(reading) == "—" ? "—" : temperatureValue(reading) + " °C (\(basis))"
-            case .respiration, .rhr, .hrv:
-                let unit = vital == .respiration ? "rpm" : (vital == .rhr ? "bpm" : "ms")
-                value = reading.monitorValueText.map { $0 + " " + unit } ?? "—"
-            }
-            lines.append("")
-            lines.append("\(metricName(vital)): \(value)")
-            lines.append("Status: \(reading.monitorStatusText)")
-            lines.append(reading.referenceText)
-        }
-        lines.append("")
-        lines.append("Respiratory rate is an estimate from R–R timing. SpO₂ has no validated percentage here; temperature remains an unverified sensor estimate. Personal ranges describe recorded history, not clinical limits.")
-        lines.append("This text summary is not a clinical report or a PDF.")
-        return lines.joined(separator: "\n")
+        let snapshot = monitor
+        return HealthMonitorSharePresentation.text(snapshot, generatedAt: Date())
     }
 
     private func healthIcon(for vital: HealthVital) -> String {
@@ -292,9 +269,9 @@ struct HealthView: View {
         .accessibilityHint("Show \(metricName(reading.vital)) details")
     }
 
-    private func metricStatus(_ reading: HealthReading) -> some View {
+    private func metricStatus(_ reading: HealthReading, freshness: HealthMonitorSnapshot.Freshness? = nil) -> some View {
         let presentation = HealthMonitorReadingPresentation(reading)
-        let updating = monitor.freshness == .recalculating
+        let updating = (freshness ?? monitor.freshness) == .recalculating
         let tone = demo || updating ? HealthMonitorPresentationTone.neutral : presentation.category.tone
         let tint: Color
         switch tone {
@@ -332,25 +309,39 @@ struct HealthView: View {
     }
 
     private func metricDetails(for vital: HealthVital) -> some View {
-        let reading = monitor[vital]
+        let snapshot = monitor
+        let reading = snapshot[vital]
+        let observation = HealthMonitorObservationPresentation(snapshot)
         return Screen {
             Panel {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(metricName(vital))
                         .font(StrapTypography.body(20, weight: .bold))
-                    metricStatus(reading)
+                    metricStatus(reading, freshness: snapshot.freshness)
                     let presentation = HealthMonitorReadingPresentation(reading)
+                    let evidence = HealthMonitorDetailEvidencePresentation(reading, presentation: presentation)
                     Text(demo ? "Design preview only. Sample cards are not your measurements." :
-                            presentation.rangeText ?? reading.referenceText)
+                            evidence.referenceText)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("health.metric.\(vital.rawValue).detail")
                     if !demo, let baseline = presentation.baselineText {
-                        Text(baseline)
+                        if baseline != evidence.referenceText { Text(baseline) }
                         Text("The range uses up to 30 qualifying prior nights; at least seven are needed. Comparisons use full recorded precision.")
                     }
-                    if !demo, reading.value == nil, let reason = reading.unavailableReason,
-                       presentation.rangeText != nil {
-                        Text(reason)
+                    if !demo {
+                        Text(observation.windowText)
+                            .accessibilityIdentifier("health.metric.\(vital.rawValue).window")
+                        if let publication = observation.publicationText { Text(publication) }
+                        if let source = reading.signalEvidence?.source {
+                            Text(source).accessibilityIdentifier("health.metric.\(vital.rawValue).source")
+                        }
+                        ForEach(reading.signalEvidence?.facts ?? [], id: \.self) { fact in
+                            Text(fact)
+                        }
+                        if let reason = evidence.supplementalReason {
+                            Text(reason)
+                                .accessibilityIdentifier("health.metric.\(vital.rawValue).reason")
+                        }
                     }
                     switch vital {
                     case .respiration:
@@ -376,7 +367,7 @@ struct HealthView: View {
                     case .hrv:
                         Text("HRV is reported as RMSSD from qualifying overnight intervals. A personal range describes recorded history.")
                     }
-                    if !demo, monitor.freshness == .recalculating {
+                    if !demo, snapshot.freshness == .recalculating {
                         Label("Updating health metrics…", systemImage: "arrow.triangle.2.circlepath")
                     }
                 }

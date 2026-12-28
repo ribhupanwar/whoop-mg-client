@@ -131,6 +131,8 @@ struct FrameReassemblerDiagnostics: Equatable {
     var quarantinedFormat2Frames: Int = 0
     var quarantinedFormat2Bytes: Int = 0
     var truncatedFramesLost: Int = 0
+    var nonInboundEvidenceFrames: Int = 0
+    var nonInboundEvidenceBytes: Int = 0
 }
 
 enum Gen5ProtocolGates {
@@ -167,6 +169,9 @@ final class FrameReassembler {
     /// recovered once the header stalls or flushes, and `truncatedFramesLost`
     /// increments so callers refuse to trim the affected burst.
     let giveUpTruncatedFrames: Bool
+    /// Only authority-bearing replay opts into this gate. The raw codec and
+    /// ordinary diagnostic/legacy replay still preserve either wire direction.
+    let requiresInboundEvidence: Bool
 
     private(set) var droppedBytes = 0
     private(set) var badFrames = 0
@@ -181,13 +186,15 @@ final class FrameReassembler {
         partialFrameTimeoutSeconds: TimeInterval = 12.0,
         phantomGiveUpDelaySeconds: TimeInterval = 2.0,
         maxScanStepsPerChunk: Int = 8_192,
-        giveUpTruncatedFrames: Bool = false
+        giveUpTruncatedFrames: Bool = false,
+        requiresInboundEvidence: Bool = false
     ) {
         self.maxBufferBytes = max(16_384, maxBufferBytes)
         self.partialFrameTimeoutSeconds = max(1.0, partialFrameTimeoutSeconds)
         self.phantomGiveUpDelaySeconds = min(self.partialFrameTimeoutSeconds, max(0.2, phantomGiveUpDelaySeconds))
         self.maxScanStepsPerChunk = max(128, maxScanStepsPerChunk)
         self.giveUpTruncatedFrames = giveUpTruncatedFrames
+        self.requiresInboundEvidence = requiresInboundEvidence
     }
 
     var pending: Int { buffer.count - cursor }
@@ -372,7 +379,21 @@ final class FrameReassembler {
             switch Gen5Frame.parseChecked(candidate) {
             case .success(let inner):
                 cursor += total
-                frames.append(inner)
+                // The header CRC covers the sender marker. For replay that
+                // may establish a prior burst/sequence receipt, a CRC-valid
+                // host-to-band or unknown direction is not acquisition proof.
+                // Consume the entire verified envelope: never search its body
+                // for a nested inbound-looking record or metadata marker.
+                if requiresInboundEvidence && (buffer[start + 4] != 1 || buffer[start + 5] != 0) {
+                    droppedBytes += total
+                    badFrames += 1
+                    diagnostics.droppedBytes += total
+                    diagnostics.badFrames += 1
+                    diagnostics.nonInboundEvidenceFrames += 1
+                    diagnostics.nonInboundEvidenceBytes += total
+                } else {
+                    frames.append(inner)
+                }
                 pendingStartedAt = (buffer.count - cursor) > 0 ? now : nil
             case .failure(let reason):
                 if reason == .payloadCRCMismatch {

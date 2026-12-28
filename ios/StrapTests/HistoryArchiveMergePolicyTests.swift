@@ -103,6 +103,59 @@ final class HistoryArchiveMergePolicyTests: XCTestCase {
         XCTAssertEqual(try db.samples(from: base, through: base), [old])
     }
 
+    func testTimestampEligibleReadModelDoesNotCertifyOrModifyRawProjection() throws {
+        let reference = 1_800_000_000
+        let now = fixture(reference), valid = fixture(reference - 60)
+        let old = fixture(reference - 4 * 86_400), future = fixture(reference + 30 * 86_400)
+        let badEpoch = fixture(0), outOfRange = fixture(DataRangeResponse.maxPlausibleUnix + 1)
+        let all = [badEpoch, old, valid, now, future, outOfRange]
+        let db = try HistoryDatabase(url: writer.databaseURL)
+        XCTAssertTrue(try db.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: reference).isEmpty)
+        XCTAssertNil(try db.verifiedCanonicalProjectionTail(atOrBefore: reference))
+        _ = try db.commitReportingProgress([old, valid, now], token: nil)
+        let ordinary = try db.recentSamples()
+        XCTAssertEqual(ordinary, [valid, now])
+        XCTAssertEqual(try db.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: reference), ordinary)
+        XCTAssertEqual(try db.retainedTimestampEligibility(atOrBefore: reference),
+                       .init(newestEligibleUnix: reference, outsidePlausibleRange: 0, beyondReference: 0))
+        XCTAssertEqual(try db.verifiedCanonicalProjectionTail(atOrBefore: reference), reference)
+        _ = try db.commitReportingProgress([badEpoch, future, outOfRange], token: nil)
+        XCTAssertEqual(try db.recentSamples(), [outOfRange], "Unrestricted raw projection stays unchanged")
+        XCTAssertEqual(try db.newestHistoryUnix(), outOfRange.unix)
+        XCTAssertEqual(try db.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: reference), ordinary)
+        XCTAssertEqual(try db.retainedTimestampEligibility(atOrBefore: reference),
+                       .init(newestEligibleUnix: reference, outsidePlausibleRange: 2, beyondReference: 1))
+        XCTAssertThrowsError(try db.verifiedCanonicalProjectionTail(atOrBefore: reference))
+        XCTAssertEqual(try db.samples(from: 0, through: outOfRange.unix), all)
+        // Re-query on another connection under a backwards/forwards reference.
+        // The display-only input is never a cached assertion of current time.
+        let reopened = try HistoryDatabase(url: writer.databaseURL, readOnly: true)
+        XCTAssertEqual(try reopened.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: reference - 1), [valid])
+        XCTAssertEqual(try reopened.timestampEligibleRecentSamples(windowSeconds: 0, atOrBefore: future.unix), [future])
+        XCTAssertEqual(try reopened.timestampEligibleRecentSamples(windowSeconds: Int.max, atOrBefore: reference), [old, valid, now])
+        XCTAssertTrue(try reopened.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: DataRangeResponse.minPlausibleUnix - 1).isEmpty)
+        XCTAssertThrowsError(try reopened.verifiedCanonicalProjectionTail(atOrBefore: future.unix))
+        XCTAssertEqual(try reopened.samples(from: 0, through: outOfRange.unix), all)
+    }
+
+    func testAllFutureReadModelAndPayloadMismatchAreNotRawDeletionOrSuccess() throws {
+        let reference = 1_800_000_000
+        let future = fixture(reference + 1)
+        let db = try HistoryDatabase(url: writer.databaseURL)
+        _ = try db.commitReportingProgress([future], token: nil)
+        XCTAssertTrue(try db.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: reference).isEmpty)
+        XCTAssertEqual(try db.retainedTimestampEligibility(atOrBefore: reference),
+                       .init(newestEligibleUnix: nil, outsidePlausibleRange: 0, beyondReference: 1))
+        XCTAssertThrowsError(try db.verifiedCanonicalProjectionTail(atOrBefore: reference))
+        XCTAssertEqual(try db.samples(from: future.unix, through: future.unix), [future])
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(writer.databaseURL.path, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        XCTAssertEqual(sqlite3_exec(raw, "INSERT INTO history_sample SELECT unix-1,payload FROM history_sample WHERE unix=\(future.unix)", nil, nil, nil), SQLITE_OK)
+        XCTAssertThrowsError(try db.timestampEligibleRecentSamples(windowSeconds: 72 * 3600, atOrBefore: reference))
+        XCTAssertEqual(try db.samples(from: reference, through: future.unix).count, 2)
+    }
+
     func testMissingProjectionProbeDoesNotCreateDatabaseAndEmptyRules() throws {
         let missing = expectation(description: "Absent database stays absent")
         writer.inspectCanonicalProjectionTail { result in

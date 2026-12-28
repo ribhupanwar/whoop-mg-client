@@ -12,11 +12,12 @@ extension AppStore {
         respiratoryAssessment: RespiratoryEvidenceSummary? = nil,
         expectedDeviceID: String? = nil,
         expectedArchiveRevision: Int? = nil,
-        dailyVitals: DailyMetricPresentation? = nil
+        dailyVitals: DailyMetricPresentation? = nil,
+        publishedAt: Date? = nil
     ) -> HealthMonitorSnapshot {
         guard let summary, !summary.latestSleepPublicationPending,
               let session = summary.latestSleepSession else {
-            return HealthMonitor.make(
+            var snapshot = HealthMonitor.make(
                 days: days,
                 session: nil,
                 analyzing: analyzing,
@@ -24,6 +25,8 @@ extension AppStore {
                 respiratoryAssessment: nil,
                 dailyVitals: dailyVitals
             )
+            snapshot.observation.publishedAt = publishedAt
+            return snapshot
         }
         // Reject stale assessments whose device, archive revision, or canonical
         // sleep-session identity no longer matches this snapshot.
@@ -41,6 +44,7 @@ extension AppStore {
         // Bounded morning analysis can qualify RR before canonical hydration.
         // Keep the other canonical vitals and apply only the exact-night RR tuple.
         var effectiveDays = days
+        var respiratoryCoverageMayBeMixed = false
         if let immediateRecoveryDay,
            DailyAnalysis.recoveryDay(for: session, in: [immediateRecoveryDay]) != nil {
             if let canonical = DailyAnalysis.recoveryDay(for: session, in: days) {
@@ -50,6 +54,10 @@ extension AppStore {
                     effectiveDays[index].respiratoryRate = rate
                     effectiveDays[index].respiratoryWindows = immediateRecoveryDay.respiratoryWindows
                     effectiveDays[index].respiratoryReason = immediateRecoveryDay.respiratoryReason
+                    // The existing overlay intentionally copies only the RR
+                    // tuple. Its coverage can still describe the canonical
+                    // analysis, including the equivalent daily override.
+                    respiratoryCoverageMayBeMixed = true
                 }
             } else {
                 effectiveDays.removeAll { $0.dateKey == immediateRecoveryDay.dateKey }
@@ -57,14 +65,17 @@ extension AppStore {
                 effectiveDays.sort { $0.dateKey < $1.dateKey }
             }
         }
-        return HealthMonitor.make(
+        var snapshot = HealthMonitor.make(
             days: effectiveDays,
             session: session,
             analyzing: analyzing,
             oxygenAssessment: scopedOxygen,
             respiratoryAssessment: scopedRespiratory,
-            dailyVitals: dailyVitals
+            dailyVitals: dailyVitals,
+            respiratoryCoverageMayBeMixed: respiratoryCoverageMayBeMixed
         )
+        snapshot.observation.publishedAt = publishedAt
+        return snapshot
     }
 
     static func healthMonitorPublisher(

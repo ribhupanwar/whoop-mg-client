@@ -14,10 +14,12 @@ struct ProvisionalHeldWakeEvaluation: Codable, Equatable {
         !session.isEdited && session.lifecycleID == current.lifecycleID
     }
 
-    var isValid: Bool {
+    var isValid: Bool { isValid(calendar: .current) }
+
+    func isValid(calendar: Calendar) -> Bool {
         !sourceToken.isEmpty && SleepSession.sameConfirmedWakeBounds(validated, current)
-            && validated.isComplete && validated.classification == .overnight
-            && (lastValidatedDay.map { Self.qualifiedDay($0, for: validated) } ?? true)
+            && validated.isComplete && validated.classification(in: calendar) == .overnight
+            && (lastValidatedDay.map { Self.qualifiedDay($0, for: validated, calendar: calendar) } ?? true)
     }
 
     static func masksDay(_ day: DayMetrics, primaryPendingDays: Set<String>, pendingSessions: [SleepSession]) -> Bool {
@@ -44,14 +46,15 @@ struct ProvisionalHeldWakeEvaluation: Codable, Equatable {
             && !currentPending && !presentedPending && sourceAndArchiveMatch && generationMatch
     }
 
-    static func qualifiedDay(_ day: DayMetrics, for session: SleepSession) -> Bool {
+    static func qualifiedDay(_ day: DayMetrics, for session: SleepSession,
+                             calendar: Calendar = .current) -> Bool {
         guard SleepSession.validConfirmedWakeBounds(session), session.isComplete,
               let primaryHours = session.asleepHours, primaryHours.isFinite, primaryHours >= 0,
               day.state == "sleep", day.sleepDurationReliable == true,
               day.sleepHours.isFinite, day.sleepHours >= 0,
               day.sleepStartUnix == session.startUnix, day.sleepEndUnix == session.endUnix - 1,
               day.dateKey == JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix - 1)),
-                  calendar: SleepReliabilityV5.wakeDayCalendar(for: session)) else { return false }
+                  calendar: SleepReliabilityV5.wakeDayCalendar(for: session, fallback: calendar)) else { return false }
         // The daily aggregate can include qualified naps, but it cannot be
         // smaller than its own primary night (apart from FP arithmetic noise).
         return day.sleepHours >= primaryHours || primaryHours - day.sleepHours <= 4 * max(primaryHours.ulp, day.sleepHours.ulp)
@@ -104,33 +107,38 @@ struct CaptureSummary: Codable, Equatable {
     /// Matching lifecycle remains pending even if a decoded/refined active
     /// start disagrees. Protect the exact old valid linked bounds as well as
     /// the active bounds, but never borrow an unrelated record or its alias.
-    var provisionalHeldWakeBoundSessions: [SleepSession] {
+    var provisionalHeldWakeBoundSessions: [SleepSession] { provisionalHeldWakeBoundSessions(calendar: .current) }
+
+    func provisionalHeldWakeBoundSessions(calendar: Calendar) -> [SleepSession] {
         let active = provisionalHeldWakeSessions
         let linked = (provisionalHeldWakeEvaluations ?? []).filter { record in
-            record.isValid && active.contains(where: record.matchesCurrent)
+            record.isValid(calendar: calendar) && active.contains(where: record.matchesCurrent)
         }
         return active + linked.map(\.validated)
     }
 
-    var latestHeldWakeEvaluationPending: Bool {
-        latestSleepSession.map { !heldRecords(matching: $0).isEmpty } ?? false
+    var latestHeldWakeEvaluationPending: Bool { latestHeldWakeEvaluationPending(calendar: .current) }
+
+    func latestHeldWakeEvaluationPending(calendar: Calendar) -> Bool {
+        latestSleepSession(calendar: calendar).map { !heldRecords(matching: $0).isEmpty } ?? false
     }
 
-    func heldWakeAuthoritySubject(sourceToken: String) -> (validated: SleepSession, current: SleepSession)? {
+    func heldWakeAuthoritySubject(sourceToken: String, calendar: Calendar = .current)
+        -> (validated: SleepSession, current: SleepSession)? {
         guard !sourceToken.isEmpty,
               (sleepSessions ?? []).allSatisfy({ $0.startUnix > 0 && $0.endUnix > $0.startUnix && $0.endUnix <= Int(UInt32.max) + 1 }),
-              let current = latestSleepSession, SleepSession.validConfirmedWakeBounds(current) else { return nil }
+              let current = latestSleepSession(calendar: calendar), SleepSession.validConfirmedWakeBounds(current) else { return nil }
         let matches = heldRecords(matching: current)
         if matches.isEmpty { return current.isComplete ? (current, current) : nil }
-        guard matches.count == 1, let record = matches.first, record.isValid,
+        guard matches.count == 1, let record = matches.first, record.isValid(calendar: calendar),
               record.sourceToken == sourceToken, record.current == current else { return nil }
         return (record.validated, current)
     }
 
-    func latestValidatedHeldWakeEvaluation(sourceToken: String) -> ProvisionalHeldWakeEvaluation? {
-        guard let current = latestSleepSession else { return nil }
+    func latestValidatedHeldWakeEvaluation(sourceToken: String, calendar: Calendar = .current) -> ProvisionalHeldWakeEvaluation? {
+        guard let current = latestSleepSession(calendar: calendar) else { return nil }
         let matches = heldRecords(matching: current)
-        guard matches.count == 1, let record = matches.first, record.isValid,
+        guard matches.count == 1, let record = matches.first, record.isValid(calendar: calendar),
               record.sourceToken == sourceToken, record.current == current else { return nil }
         return record
     }
@@ -138,7 +146,8 @@ struct CaptureSummary: Codable, Equatable {
     /// Only actual active sessions supply aliases. A malformed record may
     /// keep its individual lifecycle pending, but never choose a calendar,
     /// replace an unrelated primary, or suppress another day's metrics.
-    func heldEvaluationAffectedDayPrimaries(calendar: Calendar = .current) -> [String: SleepSession] {
+    func heldEvaluationAffectedDayPrimaries(calendar: Calendar = .current,
+                                           classificationCalendar: Calendar = .current) -> [String: SleepSession] {
         let pending = provisionalHeldWakeSessionIDs
         guard !pending.isEmpty else { return [:] }
         var currentGroups: [String: [SleepSession]] = [:]
@@ -160,14 +169,17 @@ struct CaptureSummary: Codable, Equatable {
         // primary has priority over an alias from a different recorded zone.
         var primaries: [String: SleepSession] = [:]
         for key in affected {
-            primaries[key] = DailyAnalysis.primaryNight(currentGroups[key] ?? recordedGroups[key] ?? [])
+            primaries[key] = DailyAnalysis.primaryNight(currentGroups[key] ?? recordedGroups[key] ?? [],
+                classificationCalendar: classificationCalendar)
         }
         return primaries
     }
 
-    func provisionalHeldWakeDayKeys(calendar: Calendar = .current) -> Set<String> {
+    func provisionalHeldWakeDayKeys(calendar: Calendar = .current,
+                                    classificationCalendar: Calendar = .current) -> Set<String> {
         let pending = provisionalHeldWakeSessionIDs
-        return Set(heldEvaluationAffectedDayPrimaries(calendar: calendar).compactMap { key, primary in
+        return Set(heldEvaluationAffectedDayPrimaries(calendar: calendar,
+            classificationCalendar: classificationCalendar).compactMap { key, primary in
             pending.contains(primary.lifecycleID) ? key : nil
         })
     }
@@ -180,22 +192,23 @@ struct CaptureSummary: Codable, Equatable {
     /// authorize a score or another held-window derivation.
     mutating func reconcileHeldWakeEvaluations(previous: CaptureSummary?, sourceToken: String?,
         authority: SleepSession?, held: SleepSession?, requiresPending: Bool,
-        freshlyEvaluated: [SleepSession], priorDays: [DayMetrics], samples: [V18Sample]) {
+        freshlyEvaluated: [SleepSession], priorDays: [DayMetrics], samples: [V18Sample],
+        calendar: Calendar = .current) {
         var records = previous?.provisionalHeldWakeEvaluations ?? []
         if let sourceToken, !sourceToken.isEmpty, let authority, let held,
            SleepSession.sameConfirmedWakeBounds(authority, held), authority.isComplete,
            (sleepSessions ?? []).contains(held) {
             let matching = records.indices.filter { records[$0].matchesCurrent(held) }
-            if requiresPending || !held.isComplete || latestSleepOnsetPending || latestSleepWakePending {
+            if requiresPending || !held.isComplete || latestSleepOnsetPending(calendar: calendar) || latestSleepWakePending(calendar: calendar) {
                 if matching.isEmpty {
-                    let previousQualified = previous?.latestSleepSession == authority
-                        && previous?.latestSleepPublicationPending == false
+                    let previousQualified = previous?.latestSleepSession(calendar: calendar) == authority
+                        && previous?.latestSleepPublicationPending(calendar: calendar) == false
                     let qualified = previousQualified
-                        ? priorDays.filter { ProvisionalHeldWakeEvaluation.qualifiedDay($0, for: authority) } : []
+                        ? priorDays.filter { ProvisionalHeldWakeEvaluation.qualifiedDay($0, for: authority, calendar: calendar) } : []
                     records.append(.init(sourceToken: sourceToken, validated: authority, current: held,
                         lastValidatedDay: qualified.count == 1 ? qualified[0] : nil))
                 } else if matching.count == 1, let index = matching.first,
-                          records[index].isValid, records[index].sourceToken == sourceToken,
+                          records[index].isValid(calendar: calendar), records[index].sourceToken == sourceToken,
                           records[index].validated == authority {
                     let prior = records[index]
                     records[index] = .init(sourceToken: sourceToken, validated: prior.validated,
@@ -208,7 +221,7 @@ struct CaptureSummary: Codable, Equatable {
         if let sourceToken {
             for index in records.indices {
                 let record = records[index]
-                guard record.isValid, record.sourceToken == sourceToken,
+                guard record.isValid(calendar: calendar), record.sourceToken == sourceToken,
                       records.filter({ $0.matchesCurrent(record.current) }).count == 1,
                       let evaluated = (sleepSessions ?? []).first(where: record.matchesCurrent),
                       freshlyEvaluated.contains(evaluated),
@@ -223,7 +236,7 @@ struct CaptureSummary: Codable, Equatable {
         if let sourceToken {
             let currentSessions = sleepSessions ?? []
             records = records.filter { record in
-                guard record.isValid, record.sourceToken == sourceToken,
+                guard record.isValid(calendar: calendar), record.sourceToken == sourceToken,
                       records.filter({ $0.matchesCurrent(record.current) }).count == 1,
                       let evaluated = currentSessions.first(where: record.matchesCurrent),
                       SleepSession.sameConfirmedWakeBounds(record.validated, evaluated),
@@ -231,19 +244,23 @@ struct CaptureSummary: Codable, Equatable {
                       samples.first.map({ $0.unix <= evaluated.startUnix }) == true,
                       samples.last.map({ $0.unix >= evaluated.endUnix - 1 }) == true else { return true }
                 if requiresPending && held == evaluated { return true }
-                if evaluated == latestSleepSession {
-                    return latestSleepOnsetPending || latestSleepWakePending
+                if evaluated == latestSleepSession(calendar: calendar) {
+                    return latestSleepOnsetPending(calendar: calendar) || latestSleepWakePending(calendar: calendar)
                 }
                 return !(evaluated.bandSleepConfirmed == true || SleepDetect.hasObservedSleepOnset(at: evaluated.startUnix, samples: samples))
                     || !SleepDetect.hasObservedFinalWake(after: evaluated.endUnix, samples: samples)
             }
         }
         provisionalHeldWakeEvaluations = records.isEmpty ? nil : records
-        if latestHeldWakeEvaluationPending { sleepStaging = nil }
+        if latestHeldWakeEvaluationPending(calendar: calendar) { sleepStaging = nil }
     }
 
-    var latestSleepSession: SleepSession? {
-        Self.latestPrimaryOvernight(sleepSessions ?? [])
+    var latestSleepSession: SleepSession? { latestSleepSession(calendar: .current) }
+
+    /// Explicit snapshot for history workers; presentation callers retain
+    /// current-calendar lookup through the computed property above.
+    func latestSleepSession(calendar: Calendar) -> SleepSession? {
+        Self.latestPrimaryOvernight(sleepSessions ?? [], calendar: calendar)
     }
 
     /// The archive frontier is a candidate boundary until later sensor data
@@ -251,36 +268,50 @@ struct CaptureSummary: Codable, Equatable {
     var confirmedWakeSessionID: String? = nil
     var confirmedOnsetSessionID: String? = nil
 
-    var latestSleepOnsetPending: Bool {
-        guard let session = latestSleepSession, !session.isEdited else { return false }
+    var latestSleepOnsetPending: Bool { latestSleepOnsetPending(calendar: .current) }
+
+    func latestSleepOnsetPending(calendar: Calendar) -> Bool {
+        guard let session = latestSleepSession(calendar: calendar), !session.isEdited else { return false }
         return confirmedOnsetSessionID != session.lifecycleID
     }
 
-    var latestSleepPublicationPending: Bool { latestSleepOnsetPending || latestSleepWakePending || latestHeldWakeEvaluationPending }
+    var latestSleepPublicationPending: Bool { latestSleepPublicationPending(calendar: .current) }
 
-    var latestSleepWakePending: Bool {
-        guard let session = latestSleepSession, !session.isEdited else { return false }
+    func latestSleepPublicationPending(calendar: Calendar) -> Bool {
+        latestSleepOnsetPending(calendar: calendar) || latestSleepWakePending(calendar: calendar)
+            || latestHeldWakeEvaluationPending(calendar: calendar)
+    }
+
+    var latestSleepWakePending: Bool { latestSleepWakePending(calendar: .current) }
+
+    func latestSleepWakePending(calendar: Calendar) -> Bool {
+        guard let session = latestSleepSession(calendar: calendar), !session.isEdited else { return false }
         return confirmedWakeSessionID != session.lifecycleID
     }
 
-    var provisionalSleepSessionID: String? {
-        latestSleepPublicationPending ? latestSleepSession?.lifecycleID : nil
+    var provisionalSleepSessionID: String? { provisionalSleepSessionID(calendar: .current) }
+
+    func provisionalSleepSessionID(calendar: Calendar) -> String? {
+        latestSleepPublicationPending(calendar: calendar) ? latestSleepSession(calendar: calendar)?.lifecycleID : nil
     }
 
     // Optional for summaries saved before pending history was tracked.
     var retainedPendingSleepIDs: Set<String>? = nil
 
-    var unscoredSleepSessionIDs: Set<String> {
+    var unscoredSleepSessionIDs: Set<String> { unscoredSleepSessionIDs(calendar: .current) }
+
+    func unscoredSleepSessionIDs(calendar: Calendar) -> Set<String> {
         var ids = retainedPendingSleepIDs ?? []
         ids.formUnion(provisionalHeldWakeSessionIDs)
-        if let provisionalSleepSessionID { ids.insert(provisionalSleepSessionID) }
+        if let provisionalSleepSessionID = provisionalSleepSessionID(calendar: calendar) { ids.insert(provisionalSleepSessionID) }
         return ids
     }
 
-    mutating func retainPendingSleepHistory(from previousIDs: Set<String>, samples: [V18Sample]) {
+    mutating func retainPendingSleepHistory(from previousIDs: Set<String>, samples: [V18Sample],
+                                           calendar: Calendar = .current) {
         let pending = (sleepSessions ?? []).filter { session in
             guard !session.isEdited, previousIDs.contains(session.lifecycleID),
-                  session.lifecycleID != latestSleepSession?.lifecycleID else { return false }
+                  session.lifecycleID != latestSleepSession(calendar: calendar)?.lifecycleID else { return false }
             let onsetConfirmed = session.bandSleepConfirmed == true
                 || SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: samples)
             return !onsetConfirmed || !SleepDetect.hasObservedFinalWake(after: session.endUnix, samples: samples)
@@ -290,11 +321,12 @@ struct CaptureSummary: Codable, Equatable {
 
     @discardableResult
     mutating func refreshLatestSleepBoundaryEvidence(
-        samples: [V18Sample], priorOnset: String? = nil, priorWake: String? = nil
+        samples: [V18Sample], priorOnset: String? = nil, priorWake: String? = nil,
+        calendar: Calendar = .current
     ) -> SleepSession? {
         confirmedWakeSessionID = nil
         confirmedOnsetSessionID = nil
-        guard let session = latestSleepSession, !session.isEdited else { return nil }
+        guard let session = latestSleepSession(calendar: calendar), !session.isEdited else { return nil }
         if session.bandSleepConfirmed == true
             || SleepDetect.hasObservedSleepOnset(at: session.startUnix, samples: samples)
             || (session.matchesPreviouslyObservedOnset(priorOnset) && (firstUnix ?? 0) > session.startUnix) {
@@ -310,16 +342,16 @@ struct CaptureSummary: Codable, Equatable {
         return nil
     }
 
-    static func latestPrimaryOvernight(_ sessions: [SleepSession]) -> SleepSession? {
-        let overnight = sessions.filter { $0.classification == .overnight && $0.endUnix > $0.startUnix }
+    static func latestPrimaryOvernight(_ sessions: [SleepSession], calendar: Calendar = .current) -> SleepSession? {
+        let overnight = sessions.filter { $0.classification(in: calendar) == .overnight && $0.endUnix > $0.startUnix }
         guard let lastSession = overnight.max(by: { $0.endUnix < $1.endUnix }) else { return nil }
-        let calendar = SleepReliabilityV5.wakeDayCalendar(for: lastSession)
+        let wakeCalendar = SleepReliabilityV5.wakeDayCalendar(for: lastSession, fallback: calendar)
         let lastWake = Date(timeIntervalSince1970: Double(lastSession.endUnix - 1))
         let sameDay = sessions.filter {
             $0.endUnix > $0.startUnix &&
-            calendar.isDate(Date(timeIntervalSince1970: Double($0.endUnix - 1)), inSameDayAs: lastWake)
+            wakeCalendar.isDate(Date(timeIntervalSince1970: Double($0.endUnix - 1)), inSameDayAs: lastWake)
         }
-        return DailyAnalysis.primaryNight(sameDay)
+        return DailyAnalysis.primaryNight(sameDay, classificationCalendar: calendar)
     }
     let activities: [ActivitySession]
     /// Awake 5-minute stress share against the awake baseline. nil when the
@@ -393,6 +425,7 @@ struct CaptureSummary: Codable, Equatable {
         sleepTraceSink: SleepDetect.TraceSink? = nil,
         reuseStressCalibration: Bool = false,
         previousSleepSessions: [SleepSession] = [], sleepCalendar: Calendar = .current,
+        classificationCalendar: Calendar = .current,
         reconcileConfirmedWake: (([SleepSession], [V18Sample]) -> [SleepSession])? = nil,
         priorDays: [DayMetrics] = [], liveRRRecords: [LiveRRRecord] = [],
         deferStressV2: Bool = false,
@@ -436,18 +469,45 @@ struct CaptureSummary: Codable, Equatable {
         if minuteCount > 0 { series.append(minuteSum / Double(minuteCount)) }
 
         guard end(), begin(.restingHR) else { return .empty }
-        let resting = Hrv.restingHeartRate(ordered)
-        guard end(), begin(.restingHRV) else { return .empty }
-        let restingWindow = Hrv.restingHRV(ordered)
+        let window = analysisCache?.exactWindowCheckpoint(samples: ordered, calendar: sleepCalendar,
+                                                           shouldContinue: shouldContinue)
+        func captureValue<Value: Codable>(_ metric: HistoryAnalysisCache.CaptureWindowMetric,
+                                          _ compute: () -> Value) -> Value? {
+            guard shouldContinue() else { return nil }
+            if let analysisCache, let window {
+                return analysisCache.captureWindowValue(metric, checkpoint: window,
+                    shouldContinue: shouldContinue, compute: compute)
+            }
+            let value = compute()
+            return shouldContinue() ? .some(value) : nil
+        }
+        // Preserve the original default parameters and computation order.
+        // These raw-only phases have no dependency on the current sleep edit,
+        // baseline, deleted activities, latest wake or live R-R state.
+        struct RestingWindow: Codable {
+            let result: HrvResult
+            let windowSeconds: Int
+        }
+        guard let resting = captureValue(.restingHR, { Hrv.restingHeartRate(ordered) }),
+              end(), begin(.restingHRV),
+              let restingWindow = captureValue(.restingHRV, {
+                  let value = Hrv.restingHRV(ordered)
+                  return RestingWindow(result: value.result, windowSeconds: value.windowSeconds)
+              }) else { return .empty }
 
         guard end(), begin(.sleepPeriods) else { return .empty }
-        let periods = analysisCache?.sleepPeriods(samples: ordered, calendar: sleepCalendar,
-            traceSink: sleepTraceSink, shouldContinue: shouldContinue).periods
-            ?? SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
+        let periods: [SleepPeriod]
+        if let analysisCache, let window {
+            periods = analysisCache.sleepPeriods(samples: ordered, calendar: sleepCalendar,
+                checkpoint: window, traceSink: sleepTraceSink, shouldContinue: shouldContinue).periods
+        } else {
+            periods = SleepDetect.detect(ordered, calendar: sleepCalendar, traceSink: sleepTraceSink)
+        }
         guard end(), begin(.sleepSessions) else { return .empty }
         let detectedSessions = SleepSession.makeAll(samples: ordered, periods: periods, overrides: sleepCorrections,
                                             cache: analysisCache, progress: sleepProgress,
-                                            previous: previousSleepSessions, calendar: sleepCalendar)
+                                            previous: previousSleepSessions, calendar: sleepCalendar,
+                                            classificationCalendar: classificationCalendar)
         let sessions: [SleepSession]
         if let reconcileConfirmedWake {
             guard shouldContinue() else { return .empty }
@@ -470,10 +530,10 @@ struct CaptureSummary: Codable, Equatable {
             guard end() else { return .empty }
         }
 
-        guard begin(.steps) else { return .empty }
-        let steps = StepCounter.total(ordered)
-        guard end(), begin(.activities) else { return .empty }
-        let staging = latestPrimaryOvernight(sessions)?.staging ?? sessions.last?.staging
+        guard begin(.steps),
+              let steps = captureValue(.steps, { StepCounter.total(ordered) }),
+              end(), begin(.activities) else { return .empty }
+        let staging = latestPrimaryOvernight(sessions, calendar: classificationCalendar)?.staging ?? sessions.last?.staging
         let activities = ActivityDetect.detect(
             ordered, sleepPeriods: canonicalPeriods, restingHR: resting, maxHR: maxHR
         )
@@ -517,11 +577,11 @@ struct CaptureSummary: Codable, Equatable {
             return overflow ? Int.max : max(0, difference)
         } } ?? 0
 
-        guard begin(.respiration) else { return .empty }
-        let respiration = Respiration.estimate(ordered)
-        guard end(), begin(.oxygen) else { return .empty }
-        let oxygen = Recovery.spo2Summary(ordered)
-        guard end() else { return .empty }
+        guard begin(.respiration),
+              let respiration = captureValue(.respiration, { Respiration.estimate(ordered) }),
+              end(), begin(.oxygen),
+              let oxygen = captureValue(.oxygen, { Recovery.spo2Summary(ordered) }),
+              end() else { return .empty }
         if !deferStressWindows {
             guard begin(.stressShares) else { return .empty }
         }
@@ -567,7 +627,7 @@ struct CaptureSummary: Codable, Equatable {
             steps: steps,
             strain: strain
         )
-        summary.refreshLatestSleepBoundaryEvidence(samples: ordered)
+        summary.refreshLatestSleepBoundaryEvidence(samples: ordered, calendar: classificationCalendar)
         guard end() else { return .empty }
         return summary
     }
@@ -586,9 +646,10 @@ enum DailyAnalysis {
     /// Use a single canonical session for all nightly biometrics. Prefer the
     /// existing overnight classification when present; keep the established
     /// longest-session fallback for days without an overnight classification.
-    static func primaryNight(_ sessions: [SleepSession]) -> SleepSession? {
+    static func primaryNight(_ sessions: [SleepSession],
+                             classificationCalendar: Calendar = .current) -> SleepSession? {
         let valid = sessions.filter { $0.endUnix > $0.startUnix }
-        let overnight = valid.filter { $0.classification == .overnight }
+        let overnight = valid.filter { $0.classification(in: classificationCalendar) == .overnight }
         func longest(_ candidates: [SleepSession]) -> SleepSession? {
             candidates.max {
                 if $0.timeInBedHours != $1.timeInBedHours { return $0.timeInBedHours < $1.timeInBedHours }
@@ -603,12 +664,12 @@ enum DailyAnalysis {
         // not a claim that two distinct periods were continuously asleep.
         guard !night.isEdited, night.timeInBedHours <= 2 else { return night }
         let morning = valid.filter { candidate in
-            guard candidate.classification == .nap, !candidate.isEdited,
+            guard candidate.classification(in: classificationCalendar) == .nap, !candidate.isEdited,
                   candidate.bandSleepConfirmed == true, candidate.isComplete,
                   candidate.classifiedAsleepHours >= 4,
                   candidate.classifiedAsleepHours >= 2 * night.timeInBedHours,
                   candidate.startUnix >= night.endUnix else { return false }
-            var calendar = Calendar.current
+            var calendar = classificationCalendar
             if let identifier = night.timezoneIdentifier, let zone = TimeZone(identifier: identifier) {
                 calendar.timeZone = zone
             }
@@ -728,6 +789,7 @@ enum DailyAnalysis {
         sex: Sex,
         maxHR: Double?,
         calendar: Calendar = .current,
+        classificationCalendar: Calendar = .current,
         sleepCorrections: [String: [Int]] = [:],
         analyzedSleepSessions: [SleepSession]? = nil,
         provisionalSleepSessionID: String? = nil,
@@ -760,7 +822,8 @@ enum DailyAnalysis {
         }
         if let dayKey { byDay[dayKey, default: []].append(runStart..<ordered.endIndex) }
         let sleepSessions = analyzedSleepSessions ?? SleepSession.makeAll(
-            samples: ordered, periods: SleepDetect.detect(ordered), overrides: sleepCorrections
+            samples: ordered, periods: SleepDetect.detect(ordered, calendar: classificationCalendar),
+            overrides: sleepCorrections, calendar: classificationCalendar, classificationCalendar: classificationCalendar
         )
         // Sleep duration, nightly biometrics and awake load must share the
         // canonical edited bounds. The measurements remain sensor-derived.
@@ -816,6 +879,11 @@ enum DailyAnalysis {
                 let maxHR: Double?
                 let calendar: String
                 let zone: String
+                // Legacy/unknown recorded zones depend on an additional
+                // classification calendar. Omit this optional field for
+                // unaffected recorded-zone checkpoints with the same calendar
+                // identifier so their existing exact context stays reusable.
+                let classificationCalendar: Calendar?
                 let sessions: [SleepSession]
                 let primarySelectionRecipe: Int
                 let excludedSleepIDs: [String]
@@ -837,9 +905,15 @@ enum DailyAnalysis {
             }
             let ticket = analysisCache.flatMap { cache in
                 let slices = dayCheckpointSlices(in: ordered, first: first, last: last, periods: dayPeriods)
+                let usesFallbackCalendar = classificationCalendar.identifier != calendar.identifier ||
+                    related.contains { session in
+                        session.timezoneIdentifier.flatMap(TimeZone.init(identifier:)) == nil
+                    }
                 let context = DayContext(key: key, sex: sex, maxHR: maxHR,
                                          calendar: String(describing: calendar.identifier),
-                                         zone: calendar.timeZone.identifier, sessions: related, primarySelectionRecipe: 2,
+                                         zone: calendar.timeZone.identifier,
+                                         classificationCalendar: usesFallbackCalendar ? classificationCalendar : nil,
+                                         sessions: related, primarySelectionRecipe: 2,
                                          excludedSleepIDs: related.map(\.lifecycleID).filter { excluded.contains($0) }.sorted())
                 return cache.ticket(key: HistoryAnalysisCache.dailyKey(key), sampleSlices: slices,
                                     context: context, shouldContinue: shouldContinue)
@@ -868,7 +942,7 @@ enum DailyAnalysis {
                             calendar: calendar
                         ) == key
                     }
-                    let sleepRows = primaryNight(daySleep).map {
+                    let sleepRows = primaryNight(daySleep, classificationCalendar: classificationCalendar).map {
                         Array(rows(in: ordered, from: $0.startUnix, through: $0.endUnix - 1))
                     } ?? []
                     let checkpoint = Self.buildIncrementalCheckpoint(
@@ -893,7 +967,7 @@ enum DailyAnalysis {
             }
             // Select the canonical session BEFORE examining available RR/HR.
             // Missing overnight measurements cannot be replaced by a nap.
-            let longest = primaryNight(daySleep)
+            let longest = primaryNight(daySleep, classificationCalendar: classificationCalendar)
             let primaryRows = longest.map {
                 Array(rows(in: ordered, from: $0.startUnix, through: $0.endUnix - 1))
             } ?? []
@@ -1514,13 +1588,25 @@ enum DailyAnalysis {
     }
 
     private struct HistoricalSleepRepairCheckpointContext: Codable {
-        var sleepRepairRecipe: Int = 1
+        // v3 excludes older repair outputs that omitted saved edits or
+        // could inherit an inner daily checkpoint from a different environment.
+        // Keep the storage key stable so recomputation replaces the old entry.
+        var sleepRepairRecipe: Int = 3
         let dateKey: String
         let previous: DayMetrics
         let sex: Sex
         let maxHR: Double?
-        let calendar: String
-        let zone: String
+        let sleepCorrections: [String: [Int]]
+        let calendar: Calendar
+        // SleepSession.classification and primaryNight also consult the
+        // current calendar, even when the queried day uses a recorded zone.
+        let currentCalendar: Calendar
+        let build: SleepUpgradeReconciliation.BuildStamp
+        let operatingSystem: String
+        let onsetRecipe: Int
+        let respirationRecipe: Int
+        let temperaturePersistenceRecipe: Int
+        let oxygenRecipe: String
     }
 
     private struct HistoricalSleepRepairCheckpointPayload: Codable {
@@ -1743,10 +1829,14 @@ enum DailyAnalysis {
         sex: Sex,
         maxHR: Double?,
         calendar: Calendar = .current,
+        classificationCalendar: Calendar = .current,
         analysisCache: HistoryAnalysisCache? = nil,
         loadSleepContextSamples: (_ startUnix: Int, _ endUnix: Int) -> [V18Sample]
     ) -> HistoricalSleepRepairResult {
         let formatter = dayKeyFormatter(calendar: calendar)
+        let currentCalendar = classificationCalendar
+        let build = SleepUpgradeReconciliation.BuildStamp.current()
+        let operatingSystem = ProcessInfo.processInfo.operatingSystemVersionString
         var repairedDays: [DayMetrics] = []
         var repairedSessions: [SleepSession] = []
         for previous in previousDays where !activeKeys.contains(previous.dateKey) {
@@ -1780,8 +1870,18 @@ enum DailyAnalysis {
                 previous: previous,
                 sex: sex,
                 maxHR: maxHR,
-                calendar: String(describing: calendar.identifier),
-                zone: calendar.timeZone.identifier
+                // makeAll resolves all saved edits against every detected
+                // period in this context. An old day may have no saved bounds,
+                // so the pre-skip is not enough to qualify a cached repair.
+                sleepCorrections: sleepCorrections,
+                calendar: calendar,
+                currentCalendar: currentCalendar,
+                build: build,
+                operatingSystem: operatingSystem,
+                onsetRecipe: SleepDetect.onsetRecipe,
+                respirationRecipe: DailyAnalysis.respirationRecipe,
+                temperaturePersistenceRecipe: DailyAnalysis.temperaturePersistenceRecipe,
+                oxygenRecipe: OxygenHighSignalEvidence.recipe
             )
             let repairTicket = analysisCache?.ticket(
                 key: "historical-sleep-repair-v3:\(previous.dateKey)",
@@ -1797,14 +1897,20 @@ enum DailyAnalysis {
             }
 
             let detected = SleepDetect.detect(contextSamples, calendar: calendar)
-            let sessions = SleepSession.makeAll(samples: contextSamples, periods: detected, overrides: sleepCorrections, calendar: calendar)
+            let sessions = SleepSession.makeAll(samples: contextSamples, periods: detected, overrides: sleepCorrections,
+                calendar: calendar, classificationCalendar: currentCalendar)
+            // An outer miss means the complete repair dependency context
+            // changed. The ordinary daily cache does not prove this full
+            // environment; do not certify its prior result under a new outer
+            // fingerprint. Compute from these rows, then persist the bounded
+            // repair result under its own exact checkpoint only.
             let days = metrics(from: contextSamples, sex: sex, maxHR: maxHR, calendar: calendar,
-                               sleepCorrections: sleepCorrections, analyzedSleepSessions: sessions,
-                               analysisCache: analysisCache)
+                               classificationCalendar: currentCalendar, sleepCorrections: sleepCorrections, analyzedSleepSessions: sessions,
+                               analysisCache: nil)
             let candidateDay = days.first(where: { $0.dateKey == previous.dateKey })
             let candidateSession = candidateDay.flatMap { fresh in
                 sessions.first(where: {
-                    $0.isComplete && !$0.isEdited && $0.classification == .overnight
+                    $0.isComplete && !$0.isEdited && $0.classification(in: currentCalendar) == .overnight
                         && $0.startUnix == fresh.sleepStartUnix && $0.endUnix - 1 == fresh.sleepEndUnix
                 })
             }

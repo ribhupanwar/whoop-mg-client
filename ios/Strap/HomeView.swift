@@ -875,6 +875,10 @@ struct HomeView: View {
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Text(health.observation.compactText)
+                .font(StrapTypography.body(10))
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)

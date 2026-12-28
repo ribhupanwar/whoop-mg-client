@@ -3,6 +3,104 @@ import XCTest
 
 final class SleepSessionTests: XCTestCase {
 
+    /// Two actual legacy nights exchange overnight/nap qualification when
+    /// the fallback zone changes. Workers must use the captured context for
+    /// selected night, pending masks, held authority and prior nap credit.
+    func testCapturedCalendarKeepsCanonicalAndMorningSleepContextCoherent() throws {
+        func calendar(_ id: String) throws -> Calendar {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = try XCTUnwrap(TimeZone(identifier: id))
+            return cal
+        }
+        let india = try calendar("Asia/Kolkata")
+        let california = try calendar("America/Los_Angeles")
+        let utc = try calendar("UTC")
+        let start = 1_798_329_600 // Dec 27, 00:00 UTC
+        func night(_ from: Int, _ hours: Int, zone: String? = nil, complete: Bool = true) -> SleepSession {
+            let end = from + hours * 3600
+            let staged: SleepStaging = complete
+                ? SleepStaging(segments: [SleepStageSegment(startUnix: from, endUnix: end, stage: .light)],
+                    deepMinutes: 0, lightMinutes: Double(hours * 60), remMinutes: 0, wakeMinutes: 0,
+                    epochs: hours * 120, hrCoverage: 1, reason: nil)
+                : .unavailable
+            return SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: from,
+                startUnix: from, endUnix: end, staging: staged, heartRate: [], movementBouts: 0,
+                isEdited: false, sourceEndUnix: end, bandSleepConfirmed: true, timezoneIdentifier: zone)
+        }
+        func day(_ session: SleepSession) -> DayMetrics {
+            DayMetrics(dateKey: JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(session.endUnix - 1)),
+                    calendar: utc), state: "sleep", restingHR: 55, lnRMSSD: 4, hrvWindowSeconds: 300,
+                sleepHours: session.asleepHours ?? 0, sleepStartUnix: session.startUnix,
+                sleepEndUnix: session.endUnix - 1, strain: nil, steps: nil, sleepDurationReliable: true)
+        }
+        let a = night(start + 4 * 3600, 4)
+        let b = night(start + 16 * 3600, 6)
+        var summary = CaptureSummary.empty
+        summary.sleepSessions = [a, b]
+        summary.confirmedWakeSessionID = b.lifecycleID
+        summary.confirmedOnsetSessionID = b.lifecycleID
+        XCTAssertEqual(summary.latestSleepSession(calendar: india), b)
+        XCTAssertEqual(summary.latestSleepSession(calendar: california), a)
+        XCTAssertFalse(summary.latestSleepPublicationPending(calendar: india))
+        XCTAssertTrue(summary.latestSleepPublicationPending(calendar: california))
+        XCTAssertTrue(summary.unscoredSleepSessionIDs(calendar: india).isEmpty)
+        XCTAssertEqual(summary.unscoredSleepSessionIDs(calendar: california), [a.lifecycleID])
+        // Forecasting the competing context does not mutate a selected
+        // worker's primary or pending state. All operations below use India.
+        XCTAssertEqual(summary.latestSleepSession(calendar: india), b)
+        summary.refreshLatestSleepBoundaryEvidence(samples: [], calendar: india)
+        XCTAssertEqual(summary.confirmedOnsetSessionID, b.lifecycleID)
+        // Empty input is not final-wake evidence in either calendar.
+        XCTAssertNil(summary.confirmedWakeSessionID)
+        summary.retainPendingSleepHistory(from: [a.lifecycleID, b.lifecycleID], samples: [], calendar: india)
+        XCTAssertEqual(summary.retainedPendingSleepIDs, [a.lifecycleID])
+
+        let authority = night(start, 4, zone: "UTC")
+        let held = night(start, 4, zone: "UTC", complete: false)
+        let legacy = night(start + 5 * 3600, 6)
+        var original = CaptureSummary.empty
+        original.sleepSessions = [authority, legacy]
+        original.confirmedWakeSessionID = authority.lifecycleID
+        original.confirmedOnsetSessionID = authority.lifecycleID
+        var fresh = original
+        fresh.sleepSessions = [held, legacy]
+        fresh.reconcileHeldWakeEvaluations(previous: original, sourceToken: "synthetic",
+            authority: authority, held: held, requiresPending: true, freshlyEvaluated: [held],
+            priorDays: [day(authority)], samples: [], calendar: india)
+        XCTAssertEqual(fresh.latestSleepSession(calendar: india), held)
+        XCTAssertEqual(fresh.latestSleepSession(calendar: california), legacy)
+        XCTAssertTrue(fresh.latestSleepPublicationPending(calendar: india))
+        XCTAssertEqual(fresh.unscoredSleepSessionIDs(calendar: india), [held.lifecycleID])
+        XCTAssertEqual(fresh.heldWakeAuthoritySubject(sourceToken: "synthetic", calendar: india)?.validated, authority)
+        XCTAssertNil(fresh.heldWakeAuthoritySubject(sourceToken: "synthetic", calendar: california))
+        XCTAssertEqual(fresh.latestValidatedHeldWakeEvaluation(sourceToken: "synthetic", calendar: india)?.lastValidatedDay, day(authority))
+        let heldKey = day(authority).dateKey
+        XCTAssertTrue(fresh.provisionalHeldWakeDayKeys(calendar: utc, classificationCalendar: india).contains(heldKey))
+        XCTAssertFalse(fresh.provisionalHeldWakeDayKeys(calendar: utc, classificationCalendar: california).contains(heldKey))
+        XCTAssertEqual(fresh.provisionalHeldWakeBoundSessions(calendar: india), [held, authority])
+
+        let target = night(start + 24 * 3600, 7, zone: "UTC")
+        let nap = night(start + 4 * 3600, 2)
+        let priorDays = (1...3).map { day(night(start - $0 * 86_400, 7, zone: "UTC")) }
+        let firstNeed = SleepCoach.scoredNightNeed(baseNeedHours: 8, days: priorDays, sessions: [target, nap],
+            imported: [:], corrections: [:], session: target, calendar: utc, classificationCalendar: india)
+        let otherNeed = SleepCoach.scoredNightNeed(baseNeedHours: 8, days: priorDays, sessions: [target, nap],
+            imported: [:], corrections: [:], session: target, calendar: utc, classificationCalendar: california)
+        XCTAssertEqual(firstNeed.appliedDebtHours, 1)
+        XCTAssertEqual(otherNeed.appliedDebtHours, 2)
+        XCTAssertEqual(SleepCoach.scoredNightNeed(baseNeedHours: 8, days: priorDays, sessions: [target, nap],
+            imported: [:], corrections: [:], session: target, calendar: utc, classificationCalendar: india), firstNeed)
+        let recordedNap = night(start + 9 * 3600, 2, zone: "UTC")
+        XCTAssertEqual(recordedNap.classification(in: india), recordedNap.classification(in: california))
+
+        let old = night(start + 11 * 3600, 3)
+        let candidate = night(start + 16 * 3600, 2)
+        XCTAssertTrue(SleepUpgradeReconciliation.shouldReplaceCachedSessionDuringUpgrade(old: old, savedEdit: nil,
+            fresh: [candidate], coverageStart: old.startUnix, coverageEnd: candidate.endUnix, classificationCalendar: india))
+        XCTAssertFalse(SleepUpgradeReconciliation.shouldReplaceCachedSessionDuringUpgrade(old: old, savedEdit: nil,
+            fresh: [candidate], coverageStart: old.startUnix, coverageEnd: candidate.endUnix, classificationCalendar: california))
+    }
+
     func testNearCompleteSleepShowsClassifiedDurationAndEstimatedScore() {
         // Synthetic aggregate fixture: 7:08:52 window, 72 unknown seconds.
         let start = 1_800_000_000

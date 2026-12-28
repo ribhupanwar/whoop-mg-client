@@ -1063,6 +1063,73 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(max(0, windowSeconds)))
         return try readSamples(s)
     }
+
+    /// Read-model diagnostics only. The wall clock bound is not peer clock
+    /// attestation; timestamp eligibility never establishes archival coverage,
+    /// canonical settlement, or any right to trim/ACK history. Keep invalid raw
+    /// keys and their payloads intact for later recovery and inspection.
+    struct RetainedTimestampEligibility: Equatable {
+        // This is a raw SQL key, not a decoded or verified sample.
+        let newestEligibleUnix: Int?
+        let outsidePlausibleRange: Int64
+        let beyondReference: Int64
+    }
+
+    func retainedTimestampEligibility(atOrBefore reference: Int) throws -> RetainedTimestampEligibility {
+        let minimum = DataRangeResponse.minPlausibleUnix
+        let maximum = DataRangeResponse.maxPlausibleUnix
+        let upper = min(reference, maximum)
+        // One SQLite snapshot. Every subquery uses the indexed INTEGER key;
+        // no payload decode, full-archive allocation, or mutation.
+        let statement = try prepare("""
+            SELECT
+                (SELECT MAX(unix) FROM history_sample WHERE unix BETWEEN ?1 AND ?3),
+                (SELECT COUNT(*) FROM history_sample WHERE unix < ?1) +
+                    (SELECT COUNT(*) FROM history_sample WHERE unix > ?2),
+                (SELECT COUNT(*) FROM history_sample WHERE unix BETWEEN ?1 AND ?2 AND unix > ?3)
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(minimum))
+        sqlite3_bind_int64(statement, 2, Int64(maximum))
+        sqlite3_bind_int64(statement, 3, Int64(upper))
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        let tail = sqlite3_column_type(statement, 0) == SQLITE_NULL ? nil : Int(exactly: sqlite3_column_int64(statement, 0))
+        return RetainedTimestampEligibility(newestEligibleUnix: tail,
+            outsidePlausibleRange: sqlite3_column_int64(statement, 1),
+            beyondReference: sqlite3_column_int64(statement, 2))
+    }
+
+    /// Explicit opt-in bounded read model, for display/research consumers only.
+    /// Anchor the window to the latest timestamp-eligible raw key, not the
+    /// unrestricted MAX(unix). Reject inconsistent payload identity instead
+    /// of silently skipping it. No caller may substitute these rows for a
+    /// successful full/canonical hydration or a verified durable frontier.
+    func timestampEligibleRecentSamples(windowSeconds: Int, atOrBefore reference: Int) throws -> [V18Sample] {
+        let minimum = DataRangeResponse.minPlausibleUnix
+        let upper = min(reference, DataRangeResponse.maxPlausibleUnix)
+        guard upper >= minimum else { return [] }
+        let statement = try prepare("""
+            SELECT unix,payload FROM history_sample
+            WHERE unix BETWEEN MAX(?1, (SELECT MAX(unix) FROM history_sample WHERE unix BETWEEN ?1 AND ?2) - ?3) AND ?2
+            ORDER BY unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(minimum))
+        sqlite3_bind_int64(statement, 2, Int64(upper))
+        sqlite3_bind_int64(statement, 3, Int64(min(max(0, windowSeconds), SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)))
+        var samples: [V18Sample] = []
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return samples }
+            guard status == SQLITE_ROW else { throw failure() }
+            let sample = try autoreleasepool { try decoder.decode(V18Sample.self, from: blob(statement, column: 1)) }
+            guard sample.header.version == 18, Int64(sample.unix) == sqlite3_column_int64(statement, 0) else {
+                throw Failure(message: "Timestamp-eligible history has an inconsistent record identity.")
+            }
+            samples.append(sample)
+        }
+    }
+
     func newestHistoryUnix() throws -> Int? {
         let statement = try historyStatement(.tail)
         defer { reset(statement) }
@@ -1548,6 +1615,13 @@ final class HistoryDatabase {
         var errorDescription: String? { message }
     }
 
+    /// Permanent invalid source evidence in a checksummed backup. Activation
+    /// must roll back before the preserved input can leave the startup path.
+    struct RejectedRevisionAuthority: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
     /// Called only while adopting a previously absent legacy preference, inside
     /// the restore transaction. An RR count (including zero) is not an import
     /// receipt. Nor does the destination's receipt certify an incoming cache.
@@ -1743,13 +1817,55 @@ final class HistoryDatabase {
         }
     }
 
+    /// An absent predecessor table is compatible. A view or unsupported
+    /// authority schema is not proof that no contradictory evidence exists.
+    private func restoreAuthorityColumns(_ name: String) throws -> Set<String>? {
+        let statement = try prepare("""
+            SELECT type, name, sql FROM sqlite_master
+            WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, name, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        guard Self.salvageText(statement, column: 0, maxBytes: 16) == "table",
+              Self.salvageText(statement, column: 1, maxBytes: 128) == name,
+              let sql = Self.salvageText(statement, column: 2, maxBytes: 65_536),
+              !sql.uppercased().contains("VIRTUAL TABLE") else {
+            throw RejectedRevisionAuthority(message: "Backup revision authority has an unsupported table layout.")
+        }
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+        // table_info hides generated columns, including an explicit but
+        // untrusted provenance expression. Only stored ordinary columns can
+        // establish the documented absent-provenance predecessor schema.
+        let fields = try prepare("PRAGMA table_xinfo(\(name))")
+        defer { sqlite3_finalize(fields) }
+        var columns: Set<String> = []
+        while true {
+            let status = sqlite3_step(fields)
+            if status == SQLITE_DONE { return columns }
+            guard status == SQLITE_ROW else { throw failure() }
+            guard sqlite3_column_type(fields, 6) == SQLITE_INTEGER,
+                  sqlite3_column_int64(fields, 6) == 0,
+                  let column = Self.salvageText(fields, column: 1, maxBytes: 128),
+                  columns.insert(column).inserted else {
+                throw RejectedRevisionAuthority(message: "Backup revision authority contains an unsupported column.")
+            }
+        }
+    }
+
     private func restoreRevisionEvidence(
         from archive: HistoryDatabase,
         documentsCapturesDirectory: URL? = nil,
         backupCapturesDirectory: URL? = nil
     ) throws {
-        if try archive.hasTable("revision_evidence") {
-            let hasProvenance = try archive.tableColumns("revision_evidence").contains("provenance")
+        if let columns = try archive.restoreAuthorityColumns("revision_evidence") {
+            let legacyColumns: Set<String> = ["source", "revision", "epoch", "subsec", "sequence", "payload"]
+            let hasProvenance = columns.contains("provenance")
+            guard legacyColumns.isSubset(of: columns), hasProvenance || columns == legacyColumns else {
+                throw RejectedRevisionAuthority(message: "Backup revision authority has an unsupported schema.")
+            }
             let sql = hasProvenance
                 ? """
                   SELECT source, revision, epoch, subsec, sequence, payload, provenance
@@ -1776,17 +1892,37 @@ final class HistoryDatabase {
                 let status = sqlite3_step(read)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw archive.failure() }
-                guard let row = try archive.backupRevisionFrame(read) else { continue }
-                let rowProvenance = sqlite3_column_text(read, 6).map { String(cString: $0) }
-                let normalizedProv = (rowProvenance == "inferred_anchor") ? "inferred_anchor" : "runtime"
-                if source != row.source || provenance != normalizedProv || batch.count == 256 { try flush() }
+                guard let row = try archive.backupRevisionFrame(read) else {
+                    // Unclassified/obsolete non-anchor layouts stay in the
+                    // preserved backup. An invalid, currently supported
+                    // revision key can hide a contradiction to a valid primary.
+                    guard sqlite3_column_type(read, 1) == SQLITE_INTEGER,
+                          ![16, 17, 20, 21, 22, 24, 26].contains(sqlite3_column_int64(read, 1)) else {
+                        throw RejectedRevisionAuthority(message: "Backup contains unverifiable revision authority.")
+                    }
+                    continue
+                }
+                // Only the documented absent-column predecessor supplies
+                // the runtime default through the SELECT above. An explicit
+                // label must be exact UTF-8 TEXT, never normalized to runtime.
+                guard let rowProvenance = Self.salvageText(read, column: 6, maxBytes: 32),
+                      rowProvenance == "runtime" || rowProvenance == "inferred_anchor" else {
+                    throw RejectedRevisionAuthority(message: "Backup contains unrecognized revision provenance.")
+                }
+                if source != row.source || provenance != rowProvenance || batch.count == 256 { try flush() }
                 source = row.source
-                provenance = normalizedProv
+                provenance = rowProvenance
                 batch.append(row.frame)
             }
             try flush()
         }
-        if try archive.hasTable("revision_evidence_conflict") {
+        if let columns = try archive.restoreAuthorityColumns("revision_evidence_conflict") {
+            let required: Set<String> = ["source", "revision", "epoch", "subsec", "sequence",
+                "conflicting_payload", "packet_type", "first_payload_sha256",
+                "conflicting_payload_sha256", "detected_unix"]
+            guard required.isSubset(of: columns) else {
+                throw RejectedRevisionAuthority(message: "Backup revision conflict authority has an unsupported schema.")
+            }
             try restoreRevisionConflicts(from: archive)
         }
         if try archive.hasTable("capture_inventory") {
@@ -2034,7 +2170,15 @@ final class HistoryDatabase {
             let status = sqlite3_step(read)
             if status == SQLITE_DONE { return }
             guard status == SQLITE_ROW else { throw archive.failure() }
-            _ = try insertVerifiedRevisionConflictRow(read, using: insert)
+            // Dropping a malformed conflict would make its otherwise valid
+            // primary a new source anchor. Reject the entire restore instead.
+            guard sqlite3_column_type(read, 6) == SQLITE_INTEGER,
+                  sqlite3_column_type(read, 9) == SQLITE_INTEGER,
+                  Self.salvageText(read, column: 7, maxBytes: 64) != nil,
+                  Self.salvageText(read, column: 8, maxBytes: 64) != nil,
+                  try insertVerifiedRevisionConflictRow(read, using: insert) else {
+                throw RejectedRevisionAuthority(message: "Backup contains an unverifiable revision conflict.")
+            }
         }
     }
 

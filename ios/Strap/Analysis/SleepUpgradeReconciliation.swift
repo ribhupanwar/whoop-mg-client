@@ -212,7 +212,8 @@ enum SleepUpgradeReconciliation {
         savedEdit: [Int]?,
         fresh: [SleepSession],
         coverageStart: Int?,
-        coverageEnd: Int?
+        coverageEnd: Int?,
+        classificationCalendar: Calendar = .current
     ) -> Bool {
         guard savedEdit == nil, let first = coverageStart, let last = coverageEnd else {
             return false
@@ -225,10 +226,10 @@ enum SleepUpgradeReconciliation {
             }
             let overlaps = max(candidate.startUnix, old.startUnix) < min(candidate.endUnix, old.endUnix)
             if overlaps { return true }
-            let cal = SleepReliabilityV5.wakeDayCalendar(for: candidate)
+            let cal = SleepReliabilityV5.wakeDayCalendar(for: candidate, fallback: classificationCalendar)
             let oldDay = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(old.endUnix - 1)), calendar: cal)
             let freshDay = JournalStore.dayKey(for: Date(timeIntervalSince1970: Double(candidate.endUnix - 1)), calendar: cal)
-            return oldDay == freshDay && candidate.classification == .overnight
+            return oldDay == freshDay && candidate.classification(in: classificationCalendar) == .overnight
         }
     }
 
@@ -335,11 +336,12 @@ enum SleepUpgradeReconciliation {
         immediateRecoveryDay: DayMetrics?,
         sleepAnalysis: SleepAnalysis?,
         estimatedSleepPerformance: Double?,
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        classificationCalendar: Calendar = .current
     ) -> Bool {
         guard let summary,
-              !summary.latestSleepPublicationPending,
-              let session = summary.latestSleepSession,
+              !summary.latestSleepPublicationPending(calendar: classificationCalendar),
+              let session = summary.latestSleepSession(calendar: classificationCalendar),
               session.version >= SleepSession.algorithmVersion,
               session.isComplete || session.isEdited || session.nearCompleteAsleepHours != nil else {
             return false

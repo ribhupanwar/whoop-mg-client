@@ -199,6 +199,10 @@ struct HealthHubView: View {
                             Text(availability).font(StrapTypography.body(11))
                                 .foregroundStyle(Color.appMuted)
                         }
+                        Text(summary.observation.compactText)
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)

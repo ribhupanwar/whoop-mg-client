@@ -433,7 +433,18 @@ final class HistoricalArchiveWriter {
                     throw HistoryDatabase.Failure(message: "Retained history is not a regular database file.")
                 }
                 let db = try HistoryDatabase(url: self.databaseURL, readOnly: true)
-                return try db.verifiedCanonicalProjectionTail(atOrBefore: now ?? Int(Date().timeIntervalSince1970))
+                let reference = now ?? Int(Date().timeIntervalSince1970)
+                do {
+                    return try db.verifiedCanonicalProjectionTail(atOrBefore: reference)
+                } catch {
+                    // Keep the existing failure/admission outcome. This read is
+                    // diagnostic only, not the next canonical or BLE frontier.
+                    if let eligibility = try? db.retainedTimestampEligibility(atOrBefore: reference),
+                       eligibility.outsidePlausibleRange > 0 || eligibility.beyondReference > 0 {
+                        BLEDiagnosticLog.shared.log("history projection timestamp_unverified outsidePlausible=\(eligibility.outsidePlausibleRange) beyondReference=\(eligibility.beyondReference) hasTimestampEligibleKeys=\(eligibility.newestEligibleUnix != nil)")
+                    }
+                    throw error
+                }
             }
             DispatchQueue.main.async { completion(result) }
         }

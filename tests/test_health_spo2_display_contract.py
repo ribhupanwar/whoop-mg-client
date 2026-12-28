@@ -49,7 +49,17 @@ class TestHealthSpo2DisplayContract(unittest.TestCase):
         self.assertIn('Band oxygen estimate:', source)
         self.assertIn('Its exact physiological meaning and accuracy are not independently validated', source)
         self.assertIn('do not use it as a measured oxygen value', source)
-        self.assertIn('case .oxygen: value = "—"', source)
+        # Sharing now delegates to a pure captured-snapshot formatter. Inspect
+        # the actual oxygen branch rather than a removed inline implementation.
+        share = presentation.split("enum HealthMonitorSharePresentation", 1)[1]
+        share_oxygen = share.split("case .oxygen:", 1)[1].split("case .temperature:", 1)[0]
+        self.assertIn('value = "—"', share_oxygen)
+        self.assertNotIn("oxygenCandidateDisplayText", share)
+        self.assertNotIn("nightlyOxygenCandidate", share)
+        share_view = source.split("private var healthSummaryText: String", 1)[1].split("private func healthIcon", 1)[0]
+        self.assertIn("let snapshot = monitor", share_view)
+        self.assertIn("HealthMonitorSharePresentation.text(snapshot", share_view)
+        self.assertNotIn("store.band.latestSleepSession", share_view)
         self.assertIn('guard vital == .oxygen, status == .candidate, value == nil, reference == nil', model)
         self.assertIn('candidate.isFinite', model)
         self.assertIn('(70...100).contains(candidate)', model)

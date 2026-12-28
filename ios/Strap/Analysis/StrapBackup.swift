@@ -451,14 +451,15 @@ enum StrapBackup {
             }
         } catch {
             try rollback(journal)
-            if let permanent = error as? HistoryDatabase.RejectedRRPreference,
-               try database.rolledBackRestore(token: journal.token) {
+            let permanentMessage = (error as? HistoryDatabase.RejectedRRPreference)?.message
+                ?? (error as? HistoryDatabase.RejectedRevisionAuthority)?.message
+            if let permanentMessage, try database.rolledBackRestore(token: journal.token) {
                 // The payload/receipt cannot improve on relaunch. Only after both
                 // SQLite and accompanying writes rolled back, retain the archive
                 // for diagnosis outside the startup path rather than blocking forever.
                 let rejected = support.appendingPathComponent("restore-rejected-" + journal.token, isDirectory: true)
                 try fm.moveItem(at: pending, to: rejected)
-                throw failure("Backup was set aside after rollback. " + permanent.message)
+                throw failure("Backup was set aside after rollback. " + permanentMessage)
             }
             throw error
         }

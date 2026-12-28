@@ -166,7 +166,7 @@ struct BandAlarmsView: View {
     }
 
     private var isBandConfirmed: Bool {
-        WakeAlarm.isBandConfirmed(for: nextWake)
+        store.band.isCurrentBandAlarmAcknowledged(for: nextWake)
     }
 
     var body: some View {
@@ -220,7 +220,7 @@ struct BandAlarmsView: View {
                                 Circle()
                                     .fill(isBandConfirmed ? Color.appGood : Color.appWarn)
                                     .frame(width: 7, height: 7)
-                                Text(isBandConfirmed ? "Armed on band" : "Pending sync")
+                                Text(isBandConfirmed ? "Band acknowledged" : "Pending sync")
                                     .font(StrapTypography.body(11, weight: .semibold))
                                     .foregroundStyle(isBandConfirmed ? Color.appGood : Color.appWarn)
                             }
@@ -409,10 +409,100 @@ private struct DiagnosticRangeControls: View {
                 DatePicker("To (inclusive)", selection: $through, in: ...Date(), displayedComponents: .date)
             }
             Text(selection == .fullHistory
-                 ? "Full history includes retained diagnostic evidence across dates and can be large. It is not a restorable backup."
-                 : "Selected dates include timestamped history, complete attributed day metrics and BLE logs. Mixed-date raw captures and untimed caches are omitted; share a complete incident capture separately or choose Full history.")
+                 ? "Full history includes retained diagnostic evidence across dates and can be large. It is not a restorable backup. ZIPs contain private records that may identify you or the band."
+                 : "Selected dates include timestamped history, complete attributed day metrics and BLE logs. Mixed-date raw captures and untimed caches are omitted. ZIPs can still contain identifying sensor records and logs; use Quick Diagnostic Report for status only.")
                 .font(StrapTypography.body(10.5))
                 .foregroundStyle(Color.appMuted)
+        }
+    }
+}
+
+private struct QuickDiagnosticShareItem: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+private struct QuickDiagnosticShareController: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async { dismiss() }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// One tap prepares a small local status receipt and opens the system chooser.
+/// Actual sharing/saving is the user's decision; no automatic transmission.
+private struct QuickDiagnosticReportControl: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var progress: Progress?
+    @State private var shareItem: QuickDiagnosticShareItem?
+    @State private var error: String?
+    let exportBusy: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                makeReport()
+            } label: {
+                HStack {
+                    Image(systemName: "doc.text.magnifyingglass")
+                    Text("Quick Diagnostic Report")
+                        .font(StrapTypography.body(13.5, weight: .semibold))
+                    Spacer()
+                    if progress != nil { ProgressView().controlSize(.small) }
+                }
+                .foregroundStyle(Color.appAccent)
+                .padding(.vertical, 6)
+            }
+            .accessibilityIdentifier("diagnostics.quickReport")
+            .disabled(exportBusy || progress != nil || shareItem != nil)
+            Text("Small local JSON: build, sync state, reason codes, memory and file metadata only. No raw records, logs, food diary or hardware identifiers. Opens the system save/share menu; not a backup or integrity validation.")
+                .font(StrapTypography.body(10.5))
+                .foregroundStyle(Color.appMuted)
+            if let error {
+                Text(error).font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            QuickDiagnosticShareController(url: item.url)
+        }
+        .onDisappear { progress?.cancel() }
+    }
+
+    @MainActor private func makeReport() {
+        guard !exportBusy, progress == nil, shareItem == nil else { return }
+        error = nil
+        let cancellation = Progress(totalUnitCount: 0)
+        progress = cancellation
+        let now = Date()
+        let snapshot = QuickDiagnosticReport.Snapshot(sampledAt: now,
+            build: .capture(algorithmVersion: SleepSession.algorithmVersion),
+            band: store.band.quickDiagnosticState(at: now),
+            metrics: .init(store.healthMonitor))
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        Task {
+            defer { progress = nil }
+            do {
+                let url = try await Task.detached(priority: .utility) {
+                    try QuickDiagnosticReport.write(snapshot: snapshot, support: support, cancellation: cancellation)
+                }.value
+                if cancellation.isCancelled {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                shareItem = .init(url: url)
+            } catch is CancellationError {
+                // Leaving the screen or cancelling does not publish a file.
+            } catch {
+                self.error = QuickDiagnosticReport.Failure().localizedDescription
+            }
         }
     }
 }
@@ -454,12 +544,14 @@ private func makeDiagnosticContext(store: AppStore, anonymized: Bool) -> Persist
 struct DataManagementView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
-    @State private var diagnosticSelection: DiagnosticDateScope.Selection = .lastSevenDays
-    @State private var diagnosticFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var diagnosticSelection: DiagnosticDateScope.Selection = DiagnosticDateScope.defaultSelection
+    @State private var diagnosticFrom = Date()
     @State private var diagnosticThrough = Date()
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var exportingBackup = false
+    @State private var diagnosticProgress: Progress?
+    @State private var diagnosticStage: PersistenceDiagnostics.Stage?
     @State private var showRestoreImporter = false
     @State private var restorePreview: StrapBackup.Preview?
     @State private var restoreStatus: String?
@@ -576,6 +668,10 @@ struct DataManagementView: View {
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
 
+                    QuickDiagnosticReportControl(exportBusy: preparingExport)
+
+                    Divider().background(Color.appLine).padding(.vertical, 4)
+
                     DiagnosticRangeControls(selection: $diagnosticSelection,
                                             from: $diagnosticFrom, through: $diagnosticThrough)
                         .disabled(preparingExport)
@@ -597,6 +693,17 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
                     .disabled(preparingExport)
+
+                    if let diagnosticProgress {
+                        HStack {
+                            Text(diagnosticStage?.label ?? "Preparing diagnostics")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            Spacer()
+                            Button("Cancel") { diagnosticProgress.cancel() }
+                                .font(StrapTypography.body(12, weight: .semibold))
+                        }
+                    }
 
                     if let exportURL {
                         Divider().background(Color.appLine).padding(.vertical, 4)
@@ -806,7 +913,16 @@ struct DataManagementView: View {
         exportError = nil
         exportingBackup = fullBackup
         preparingExport = true
+        // The already separate manual backup keeps its existing lifecycle.
+        let progress = fullBackup ? nil : Progress(totalUnitCount: 0)
+        diagnosticProgress = progress
+        diagnosticStage = nil
         Task {
+            defer {
+                diagnosticProgress = nil
+                diagnosticStage = nil
+                preparingExport = false
+            }
             do {
                 let scope: DiagnosticDateScope?
                 if fullBackup { scope = nil }
@@ -819,14 +935,26 @@ struct DataManagementView: View {
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                exportURL = try await Task.detached(priority: .userInitiated) {
+                let url = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
                         preferenceSource: { .defaults(excluding: fullBackup ? [] : PersistenceDiagnostics.anonymizedExclusions) },
-                        fullBackup: fullBackup, diagnosticScope: scope, skipSummary: context,
-                        backupCaptureVerification: backupProof)
+                        fullBackup: fullBackup, diagnosticScope: scope, cancellation: progress, skipSummary: context,
+                        report: { stage in
+                            if let progress {
+                                DispatchQueue.main.async {
+                                    if diagnosticProgress === progress { diagnosticStage = stage }
+                                }
+                            }
+                        }, backupCaptureVerification: backupProof)
                 }.value
-            } catch { exportError = error.localizedDescription }
-            preparingExport = false
+                if progress?.isCancelled == true {
+                    try? fm.removeItem(at: url)
+                    throw CancellationError()
+                }
+                exportURL = url
+            } catch {
+                exportError = progress?.isCancelled == true ? "Diagnostics export canceled." : error.localizedDescription
+            }
         }
     }
 }
@@ -1153,8 +1281,8 @@ struct AppInfoView: View {
 struct DiagnosticsSupportView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
-    @State private var diagnosticSelection: DiagnosticDateScope.Selection = .lastSevenDays
-    @State private var diagnosticFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var diagnosticSelection: DiagnosticDateScope.Selection = DiagnosticDateScope.defaultSelection
+    @State private var diagnosticFrom = Date()
     @State private var diagnosticThrough = Date()
     @State private var activityDecisionURL: URL?
     @State private var pipelineDiagnosticsURL: URL?
@@ -1330,6 +1458,10 @@ struct DiagnosticsSupportView: View {
                     .padding(.vertical, 4)
                     .disabled(preparingExport)
                     .onChange(of: anonymizeDiagnostics) { _, _ in exportURL = nil }
+
+                    Divider().background(Color.appLine).padding(.vertical, 4)
+
+                    QuickDiagnosticReportControl(exportBusy: preparingExport)
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
 

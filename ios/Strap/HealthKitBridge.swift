@@ -144,6 +144,12 @@ final class HealthKitBridge: ObservableObject {
         }
     }
 
+    struct AuthorizationBackend {
+        var isHealthDataAvailable: @MainActor () -> Bool
+        var requestAuthorization: @MainActor () async throws -> Void
+        var workoutAuthorized: @MainActor () -> Bool
+    }
+
     struct NightlyExportBackend {
         var isHealthDataAvailable: () -> Bool
         var sleepAuthorized: () -> Bool
@@ -245,13 +251,21 @@ final class HealthKitBridge: ObservableObject {
     }
 
     private let store = HKHealthStore()
+    private var authorizationBackendOverride: AuthorizationBackend?
+    // Only the latest still-active authorization request may publish a result.
+    private var authorizationRequestID = UUID()
     private var exportBackendOverride: NightlyExportBackend?
     private var workoutBackendOverride: WorkoutExportBackend?
     private var activeExportTask: Task<Void, Never>?
-    private var pendingExportSnapshot: (days: [DayMetrics], sessions: [SleepSession], excludedSleepIDs: Set<String>, pendingBounds: [SleepSession])?
+    private var pendingExportSnapshot: (days: [DayMetrics], sessions: [SleepSession], excludedSleepIDs: Set<String>, pendingBounds: [SleepSession], authorizationID: UUID)?
     private(set) var completedSerializedExportPasses = 0
     @Published private(set) var lastNightlyExportReport: ExportReconciliationReport?
     @Published private(set) var lastWorkoutExportReport: ExportReconciliationReport?
+
+    @MainActor
+    func configureAuthorizationBackendForTesting(_ backend: AuthorizationBackend?) {
+        authorizationBackendOverride = backend
+    }
 
     @MainActor
     func configureExportBackendForTesting(_ backend: NightlyExportBackend?, ready: Bool = true) {
@@ -377,28 +391,54 @@ final class HealthKitBridge: ObservableObject {
     }
 
     @MainActor
-    func activate() async {
-        guard HKHealthStore.isHealthDataAvailable() else {
+    @discardableResult
+    func activate() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let requestID = UUID()
+        authorizationRequestID = requestID
+        // The previous intent's queued snapshot must never inherit this grant.
+        pendingExportSnapshot = nil
+        let backend = authorizationBackendOverride ?? AuthorizationBackend(
+            isHealthDataAvailable: HKHealthStore.isHealthDataAvailable,
+            requestAuthorization: { try await self.store.requestAuthorization(toShare: self.shareTypes, read: self.readTypes) },
+            workoutAuthorized: { self.store.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized }
+        )
+        guard backend.isHealthDataAvailable() else {
             state = .unavailable
-            return
+            return false
         }
         do {
-            try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
-            state = store.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized
-                ? .ready
-                : .denied
+            try await backend.requestAuthorization()
+            guard authorizationRequestID == requestID, !Task.isCancelled else { return false }
+            state = backend.workoutAuthorized() ? .ready : .denied
         } catch {
+            guard authorizationRequestID == requestID, !Task.isCancelled else { return false }
             state = .failed(error.localizedDescription)
         }
+        return state.isOn
     }
 
     @MainActor
     func deactivate() {
+        authorizationRequestID = UUID()
+        pendingExportSnapshot = nil
         state = .off
+    }
+
+    /// A suspended call cannot transfer its permission to a later enablement.
+    @MainActor
+    private func authorizationIsCurrent(_ authorizationID: UUID) -> Bool {
+        authorizationRequestID == authorizationID && !Task.isCancelled
+    }
+
+    @MainActor
+    private func authorizationAllowsWork(_ authorizationID: UUID) -> Bool {
+        state == .ready && authorizationIsCurrent(authorizationID)
     }
 
     @MainActor
     func export(_ sessions: [ActivitySession]) async {
+        let authorizationID = authorizationRequestID
         guard state == .ready else {
             lastWorkoutExportReport = ExportReconciliationReport.summarize(
                 available: resolvedWorkoutBackend().isHealthDataAvailable(),
@@ -412,41 +452,44 @@ final class HealthKitBridge: ObservableObject {
         var seen = Set<Int>()
         var outcomes: [ExportItemOutcome] = []
         for session in sessions.sorted(by: { $0.startUnix < $1.startUnix }) {
-            if Task.isCancelled || state != .ready {
+            if !authorizationAllowsWork(authorizationID) {
                 outcomes.append(.cancelled)
                 break
             }
             guard seen.insert(session.startUnix).inserted else { continue }
-            if let outcome = await exportDetectedWorkout(session) {
+            if let outcome = await exportDetectedWorkout(session, authorizationID: authorizationID) {
                 outcomes.append(outcome)
             }
         }
+        guard authorizationRequestID == authorizationID || state == .off else { return }
         lastWorkoutExportReport = ExportReconciliationReport.summarize(
             available: resolvedWorkoutBackend().isHealthDataAvailable(),
             ready: state == .ready,
-            cancelled: Task.isCancelled,
+            cancelled: Task.isCancelled || authorizationRequestID != authorizationID,
             outcomes: outcomes
         )
     }
 
     @MainActor
     func export(_ session: ActivitySession) async {
-        let outcome = await exportDetectedWorkout(session)
+        let authorizationID = authorizationRequestID
+        let outcome = await exportDetectedWorkout(session, authorizationID: authorizationID)
         let outcomes = outcome.map { [$0] } ?? []
+        guard authorizationRequestID == authorizationID || state == .off else { return }
         lastWorkoutExportReport = ExportReconciliationReport.summarize(
             available: resolvedWorkoutBackend().isHealthDataAvailable(),
             ready: state == .ready,
-            cancelled: Task.isCancelled,
+            cancelled: Task.isCancelled || authorizationRequestID != authorizationID,
             outcomes: outcomes
         )
     }
 
     @MainActor
-    private func exportDetectedWorkout(_ session: ActivitySession) async -> ExportItemOutcome? {
+    private func exportDetectedWorkout(_ session: ActivitySession, authorizationID: UUID) async -> ExportItemOutcome? {
         guard state == .ready, session.endUnix > session.startUnix,
               !isDetectedActivityDeleted(session) else { return nil }
-        guard !Task.isCancelled else { return .cancelled }
-        let backend = resolvedWorkoutBackend()
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
+        let backend = resolvedWorkoutBackend(authorizationID: authorizationID)
         guard backend.isHealthDataAvailable(), backend.workoutAuthorized() else { return .cancelled }
 
         let id = Self.externalID(startUnix: session.startUnix)
@@ -456,12 +499,10 @@ final class HealthKitBridge: ObservableObject {
         let syncID = "strap-detected-\(session.startUnix)"
         let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: backend.ownedSourcePredicate(),
                                                    syncID: syncID)
-        guard let existingAll = await backend.existingWorkouts(predicate) else {
-            return .queryFailed
-        }
-        guard state == .ready, !Task.isCancelled, !isDetectedActivityDeleted(session) else {
-            return .cancelled
-        }
+        let queried = await backend.existingWorkouts(predicate)
+        guard authorizationIsCurrent(authorizationID) else { return .cancelled }
+        guard let existingAll = queried else { return .queryFailed }
+        guard authorizationAllowsWork(authorizationID), !isDetectedActivityDeleted(session) else { return .cancelled }
 
         // External UUID remains the legacy lookup key; HealthKit itself reconciles by
         // SyncIdentifier/version, not by our custom source tag.
@@ -502,8 +543,10 @@ final class HealthKitBridge: ObservableObject {
         func cleanExtras(_ records: [ExportWorkoutRecord], keeping index: Int, saved: Bool) async -> ExportItemOutcome {
             let extras = records.enumerated().compactMap { $0.offset == index ? nil : $0.element }
             guard !extras.isEmpty else { return saved ? .saved : .unchanged }
-            guard state == .ready, !Task.isCancelled, !isDetectedActivityDeleted(session) else { return .cancelled }
-            return await backend.deleteRecords(extras) ? .saved : .deleteFailed
+            guard authorizationAllowsWork(authorizationID), !isDetectedActivityDeleted(session) else { return .cancelled }
+            let deleted = await backend.deleteRecords(extras)
+            guard authorizationAllowsWork(authorizationID) else { return .cancelled }
+            return deleted ? .saved : .deleteFailed
         }
         if let index = canonicalIndex(in: detectedOwned) {
             return await cleanExtras(detectedOwned, keeping: index, saved: false)
@@ -526,18 +569,24 @@ final class HealthKitBridge: ObservableObject {
             metadata["com.ribhupanwar.strap.meanHR"] = targetMeanHR
         }
 
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         let savedOk = await backend.saveWorkout(start, end, type, metadata)
+        // An already-issued underlying save can finish; do not attest or
+        // request a new cleanup under a different authorization.
+        guard authorizationIsCurrent(authorizationID) else { return .cancelled }
         guard savedOk else { return .saveFailed }
 
         if isDetectedActivityDeleted(session) {
             await deleteDetectedWorkouts(startTimes: [session.startUnix])
             return .cancelled
         }
-        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         // A successful builder call does not prove this revision won. HealthKit may
         // already have replaced the previous object; never delete from the stale query.
-        guard let refreshed = await backend.existingWorkouts(predicate) else { return .queryFailed }
-        guard state == .ready, !Task.isCancelled, !isDetectedActivityDeleted(session) else { return .cancelled }
+        let refreshedResult = await backend.existingWorkouts(predicate)
+        guard authorizationIsCurrent(authorizationID) else { return .cancelled }
+        guard let refreshed = refreshedResult else { return .queryFailed }
+        guard authorizationAllowsWork(authorizationID), !isDetectedActivityDeleted(session) else { return .cancelled }
         guard !hasOwnershipConflict(refreshed) else { return .ownershipConflict }
         let current = owned(refreshed)
         guard let index = canonicalIndex(in: current), (current[index].syncVersion ?? 0) >= nextSyncVersion
@@ -557,7 +606,9 @@ final class HealthKitBridge: ObservableObject {
 
     @MainActor
     func deleteDetectedWorkouts(startTimes: [Int]) async {
-        guard state == .ready, !startTimes.isEmpty, Bundle.main.bundleIdentifier != nil else { return }
+        guard state == .ready, !Task.isCancelled,
+              !startTimes.isEmpty, Bundle.main.bundleIdentifier != nil else { return }
+        let requestID = authorizationRequestID
         let sourcePredicate = HKQuery.predicateForObjects(from: HKSource.default())
         let predicate = Self.detectedWorkoutDeletionPredicate(startTimes: startTimes, sourcePredicate: sourcePredicate)
         let error = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
@@ -565,22 +616,25 @@ final class HealthKitBridge: ObservableObject {
                 continuation.resume(returning: success ? nil : (error?.localizedDescription ?? "Workout could not be removed from Apple Health."))
             }
         }
-        if let error, state == .ready { state = .failed(error) }
+        if let error, state == .ready, authorizationRequestID == requestID, !Task.isCancelled {
+            state = .failed(error)
+        }
     }
 
     @MainActor
     func export(live record: LiveActivityRecord) async {
-        guard state == .ready else { return }
+        let authorizationID = authorizationRequestID
+        guard authorizationAllowsWork(authorizationID) else { return }
         let id = Self.externalID(startUnix: record.startedUnix)
         guard workoutsInFlight.insert(id).inserted else { return }
         defer { workoutsInFlight.remove(id) }
-        let backend = resolvedWorkoutBackend()
+        let backend = resolvedWorkoutBackend(authorizationID: authorizationID)
         guard backend.isHealthDataAvailable(), backend.workoutAuthorized() else { return }
         let predicate = Self.workoutLookupPredicate(id: id, sourcePredicate: backend.ownedSourcePredicate())
         // Preserve the old duplicate policy across all app-owned workout sources.
         // A failed query is not evidence that the workout is absent.
         guard let existing = await backend.existingWorkouts(predicate),
-              existing.isEmpty, state == .ready, !Task.isCancelled else { return }
+              existing.isEmpty, authorizationAllowsWork(authorizationID) else { return }
         let start = Date(timeIntervalSince1970: TimeInterval(record.startedUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(record.endedUnix))
         guard end > start else { return }
@@ -613,10 +667,10 @@ final class HealthKitBridge: ObservableObject {
 
     /// Keep compatibility with workouts saved before HealthKit sync IDs were added.
     @MainActor
-    private func existingWorkouts(predicate: NSPredicate) async -> [ExportWorkoutRecord]? {
+    private func existingWorkouts(predicate: NSPredicate, authorizationID: UUID) async -> [ExportWorkoutRecord]? {
         guard Bundle.main.bundleIdentifier != nil else { return nil }
         for attempt in 0..<3 {
-            guard state == .ready, !Task.isCancelled else { return nil }
+            guard authorizationAllowsWork(authorizationID) else { return nil }
             do {
                 return try await withCheckedThrowingContinuation { continuation in
                     let query = HKSampleQuery(
@@ -643,8 +697,10 @@ final class HealthKitBridge: ObservableObject {
         return nil
     }
 
-    private func resolvedWorkoutBackend() -> WorkoutExportBackend {
+    @MainActor
+    private func resolvedWorkoutBackend(authorizationID: UUID? = nil) -> WorkoutExportBackend {
         if let override = workoutBackendOverride { return override }
+        let authorizationID = authorizationID ?? authorizationRequestID
         let storeRef = store
         return WorkoutExportBackend(
             isHealthDataAvailable: { HKHealthStore.isHealthDataAvailable() },
@@ -653,18 +709,18 @@ final class HealthKitBridge: ObservableObject {
             },
             existingWorkouts: { [weak self] predicate in
                 guard let self else { return nil }
-                return await self.existingWorkouts(predicate: predicate)
+                return await self.existingWorkouts(predicate: predicate, authorizationID: authorizationID)
             },
             saveWorkout: { [weak self] start, end, type, metadata in
                 guard let self else { return false }
-                return await self.saveReturningSuccess(start: start, end: end, type: type, metadata: metadata)
+                return await self.saveReturningSuccess(start: start, end: end, type: type, metadata: metadata, authorizationID: authorizationID)
             },
             deleteRecords: { [weak self] records in
                 guard let self else { return false }
                 let objects = records.compactMap(\.object)
                 guard objects.count == records.count else { return false }
                 guard !objects.isEmpty else { return true }
-                return await self.deleteExactObjects(objects)
+                return await self.deleteExactObjects(objects, authorizationID: authorizationID)
             }
         )
     }
@@ -674,25 +730,34 @@ final class HealthKitBridge: ObservableObject {
         start: Date,
         end: Date,
         type: HKWorkoutActivityType,
-        metadata: [String: Any]
+        metadata: [String: Any],
+        authorizationID: UUID
     ) async -> Bool {
-        guard end > start else { return false }
+        guard end > start, authorizationAllowsWork(authorizationID) else { return false }
         let configuration = HKWorkoutConfiguration()
         configuration.activityType = type
         configuration.locationType = .unknown
         let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: .local())
         do {
             try await builder.beginCollection(at: start)
+            guard authorizationAllowsWork(authorizationID) else {
+                builder.discardWorkout()
+                return false
+            }
             try await builder.addMetadata(metadata)
+            guard authorizationAllowsWork(authorizationID) else {
+                builder.discardWorkout()
+                return false
+            }
             try await builder.endCollection(at: end)
-            guard state == .ready, !Task.isCancelled else {
+            guard authorizationAllowsWork(authorizationID) else {
                 builder.discardWorkout()
                 return false
             }
             _ = try await builder.finishWorkout()
-            return true
+            return authorizationIsCurrent(authorizationID)
         } catch {
-            if state == .ready { state = .failed(error.localizedDescription) }
+            if authorizationAllowsWork(authorizationID) { state = .failed(error.localizedDescription) }
             return false
         }
     }
@@ -870,8 +935,10 @@ final class HealthKitBridge: ObservableObject {
         return ms
     }
 
-    private func resolvedExportBackend() -> NightlyExportBackend {
+    @MainActor
+    private func resolvedExportBackend(authorizationID: UUID? = nil) -> NightlyExportBackend {
         if let override = exportBackendOverride { return override }
+        let authorizationID = authorizationID ?? authorizationRequestID
         let storeRef = store
         return NightlyExportBackend(
             isHealthDataAvailable: { HKHealthStore.isHealthDataAvailable() },
@@ -884,18 +951,18 @@ final class HealthKitBridge: ObservableObject {
             },
             existingSamples: { [weak self] type, predicate in
                 guard let self else { return nil }
-                return await self.existingSamples(of: type, predicate: predicate)?.map(ExportSampleRecord.init(sample:))
+                return await self.existingSamples(of: type, predicate: predicate, authorizationID: authorizationID)?.map(ExportSampleRecord.init(sample:))
             },
             saveSamples: { [weak self] samples in
                 guard let self else { return false }
-                return await self.saveSamples(samples)
+                return await self.saveSamples(samples, authorizationID: authorizationID)
             },
             deleteRecords: { [weak self] records in
                 guard let self else { return false }
                 let objects = records.compactMap(\.object)
                 guard objects.count == records.count else { return false }
                 guard !objects.isEmpty else { return true }
-                return await self.deleteExactObjects(objects)
+                return await self.deleteExactObjects(objects, authorizationID: authorizationID)
             }
         )
     }
@@ -911,7 +978,7 @@ final class HealthKitBridge: ObservableObject {
                                                  ready: state == .ready, cancelled: true, outcomes: [])
             return
         }
-        pendingExportSnapshot = (days, sessions, excludedSleepSessionIDs, excludedPendingBounds)
+        pendingExportSnapshot = (days, sessions, excludedSleepSessionIDs, excludedPendingBounds, authorizationRequestID)
         if let running = activeExportTask {
             await running.value
             return
@@ -919,9 +986,13 @@ final class HealthKitBridge: ObservableObject {
         let task = Task { @MainActor [weak self] in
             while let self, let snapshot = self.pendingExportSnapshot {
                 self.pendingExportSnapshot = nil
+                // Keep one serialized worker until its issued operation
+                // finishes; it may then consume a newer, independently tagged snapshot.
+                guard snapshot.authorizationID == self.authorizationRequestID else { continue }
                 await self.runSerializedExportPass(days: snapshot.days, sessions: snapshot.sessions,
                                                    excludedSleepSessionIDs: snapshot.excludedSleepIDs,
-                                                   excludedPendingBounds: snapshot.pendingBounds)
+                                                   excludedPendingBounds: snapshot.pendingBounds,
+                                                   authorizationID: snapshot.authorizationID)
                 self.completedSerializedExportPasses += 1
             }
             self?.activeExportTask = nil
@@ -932,10 +1003,12 @@ final class HealthKitBridge: ObservableObject {
 
     @MainActor
     private func runSerializedExportPass(days: [DayMetrics], sessions: [SleepSession],
-                                         excludedSleepSessionIDs: Set<String>, excludedPendingBounds: [SleepSession]) async {
-        let backend = resolvedExportBackend()
+                                         excludedSleepSessionIDs: Set<String>, excludedPendingBounds: [SleepSession],
+                                         authorizationID: UUID) async {
+        guard authorizationRequestID == authorizationID else { return }
+        let backend = resolvedExportBackend(authorizationID: authorizationID)
         let available = backend.isHealthDataAvailable()
-        guard state == .ready, available else {
+        guard authorizationAllowsWork(authorizationID), available else {
             lastNightlyExportReport = ExportReconciliationReport.summarize(
                 available: available, ready: state == .ready, cancelled: Task.isCancelled, outcomes: []
             )
@@ -956,7 +1029,7 @@ final class HealthKitBridge: ObservableObject {
             var verifiedIDs = Set<String>()
             var retirements: [(index: Int, records: [ExportSampleRecord])] = []
             for session in qualified.suffix(14) {
-                if Task.isCancelled || state != .ready {
+                if !authorizationAllowsWork(authorizationID) {
                     outcomes.append(.cancelled)
                     break
                 }
@@ -970,6 +1043,7 @@ final class HealthKitBridge: ObservableObject {
                     activeExternalUUIDs: activeExternalUUIDs,
                     with: samples,
                     backend: backend,
+                    authorizationID: authorizationID,
                     deferSuperseded: { retirements.append((outcomes.count, $0)) }
                 )
                 outcomes.append(outcome)
@@ -984,7 +1058,7 @@ final class HealthKitBridge: ObservableObject {
                 })
                 var retired = Set<UUID>()
                 for item in retirements {
-                    guard state == .ready, !Task.isCancelled else {
+                    guard authorizationAllowsWork(authorizationID) else {
                         outcomes[item.index] = .cancelled
                         break
                     }
@@ -993,7 +1067,12 @@ final class HealthKitBridge: ObservableObject {
                         return retired.insert(row.recordID).inserted
                     }
                     guard !obsolete.isEmpty else { continue }
-                    outcomes[item.index] = await backend.deleteRecords(obsolete) ? .saved : .deleteFailed
+                    let deleted = await backend.deleteRecords(obsolete)
+                    guard authorizationAllowsWork(authorizationID) else {
+                        outcomes[item.index] = .cancelled
+                        break
+                    }
+                    outcomes[item.index] = deleted ? .saved : .deleteFailed
                 }
             }
         }
@@ -1012,7 +1091,7 @@ final class HealthKitBridge: ObservableObject {
         // Native HealthKit RMSSD (distinct from SDNN — never writes RMSSD into SDNN).
         if let rmssdType = Self.rmssdQuantityType(), backend.rmssdAuthorized() {
             for day in days.suffix(14) {
-                if Task.isCancelled || state != .ready {
+                if !authorizationAllowsWork(authorizationID) {
                     outcomes.append(.cancelled)
                     break
                 }
@@ -1038,15 +1117,17 @@ final class HealthKitBridge: ObservableObject {
                     externalUUID: extUUID,
                     expectedSourceTag: "strap-rmssd",
                     with: [sample],
-                    backend: backend
+                    backend: backend,
+                    authorizationID: authorizationID
                 )
                 outcomes.append(outcome)
             }
         }
+        guard authorizationRequestID == authorizationID || state == .off else { return }
         lastNightlyExportReport = ExportReconciliationReport.summarize(
             available: available,
             ready: state == .ready,
-            cancelled: Task.isCancelled,
+            cancelled: Task.isCancelled || authorizationRequestID != authorizationID,
             outcomes: outcomes
         )
     }
@@ -1064,10 +1145,11 @@ final class HealthKitBridge: ObservableObject {
         activeExternalUUIDs: Set<String>,
         with samples: [HKCategorySample],
         backend: NightlyExportBackend,
+        authorizationID: UUID,
         deferSuperseded: ([ExportSampleRecord]) -> Void
     ) async -> ExportItemOutcome {
         guard !samples.isEmpty else { return .unchanged }
-        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         let expectedSourceTag = session.classification == .nap ? "strap-sleep-nap" : "strap-sleep-overnight"
         let start = Date(timeIntervalSince1970: TimeInterval(session.startUnix))
         let end = Date(timeIntervalSince1970: TimeInterval(session.endUnix))
@@ -1103,10 +1185,9 @@ final class HealthKitBridge: ObservableObject {
             options: []
         )
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [sourcePred, tagPred, windowPred])
-        guard let queried = await backend.existingSamples(sleepType, predicate) else {
-            return .queryFailed
-        }
-        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        let queryResult = await backend.existingSamples(sleepType, predicate)
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
+        guard let queried = queryResult else { return .queryFailed }
 
         let matchingOwned = queried.filter { record in
             guard record.sourceTag == expectedSourceTag else { return false }
@@ -1122,14 +1203,18 @@ final class HealthKitBridge: ObservableObject {
             matchingOwned: matchingOwned.filter { $0.externalUUID == externalUUID },
             externalUUID: externalUUID,
             incoming: samples,
-            backend: backend
+            backend: backend,
+            authorizationID: authorizationID
         )
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         if result == .saved || result == .unchanged {
             let superseded = matchingOwned.filter { $0.externalUUID != nil && $0.externalUUID != externalUUID }
             if !superseded.isEmpty {
                 if result == .saved {
-                    guard state == .ready, !Task.isCancelled else { return .cancelled }
-                    guard let refreshed = await backend.existingSamples(sleepType, predicate) else { return .queryFailed }
+                    guard authorizationAllowsWork(authorizationID) else { return .cancelled }
+                    let refreshedResult = await backend.existingSamples(sleepType, predicate)
+                    guard authorizationAllowsWork(authorizationID) else { return .cancelled }
+                    guard let refreshed = refreshedResult else { return .queryFailed }
                     let own = refreshed.filter { $0.sourceTag == expectedSourceTag && $0.externalUUID == externalUUID }
                     guard unmatchedExtrasIfSubsetPresent(in: own, matching: samples) != nil else { return .saveFailed }
                 }
@@ -1148,10 +1233,11 @@ final class HealthKitBridge: ObservableObject {
         externalUUID: String,
         expectedSourceTag: String,
         with samples: [HKSample],
-        backend: NightlyExportBackend
+        backend: NightlyExportBackend,
+        authorizationID: UUID
     ) async -> ExportItemOutcome {
         guard !samples.isEmpty else { return .unchanged }
-        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         let sourcePred = backend.ownedSourcePredicate()
         let idPred = HKQuery.predicateForObjects(
             withMetadataKey: HKMetadataKeyExternalUUID,
@@ -1160,10 +1246,9 @@ final class HealthKitBridge: ObservableObject {
         )
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [sourcePred, idPred])
 
-        guard let queried = await backend.existingSamples(type, predicate) else {
-            return .queryFailed
-        }
-        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        let queryResult = await backend.existingSamples(type, predicate)
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
+        guard let queried = queryResult else { return .queryFailed }
         let matchingOwned = queried.filter {
             $0.externalUUID == externalUUID && $0.sourceTag == expectedSourceTag
         }
@@ -1171,7 +1256,8 @@ final class HealthKitBridge: ObservableObject {
             matchingOwned: matchingOwned,
             externalUUID: externalUUID,
             incoming: samples,
-            backend: backend
+            backend: backend,
+            authorizationID: authorizationID
         )
     }
 
@@ -1180,8 +1266,10 @@ final class HealthKitBridge: ObservableObject {
         matchingOwned: [ExportSampleRecord],
         externalUUID: String,
         incoming: [HKSample],
-        backend: NightlyExportBackend
+        backend: NightlyExportBackend,
+        authorizationID: UUID
     ) async -> ExportItemOutcome {
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         let currentExact = matchingOwned.filter { $0.externalUUID == externalUUID }
         let superseded = matchingOwned.filter { $0.externalUUID != externalUUID }
 
@@ -1190,18 +1278,21 @@ final class HealthKitBridge: ObservableObject {
             if toDelete.isEmpty {
                 return .unchanged
             }
-            guard state == .ready, !Task.isCancelled else { return .cancelled }
+            guard authorizationAllowsWork(authorizationID) else { return .cancelled }
             let deleteOk = await backend.deleteRecords(toDelete)
+            guard authorizationAllowsWork(authorizationID) else { return .cancelled }
             return deleteOk ? .saved : .deleteFailed
         }
 
-        guard state == .ready, !Task.isCancelled else { return .cancelled }
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         let savedOk = await backend.saveSamples(incoming)
+        guard authorizationAllowsWork(authorizationID) else { return .cancelled }
         guard savedOk else { return .saveFailed }
 
         if !matchingOwned.isEmpty {
-            guard state == .ready, !Task.isCancelled else { return .cancelled }
+            guard authorizationAllowsWork(authorizationID) else { return .cancelled }
             let deleteOk = await backend.deleteRecords(matchingOwned)
+            guard authorizationAllowsWork(authorizationID) else { return .cancelled }
             return deleteOk ? .saved : .deleteFailed
         }
         return .saved
@@ -1240,8 +1331,10 @@ final class HealthKitBridge: ObservableObject {
         return true
     }
 
-    private func existingSamples(of type: HKSampleType, predicate: NSPredicate) async -> [HKSample]? {
-        await withCheckedContinuation { continuation in
+    @MainActor
+    private func existingSamples(of type: HKSampleType, predicate: NSPredicate, authorizationID: UUID) async -> [HKSample]? {
+        guard authorizationAllowsWork(authorizationID) else { return nil }
+        return await withCheckedContinuation { continuation in
             let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, objects, error in
                 if error != nil {
                     continuation.resume(returning: nil)
@@ -1276,16 +1369,20 @@ final class HealthKitBridge: ObservableObject {
         return true
     }
 
-    private func saveSamples(_ samples: [HKSample]) async -> Bool {
-        await withCheckedContinuation { continuation in
+    @MainActor
+    private func saveSamples(_ samples: [HKSample], authorizationID: UUID) async -> Bool {
+        guard authorizationAllowsWork(authorizationID) else { return false }
+        return await withCheckedContinuation { continuation in
             store.save(samples) { saved, error in
                 continuation.resume(returning: saved && error == nil)
             }
         }
     }
 
-    private func deleteExactObjects(_ objects: [HKObject]) async -> Bool {
-        await withCheckedContinuation { continuation in
+    @MainActor
+    private func deleteExactObjects(_ objects: [HKObject], authorizationID: UUID) async -> Bool {
+        guard authorizationAllowsWork(authorizationID) else { return false }
+        return await withCheckedContinuation { continuation in
             store.delete(objects) { success, error in
                 continuation.resume(returning: success && error == nil)
             }
@@ -1361,6 +1458,12 @@ final class RecordedRunHealthRelay: ObservableObject {
         let completed = defaults.stringArray(forKey: completedKey) ?? []
         let partial = defaults.stringArray(forKey: partialKey) ?? []
         return completed.contains(id) || partial.contains(id)
+    }
+
+    /// The workout may already exist when its asynchronous finalization returns.
+    /// A route is a separate, not-yet-issued privacy-sensitive operation.
+    static func mayFinalizePendingRoute(relayEnabled: Bool, cancelled: Bool) -> Bool {
+        relayEnabled && !cancelled
     }
 
     func export(_ session: WorkoutSession) async {
@@ -1495,6 +1598,15 @@ final class RecordedRunHealthRelay: ObservableObject {
                 return
             }
             if let routeBuilder {
+                guard Self.mayFinalizePendingRoute(
+                    relayEnabled: defaults.bool(forKey: Self.enabledKey),
+                    cancelled: Task.isCancelled
+                ) else {
+                    // Retain the attempted workout receipt. Never undo an
+                    // issued workout, claim the route was saved, or auto-retry.
+                    status = "Workout saved to Apple Health; GPS route not exported because the relay was turned off or export was cancelled. Check Health before retrying."
+                    return
+                }
                 _ = try await routeBuilder.finishRoute(with: workout, metadata: nil)
             }
             mark(id, key: completedKey)
