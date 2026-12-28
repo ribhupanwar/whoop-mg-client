@@ -367,6 +367,80 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertNil(link.hrStabilizationUntil)
     }
 
+    func testExplicitOffFenceRequiresAuthenticatedClockAndOrdersOppositeOpcodes() throws {
+        typealias Scope = ExplicitOffEventFence.Scope
+        let a = Scope(peer: UUID(), generation: 1, clockRevision: 0)
+        let b = Scope(peer: UUID(), generation: 1, clockRevision: 0)
+        let nextGeneration = Scope(peer: a.peer, generation: 2, clockRevision: 0)
+        let nextClock = Scope(peer: a.peer, generation: 1, clockRevision: 1)
+        let t: TimeInterval = 1000
+        var f = ExplicitOffEventFence()
+        func event(_ id: UInt8, unix: UInt32, sub: UInt16) throws -> BandHardwareEventPacket {
+            var raw: [UInt8] = [0x30, 1, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: unix >> (8 * i))) }
+            raw += [UInt8(truncatingIfNeeded: sub), UInt8(truncatingIfNeeded: sub >> 8), 0, 0]
+            return try XCTUnwrap(BandHardwareEventPacket.decode(raw))
+        }
+        let off = try event(10, unix: 999, sub: 3)
+        let equal = try event(9, unix: 999, sub: 3)
+        let stale = try event(9, unix: 999, sub: 2)
+        let newer = try event(9, unix: 999, sub: 4)
+        XCTAssertNil(f.tick(off, scope: a, uptime: t))
+        f.noteClock(scope: a, unix: 1000, uptime: t, plausible: true)
+        let offTick = try XCTUnwrap(f.tick(off, scope: a, uptime: t))
+        f.recordOff(scope: a, tick: offTick, uptime: t)
+        for pkt in [equal, stale] {
+            XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(pkt, scope: a, uptime: t)))
+        }
+        XCTAssertTrue(f.allowsOn(scope: a, tick: f.tick(newer, scope: a, uptime: t)))
+        for other in [b, nextGeneration, nextClock] {
+            XCTAssertNil(f.tick(newer, scope: other, uptime: t))
+            XCTAssertFalse(f.allowsOn(scope: other, tick: offTick + 1))
+        }
+        for bad in [try event(9, unix: UInt32.max, sub: 0),
+                    try event(9, unix: 999, sub: 32768), try event(9, unix: 0, sub: 0)] {
+            XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(bad, scope: a, uptime: t)))
+        }
+        // Neither a wall-time jump nor malformed/future/replayed reset can
+        // authorize contact or poison a later, genuinely comparable reset.
+        let impossible = try event(9, unix: 1800, sub: 0)
+        XCTAssertNil(f.tick(impossible, scope: a, uptime: t + 1))
+        let era = f.epoch
+        for marker in [try event(15, unix: UInt32.max, sub: 0), try event(16, unix: 1001, sub: 32768),
+                       try event(13, unix: 998, sub: 0)] {
+            f.observeClockMarker(marker, scope: a, uptime: t + 2)
+        }
+        XCTAssertEqual(f.epoch, era)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: offTick))
+        let validReset = try event(16, unix: 1001, sub: 0)
+        f.observeClockMarker(validReset, scope: a, uptime: t + 2)
+        XCTAssertNotEqual(f.epoch, era)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: offTick + 1))
+        // Unorderable OFF remains a caution. A new authenticated clock observation
+        // must postdate that receipt before a later tick can count across eras.
+        f.recordOff(scope: a, tick: nil, uptime: t)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(newer, scope: a, uptime: t)))
+        f.invalidateClock(uptime: t)
+        f.noteClock(scope: a, unix: 1001, uptime: t + 1, plausible: false)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: offTick + 1))
+        let anchorTime = t + 2
+        let postOffRequest = try XCTUnwrap(f.currentOffRevision)
+        let afterAnchor = try event(9, unix: 1003, sub: 0)
+        let late = t + 4
+        // A pre-OFF request returned late. Its response cannot establish ordering.
+        f.noteClock(scope: a, unix: 1002, uptime: anchorTime, plausible: true)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(afterAnchor, scope: a, uptime: late)))
+        f.noteClock(scope: a, unix: 1002, uptime: anchorTime, plausible: true, requestedAfterOff: postOffRequest)
+        let exactAnchor = try event(9, unix: 1002, sub: 0)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(exactAnchor, scope: a, uptime: anchorTime)))
+        XCTAssertTrue(f.allowsOn(scope: a, tick: f.tick(afterAnchor, scope: a, uptime: late)))
+        // Another OFF while the request is in flight invalidates its witness.
+        f.recordOff(scope: a, tick: nil, uptime: anchorTime)
+        f.noteClock(scope: a, unix: 1003, uptime: late, plausible: true, requestedAfterOff: postOffRequest)
+        let subsequent = try event(9, unix: 1004, sub: 0)
+        XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(subsequent, scope: a, uptime: late + 2)))
+    }
+
     func testEvent01EnvelopeGatePuffinCharger255LateDuplicateAndHelloUnknownWrist() throws {
         let link = BandLink(restoreIdentifier: nil)
         link.setPreferredBandIDForTesting("BAND-EVENT01")
@@ -383,25 +457,82 @@ final class SensorReliabilityTests: XCTestCase {
         link.simulatePuffinEventInnerForTesting(truncatedBatt)
         XCTAssertNil(link.batteryPercent)
 
-        // 3. Charger 117 with 0xFF must not infer isCharging; valid 2 sets charging true.
+        // 117 is diagnostic telemetry. A known status decodes; neither status is
+        // an actuator command or a replacement for the live 07/08 charging edges.
         let chg255: [UInt8] = [0x30, 3, 117, 0x00, 0x11, 0x20, 0x30, 0x6B, 0x00, 0x00, 4, 0x00, 1, 255, 0, 0]
         let decoded255 = BandHardwareEventPacket.decode(chg255)
         XCTAssertEqual(decoded255?.envelopeComplete, true)
         XCTAssertEqual(decoded255?.isValidLiveMutation, false)
+        XCTAssertNil(decoded255?.decodeDetail())
         link.simulatePuffinEventInnerForTesting(chg255)
         XCTAssertFalse(link.isCharging)
 
         let chg2: [UInt8] = [0x30, 4, 117, 0x00, 0x12, 0x20, 0x30, 0x6B, 0x00, 0x00, 4, 0x00, 1, 2, 0, 0]
+        XCTAssertEqual(BandHardwareEventPacket.decode(chg2)?.decodeDetail(),
+                       .chargerStatusChanged(chargerStatus: 2, charging: true))
+        var chg0 = chg2
+        chg0[4] = 0x14 // newer than chg2: this is not a duplicate suppression
+        chg0[13] = 0
+        var chg1 = chg2
+        chg1[13] = 1
+        XCTAssertEqual(BandHardwareEventPacket.decode(chg0)?.decodeDetail(),
+                       .chargerStatusChanged(chargerStatus: 0, charging: false))
+        XCTAssertEqual(BandHardwareEventPacket.decode(chg1)?.decodeDetail(),
+                       .chargerStatusChanged(chargerStatus: 1, charging: true))
+        let commandCount = link.commandEmissionLogForTesting.count
         link.simulatePuffinEventInnerForTesting(chg2)
+        XCTAssertNil(link.observedChargingState)
+        XCTAssertEqual(link.commandEmissionLogForTesting.count, commandCount)
+        let chargingOn: [UInt8] = [0x30, 7, 0x07, 0, 0x13, 0x20, 0x30, 0x6B, 0, 0, 0, 0]
+        link.simulatePuffinEventInnerForTesting(chargingOn)
         XCTAssertTrue(link.isCharging)
+        link.simulatePuffinEventInnerForTesting(chg0)
+        link.simulatePuffinEventInnerForTesting(chg255)
+        XCTAssertTrue(link.isCharging)
+        var chargingOff = chargingOn
+        chargingOff[2] = 0x08
+        link.simulatePuffinEventInnerForTesting(chargingOff)
+        XCTAssertEqual(link.observedChargingState, false)
 
         // 4. Late / duplicate type-48 event with older timestamp is rejected after a newer one.
-        let newerWristOff: [UInt8] = [0x30, 5, 0x0A, 0x00, 0x20, 0x20, 0x30, 0x6B, 0x00, 0x00, 0x00, 0x00]
-        let staleWristOn: [UInt8] = [0x30, 6, 0x09, 0x00, 0x15, 0x20, 0x30, 0x6B, 0x00, 0x00, 0x00, 0x00]
+        let newerWristOff: [UInt8] = [0x30, 5, 0x0A, 0x00, 0x20, 0x20, 0x30, 0x5E, 0x00, 0x00, 0x00, 0x00]
+        let staleWristOn: [UInt8] = [0x30, 6, 0x09, 0x00, 0x15, 0x20, 0x30, 0x5E, 0x00, 0x00, 0x00, 0x00]
         link.simulatePuffinEventInnerForTesting(newerWristOff)
         XCTAssertEqual(link.wristState, .offWrist)
         link.simulatePuffinEventInnerForTesting(staleWristOn)
         XCTAssertEqual(link.wristState, .offWrist)
+
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+        var sameTickOn = newerWristOff
+        sameTickOn[2] = 9
+        link.simulatePuffinEventInnerForTesting(sameTickOn)
+        XCTAssertEqual(link.wristState, .offWrist)
+        var futureOn = sameTickOn
+        futureOn.replaceSubrange(4...7, with: [0xFE, 0xFF, 0xFF, 0xFF])
+        link.simulatePuffinEventInnerForTesting(futureOn)
+        XCTAssertEqual(link.wristState, .offWrist)
+        var invalidQ15 = sameTickOn
+        invalidQ15[9] = 128
+        link.simulatePuffinEventInnerForTesting(invalidQ15)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.simulatePuffinEventInnerForTesting([0x09])
+        XCTAssertEqual(link.wristState, .offWrist, "a legacy byte cannot override a timestamped OFF")
+        // A cached preferred ID alone is not an authenticated connected peer.
+        // This applies even if the guest packet claims a newer tick.
+        sameTickOn[8] = 1
+        link.simulatePuffinEventInnerForTesting(sameTickOn)
+        XCTAssertEqual(link.wristState, .offWrist)
+        // Existing independent, confirmed wearing evidence still restores contact;
+        // no clock, command, forced history drain or synthetic ON is required.
+        link.handleType40Envelope(envelope(wearing: true, bpm: 75))
+        XCTAssertEqual(link.wristState, .onWrist)
+
+        link.simulatePuffinEventInnerForTesting([0x0A])
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.simulatePuffinEventInnerForTesting(sameTickOn)
+        XCTAssertEqual(link.wristState, .offWrist, "an unorderable legacy OFF still needs fresh corroboration")
+        link.handleType40Envelope(envelope(wearing: true, bpm: 76))
+        XCTAssertEqual(link.wristState, .onWrist)
 
         // 5. Puffin truncated or unknown subtype / attach-only invalid SoC.
         let puffinTrunc: [UInt8] = [0x36, 1, 0x02, 0x00, 0x10, 0, 0, 0, 0, 0, 10, 0, 1, 2]
@@ -425,12 +556,12 @@ final class SensorReliabilityTests: XCTestCase {
         // 6. HELLO unknown revision rejected; unknown wrist enum byte stays nil.
         var badHello = [UInt8](repeating: 0, count: 104)
         badHello[0] = 99
-        XCTAssertNil(Gen5HelloInfo.decode(badHello))
+        XCTAssertNil(Gen5HelloInfo.decode(body: badHello))
 
         var unkWristHello = [UInt8](repeating: 0, count: 104)
         unkWristHello[0] = 1
         unkWristHello[102] = 2
-        let decodedHello = try XCTUnwrap(Gen5HelloInfo.decode(unkWristHello))
+        let decodedHello = try XCTUnwrap(Gen5HelloInfo.decode(body: unkWristHello))
         XCTAssertNil(decodedHello.wristOn)
 
         // 7. Pending raw IMU stop cleanup clears once band ACKs STOP_RAW_DATA.

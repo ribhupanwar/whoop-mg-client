@@ -256,9 +256,11 @@ struct Gen5HelloInfo: Equatable {
     }
 }
 
-/// Verified GET_ALARM_TIME (`0x43`) response decoder: separates firmware-reported
-/// alarm state from ATT write delivery without assuming unverified wire offsets.
+/// Candidate alarm response layout for offline fixture decoding only.
+/// The request opcode and firmware contract remain unverified; this parser does not
+/// authorize transmission or establish physical alarm confirmation.
 struct Gen5AlarmTimeResponse: Equatable {
+    private static let candidateResponseOpcode: UInt8 = 0x43
     let revision: UInt8
     let isArmed: Bool
     let epochSeconds: Int?
@@ -266,7 +268,7 @@ struct Gen5AlarmTimeResponse: Equatable {
     static func decodeFromCommandResponse(_ inner: [UInt8]) -> Gen5AlarmTimeResponse? {
         guard inner.count >= 6,
               inner[0] == 0x24 || inner[0] == 0x26,
-              inner[2] == BandCommand.getAlarmTime.rawValue,
+              inner[2] == candidateResponseOpcode,
               inner[4] == 0x01 else { return nil }
         let body = Array(inner.dropFirst(5))
         guard let rev = body.first else { return nil }
