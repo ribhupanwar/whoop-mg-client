@@ -665,3 +665,36 @@ extension StravaAuthorizationScopeTests {
         XCTAssertEqual(http.posts, 1); XCTAssertEqual(try q.uploadedReceipts()[w.canonicalID]?.athleteID, 101)
     }
 }
+
+
+extension StravaAuthorizationScopeTests {
+    func testWriteScopeRequiresExplicitActivityWriteGrant() {
+        let base = WatchStravaCredentials(
+            clientId: "synthetic-client",
+            clientSecret: "",
+            accessToken: "synthetic-token",
+            refreshToken: "",
+            expiresAtUnix: 2_000_000_000,
+            grantedScope: nil
+        )
+        XCTAssertFalse(base.hasWriteScope)
+        XCTAssertFalse(base.isConfigured)
+
+        var empty = base
+        empty.grantedScope = "  "
+        XCTAssertFalse(empty.hasWriteScope)
+
+        var readOnly = base
+        readOnly.grantedScope = "activity:read_all"
+        XCTAssertFalse(readOnly.hasWriteScope)
+
+        var write = base
+        write.grantedScope = "activity:write"
+        XCTAssertTrue(write.hasWriteScope)
+        XCTAssertTrue(write.isConfigured)
+
+        var mixed = base
+        mixed.grantedScope = "activity:read_all, activity:write"
+        XCTAssertTrue(mixed.hasWriteScope)
+    }
+}
