@@ -224,20 +224,21 @@ enum StrapBackup {
                 throw failure("Backup checksum mismatch: " + record.path)
             }
         }
-        let resolvedFolder = folder.resolvingSymlinksInPath().path
-        let folderPrefix = resolvedFolder.hasSuffix("/") ? resolvedFolder : resolvedFolder + "/"
-        if let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) {
-            for case let url as URL in entries {
-                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard values.isSymbolicLink != true else { throw failure("Backup contains a symbolic link.") }
-                if values.isRegularFile == true {
-                    let resolvedURL = url.resolvingSymlinksInPath().path
-                    let path = resolvedURL.hasPrefix(folderPrefix)
-                        ? String(resolvedURL.dropFirst(folderPrefix.count))
-                        : String(url.path.dropFirst(folder.path.count + 1))
-                    guard path == "manifest.json" || paths.contains(path) || (allowJournal && path == "restore-journal.json") else {
-                        throw failure("Backup file is missing from the checksum manifest.")
-                    }
+        // Obtain paths relative to the enumerator root, rather than slicing
+        // absolute URLs that can use different sandbox/symlink spellings
+        // (especially after moving the portable preparation directory).
+        let fm = FileManager.default
+        let root = folder.resolvingSymlinksInPath().standardizedFileURL
+        guard let entries = fm.enumerator(atPath: root.path) else {
+            throw failure("Cannot enumerate backup checksum inventory.")
+        }
+        for case let path as String in entries {
+            let url = root.appendingPathComponent(path)
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isSymbolicLink != true else { throw failure("Backup contains a symbolic link.") }
+            if values.isRegularFile == true {
+                guard path == "manifest.json" || paths.contains(path) || (allowJournal && path == "restore-journal.json") else {
+                    throw failure("Backup file is missing from the checksum manifest: " + path)
                 }
             }
         }
