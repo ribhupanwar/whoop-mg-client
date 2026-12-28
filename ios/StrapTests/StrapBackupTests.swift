@@ -679,10 +679,21 @@ final class StrapBackupTests: XCTestCase {
         let second = sourceCaptures.appendingPathComponent("portablealias.bin")
         let payload = Data([1, 2, 3, 4])
         try payload.write(to: first)
-        // Export two genuinely distinct names when supported by the volume;
-        // otherwise create an ordinary legacy export of the single real file.
-        let caseAlias = fm.fileExists(atPath: second.path)
-        if !caseAlias { try payload.write(to: second) }
+        // Detect case aliasing through an exclusive creation, not fileExists:
+        // a case-insensitive simulator volume may report false for the other
+        // spelling yet refuse its creation with Cocoa file-exists (EEXIST).
+        let caseAlias: Bool
+        do {
+            try payload.write(to: second, options: .withoutOverwriting)
+            caseAlias = false
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain
+            && error.code == NSFileWriteFileExistsError {
+            // Only the actual single directory member and matching alias
+            // bytes qualify this branch; unrelated write errors still throw.
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: sourceCaptures.path), [first.lastPathComponent])
+            XCTAssertEqual(try Data(contentsOf: second), payload)
+            caseAlias = true
+        }
         let backup = try PersistenceDiagnostics.write(support: root, documents: root,
             preferences: [:], destinationDirectory: root, fullBackup: true)
         let preview = try StrapBackup.inspect(backup)
@@ -697,6 +708,7 @@ final class StrapBackupTests: XCTestCase {
             XCTAssertEqual(preview.manifest.files.filter { $0.path.hasPrefix("captures/") }.count, 2)
             XCTAssertNoThrow(try StrapBackup.validate(preview.folder))
         } else {
+            XCTAssertEqual(preview.manifest.files.filter { $0.path.hasPrefix("captures/") }.count, 1)
             // Add a second declaration whose lookup resolves to the existing
             // file. Its valid digest is not proof of a second inventory member.
             let secondRecord = try PersistenceDiagnostics.fileRecord(
