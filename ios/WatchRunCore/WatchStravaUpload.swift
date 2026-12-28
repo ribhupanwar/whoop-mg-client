@@ -79,9 +79,11 @@ struct WatchStravaCredentials: Codable, Equatable {
     }
 
     var hasWriteScope: Bool {
-        guard let grantedScope, !grantedScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // Direct Watch entries prior to OAuth scope persistence default-allow only if access token is configured.
-            return true
+        // Missing scope metadata is not proof of permission. Older credentials
+        // must reauthorize before an upload can be attempted.
+        guard let grantedScope,
+              !grantedScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
         }
         let parts = grantedScope
             .split(separator: ",")
