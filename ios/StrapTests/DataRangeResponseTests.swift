@@ -247,6 +247,6 @@ final class DataRangeResponseTests: XCTestCase {
         // Switching to unsupported revision revokes fallback dating immediately
         dater.setDataRange(badRev)
         XCTAssertFalse(dater.isFallbackDatingEnabled)
-        XCTAssertNil(dater.dateRecord(index: 0, pageCount: 1, recordInPage: 0, recordsPerPage: 3))
+        XCTAssertNil(dater.dateRecord(sampleUnix: 0, recordIndex: 0, firstIndexInBatch: 0, totalRecordsInBatch: 3))
     }
 }
