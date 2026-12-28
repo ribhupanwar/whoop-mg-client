@@ -169,6 +169,160 @@ final class StrapBackupTests: XCTestCase {
         XCTAssertEqual(try PersistenceDiagnostics.fileRecord(first, relativePath: "backup").sha256, firstDigest)
     }
 
+    func testPrivateSQLiteSnapshotFinalizesPersistentWALBeforeEvidenceReads() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.sqlite")
+        let destination = root.appendingPathComponent("history.sqlite")
+        var live: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(source.path, &live, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(live) }
+        XCTAssertEqual(sqlite3_exec(live, """
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE history_sample(unix INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE history_sync_checkpoint(id INTEGER PRIMARY KEY, device_identifier TEXT, firmware_revision TEXT);
+            CREATE TABLE history_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO history_sample VALUES(100, x'01020304');
+            INSERT INTO history_sync_checkpoint VALUES(1, 'synthetic-source', 'fixture');
+            INSERT INTO history_sample VALUES(200, x'0506');
+            """, nil, nil, nil), SQLITE_OK)
+        let liveWal = source.path + "-wal"
+        let walBytes = try XCTUnwrap(fm.attributesOfItem(atPath: liveWal)[.size] as? NSNumber)
+        XCTAssertGreaterThan(walBytes.int64Value, 0)
+
+        func scalar(_ db: OpaquePointer?, _ sql: String) throws -> String {
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &statement, nil), SQLITE_OK)
+            defer { sqlite3_finalize(statement) }
+            XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+            return try XCTUnwrap(sqlite3_column_text(statement, 0)).withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }
+        func assertStandalone(_ url: URL) throws {
+            let file = try FileHandle(forReadingFrom: url)
+            let header = Array(try XCTUnwrap(file.read(upToCount: 20)))
+            try file.close()
+            XCTAssertEqual(Array(header.dropFirst(18)), [1, 1])
+            for suffix in ["-wal", "-shm", "-journal"] {
+                XCTAssertFalse(fm.fileExists(atPath: url.path + suffix), "Unexpected standalone sidecar: " + suffix)
+            }
+        }
+
+        // Exercise the actual online-copy, close, reopen, normalize and
+        // metadata path on a source with committed rows still in live WAL.
+        let snapshot = try PersistenceDiagnostics.snapshot(source, to: destination)
+        XCTAssertEqual(snapshot.rows, 2)
+        XCTAssertEqual(snapshot.latestUnix, 200)
+        try assertStandalone(destination)
+        XCTAssertEqual(DeviceIdentityEvidence.checkpoint(at: destination)?.deviceIdentifier, "synthetic-source")
+        do {
+            let copied = try HistoryDatabase(url: destination, readOnly: true)
+            let issues = try copied.backupCaptureMetadataIssueSummary()
+            XCTAssertEqual(issues.retryable, 0); XCTAssertEqual(issues.rejected, 0)
+        }
+        try assertStandalone(destination)
+
+        // Explicitly recreate a private WAL-mode copy with a later committed
+        // record and persistent sidecars. This tests normalization even on
+        // SQLite versions whose ordinary backup already finishes cleanly.
+        var staged: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(destination.path, &staged, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        var persist: Int32 = 1
+        XCTAssertEqual(sqlite3_exec(staged, "PRAGMA journal_mode=WAL; INSERT INTO history_sample VALUES(300, x'070809');", nil, nil, nil), SQLITE_OK)
+        let persistResult = sqlite3_file_control(staged, "main", SQLITE_FCNTL_PERSIST_WAL, &persist)
+        XCTAssertTrue(persistResult == SQLITE_OK || persistResult == SQLITE_NOTFOUND)
+        XCTAssertEqual(sqlite3_close(staged), SQLITE_OK)
+        staged = nil
+
+        // A competing reader is not evidence that the copy is standalone.
+        // Refuse rather than discard the transaction files or pretend success.
+        var reader: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(destination.path, &reader, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { if let reader { sqlite3_close(reader) } }
+        XCTAssertEqual(sqlite3_exec(reader, "BEGIN; SELECT COUNT(*) FROM history_sample;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(try scalar(reader, "PRAGMA journal_mode"), "wal")
+        XCTAssertEqual(try scalar(reader, "SELECT COUNT(*) FROM history_sample"), "3")
+        XCTAssertThrowsError(try PersistenceDiagnostics.finalizePrivateSQLiteSnapshot(destination))
+        XCTAssertEqual(try scalar(reader, "SELECT COUNT(*) FROM history_sample"), "3")
+        XCTAssertEqual(sqlite3_exec(reader, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_close(reader), SQLITE_OK)
+        reader = nil
+
+        try PersistenceDiagnostics.finalizePrivateSQLiteSnapshot(destination)
+        try assertStandalone(destination)
+        XCTAssertEqual(try PersistenceDiagnostics.inspectSnapshot(destination).rows, 3)
+        XCTAssertEqual(DeviceIdentityEvidence.checkpoint(at: destination)?.firmwareRevision, "fixture")
+        try assertStandalone(destination)
+        XCTAssertEqual(try scalar(live, "PRAGMA journal_mode"), "wal")
+        XCTAssertEqual(try scalar(live, "SELECT group_concat(unix) FROM history_sample ORDER BY unix"), "100,200")
+        XCTAssertEqual(try fm.attributesOfItem(atPath: liveWal)[.size] as? NSNumber, walBytes)
+    }
+
+    func testPrivateSQLiteConnectionDisablesPersistentWALBeforeModeChange() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let copy = root.appendingPathComponent("history.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(copy.path, &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+        XCTAssertEqual(sqlite3_exec(db, """
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE history_sample(unix INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+            INSERT INTO history_sample VALUES(123, x'AABBCC');
+            """, nil, nil, nil), SQLITE_OK)
+        // Force PERSIST_WAL on this exact normalizing connection, not merely
+        // on a separate earlier writer. Without clearing it SQLite can report
+        // DELETE yet retain both WAL and SHM after its transaction closes.
+        var persist: Int32 = 1
+        let control = sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist)
+        XCTAssertTrue(control == SQLITE_OK || control == SQLITE_NOTFOUND)
+        if control == SQLITE_OK {
+            var actual: Int32 = -1
+            XCTAssertEqual(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &actual), SQLITE_OK)
+            XCTAssertEqual(actual, 1)
+        }
+        XCTAssertTrue(fm.fileExists(atPath: copy.path + "-wal"))
+        XCTAssertTrue(fm.fileExists(atPath: copy.path + "-shm"))
+        try PersistenceDiagnostics.normalizeOwnedSQLiteSnapshotConnection(db)
+        if control == SQLITE_OK {
+            var actual: Int32 = -1
+            XCTAssertEqual(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &actual), SQLITE_OK)
+            XCTAssertEqual(actual, 0)
+        }
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+        db = nil
+        for suffix in ["-wal", "-shm", "-journal"] {
+            XCTAssertFalse(fm.fileExists(atPath: copy.path + suffix))
+        }
+        XCTAssertEqual(try PersistenceDiagnostics.inspectSnapshot(copy).rows, 1)
+        XCTAssertEqual(try PersistenceDiagnostics.inspectSnapshot(copy).latestUnix, 123)
+        for suffix in ["-wal", "-shm", "-journal"] {
+            XCTAssertFalse(fm.fileExists(atPath: copy.path + suffix))
+        }
+    }
+
+    func testPrivateSQLiteSnapshotFinalizationRejectsInvalidOrMissingCopy() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let missing = root.appendingPathComponent("missing.sqlite")
+        XCTAssertThrowsError(try PersistenceDiagnostics.finalizePrivateSQLiteSnapshot(missing))
+        XCTAssertFalse(fm.fileExists(atPath: missing.path))
+        let corrupt = root.appendingPathComponent("corrupt.sqlite")
+        let bytes = Data(repeating: 0xA5, count: 4096)
+        try bytes.write(to: corrupt)
+        XCTAssertThrowsError(try PersistenceDiagnostics.finalizePrivateSQLiteSnapshot(corrupt))
+        XCTAssertEqual(try Data(contentsOf: corrupt), bytes)
+    }
+
     func testPortableStoragePreflightUsesKnownDatabaseFloorNotCaptureWorstCase() throws {
         let reserve = UInt64(ChunkedBackupRepository.defaultReserveBytes)
         let database: UInt64 = 2_282_618_880
@@ -512,6 +666,51 @@ final class StrapBackupTests: XCTestCase {
         XCTAssertTrue(try database.revisionEvidenceCounts(source: "recorded-source").isEmpty)
         XCTAssertNil(try database.opticalRespiratoryBurstDirtyState(source: "recorded-source"))
         XCTAssertNil(try database.metadata("restore:test"))
+    }
+
+    func testLegacyRestoreRequiresDistinctEnumeratedManifestPaths() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let sourceCaptures = root.appendingPathComponent("captures", isDirectory: true)
+        try fm.createDirectory(at: sourceCaptures, withIntermediateDirectories: true)
+        let first = sourceCaptures.appendingPathComponent("PortableAlias.bin")
+        let second = sourceCaptures.appendingPathComponent("portablealias.bin")
+        let payload = Data([1, 2, 3, 4])
+        try payload.write(to: first)
+        // Export two genuinely distinct names when supported by the volume;
+        // otherwise create an ordinary legacy export of the single real file.
+        let caseAlias = fm.fileExists(atPath: second.path)
+        if !caseAlias { try payload.write(to: second) }
+        let backup = try PersistenceDiagnostics.write(support: root, documents: root,
+            preferences: [:], destinationDirectory: root, fullBackup: true)
+        let preview = try StrapBackup.inspect(backup)
+        defer { StrapBackup.discard(preview) }
+        let captures = preview.folder.appendingPathComponent("captures", isDirectory: true)
+        let stagedFirst = captures.appendingPathComponent(first.lastPathComponent)
+        let stagedSecond = captures.appendingPathComponent(second.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: stagedFirst), payload)
+        if !caseAlias {
+            // A valid case-sensitive legacy export remains restorable.
+            XCTAssertEqual(try Data(contentsOf: stagedSecond), payload)
+            XCTAssertEqual(preview.manifest.files.filter { $0.path.hasPrefix("captures/") }.count, 2)
+            XCTAssertNoThrow(try StrapBackup.validate(preview.folder))
+        } else {
+            // Add a second declaration whose lookup resolves to the existing
+            // file. Its valid digest is not proof of a second inventory member.
+            let secondRecord = try PersistenceDiagnostics.fileRecord(
+                stagedSecond, relativePath: "captures/portablealias.bin")
+            let manifestURL = preview.folder.appendingPathComponent("manifest.json")
+            var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+            var records = try XCTUnwrap(manifest["files"] as? [[String: Any]])
+            records.append(["path": secondRecord.path, "bytes": secondRecord.bytes, "sha256": secondRecord.sha256])
+            manifest["files"] = records
+            try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL, options: .atomic)
+            XCTAssertThrowsError(try StrapBackup.validate(preview.folder))
+        }
+        XCTAssertEqual(try Data(contentsOf: first), payload)
+        XCTAssertEqual(try Data(contentsOf: second), payload)
     }
 
     func testRestoreRejectsCorruptionAndDiagnosticOnlyExports() throws {

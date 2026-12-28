@@ -232,16 +232,25 @@ enum StrapBackup {
         guard let entries = fm.enumerator(atPath: root.path) else {
             throw failure("Cannot enumerate backup checksum inventory.")
         }
+        // Legacy backups may contain distinct case-varied names. Require each
+        // declared file to have its own enumerated path on this staging volume,
+        // rather than relying on a guessed filesystem case-folding rule.
+        var visited = Set<String>()
         for case let path as String in entries {
             let url = root.appendingPathComponent(path)
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard values.isSymbolicLink != true else { throw failure("Backup contains a symbolic link.") }
             if values.isRegularFile == true {
-                guard path == "manifest.json" || paths.contains(path) || (allowJournal && path == "restore-journal.json") else {
-                    throw failure("Backup file is missing from the checksum manifest: " + path)
+                if paths.contains(path) {
+                    guard visited.insert(path).inserted else { throw failure("Duplicate backup file inventory path.") }
+                } else {
+                    guard path == "manifest.json" || (allowJournal && path == "restore-journal.json") else {
+                        throw failure("Backup file is missing from the checksum manifest: " + path)
+                    }
                 }
             }
         }
+        guard visited == paths else { throw failure("Backup checksum inventory is incomplete.") }
         guard paths.contains("persisted-records.plist") else { throw failure("Backup has no persisted-record snapshot.") }
         return Preview(folder: folder, manifest: manifest)
     }

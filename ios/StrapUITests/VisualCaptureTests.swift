@@ -639,7 +639,7 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testDeviceStatusPairingAndConnectionSync() throws {
-        let app = launch()
+        let app = launch(arguments: ["--trace-tab-navigation-pair-first"])
         let device = app.buttons["home.deviceSettings"]
         XCTAssertTrue(device.waitForExistence(timeout: 12))
         device.tap()
@@ -654,6 +654,8 @@ final class VisualCaptureTests: XCTestCase {
         try capture("pair-band", in: app, anchors: ["navigation": pairingTitle])
 
         app.terminate()
+        app.launchArguments.removeAll { $0 == "--trace-tab-navigation-pair-first" }
+        app.launchArguments.append("--trace-tab-navigation-pair-relaunch")
         app.launch()
         selectTab("more", in: app)
         let sync = app.buttons["more.connectionSync"]
@@ -662,6 +664,13 @@ final class VisualCaptureTests: XCTestCase {
         let syncTitle = app.navigationBars["Connection & Sync"]
         XCTAssertTrue(syncTitle.waitForExistence(timeout: 8))
         try capture("connection-sync", in: app, anchors: ["navigation": syncTitle])
+    }
+
+    func testTabNavigationTraceFreshLaunchSingleTap() {
+        let app = launch(arguments: ["--trace-tab-navigation-fresh"])
+        selectTab("more", in: app)
+        XCTAssertTrue(app.buttons["more.connectionSync"].waitForExistence(timeout: 8),
+                      "Single tap must open the actual More screen, not only its selected trait")
     }
 
     func testIsolatedDevicePresentationStates() throws {

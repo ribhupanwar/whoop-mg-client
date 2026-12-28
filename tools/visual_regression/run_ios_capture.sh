@@ -81,4 +81,87 @@ print(json.dumps({
 PY
     fi
 fi
+# Retain the optional DEBUG/design-preview-only navigation trace without
+# reading other app files or changing the original XCTest status.
+if app_container=$(xcrun simctl get_app_container "$device" com.ribhupanwar.strap data 2>/dev/null); then
+    if ! python3 - "$app_container/Library/Caches/STRAPTabNavigationTrace" "$output/report/tab-navigation-trace" <<'PYTRACE'
+from pathlib import Path
+import itertools, json, math, os, re, stat, sys, uuid
+source, destination = map(Path, sys.argv[1:])
+tabs = {"home", "health", "humans", "train", "plan", "more"}
+tops = {"empty", "sleepAnalysis", "settings", "other"}
+events = {"rootAppeared", "rootConfigured", "activeStart", "activeEnd", "inactive", "background",
+          "barGeometry", "viewportGeometry", "actionEntry", "actionIgnored", "feedbackReturned",
+          "actionAssigned", "tabChanged", "homePathChanged", "healthPathChanged", "morePathChanged"}
+def finite(value):
+    return type(value) in {float, int} and math.isfinite(value)
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON property")
+        result[key] = value
+    return result
+def validated(data):
+    try:
+        lines = data.splitlines()
+        if not 0 < len(lines) <= 128:
+            return None
+        canonical = []
+        for ordinal, line in enumerate(lines):
+            item = json.loads(line, object_pairs_hook=unique_object)
+            if (type(item) is not dict or set(item) != {"ordinal", "uptime", "event", "snapshot"}
+                    or type(item["ordinal"]) is not int or item["ordinal"] != ordinal):
+                return None
+            if item["event"] not in events or not finite(item["uptime"]):
+                return None
+            snap = item["snapshot"]
+            required = {"rootID", "tab", "homeDepth", "homeTop", "healthDepth", "moreDepth"}
+            if type(snap) is not dict or not required <= set(snap) <= required | {"requested", "previous", "barTop", "viewportWidth"}:
+                return None
+            if str(uuid.UUID(snap["rootID"])) != snap["rootID"].lower():
+                return None
+            if snap["tab"] not in tabs or snap["homeTop"] not in tops:
+                return None
+            if any(snap.get(k) is not None and snap[k] not in tabs for k in ("requested", "previous")):
+                return None
+            if any(type(snap[k]) is not int or snap[k] < 0 for k in ("homeDepth", "healthDepth", "moreDepth")):
+                return None
+            if any(snap.get(k) is not None and not finite(snap[k]) for k in ("barTop", "viewportWidth")):
+                return None
+            canonical.append(json.dumps(item, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        output = b"\n".join(canonical) + b"\n"
+        return output if len(output) <= 32 * 1024 else None
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        return None
+if source.is_dir() and not source.is_symlink():
+    pattern = re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl")
+    directory_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with os.scandir(directory_fd) as entries:
+            names = [entry.name for entry in itertools.islice(entries, 64)
+                     if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)]
+        for name in names[:12]:
+            # Anchor the directory and reject a newly substituted link or
+            # nonregular file, even if it changed after directory discovery.
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 32 * 1024:
+                        continue
+                    data = handle.read(32 * 1024 + 1)
+            except OSError:
+                continue
+            output = validated(data) if 0 < len(data) <= 32 * 1024 else None
+            if output is not None:
+                destination.mkdir(parents=True, exist_ok=True)
+                (destination / name).write_bytes(output)
+    finally:
+        os.close(directory_fd)
+PYTRACE
+    then
+        printf 'Warning: optional synthetic navigation trace copy failed.\n' >&2
+    fi
+fi
 exit "$test_status"

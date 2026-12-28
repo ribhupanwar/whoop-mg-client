@@ -467,6 +467,7 @@ enum PersistenceDiagnostics {
                 }
                 // Read checkpoint identity from the standalone copy, never the live file.
                 checkpoint = DeviceIdentityEvidence.checkpoint(at: target)
+                try requireNoSQLiteSidecars(target, phase: "checkpoint inspection")
             }
             try checkCancellation()
             try record("history.sqlite")
@@ -647,6 +648,12 @@ enum PersistenceDiagnostics {
             } else {
                 try BackupCaptureVerification.verifyKnownCopiedFiles(files,
                     database: copied, registry: registry, checkCancellation: checkCancellation)
+            }
+        }
+        if fullBackup {
+            let copiedDatabase = folder.appendingPathComponent("history.sqlite")
+            if fm.fileExists(atPath: copiedDatabase.path) {
+                try requireNoSQLiteSidecars(copiedDatabase, phase: "capture metadata verification")
             }
         }
         let backupProvenanceNote: String
@@ -879,7 +886,7 @@ enum PersistenceDiagnostics {
         guard sqlite3_open_v2(destination.path, &output, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK else {
             sqlite3_close(output); throw Failure(message: "Cannot create diagnostic snapshot.")
         }
-        defer { sqlite3_close(output) }
+        defer { if let output { sqlite3_close(output) } }
         guard let backup = sqlite3_backup_init(output, "main", input, "main") else {
             throw Failure(message: "Cannot initialize read-only history snapshot.")
         }
@@ -908,18 +915,106 @@ enum PersistenceDiagnostics {
         guard status == SQLITE_DONE, finished == SQLITE_OK else {
             throw Failure(message: "History changed or is busy; retry diagnostics after sync finishes.")
         }
-        // The source remains WAL/read-only. Normalize only the new standalone
-        // copy, so opening the exported file read-only cannot create unlisted
-        // WAL/SHM files inside a staged restore after validation.
-        guard sqlite3_exec(output, "PRAGMA journal_mode=DELETE", nil, nil, nil) == SQLITE_OK else {
-            throw Failure(message: "Cannot finalize portable diagnostic snapshot.")
+        // The copied page-one header can retain the source's persistent WAL
+        // mode, even though the destination originally opened in DELETE mode.
+        // Close the backup connection first; normalize through a fresh private
+        // destination connection before any read-only inspection or hashing.
+        guard sqlite3_close(output) == SQLITE_OK else {
+            throw Failure(message: "Cannot close copied SQLite snapshot; original history is unchanged.")
+        }
+        output = nil
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        try finalizePrivateSQLiteSnapshot(destination)
+    }
+
+    /// Only for an owned, unpublished SQLite copy, never the live archive.
+    /// Let SQLite checkpoint/normalize its own transaction files. An OK
+    /// statement result alone is not proof that journal_mode actually changed.
+    static func finalizePrivateSQLiteSnapshot(_ destination: URL) throws {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(destination.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(handle)
+            throw Failure(message: "Cannot reopen copied SQLite snapshot for standalone verification.")
+        }
+        defer { if let handle { sqlite3_close(handle) } }
+        guard sqlite3_busy_timeout(handle, 1000) == SQLITE_OK else {
+            throw Failure(message: "Cannot configure copied SQLite snapshot for standalone verification.")
+        }
+        try normalizeOwnedSQLiteSnapshotConnection(handle)
+        guard sqlite3_close(handle) == SQLITE_OK else {
+            throw Failure(message: "Cannot close normalized SQLite snapshot; no backup was published.")
+        }
+        handle = nil
+        // Read the persistent header only after all connections to this
+        // private copy have closed. Never open a live database with FileHandle.
+        let file = try FileHandle(forReadingFrom: destination)
+        defer { try? file.close() }
+        let header = Array(try file.read(upToCount: 20) ?? Data())
+        guard header.count == 20, header.prefix(16).elementsEqual("SQLite format 3\0".utf8),
+              header[18] == 1, header[19] == 1 else {
+            throw Failure(message: "Copied SQLite snapshot did not persist standalone journal mode; no backup was published.")
+        }
+        try requireNoSQLiteSidecars(destination, phase: "normalization")
+    }
+
+    /// This is only the private, writable standalone-copy connection. Some
+    /// SQLite VFS configurations persist WAL/SHM even when journal_mode changes
+    /// to DELETE. Give SQLite explicit permission to clean its own files.
+    static func normalizeOwnedSQLiteSnapshotConnection(_ handle: OpaquePointer?) throws {
+        var persistWAL: Int32 = 0
+        let control = sqlite3_file_control(handle, "main", SQLITE_FCNTL_PERSIST_WAL, &persistWAL)
+        guard control == SQLITE_OK || control == SQLITE_NOTFOUND else {
+            throw Failure(message: "Cannot configure copied SQLite transaction-file cleanup.")
+        }
+        if control == SQLITE_OK {
+            var actual: Int32 = -1
+            guard sqlite3_file_control(handle, "main", SQLITE_FCNTL_PERSIST_WAL, &actual) == SQLITE_OK,
+                  actual == 0 else {
+                throw Failure(message: "Copied SQLite transaction-file cleanup was not verified.")
+            }
+        }
+        // Unsupported file_control is allowed only with the outer checked
+        // close, persistent header and actual absence of all sidecars.
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "PRAGMA journal_mode=DELETE", -1, &statement, nil) == SQLITE_OK else {
+            sqlite3_finalize(statement)
+            throw Failure(message: "Cannot prepare copied SQLite journal-mode normalization.")
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              let raw = sqlite3_column_text(statement, 0) else {
+            throw Failure(message: "Cannot normalize copied SQLite journal mode; original history is unchanged.")
+        }
+        let mode = String(cString: raw).lowercased()
+        guard mode == "delete", sqlite3_step(statement) == SQLITE_DONE else {
+            throw Failure(message: mode == "wal"
+                ? "Copied SQLite snapshot still requires WAL; no backup was published."
+                : "Copied SQLite journal mode was not verified as DELETE; no backup was published.")
+        }
+    }
+
+    /// These callers own the staged file. Do not remove or ignore an unexplained
+    /// sidecar: it may contain data. SQLite itself owns transaction cleanup.
+    private static func requireNoSQLiteSidecars(_ destination: URL, phase: String) throws {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: destination.path + suffix)
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain
+                && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+                continue
+            } catch {
+                throw Failure(message: "Cannot verify copied SQLite sidecars after " + phase + "; no backup was published.")
+            }
+            throw Failure(message: "Copied SQLite snapshot has an unexpected transaction sidecar after " + phase + "; no backup was published.")
         }
     }
 
     static func snapshot(_ source: URL, to destination: URL, cancellation: Progress? = nil,
                          report: (Stage) -> Void = { _ in }) throws -> DatabaseRecord {
         try copySQLiteOnlineBackup(source, to: destination, cancellation: cancellation, report: report)
-        return try inspectSnapshot(destination, cancellation: cancellation)
+        let record = try inspectSnapshot(destination, cancellation: cancellation)
+        try requireNoSQLiteSidecars(destination, phase: "schema inspection")
+        return record
     }
 
     static func inspectSnapshot(_ destination: URL, cancellation: Progress? = nil) throws -> DatabaseRecord {
