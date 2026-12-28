@@ -23,6 +23,9 @@ struct HealthMonitorSignalEvidence: Equatable {
     var source: String? = nil
     var facts: [String] = []
     var reason: String? = nil
+    /// Bounds and selected-value linkage only; not a per-sample timestamp or
+    /// independently validated device/physiological provenance.
+    var exactNightValueLinked = false
 }
 
 struct HealthReading {
@@ -531,7 +534,8 @@ enum HealthMonitor {
                          facts: facts,
                          reason: assessment?.blocker ?? (value == nil
                             ? "No qualified optical candidate or calibrated oxygen reading is available."
-                            : "The saved band candidate has no independently validated oxygen calibration."))
+                            : "The saved band candidate has no independently validated oxygen calibration."),
+                         exactNightValueLinked: day != nil && value != nil)
         }
         guard let day else {
             if value != nil {
@@ -553,7 +557,7 @@ enum HealthMonitor {
                             ? (day.hrvWindowSeconds >= 0 && day.hrvWindowSeconds < 300
                                 ? "The saved resting HRV window is shorter than the existing 300-second qualification requirement."
                                 : "The saved overnight window has no qualified HRV result.")
-                            : nil)
+                            : nil, exactNightValueLinked: value != nil)
         case .rhr:
             let seconds = day.restingHRWindowSeconds ?? day.hrvWindowSeconds
             appendCount(day.restingHRWindowSeconds == nil ? "Legacy shared overnight window" : "Saved resting HR window",
@@ -563,7 +567,7 @@ enum HealthMonitor {
                             ? (seconds >= 0 && seconds < 300
                                 ? "The saved resting HR window is shorter than the existing 300-second qualification requirement."
                                 : "The saved overnight window has no qualified resting heart rate.")
-                            : nil)
+                            : nil, exactNightValueLinked: value != nil)
         case .respiration:
             appendCount("Saved accepted respiratory windows", day.respiratoryWindows)
             if respiratoryCoverageMayBeMixed {
@@ -578,7 +582,7 @@ enum HealthMonitor {
             return .init(source: "Source: saved overnight R–R timing (RSA estimate)", facts: facts,
                          reason: value == nil
                             ? (day.respiratoryReason ?? assessment?.safeFallbackReason ?? "No qualified respiratory estimate was saved for this window.")
-                            : nil)
+                            : nil, exactNightValueLinked: value != nil)
         case .temperature:
             appendCount("Saved skin-temperature evidence", day.skinTemperatureSeconds, suffix: " s")
             let reason: String?
@@ -589,7 +593,8 @@ enum HealthMonitor {
                 reason = "The saved skin-temperature coverage is shorter than the existing 300-second qualification requirement."
             } else { reason = "No qualified skin-temperature estimate was saved for this window." }
             return .init(source: day.skinTemperatureSource == NightTemperature.source
-                         ? "Source: saved band skin-temperature estimate" : nil, facts: facts, reason: reason)
+                         ? "Source: saved band skin-temperature estimate" : nil, facts: facts, reason: reason,
+                         exactNightValueLinked: value != nil)
         case .oxygen:
             return .init() // Handled above without treating optical estimates as measured.
         }

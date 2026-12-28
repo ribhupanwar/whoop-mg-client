@@ -12,6 +12,7 @@ struct StrapAICoachView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @State private var question = ""
+    @State private var dailyCoachExpanded = false
     @State private var messages: [CoachMessage] = []
     @State private var busy = false
     @State private var notice: String?
@@ -40,6 +41,51 @@ struct StrapAICoachView: View {
         "Reviewing your latest trends…",
         "Summarizing personalized insights…"
     ]
+
+    @MainActor
+    private var dailyCoachCard: some View {
+        let brief = store.dailyCoachRecommendation()
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("Today's Coach", systemImage: "sparkle")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("coach.dailyBrief.title")
+                Spacer()
+                Label("Local only", systemImage: "lock")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            Text(brief.headline)
+                .font(.subheadline.weight(.medium))
+                .accessibilityIdentifier("coach.dailyBrief.headline")
+            if !brief.isPreview {
+                Button {
+                    dailyCoachExpanded.toggle()
+                } label: {
+                    Label(dailyCoachExpanded ? "Hide reasoning" : "See data and suggestions",
+                          systemImage: dailyCoachExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                }
+                .accessibilityIdentifier("coach.dailyBrief.details")
+                if dailyCoachExpanded {
+                    if let savedArchiveWindow = brief.savedArchiveWindow {
+                        Text(savedArchiveWindow).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    ForEach(brief.items) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.topic.rawValue.capitalized).font(.caption.weight(.semibold))
+                            Text(item.source).font(.caption2).foregroundStyle(.secondary)
+                            Text(item.detail).font(.caption)
+                        }
+                    }
+                    Text("General wellbeing guidance, not a medical or training prescription. This local brief is not sent to AI.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: 0x20272D), in: RoundedRectangle(cornerRadius: 14))
+    }
 
     private var measuredContext: String {
         let now = Date()
@@ -132,6 +178,7 @@ struct StrapAICoachView: View {
                                 .font(.system(size: 19, weight: .medium)).padding(.top, 22)
                             Text("I can read a limited snapshot of your saved STRAP measurements. Missing readings will be identified.")
                                 .font(.subheadline).foregroundStyle(.secondary)
+                            dailyCoachCard
                             ForEach(["How is my recovery today?", "What is my latest HRV and resting HR?", "Summarize my recorded activity"], id: \.self) { suggestion in
                                 Button(suggestion) { send(suggestion) }
                                     .font(.system(size: 13, weight: .medium))

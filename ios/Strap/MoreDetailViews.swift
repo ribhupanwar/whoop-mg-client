@@ -659,6 +659,9 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
                     .disabled(backupUnavailable)
+                    Text("For history larger than 1 GB per file, use More → Backup & Restore → Create large backup ZIP. Both ZIP formats use the same verified restore option below.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
 
                     if backupUnavailable && store.band.isConnected {
                         Text("Disconnect band before full database backup to guarantee SQLite snapshot integrity.")

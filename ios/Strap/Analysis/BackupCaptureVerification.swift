@@ -40,6 +40,20 @@ struct BackupCaptureVerification: Sendable {
     private let required: [String: Required]
     private let legacy: Set<String>
 
+    /// Already inventoried, verified top-level captures only. This is a logical
+    /// byte estimate, not an assertion about physical copy allocation (APFS
+    /// cloning/deduplication may reduce it). No second capture enumeration.
+    var knownRequiredCaptureBytes: UInt64? {
+        var total: UInt64 = 0
+        for file in required.values {
+            guard let bytes = UInt64(exactly: file.bytes) else { return nil }
+            let (next, overflow) = total.addingReportingOverflow(bytes)
+            guard !overflow else { return nil }
+            total = next
+        }
+        return total
+    }
+
     private static func digestValid(_ value: String) -> Bool {
         value.utf8.count == 64
             && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }

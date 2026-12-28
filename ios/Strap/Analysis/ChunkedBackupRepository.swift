@@ -172,17 +172,18 @@ struct ChunkedBackupRepository {
     }
 
     /// Streams every chunk of a snapshot and checks chunk and file digests.
-    func verify(_ id: String) throws {
+    func verify(_ id: String, cancelled: () -> Bool = { false }) throws {
         try Self.validateID(id)
         try locked {
             let snapshot = try decode(snapshotURL(id))
-            for file in snapshot.files { try assemble(file, requireEncrypted: snapshot.version == 2) { _ in } }
+            for file in snapshot.files { try assemble(file, requireEncrypted: snapshot.version == 2, cancelled: cancelled) { _ in } }
+            if cancelled() { throw CancellationError() }
         }
     }
 
     /// Rebuilds the snapshot's file tree. `destination` must not exist; it
     /// appears only after every file has verified.
-    func materialize(_ id: String, to destination: URL) throws {
+    func materialize(_ id: String, to destination: URL, cancelled: () -> Bool = { false }) throws {
         try Self.validateID(id)
         try locked {
             let fm = FileManager.default
@@ -205,6 +206,7 @@ struct ChunkedBackupRepository {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             do {
                 for file in snapshot.files {
+                    if cancelled() { throw CancellationError() }
                     let target = staging.appendingPathComponent(file.path)
                     try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     guard fm.createFile(atPath: target.path, contents: nil) else {
@@ -212,9 +214,10 @@ struct ChunkedBackupRepository {
                     }
                     let output = try FileHandle(forWritingTo: target)
                     defer { try? output.close() }
-                    try assemble(file, requireEncrypted: snapshot.version == 2) { try output.write(contentsOf: $0) }
+                    try assemble(file, requireEncrypted: snapshot.version == 2, cancelled: cancelled) { try output.write(contentsOf: $0) }
                     try output.synchronize()
                 }
+                if cancelled() { throw CancellationError() }
                 try fm.moveItem(at: staging, to: destination)
             } catch {
                 try? fm.removeItem(at: staging)
@@ -484,12 +487,16 @@ struct ChunkedBackupRepository {
         }
     }
 
-    private func assemble(_ file: FileEntry, requireEncrypted: Bool, write: (Data) throws -> Void) throws {
+    private func assemble(_ file: FileEntry, requireEncrypted: Bool, cancelled: () -> Bool, write: (Data) throws -> Void) throws {
         var hash = SHA256()
         var bytes: Int64 = 0
         for name in file.chunks {
+            if cancelled() { throw CancellationError() }
             try autoreleasepool {
                 let data = try load(name, requireEncrypted: requireEncrypted)
+                guard bytes <= file.bytes, Int64(data.count) <= file.bytes - bytes else {
+                    throw Failure(message: "Backup exceeds declared logical file size.")
+                }
                 hash.update(data: data)
                 bytes += Int64(data.count)
                 try write(data)

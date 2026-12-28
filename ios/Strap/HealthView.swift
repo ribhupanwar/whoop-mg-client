@@ -41,6 +41,15 @@ struct HealthView: View {
                 }
                 if !demo { healthComparisonSummary }
                 fiveMetricGrid
+                if !demo {
+                    NavigationLink(value: Route.dataQuality) {
+                        Label("Data Quality Center", systemImage: "checkmark.shield")
+                            .font(StrapTypography.body(14, weight: .semibold))
+                            .frame(minHeight: AppLayout.actionMinHeight, alignment: .leading)
+                    }
+                    .accessibilityIdentifier("health.dataQuality.open")
+                    .padding(.bottom, 12)
+                }
                 shareSummary
                 NavigationLink {
                     healthInformation

@@ -816,6 +816,51 @@ enum PersistenceDiagnostics {
         }
     }
 
+    /// A short metadata-only read of the current committed SQLite page view.
+    /// Unlike a main-file stat (or main+WAL size), page_count includes committed
+    /// growth in WAL and does not count obsolete WAL frames. Never open the
+    /// live SQLite file through FileHandle or enumerate sensor rows.
+    /// The writer may advance after this observation; the real backup's own
+    /// pinned read transaction and storage guards are still authoritative.
+    static func estimatedSQLiteSnapshotBytes(_ source: URL) -> UInt64? {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain
+            && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+            return 0 // genuinely absent database, not an unreadable one
+        } catch { return nil }
+
+        var input: OpaquePointer?
+        guard sqlite3_open_v2(source.path, &input, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(input)
+            return nil
+        }
+        defer { sqlite3_close(input) }
+        // Do not hold a foreground history writer up to collect an estimate.
+        guard sqlite3_busy_timeout(input, 250) == SQLITE_OK,
+              sqlite3_exec(input, "BEGIN", nil, nil, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_exec(input, "ROLLBACK", nil, nil, nil) }
+        func scalar(_ sql: String) -> UInt64? {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(input, sql, -1, &statement, nil) == SQLITE_OK else {
+                sqlite3_finalize(statement)
+                return nil
+            }
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_step(statement) == SQLITE_ROW,
+                  sqlite3_column_type(statement, 0) == SQLITE_INTEGER,
+                  let value = UInt64(exactly: sqlite3_column_int64(statement, 0)),
+                  sqlite3_step(statement) == SQLITE_DONE else { return nil }
+            return value
+        }
+        guard let pages = scalar("PRAGMA main.page_count"),
+              let pageSize = scalar("PRAGMA main.page_size"),
+              (512...65_536).contains(pageSize), pageSize.nonzeroBitCount == 1 else { return nil }
+        let (bytes, overflow) = pages.multipliedReportingOverflow(by: pageSize)
+        return overflow ? nil : bytes
+    }
+
     private static func copySQLiteOnlineBackup(_ source: URL, to destination: URL, cancellation: Progress? = nil,
                                                report: (Stage) -> Void = { _ in }) throws {
         var input: OpaquePointer?, output: OpaquePointer?

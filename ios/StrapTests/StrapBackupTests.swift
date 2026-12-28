@@ -25,6 +25,337 @@ final class StrapBackupTests: XCTestCase {
             signalQualityLogVariance: nil, psnrB: nil, psnrA: nil)
     }
 
+    func testPortableChunkedBackupRestoresAndResumesExactlySavedSnapshot() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("portable-backup-test-" + UUID().uuidString)
+        let source = root.appendingPathComponent("source")
+        let documents = root.appendingPathComponent("documents")
+        let destination = root.appendingPathComponent("fresh")
+        let restoredDocuments = root.appendingPathComponent("fresh-documents")
+        for folder in [source, documents, destination, restoredDocuments] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        defer { try? fm.removeItem(at: root) }
+        let suite = "PortableBackupTest-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("[]".utf8), forKey: BandMetricsStorage.daysKey)
+        defaults.set("must-not-export", forKey: "strap.auth.token")
+        let db = try HistoryDatabase(url: source.appendingPathComponent("strap-history-v18.sqlite"))
+        try db.commit([sample(100)])
+        let proof = try BackupCaptureVerification.prepare(directory: nil, database: db, registry: [:])
+        XCTAssertEqual(proof.knownRequiredCaptureBytes, 0)
+        // Unknown capacity is advisory, not a fabricated free-space pass.
+        // Actual later repository/package guards still use real storage.
+        var advisory = ""
+        let firstExport = try PortableChunkedBackup.start(support: source, documents: documents,
+            backupProof: proof, defaults: defaults, destinationDirectory: root,
+            storageAvailableBytes: { _ in nil }, reportStorage: { advisory = $0 })
+        XCTAssertTrue(advisory.contains("unavailable"))
+        let first = firstExport.url
+        let firstRecord = try PersistenceDiagnostics.fileRecord(first, relativePath: "backup")
+        let firstDigest = firstRecord.sha256
+        XCTAssertTrue(firstExport.matchesArchive(firstRecord))
+        XCTAssertFalse(firstExport.matchesArchive(.init(path: "archive", bytes: firstRecord.bytes, sha256: String(repeating: "0", count: 64))))
+        let preview = try StrapBackup.inspect(first)
+        XCTAssertTrue(preview.isDisposable)
+        XCTAssertEqual(preview.manifest.database?.rows, 1)
+        let restored = try HistoryDatabase(url: preview.folder.appendingPathComponent("history.sqlite"), readOnly: true)
+        XCTAssertEqual(try restored.samples(from: 0, through: 1000).map(\.unix), [100])
+        StrapBackup.discard(preview)
+
+        // The library iterator alone can silently stop on a corrupt final
+        // local record; EOCD still declares that unlisted entry. Neither that
+        // case nor a falsified EOCD count may pass full portable validation.
+        let malformed = root.appendingPathComponent("malformed-trailing.zip")
+        try fm.copyItem(at: first, to: malformed)
+        do {
+            let archive = try Archive(url: malformed, accessMode: .update)
+            let extra = Data([1, 2, 3])
+            try archive.addEntry(with: "not-allowed.bin", type: .file,
+                uncompressedSize: Int64(extra.count), compressionMethod: .none,
+                provider: { position, length in extra.subdata(in: Int(position)..<(Int(position) + length)) })
+        }
+        XCTAssertThrowsError(try StrapBackup.inspect(malformed))
+        var bytes = try Data(contentsOf: malformed)
+        func le16(_ data: Data, _ i: Int) -> Int { Int(data[i]) | (Int(data[i + 1]) << 8) }
+        func le32(_ data: Data, _ i: Int) -> Int { le16(data, i) | (le16(data, i + 2) << 16) }
+        let eocd = bytes.count - 22
+        let count = le16(bytes, eocd + 10)
+        var cd = le32(bytes, eocd + 16)
+        var lastLocal = 0, lastCentral = 0
+        for _ in 0..<count {
+            XCTAssertEqual(le32(bytes, cd), 0x02014b50)
+            lastCentral = cd
+            lastLocal = le32(bytes, cd + 42)
+            cd += 46 + le16(bytes, cd + 28) + le16(bytes, cd + 30) + le16(bytes, cd + 32)
+        }
+        XCTAssertEqual(le32(bytes, lastLocal), 0x04034b50)
+        bytes[lastLocal] = 0
+        try bytes.write(to: malformed)
+        XCTAssertThrowsError(try StrapBackup.inspect(malformed))
+        // Deceptive count omitting the actual extra central record.
+        let fewer = UInt16(count - 1)
+        for offset in [eocd + 8, eocd + 10] {
+            bytes[offset] = UInt8(truncatingIfNeeded: fewer)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: fewer >> 8)
+        }
+        try bytes.write(to: malformed)
+        XCTAssertThrowsError(try StrapBackup.inspect(malformed))
+        let originalCount = UInt16(count)
+        for offset in [eocd + 8, eocd + 10] {
+            bytes[offset] = UInt8(truncatingIfNeeded: originalCount)
+            bytes[offset + 1] = UInt8(truncatingIfNeeded: originalCount >> 8)
+        }
+        bytes[lastCentral] = 0
+        try bytes.write(to: malformed)
+        XCTAssertThrowsError(try StrapBackup.inspect(malformed))
+        bytes = try Data(contentsOf: first)
+        let firstEOCD = bytes.count - 22, central = le32(bytes, firstEOCD + 16)
+        let local = le32(bytes, central + 42)
+        // Even locally/centrally consistent but wrong CRC must fail actual extraction.
+        bytes[central + 16] ^= 1; bytes[local + 14] ^= 1
+        try bytes.write(to: malformed)
+        XCTAssertThrowsError(try StrapBackup.inspect(malformed))
+        bytes = try Data(contentsOf: first)
+        for offset in [firstEOCD + 8, firstEOCD + 9, firstEOCD + 10, firstEOCD + 11] { bytes[offset] = 255 }
+        try bytes.write(to: malformed)
+        XCTAssertThrowsError(try StrapBackup.inspect(malformed), "Unvalidated ZIP64 transport must fail closed")
+        XCTAssertTrue(fm.fileExists(atPath: malformed.path))
+
+        try db.commit([sample(200)])
+        let selected = PortableChunkedBackup.pendingStatus(support: source)
+        let pause = Progress(totalUnitCount: 0)
+        pause.cancel()
+        XCTAssertThrowsError(try PortableChunkedBackup.resume(support: source, expected: selected,
+            cancellation: pause, destinationDirectory: root)) { XCTAssertTrue($0 is CancellationError) }
+        guard case .ready = PortableChunkedBackup.pendingStatus(support: source) else {
+            return XCTFail("Paused backup must retain its exact prepared snapshot")
+        }
+        // Fresh request cannot silently present the older snapshot as current.
+        var blockedCapacityChecks = 0
+        XCTAssertThrowsError(try PortableChunkedBackup.start(support: source, documents: documents,
+            backupProof: proof, defaults: defaults, destinationDirectory: root,
+            storageAvailableBytes: { _ in blockedCapacityChecks += 1; return 0 }))
+        XCTAssertEqual(blockedCapacityChecks, 0, "Pending job gate must precede fresh storage census")
+        let resumed = try PortableChunkedBackup.resume(support: source, expected: selected, destinationDirectory: root)
+        let old = try StrapBackup.inspect(resumed.url)
+        XCTAssertEqual(old.manifest.database?.rows, 1)
+        try StrapBackup.stage(old, support: destination)
+        try StrapBackup.activatePending(support: destination, documents: restoredDocuments, defaults: defaults)
+        let active = try HistoryDatabase(url: destination.appendingPathComponent("strap-history-v18.sqlite"))
+        XCTAssertEqual(try active.samples(from: 0, through: 1000).map(\.unix), [100])
+        let oldStatus = PortableChunkedBackup.pendingStatus(support: source)
+        XCTAssertTrue(try PortableChunkedBackup.discardPending(support: source, expected: oldStatus))
+        XCTAssertEqual(PortableChunkedBackup.pendingStatus(support: source), .none)
+        let replacement = try PortableChunkedBackup.start(support: source, documents: documents,
+            backupProof: proof, defaults: defaults, destinationDirectory: root)
+        let newStatus = PortableChunkedBackup.pendingStatus(support: source)
+        XCTAssertNotEqual(newStatus, oldStatus)
+        XCTAssertThrowsError(try PortableChunkedBackup.resume(support: source, expected: oldStatus,
+            destinationDirectory: root), "A stale date/job selection must not export the new snapshot")
+        XCTAssertThrowsError(try PortableChunkedBackup.resume(support: source, expected: .none,
+            destinationDirectory: root))
+        XCTAssertEqual(PortableChunkedBackup.pendingStatus(support: source), newStatus)
+        // Old delayed external success, or old discard dialog, cannot remove
+        // another view's replacement snapshot.
+        XCTAssertFalse(try PortableChunkedBackup.discardPending(support: source, matching: firstExport))
+        XCTAssertFalse(try PortableChunkedBackup.discardPending(support: source, matching: resumed))
+        XCTAssertFalse(try PortableChunkedBackup.discardPending(support: source, expected: oldStatus))
+        XCTAssertEqual(PortableChunkedBackup.pendingStatus(support: source), newStatus)
+        XCTAssertTrue(try PortableChunkedBackup.discardPending(support: source, matching: replacement))
+        XCTAssertEqual(PortableChunkedBackup.pendingStatus(support: source), .none)
+        XCTAssertEqual(try db.samples(from: 0, through: 1000).map(\.unix), [100, 200])
+        XCTAssertEqual(try PersistenceDiagnostics.fileRecord(first, relativePath: "backup").sha256, firstDigest)
+    }
+
+    func testPortableStoragePreflightUsesKnownDatabaseFloorNotCaptureWorstCase() throws {
+        let reserve = UInt64(ChunkedBackupRepository.defaultReserveBytes)
+        let database: UInt64 = 2_282_618_880
+        let captures: UInt64 = 1_000_000_000
+        let floor = database + reserve
+        typealias Estimate = PortableChunkedBackup.StorageEstimate
+        let positive = Estimate(databaseBytes: database, verifiedCaptureBytes: captures,
+            stagingAvailable: floor, preparationAvailable: floor)
+        XCTAssertEqual(positive.knownLogicalInputBytes, database + captures)
+        // Known capture bytes are advisory, not a physical floor (e.g. cloning).
+        XCTAssertNoThrow(try positive.requireKnownDatabaseHeadroom())
+        XCTAssertTrue(positive.advisory.contains("external folder") || positive.advisory.contains("External folder"))
+        let lowStage = Estimate(databaseBytes: database, verifiedCaptureBytes: captures,
+            stagingAvailable: floor - 1, preparationAvailable: floor + 1)
+        XCTAssertThrowsError(try lowStage.requireKnownDatabaseHeadroom()) {
+            XCTAssertTrue($0.localizedDescription.contains("Temporary backup storage"))
+            XCTAssertTrue($0.localizedDescription.contains("Existing data and backups are unchanged"))
+        }
+        let lowPreparation = Estimate(databaseBytes: database, verifiedCaptureBytes: nil,
+            stagingAvailable: nil, preparationAvailable: floor - 1)
+        XCTAssertThrowsError(try lowPreparation.requireKnownDatabaseHeadroom()) {
+            XCTAssertTrue($0.localizedDescription.contains("Saved backup preparation storage"))
+        }
+        let unknown = Estimate(databaseBytes: nil, verifiedCaptureBytes: captures,
+            stagingAvailable: 0, preparationAvailable: nil)
+        XCTAssertNil(unknown.knownLogicalInputBytes)
+        XCTAssertNoThrow(try unknown.requireKnownDatabaseHeadroom())
+        XCTAssertTrue(unknown.advisory.contains("unavailable"))
+        let overflow = Estimate(databaseBytes: UInt64.max, verifiedCaptureBytes: 1,
+            stagingAvailable: 0, preparationAvailable: 0)
+        XCTAssertNil(overflow.knownLogicalInputBytes)
+        XCTAssertNoThrow(try overflow.requireKnownDatabaseHeadroom(), "Overflow is an unavailable observation, not zero or an invented target")
+        let captureOverflow = Estimate(databaseBytes: database, verifiedCaptureBytes: UInt64.max,
+            stagingAvailable: floor - 1, preparationAvailable: nil)
+        XCTAssertNil(captureOverflow.knownLogicalInputBytes)
+        XCTAssertThrowsError(try captureOverflow.requireKnownDatabaseHeadroom(), "Independent known SQLite floor remains enforceable")
+    }
+
+    func testPortableStoragePreflightCountsCommittedWALGrownPagesWithoutCheckpointing() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("portable-space-wal-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("strap-history-v18.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        for command in [
+            "PRAGMA page_size=4096; CREATE TABLE history_sample(unix INTEGER PRIMARY KEY,payload BLOB NOT NULL);",
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;",
+            "INSERT INTO history_sample VALUES(1,zeroblob(1048576));"
+        ] {
+            XCTAssertEqual(sqlite3_exec(db, command, nil, nil, nil), SQLITE_OK)
+        }
+        let wal = URL(fileURLWithPath: source.path + "-wal")
+        func size(_ url: URL) throws -> UInt64 {
+            try XCTUnwrap(fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber).uint64Value
+        }
+        let mainSize = try size(source), walSize = try size(wal)
+        XCTAssertGreaterThan(walSize, 0)
+        let estimated = try XCTUnwrap(PersistenceDiagnostics.estimatedSQLiteSnapshotBytes(source))
+        XCTAssertGreaterThan(estimated, mainSize, "Current committed page count must include WAL growth")
+        XCTAssertEqual(try size(wal), walSize)
+        let target = root.appendingPathComponent("history.sqlite")
+        _ = try PersistenceDiagnostics.snapshot(source, to: target)
+        XCTAssertEqual(estimated, try size(target))
+        XCTAssertEqual(try size(wal), walSize)
+        XCTAssertEqual(PersistenceDiagnostics.estimatedSQLiteSnapshotBytes(root.appendingPathComponent("absent.sqlite")), 0)
+        XCTAssertNil(PersistenceDiagnostics.estimatedSQLiteSnapshotBytes(root))
+    }
+
+    func testPortableLowSpaceRefusesBeforeFreshPreparationAndKeepsPriorBackup() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("portable-low-storage-" + UUID().uuidString)
+        let support = root.appendingPathComponent("support")
+        let documents = root.appendingPathComponent("documents")
+        for folder in [support, documents] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        defer { try? fm.removeItem(at: root) }
+        let suite = "PortableStoragePreflight-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let database = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
+        try database.commit([sample(100)])
+        let proof = try BackupCaptureVerification.prepare(directory: nil, database: database, registry: [:])
+        let old = try PersistenceDiagnostics.write(support: support, documents: documents,
+            preferenceSource: { .defaults(defaults) }, destinationDirectory: root, fullBackup: true,
+            defaults: defaults, backupCaptureVerification: proof)
+        let preview = try StrapBackup.inspect(old); StrapBackup.discard(preview)
+        let original = try PersistenceDiagnostics.fileRecord(old, relativePath: "old")
+        let before = try fm.contentsOfDirectory(atPath: root.path).sorted()
+        XCTAssertThrowsError(try PortableChunkedBackup.start(support: support, documents: documents,
+            backupProof: proof, defaults: defaults, destinationDirectory: root, storageAvailableBytes: { _ in 1 })) {
+                XCTAssertTrue($0.localizedDescription.contains("Before preparing"))
+            }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path).sorted(), before,
+            "No snapshot/export folder should be created on known insufficient space")
+        XCTAssertEqual(PortableChunkedBackup.pendingStatus(support: support), .none)
+        XCTAssertEqual(try PersistenceDiagnostics.fileRecord(old, relativePath: "old").sha256, original.sha256)
+        XCTAssertEqual(try database.samples(from: 0, through: 200).map(\.unix), [100])
+    }
+
+    func testPortableChunkLayoutBoundsAndLegacySizeLimit() throws {
+        let hash = String(repeating: "a", count: 64)
+        let marker = ChunkedBackupRepository.FileEntry(path: "manifest.json", bytes: 1, sha256: hash, chunks: [hash])
+        let prefs = ChunkedBackupRepository.FileEntry(path: "persisted-records.plist", bytes: 1, sha256: hash, chunks: [hash])
+        let bytes: Int64 = 2_200_000_000
+        let length = Int64(ChunkedBackupRepository.chunkSize)
+        let chunks = Array(repeating: hash, count: Int((bytes + length - 1) / length))
+        let db = ChunkedBackupRepository.FileEntry(path: "history.sqlite", bytes: bytes, sha256: hash, chunks: chunks)
+        func snapshot(_ files: [ChunkedBackupRepository.FileEntry], version: Int = 1) -> ChunkedBackupRepository.Snapshot {
+            .init(version: version, id: "test-identity", createdAt: Date(), files: files)
+        }
+        XCTAssertThrowsError(try StrapBackup.validateManualZIPEntries([UInt64(bytes)]))
+        XCTAssertEqual(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, db])).logicalBytes, UInt64(bytes + 2))
+        XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, db, db])))
+        XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, db], version: 2)))
+        for invalid in [
+            ChunkedBackupRepository.FileEntry(path: "../history.sqlite", bytes: 1, sha256: hash, chunks: [hash]),
+            .init(path: "history.sqlite", bytes: -1, sha256: hash, chunks: []),
+            .init(path: "history.sqlite", bytes: bytes, sha256: hash, chunks: [hash]),
+            .init(path: "history.sqlite", bytes: 1, sha256: "invalid", chunks: [hash]),
+            .init(path: "history.sqlite", bytes: 1, sha256: hash, chunks: ["../chunk"])
+        ] {
+            XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, invalid])))
+        }
+        let tooLarge = ChunkedBackupRepository.FileEntry(path: "history.sqlite",
+            bytes: Int64(StrapBackup.manualZIPMaxExpandedBytes) + 1, sha256: hash, chunks: [])
+        XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, tooLarge])))
+    }
+
+    func testPortableChunkArchiveMissingOrUnexpectedMembersFailsClosed() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("portable-malformed-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let hash = String(repeating: "a", count: 64)
+        let snapshot = ChunkedBackupRepository.Snapshot(version: 1, id: "fixture", createdAt: Date(), files: [
+            .init(path: "manifest.json", bytes: 1, sha256: hash, chunks: [hash]),
+            .init(path: "persisted-records.plist", bytes: 1, sha256: hash, chunks: [hash])
+        ])
+        let metadata = try JSONEncoder().encode(snapshot)
+        for extra in [false, true] {
+            let url = root.appendingPathComponent(UUID().uuidString + ".zip")
+            do {
+                let archive = try Archive(url: url, accessMode: .create)
+                try archive.addEntry(with: PortableChunkedBackup.marker, type: .file,
+                    uncompressedSize: Int64(metadata.count), compressionMethod: .none,
+                    provider: { position, length in metadata.subdata(in: Int(position)..<(Int(position) + length)) })
+                if extra {
+                    let data = Data([0, 1])
+                    try archive.addEntry(with: "unexpected.bin", type: .file, uncompressedSize: Int64(data.count),
+                        compressionMethod: .none, provider: { position, length in data.subdata(in: Int(position)..<(Int(position) + length)) })
+                }
+            }
+            XCTAssertThrowsError(try StrapBackup.inspect(url))
+            XCTAssertTrue(fm.fileExists(atPath: url.path), "Rejected external evidence must remain untouched")
+        }
+    }
+
+    func testChunkedPreparationReusesVerifiedChunksAndCancellationPublishesNoRestoreTree() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("portable-chunks-" + UUID().uuidString)
+        let source = root.appendingPathComponent("source")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let input = source.appendingPathComponent("history.sqlite")
+        var data = Data()
+        for value in 1...4 { data.append(Data(repeating: UInt8(value), count: ChunkedBackupRepository.chunkSize)) }
+        try data.write(to: input)
+        let repository = ChunkedBackupRepository(root: root.appendingPathComponent("repository"))
+        let files = [ChunkedBackupRepository.SourceFile(path: "history.sqlite",
+            expectedSHA256: PersistenceDiagnostics.digest(data))]
+        var attempts = 0
+        XCTAssertThrowsError(try repository.commit(folder: source, files: files, cancelled: {
+            attempts += 1
+            return attempts == 3
+        })) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(try repository.snapshots().isEmpty)
+        let completed = try repository.commit(folder: source, files: files)
+        XCTAssertGreaterThanOrEqual(completed.statistics.reusedChunks, 2)
+        let destination = root.appendingPathComponent("materialized")
+        XCTAssertThrowsError(try repository.materialize(completed.snapshot.id, to: destination, cancelled: { true }))
+        XCTAssertFalse(fm.fileExists(atPath: destination.path))
+        try repository.materialize(completed.snapshot.id, to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("history.sqlite")), data)
+    }
+
     func testFullExportFreshContainerRestoreAndRepeatedImport() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

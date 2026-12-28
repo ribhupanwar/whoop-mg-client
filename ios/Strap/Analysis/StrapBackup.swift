@@ -60,7 +60,7 @@ enum StrapBackup {
         for size in sizes {
             guard size <= manualZIPMaxEntryBytes, size <= manualZIPMaxExpandedBytes,
                   total <= manualZIPMaxExpandedBytes - size else {
-                throw failure("Manual ZIP exceeds supported restore size. Use an automatic backup snapshot; existing data is unchanged.")
+                throw failure("Manual ZIP exceeds supported restore size. Use Backup & Restore → Create large backup ZIP, or an automatic backup snapshot; existing data is unchanged.")
             }
             total += size
         }
@@ -144,6 +144,12 @@ enum StrapBackup {
             let budget = try extractionBudget(availableBytes: space.volumeAvailableCapacityForImportantUsage
                 ?? space.volumeAvailableCapacity.map(Int64.init))
             let archive = try Archive(url: url, accessMode: .read)
+            // Portable transport is identified by a fixed first entry and uses
+            // its own tighter chunk inventory and logical expansion preflight.
+            var iterator = archive.makeIterator()
+            if iterator.next()?.path == PortableChunkedBackup.marker {
+                return try PortableChunkedBackup.inspect(archive, staging: folder)
+            }
             var size: UInt64 = 0
             var paths = Set<String>()
             var count = 0

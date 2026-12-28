@@ -445,6 +445,8 @@ final class BackupCaptureMetadataTests: XCTestCase {
         _ = try capture(f, filename: "legacy.jsonl")
         let proof = try BackupCaptureVerification.prepare(directory: f.captures, database: db,
             registry: [file.lastPathComponent: source])
+        XCTAssertEqual(proof.knownRequiredCaptureBytes, UInt64(bytes.count),
+            "Known logical estimate includes verified capture only, not legacy/unattributed bytes")
         var published = 0
         func export(_ proof: BackupCaptureVerification?) throws -> URL {
             try PersistenceDiagnostics.write(support: f.support, documents: f.root,

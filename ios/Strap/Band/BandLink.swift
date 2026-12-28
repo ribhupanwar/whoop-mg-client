@@ -1627,6 +1627,9 @@ final class BandLink: NSObject, ObservableObject {
     #if DEBUG
     private var advanceProjectionProbeGenerationForTesting = false
     private var canonicalProjectionProbeObserverForTesting: ((Bool) -> Void)?
+    // A one-shot observation after the actual worker has been enqueued. Tests
+    // can deliver a system event before its main-queue result is accepted.
+    var canonicalWorkerEnqueuedForLifecycleTesting: ((Int) -> Void)?
     #endif
     private var consecutiveForegroundRecoverySlices = 0
     private static let maxForegroundRecoverySlicesPerCycle = 2
@@ -4984,6 +4987,11 @@ final class BandLink: NSObject, ObservableObject {
                 }
             }
         }
+        #if DEBUG
+        let lifecycleObserver = canonicalWorkerEnqueuedForLifecycleTesting
+        canonicalWorkerEnqueuedForLifecycleTesting = nil
+        lifecycleObserver?(request)
+        #endif
     }
 
     // MARK: - Derived values
@@ -5257,6 +5265,49 @@ final class BandLink: NSObject, ObservableObject {
         guard manualWakeActionSourceToken != nil, let source = activeRevisionDeviceID,
               !source.isEmpty, assessmentIdentity.deviceID == source else { return nil }
         return source
+    }
+
+    /// Read-only Daily Coach admission. Unlike the ordinary presentation,
+    /// a new daily recommendation must not use a restored or foreign saved
+    /// summary solely because its date matches today. Require the existing
+    /// exact authenticated current-process transfer/input and saved metric
+    /// receipt. A later sync, correction, owner or archive change withholds
+    /// descriptive estimates until the next independently qualified snapshot.
+    /// This proves the publication association, not ownership of history rows.
+    var dailyCoachCanonicalReceiptCurrent: Bool {
+        guard let source = verifiedPendingArchivePresentationSource,
+              foregroundReceiptIsClean, historySyncError == nil, !isCanonicalMetricsPending,
+              !recoveryIncomplete, !upgradeReconciliationPending,
+              !isHistoricalUpgradeReconciling, !upgradeWithholdsStaleScores,
+              !canonicalWorkerLease.isActive, canonicalSnapshotRequest == nil,
+              !canonicalDeferredForMorning, canonicalRetryAfterWorkerExit == nil,
+              pendingCanonicalProjectionOwner == nil,
+              !upgradeSettlementLocalWorkPending,
+              !revisionHydrationPending, !revisionHydrationInFlight,
+              !hasUnsavedArchiveRecords, !hasIncompleteHistory,
+              let scope = currentOrdinaryForegroundCanonicalScope,
+              ordinaryForegroundCanonicalScope == scope, scope.receipt.identity.peer.uuidString == source,
+              canonicalSleepGeneration > 0, acceptedMetricRevision == canonicalSleepGeneration,
+              upgradeCanonicalPublicationCurrent,
+              let summary, summary.firstUnix == scope.retainedFirstUnix,
+              summary.lastUnix == scope.retainedLastUnix,
+              let completedAt = lastHistorySyncAt, lastPublishedHistorySyncAt == completedAt else {
+            return false
+        }
+        return true
+    }
+
+    /// Existing revision-evidence epoch used only for quality presentation.
+    /// Source resets and rehydration can invalidate a same-ID saved view.
+    var dataQualityRevisionHydrationGeneration: Int { revisionHydrationGeneration }
+
+    /// Snapshot of the actual current live receipt, not a cached HR displayed
+    /// on a fast reconnect. No new acquisition, command or recovery action.
+    var dataQualityLiveHeartRateEvidence: DataQualityLiveHeartRateEvidence {
+        .init(bpm: liveHeartRate, receivedAt: lastLiveHRAt, connected: isConnected,
+              authenticatedAssociation: authenticatedContactScope != nil
+                && verifiedPendingArchivePresentationSource != nil,
+              linkStartedAt: hrConnectedAt, notificationCount: liveHRNotificationCount)
     }
 
     private func manualWakeActionDecision(forLatest latest: SleepSession?,
@@ -12072,6 +12123,19 @@ final class BandLink: NSObject, ObservableObject {
         handleHistoryMemoryPressure()
     }
 
+    #if DEBUG
+    /// Deliver the exact already-scheduled relief work item, without waiting
+    /// 60 seconds in a native regression. Do not clear flags or call analysis
+    /// directly. Retire the queued timer delivery after synchronous execution.
+    @discardableResult
+    func deliverScheduledHistoryMemoryReliefForTesting() -> Bool {
+        guard let scheduled = memoryPressureRelief else { return false }
+        scheduled.perform()
+        scheduled.cancel()
+        return memoryPressureRelief == nil
+    }
+    #endif
+
     var retainedHistoryCountForTesting: Int { retainedHistoricalSamples.count }
 
     func probeArchiveHydrationContinuationForTesting(_ rows: [V18Sample], foreground: Bool,
@@ -12511,6 +12575,8 @@ final class BandLink: NSObject, ObservableObject {
     #if DEBUG
     var confirmedScopedFrameCountForTesting: Int { confirmedScopedFrameCount }
     var historyChunkPersistencePendingForTesting: Bool { pendingHistoryFlushes > 0 }
+    // Observe the actual decoded completion, not submission to the async decoder.
+    var historyCompletionReceivedForTesting: Bool { historyCompletionReceived }
 
     func requestHistoryStartAdmissionForTesting(continuing: Bool) {
         precondition(historyStartAdmissionProbeForTesting != nil)

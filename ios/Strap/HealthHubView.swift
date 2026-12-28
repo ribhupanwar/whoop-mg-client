@@ -15,6 +15,18 @@ struct HealthHubView: View {
                 healthspanHero
                 healthMonitorCard
                 stressMonitorCard
+                if !demo {
+                    NavigationLink(value: Route.dataQuality) {
+                        Panel {
+                            Label("Data Quality Center", systemImage: "checkmark.shield")
+                                .font(StrapTypography.body(14, weight: .semibold))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("healthHub.dataQuality.open")
+                    .padding(.bottom, 11)
+                }
                 if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel)
                     || store.band.durableRevisionFrameCounts[16, default: 0] > 0
                     || store.band.durableRevisionFrameCounts[17, default: 0] > 0 {

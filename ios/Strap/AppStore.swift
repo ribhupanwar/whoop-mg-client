@@ -60,6 +60,7 @@ final class AppStore: ObservableObject {
         let monitor: HealthMonitorSnapshot
         let assessmentIdentity: BandLink.AssessmentIdentity
         let sleepGeneration: Int
+        let qualityRevisionHydrationGeneration: Int
     }
 
     @Published private var metricsPresentation: PublishedMetrics?
@@ -79,6 +80,27 @@ final class AppStore: ObservableObject {
         }
         return metricsPresentation.monitor
     }
+
+    /// A stricter, passive evidence view. A stale publication must not provide
+    /// positive quality evidence just because today's UI still displays it.
+    /// Do not calculate, hydrate, retry, or sync from this read-only accessor.
+    func dataQualityMonitor(now: Date) -> DataQualityNightPublication {
+        let publication = metricsPresentation
+        let calendar = Calendar.current
+        let identity = band.assessmentIdentity
+        return DataQualityNightPublication.resolve(
+            snapshot: publication?.monitor,
+            sameDay: publication?.daily.todayKey == JournalStore.dayKey(for: now, calendar: calendar),
+            sameSourceAndArchive: publication?.assessmentIdentity == identity,
+            sameSleepGeneration: publication?.sleepGeneration == band.sleepPresentationGeneration,
+            sameRevisionHydrationGeneration: publication?.qualityRevisionHydrationGeneration
+                == band.dataQualityRevisionHydrationGeneration,
+            boundaryPending: band.summary?.latestSleepPublicationPending == true,
+            updating: band.isCanonicalMetricsPending || band.isReconcilingSleepUpgrade,
+            sourceAssociationKnown: band.verifiedPendingArchivePresentationSource != nil,
+            currentZoneIdentifier: calendar.timeZone.identifier)
+    }
+
     private var fitnessCancellable: AnyCancellable?
     private var runningVO2Cancellable: AnyCancellable?
     private var runningVO2Expiry: DispatchWorkItem?
@@ -837,6 +859,7 @@ final class AppStore: ObservableObject {
         let immediate = band.immediateRecoveryDay
         let identity = band.assessmentIdentity
         let sleepGeneration = band.sleepPresentationGeneration
+        let qualityRevisionHydrationGeneration = band.dataQualityRevisionHydrationGeneration
         let reconciling = band.isReconcilingSleepUpgrade
         let pending = reconciling || summary?.latestSleepPublicationPending == true
         let sleep = SleepUpgradeReconciliation.displaySleepPerformance(
@@ -852,7 +875,8 @@ final class AppStore: ObservableObject {
             expectedDeviceID: identity.deviceID, expectedArchiveRevision: identity.archiveRevision,
             dailyVitals: daily.byDate[daily.todayKey], publishedAt: now)
         metricsPresentation = PublishedMetrics(daily: daily, monitor: monitor,
-            assessmentIdentity: identity, sleepGeneration: sleepGeneration)
+            assessmentIdentity: identity, sleepGeneration: sleepGeneration,
+            qualityRevisionHydrationGeneration: qualityRevisionHydrationGeneration)
         refreshHealthWidget()
         checkRestingHRTrend()
         checkRecoveryRecap()
@@ -948,6 +972,48 @@ final class AppStore: ObservableObject {
         return MetricTimeline.localStrain(
             recorded: band.days.first(where: { $0.dateKey == key })?.strain,
             live: band.liveDayStrain, liveDateKey: band.liveDayStrainDateKey, dateKey: key)
+    }
+
+    /// The daily brief is a separate local presentation, never part of
+    /// measuredContext, chat messages, coach memory or any external request.
+    @MainActor
+    func dailyCoachRecommendation(now: Date = Date(), calendar: Calendar = .current) -> DailyCoach.Brief {
+        if isPreview { return DailyCoach.preview }
+        let publication = metricsPresentation
+        let current = band.assessmentIdentity
+        let summary = band.summary
+        let archive = DailyCoach.ArchiveEvidence(
+            runtimeReceiptCurrent: band.dailyCoachCanonicalReceiptCurrent,
+            verifiedAssociationID: band.verifiedPendingArchivePresentationSource,
+            current: .init(deviceID: current.deviceID, archiveRevision: current.archiveRevision,
+                           sleepGeneration: band.sleepPresentationGeneration),
+            published: publication.map {
+                .init(deviceID: $0.assessmentIdentity.deviceID, archiveRevision: $0.assessmentIdentity.archiveRevision,
+                      sleepGeneration: $0.sleepGeneration)
+            },
+            publishedDay: publication?.daily.todayKey, syncedAt: band.lastHistorySyncAt,
+            publishedSyncAt: band.lastPublishedHistorySyncAt, archivedThroughUnix: summary?.lastUnix,
+            pending: band.isCanonicalMetricsPending || band.isReconcilingSleepUpgrade
+                || band.isSavingHistory || band.hasIncompleteHistoryForContract || band.recoveryIncomplete)
+        // Avoid even selecting a canonical session or decoding a tombstone
+        // when current publication identity is absent or the environment date is invalid.
+        let key = DailyCoach.isValidDate(now) ? JournalStore.dayKey(for: now, calendar: calendar) : ""
+        let ready = DailyCoach.qualifiesArchive(archive, now: now, calendar: calendar)
+        let boundsValid = ready && (summary?.sleepSessions ?? []).allSatisfy {
+            DailyCoach.validUnix($0.startUnix) && $0.endUnix > $0.startUnix
+                && $0.endUnix <= Int(UInt32.max) + 1
+        }
+        let night = DailyCoach.NightEvidence(session: boundsValid ? summary?.latestSleepSession(calendar: calendar) : nil,
+            publicationReady: boundsValid && summary?.latestSleepPublicationPending(calendar: calendar) == false,
+            vitals: boundsValid ? dailyVitals(on: key) : nil,
+            latest: boundsValid ? latestNightDisplay : nil)
+        let detected = ready ? (summary?.activities ?? []).filter {
+            DailyCoach.validActivity($0, now: now, calendar: calendar,
+                archivedThrough: archive.archivedThroughUnix, dateKey: key) && !activities.isDetectedDeleted($0)
+        } : []
+        return DailyCoach.build(now: now, calendar: calendar, archive: archive, night: night,
+            activity: detected, manual: manualActivities(on: key), journal: journalEntries[key],
+            sleepGoalHours: settings.sleepNeedHours, nutrition: .notConnected)
     }
 
     func applyingLatestNight(to points: [MetricDay]) -> [MetricDay] {
