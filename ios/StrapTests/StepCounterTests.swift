@@ -316,7 +316,8 @@ final class StepCounterTests: XCTestCase {
     func testStep01NilCounterTombstoneUnknownVsMeasuredZeroByte56AndDeviceScopedLedger() async throws {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
-        let now = Date(timeIntervalSince1970: 1_798_000_400)
+        // Keep the Dec 24 DayMetrics fixtures within the FitnessAge as-of window.
+        let now = Date(timeIntervalSince1970: 1_798_113_600) // 2026-12-24 12:00 UTC
         let start = Int(cal.startOfDay(for: now).timeIntervalSince1970)
 
         func auxSample(_ unix: Int, steps: Int?, hr: Int = 70, byte56: UInt8?) -> V18Sample {
@@ -387,13 +388,16 @@ final class StepCounterTests: XCTestCase {
         let ledgerA = DailyStepLedger(defaults: defaults, deviceID: "band-A")
         await ledgerA.ingest(nilTombstoneRows, calendar: cal, now: now)
         await ledgerA.ingest([sample(start + 1, steps: 105, hr: 70)], calendar: cal, now: now)
-        XCTAssertEqual(await ledgerA.capturedToday(now: now, calendar: cal), 2)
+        let capturedA = await ledgerA.capturedToday(now: now, calendar: cal)
+        XCTAssertEqual(capturedA, 2)
 
         let ledgerB = DailyStepLedger(defaults: defaults, deviceID: "band-B")
-        XCTAssertNil(await ledgerB.capturedToday(now: now, calendar: cal))
+        let capturedB = await ledgerB.capturedToday(now: now, calendar: cal)
+        XCTAssertNil(capturedB)
 
         let ledgerARelaunch = DailyStepLedger(defaults: defaults, deviceID: "band-A")
-        XCTAssertEqual(await ledgerARelaunch.capturedToday(now: now, calendar: cal), 2)
+        let capturedARelaunch = await ledgerARelaunch.capturedToday(now: now, calendar: cal)
+        XCTAssertEqual(capturedARelaunch, 2)
 
         // 5. Widget snapshot distinguishes unknown nil from measured 0.
         let unknownSnap = StepWidgetSnapshot(recordedDayKey: "2026-12-24", recordedMinimum: nil, lastObservedAt: nil, lastIncreaseAt: nil, connectedAtWrite: true, writtenAt: now)
