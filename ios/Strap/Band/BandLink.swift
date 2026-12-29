@@ -6774,7 +6774,8 @@ final class BandLink: NSObject, ObservableObject {
             isOffloadActive: drainStartedAt != nil
         )
         lastClockDriftObservation = obs
-        liveContactFence.noteClock(scope: authenticatedContactScope, unix: clock.strapUnix, uptime: ProcessInfo.processInfo.systemUptime,
+        liveContactFence.noteClock(scope: authenticatedContactScope, unix: clock.strapUnix, subsecQ15: clock.subsecQ15,
+                                   uptime: ProcessInfo.processInfo.systemUptime,
                                    plausible: obs.isCrystalDriftPlausible && clock.evidenceSource == .physicalCapture0x0B
                                        && (clock.subsecQ15.map { $0 < 32768 } ?? true),
                                    requestedAfterOff: preflightAfterContactOff)

@@ -441,6 +441,48 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(subsequent, scope: a, uptime: late + 2)))
     }
 
+    func testExplicitOffFencePreservesCorrelatedClockFractionWithoutFutureTolerance() throws {
+        let scope = ExplicitOffEventFence.Scope(peer: UUID(), generation: 1, clockRevision: 1)
+        let other = ExplicitOffEventFence.Scope(peer: scope.peer, generation: 2, clockRevision: 1)
+        let t: TimeInterval = 1000
+        let unix: UInt32 = 1_800_000_000
+        func event(_ id: UInt8, unix: UInt32, sub: UInt16) throws -> BandHardwareEventPacket {
+            var raw: [UInt8] = [0x30, 1, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: unix >> (8 * i))) }
+            raw += [UInt8(truncatingIfNeeded: sub), UInt8(truncatingIfNeeded: sub >> 8), 0, 0]
+            return try XCTUnwrap(BandHardwareEventPacket.decode(raw))
+        }
+
+        var fence = ExplicitOffEventFence()
+        fence.noteClock(scope: scope, unix: unix, subsecQ15: 24576, uptime: t, plausible: true)
+        let off = try event(10, unix: unix, sub: 24576)
+        let offTick = try XCTUnwrap(fence.tick(off, scope: scope, uptime: t))
+        fence.recordOff(scope: scope, tick: offTick, uptime: t)
+        let fresh = try event(9, unix: unix + 1, sub: 24576)
+        XCTAssertTrue(fence.allowsOn(scope: scope, tick: fence.tick(fresh, scope: scope, uptime: t + 1.125)))
+        let boundary = try event(9, unix: unix + 1, sub: 28672)
+        let future = try event(9, unix: unix + 1, sub: 28673)
+        XCTAssertNotNil(fence.tick(boundary, scope: scope, uptime: t + 1.125))
+        XCTAssertNil(fence.tick(future, scope: scope, uptime: t + 1.125))
+        XCTAssertFalse(fence.allowsOn(scope: scope, tick: offTick))
+        XCTAssertNil(fence.tick(fresh, scope: other, uptime: t + 1.125))
+        XCTAssertNil(fence.tick(fresh, scope: scope, uptime: t - 1))
+        XCTAssertNil(fence.tick(try event(9, unix: unix + 1, sub: 32768), scope: scope, uptime: t + 1.125))
+
+        let epoch = fence.epoch
+        fence.observeClockMarker(try event(16, unix: unix, sub: 24575), scope: scope, uptime: t + 0.125)
+        XCTAssertEqual(fence.epoch, epoch)
+        fence.observeClockMarker(try event(16, unix: unix, sub: 24577), scope: scope, uptime: t + 0.125)
+        XCTAssertNotEqual(fence.epoch, epoch)
+        XCTAssertFalse(fence.allowsOn(scope: scope, tick: offTick + 1))
+
+        fence.noteClock(scope: scope, unix: unix, subsecQ15: 32768, uptime: t, plausible: true)
+        XCTAssertNil(fence.tick(fresh, scope: scope, uptime: t + 1.125))
+        fence.noteClock(scope: scope, unix: unix, uptime: t, plausible: true)
+        XCTAssertNil(fence.tick(fresh, scope: scope, uptime: t + 1.125))
+        XCTAssertNotNil(fence.tick(try event(9, unix: unix + 1, sub: 0), scope: scope, uptime: t + 1.125))
+    }
+
     func testEvent01EnvelopeGatePuffinCharger255LateDuplicateAndHelloUnknownWrist() throws {
         let link = BandLink(restoreIdentifier: nil)
         link.setPreferredBandIDForTesting("BAND-EVENT01")
