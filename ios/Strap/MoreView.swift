@@ -411,7 +411,9 @@ private struct BackupRestoreSettingsView: View {
         }
         .navigationTitle("Backup & Restore")
         .onAppear { lastHandoff = ExternalBackupTransport.lastReceipt(); refreshPortableStatus() }
-        .confirmationDialog("Export a private backup using Files?", isPresented: $confirmingFilesConsent, titleVisibility: .visible) {
+        // Privacy consent always needs an explicit, accessible Cancel action;
+        // an adaptive action sheet may omit that control.
+        .alert("Export a private backup using Files?", isPresented: $confirmingFilesConsent) {
             Button("Create backup & open Files") {
                 guard let consent = pendingFilesConsent else { return }
                 pendingFilesConsent = nil

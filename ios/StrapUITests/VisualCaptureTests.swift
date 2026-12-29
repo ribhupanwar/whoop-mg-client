@@ -837,17 +837,23 @@ final class VisualCaptureTests: XCTestCase {
         let filesBackup = app.buttons["Create backup & open Files"]
         reveal(filesBackup, in: app)
         filesBackup.tap()
-        let consentTitle = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+        let consentAlert = app.alerts["Export a private backup using Files?"]
+        let consentTitle = consentAlert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
             "Export a private backup using Files?")).firstMatch
         XCTAssertTrue(consentTitle.waitForExistence(timeout: 8))
-        let disclosure = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+        XCTAssertTrue(consentAlert.exists, "Files consent must be an explicit modal alert")
+        let disclosure = consentAlert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
             "The provider may upload this unencrypted health-data ZIP")).firstMatch
         XCTAssertTrue(disclosure.waitForExistence(timeout: 5))
+        XCTAssertTrue(disclosure.label.contains("You choose the destination in the system picker"))
+        XCTAssertTrue(disclosure.label.contains("STRAP will retain your local backup and cannot confirm remote upload"))
+        XCTAssertTrue(consentAlert.buttons["Create backup & open Files"].exists)
         // Never confirm the export, create a backup, choose a provider or upload data.
-        let cancel = app.buttons["Cancel"]
+        let cancel = consentAlert.buttons["Cancel"]
         assertHittable(cancel, "Files consent must be cancellable")
         cancel.tap()
         XCTAssertTrue(consentTitle.waitForNonExistence(timeout: 8))
+        XCTAssertFalse(consentAlert.exists)
         let localBackup = app.buttons["Create backup ZIP"]
         reveal(localBackup, in: app)
         XCTAssertTrue(localBackup.isEnabled, "Cancelling must return to the local-only choice without starting a backup")
