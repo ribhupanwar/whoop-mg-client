@@ -19,7 +19,7 @@ final class BackupSQLiteIntegrityTests: XCTestCase {
         var handle: OpaquePointer?
         XCTAssertEqual(sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
         let db = try XCTUnwrap(handle)
-        defer { sqlite3_close(db) }
+        defer { XCTAssertEqual(sqlite3_close(db), SQLITE_OK) }
         let script = """
             PRAGMA page_size=4096;
             PRAGMA journal_mode=\(wal ? "WAL" : "DELETE");
@@ -33,13 +33,38 @@ final class BackupSQLiteIntegrityTests: XCTestCase {
             INSERT INTO integrity_probe SELECT unix,printf('key-%06d',unix) FROM history_sample;
             """
         XCTAssertEqual(sqlite3_exec(db, script, nil, nil, nil), SQLITE_OK)
-        var statement: OpaquePointer?
-        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT rootpage FROM sqlite_master WHERE name='integrity_probe_index'", -1, &statement, nil), SQLITE_OK)
-        let row = try XCTUnwrap(statement)
-        defer { sqlite3_finalize(row) }
-        XCTAssertEqual(sqlite3_step(row), SQLITE_ROW)
-        let page = Int(sqlite3_column_int64(row, 0))
-        XCTAssertGreaterThan(page, 1)
+        let page: Int
+        do {
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT rootpage, (SELECT count(*) FROM history_sample) FROM sqlite_master WHERE name='integrity_probe_index'", -1, &statement, nil), SQLITE_OK)
+            let row = try XCTUnwrap(statement)
+            defer { XCTAssertEqual(sqlite3_finalize(row), SQLITE_OK) }
+            XCTAssertEqual(sqlite3_step(row), SQLITE_ROW)
+            page = Int(sqlite3_column_int64(row, 0))
+            XCTAssertGreaterThan(page, 1)
+            XCTAssertEqual(sqlite3_column_int64(row, 1), Int64(rows))
+            XCTAssertEqual(sqlite3_step(row), SQLITE_DONE)
+        }
+        if wal {
+            // Build a real closed standalone WAL-header fixture even on a
+            // platform that persists WAL/SHM after the last writer closes.
+            // Let SQLite checkpoint and remove its own companions; never
+            // delete them manually or switch the header to DELETE mode.
+            var persist: Int32 = 0
+            let status = sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist)
+            XCTAssertTrue(status == SQLITE_OK || status == SQLITE_NOTFOUND)
+            if status == SQLITE_OK {
+                var actual: Int32 = -1
+                XCTAssertEqual(sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &actual), SQLITE_OK)
+                XCTAssertEqual(actual, 0)
+            }
+            var logFrames: Int32 = -1
+            var checkpointedFrames: Int32 = -1
+            XCTAssertEqual(sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE,
+                &logFrames, &checkpointedFrames), SQLITE_OK)
+            XCTAssertEqual(logFrames, 0)
+            XCTAssertEqual(checkpointedFrames, 0)
+        }
         return page
     }
 
@@ -118,6 +143,8 @@ final class BackupSQLiteIntegrityTests: XCTestCase {
             _ = try makeDatabase(url, wal: true)
             XCTAssertTrue(companionsAbsent(url))
             let original = try Data(contentsOf: url)
+            XCTAssertGreaterThanOrEqual(original.count, 20)
+            XCTAssertEqual(Array(original.prefix(20).suffix(2)), [2, 2], "Must retain WAL-format header")
             XCTAssertNoThrow(try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(url))
             XCTAssertEqual(try Data(contentsOf: url), original)
             XCTAssertTrue(companionsAbsent(url))

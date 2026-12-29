@@ -1310,7 +1310,7 @@ struct AppInfoView: View {
 
                 Panel {
                     SectionTitle("LOCAL-FIRST ARCHITECTURE")
-                    Text("STRAP is an offline-capable, clean-room client engineered for WHOOP 5.0 and WHOOP MG devices. All signal processing, heart rate tracking, HRV analysis, strain accumulation, and sleep calculations run directly on your iPhone. Your biometrics are never sent to external cloud servers.")
+                    Text("STRAP is an offline-capable, clean-room client engineered for WHOOP 5.0 and WHOOP MG devices. All signal processing, heart rate tracking, HRV analysis, strain accumulation, and sleep calculations run directly on your iPhone. These calculations do not require a cloud service. Data may leave your device through optional integrations you enable (such as Apple Health, Strava or cloud AI health sharing) or exports you choose. The optional Files backup handoff is manual and off by default. Backup ZIPs are not app-encrypted; your chosen Files provider may upload them, and STRAP cannot verify that upload.")
                         .font(StrapTypography.body(12.5))
                         .foregroundStyle(Color.appMuted)
                         .padding(.vertical, 4)

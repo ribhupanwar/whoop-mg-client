@@ -797,6 +797,62 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertFalse(app.keyboards.firstMatch.exists)
     }
 
+    func testLocalFirstPrivacyDisclosureAndFilesConsentCancellation() {
+        let app = launch()
+        selectTab("more", in: app)
+
+        let backupLink = app.buttons["more.backupRestore"]
+        reveal(backupLink, in: app)
+        backupLink.tap()
+        let backupTitle = app.navigationBars["Backup & Restore"]
+        XCTAssertTrue(backupTitle.waitForExistence(timeout: 8))
+
+        let filesOption = app.switches["Open Save to Files after the next manual backup"]
+        reveal(filesOption, in: app)
+        XCTAssertEqual(filesOption.value as? String, "0", "Files handoff must be off by default")
+        filesOption.tap()
+        let optedIn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: filesOption)
+        XCTAssertEqual(XCTWaiter.wait(for: [optedIn], timeout: 5), .completed)
+
+        let filesBackup = app.buttons["Create backup & open Files"]
+        reveal(filesBackup, in: app)
+        filesBackup.tap()
+        let consentTitle = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+            "Export a private backup using Files?")).firstMatch
+        XCTAssertTrue(consentTitle.waitForExistence(timeout: 8))
+        let disclosure = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+            "The provider may upload this unencrypted health-data ZIP")).firstMatch
+        XCTAssertTrue(disclosure.waitForExistence(timeout: 5))
+        // Never confirm the export, create a backup, choose a provider or upload data.
+        let cancel = app.buttons["Cancel"]
+        assertHittable(cancel, "Files consent must be cancellable")
+        cancel.tap()
+        XCTAssertTrue(consentTitle.waitForNonExistence(timeout: 8))
+        let localBackup = app.buttons["Create backup ZIP"]
+        reveal(localBackup, in: app)
+        XCTAssertTrue(localBackup.isEnabled, "Cancelling must return to the local-only choice without starting a backup")
+        // The preceding consent button is below the toggle in the form.
+        for _ in 0..<5 where !filesOption.isHittable { app.swipeDown() }
+        assertHittable(filesOption, "Files opt-in must be reachable after cancellation")
+        XCTAssertEqual(filesOption.value as? String, "0", "Cancelling must reset Files opt-in")
+
+        goBack(in: app)
+        XCTAssertTrue(backupTitle.waitForNonExistence(timeout: 8))
+        let aboutLink = app.buttons["more.appInformation"]
+        reveal(aboutLink, in: app)
+        aboutLink.tap()
+        XCTAssertTrue(app.navigationBars["App Information"].waitForExistence(timeout: 8))
+        let privacy = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@",
+            "STRAP is an offline-capable")).firstMatch
+        XCTAssertTrue(privacy.waitForExistence(timeout: 8))
+        for statement in ["do not require a cloud service", "Data may leave your device",
+                          "integrations you enable", "exports you choose", "manual and off by default",
+                          "not app-encrypted", "cannot verify that upload"] {
+            XCTAssertTrue(privacy.label.contains(statement), "Missing privacy disclosure: \(statement)")
+        }
+        XCTAssertFalse(privacy.label.contains("never sent"))
+    }
+
     func testMoreAndDailyPlanningRoutes() throws {
         let app = launch()
         selectTab("humans", in: app)
