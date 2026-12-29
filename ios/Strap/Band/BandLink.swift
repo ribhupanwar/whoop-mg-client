@@ -1409,7 +1409,7 @@ final class BandLink: NSObject, ObservableObject {
                 (status.isReady && hrBondConfirmed && clockPreflightCompletedGeneration != connectionGeneration), .clockPreflight),
             ((conditionPagesBehind ?? 0) > 0, .positiveBacklog),
             (historyAbortReason != nil || historyRestartWork != nil || historyRepairCooldownUntil != nil
-                || historySequenceRetryParked, .repairPending),
+                || historySequenceRetryParked || awaitingOffBodyBacklogRetry, .repairPending),
             (urgentFollowUpReason != nil, .urgentFollowUp),
             (firmwareBLELease != nil, .busyFirmware),
             (memoryPressureRelief != nil, .memoryPressureRelief)
@@ -1522,8 +1522,12 @@ final class BandLink: NSObject, ObservableObject {
         return incident
     }
 
+    var awaitingOffBodyBacklogRetry: Bool {
+        offBodyBacklogRetryDecision() == .waiting
+    }
+
     var canRetryHistoryRecovery: Bool {
-        connectionPresentation == .ready && drainStartedAt == nil && historyAbortReason == nil
+        !awaitingOffBodyBacklogRetry && connectionPresentation == .ready && drainStartedAt == nil && historyAbortReason == nil
             && !isSavingHistory && !isAnalyzingHistory && !clockPreflightPendingHistoryStart
             && (historyRestartWork == nil || historyRepairCooldownUntil != nil)
     }
@@ -1583,6 +1587,10 @@ final class BandLink: NSObject, ObservableObject {
     private var canonicalWorkerLease = CanonicalHistoryWorkerLease()
     // Diagnostic-only throttle. It never participates in scheduling admission.
     private var lastForegroundHoldDeniedUptime: TimeInterval?
+    // One diagnostic-only observation after a genuinely scoped background
+    // cancellation. Retain only the request ordinal, never another input or
+    // peer identity. Never participates in hold admission or worker ownership.
+    private var backgroundCancelledCanonicalRequestForDiagnostic: Int?
     // Only a result rejection's existing bounded internal retry uses this
     // single handoff. Keep its retry budget until actual worker release.
     private var canonicalRetryAfterWorkerExit: (request: Int, action: () -> Void)?
@@ -2801,6 +2809,35 @@ final class BandLink: NSObject, ObservableObject {
     private(set) var clockPreflightLastOutcomeForTesting: String?
     private var historyRepairAttempts = 0
     private var historyRepairCooldownUntil: Date?
+    /// The old repair plan remains authoritative until its non-trimming abort
+    /// confirms. Preserve its pre-existing budget if we then elect this narrow
+    /// off-body wait instead of the normal reconnect/retry.
+    private struct PendingOffBodyBacklogAbort {
+        let identity: ForegroundHistoryIntent.ReceiptIdentity
+        let incident: HistoryOffloadIncident
+        let priorAttempts: Int
+        let priorSilentFailures: Int
+        let priorError: String?
+        // Exact budget mutated by this original abort, not by another path.
+        var appliedBudget: OffBodyBacklogRepairBudget?
+        var wakeAuthority: OffBodyBacklogRetryLease.WakeAuthority
+    }
+    private struct OffBodyBacklogRepairBudget: Equatable {
+        let attempts: Int
+        let silentFailures: Int
+        let cooldown: Date?
+        let sequenceParked: Bool
+    }
+
+    private var offBodyBacklogRepairBudget: OffBodyBacklogRepairBudget {
+        .init(attempts: historyRepairAttempts, silentFailures: historySilentOffloadFailures,
+              cooldown: historyRepairCooldownUntil, sequenceParked: historySequenceRetryParked)
+    }
+
+    private var pendingOffBodyBacklogAbort: PendingOffBodyBacklogAbort?
+    @Published private var offBodyBacklogRetryLease: OffBodyBacklogRetryLease?
+    private var offBodyBacklogRetryWork: DispatchWorkItem?
+    private var offBodyBacklogRetryWakeID: UUID?
     // Link-local evidence: a complete, distinct, CRC-validated burst was held
     // for sequence continuity. A subsequent END-only retry of that same token
     // does not by itself demonstrate that the notification producer is dead.
@@ -3220,6 +3257,7 @@ final class BandLink: NSObject, ObservableObject {
         revisionHydrationCancellation?.cancel()
         historyAbortDeadline?.cancel()
         historyRestartWork?.cancel()
+        offBodyBacklogRetryWork?.cancel()
         clockPreflightDeadline?.cancel()
         analysisCancellation?.cancel()
         recoveryCancellation?.cancel()
@@ -3739,16 +3777,56 @@ final class BandLink: NSObject, ObservableObject {
 
     // Snapshot only boolean/enum causes before a possible drain mutates state.
     // No raw values, identifiers, packet contents or arbitrary reason strings.
-    // At most one denial per five seconds, and only while canonical work owns
-    // a worker or snapshot. The result is NEVER a scheduling decision.
+    // At most one ordinary denial per five seconds while work owns a worker
+    // or snapshot. A single additional workerless observation can follow a
+    // scoped background cancellation, within the original receipt deadline.
+    // The result is NEVER a scheduling decision.
     private func foregroundHoldDenialDiagnostic(nowUptime: TimeInterval, linkEligible: Bool) -> String? {
         guard foregroundHistoryIntent.pendingAt != nil,
-              canonicalWorkerLease.isActive || canonicalSnapshotRequest != nil,
               nowUptime.isFinite, nowUptime >= 0 else { return nil }
-        if let last = lastForegroundHoldDeniedUptime,
+        let ownsWork = canonicalWorkerLease.isActive || canonicalSnapshotRequest != nil
+        let workerlessBackgroundScope = !ownsWork && linkEligible
+            && backgroundCancelledCanonicalRequestForDiagnostic == metricsRequest
+            ? ordinaryForegroundCanonicalScope.flatMap { scope in
+                scope.canObserveBackgroundCancellation(currentRequest: metricsRequest,
+                    refreshPending: metricsRefreshPending, nowUptime: nowUptime) ? scope : nil
+            } : nil
+        guard ownsWork || workerlessBackgroundScope != nil else { return nil }
+        if workerlessBackgroundScope == nil, let last = lastForegroundHoldDeniedUptime,
            nowUptime < last || nowUptime - last < 5 { return nil }
+        // This one-shot observation cannot be lost to the active-worker
+        // throttle. Consume only the diagnostic marker, not any work intent.
+        if workerlessBackgroundScope != nil {
+            backgroundCancelledCanonicalRequestForDiagnostic = nil
+        }
         lastForegroundHoldDeniedUptime = nowUptime
         var flags: [String] = []
+        if let scope = workerlessBackgroundScope {
+            flags.append("background_cancelled_workerless")
+            flags.append("metrics_refresh_pending")
+            if scope != currentOrdinaryForegroundCanonicalScope {
+                flags.append("background_input_scope_changed")
+            }
+            if canonicalRetryAfterWorkerExit != nil { flags.append("internal_retry_pending") }
+            if stressHydrationPending { flags.append("stress_hydration_pending") }
+            if canonicalProjectionProbeInFlight || pendingCanonicalProjectionOwner != nil {
+                flags.append("canonical_projection_pending")
+            }
+            if canonicalDeferredForMorning || morningRecoveryWork != nil {
+                flags.append("morning_retry_pending")
+            }
+            if revisionHydrationPending || revisionHydrationInFlight { flags.append("revision_hydration_pending") }
+            if liveRRRetryPending { flags.append("live_rr_retry_pending") }
+            if historySyncError != nil || ingestQuarantined { flags.append("sync_error_or_quarantine") }
+            if pendingArchiveWrites != 0 || pendingHistoryFlushes != 0 || historyCompletionFlushPending {
+                flags.append("archive_callbacks_pending")
+            }
+            if summary?.latestSleepPublicationPending != false {
+                flags.append("sleep_publication_unknown_or_pending")
+            }
+            if lastPublishedHistorySyncAt != lastHistorySyncAt { flags.append("publication_receipt_mismatch") }
+            if conditionPagesBehind == nil { flags.append("backlog_unknown") }
+        }
         if !linkEligible { flags.append("link_not_ready") }
         if !upgradeReconciliationPending || !upgradeWithholdsStaleScores { flags.append("not_upgrade") }
         if hasIncompleteHistory { flags.append("incomplete") }
@@ -3788,6 +3866,15 @@ final class BandLink: NSObject, ObservableObject {
 
     @discardableResult
     private func resumePendingForegroundHistory() -> Bool {
+        // A released off-body probe can outlive a busy writer or a denied
+        // automatic admission. Let the ordinary automatic gate own this
+        // exact probe; do not fall through to another automatic foreground
+        // start if power, quarantine or canonical work prevented admission.
+        // The existing foreground intent remains pending until a real drain.
+        if offBodyBacklogRetryDecision() == .ready {
+            resumeOffBodyBacklogRetryIfReady()
+            return false
+        }
         guard foregroundHistoryIntent.pendingAt != nil, status.isReady,
               !explicitlyDisconnected, !pickerMode, pendingPairID == nil,
               hrBondConfirmed, let peripheral, peripheral.state == .connected,
@@ -4048,6 +4135,11 @@ final class BandLink: NSObject, ObservableObject {
         // requests still call cancel, but only the first one records a reason.
         cancellation.cancel()
         guard first, let request = canonicalWorkerLease.owner else { return }
+        if reason == .background, let scope = ordinaryForegroundCanonicalScope,
+           scope.request == request, request == metricsRequest,
+           scope == currentOrdinaryForegroundCanonicalScope {
+            backgroundCancelledCanonicalRequestForDiagnostic = request
+        }
         let uptime = ProcessInfo.processInfo.systemUptime
         BLEDiagnosticLog.shared.log("history analysis request=\(request) cancelRequested reason=\(reason.rawValue) uptimeS=\(uptime)")
     }
@@ -7615,6 +7707,8 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func resetLink() {
+        pendingOffBodyBacklogAbort = nil
+        clearOffBodyBacklogRetryLease()
         priorPositiveHistoryCompletion = nil
         warmEmptyDrainScope = nil
         warmPriorEmptyDrainFrontier = nil
@@ -8257,6 +8351,11 @@ final class BandLink: NSObject, ObservableObject {
     /// Coalesces high-intent user/sleep/workout sync requests without
     /// interrupting an unsafe in-flight persistence or ACK boundary.
     func requestUrgentSync(reason: UrgentSyncTrigger) {
+        // The initial off-body request is permitted. Only a proven deferred
+        // failure (or its outstanding abort) coalesces subsequent urgent taps.
+        if pendingOffBodyBacklogAbort?.identity == currentForegroundReceiptIdentity,
+           pendingOffBodyBacklogAbort != nil { return }
+        if offBodyBacklogRetryDecision() == .waiting { return }
         BLEDiagnosticLog.shared.log("urgentSync requested reason=\(reason.rawValue) drainActive=\(drainStartedAt != nil) saving=\(isSavingHistory)")
         if drainStartedAt != nil || isSavingHistory {
             urgentFollowUpReason = reason.rawValue
@@ -8271,6 +8370,19 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     func retryHistorySync() {
+        if pendingOffBodyBacklogAbort?.identity == currentForegroundReceiptIdentity,
+           pendingOffBodyBacklogAbort != nil { return }
+        switch offBodyBacklogRetryDecision() {
+        case .waiting:
+            return
+        case .ready:
+            // The exact typed wait expired or was released by verified ON.
+            // Do not reset a separate marker/repair budget on repeated taps.
+            requestUrgentSync(reason: .explicitUserSync)
+            return
+        case .invalid:
+            clearOffBodyBacklogRetryLease()
+        }
         prepareHistoryRetry()
         requestUrgentSync(reason: .explicitUserSync)
     }
@@ -8381,6 +8493,16 @@ final class BandLink: NSObject, ObservableObject {
               probingHistoryStart || peripheral?.state == .connected else { return }
         // Wear/contact validity gates live physiological samples, not access
         // to already-stored history. Off-wrist alone is not a transfer failure.
+        // Only an exact, previously confirmed auxiliary-only failure may pause
+        // another attempt, and its deadline is not moved by new requests.
+        switch offBodyBacklogRetryDecision() {
+        case .waiting: return
+        case .invalid: clearOffBodyBacklogRetryLease()
+        case .ready:
+            // Consume only after all original admission gates and pending writes.
+            guard pendingArchiveWrites == 0, pendingHistoryFlushes == 0,
+                  !historyCompletionFlushPending else { return }
+        }
         #if DEBUG
         if let probe = historyStartAdmissionProbeForTesting {
             probe(continuing)
@@ -8429,6 +8551,8 @@ final class BandLink: NSObject, ObservableObject {
         let warmScope = WarmEmptyDrainScope.next(prior: priorPositiveHistoryCompletion,
             cleanReceipt: cleanForegroundReceipt, beforeDrain: currentForegroundReceiptIdentity,
             rawClean: rawCleanForWarmFrontier, nowUptime: ProcessInfo.processInfo.systemUptime)
+        // An admitted transfer, not a tap or preflight, consumes this probe.
+        clearOffBodyBacklogRetryLease()
         foregroundDrainActivationAt = foregroundHistoryIntent.beginDrain()
         foregroundProtocolReadyAt = nil
         if foregroundDrainActivationAt != nil { metricsRefreshPending = true }
@@ -8616,6 +8740,140 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private var offBodyBacklogEvidenceStillClean: Bool {
+        pendingHistoryFlushes == 0 && !historyCompletionFlushPending && !decodingHistoryBatch
+            && historyDecoder?.hasPendingNotifications != true
+            && historyDecoder?.hasTrailingBufferBytes != true
+            && captureWriter?.acceptsWrites == true
+            && historyRequestExchange?.isConfirmed == true
+            && historyRangePreflight?.isConfirmed == true && historicalRecordFrames == 0
+            && !historyRecoveredMarker && pendingHistoryUndecodableFrames == 0
+            && corruptFrameCount == 0 && unknownRecordCount == 0
+            && missingPacketCount == 0 && sequenceGapCount == 0
+            && !transferIntegrityTracker.hasUnrecoverableMissing
+            && !transferIntegrityTracker.hasUnacknowledgedTokens && !historyBurstAccounting.hasUnsealedEvidence
+            && incompleteHistoryReason == nil && !hasUnsavedArchiveRecords
+            && pendingArchiveWrites == 0 && !revisionPersistenceFailed && pendingRevisionEntries.isEmpty
+    }
+
+    private func offBodyRetryClockObservation(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime)
+        -> OffBodyBacklogRetryLease.WakeTick? {
+        guard let observation = liveContactFence.retryWakeClockObservation(
+            scope: authenticatedContactScope, uptime: nowUptime) else { return nil }
+        return .init(anchorID: observation.anchorID, tick: observation.tick)
+    }
+
+    private func offBodyBacklogRetryDecision(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime)
+        -> OffBodyBacklogRetryLease.Decision {
+        guard let lease = offBodyBacklogRetryLease else { return .invalid }
+        return lease.decision(identity: currentForegroundReceiptIdentity, nowUptime: nowUptime,
+            currentClock: offBodyRetryClockObservation(nowUptime: nowUptime),
+            stillIncompleteForSameReason: hasIncompleteHistory
+                && historySyncError == OffBodyBacklogRetryLease.failureMessage
+                && incompleteHistoryReason == nil && !hasUnsavedArchiveRecords
+                && !revisionPersistenceFailed && missingPacketCount == 0 && sequenceGapCount == 0
+                && corruptFrameCount == 0 && unknownRecordCount == 0)
+    }
+
+    private func clearOffBodyBacklogRetryLease() {
+        offBodyBacklogRetryWork?.cancel()
+        offBodyBacklogRetryWork = nil
+        offBodyBacklogRetryWakeID = nil
+        if offBodyBacklogRetryLease != nil { offBodyBacklogRetryLease = nil }
+    }
+
+    @discardableResult
+    private func resumeOffBodyBacklogRetryIfReady() -> Bool {
+        guard offBodyBacklogRetryLease != nil, historyForegroundActive,
+              status.isReady, isConnected, drainStartedAt == nil, !isSavingHistory,
+              historyAbortReason == nil, !clockPreflightPendingHistoryStart else { return false }
+        switch offBodyBacklogRetryDecision() {
+        case .invalid:
+            clearOffBodyBacklogRetryLease()
+            return false
+        case .waiting:
+            return false
+        case .ready:
+            // A verified ON releases only the retry deadline. Both wake and
+            // deadline probes still obey the ordinary automatic power,
+            // quarantine, worker, authenticated link and background rules.
+            refreshAutomaticHistoryIfDue()
+            return drainStartedAt != nil || clockPreflightPendingHistoryStart
+        }
+    }
+
+    private func scheduleOffBodyBacklogProbe() {
+        offBodyBacklogRetryWork?.cancel()
+        guard let lease = offBodyBacklogRetryLease else {
+            offBodyBacklogRetryWork = nil
+            offBodyBacklogRetryWakeID = nil
+            return
+        }
+        let wakeID = UUID()
+        offBodyBacklogRetryWakeID = wakeID
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay = offBodyBacklogRetryDecision(nowUptime: now) == .ready
+            ? 0 : max(0, lease.deadlineUptime - now)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.offBodyBacklogRetryWakeID == wakeID,
+                  self.offBodyBacklogRetryLease == lease else { return }
+            self.offBodyBacklogRetryWork = nil
+            self.offBodyBacklogRetryWakeID = nil
+            switch self.offBodyBacklogRetryDecision() {
+            case .invalid:
+                self.clearOffBodyBacklogRetryLease()
+                return
+            case .waiting:
+                // An early timer wake or a new explicit OFF never moves
+                // the fixed deadline.
+                self.scheduleOffBodyBacklogProbe()
+                return
+            case .ready:
+                break
+            }
+            // Expiry is a single admission opportunity, not another retry loop.
+            // If busy, existing writer/worker/foreground and periodic entry
+            // points can consume the same released lease when eligible.
+            self.resumeOffBodyBacklogRetryIfReady()
+        }
+        offBodyBacklogRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Called only by the accepted live contact paths below, never from old
+    /// historical events or inferred HR. If an abort is outstanding, wait for
+    /// its normal correlation before admitting the resume.
+    private func noteVerifiedOnForOffBodyBacklog(measuredTick: UInt64) {
+        guard let identity = currentForegroundReceiptIdentity, wristState == .onWrist, !explicitOffBody,
+              let current = offBodyRetryClockObservation() else { return }
+        let measured = OffBodyBacklogRetryLease.WakeTick(anchorID: current.anchorID, tick: measuredTick)
+        if var pending = pendingOffBodyBacklogAbort, pending.identity == identity,
+           pending.wakeAuthority.noteVerifiedOn(measured: measured, current: current) {
+            pendingOffBodyBacklogAbort = pending
+        }
+        if var lease = offBodyBacklogRetryLease,
+           lease.noteVerifiedOn(identity: identity, measured: measured, current: current) {
+            offBodyBacklogRetryLease = lease
+            scheduleOffBodyBacklogProbe()
+        }
+    }
+
+    /// This is scheduling evidence only. Existing explicit OFF handling and
+    /// biometric/contact publication are unchanged. Revoke an earlier early
+    /// release for the same still-current retry, without sliding its deadline.
+    private func noteExplicitOffForOffBodyBacklog() {
+        guard let identity = currentForegroundReceiptIdentity, wristState == .offWrist, explicitOffBody else { return }
+        let current = offBodyRetryClockObservation()
+        if var pending = pendingOffBodyBacklogAbort, pending.identity == identity,
+           pending.wakeAuthority.noteExplicitOff(current: current) {
+            pendingOffBodyBacklogAbort = pending
+        }
+        if var lease = offBodyBacklogRetryLease, lease.noteExplicitOff(identity: identity, current: current) {
+            offBodyBacklogRetryLease = lease
+            scheduleOffBodyBacklogProbe()
+        }
+    }
+
     /// Retry budget limits new attempts, not cleanup of an outstanding request.
     static func historyRecoveryDisposition(
         attempts: Int, requiresAbort: Bool, hasRequest: Bool, reconnectAfterAbort: Bool,
@@ -8678,6 +8936,10 @@ final class BandLink: NSObject, ObservableObject {
         } else {
             historyRepairAttempts += 1
         }
+        if var pending = pendingOffBodyBacklogAbort, pending.identity == currentForegroundReceiptIdentity {
+            pending.appliedBudget = offBodyBacklogRepairBudget
+            pendingOffBodyBacklogAbort = pending
+        }
         // Exhausting the retry budget prevents another immediate request; it
         // must not skip cleanup of the already dispatched firmware transfer.
         // Use the same bounded, non-trimming abort exchange as an ordinary repair.
@@ -8721,10 +8983,42 @@ final class BandLink: NSObject, ObservableObject {
         historyAbortDeadline?.cancel()
         historyAbortDeadline = nil
         let requiresFreshLink = historyAbortRequiresFreshLink
+        let deferredOffBody = pendingOffBodyBacklogAbort
+        pendingOffBodyBacklogAbort = nil
         historyAbortReason = nil
         historyAbortRequiresFreshLink = false
         historyAbortExchange = nil
         reassemblers[BandUUID.data] = nil
+        // Only the existing correlated abort may park this episode. Recheck
+        // same scope, accepted current contact and unchanged auxiliary proof;
+        // any new uncertainty takes the original failure/reconnect route.
+        if let deferredOffBody, deferredOffBody.identity == currentForegroundReceiptIdentity,
+           // The original qualified OFF belongs to this completed request.
+           // A later unqualified contact update must not shorten its pause.
+           offBodyBacklogEvidenceStillClean,
+           deferredOffBody.appliedBudget == offBodyBacklogRepairBudget,
+           historySyncError == deferredOffBody.priorError,
+           historySequenceRecoveryToken == nil, previousBareHistoryEnd == nil,
+           historyRangePages == deferredOffBody.incident.reportedPages,
+           historyOffloadDataEvidence == deferredOffBody.incident.dataRouteEvidence,
+           confirmedScopedFrameCount == deferredOffBody.incident.confirmedScopedFrameCount,
+           historyRejectedDataCallbacks == deferredOffBody.incident.rejectedDataCallbacks,
+           let lease = OffBodyBacklogRetryLease(identity: deferredOffBody.identity,
+               nowUptime: ProcessInfo.processInfo.systemUptime, silentFailures: historySilentOffloadFailures,
+               wakeAuthority: deferredOffBody.wakeAuthority) {
+            // These generic counter mutations belonged solely to this abort.
+            // Its admission required neither an existing cooldown nor a
+            // sequence park. Retain all pre-existing retry evidence/budget.
+            historyRepairAttempts = deferredOffBody.priorAttempts
+            historySilentOffloadFailures = deferredOffBody.priorSilentFailures
+            historyRepairCooldownUntil = nil
+            historySequenceRetryParked = false
+            offBodyBacklogRetryLease = lease
+            BLEDiagnosticLog.shared.log("history off-body backlog retry deferred; sensor history remains unverified")
+            finishDrain(reason: OffBodyBacklogRetryLease.failureReason)
+            scheduleOffBodyBacklogProbe()
+            return
+        }
         if requiresFreshLink, let peripheral {
             // A firmware ACK is not proof that its notification producer works.
             // Retire the GATT session before retrying; the repair budget/cooldown
@@ -9430,6 +9724,22 @@ final class BandLink: NSObject, ObservableObject {
                 recoveringSilentOffload: historySilentOffloadFailures > 0
             ) {
                 let receipt = recordHistoryOffloadIncident(incident)
+                // Do not change the original recovery/abort exchange. A
+                // separately scoped pause is eligible only after its confirm.
+                if let receipt, let identity = currentForegroundReceiptIdentity,
+                   historyRepairCooldownUntil == nil, !historySequenceRetryParked,
+                   historySequenceRecoveryToken == nil, previousBareHistoryEnd == nil,
+                   historySyncError == nil || historySyncError?.hasPrefix(
+                       "History sync stopped (\(OffBodyBacklogRetryLease.failureReason)") == true,
+                   OffBodyBacklogRetryLease.qualifies(incident: receipt, identity: identity,
+                       rangeConfirmed: historyRangePreflight?.isConfirmed == true,
+                       explicitlyOffBody: explicitOffBody && wristState == .offWrist,
+                       otherwiseClean: !historyPersistenceStalled && offBodyBacklogEvidenceStillClean) {
+                    pendingOffBodyBacklogAbort = .init(identity: identity, incident: receipt,
+                        priorAttempts: historyRepairAttempts, priorSilentFailures: historySilentOffloadFailures,
+                        priorError: historySyncError,
+                        wakeAuthority: .init(floor: offBodyRetryClockObservation()))
+                }
                 let reason = incident == .backlogWithoutRecords
                     ? "completion arrived without sensor history after a reported backlog"
                     : "recovery completed without records or a confirmed history range"
@@ -9537,6 +9847,7 @@ final class BandLink: NSObject, ObservableObject {
 
     private func finishDrain(reason: String = "interrupted", restoreConnectedState: Bool = true) {
         guard drainStartedAt != nil else { return }
+        pendingOffBodyBacklogAbort = nil
         let generation = historySyncGeneration
         let connection = connectionGeneration
         let clockRevision = historyClock.revision
@@ -11055,7 +11366,8 @@ final class BandLink: NSObject, ObservableObject {
                 pendingPipelineDiagnostics.recordRejected("type40_invalid")
                 return
             }
-            handleType40Envelope(env, captureNotificationTime: captureNotificationTime)
+            handleType40Envelope(env, captureNotificationTime: captureNotificationTime,
+                qualifiesOffBodyResume: uuid == BandUUID.data && decodedHistory == nil && drainStartedAt == nil)
         } else if type == BandPacket.historicalData {
             if inner.count > 1 {
                 pendingHistoryVersionCounts[Int(inner[1]), default: 0] += 1
@@ -12570,6 +12882,7 @@ final class BandLink: NSObject, ObservableObject {
             reconcileWorkoutStepStream(sessionID: liveWorkoutStepSession, recording: workoutStepRecordingRequested)
             reconcileIMUProducer()
         }
+        if explicit && newState == .offWrist { noteExplicitOffForOffBodyBacklog() }
     }
 
     func clearCommandEmissionLogForTesting() {
@@ -12662,7 +12975,8 @@ final class BandLink: NSObject, ObservableObject {
     func handleType40Envelope(
         _ env: Type40HeartRate.Envelope,
         now: Date = Date(),
-        captureNotificationTime: Double? = nil
+        captureNotificationTime: Double? = nil,
+        qualifiesOffBodyResume: Bool = false
     ) {
         pendingPipelineDiagnostics.recordDecoded("type40")
         type40HRPackets += 1
@@ -12678,6 +12992,23 @@ final class BandLink: NSObject, ObservableObject {
         }
         if env.wearing == true {
             applyWearingStateTransition(.onWrist, source: "Type-40 wearing=1", explicit: true)
+            if qualifiesOffBodyResume, offBodyBacklogRetryLease != nil,
+               authenticatedContactScope != nil {
+                // A buffered/stale Type-40 must not accelerate this new retry
+                // lane. Reuse the existing clock resolver, without affecting
+                // the existing contact/HR/RR publication behavior.
+                let previousMax = lastMaxVerifiedBandTimeByGeneration?.generation == connectionGeneration
+                    ? lastMaxVerifiedBandTimeByGeneration?.maxUnix : nil
+                let clock = Type40ClockResolver.resolve(strapUnix: env.strapUnix, subsecQ15: env.subsecQ15,
+                    deliveryUnix: now.timeIntervalSince1970, captureNotificationTime: captureNotificationTime,
+                    clockSynchronized: true, previousMaxBandUnix: previousMax)
+                if clock.clockVerified, !clock.staleBufferedAtReceipt, !clock.clockResetDetected,
+                   let measured = clock.resolvedMeasurementUnix,
+                   let unix = env.strapUnix, let subsec = env.subsecQ15, subsec < 32768,
+                   (0...LiveHeartRateState.freshnessSeconds).contains(now.timeIntervalSince1970 - measured) {
+                    noteVerifiedOnForOffBodyBacklog(measuredTick: UInt64(unix) * 32768 + UInt64(subsec))
+                }
+            }
         }
         guard acceptsUnconfirmedWearHR, env.hasValidHR else { return }
         lastType40HRAt = now
@@ -12886,6 +13217,7 @@ final class BandLink: NSObject, ObservableObject {
                 BLEDiagnosticLog.shared.log("HR stabilization window started on wrist-on (\(Int(Self.hrStabilizationWindowSeconds))s)")
             }
             applyWearingStateTransition(.onWrist, source: "hardware event 0x09", explicit: true)
+            if framed, let contactTick { noteVerifiedOnForOffBodyBacklog(measuredTick: contactTick) }
         case UInt16(BandHardwareEvent.wristOff.rawValue):
             // Explicit wrist-off (0x0A) always takes precedence and clears stabilization window.
             hrStabilizationUntil = nil

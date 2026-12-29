@@ -183,6 +183,40 @@ final class CanonicalHistorySchedulingTests: XCTestCase {
         }
     }
 
+    func testBackgroundCancellationObservationIsBoundedAndNotAHoldProof() {
+        let completed = Date(timeIntervalSince1970: 1_790_000_000)
+        func scope(at uptime: TimeInterval = 100) -> ForegroundHistoryIntent.CanonicalInputScope {
+            .init(receipt: receipt(at: uptime), completedAt: completed, request: 23,
+                  retainedRevision: 5, retainedFirstUnix: 1, retainedLastUnix: 2,
+                  sleepGeneration: 6, correctionRevision: 7, wakeRevision: 8)
+        }
+        let captured = scope()
+        var intent = ForegroundHistoryIntent()
+        XCTAssertTrue(intent.activate(at: completed))
+        let deadline = captured.receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+        for now in [100.0, 125.0, deadline - 0.001] {
+            XCTAssertTrue(captured.canObserveBackgroundCancellation(currentRequest: 23,
+                refreshPending: true, nowUptime: now))
+            // Observation of a workerless retry never authorizes the old
+            // ordinary hold itself.
+            XCTAssertNil(intent.ordinaryDeferralDeadline(nowUptime: now,
+                receipt: captured.receipt, currentIdentity: captured.receipt.identity,
+                clean: true, savedCurrent: false, canonicalWorkCurrent: false))
+        }
+        XCTAssertFalse(captured.canObserveBackgroundCancellation(currentRequest: 24,
+            refreshPending: true, nowUptime: 125))
+        XCTAssertFalse(captured.canObserveBackgroundCancellation(currentRequest: 23,
+            refreshPending: false, nowUptime: 125))
+        for now in [99.0, deadline, deadline + 1, .nan, .infinity, -.infinity] {
+            XCTAssertFalse(captured.canObserveBackgroundCancellation(currentRequest: 23,
+                refreshPending: true, nowUptime: now))
+        }
+        for bad in [-1.0, .nan, .infinity, -.infinity] {
+            XCTAssertFalse(scope(at: bad).canObserveBackgroundCancellation(currentRequest: 23,
+                refreshPending: true, nowUptime: 125))
+        }
+    }
+
     func testActualArchiveRoutingNeverBlocksDurabilityForWorkerOwnership() {
         for foreground in [false, true] {
             for drain in [false, true] {

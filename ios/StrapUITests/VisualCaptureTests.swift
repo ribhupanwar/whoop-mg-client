@@ -808,11 +808,31 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(backupTitle.waitForExistence(timeout: 8))
 
         let filesOption = app.switches["Open Save to Files after the next manual backup"]
-        reveal(filesOption, in: app)
+        reveal(filesOption, in: app, fullyVisible: true)
         XCTAssertEqual(filesOption.value as? String, "0", "Files handoff must be off by default")
-        filesOption.tap()
+        XCTAssertTrue(filesOption.isEnabled, "Files opt-in must be enabled before a manual backup")
+        // Air's native AX row was 380pt wide; its recorded computed tap
+        // hit the label at x=210, not the trailing switch at x=350.
+        // Tap the visible switch once. In the English LTR fixture its centre
+        // is about 50pt from the row edge; a switch-only frame uses its centre.
+        let switchFrame = filesOption.frame
+        XCTAssertGreaterThan(switchFrame.width, 0)
+        let trailingInset = min(switchFrame.width / 2, 50)
+        filesOption.coordinate(withNormalizedOffset: CGVector(
+            dx: 1 - trailingInset / switchFrame.width, dy: 0.5)).tap()
         let optedIn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: filesOption)
-        XCTAssertEqual(XCTWaiter.wait(for: [optedIn], timeout: 5), .completed)
+        let optInResult = XCTWaiter.wait(for: [optedIn], timeout: 5)
+        if optInResult != .completed {
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "Files opt-in failure - accessibility hierarchy"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "Files opt-in failure - synthetic screenshot"
+            screenshot.lifetime = .keepAlways
+            add(screenshot)
+        }
+        XCTAssertEqual(optInResult, .completed)
 
         let filesBackup = app.buttons["Create backup & open Files"]
         reveal(filesBackup, in: app)

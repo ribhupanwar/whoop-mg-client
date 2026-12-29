@@ -29,6 +29,18 @@ struct ForegroundHistoryIntent {
         let sleepGeneration: Int
         let correctionRevision: Int
         let wakeRevision: Int
+
+        /// Diagnostic-only lifetime of a previously admitted, background-
+        /// cancelled canonical input. This is not a clean-drain eligibility
+        /// proof and never extends the original transfer receipt deadline.
+        func canObserveBackgroundCancellation(currentRequest: Int, refreshPending: Bool,
+                                              nowUptime: TimeInterval) -> Bool {
+            guard request == currentRequest, refreshPending,
+                  receipt.completedUptime.isFinite, receipt.completedUptime >= 0,
+                  nowUptime.isFinite, nowUptime >= receipt.completedUptime else { return false }
+            let deadline = receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+            return deadline.isFinite && nowUptime < deadline
+        }
     }
 
     /// The receipt fixes the deadline; repeated activations cannot extend it.
@@ -702,6 +714,117 @@ struct HistoryOffloadIncident: Codable, Equatable {
         let gaps = unverifiedSequenceGaps.map { " · Unverified sequence gaps: \($0)" } ?? ""
         let confirmed = confirmedScopedFrameCount.map { " · Confirmed archived frames: \($0)" } ?? ""
         return base + gaps + confirmed + (dataRouteEvidence.map { " · " + $0.summary } ?? "")
+    }
+}
+
+/// A finite, link-local retry pause for an explicitly off-body band which
+/// completed an accepted positive-backlog request with durably acknowledged
+/// auxiliary frames but no sensor history. This is NOT a completion or ACK proof.
+struct OffBodyBacklogRetryLease: Equatable {
+    enum Decision: Equatable { case waiting, ready, invalid }
+
+    static let failureReason = "completion arrived without sensor history after a reported backlog"
+    static let failureMessage = "History sync stopped (\(failureReason)). Saved data is safe; retry to fetch the remaining records."
+
+    let identity: ForegroundHistoryIntent.ReceiptIdentity
+    let startedUptime: TimeInterval
+    let deadlineUptime: TimeInterval
+
+    /// Scheduling-only Q15 observation within one exact correlated device
+    /// clock anchor. A different or missing anchor is never early-wake proof.
+    struct WakeTick: Equatable {
+        let anchorID: UUID
+        let tick: UInt64
+    }
+
+    struct WakeAuthority: Equatable {
+        private(set) var floor: WakeTick?
+        private(set) var observedOn: WakeTick?
+
+        init(floor: WakeTick?) { self.floor = floor }
+
+        mutating func noteVerifiedOn(measured: WakeTick, current: WakeTick?) -> Bool {
+            guard observedOn == nil, let floor, let current,
+                  floor.tick > 0, floor.anchorID == measured.anchorID,
+                  current.anchorID == measured.anchorID,
+                  measured.tick > floor.tick, measured.tick <= current.tick else { return false }
+            observedOn = measured
+            return true
+        }
+
+        // Only advance an already-qualified floor in the same anchor.
+        // Unavailable, replaced or backwards clock evidence makes this
+        // episode deadline-only. An accepted OFF always revokes early release.
+        mutating func noteExplicitOff(current: WakeTick?) -> Bool {
+            let previous = self
+            if let floor, let current, floor.anchorID == current.anchorID,
+               current.tick >= floor.tick, current.tick > 0 {
+                self.floor = current
+            } else {
+                floor = nil
+            }
+            observedOn = nil
+            return self != previous
+        }
+
+        func canRelease(current: WakeTick?) -> Bool {
+            guard let floor, let observedOn, let current,
+                  floor.anchorID == observedOn.anchorID, current.anchorID == observedOn.anchorID,
+                  observedOn.tick > floor.tick else { return false }
+            return observedOn.tick <= current.tick
+        }
+    }
+
+    private(set) var wakeAuthority: WakeAuthority
+    var verifiedOn: Bool { wakeAuthority.observedOn != nil }
+
+    static func qualifies(incident: HistoryOffloadIncident, identity: ForegroundHistoryIntent.ReceiptIdentity?,
+                          rangeConfirmed: Bool, explicitlyOffBody: Bool, otherwiseClean: Bool) -> Bool {
+        guard let identity, explicitlyOffBody, rangeConfirmed, otherwiseClean,
+              incident.belongs(to: identity.peer.uuidString),
+              incident.stage == .backlogWithoutRecords,
+              incident.requestWritten, incident.requestAccepted,
+              let pages = incident.reportedPages, pages > 0,
+              incident.historicalFrames == 0,
+              let scoped = incident.confirmedScopedFrameCount, scoped > 0,
+              incident.dataBytesAfterAcceptance > 0,
+              incident.rejectedDataCallbacks == 0,
+              (incident.unverifiedSequenceGaps ?? 0) == 0,
+              let evidence = incident.dataRouteEvidence,
+              evidence.historicalFrames == 0, evidence.nonMetadataFrames > 0,
+              evidence.droppedBytes == 0, evidence.badFrames == 0, evidence.unsupportedHeaders == 0 else { return false }
+        return true
+    }
+
+    init?(identity: ForegroundHistoryIntent.ReceiptIdentity, nowUptime: TimeInterval,
+          silentFailures: Int, wakeAuthority: WakeAuthority = .init(floor: nil)) {
+        let deadline = nowUptime + HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: silentFailures)
+        guard nowUptime.isFinite, nowUptime >= 0, deadline.isFinite, deadline > nowUptime else { return nil }
+        self.identity = identity
+        startedUptime = nowUptime
+        deadlineUptime = deadline
+        self.wakeAuthority = wakeAuthority
+    }
+
+    /// Only a qualified, causally newer explicit live ON for this link releases.
+    mutating func noteVerifiedOn(identity: ForegroundHistoryIntent.ReceiptIdentity?,
+                                 measured: WakeTick, current: WakeTick?) -> Bool {
+        guard self.identity == identity else { return false }
+        return wakeAuthority.noteVerifiedOn(measured: measured, current: current)
+    }
+
+    mutating func noteExplicitOff(identity: ForegroundHistoryIntent.ReceiptIdentity?,
+                                  current: WakeTick?) -> Bool {
+        guard self.identity == identity else { return false }
+        return wakeAuthority.noteExplicitOff(current: current)
+    }
+
+    func decision(identity: ForegroundHistoryIntent.ReceiptIdentity?, nowUptime: TimeInterval,
+                  currentClock: WakeTick?, stillIncompleteForSameReason: Bool) -> Decision {
+        guard self.identity == identity, stillIncompleteForSameReason,
+              nowUptime.isFinite, nowUptime >= startedUptime else { return .invalid }
+        if wakeAuthority.canRelease(current: currentClock) { return .ready }
+        return nowUptime < deadlineUptime ? .waiting : .ready
     }
 }
 

@@ -691,6 +691,162 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertNil(exhausted.positiveOrdinal)
     }
 
+    func testOffBodyPauseRequiresActualCorrelatedAuxiliaryEvidenceAndCurrentScope() {
+        let peer = UUID()
+        let identity = ForegroundHistoryIntent.ReceiptIdentity(peer: peer,
+            connectionGeneration: 4, historyGeneration: 12, clockRevision: 3)
+        var auxiliary = HistoryOffloadDataEvidence()
+        auxiliary.observe(type: BandPacket.metadata)
+        auxiliary.observe(type: BandPacket.consoleLog)
+        auxiliary.observe(type: BandPacket.hardwareEvent)
+        var metadataOnly = HistoryOffloadDataEvidence()
+        metadataOnly.observe(type: BandPacket.metadata)
+        var badWire = auxiliary
+        badWire.recordReassembly(dropped: 1, bad: 0, unsupported: 0)
+        var corruptWire = auxiliary
+        corruptWire.recordReassembly(dropped: 0, bad: 1, unsupported: 0)
+        var unsupportedWire = auxiliary
+        unsupportedWire.recordReassembly(dropped: 0, bad: 0, unsupported: 1)
+        var sensorWire = auxiliary
+        sensorWire.observe(type: BandPacket.historicalData)
+        func receipt(peerID: String = peer.uuidString, stage: HistoryOffloadIncident.Stage = .backlogWithoutRecords,
+                     written: Bool = true, accepted: Bool = true, pages: Int? = 5,
+                     afterAcceptance: Int = 4000, rejected: Int = 0, historical: Int = 0,
+                     traffic: HistoryOffloadDataEvidence? = auxiliary,
+                     acknowledged: Int? = 52, gaps: Int? = nil) -> HistoryOffloadIncident {
+            .init(peerID: peerID, observedAt: Date(timeIntervalSince1970: 100),
+                  firmware: nil, stage: stage, requestWritten: written, requestAccepted: accepted,
+                  reportedPages: pages, dataBytesDuringPass: 4000, dataBytesAfterAcceptance: afterAcceptance,
+                  rejectedDataCallbacks: rejected, historicalFrames: historical, dataRouteEvidence: traffic,
+                  unverifiedSequenceGaps: gaps, confirmedScopedFrameCount: acknowledged)
+        }
+        func qualifies(_ incident: HistoryOffloadIncident, current: ForegroundHistoryIntent.ReceiptIdentity? = identity,
+                       range: Bool = true, off: Bool = true, clean: Bool = true) -> Bool {
+            OffBodyBacklogRetryLease.qualifies(incident: incident, identity: current,
+                rangeConfirmed: range, explicitlyOffBody: off, otherwiseClean: clean)
+        }
+        XCTAssertTrue(qualifies(receipt()))
+        for invalid in [receipt(peerID: UUID().uuidString), receipt(stage: .persistence),
+                        receipt(written: false), receipt(accepted: false), receipt(pages: nil),
+                        receipt(pages: 0), receipt(pages: -1), receipt(afterAcceptance: 0),
+                        receipt(rejected: 1), receipt(historical: 1), receipt(traffic: nil),
+                        receipt(traffic: metadataOnly), receipt(traffic: badWire),
+                        receipt(traffic: corruptWire), receipt(traffic: unsupportedWire),
+                        receipt(traffic: sensorWire), receipt(acknowledged: nil),
+                        receipt(acknowledged: 0), receipt(gaps: 1)] {
+            XCTAssertFalse(qualifies(invalid), "An ambiguous or unsafe offload must use the original recovery path")
+        }
+        XCTAssertFalse(qualifies(receipt(), current: nil))
+        XCTAssertFalse(qualifies(receipt(), range: false))
+        XCTAssertFalse(qualifies(receipt(), off: false))
+        XCTAssertFalse(qualifies(receipt(), clean: false))
+    }
+
+    func testOffBodyRetryLeaseHasFixedDeadlineAndOnlyExactVerifiedWearCanReleaseEarly() throws {
+        let peer = UUID()
+        let identity = ForegroundHistoryIntent.ReceiptIdentity(peer: peer,
+            connectionGeneration: 4, historyGeneration: 12, clockRevision: 3)
+        let anchorID = UUID()
+        func tick(_ value: UInt64) -> OffBodyBacklogRetryLease.WakeTick {
+            .init(anchorID: anchorID, tick: value)
+        }
+        var lease = try XCTUnwrap(OffBodyBacklogRetryLease(identity: identity,
+            nowUptime: 1000, silentFailures: 3, wakeAuthority: .init(floor: tick(100))))
+        XCTAssertEqual(lease.deadlineUptime, 1000 + HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: 3))
+        func decision(_ now: TimeInterval, _ current: ForegroundHistoryIntent.ReceiptIdentity? = identity,
+                      incomplete: Bool = true) -> OffBodyBacklogRetryLease.Decision {
+            lease.decision(identity: current, nowUptime: now, currentClock: tick(200),
+                           stillIncompleteForSameReason: incomplete)
+        }
+        for _ in 0..<100 {
+            XCTAssertEqual(decision(1005), .waiting)
+            XCTAssertEqual(decision(lease.deadlineUptime - 0.001), .waiting)
+        }
+        XCTAssertEqual(decision(lease.deadlineUptime), .ready)
+        XCTAssertEqual(decision(lease.deadlineUptime + 1), .ready)
+        XCTAssertEqual(decision(999), .invalid)
+        XCTAssertEqual(decision(.infinity), .invalid)
+        XCTAssertEqual(decision(1005, nil), .invalid)
+        XCTAssertEqual(decision(1005), .waiting,
+                       "Presentation changes that do not qualify as a verified ON cannot mint a release")
+        XCTAssertEqual(decision(1005, incomplete: false), .invalid)
+        for stale in [
+            ForegroundHistoryIntent.ReceiptIdentity(peer: UUID(), connectionGeneration: 4, historyGeneration: 12, clockRevision: 3),
+            .init(peer: peer, connectionGeneration: 5, historyGeneration: 12, clockRevision: 3),
+            .init(peer: peer, connectionGeneration: 4, historyGeneration: 13, clockRevision: 3),
+            .init(peer: peer, connectionGeneration: 4, historyGeneration: 12, clockRevision: 4)
+        ] {
+            XCTAssertEqual(decision(1005, stale), .invalid)
+            XCTAssertFalse(lease.noteVerifiedOn(identity: stale, measured: tick(110), current: tick(200)))
+        }
+        XCTAssertFalse(lease.noteVerifiedOn(identity: nil, measured: tick(110), current: tick(200)))
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(99), current: tick(200)))
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(100), current: tick(200)))
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(201), current: tick(200)))
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(110), current: nil))
+        XCTAssertTrue(lease.noteVerifiedOn(identity: identity, measured: tick(110), current: tick(200)))
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(111), current: tick(200)),
+                       "Repeated ON is not a new retry")
+        XCTAssertEqual(decision(1005), .ready)
+        let deadline = lease.deadlineUptime
+        XCTAssertEqual(lease.decision(identity: identity, nowUptime: 1005,
+            currentClock: nil, stillIncompleteForSameReason: true), .waiting)
+        XCTAssertEqual(lease.decision(identity: identity, nowUptime: 1005,
+            currentClock: .init(anchorID: UUID(), tick: 200), stillIncompleteForSameReason: true), .waiting)
+        XCTAssertFalse(lease.noteExplicitOff(identity: nil, current: tick(120)))
+        XCTAssertTrue(lease.noteExplicitOff(identity: identity, current: tick(120)))
+        XCTAssertFalse(lease.noteExplicitOff(identity: identity, current: tick(120)),
+                       "Repeated OFF at the same observed floor is not a new wait")
+        XCTAssertEqual(lease.deadlineUptime, deadline, "Explicit OFF revokes release, never the fixed deadline")
+        XCTAssertEqual(decision(1005), .waiting)
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(110), current: tick(200)))
+        XCTAssertFalse(lease.noteVerifiedOn(identity: identity, measured: tick(120), current: tick(200)))
+        XCTAssertEqual(decision(deadline), .ready)
+        XCTAssertTrue(lease.noteVerifiedOn(identity: identity, measured: tick(121), current: tick(200)),
+                      "A causally newer verified ON may release the same fixed wait again")
+        XCTAssertNil(OffBodyBacklogRetryLease(identity: identity, nowUptime: .nan, silentFailures: 3))
+        XCTAssertNil(OffBodyBacklogRetryLease(identity: identity, nowUptime: -1, silentFailures: 3))
+    }
+
+    func testOffBodyRetryClockFloorUsesExactAnchorAndNeverInventsMissingEvidence() throws {
+        let peer = UUID()
+        let scope = ExplicitOffEventFence.Scope(peer: peer, generation: 7, clockRevision: 4)
+        var fence = ExplicitOffEventFence()
+        XCTAssertNil(fence.retryWakeClockObservation(scope: scope, uptime: 1000))
+        fence.noteClock(scope: scope, unix: 1_800_000_090, uptime: 990, plausible: true)
+        let first = try XCTUnwrap(fence.retryWakeClockObservation(scope: scope, uptime: 998))
+        let now = try XCTUnwrap(fence.retryWakeClockObservation(scope: scope, uptime: 1000))
+        XCTAssertEqual(first.anchorID, now.anchorID)
+        XCTAssertEqual(first.tick, UInt64(1_800_000_098) * 32768)
+        XCTAssertEqual(now.tick, UInt64(1_800_000_100) * 32768)
+        XCTAssertNil(fence.retryWakeClockObservation(scope: scope, uptime: .nan))
+        XCTAssertNil(fence.retryWakeClockObservation(scope: scope, uptime: 989))
+        XCTAssertNil(fence.retryWakeClockObservation(scope: nil, uptime: 1000))
+        XCTAssertNil(fence.retryWakeClockObservation(scope: .init(peer: peer, generation: 8, clockRevision: 4), uptime: 1000))
+        typealias WakeTick = OffBodyBacklogRetryLease.WakeTick
+        let originalFloor = WakeTick(anchorID: first.anchorID, tick: first.tick)
+        let current = WakeTick(anchorID: now.anchorID, tick: now.tick)
+        let validOn = WakeTick(anchorID: now.anchorID, tick: UInt64(1_800_000_099) * 32768)
+        var authority = OffBodyBacklogRetryLease.WakeAuthority(floor: originalFloor)
+        XCTAssertFalse(authority.noteVerifiedOn(measured: originalFloor, current: current))
+        XCTAssertTrue(authority.noteVerifiedOn(measured: validOn, current: current))
+        XCTAssertTrue(authority.canRelease(current: current))
+        fence.noteClock(scope: scope, unix: 1_800_000_100, uptime: 1000, plausible: true)
+        let reanchored = try XCTUnwrap(fence.retryWakeClockObservation(scope: scope, uptime: 1001))
+        XCTAssertNotEqual(reanchored.anchorID, first.anchorID)
+        let newCurrent = WakeTick(anchorID: reanchored.anchorID, tick: reanchored.tick)
+        XCTAssertFalse(authority.canRelease(current: newCurrent))
+        XCTAssertTrue(authority.noteExplicitOff(current: newCurrent))
+        XCTAssertNil(authority.floor)
+        XCTAssertFalse(authority.noteVerifiedOn(measured: newCurrent, current: newCurrent))
+        var noFloor = OffBodyBacklogRetryLease.WakeAuthority(floor: nil)
+        XCTAssertFalse(noFloor.noteVerifiedOn(measured: validOn, current: current))
+        XCTAssertFalse(noFloor.noteExplicitOff(current: current), "Missing initial evidence stays deadline-only")
+        XCTAssertNil(noFloor.floor)
+        fence.invalidateClock(uptime: 1002)
+        XCTAssertNil(fence.retryWakeClockObservation(scope: scope, uptime: 1003))
+    }
+
     func testCurrentZeroRangeWarningDoesNotAttributeOldPositiveIncidentToNewTransfer() {
         let incident = HistoryOffloadIncident(peerID: "synthetic", observedAt: Date(timeIntervalSince1970: 100),
             firmware: nil, stage: .backlogWithoutRecords, requestWritten: true, requestAccepted: true,

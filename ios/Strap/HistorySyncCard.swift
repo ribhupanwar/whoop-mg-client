@@ -89,7 +89,8 @@ struct HistorySyncCard: View {
 
     private var title: String {
         switch stage {
-        case .failed: return "History sync needs attention"
+        case .failed: return band.awaitingOffBodyBacklogRetry
+            ? "Waiting to retry band history" : "History sync needs attention"
         case .preparing: return "Preparing band sync"
         case .receiving: return "Syncing band history"
         case .validating: return "Validating band history"
@@ -102,6 +103,9 @@ struct HistorySyncCard: View {
 
     private var detail: String {
         if failed {
+            if band.awaitingOffBodyBacklogRetry {
+                return "The band reported stored pages but sent no sensor history during an off-wrist transfer. Saved records are retained. STRAP will retry after a short pause or confirmed wear, when the normal sync checks allow it."
+            }
             return band.historySyncError ?? "History is incomplete. The previous failure was retained locally."
         }
         if stage == .receiving || stage == .validating {
