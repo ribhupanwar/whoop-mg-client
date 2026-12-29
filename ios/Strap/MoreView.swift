@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 /// One metadata source for the production menu labels, icons and UI test identifiers.
 enum MoreMenuItem: String, CaseIterable {
@@ -275,8 +276,12 @@ private struct BackupRestoreSettingsView: View {
     @AppStorage(DailyLocalBackup.enabledKey) private var enabled = false
     @AppStorage(DailyLocalBackup.intervalKey) private var cadence = 86_400
     @AppStorage(DailyLocalBackup.retentionKey) private var retention = 30
-    @State private var selectedFolder: URL?
-    @State private var choosingFolder = false
+    @AppStorage(DailyLocalBackup.repositoryLimitKey) private var repositoryLimit = 0
+    @AppStorage(DailyLocalBackup.repositoryBudgetPauseKey) private var repositoryBudgetPause = ""
+    @State private var openFilesAfterBackup = false
+    @State private var lastHandoff: ExternalBackupTransport.Receipt?
+    @State private var filesGate = ExternalBackupTransport.Gate()
+    @State private var presentedFilesRequest: ExternalBackupTransport.Request?
     @State private var busy = false
     @State private var exported: URL?
     @State private var message: String?
@@ -285,7 +290,12 @@ private struct BackupRestoreSettingsView: View {
     @State private var confirmDiscardPortable = false
     @State private var expectedDiscardPortable: PortableChunkedBackup.PendingStatus?
     private enum BackupMode: Equatable, Sendable { case legacy, portableFresh, portableResume }
-    private let bookmarkKey = "strap.backup.destinationBookmark"
+    private struct PendingFilesConsent {
+        let mode: BackupMode
+        let expectedPortable: PortableChunkedBackup.PendingStatus?
+    }
+    @State private var pendingFilesConsent: PendingFilesConsent?
+    @State private var confirmingFilesConsent = false
 
     var body: some View {
         Form {
@@ -299,28 +309,43 @@ private struct BackupRestoreSettingsView: View {
                     Text("Weekly").tag(604_800)
                     Text("Manual only").tag(0)
                 }
+                Picker("Automatic backup store limit", selection: $repositoryLimit) {
+                    ForEach(DailyLocalBackup.repositoryLimitChoices, id: \.self) { gib in
+                        Text(gib == 0 ? "No limit" : "\(gib) GiB").tag(gib)
+                    }
+                }
+                Text("Limits logical stored bytes in the private automatic chunk repository only, not total app storage. With a limit selected, existing copies are preserved and new local backups pause when a generation cannot safely fit; no automatic pruning. Changes govern future generations; a backup already writing may finish. Preparing a snapshot can still need additional free space. Manual external backup and restore are unaffected.")
+                    .font(.footnote)
                 Picker("Keep Backups For", selection: $retention) {
                     Text("7 days").tag(7)
                     Text("30 days").tag(30)
                     Text("Until I delete them").tag(0)
                 }
-                Text("Scheduled backups preserve committed records and retained evidence inside STRAP when the app is active. They do not verify the live capture fence. Use Create & export backup after sync finishes for that verification. iOS does not guarantee exact background timing. The newest archive is protected.")
+                .disabled(repositoryLimit != 0)
+                Text("Scheduled backups preserve committed records and retained evidence inside STRAP when the app is active. They do not verify the live capture fence. Create a manual backup after sync finishes for that verification. iOS does not guarantee exact background timing. The newest archive is protected.")
                     .font(.footnote)
             }
-            Section("Files / iCloud Drive") {
-                Button("Choose export folder") { choosingFolder = true }
-                Text(selectedFolder?.lastPathComponent ?? "No external folder selected")
+            Section("Optional Files / cloud handoff") {
+                Toggle("Open Save to Files after the next manual backup", isOn: $openFilesAfterBackup)
+                    .disabled(busy)
+                Text("Off by default. Choose the destination each time in the system Files picker; previously saved export folders are not reused automatically. Select Google Drive, Dropbox or iCloud Drive if available. ZIPs contain private health data and are not app-encrypted. STRAP does not verify destination bytes or cloud upload.")
                     .font(.footnote)
-                Text("Choosing a folder does not move or delete STRAP's existing automatic backups.")
+                if let lastHandoff {
+                    LabeledContent("Last Files handoff", value: lastHandoff.handedOffAt.formatted())
+                    LabeledContent("Saved snapshot", value: lastHandoff.snapshotCreatedAt.formatted())
+                    Text("Historical system handoff only. Check that the ZIP is available in your chosen provider. Use the existing Restore preview to validate it before relying on it.")
+                        .font(.footnote)
+                }
+                Text("Local automatic backups remain unchanged. An exported ZIP is a temporary local file that iOS may reclaim; save it to a trusted destination. Files providers may also cache copies on this iPhone. There is no automatic or background cloud backup.")
                     .font(.footnote)
             }
             Section("Backup now") {
-                Button(busy ? "Creating backup…" : "Create & export backup") {
-                    Task { await createBackup() }
+                Button(busy ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
+                    requestBackup()
                 }
                 .disabled(busy)
                 if let exported {
-                    ShareLink("Share backup ZIP", item: exported)
+                    ShareLink("Share backup ZIP", item: exported).disabled(busy)
                 }
             }
             Section("Large history backup") {
@@ -328,14 +353,14 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
                 switch portableStatus {
                 case .none:
-                    Button("Create large backup ZIP") { Task { await createBackup(mode: .portableFresh) } }
+                    Button(openFilesAfterBackup ? "Create large backup & open Files" : "Create large backup ZIP") { requestBackup(mode: .portableFresh) }
                         .disabled(busy)
                 case .ready(let date, let jobID):
                     Text("Saved backup snapshot: " + date.formatted() + ". Resume reuses verified chunks from this date; it does not include later changes.")
                         .font(.footnote)
-                    Button("Resume / export saved backup ZIP") {
+                    Button(openFilesAfterBackup ? "Resume saved backup & open Files" : "Resume / export saved backup ZIP") {
                         let expected = PortableChunkedBackup.PendingStatus.ready(date, jobID)
-                        Task { await createBackup(mode: .portableResume, expectedPortable: expected) }
+                        requestBackup(mode: .portableResume, expectedPortable: expected)
                     }
                         .disabled(busy)
                 case .incomplete:
@@ -352,7 +377,7 @@ private struct BackupRestoreSettingsView: View {
                 if let portableProgress, busy {
                     Button("Pause large backup (after current step)") { portableProgress.cancel() }
                 }
-                Text("After a verified external copy, the temporary preparation is removed. If using Share, confirm the ZIP is saved before discarding the preparation. An interrupted ZIP may need to be rebuilt from the same saved snapshot.")
+                Text("Confirm that the ZIP is saved in your chosen provider before explicitly discarding temporary preparation. STRAP never removes it after the Files handoff. An interrupted ZIP may need to be rebuilt from the same saved snapshot.")
                     .font(.footnote)
             }
             Section("Restore") {
@@ -361,10 +386,22 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
             }
             Section("Status") {
-                if let date = UserDefaults.standard.object(forKey: DailyLocalBackup.lastSuccessKey) as? Date {
-                    LabeledContent("Last automatic backup", value: date.formatted())
+                if let receipt = DailyLocalBackup.recordedReceipt() {
+                    LabeledContent("Last verified automatic snapshot", value: receipt.capturedAt.formatted())
+                    Text("Verified at " + receipt.verifiedAt.formatted() + ". Current restore availability is checked separately.")
+                        .font(.footnote)
+                } else if let date = UserDefaults.standard.object(forKey: DailyLocalBackup.lastSuccessKey) as? Date {
+                    LabeledContent("Previous recorded backup (unverified)", value: date.formatted())
                 } else {
-                    Text("No automatic backup recorded yet")
+                    Text("No verified automatic backup recorded yet")
+                }
+                if let raw = UserDefaults.standard.string(forKey: DailyLocalBackup.verificationStateKey),
+                   let status = DailyLocalBackup.VerificationState(rawValue: raw) {
+                    Text(status.explanation).font(.footnote)
+                }
+                if !repositoryBudgetPause.isEmpty {
+                    Text("Last scheduled attempt: " + repositoryBudgetPause).font(.footnote)
+                        .foregroundStyle(.orange)
                 }
                 if let error = UserDefaults.standard.string(forKey: DailyLocalBackup.lastErrorKey) {
                     Text(error).foregroundStyle(.red)
@@ -373,21 +410,26 @@ private struct BackupRestoreSettingsView: View {
             }
         }
         .navigationTitle("Backup & Restore")
-        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
-            switch result {
-            case .success(let url):
-                do {
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-                    UserDefaults.standard.set(bookmark, forKey: bookmarkKey)
-                    selectedFolder = url
-                    message = "Export folder selected. Existing backups remain inside STRAP."
-                } catch { message = error.localizedDescription }
-            case .failure(let error): message = error.localizedDescription
+        .onAppear { lastHandoff = ExternalBackupTransport.lastReceipt(); refreshPortableStatus() }
+        .confirmationDialog("Export a private backup using Files?", isPresented: $confirmingFilesConsent, titleVisibility: .visible) {
+            Button("Create backup & open Files") {
+                guard let consent = pendingFilesConsent else { return }
+                pendingFilesConsent = nil
+                Task { await createBackup(mode: consent.mode, expectedPortable: consent.expectedPortable,
+                                          useFilesExport: true) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingFilesConsent = nil
+                openFilesAfterBackup = false
+            }
+        } message: {
+            Text("You choose the destination in the system picker. The provider may upload this unencrypted health-data ZIP. STRAP will retain your local backup and cannot confirm remote upload.")
+        }
+        .sheet(item: $presentedFilesRequest) { request in
+            BackupFilesExportPicker(request: request) { completion in
+                finishFilesHandoff(completion)
             }
         }
-        .onAppear { restoreFolder(); refreshPortableStatus() }
         .confirmationDialog("Discard only the temporary large backup preparation?", isPresented: $confirmDiscardPortable, titleVisibility: .visible) {
             Button("Discard preparation", role: .destructive) {
                 guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
@@ -414,25 +456,57 @@ private struct BackupRestoreSettingsView: View {
         portableStatus = PortableChunkedBackup.pendingStatus(support: support)
     }
 
-    private func restoreFolder() {
-        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return }
-        var stale = false
-        if let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale), !stale {
-            selectedFolder = url
+    @MainActor private func requestBackup(mode: BackupMode = .legacy,
+                                          expectedPortable: PortableChunkedBackup.PendingStatus? = nil) {
+        guard !busy else { return }
+        if openFilesAfterBackup {
+            pendingFilesConsent = PendingFilesConsent(mode: mode, expectedPortable: expectedPortable)
+            confirmingFilesConsent = true
         } else {
-            selectedFolder = nil
-            message = "Folder permission expired. Please choose the folder again."
+            Task { await createBackup(mode: mode, expectedPortable: expectedPortable) }
+        }
+    }
+
+    @MainActor private func finishFilesHandoff(_ completion: ExternalBackupTransport.Completion) {
+        guard let request = filesGate.take(completion.requestID) else { return }
+        if presentedFilesRequest?.id == completion.requestID { presentedFilesRequest = nil }
+        if completion.outcome == .cancelled {
+            message = "Files export cancelled. STRAP did not remove your local backup or saved preparation; temporary ZIPs may be reclaimed by iOS."
+            busy = false
+            return
+        }
+        Task {
+            defer { busy = false }
+            do {
+                guard let receipt = try await Task.detached(priority: .userInitiated, operation: {
+                    try ExternalBackupTransport.receipt(for: request, outcome: completion.outcome,
+                        callbackAt: completion.callbackAt)
+                }).value else { return }
+                if try ExternalBackupTransport.record(receipt) {
+                    lastHandoff = ExternalBackupTransport.lastReceipt()
+                }
+                message = "System Files handoff completed; destination bytes and cloud upload are not verified. Check the saved ZIP in your selected provider before relying on it."
+            } catch {
+                message = "Files handoff could not be tied to the verified local ZIP. Check the provider copy; no handoff receipt was recorded. " + error.localizedDescription
+            }
         }
     }
 
     @MainActor private func createBackup(mode: BackupMode = .legacy,
-                                        expectedPortable: PortableChunkedBackup.PendingStatus? = nil) async {
+                                        expectedPortable: PortableChunkedBackup.PendingStatus? = nil,
+                                        useFilesExport: Bool = false) async {
+        guard !busy else { return }
         busy = true
         exported = nil
         message = nil
-        let progress = mode == .legacy ? nil : Progress(totalUnitCount: 0)
+        let progress = mode == .legacy && !useFilesExport ? nil : Progress(totalUnitCount: 0)
         portableProgress = progress
-        defer { busy = false; portableProgress = nil; refreshPortableStatus() }
+        defer {
+            if filesGate.active == nil { busy = false }
+            portableProgress = nil
+            openFilesAfterBackup = false
+            refreshPortableStatus()
+        }
         do {
             // Fresh backups use the same strict asynchronous writer fence as
             // Data Management. Resume explicitly exports the older saved snapshot.
@@ -442,7 +516,7 @@ private struct BackupRestoreSettingsView: View {
                   let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
                 throw CocoaError(.fileNoSuchFile)
             }
-            let (archive, portableReceipt) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, PortableChunkedBackup.PreparedExport?) in
+            let (archive, identity, snapshotDate) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, ExternalBackupTransport.Identity?, Date) in
                 switch mode {
                 case .portableFresh:
                     guard let backupProof else { throw CocoaError(.fileReadUnknown) }
@@ -453,86 +527,48 @@ private struct BackupRestoreSettingsView: View {
                                 if portableProgress === progress { message = advisory }
                             }
                         })
-                    return (result.url, result)
+                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt)
                 case .portableResume:
                     guard let expectedPortable else {
                         throw PersistenceDiagnostics.Failure(message: "Select the saved backup snapshot before resuming.")
                     }
                     let result = try PortableChunkedBackup.resume(support: support,
                         expected: expectedPortable, cancellation: progress)
-                    return (result.url, result)
+                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt)
                 case .legacy:
                     let archive = try PersistenceDiagnostics.write(
                         support: support, documents: documents,
                         preferenceSource: { .defaults() }, fullBackup: true,
-                        backupCaptureVerification: backupProof)
+                        cancellation: progress, backupCaptureVerification: backupProof)
+                    let before = useFilesExport ? try ExternalBackupTransport.identity(of: archive, cancellation: progress) : nil
                     let inspected = try StrapBackup.inspect(archive)
-                    StrapBackup.discard(inspected)
-                    return (archive, nil)
+                    defer { StrapBackup.discard(inspected) }
+                    if let before, try ExternalBackupTransport.identity(of: archive, cancellation: progress) != before {
+                        throw ExternalBackupTransport.Failure(message: "Local ZIP changed during validation.")
+                    }
+                    return (archive, before, inspected.manifest.createdAt)
                 }
             }.value
             exported = archive
-            if let folder = selectedFolder {
-                // External copy + verification can be several gigabytes.
-                // Never run this I/O on the UI actor. A failed copy leaves the
-                // prepared portable snapshot available for an explicit retry.
-                let copied = try await Task.detached(priority: .userInitiated) {
-                    let access = folder.startAccessingSecurityScopedResource()
-                    defer { if access { folder.stopAccessingSecurityScopedResource() } }
-                    guard access else { return false }
-                    let prefix = mode == .legacy ? "STRAP-backup-" : "STRAP-large-backup-"
-                    let target = folder.appendingPathComponent(prefix + UUID().uuidString + ".zip")
-                    let partial = target.appendingPathExtension("partial")
-                    var copiedPartial = false
-                    do {
-                        if progress?.isCancelled == true { throw CancellationError() }
-                        try FileManager.default.copyItem(at: archive, to: partial)
-                        copiedPartial = true
-                        if progress?.isCancelled == true { throw CancellationError() }
-                        let inspectedCopy = try StrapBackup.inspect(partial)
-                        StrapBackup.discard(inspectedCopy)
-                        let originalRecord = try PersistenceDiagnostics.fileRecord(archive, relativePath: "archive", cancellation: progress)
-                        let copiedRecord = try PersistenceDiagnostics.fileRecord(partial, relativePath: "archive", cancellation: progress)
-                        guard originalRecord.bytes == copiedRecord.bytes, originalRecord.sha256 == copiedRecord.sha256,
-                              portableReceipt?.matchesArchive(copiedRecord) ?? true else {
-                            throw PersistenceDiagnostics.Failure(message: "External backup copy does not match the verified local ZIP.")
-                        }
-                        if progress?.isCancelled == true { throw CancellationError() }
-                        // Only a read-back-verified copy is published at the
-                        // final path; never overwrite a prior backup. Check
-                        // actual final provider bytes as well before reporting.
-                        try FileManager.default.moveItem(at: partial, to: target)
-                        let finalRecord = try PersistenceDiagnostics.fileRecord(target, relativePath: "archive", cancellation: progress)
-                        guard finalRecord.bytes == copiedRecord.bytes, finalRecord.sha256 == copiedRecord.sha256 else {
-                            throw PersistenceDiagnostics.Failure(message: "External provider changed the backup during publication. Do not restore that copy.")
-                        }
-                        if let portableReceipt {
-                            // Only this exact private preparation; a delayed
-                            // result cannot discard a newer job.
-                            _ = try? PortableChunkedBackup.discardPending(support: support, matching: portableReceipt)
-                        }
-                        return true
-                    } catch {
-                        // If copyItem itself failed, ownership of an output
-                        // path is not proven. Leave any incomplete .partial
-                        // unadvertised rather than delete a preexisting file.
-                        if copiedPartial { try? FileManager.default.removeItem(at: partial) }
-                        throw error
-                    }
+            if progress?.isCancelled == true { throw CancellationError() }
+            if useFilesExport {
+                guard let identity else { throw ExternalBackupTransport.Failure(message: "Missing verified backup identity.") }
+                let request = try await Task.detached(priority: .userInitiated) {
+                    try ExternalBackupTransport.prepare(archive, expected: identity,
+                        snapshotCreatedAt: snapshotDate, cancellation: progress)
                 }.value
-                if copied {
-                    message = "Verified backup exported to " + folder.lastPathComponent
-                } else {
-                    message = "Backup created. Folder access unavailable; use Share backup ZIP."
-                }
+                if progress?.isCancelled == true { throw CancellationError() }
+                guard filesGate.begin(request) else { throw ExternalBackupTransport.Failure(message: "A Files export is already open.") }
+                message = "Choose a destination in Files. Local ZIP retained."
+                presentedFilesRequest = request
             } else {
-                message = "Verified backup created. Use Share backup ZIP to save it to Files."
+                message = "Verified backup created. Use Share backup ZIP, or choose Files for the next backup."
             }
         } catch {
             if progress?.isCancelled == true {
-                message = "Large backup paused. Resume the saved snapshot if available."
+                message = "Backup paused. Resume the saved snapshot if available."
             } else if exported != nil {
-                message = "Local backup verified; external copy not verified. Use Share or retry. " + error.localizedDescription
+                message = "Local backup retained; no Files handoff was verified. Use Share or retry. " + error.localizedDescription
             } else {
                 message = "Backup failed: " + error.localizedDescription
             }
@@ -540,6 +576,54 @@ private struct BackupRestoreSettingsView: View {
     }
 }
 
+
+/// System-owned export destination chooser. Copy, never move, the private ZIP.
+private struct BackupFilesExportPicker: UIViewControllerRepresentable {
+    let request: ExternalBackupTransport.Request
+    let completion: (ExternalBackupTransport.Completion) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(requestID: request.id, completion: completion)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [request.localZIP], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: UIDocumentPickerViewController, coordinator: Coordinator) {
+        // Interactive dismissal without a delegate callback is cancellation
+        // for THIS picker, never whichever request happens to be active later.
+        DispatchQueue.main.async { coordinator.dismissed() }
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let completion: (ExternalBackupTransport.Completion) -> Void
+        private var lifecycle: ExternalBackupTransport.PickerLifecycle
+        init(requestID: UUID, completion: @escaping (ExternalBackupTransport.Completion) -> Void) {
+            self.lifecycle = ExternalBackupTransport.PickerLifecycle(requestID: requestID)
+            self.completion = completion
+        }
+
+        func dismissed() { finish(.cancelled) }
+
+        private func finish(_ outcome: ExternalBackupTransport.Outcome) {
+            guard let result = lifecycle.finish(outcome) else { return }
+            completion(result)
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            // The selected URLs are not proof of upload or permission to
+            // inspect the provider copy. Do not store or dereference them.
+            finish(urls.count == 1 ? .handedOff : .cancelled)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(.cancelled) }
+    }
+}
 
 /// Discoverability for already shipped WidgetKit / ActivityKit features.
 /// No unsupported widget or refresh behavior is promised.

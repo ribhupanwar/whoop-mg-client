@@ -609,6 +609,20 @@ enum HistoricalCaptureRecovery {
         var unmatchedNonV18Epochs: [UInt32] = []
         var eofReached = false
 
+        // Ordinary replay deliberately resynchronizes damaged wire data.
+        // Independent source attribution may only use proven frame extents:
+        // a discarded corrupt prefix could itself contain the later decoded
+        // bytes. Whole CRC-verified quarantined atoms are known boundaries.
+        func wireBoundariesAreProven() -> Bool {
+            reassemblers.values.allSatisfy { worker in
+                let diagnostics = worker.diagnostics
+                return worker.droppedBytes == diagnostics.quarantinedFormat2Bytes
+                    + diagnostics.nonInboundEvidenceBytes
+                    && worker.badFrames == diagnostics.quarantinedFormat2Frames
+                    + diagnostics.nonInboundEvidenceFrames
+            }
+        }
+
         func inspect(_ frames: [[UInt8]]) throws -> Bool {
             for bytes in frames {
                 guard bytes.count > 1 else { continue }
@@ -665,7 +679,7 @@ enum HistoricalCaptureRecovery {
                 if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
                 if !compact && pending.count > 1024 * 1024 { rejected = true }
             }
-            if damaged || rejected { return nil }
+            if damaged || rejected || !wireBoundariesAreProven() { return nil }
             if eofReached { break }
         }
 
@@ -680,7 +694,10 @@ enum HistoricalCaptureRecovery {
             if !(try inspect(trailing)) { return nil }
         }
 
-        guard reassemblers.values.allSatisfy({ $0.pending == 0 }) else { return nil }
+        // Legacy JSONL may end with a complete non-newline-terminated chunk.
+        // Its wire losses must also disqualify source attribution.
+        guard wireBoundariesAreProven(),
+              reassemblers.values.allSatisfy({ $0.pending == 0 }) else { return nil }
         guard matchedSources.count == 1,
               matchedKeys.count >= 3,
               matchedEpochs.count >= 2,

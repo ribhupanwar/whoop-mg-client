@@ -364,6 +364,103 @@ final class HistoricalCaptureRecoveryTests: XCTestCase {
         return data
     }
 
+    func testPayloadAnchorRejectsUnprovenWireExtentsWithoutChangingOrdinaryReplay() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceA = "SYNTHETIC-WIRE-A"
+        let sourceB = "SYNTHETIC-WIRE-B"
+        let known = (0..<4).map {
+            makeV26WireFrame(unix: UInt32(1_797_000_100 + $0), sequence: UInt32(10 + $0), value: 11)
+        }
+        let foreign = makeV26WireFrame(unix: 1_797_000_104, sequence: 14, value: 22)
+        let rawUnix: UInt32 = 1_797_000_500
+        var raw = [UInt8](repeating: 0, count: 112)
+        raw[0] = 0x2f; raw[1] = 18; raw[14] = 67; raw[15] = 1
+        raw[16] = UInt8(900 & 255); raw[17] = UInt8(900 >> 8)
+        for i in 0..<4 { raw[7 + i] = UInt8(truncatingIfNeeded: rawUnix >> (8 * i)) }
+        func wire(_ inner: [UInt8], format: UInt8 = 1) -> [UInt8] {
+            var bytes = Gen5Frame.build(inner)
+            bytes[1] = format; bytes[4] = 1; bytes[5] = 0
+            let crc = BandChecksums.crc16Modbus(bytes[0..<6])
+            bytes[6] = UInt8(truncatingIfNeeded: crc); bytes[7] = UInt8(crc >> 8)
+            return bytes
+        }
+        let anchorWires = known.map { wire($0) }
+        let rawWire = wire(raw)
+        let paddedControl = wire([0x30, 0, 1]) // normal word-padding is valid.
+        let knownOpaque = wire([0x40, 1, 0, 0] + wire(foreign), format: 2)
+        var corruptPayload = wire(foreign); corruptPayload[13] ^= 0x55
+        var corruptHeader = wire(foreign); corruptHeader[6] ^= 1
+        var corruptOpaque = knownOpaque; corruptOpaque[corruptOpaque.count - 1] ^= 1
+
+        for compact in [true, false] {
+            let cases: [(label: String, chunks: [[UInt8]], expectedSource: String?, finalNoNewline: Bool)] = [
+                ("fragmented-with-padding", anchorWires + [paddedControl, rawWire], sourceA, true),
+                ("known-opaque-boundary", Array(anchorWires.prefix(2)) + [knownOpaque]
+                    + Array(anchorWires.dropFirst(2)) + [rawWire], sourceA, false),
+                ("bad-payload-between", Array(anchorWires.prefix(2)) + [corruptPayload]
+                    + Array(anchorWires.dropFirst(2)) + [rawWire], nil, false),
+                ("bad-header-between", Array(anchorWires.prefix(2)) + [corruptHeader]
+                    + Array(anchorWires.dropFirst(2)) + [rawWire], nil, false),
+                ("bad-format2-between", Array(anchorWires.prefix(2)) + [corruptOpaque]
+                    + Array(anchorWires.dropFirst(2)) + [rawWire], nil, false),
+                ("garbage-between", Array(anchorWires.prefix(2)) + [[0x01, 0x02, 0x03, 0x04]]
+                    + Array(anchorWires.dropFirst(2)) + [rawWire], nil, false),
+                // One final complete JSON chunk exercises the trailing decode
+                // branch, rather than the earlier newline-terminated scan.
+                ("damaged-late-complete-chunk", anchorWires + [corruptPayload + rawWire], nil, true)
+            ]
+            for item in cases {
+                let fixture = root.appendingPathComponent("\(compact)-\(item.label)", isDirectory: true)
+                let captures = fixture.appendingPathComponent("captures", isDirectory: true)
+                try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+                let database = try HistoryDatabase(url: fixture.appendingPathComponent("history.sqlite"))
+                _ = try database.commitRevisionEvidenceBatched(source: sourceA, frames: known)
+                _ = try database.commitRevisionEvidenceBatched(source: sourceB, frames: [foreign])
+                let url = captures.appendingPathComponent(compact ? "untagged.strapcap" : "untagged.jsonl")
+                var content = compact ? CaptureRecord.fileHeader : Data()
+                var fragments: [[UInt8]] = []
+                for (index, frame) in item.chunks.enumerated() {
+                    if index == item.chunks.count - 1 && item.finalNoNewline {
+                        fragments.append(frame)
+                    } else {
+                        let split = max(1, frame.count / 2)
+                        fragments.append(Array(frame.prefix(split)))
+                        fragments.append(Array(frame.dropFirst(split)))
+                    }
+                }
+                for (index, fragment) in fragments.enumerated() {
+                    if compact {
+                        try CaptureRecord.append(.chunk, channel: "history",
+                            seconds: Double(index) / 10, payload: Data(fragment), to: &content)
+                    } else {
+                        let row = try JSONSerialization.data(withJSONObject: [
+                            "uuid": "history", "chunk": fragment.map { String(format: "%02x", $0) }.joined()
+                        ])
+                        content.append(row)
+                        if !(item.finalNoNewline && index == fragments.count - 1) { content.append(0x0a) }
+                    }
+                }
+                try content.write(to: url)
+                let audit = try HistoricalCaptureRecovery.replayIntoAudited(
+                    directory: captures, database: database, rebuildOpticalBeforeReturn: false,
+                    sourceResolver: { _ in nil })
+                XCTAssertTrue(audit.completed, item.label)
+                XCTAssertEqual(audit.payloadAnchorAttributedFiles, item.expectedSource == nil ? 0 : 1, item.label)
+                XCTAssertEqual(try database.attributedSource(forCapture: url.lastPathComponent), item.expectedSource, item.label)
+                // Even rejected anchor ownership never inhibits ordinary raw
+                // V18 recovery or alters the original capture and evidence.
+                let samples = try database.samples(from: Int(rawUnix), through: Int(rawUnix))
+                XCTAssertEqual(samples.count, 1, item.label)
+                XCTAssertEqual(samples.first?.heartRate, 67, item.label)
+                XCTAssertEqual(try database.revisionEvidenceCounts(source: sourceA)[26], 4, item.label)
+                XCTAssertEqual(try database.revisionEvidenceCounts(source: sourceB)[26], 1, item.label)
+                XCTAssertEqual(try Data(contentsOf: url), content, item.label)
+            }
+        }
+    }
+
     func testMultiSourceIndependentPayloadAnchorRecoveryAndUnresolvedIsolation() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let captures = root.appendingPathComponent("captures", isDirectory: true)

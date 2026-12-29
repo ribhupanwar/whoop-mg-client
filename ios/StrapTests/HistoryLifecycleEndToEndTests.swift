@@ -208,6 +208,60 @@ final class HistoryLifecycleEndToEndTests: XCTestCase {
     }
 
     @MainActor
+    func testSettledExtendedSnapshotPressurePreservesDurableMetricsAndReturnsToSteadyWindow() throws {
+        try withIsolatedFixture { directory, defaults in
+            let fixture = try seedLongArchive(directory)
+            let (_, receipt) = try seedOldSnapshot(defaults, directory: directory, fixture: fixture)
+            let extendedCount = (0..<fixture.count).filter {
+                fixture.unix(for: $0) >= fixture.tail - SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds
+            }.count
+            let steadyCount = (0..<fixture.count).filter {
+                fixture.unix(for: $0) >= fixture.tail - SleepUpgradeReconciliation.steadyHydrationWindowSeconds
+            }.count
+            XCTAssertGreaterThan(extendedCount, steadyCount)
+            var link: BandLink? = newLink(directory)
+            defer { stop(&link) }
+            let band = try XCTUnwrap(link)
+            band.historyForegroundDidBecomeActive()
+            band.configure(sex: .unspecified, maxHR: nil, needHours: 8)
+            try assertSettled(band, directory: directory, receipt: receipt, tail: fixture.tail, defaults: defaults)
+            XCTAssertEqual(band.retainedHistoryCountForTesting, extendedCount)
+            XCTAssertTrue(pending(band).contains(.hydrationPending),
+                          "Settlement retains the intentional next steady-window hydration")
+            XCTAssertFalse(pending(band).contains(.metricsRefresh))
+            let accepted = band.acceptedMetricRevision
+            let saved = try XCTUnwrap(BandMetricsStorage.load(support: directory))
+            let savedStamp = stamp(defaults)
+            XCTAssertEqual(saved.summary?.sampleCount, extendedCount)
+            band.simulateHistoryMemoryPressureForTesting()
+            XCTAssertEqual(band.retainedHistoryCountForTesting, 0)
+            XCTAssertEqual(band.acceptedMetricRevision, accepted)
+            XCTAssertEqual(band.summary, saved.summary)
+            XCTAssertEqual(band.days, saved.days)
+            XCTAssertEqual(try BandMetricsStorage.load(support: directory)?.summary, saved.summary)
+            XCTAssertEqual(try BandMetricsStorage.load(support: directory)?.days, saved.days)
+            XCTAssertEqual(stamp(defaults), savedStamp)
+            XCTAssertEqual(band.lastPublishedHistorySyncAt, receipt)
+            XCTAssertTrue(band.archiveHydrationPendingForTesting)
+            XCTAssertTrue(pending(band).contains(.memoryPressureRelief))
+            XCTAssertFalse(pending(band).contains(.canonicalWorker))
+            try assertArchive(fixture, directory: directory)
+
+            // No new raw rows, foreground admission or settings mutation:
+            // this is the exact already scheduled relief item.
+            XCTAssertTrue(band.deliverScheduledHistoryMemoryReliefForTesting())
+            XCTAssertFalse(band.deliverScheduledHistoryMemoryReliefForTesting())
+            try waitFor("Pressure relief must use the intended steady hydration, not a second upgrade window") {
+                band.acceptedMetricRevision > accepted && band.retainedHistoryCountForTesting == steadyCount
+            }
+            try assertSettled(band, directory: directory, receipt: receipt, tail: fixture.tail, defaults: defaults)
+            XCTAssertEqual(band.summary?.sampleCount, steadyCount)
+            XCTAssertEqual(stamp(defaults), savedStamp)
+            try assertArchive(fixture, directory: directory)
+        }
+    }
+
+    @MainActor
     func testThirtyDayArchiveUpgradePressureRepeatedRefreshForegroundAndRelaunchSettle() throws {
         try withIsolatedFixture { directory, defaults in
             let fixture = try seedLongArchive(directory)

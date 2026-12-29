@@ -481,12 +481,23 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func handleHistoryMemoryPressure() {
+        // Bounded pre-eviction facts only. A matching generation or completion
+        // date is not an archive-content receipt; never use these diagnostics
+        // to bypass hydration, settlement, cancellation or scoring.
+        let pressureBefore = "hydrationPending=\(historyNeedsHydration) metricsPending=\(metricsRefreshPending) " +
+            "stampCurrent=\(upgradeCanonicalPublicationCurrent) acceptedGenerationMatches=\(canonicalSleepGeneration > 0 && acceptedMetricRevision == canonicalSleepGeneration) " +
+            "completionDatesMatch=\(lastHistorySyncAt != nil && lastHistorySyncAt == lastPublishedHistorySyncAt) " +
+            "workerActive=\(canonicalWorkerLease.isActive) snapshotPending=\(canonicalSnapshotRequest != nil) " +
+            "upgradePending=\(upgradeReconciliationPending) withholdArmed=\(upgradeWithholdsStaleScores) " +
+            "localWorkPending=\(upgradeSettlementLocalWorkPending) unsaved=\(hasUnsavedArchiveRecords) incomplete=\(hasIncompleteHistory)"
+        var evictedExtendedWindow = false
         cancelHistoricalBackfill()
         archiveWriter.discardExtendedHydration()
         if let first = retainedHistoricalSamples.first, let last = retainedHistoricalSamples.last,
            Double(last.unix) - Double(first.unix) > Double(SleepUpgradeReconciliation.steadyHydrationWindowSeconds) {
             // SQLite and the saved metrics remain authoritative. Release the
             // hydrated upgrade window and resume its analysis after relief.
+            evictedExtendedWindow = true
             historyNeedsHydration = true
             metricsRefreshPending = true
             cancelCanonicalHistoryAnalysis(.memoryPressure)
@@ -509,7 +520,9 @@ final class BandLink: NSObject, ObservableObject {
         retainedIMUSummaries.removeAll(keepingCapacity: false)
         retainedIMUSummariesDeviceID = nil
         featureProviderSnapshot = nil
-        BLEDiagnosticLog.shared.log("memoryPressure releasedDeepFrames=\(releasedDeepFrames) releasedIMUSummaries=\(releasedIMUSummaries)")
+        BLEDiagnosticLog.shared.log("memoryPressure releasedDeepFrames=\(releasedDeepFrames) releasedIMUSummaries=\(releasedIMUSummaries) " +
+            "before[\(pressureBefore)] evictedExtendedWindow=\(evictedExtendedWindow) " +
+            "afterHydrationPending=\(historyNeedsHydration) afterMetricsPending=\(metricsRefreshPending)")
         // Only optional pass diagnostics are evicted. Keep uncommitted samples and raw captures.
         drainDiagnosticsTruncated = drainDiagnosticsTruncated || !drainDiagnosticSamples.isEmpty
         drainDiagnosticSamples.removeAll(keepingCapacity: false)
@@ -517,6 +530,10 @@ final class BandLink: NSObject, ObservableObject {
         let relief = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.memoryPressureRelief = nil
+            // Report the actual existing relief decision, not an additional
+            // hydration or claim that the next request will be admitted.
+            let nextWindow = self.upgradeReconciliationPending && self.upgradeWithholdsStaleScores ? "upgrade" : "steady"
+            BLEDiagnosticLog.shared.log("memoryPressure relief requestMetrics=\(self.metricsRefreshPending) hydrationPending=\(self.historyNeedsHydration) windowPolicy=\(nextWindow)")
             if self.metricsRefreshPending { self.recalculateRetainedMetrics() }
             self.updateHistoryResearchAvailability()
         }
@@ -2289,11 +2306,10 @@ final class BandLink: NSObject, ObservableObject {
             let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("activity-diagnostics", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let url = directory.appendingPathComponent("activity-decisions-\(UUID().uuidString).json")
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(report).write(to: url, options: [.atomic, .completeFileProtection])
-            return url
+            return try DerivedDiagnosticReportCache.write(encoder.encode(report), kind: .activity,
+                prefix: "activity-decisions", directory: directory)
         }.value
     }
 
@@ -2329,11 +2345,10 @@ final class BandLink: NSObject, ObservableObject {
         let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("pipeline-diagnostics", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("raw-pipeline-diagnostics-\(UUID().uuidString).json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(payload).write(to: url, options: [.atomic, .completeFileProtection])
-        return url
+        return try DerivedDiagnosticReportCache.write(encoder.encode(payload), kind: .pipeline,
+            prefix: "raw-pipeline-diagnostics", directory: directory)
     }
 
     private var historicalArchiveURL: URL {

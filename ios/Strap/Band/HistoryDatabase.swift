@@ -63,6 +63,50 @@ final class HistoryDatabase {
         let message: String
         var errorDescription: String? { message }
     }
+    /// Read ONLY the already validated, privately owned restore snapshot.
+    /// Never use immutable mode on generic archive readers or a live database.
+    /// A standalone legacy WAL-header main file must not cause a new -wal/-shm
+    /// pair when its committed contents are streamed into a restore.
+    private init(immutableRestoreURL url: URL) throws {
+        self.databaseURL = url
+        guard url.isFileURL, var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.query == nil, components.fragment == nil else {
+            throw Failure(message: "Cannot open private standalone restore snapshot.")
+        }
+        components.queryItems = [URLQueryItem(name: "immutable", value: "1")]
+        guard let uri = components.string,
+              sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            let error = failure(); sqlite3_close(db); db = nil; throw error
+        }
+        guard sqlite3_busy_timeout(db, 1000) == SQLITE_OK else {
+            let error = failure(); sqlite3_close(db); db = nil; throw error
+        }
+    }
+
+    /// The caller has checked the exact backup manifest and private source
+    /// inventory, and for a new stage its structural verification receipt.
+    /// This only verifies standalone files (not a second structural scan).
+    /// Existing SQLite-managed sidecars are never ignored or removed.
+    static func withVerifiedStandaloneRestoreSource(_ url: URL,
+                                                    _ body: (HistoryDatabase) throws -> Void) throws {
+        func requireStandalone() throws {
+            do { try BackupSQLiteIntegrity.requireStandaloneFile(url) }
+            catch { throw Failure(message: "Private restore history is not a verified standalone file.") }
+        }
+        try requireStandalone()
+        let incoming = try HistoryDatabase(immutableRestoreURL: url)
+        let result = Result { try body(incoming) }
+        incoming.finalizeHistoryStatements()
+        // All source statements have completed/finalized before closing.
+        // Check the actual close and absence of companions on either outcome.
+        guard let handle = incoming.db, sqlite3_close(handle) == SQLITE_OK else {
+            throw Failure(message: "Cannot close private restore history.")
+        }
+        incoming.db = nil
+        try requireStandalone()
+        try result.get()
+    }
+
     /// A priority reader must never wait behind the archive writer's serial
     /// queue or perform schema migrations. WAL exposes committed rows only.
     init(url: URL, readOnly: Bool = false) throws {
@@ -1504,6 +1548,7 @@ final class HistoryDatabase {
     func restoreMissing(token: String, stream: (_ accept: ([V18Sample]) throws -> Void) throws -> Void,
                         liveRRStream: (_ accept: ([LiveRRRecord]) throws -> Void) throws -> Void = { _ in },
                         revisionArchive: URL? = nil,
+                        verifiedStandaloneRestore: Bool = false,
                         documentsCapturesDirectory: URL? = nil,
                         backupCapturesDirectory: URL? = nil,
                         legacyJSON: URL? = nil,
@@ -1536,13 +1581,22 @@ final class HistoryDatabase {
             }
             try liveRRStream { _ = try insertLiveRR($0) }
             if let revisionArchive {
-                let incoming = try HistoryDatabase(url: revisionArchive, readOnly: true)
-                try restoreRevisionEvidence(
-                    from: incoming,
-                    documentsCapturesDirectory: documentsCapturesDirectory,
-                    backupCapturesDirectory: backupCapturesDirectory
-                )
-                try restoreDurableStepEvidence(from: incoming)
+                func restoreEvidence(from incoming: HistoryDatabase) throws {
+                    try restoreRevisionEvidence(
+                        from: incoming,
+                        documentsCapturesDirectory: documentsCapturesDirectory,
+                        backupCapturesDirectory: backupCapturesDirectory
+                    )
+                    try restoreDurableStepEvidence(from: incoming)
+                }
+                if verifiedStandaloneRestore {
+                    try Self.withVerifiedStandaloneRestoreSource(revisionArchive, restoreEvidence)
+                } else {
+                    // Existing generic/internal restore callers may hold an
+                    // active archive writer. Keep their normal WAL reader.
+                    let incoming = try HistoryDatabase(url: revisionArchive, readOnly: true)
+                    try restoreEvidence(from: incoming)
+                }
             }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
@@ -1625,10 +1679,20 @@ final class HistoryDatabase {
     /// Called only while adopting a previously absent legacy preference, inside
     /// the restore transaction. An RR count (including zero) is not an import
     /// receipt. Nor does the destination's receipt certify an incoming cache.
-    func restoreAdoptedLiveRRPreference(_ data: Data, source: URL?) throws {
+    func restoreAdoptedLiveRRPreference(_ data: Data, source: URL?,
+                                        verifiedStandaloneRestore: Bool = false) throws {
         guard transactionDepth > 0 else { throw Failure(message: "R-R restore requires the enclosing restore transaction.") }
+        if let source, verifiedStandaloneRestore {
+            try Self.withVerifiedStandaloneRestoreSource(source) { archive in
+                try restoreAdoptedLiveRRPreference(data, archive: archive)
+            }
+        } else {
+            try restoreAdoptedLiveRRPreference(data, archive: source.map { try HistoryDatabase(url: $0, readOnly: true) })
+        }
+    }
+
+    private func restoreAdoptedLiveRRPreference(_ data: Data, archive: HistoryDatabase?) throws {
         let key = "legacy_live_rr_preferences_imported"
-        let archive = try source.map { try HistoryDatabase(url: $0, readOnly: true) }
         let hasRR = try archive?.hasTable("live_rr_record") == true
         if hasRR, let archive, try archive.hasTable("history_meta"),
            let receipt = try archive.metadata(key) {

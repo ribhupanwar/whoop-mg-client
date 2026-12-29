@@ -832,15 +832,15 @@ extension StrapBackupTests {
         let preview = try StrapBackup.inspect(backup)
         defer { try? fm.removeItem(at: preview.folder) }
         try StrapBackup.stage(preview, support: support)
-        let journal = StrapBackup.Journal(token: "interrupted", absentKeys: ["strap.days.v1"], createdFiles: [])
-        try JSONEncoder().encode(journal).write(to: support.appendingPathComponent("restore-pending/restore-journal.json"))
+        let journal = StrapBackup.Journal(token: "interrupted", absentKeys: ["strap.days.v1"], createdFiles: [], manifestSHA256: preview.manifestSHA256)
+        try JSONEncoder().encode(journal).write(to: support.appendingPathComponent("restore-pending-v1/restore-journal.json"))
         let database = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
         try database.restoreMissing([], token: journal.token) {}
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "InterruptedRestore-" + UUID().uuidString))
         defer { defaults.removeObject(forKey: "strap.days.v1") }
         try StrapBackup.activatePending(support: support, documents: root.appendingPathComponent("documents"), defaults: defaults)
         XCTAssertEqual(defaults.data(forKey: "strap.days.v1"), expected)
-        XCTAssertFalse(fm.fileExists(atPath: support.appendingPathComponent("restore-pending").path))
+        XCTAssertFalse(fm.fileExists(atPath: support.appendingPathComponent("restore-pending-v1").path))
         XCTAssertEqual(try database.metadata("restore:interrupted"), "committed")
     }
 
@@ -868,8 +868,8 @@ extension StrapBackupTests {
         defer { try? fm.removeItem(at: preview.folder) }
         try StrapBackup.stage(preview, support: targetSupport)
         let record = try XCTUnwrap(preview.manifest.files.first { $0.path == relative })
-        let journal = StrapBackup.Journal(token: UUID().uuidString, absentKeys: [], createdFiles: [record])
-        try JSONEncoder().encode(journal).write(to: targetSupport.appendingPathComponent("restore-pending/restore-journal.json"))
+        let journal = StrapBackup.Journal(token: UUID().uuidString, absentKeys: [], createdFiles: [record], manifestSHA256: preview.manifestSHA256)
+        try JSONEncoder().encode(journal).write(to: targetSupport.appendingPathComponent("restore-pending-v1/restore-journal.json"))
         let target = targetDocuments.appendingPathComponent(relative)
         let partial = StrapBackup.temporaryRestoreFile(for: target, relativePath: relative, token: journal.token)
         try Data([0xA5]).write(to: partial)
@@ -880,7 +880,7 @@ extension StrapBackupTests {
         XCTAssertEqual(try Data(contentsOf: target), restoredBytes)
         XCTAssertEqual(try Data(contentsOf: targetDocuments.appendingPathComponent(retainedRelative)), retainedBytes)
         XCTAssertFalse(fm.fileExists(atPath: partial.path))
-        XCTAssertFalse(fm.fileExists(atPath: targetSupport.appendingPathComponent("restore-pending").path))
+        XCTAssertFalse(fm.fileExists(atPath: targetSupport.appendingPathComponent("restore-pending-v1").path))
         XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: targetDocuments.appendingPathComponent("captures").path)),
             Set(["fixture.raw", "retained.raw"]))
     }
@@ -1287,7 +1287,7 @@ extension StrapBackupTests {
         XCTAssertEqual(try existing.matchRevisionPayloadAnchor(frame), .none)
         XCTAssertNil(defaults.object(forKey: preferenceKey))
         XCTAssertFalse(fm.fileExists(atPath: targetDocuments.appendingPathComponent("captures/fixture.jsonl").path))
-        XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("restore-pending").path))
+        XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("restore-pending-v1").path))
         let rejected = try XCTUnwrap(try fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)
             .first { $0.lastPathComponent.hasPrefix("restore-rejected-") })
         let retained = try PersistenceDiagnostics.fileRecord(rejected.appendingPathComponent("history.sqlite"), relativePath: "history.sqlite")

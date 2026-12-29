@@ -84,6 +84,7 @@ enum PortableChunkedBackup {
     /// Delayed external completion must not clear a different pending job.
     struct PreparedExport: Sendable {
         let url: URL
+        let snapshotCreatedAt: Date
         fileprivate let jobID: UUID
         fileprivate let manifestSHA256: String
         fileprivate let snapshotID: String
@@ -91,8 +92,9 @@ enum PortableChunkedBackup {
         private let archiveSHA256: String
 
         fileprivate init(url: URL, jobID: UUID, manifestSHA256: String, snapshotID: String,
-                         archiveRecord: PersistenceDiagnostics.FileRecord) {
+                         snapshotCreatedAt: Date, archiveRecord: PersistenceDiagnostics.FileRecord) {
             self.url = url
+            self.snapshotCreatedAt = snapshotCreatedAt
             self.jobID = jobID
             self.manifestSHA256 = manifestSHA256
             self.snapshotID = snapshotID
@@ -102,6 +104,10 @@ enum PortableChunkedBackup {
 
         func matchesArchive(_ record: PersistenceDiagnostics.FileRecord) -> Bool {
             record.bytes == archiveBytes && record.sha256 == archiveSHA256
+        }
+
+        var verifiedArchiveIdentity: ExternalBackupTransport.Identity {
+            .init(bytes: Int64(archiveBytes), sha256: archiveSHA256)
         }
     }
 
@@ -623,13 +629,13 @@ enum PortableChunkedBackup {
             prepared = layout
         }
         guard let layout = prepared else { throw failure("Missing prepared backup snapshot.") }
-        // Retain the verified preparation until the selected external copy has
-        // verified or the person explicitly discards this private job. A
-        // relaunch / failed Files-provider copy can then resume the same date.
+        // Retain the verified preparation until the person explicitly discards
+        // this private job. A verified Files read-back does not prove upload.
+        // A relaunch / failed provider copy can resume the same saved date.
         let url = try package(layout, repository: repository, cancellation: cancellation, destinationDirectory: destinationDirectory)
         let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "archive", cancellation: cancellation)
         return PreparedExport(url: url, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
-                              snapshotID: layout.snapshot.id, archiveRecord: record)
+                              snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt, archiveRecord: record)
     }
 
     /// Stream the existing compressed chunk records as stored ZIP entries, and

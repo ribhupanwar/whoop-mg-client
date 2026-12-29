@@ -470,6 +470,15 @@ enum PersistenceDiagnostics {
                 try requireNoSQLiteSidecars(target, phase: "checkpoint inspection")
             }
             try checkCancellation()
+            if fullBackup {
+                // This single check is on the completed private SQLite copy,
+                // before a new backup manifest or portable preparation can
+                // be published. Diagnostic projections and export readback
+                // deliberately do not add another whole-database scan.
+                journal.update("verifyingDatabaseIntegrity", force: true)
+                try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(target, cancellation: cancellation)
+                try checkCancellation()
+            }
             try record("history.sqlite")
             // Record live database files by stat() only. They are never opened:
             // closing any extra descriptor on a live SQLite file in this process

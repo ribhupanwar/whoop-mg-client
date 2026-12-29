@@ -555,6 +555,8 @@ struct DataManagementView: View {
     @State private var showRestoreImporter = false
     @State private var restorePreview: StrapBackup.Preview?
     @State private var restoreStatus: String?
+    @State private var restoreBusy = false
+    @State private var restoreProgress: Progress?
     @State private var showWhoopImporter = false
     @State private var importingWhoop = false
     @State private var whoopImportStatus = "No WHOOP file imported"
@@ -569,6 +571,8 @@ struct DataManagementView: View {
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 6) {
+                StorageUsagePanel()
+
                 // SECTION 1: WHOOP DATA IMPORT
                 Panel {
                     SectionTitle("WHOOP ARCHIVE IMPORT")
@@ -740,15 +744,23 @@ struct DataManagementView: View {
                         .foregroundStyle(Color.appAccent)
                         .padding(.vertical, 6)
                     }
+                    .disabled(restoreBusy || restorePreview != nil)
+                    Text("Select a fully available ZIP from local Files, iCloud Drive, Google Drive or Dropbox. STRAP verifies the archive before staging any restore.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
 
                     Button {
+                        guard !restoreBusy, restorePreview == nil else { return }
+                        restoreBusy = true
                         restoreStatus = "Verifying latest automatic backup…"
                         Task {
+                            defer { restoreBusy = false }
                             do {
                                 let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                                 restorePreview = try await Task.detached(priority: .userInitiated) {
                                     try StrapBackup.inspectLatestAutomatic(support: support)
                                 }.value
+                                restoreStatus = nil
                             } catch { restoreStatus = error.localizedDescription }
                         }
                     } label: {
@@ -761,7 +773,16 @@ struct DataManagementView: View {
                         .foregroundStyle(Color.appAccent)
                         .padding(.vertical, 6)
                     }
+                    .disabled(restoreBusy || restorePreview != nil)
 
+                    if let restoreProgress {
+                        Button("Cancel restore preparation") {
+                            restoreProgress.cancel()
+                            restoreStatus = "Canceling restore preparation…"
+                        }
+                        .font(StrapTypography.body(12, weight: .semibold))
+                        .foregroundStyle(Color.appAccent)
+                    }
                     if let restoreStatus {
                         Text(restoreStatus)
                             .font(StrapTypography.body(11))
@@ -837,32 +858,99 @@ struct DataManagementView: View {
             importWhoopFile(result)
         }
         .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip, .json]) { result in
+            guard !restoreBusy, restorePreview == nil else { return }
             do {
                 let url = try result.get()
-                let scoped = url.startAccessingSecurityScopedResource()
+                restoreBusy = true
+                restoreStatus = "Reading and verifying selected backup…"
                 Task {
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    do { restorePreview = try await Task.detached { try StrapBackup.inspect(url) }.value }
-                    catch { restoreStatus = error.localizedDescription }
+                    defer { restoreBusy = false }
+                    do {
+                        restorePreview = try await Task.detached(priority: .userInitiated) { () throws -> StrapBackup.Preview in
+                            if url.pathExtension.lowercased() == "json" {
+                                // Preserve the existing local repository manifest
+                                // route (its sibling chunks require repository access).
+                                let scoped = url.startAccessingSecurityScopedResource()
+                                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                return try StrapBackup.inspect(url)
+                            }
+                            return try ExternalBackupTransport.withPickedZIP(url) {
+                                var preview: StrapBackup.Preview?
+                                do {
+                                    try ExternalBackupTransport.coordinatedRead(url) { coordinated in
+                                        guard coordinated.pathExtension.lowercased() != "json" else {
+                                            throw ExternalBackupTransport.Failure(message: "Files provider changed the selected archive.")
+                                        }
+                                        preview = try StrapBackup.inspect(coordinated)
+                                    }
+                                    guard let preview else {
+                                        throw ExternalBackupTransport.Failure(message: "Selected backup could not be read.")
+                                    }
+                                    return preview
+                                } catch {
+                                    if let preview { StrapBackup.discard(preview) }
+                                    throw error
+                                }
+                            }
+                        }.value
+                        restoreStatus = nil
+                    } catch { restoreStatus = error.localizedDescription }
                 }
             } catch { restoreStatus = error.localizedDescription }
         }
         .alert("Restore preview", isPresented: Binding(get: { restorePreview != nil }, set: { if !$0 { restorePreview = nil } })) {
             Button("Stage for next launch") {
-                guard let preview = restorePreview else { return }
-                do {
-                    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    try StrapBackup.stage(preview, support: support)
-                    StrapBackup.discard(preview)
-                    restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
-                } catch { restoreStatus = error.localizedDescription }
+                guard let preview = restorePreview, !restoreBusy else { return }
                 restorePreview = nil
+                prepareRestore(preview)
             }
             Button("Cancel", role: .cancel) {
-                if let preview = restorePreview { StrapBackup.discard(preview) }
-                restorePreview = nil
+                if let preview = restorePreview {
+                    restorePreview = nil
+                    // Do not remove a multi-file extracted tree on the UI actor.
+                    Task.detached { StrapBackup.discard(preview) }
+                }
             }
         } message: { Text(restorePreview?.description ?? "") }
+    }
+
+    @MainActor private func prepareRestore(_ preview: StrapBackup.Preview) {
+        guard !restoreBusy else { return }
+        restoreBusy = true
+        let progress = Progress(totalUnitCount: 0)
+        restoreProgress = progress
+        restoreStatus = "Verifying and staging copied backup…"
+        Task {
+            defer {
+                restoreProgress = nil
+                restoreBusy = false
+            }
+            do {
+                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                try await Task.detached(priority: .userInitiated) {
+                    do {
+                        try StrapBackup.stage(preview, support: support, cancellation: progress) { stage in
+                            Task { @MainActor in
+                                guard restoreProgress === progress, !progress.isCancelled else { return }
+                                restoreStatus = stage.label
+                            }
+                        }
+                    } catch {
+                        // The source export is unchanged. The UI no longer
+                        // owns this extracted private preview on either path.
+                        StrapBackup.discard(preview)
+                        throw error
+                    }
+                }.value
+                // A later Cancel cannot undo an already published pending
+                // restore. Stage itself only observes cancellation pre-rename.
+                restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
+            } catch {
+                restoreStatus = error is CancellationError
+                    ? "Restore preparation canceled. Existing records are unchanged."
+                    : error.localizedDescription
+            }
+        }
     }
 
     private func importWhoopFile(_ result: Result<URL, Error>) {
