@@ -608,6 +608,69 @@ extension StravaAuthorizationScopeTests {
         let current = await manager.credentials; XCTAssertEqual(current, b)
     }
 
+    func testPhoneManagerLegacyScopeBlocksUploadButKeepsRevocationVisible() async throws {
+        for scope in [nil, "  ", "activity:read_all"] as [String?] {
+            let dir = root(); defer { try? FileManager.default.removeItem(at: dir) }
+            let auth = Creds(), http = HTTP()
+            var legacy = credentials(101, expires: 1)
+            legacy.grantedScope = scope
+            auth.value = legacy
+            let manager = await MainActor.run {
+                StravaDirectSyncManager(storageRoot: dir, transport: http, credentialStore: auth.store)
+            }
+
+            let loaded = await manager.credentials
+            let canRevoke = await manager.canRevokeAuthorization
+            XCTAssertEqual(loaded, legacy)
+            XCTAssertFalse(loaded?.isConfigured ?? true)
+            XCTAssertTrue(canRevoke, "Stored credentials must be revocable without write scope")
+
+            let added = try await manager.enqueueManually(workout())
+            XCTAssertTrue(added)
+            http.respond = { _ in
+                XCTFail("Missing write scope must prevent refresh, upload and overlap lookup")
+                return (500, "{}")
+            }
+            await manager.flushIfAuthorized()
+            XCTAssertTrue(http.requests.isEmpty)
+            let queuedCount = await manager.pendingCount
+            let queuedState = await manager.state
+            XCTAssertEqual(queuedCount, 1)
+            XCTAssertEqual(queuedState, .queued(pendingCount: 1))
+
+            http.respond = { request in
+                XCTAssertEqual(request.url?.path, "/oauth/deauthorize")
+                XCTAssertNil(auth.value, "Local revocation must precede the external await")
+                return (200, "{}")
+            }
+            await manager.revokeAuthorization()
+            XCTAssertNil(auth.value)
+            XCTAssertEqual(http.requests.map(\.path), ["/oauth/deauthorize"])
+            let after = await manager.credentials
+            let revokeVisibleAfterClear = await manager.canRevokeAuthorization
+            let retainedCount = await manager.pendingCount
+            XCTAssertNil(after)
+            XCTAssertFalse(revokeVisibleAfterClear)
+            XCTAssertEqual(retainedCount, 1)
+        }
+    }
+
+    func testPhoneManagerRevocationVisibilityForAbsentAndWriteCredentials() async throws {
+        let dir = root(); defer { try? FileManager.default.removeItem(at: dir) }
+        let auth = Creds(), http = HTTP()
+        let manager = await MainActor.run {
+            StravaDirectSyncManager(storageRoot: dir, transport: http, credentialStore: auth.store)
+        }
+        let absent = await manager.canRevokeAuthorization
+        XCTAssertFalse(absent)
+        try await manager.updateCredentials(credentials(101))
+        let current = await manager.credentials
+        let present = await manager.canRevokeAuthorization
+        XCTAssertTrue(current?.isConfigured == true)
+        XCTAssertTrue(present)
+        XCTAssertTrue(http.requests.isEmpty)
+    }
+
     func testPhoneManagerInterruptedSwitchBlocksOAuthAndExternalRevocationButClearsLocal() async throws {
         let dir = root(); defer { try? FileManager.default.removeItem(at: dir) }
         let auth = Creds(), http = AsyncHTTP(), a = credentials(101)

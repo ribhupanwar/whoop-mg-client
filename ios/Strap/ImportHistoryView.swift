@@ -444,6 +444,8 @@ struct StravaIntegrationView: View {
                 Button("Flush Pending Uploads (\(directStrava.pendingCount))") {
                     Task { await directStrava.flushIfAuthorized() }
                 }
+            }
+            if directStrava.canRevokeAuthorization {
                 Button("Revoke & Disconnect Strava", role: .destructive) {
                     Task {
                         await directStrava.revokeAuthorization()

@@ -31,6 +31,10 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     @Published private(set) var isAuthorizing = false
     @Published private(set) var lastAuthMessage: String?
 
+    /// Revoking stored credentials is allowed even when upload readiness fails.
+    /// Legacy scope metadata must never be inferred merely to expose this action.
+    var canRevokeAuthorization: Bool { credentials != nil }
+
     private let files: WatchRunFiles
     private let credentialStore: WatchStravaCredentialStore
     private let transport: any StravaHTTPTransport
