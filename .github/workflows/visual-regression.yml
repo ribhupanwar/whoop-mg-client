@@ -31,8 +31,27 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.2'
-      - name: Install XcodeGen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Install verified XcodeGen 2.49.1 release
+        run: |
+          set -euo pipefail
+          dist="$(mktemp -d "${RUNNER_TEMP}/strap-xcodegen.XXXXXX")"
+          archive="$dist/xcodegen.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 20 --max-time 120 --output "$archive" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          test "$(wc -c < "$archive" | tr -d '[:space:]')" = 5801222
+          printf '%s  %s\n' '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b' "$archive" | shasum -a 256 -c -
+          unzip -q "$archive" -d "$dist"
+          # Preserve the release's relative share/xcodegen/SettingPresets layout.
+          bin="$dist/xcodegen/bin"
+          presets="$dist/xcodegen/share/xcodegen/SettingPresets"
+          test -x "$bin/xcodegen"
+          test -s "$presets/base.yml"
+          test -s "$presets/Platforms/iOS.yml"
+          test -s "$presets/Platforms/watchOS.yml"
+          version="$("$bin/xcodegen" --version)"
+          test "$version" = 'Version: 2.49.1'
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
