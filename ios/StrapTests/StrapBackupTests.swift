@@ -679,20 +679,45 @@ final class StrapBackupTests: XCTestCase {
         let second = sourceCaptures.appendingPathComponent("portablealias.bin")
         let payload = Data([1, 2, 3, 4])
         try payload.write(to: first)
-        // Detect case aliasing through an exclusive creation, not fileExists:
-        // a case-insensitive simulator volume may report false for the other
-        // spelling yet refuse its creation with Cocoa file-exists (EEXIST).
-        let caseAlias: Bool
+
+        // Exclusive creation and subsequent lookup can disagree on simulator
+        // volumes. Only an actual file-not-found for this alternate spelling
+        // is acceptable; permission, read, or unrelated path errors propagate.
+        func missingAlternate(_ error: Error, at url: URL) -> Bool {
+            let value = error as NSError
+            let missing = (value.domain == NSCocoaErrorDomain
+                && (value.code == NSFileNoSuchFileError || value.code == NSFileReadNoSuchFileError))
+                || (value.domain == NSPOSIXErrorDomain && value.code == Int(ENOENT))
+            guard missing else { return false }
+            if let underlying = value.userInfo[NSUnderlyingErrorKey] as? NSError {
+                guard underlying.domain == NSPOSIXErrorDomain,
+                      underlying.code == Int(ENOENT) else { return false }
+            }
+            if let path = value.userInfo[NSFilePathErrorKey] as? String {
+                guard URL(fileURLWithPath: path).lastPathComponent == url.lastPathComponent else { return false }
+            }
+            return true
+        }
+
+        func verifyAlternateIfReadable(_ url: URL) throws {
+            do {
+                let bytes = try Data(contentsOf: url)
+                XCTAssertEqual(bytes, payload)
+            } catch where missingAlternate(error, at: url) {
+                // A rejected exclusive create need not imply alternate lookup.
+            }
+        }
+
+        let caseCollision: Bool
         do {
             try payload.write(to: second, options: .withoutOverwriting)
-            caseAlias = false
+            caseCollision = false
         } catch let error as NSError where error.domain == NSCocoaErrorDomain
             && error.code == NSFileWriteFileExistsError {
-            // Only the actual single directory member and matching alias
-            // bytes qualify this branch; unrelated write errors still throw.
             XCTAssertEqual(try fm.contentsOfDirectory(atPath: sourceCaptures.path), [first.lastPathComponent])
-            XCTAssertEqual(try Data(contentsOf: second), payload)
-            caseAlias = true
+            XCTAssertEqual(try Data(contentsOf: first), payload)
+            try verifyAlternateIfReadable(second)
+            caseCollision = true
         }
         let backup = try PersistenceDiagnostics.write(support: root, documents: root,
             preferences: [:], destinationDirectory: root, fullBackup: true)
@@ -702,27 +727,59 @@ final class StrapBackupTests: XCTestCase {
         let stagedFirst = captures.appendingPathComponent(first.lastPathComponent)
         let stagedSecond = captures.appendingPathComponent(second.lastPathComponent)
         XCTAssertEqual(try Data(contentsOf: stagedFirst), payload)
-        if !caseAlias {
+        let paths = preview.manifest.files.filter { $0.path.hasPrefix("captures/") }.map(\.path)
+        XCTAssertNoThrow(try StrapBackup.validate(preview.folder))
+        if !caseCollision {
             // A valid case-sensitive legacy export remains restorable.
             XCTAssertEqual(try Data(contentsOf: stagedSecond), payload)
-            XCTAssertEqual(preview.manifest.files.filter { $0.path.hasPrefix("captures/") }.count, 2)
-            XCTAssertNoThrow(try StrapBackup.validate(preview.folder))
+            XCTAssertEqual(paths.count, 2)
+            XCTAssertEqual(Set(paths), Set(["captures/PortableAlias.bin", "captures/portablealias.bin"]))
         } else {
-            XCTAssertEqual(preview.manifest.files.filter { $0.path.hasPrefix("captures/") }.count, 1)
-            // Add a second declaration whose lookup resolves to the existing
-            // file. Its valid digest is not proof of a second inventory member.
+            XCTAssertEqual(paths, ["captures/PortableAlias.bin"])
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: captures.path), [first.lastPathComponent])
+            try verifyAlternateIfReadable(stagedSecond)
+
+            // Forge a second declaration with the known-good original digest,
+            // whether or not the staging volume resolves the other spelling.
             let secondRecord = try PersistenceDiagnostics.fileRecord(
-                stagedSecond, relativePath: "captures/portablealias.bin")
+                stagedFirst, relativePath: "captures/portablealias.bin")
+            let alternateReadSupported: Bool
+            do {
+                let actual = try PersistenceDiagnostics.fileRecord(stagedSecond, relativePath: secondRecord.path)
+                XCTAssertEqual(actual.bytes, secondRecord.bytes)
+                XCTAssertEqual(actual.sha256, secondRecord.sha256)
+                alternateReadSupported = true
+            } catch where missingAlternate(error, at: stagedSecond) {
+                alternateReadSupported = false
+            }
+
             let manifestURL = preview.folder.appendingPathComponent("manifest.json")
             var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
             var records = try XCTUnwrap(manifest["files"] as? [[String: Any]])
             records.append(["path": secondRecord.path, "bytes": secondRecord.bytes, "sha256": secondRecord.sha256])
             manifest["files"] = records
             try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL, options: .atomic)
-            XCTAssertThrowsError(try StrapBackup.validate(preview.folder))
+            XCTAssertThrowsError(try StrapBackup.validate(preview.folder)) { error in
+                if alternateReadSupported {
+                    XCTAssertEqual((error as? PersistenceDiagnostics.Failure)?.message,
+                                   "Backup checksum inventory is incomplete.")
+                } else {
+                    XCTAssertTrue(missingAlternate(error, at: stagedSecond),
+                                  "Expected missing alternate manifest path, got \(error)")
+                }
+            }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: captures.path), [first.lastPathComponent])
+            XCTAssertEqual(try Data(contentsOf: stagedFirst), payload)
         }
         XCTAssertEqual(try Data(contentsOf: first), payload)
-        XCTAssertEqual(try Data(contentsOf: second), payload)
+        if caseCollision {
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: sourceCaptures.path), [first.lastPathComponent])
+            try verifyAlternateIfReadable(second)
+        } else {
+            XCTAssertEqual(try Data(contentsOf: second), payload)
+            XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: sourceCaptures.path)),
+                           Set([first.lastPathComponent, second.lastPathComponent]))
+        }
     }
 
     func testRestoreRejectsCorruptionAndDiagnosticOnlyExports() throws {
