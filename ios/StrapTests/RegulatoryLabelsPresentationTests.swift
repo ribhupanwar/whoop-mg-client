@@ -73,7 +73,8 @@ final class RegulatoryLabelsPresentationTests: XCTestCase {
         let reference = try XCTUnwrap(RegulatoryLabelsPresentation.manufacturerURL)
         XCTAssertEqual(reference.scheme, "https")
         XCTAssertEqual(reference.host, "www.whoop.com")
-        XCTAssertEqual(reference.path, "/us/en/product-compliance/")
+        // URL.path may strip a trailing slash; the absolute string preserves the exact reference.
+        XCTAssertEqual(reference.absoluteString, "https://www.whoop.com/us/en/product-compliance/")
         let wording = RegulatoryLabelsPresentation.markingText
         XCTAssertTrue(wording.contains("not verified"))
         XCTAssertTrue(wording.contains("own charger"))
