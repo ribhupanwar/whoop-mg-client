@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// Manual activity entry. Lifting is logged as sets × reps × load; everything
 /// else by minutes. Nothing here feeds a score — it is the user's own log.
@@ -19,6 +20,11 @@ struct ActivityLoggerView: View {
     @State private var activityCategory: ActivityPickerCategory = .all
     @State private var newActivityID = UUID()
     @State private var saving = false
+    @State private var strengthTemplatesExpanded = false
+    @State private var strengthRepeatTemplates: [ManualStrengthRepeat.Template] = []
+    @State private var pendingStrengthTemplate: ManualStrengthRepeat.Template?
+    @State private var showStrengthRepeatConfirmation = false
+    @State private var strengthRepeatError: String?
     
     private let editing: ManualActivity?
     private let today = JournalStore.dayKey(for: Date())
@@ -38,6 +44,10 @@ struct ActivityLoggerView: View {
             Screen {
                 VStack(alignment: .leading, spacing: 0) {
                     kindPanel
+                    if editing == nil, kind.usesSets, !strengthRepeatTemplates.isEmpty {
+                        strengthRepeatPanel(strengthRepeatTemplates)
+                    }
+                    if let error = strengthRepeatError { Hint(error) }
                     detailsPanel
                     if kind.usesSets {
                         setsPanel
@@ -60,8 +70,26 @@ struct ActivityLoggerView: View {
                         .disabled(saving || !(1...600).contains(minutes) || (kind.usesSets && validatedSets == nil))
                 }
             }
+            // Only changes to the existing manual archive rebuild the small
+            // convenience list, not every form keystroke or live band update.
+            .onReceive(store.$manualActivities.receive(on: RunLoop.main)) { entries in
+                guard editing == nil else { return }
+                strengthRepeatTemplates = ManualStrengthRepeat.templates(from: entries)
+            }
             .fullScreenCover(isPresented: $showsActivityPicker) {
                 activityPicker
+            }
+            .confirmationDialog("Repeat this strength log?", isPresented: $showStrengthRepeatConfirmation,
+                                titleVisibility: .visible, presenting: pendingStrengthTemplate) { template in
+                Button("Use as starting point") {
+                    applyStrengthTemplate(template)
+                    pendingStrengthTemplate = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingStrengthTemplate = nil
+                }
+            } message: { template in
+                Text("Replace the current activity type, name and set inputs with “\(template.name)” from \(template.dateKey)? Your current duration and notes stay unchanged. Review the actual reps and load before saving. Nothing is saved automatically.")
             }
         }
     }
@@ -153,6 +181,71 @@ struct ActivityLoggerView: View {
                 }
             }
         }
+    }
+
+    private func strengthRepeatPanel(_ templates: [ManualStrengthRepeat.Template]) -> some View {
+        Panel {
+            DisclosureGroup(isExpanded: $strengthTemplatesExpanded) {
+                Hint("Use a past manual entry as editable starting values, not as a measurement of today's workout.")
+                ForEach(templates) { template in
+                    Button {
+                        pendingStrengthTemplate = template
+                        showStrengthRepeatConfirmation = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(template.name)
+                                    .font(StrapTypography.body(14, weight: .semibold))
+                                    .foregroundStyle(Color.appFG)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("\(template.kind.label) · \(template.dateKey)")
+                                    .font(StrapTypography.body(11))
+                                    .foregroundStyle(Color.appMuted)
+                                Text(template.summary)
+                                    .font(StrapTypography.body(11))
+                                    .foregroundStyle(Color.appMuted)
+                            }
+                            Spacer()
+                            Image(systemName: "plus.circle")
+                                .foregroundStyle(Color.appAccent)
+                        }
+                        .padding(10)
+                        .frame(minHeight: 44)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.appRaised))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("manual.strengthRepeat.template." + template.id.uuidString)
+                    .accessibilityHint("Review before copying editable set values into a new draft")
+                }
+                Hint("Only unmerged previous manual strength entries with 1–30 valid sets are offered. Long or invalid legacy entries remain in history.")
+            } label: {
+                Text("Repeat a previous strength log")
+                    .font(StrapTypography.body(14, weight: .semibold))
+                    .foregroundStyle(Color.appFG)
+            }
+            .tint(Color.appAccent)
+            .accessibilityIdentifier("manual.strengthRepeat")
+        }
+    }
+
+    private func applyStrengthTemplate(_ template: ManualStrengthRepeat.Template) {
+        guard editing == nil, kind.usesSets,
+              let draft = ManualStrengthRepeat.confirmedDraft(
+                from: template, confirmed: true, activities: store.manualActivities,
+                excluding: Set([newActivityID] + sets.map(\.id))
+              ) else {
+            strengthRepeatError = "That previous log is no longer available to repeat. Your current entries are unchanged."
+            return
+        }
+        newActivityID = draft.id
+        kind = draft.kind
+        name = draft.name
+        sets = draft.sets
+        editedLoads.removeAll()
+        strengthRepeatError = nil
+        strengthTemplatesExpanded = false
+        // Intentionally keep current date, duration and notes; Save remains
+        // the only persistence action and keeps its existing validation.
     }
 
     private var detailsPanel: some View {
