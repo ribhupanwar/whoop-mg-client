@@ -367,6 +367,54 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertNil(link.hrStabilizationUntil)
     }
 
+    func testTimestampedOffReplayCannotUndoType40WearConfirmationWithoutClock() throws {
+        let link = BandLink(restoreIdentifier: nil)
+        let off: [UInt8] = [0x30, 5, 0x0A, 0, 0x20, 0x20, 0x30, 0x5E, 0, 0, 0, 0]
+        var distinctOff = off
+        distinctOff[1] = 6
+        distinctOff[4] = 0x21
+        let first = try XCTUnwrap(BandHardwareEventPacket.decode(off))
+        let second = try XCTUnwrap(BandHardwareEventPacket.decode(distinctOff))
+
+        link.handleHardwareEventPacket(first, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 75))
+        XCTAssertEqual(link.wristState, .onWrist)
+        link.handleHardwareEventPacket(first, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .onWrist, "exact replay cannot undo independent confirmation")
+        XCTAssertEqual(link.liveHeartRate, 75)
+
+        link.handleHardwareEventPacket(second, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist, "a genuinely distinct OFF still takes precedence")
+        link.handleType40Envelope(envelope(wearing: true, bpm: 76))
+        for replay in [first, second] {
+            link.handleHardwareEventPacket(replay, innerType: 0x30)
+            XCTAssertEqual(link.wristState, .onWrist)
+            XCTAssertEqual(link.liveHeartRate, 76)
+        }
+
+        // An event lacking timestamp identity must remain conservative.
+        let unidentifiableOff = event(0x0A)
+        link.handleHardwareEventPacket(unidentifiableOff, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 77))
+        link.handleHardwareEventPacket(unidentifiableOff, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+    }
+
+    func testWristReceiptWindowDoesNotCrossClockEraOrNewLink() throws {
+        let raw: [UInt8] = [0x30, 5, 0x0A, 0, 0x20, 0x20, 0x30, 0x5E, 0, 0, 0, 0]
+        let off = try XCTUnwrap(BandHardwareEventPacket.decode(raw))
+        var fence = ExplicitOffEventFence()
+        XCTAssertTrue(fence.admitWristReceipt(off))
+        XCTAssertFalse(fence.admitWristReceipt(off))
+        fence.invalidateClock(uptime: 10)
+        XCTAssertTrue(fence.admitWristReceipt(off), "a new era must not suppress a real OFF")
+        XCTAssertFalse(fence.admitWristReceipt(off))
+        fence = ExplicitOffEventFence()
+        XCTAssertTrue(fence.admitWristReceipt(off))
+    }
+
     func testExplicitOffFenceRequiresAuthenticatedClockAndOrdersOppositeOpcodes() throws {
         typealias Scope = ExplicitOffEventFence.Scope
         let a = Scope(peer: UUID(), generation: 1, clockRevision: 0)

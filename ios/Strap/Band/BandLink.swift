@@ -11222,6 +11222,12 @@ final class BandLink: NSObject, ObservableObject {
             pendingPipelineDiagnostics.recordRejected("event_duplicate_or_late")
             return
         }
+        // An exact replay cannot repeat contact or capture side effects even
+        // when no clock anchor can order this event. This does not authorize ON.
+        if framed, wristEdge, !liveContactFence.admitWristReceipt(packet) {
+            pendingPipelineDiagnostics.recordRejected("event_duplicate_or_late")
+            return
+        }
         // Contact-only observation precedes independent opcode deduplication: an
         // earlier bad reset cannot suppress a later qualified marker in this fence.
         // Do not alter receipt ordering/dispatch on the actual clock/history path.

@@ -221,6 +221,26 @@ struct ExplicitOffEventFence {
         let clockRevision: Int
     }
     private(set) var epoch: UInt64 = 0
+    // Independent of clock-qualified chronological ordering. Keep a bounded
+    // receipt window per era; replacing this fence on link reset clears it.
+    private var wristReceiptEpoch: UInt64 = 0
+    private var wristReceipts: [BandHardwareEventPacket] = []
+
+    mutating func admitWristReceipt(_ packet: BandHardwareEventPacket) -> Bool {
+        guard packet.event == .wristOn || packet.event == .wristOff,
+              packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              let timestamp = packet.timestamp, timestamp > 0,
+              packet.subsecQ15 != nil, packet.sequenceRaw != nil else { return true }
+        if wristReceiptEpoch != epoch {
+            wristReceiptEpoch = epoch
+            wristReceipts.removeAll(keepingCapacity: true)
+        }
+        guard !wristReceipts.contains(packet) else { return false }
+        wristReceipts.append(packet)
+        if wristReceipts.count > 32 { wristReceipts.removeFirst() }
+        return true
+    }
+
     private var offRevision: UInt64 = 0
     var currentOffRevision: UInt64? { off == nil ? nil : offRevision }
     private var anchor: (scope: Scope, unix: UInt32, subsecQ15: UInt16, uptime: TimeInterval, requestedAfterOff: UInt64?)?
