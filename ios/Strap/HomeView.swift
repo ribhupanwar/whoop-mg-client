@@ -1579,18 +1579,23 @@ struct HomeView: View {
             .padding(.bottom, 9)
 
             HStack(spacing: 0) {
-                ForEach(0..<7) { offset in
-                    let date = Calendar.current.date(byAdding: .day, value: offset - 6, to: Date()) ?? Date()
-                    let key = JournalStore.dayKey(for: date)
-                    NavigationLink(value: Route.journal) {
+                ForEach(JournalDatePresentation.recentDays(through: Date())) { day in
+                    let key = day.key
+                    let hasEntry = store.journalEntries[key] != nil
+                    NavigationLink(value: Route.journalDay(key)) {
                         VStack(spacing: 9) {
-                            Text(date.formatted(.dateTime.weekday(.abbreviated)).uppercased())
+                            Text(day.date.formatted(.dateTime.weekday(.abbreviated)).uppercased())
                                 .font(StrapTypography.body(9, weight: .bold))
-                            Image(systemName: store.journalEntries[key] == nil ? "circle" : "checkmark.circle.fill")
+                            Image(systemName: hasEntry ? "checkmark.circle.fill" : "circle")
                                 .font(StrapTypography.body(20, weight: .light))
-                        }.foregroundStyle(store.journalEntries[key] == nil ? Color.appMuted : Color.appGood)
+                        }.foregroundStyle(hasEntry ? Color.appGood : Color.appMuted)
                             .frame(maxWidth: .infinity)
-                    }.buttonStyle(.plain)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(JournalDatePresentation.title(for: key) ?? "Date unavailable")
+                    .accessibilityValue(store.journalPersistenceError != nil
+                                        ? "Journal needs attention" : (hasEntry ? "Filled" : "Not filled"))
+                    .accessibilityIdentifier("journal.day." + key)
                 }
             }.padding(.vertical, 14)
             NavigationLink(value: Route.journal) {

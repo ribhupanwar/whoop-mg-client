@@ -121,6 +121,22 @@ class TestReV3R26Morphology(unittest.TestCase):
         self.assertAlmostEqual(bpm, 60.0, delta=0.5)
         self.assertGreater(corr, 0.9)
 
+    def test_nonfinite_morphology_configuration_fails_closed(self) -> None:
+        clean = [1000.0 + 100.0 * math.cos(2.0 * math.pi * i / 25.0) for i in range(200)]
+        baseline = assess_window_morphology(clean)
+        self.assertTrue(baseline.accepted)
+        self.assertEqual(
+            assess_window_morphology(clean, max_template_mse=DEFAULT_MAX_TEMPLATE_MSE,
+                                     max_beat_span_cv=None, max_beat_amp_cv=None),
+            baseline,
+        )
+        for name in ("max_template_mse", "motion_gate_g", "max_beat_span_cv", "max_beat_amp_cv"):
+            for value in (float("nan"), float("inf"), -float("inf"), -1.0):
+                with self.subTest(name=name, value=value):
+                    result = assess_window_morphology(clean, **{name: value})
+                    self.assertFalse(result.accepted)
+                    self.assertEqual(result.reason, "invalid_configuration")
+
     def test_hysteresis_20_40_gate(self) -> None:
         gate = MorphologyHysteresisGate(enter_count=20, latch_count=40)
         outputs = [gate.update(True) for _ in range(19)]
