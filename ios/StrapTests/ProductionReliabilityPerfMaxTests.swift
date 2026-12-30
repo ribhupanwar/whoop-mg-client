@@ -1,4 +1,5 @@
 import XCTest
+import SQLite3
 @testable import Strap
 
 final class ProductionReliabilityPerfMaxTests: XCTestCase {
@@ -380,6 +381,262 @@ final class ProductionReliabilityPerfMaxTests: XCTestCase {
         )
         XCTAssertEqual(recoveryBeforeRestart.score, recoveryAfterUpgrade.score)
         XCTAssertNotNil(recoveryAfterUpgrade.score)
+    }
+
+    func testHistoricalRepairCheckpointInvalidatesSavedCorrectionAndCompleteEnvironment() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_796_256_000
+        let sleepStart = base + 7200
+        let wake = sleepStart + 7 * 3600
+        let rr = [960, 1010, 985, 1035, 1000, 970, 1025]
+        let before = (0..<7200).map { makeSample(base + $0, hr: 80, accel: 0.12, rr: []) }
+        let night = (0..<(7 * 3600)).map { index in
+            makeSample(sleepStart + index, hr: 52 + index % 3, accel: 0.008, rr: [rr[index % rr.count]])
+        }
+        let after = (0..<7200).map { makeSample(wake + $0, hr: 82, accel: 0.14, rr: []) }
+        let rows = before + night + after
+        let wakeDate = Date(timeIntervalSince1970: Double(wake - 1))
+        let key = JournalStore.dayKey(for: wakeDate, calendar: calendar)
+        let previous = DayMetrics(dateKey: key, state: "awake", restingHR: nil, lnRMSSD: nil,
+            hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 2, steps: 0, sleepDurationReliable: false)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("historical-repair-correction.sqlite")
+        let database = try HistoryDatabase(url: url)
+        func run(_ overrides: [String: [Int]], _ cache: HistoryAnalysisCache?,
+                 calendar: Calendar) -> DailyAnalysis.HistoricalSleepRepairResult {
+            DailyAnalysis.reconcileHistoricalBrokenSleep([previous], excludingDateKeys: [],
+                sleepCorrections: overrides, sex: .male, maxHR: 185, calendar: calendar,
+                analysisCache: cache) { lower, upper in
+                    rows.filter { lower <= $0.unix && $0.unix <= upper }
+                }
+        }
+        let unedited = run([:], nil, calendar: calendar)
+        let actual = try XCTUnwrap(unedited.sessions.first)
+        XCTAssertEqual(unedited.days.count, 1)
+        XCTAssertFalse(actual.isEdited)
+        let edits = [String(actual.sourceStartUnix): [actual.startUnix + 300, actual.endUnix - 300]]
+        let updated = [String(actual.sourceStartUnix): [actual.startUnix + 600, actual.endUnix - 600]]
+        let editedReference = run(edits, nil, calendar: calendar)
+        let updatedReference = run(updated, nil, calendar: calendar)
+        XCTAssertTrue(editedReference.days.isEmpty)
+        XCTAssertTrue(editedReference.sessions.isEmpty)
+        XCTAssertEqual(updatedReference.days, editedReference.days)
+        XCTAssertEqual(updatedReference.sessions, editedReference.sessions)
+
+        struct Payload: Codable {
+            let day: DayMetrics?
+            let session: SleepSession?
+        }
+        struct LegacyContext: Codable {
+            var sleepRepairRecipe = 1
+            let dateKey: String
+            let previous: DayMetrics
+            let sex: Sex
+            let maxHR: Double?
+            let calendar: String
+            let zone: String
+        }
+        struct CurrentContext: Codable {
+            var sleepRepairRecipe = 3
+            let dateKey: String
+            let previous: DayMetrics
+            let sex: Sex
+            let maxHR: Double?
+            let sleepCorrections: [String: [Int]]
+            let calendar: Calendar
+            let currentCalendar: Calendar
+            let build: SleepUpgradeReconciliation.BuildStamp
+            let operatingSystem: String
+            let onsetRecipe: Int
+            let respirationRecipe: Int
+            let temperaturePersistenceRecipe: Int
+            let oxygenRecipe: String
+        }
+        let cache = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        let interval = try XCTUnwrap(calendar.dateInterval(of: .day, for: wakeDate))
+        let lower = Int(interval.start.timeIntervalSince1970.rounded(.down)) - 12 * 3600
+        let upper = Int(interval.end.timeIntervalSince1970.rounded(.up)) + 6 * 3600
+        let contextRows = rows.filter { lower <= $0.unix && $0.unix <= upper }
+        let repairKey = "historical-sleep-repair-v3:\(key)"
+        let legacy = try XCTUnwrap(cache.ticket(key: repairKey, samples: contextRows,
+            context: LegacyContext(dateKey: key, previous: previous, sex: .male, maxHR: 185,
+                                   calendar: String(describing: calendar.identifier),
+                                   zone: calendar.timeZone.identifier)))
+        // Seed the exact prior cache identity with a refusal. New recipe must
+        // miss this even when all raw rows and settings are otherwise unchanged.
+        XCTAssertEqual(cache.save(Payload(day: nil, session: nil), ticket: legacy), .persisted)
+
+        func verify(_ overrides: [String: [Int]], expected: DailyAnalysis.HistoricalSleepRepairResult,
+                    calendar: Calendar, reuse: Bool) throws {
+            let reopened = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+            let result = run(overrides, reopened, calendar: calendar)
+            XCTAssertEqual(result.days, expected.days)
+            XCTAssertEqual(result.sessions, expected.sessions)
+            if reuse {
+                // Exact outer hit: no nested daily or detector re-evaluation.
+                XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 1)
+                XCTAssertEqual(reopened.telemetrySnapshot().persistedWrites, 0)
+            } else {
+                XCTAssertGreaterThan(reopened.telemetrySnapshot().persistedWrites, 0)
+            }
+        }
+        try verify([:], expected: unedited, calendar: calendar, reuse: false)
+        XCTAssertNil(try database.cachedPayload(key: legacy.key, fingerprint: legacy.fingerprint))
+        try verify([:], expected: unedited, calendar: calendar, reuse: true)
+        // Same immutable raw archive, same legacy nil-bound day: only saved
+        // correction change invalidates the old automatic repair.
+        try verify(edits, expected: editedReference, calendar: calendar, reuse: false)
+        try verify(edits, expected: editedReference, calendar: calendar, reuse: true)
+        try verify(updated, expected: updatedReference, calendar: calendar, reuse: false)
+        try verify(updated, expected: updatedReference, calendar: calendar, reuse: true)
+        try verify([:], expected: unedited, calendar: calendar, reuse: false)
+        try verify([:], expected: unedited, calendar: calendar, reuse: true)
+
+        let stamp = SleepUpgradeReconciliation.BuildStamp.current()
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        func context(build: SleepUpgradeReconciliation.BuildStamp, operatingSystem: String,
+                     onsetRecipe: Int) -> CurrentContext {
+            CurrentContext(dateKey: key, previous: previous, sex: .male, maxHR: 185,
+                sleepCorrections: [:], calendar: calendar, currentCalendar: Calendar.current,
+                build: build, operatingSystem: operatingSystem, onsetRecipe: onsetRecipe,
+                respirationRecipe: DailyAnalysis.respirationRecipe,
+                temperaturePersistenceRecipe: DailyAnalysis.temperaturePersistenceRecipe,
+                oxygenRecipe: OxygenHighSignalEvidence.recipe)
+        }
+        let current = try XCTUnwrap(cache.ticket(key: repairKey, samples: contextRows,
+            context: context(build: stamp, operatingSystem: os, onsetRecipe: SleepDetect.onsetRecipe)))
+        // Prove the test context matches the real current stored fingerprint.
+        XCTAssertNotNil(try database.cachedPayload(key: current.key, fingerprint: current.fingerprint))
+        let otherStamp = SleepUpgradeReconciliation.BuildStamp(buildRevision: stamp.buildRevision + "-different",
+            bundleVersion: stamp.bundleVersion, sleepAlgorithmVersion: stamp.sleepAlgorithmVersion,
+            historyCacheRecipe: stamp.historyCacheRecipe)
+        var olderRecipe = context(build: stamp, operatingSystem: os, onsetRecipe: SleepDetect.onsetRecipe)
+        olderRecipe.sleepRepairRecipe = 2
+        for foreign in [
+            olderRecipe,
+            context(build: otherStamp, operatingSystem: os, onsetRecipe: SleepDetect.onsetRecipe),
+            context(build: stamp, operatingSystem: os + "-different", onsetRecipe: SleepDetect.onsetRecipe),
+            context(build: stamp, operatingSystem: os, onsetRecipe: SleepDetect.onsetRecipe + 1)
+        ] {
+            let ticket = try XCTUnwrap(cache.ticket(key: repairKey, samples: contextRows, context: foreign))
+            XCTAssertNotEqual(ticket.fingerprint, current.fingerprint)
+            XCTAssertEqual(cache.save(Payload(day: nil, session: nil), ticket: ticket), .persisted)
+            try verify([:], expected: unedited, calendar: calendar, reuse: false)
+            try verify([:], expected: unedited, calendar: calendar, reuse: true)
+        }
+
+        // Full Calendar (including week configuration) is a dependency, even
+        // when the queried day key and timezone are unchanged.
+        var changedCalendar = calendar
+        changedCalendar.firstWeekday = calendar.firstWeekday % 7 + 1
+        let changedReference = run([:], nil, calendar: changedCalendar)
+        try verify([:], expected: changedReference, calendar: changedCalendar, reuse: false)
+        try verify([:], expected: changedReference, calendar: changedCalendar, reuse: true)
+    }
+
+    func testHistoricalRepairOuterMissRecomputesInsteadOfCertifyingOrdinaryDailyCheckpoint() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_796_256_000
+        let sleepStart = base + 7200
+        let wake = sleepStart + 7 * 3600
+        let rr = [960, 1010, 985, 1035, 1000, 970, 1025]
+        let before = (0..<7200).map { makeSample(base + $0, hr: 80, accel: 0.12, rr: []) }
+        let night = (0..<(7 * 3600)).map { index in
+            makeSample(sleepStart + index, hr: 52 + index % 3, accel: 0.008, rr: [rr[index % rr.count]])
+        }
+        let after = (0..<7200).map { makeSample(wake + $0, hr: 82, accel: 0.14, rr: []) }
+        let rows = before + night + after
+        let wakeDate = Date(timeIntervalSince1970: Double(wake - 1))
+        let key = JournalStore.dayKey(for: wakeDate, calendar: calendar)
+        let previous = DayMetrics(dateKey: key, state: "awake", restingHR: nil, lnRMSSD: nil,
+            hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: 2, steps: 0, sleepDurationReliable: false)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("repair-inner-daily.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let seed = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        func run(_ cache: HistoryAnalysisCache?, calendar: Calendar)
+            -> DailyAnalysis.HistoricalSleepRepairResult {
+            DailyAnalysis.reconcileHistoricalBrokenSleep([previous], excludingDateKeys: [],
+                sleepCorrections: [:], sex: .male, maxHR: 185, calendar: calendar,
+                analysisCache: cache) { lower, upper in
+                    rows.filter { lower <= $0.unix && $0.unix <= upper }
+                }
+        }
+        let reference = run(nil, calendar: calendar)
+        let measured = try XCTUnwrap(reference.days.first?.restingHR)
+        XCTAssertLessThan(measured, 60)
+        XCTAssertEqual(run(seed, calendar: calendar).days, reference.days)
+
+        // Ordinary daily analysis legitimately has a separate cache. Model a
+        // previously computed, decodable result from another environment using
+        // its actual existing key/fingerprint and identical sensor rows.
+        let interval = try XCTUnwrap(calendar.dateInterval(of: .day, for: wakeDate))
+        let lower = Int(interval.start.timeIntervalSince1970.rounded(.down)) - 12 * 3600
+        let upper = Int(interval.end.timeIntervalSince1970.rounded(.up)) + 6 * 3600
+        let contextRows = rows.filter { lower <= $0.unix && $0.unix <= upper }
+        let periods = SleepDetect.detect(contextRows, calendar: calendar)
+        let sessions = SleepSession.makeAll(samples: contextRows, periods: periods, overrides: [:], calendar: calendar)
+        func ordinary(_ cache: HistoryAnalysisCache) -> [DayMetrics] {
+            DailyAnalysis.metrics(from: contextRows, sex: .male, maxHR: 185, calendar: calendar,
+                                  analyzedSleepSessions: sessions, analysisCache: cache)
+        }
+        XCTAssertEqual(ordinary(seed).first { $0.dateKey == key }?.restingHR, measured)
+        let dailyKey = "recipe:\(HistoryAnalysisCache.recipe):\(HistoryAnalysisCache.dailyKey(key))"
+        func storedInnerReceipt() throws -> (fingerprint: String, payload: Data) {
+            var handle: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+            let connection = try XCTUnwrap(handle)
+            defer { sqlite3_close(connection) }
+            var statement: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(connection,
+                "SELECT fingerprint,result FROM analysis_checkpoint WHERE key = ?", -1, &statement, nil), SQLITE_OK)
+            let query = try XCTUnwrap(statement)
+            defer { sqlite3_finalize(query) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            XCTAssertEqual(sqlite3_bind_text(query, 1, dailyKey, -1, transient), SQLITE_OK)
+            XCTAssertEqual(sqlite3_step(query), SQLITE_ROW)
+            let fingerprint = String(cString: try XCTUnwrap(sqlite3_column_text(query, 0)))
+            let payload = Data(bytes: try XCTUnwrap(sqlite3_column_blob(query, 1)),
+                               count: Int(sqlite3_column_bytes(query, 1)))
+            return (fingerprint, payload)
+        }
+        let stored = try storedInnerReceipt()
+        var oldResult = try XCTUnwrap(JSONSerialization.jsonObject(with: stored.payload) as? [String: Any])
+        // It is still a valid old DayMetrics row, not an invalid cache record.
+        oldResult["restingHR"] = 90.0
+        let oldPayload = try JSONSerialization.data(withJSONObject: oldResult, options: [.sortedKeys])
+        try db.cacheEncoded(oldPayload, key: dailyKey, fingerprint: stored.fingerprint)
+        let ordinaryCache = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        XCTAssertEqual(ordinary(ordinaryCache).first { $0.dateKey == key }?.restingHR, 90)
+        XCTAssertGreaterThan(ordinaryCache.telemetrySnapshot().l2Hits, 0)
+
+        var changed = calendar
+        changed.firstWeekday = calendar.firstWeekday % 7 + 1
+        let expected = run(nil, calendar: changed)
+        XCTAssertEqual(expected.days, reference.days)
+        let reopened = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        let repaired = run(reopened, calendar: changed)
+        XCTAssertEqual(repaired.days, expected.days)
+        XCTAssertEqual(repaired.sessions, expected.sessions)
+        XCTAssertEqual(repaired.days.first?.restingHR, measured)
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 0)
+        XCTAssertEqual(reopened.telemetrySnapshot().persistedWrites, 1)
+        XCTAssertEqual(reopened.telemetrySnapshot().fingerprintedSampleCount, UInt64(contextRows.count))
+        // The now complete outer result is reusable, and no ordinary daily
+        // checkpoint is overwritten just to make historical repair safe.
+        let again = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        XCTAssertEqual(run(again, calendar: changed).days, expected.days)
+        XCTAssertEqual(again.telemetrySnapshot().l2Hits, 1)
+        XCTAssertEqual(again.telemetrySnapshot().persistedWrites, 0)
+        XCTAssertEqual(try db.cachedPayload(key: dailyKey, fingerprint: stored.fingerprint), oldPayload)
     }
 
     // MARK: - Priority 2: HistoryAnalysisCache Numerical Equivalence

@@ -35,7 +35,7 @@ def _offset_summary(offsets):
             "median_absolute_seconds": median(map(abs, offsets)) if offsets else None}
 
 
-def score_episode_streams(streams, *, window_seconds=WINDOW_SECONDS):
+def score_episode_streams(streams, *, window_seconds=WINDOW_SECONDS, labels=LABELS):
     """Score independent streams of (joins_previous, truth, prediction).
 
     Truth is a target, 'unknown' (labelled non-target), or None (unscored).
@@ -44,12 +44,16 @@ def score_episode_streams(streams, *, window_seconds=WINDOW_SECONDS):
     """
     if type(window_seconds) is not int or window_seconds <= 0:
         raise ValueError("window_seconds must be a positive integer")
+    labels = tuple(labels)
+    if not labels or len(set(labels)) != len(labels) or any(
+            not isinstance(label, str) or not label or label == UNKNOWN for label in labels):
+        raise ValueError("invalid target labels")
     fields = ("truth_runs", "detected_truth_runs", "fragmented_truth_runs",
               "predicted_runs", "matched_predicted_runs", "merged_predicted_runs",
               "wrong_only_predicted_runs", "unmatched_mixed_predicted_runs",
               "unscored_only_predicted_runs", "correct_predicted_windows",
               "wrong_predicted_windows", "unscored_predicted_windows")
-    counts = {label: Counter(dict.fromkeys(fields, 0)) for label in LABELS}
+    counts = {label: Counter(dict.fromkeys(fields, 0)) for label in labels}
     starts = defaultdict(list)
     ends = defaultdict(list)
     for stream in streams:
@@ -57,9 +61,9 @@ def score_episode_streams(streams, *, window_seconds=WINDOW_SECONDS):
         for i, (joins, truth, prediction) in enumerate(rows):
             if not isinstance(joins, bool) or (i == 0 and joins):
                 raise ValueError("invalid stream continuity")
-            if truth not in (*LABELS, UNKNOWN, None) or prediction not in (*LABELS, UNKNOWN):
+            if truth not in (*labels, UNKNOWN, None) or prediction not in (*labels, UNKNOWN):
                 raise ValueError("invalid activity label")
-        for label in LABELS:
+        for label in labels:
             c = counts[label]
             truth_runs = _runs(rows, label, 1)
             predicted_runs = _runs(rows, label, 2)
@@ -107,4 +111,4 @@ def score_episode_streams(streams, *, window_seconds=WINDOW_SECONDS):
                 if _boundary_observed(rows, tb) and _boundary_observed(rows, pb):
                     ends[label].append((pb - tb) * window_seconds)
     return {label: {**counts[label], "start_error": _offset_summary(starts[label]),
-                    "end_error": _offset_summary(ends[label])} for label in LABELS}
+                    "end_error": _offset_summary(ends[label])} for label in labels}

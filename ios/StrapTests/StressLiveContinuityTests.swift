@@ -170,6 +170,12 @@ final class StressLiveContinuityTests: XCTestCase {
         XCTAssertEqual(shadow.ingest(f3, requiredDeviceToken: tokenA, currentGeneration: 1), .accepted)
         XCTAssertEqual(shadow.stats.acceptedPackets, 3)
         XCTAssertEqual(shadow.stats.sameReceiptSecondDistinctCount, 2)
+        var replay = LiveMeasurementShadowWindow()
+        XCTAssertNotEqual(replay, shadow)
+        for frame in [f1, f2, f3] {
+            XCTAssertEqual(replay.ingest(frame, requiredDeviceToken: tokenA, currentGeneration: 1), .accepted)
+        }
+        XCTAssertEqual(replay, shadow)
 
         // 2. Exact duplicate is idempotent and does not count extra beats
         XCTAssertEqual(shadow.ingest(f1, requiredDeviceToken: tokenA, currentGeneration: 1), .ignoredDuplicate)

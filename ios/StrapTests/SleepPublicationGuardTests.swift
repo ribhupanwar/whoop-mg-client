@@ -18,6 +18,28 @@ final class SleepPublicationGuardTests: XCTestCase {
             retainedAdvanced: false, retryAttempts: 0), .publish)
     }
 
+    func testSameTailCalendarChangeIsBoundedAndSameZoneIsNotStale() throws {
+        var captured = Calendar(identifier: .gregorian)
+        captured.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        var changed = captured
+        changed.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        XCTAssertFalse(SleepPublicationGuard.calendarChanged(captured: captured, current: captured))
+        XCTAssertTrue(SleepPublicationGuard.calendarChanged(captured: captured, current: changed))
+        var changedIdentifier = Calendar(identifier: .buddhist)
+        changedIdentifier.timeZone = captured.timeZone
+        XCTAssertTrue(SleepPublicationGuard.calendarChanged(captured: captured, current: changedIdentifier))
+        let drift = SleepPublicationGuard.calendarChanged(captured: captured, current: changed)
+        XCTAssertEqual(SleepPublicationGuard.fullResultDecision(
+            sleepGenerationChanged: drift, tailStale: false,
+            retainedAdvanced: false, retryAttempts: 0), .retryFromFreshSnapshot)
+        XCTAssertEqual(SleepPublicationGuard.fullResultDecision(
+            sleepGenerationChanged: drift, tailStale: false,
+            retainedAdvanced: false, retryAttempts: SleepPublicationGuard.maxFullRecalcRetries), .deferToNextTrigger)
+        XCTAssertEqual(SleepPublicationGuard.fullResultDecision(
+            sleepGenerationChanged: SleepPublicationGuard.calendarChanged(captured: changed, current: changed),
+            tailStale: false, retainedAdvanced: false, retryAttempts: 1), .publish)
+    }
+
     func testSameTailMorningPublicationBlocksOlderFullResult() {
         // Morning publishes a completed session at the same tail, so the tail check passes.
         let tailStale = SleepReliabilityV5.isStaleRecalculation(

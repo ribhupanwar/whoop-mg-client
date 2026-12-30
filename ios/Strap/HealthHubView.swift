@@ -15,6 +15,18 @@ struct HealthHubView: View {
                 healthspanHero
                 healthMonitorCard
                 stressMonitorCard
+                if !demo {
+                    NavigationLink(value: Route.dataQuality) {
+                        Panel {
+                            Label("Data Quality Center", systemImage: "checkmark.shield")
+                                .font(StrapTypography.body(14, weight: .semibold))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("healthHub.dataQuality.open")
+                    .padding(.bottom, 11)
+                }
                 if !demo, MGEcgPacket.isMG(model: store.band.currentBandModel)
                     || store.band.durableRevisionFrameCounts[16, default: 0] > 0
                     || store.band.durableRevisionFrameCounts[17, default: 0] > 0 {
@@ -160,7 +172,8 @@ struct HealthHubView: View {
     // MARK: Health Monitor card (drill-in)
 
     private var healthMonitorCard: some View {
-        NavigationLink(value: Route.health) {
+        let summary = HealthMonitorPresentationSummary(store.healthMonitor)
+        return NavigationLink(value: Route.health) {
             VStack(alignment: .leading, spacing: 17) {
                 HStack {
                     Text("HEALTH MONITOR")
@@ -184,16 +197,34 @@ struct HealthHubView: View {
                     monitorCheck("HRV", icon: StrapIcon.Metric.hrv, reading: store.healthMonitor[.hrv])
                     monitorCheck("Skin temp", icon: StrapIcon.Metric.skinTemp, reading: store.healthMonitor[.temperature])
                 }
-                HStack(spacing: 10) {
-                    Image(systemName: monitorCount == HealthVital.allCases.count ? "checkmark.square.fill" : "exclamationmark.square")
-                        .foregroundStyle(monitorCount == HealthVital.allCases.count ? Color.appGood : Color.appMuted)
-                    Text("\(monitorCount) of \(HealthVital.allCases.count) nightly metrics within personal range")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(demo ? "Sample metrics" : summary.comparedText)
                         .font(StrapTypography.body(12, weight: .semibold))
-                    Spacer()
+                    if !demo {
+                        if summary.freshness == .recalculating {
+                            Text("Updating health metrics…").font(StrapTypography.body(11))
+                        }
+                        if let comparison = summary.comparisonText {
+                            Text(comparison).font(StrapTypography.body(11))
+                        }
+                        if let availability = summary.availabilityText {
+                            Text(availability).font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                        }
+                        Text(summary.observation.compactText)
+                            .font(StrapTypography.body(11))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(11)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.appRaised))
-                Text("Captured does not mean clinically validated or within range. SpO₂ is an unvalidated candidate; respiratory rate is an RSA estimate.")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(demo ? "Sample metrics" : summary.accessibilityText)
+                .accessibilityIdentifier("healthHub.monitor.comparisonSummary")
+                Text("Personal ranges are not clinical limits. SpO₂ and skin temperature are unverified estimates; respiratory rate is an RSA estimate.")
                     .font(StrapTypography.body(10))
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -208,13 +239,20 @@ struct HealthHubView: View {
         .padding(.bottom, 11)
     }
 
-    private var monitorCount: Int {
-        store.healthMonitor.readings.filter(\.verifiedWithinRange).count
-    }
-
     private func monitorCheck(_ label: String, icon: String, reading: HealthReading, status: String? = nil) -> some View {
-        let present = demo || reading.value != nil
-        let verified = !demo && reading.verifiedWithinRange
+        let presentation = HealthMonitorReadingPresentation(reading)
+        let updating = store.healthMonitor.freshness == .recalculating
+        // The live-HR tile is separate from all five overnight comparisons.
+        let present = demo || (status != nil ? reading.value != nil : presentation.category.isPresent)
+        let tone = demo || updating || status != nil ? HealthMonitorPresentationTone.neutral : presentation.category.tone
+        let color: Color
+        switch tone {
+        case .positive: color = .appGood
+        case .caution: color = .appWarn
+        case .neutral: color = .appMuted
+        }
+        let symbol = demo || status != nil ? "minus.circle" :
+            (updating ? "clock" : presentation.category.symbol)
         return VStack(spacing: 9) {
             ZStack {
                 Circle()
@@ -234,13 +272,14 @@ struct HealthHubView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .foregroundStyle(Color.appFG)
-            Image(systemName: verified ? "checkmark.circle.fill" : "minus.circle")
+            Image(systemName: symbol)
                 .font(.system(size: 17))
-                .foregroundStyle(verified ? Color.appGood : Color.appMuted)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label), \(status ?? reading.statusText)")
+        .accessibilityLabel("\(label), \(demo ? "sample" : status ?? presentation.status)")
     }
 
     // MARK: Stress Monitor card (drill-in)

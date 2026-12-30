@@ -55,12 +55,16 @@ struct MetricDay: Identifiable {
     var dailyVitals: DailyMetricPresentation? = nil
     // Presentation only; never changes the recorded daily archive.
     var currentLocalStrain: Double? = nil
+    // Set only by AppStore after checking the current accepted session,
+    // source/archive identity and existing sleep publication generation.
+    var qualifiedLatestMatchesPendingArchive = false
     /// Deduplicated Apple Health daily step backfill used when band steps are nil
     /// or confirmed partial (`resolvedStepProvenance == "apple_health_replaces_partial_band"`).
     var stepBackfill: Int? = nil
     var resolvedStepProvenance: String? = nil
-    var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
+    var allowsImportedSleep: Bool { recorded?.state != "sleep_pending" && recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
+        if recorded?.state == "sleep_pending" && LatestNightDisplay.governs(metric) { return false }
         if dailyVitals != nil && (metric == .hrv || metric == .rhr || metric == .respiration) { return false }
         if latestNight != nil && LatestNightDisplay.governs(metric) { return false }
         guard imported != nil else { return false }
@@ -78,6 +82,11 @@ struct MetricDay: Identifiable {
     var id: String { key }
 
     func value(_ metric: DetailMetric) -> Double? {
+        if recorded?.state == "sleep_pending" && LatestNightDisplay.governs(metric) {
+            guard qualifiedLatestMatchesPendingArchive, let latestNight,
+                  latestNight.dateKey == key, !latestNight.pending else { return nil }
+            return latestNight.value(metric)
+        }
         if let dailyVitals {
             if metric == .hrv { return dailyVitals.hrv }
             if metric == .rhr { return dailyVitals.rhr }

@@ -28,7 +28,10 @@ enum SleepRecoveryVault {
         var result: [Candidate] = []
         func appendCandidates(_ data: Data, provenance: String) {
             guard let summary = try? JSONDecoder().decode(CaptureSummary.self, from: data) else { return }
-            for session in summary.sleepSessions ?? [] where session.endUnix > session.startUnix {
+            // The current evaluation is not a qualified recoverable stage result.
+            // Keep complete archived snapshots intact; do not auto-promote pending records.
+            let excluded = summary.provisionalHeldWakeSessionIDs
+            for session in summary.sleepSessions ?? [] where session.endUnix > session.startUnix && !excluded.contains(session.lifecycleID) {
                 result.append(Candidate(session: session, provenance: provenance))
             }
         }

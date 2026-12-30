@@ -73,7 +73,13 @@ final class LiveHeartRateStateTests: XCTestCase {
 
         // Out-of-range intervals and an unsupported count must not become HRV inputs.
         XCTAssertEqual(Type40HeartRate.parse(prefix + [1, 0xC7, 0x00])?.rrMS, [])
-        XCTAssertEqual(Type40HeartRate.parse(prefix + [5] + [UInt8](repeating: 0, count: 10))?.rrMS, [])
+        // A full-length malformed count still has a separate wear-state byte at 18.
+        var unsupported = prefix + [5] + [UInt8](repeating: 0, count: 10)
+        unsupported[18] = 1 // explicitly on wrist; do not mistake RR bytes for wear state
+        XCTAssertEqual(Type40HeartRate.parse(unsupported)?.rrMS, [])
+        XCTAssertEqual(Type40HeartRate.parse(unsupported)?.bpm, 82)
+        unsupported[18] = 0
+        XCTAssertNil(Type40HeartRate.parse(unsupported), "Explicit off-wrist must not publish live HR")
     }
 
     func testType40ZeroCountAndInvalidIntervalsKeepOnlyMeasuredBPM() {

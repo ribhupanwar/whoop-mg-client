@@ -294,7 +294,11 @@ def build_torch_cnn(num_classes: int, in_channels: int = 9, use_context: bool = 
 
 
 def boundary_error_stats(true_labels: Sequence[str], pred_labels: Sequence[str], window_seconds: float = 10.0) -> dict[str, float]:
-    """Compute mean absolute transition-boundary error (seconds) between contiguous label runs."""
+    """Legacy nearest-edge descriptive heuristic for a single contiguous label run.
+
+    Not valid physical timing evidence for label-aligned/compressed windows,
+    independent subjects, or missing intervals. Use fixed-clock episode metrics.
+    """
     def transitions(seq: Sequence[str]) -> list[int]:
         return [i for i in range(1, len(seq)) if seq[i] != seq[i - 1]]
 
@@ -319,9 +323,18 @@ def classification_summary(
     *,
     unknown_label: str = "unknown_jump",
     abstain_label: str = "abstain",
-) -> dict[str, float]:
-    """Compute closed/open-set accuracy, macro F1, precision, recall, coverage, and unknown FP rate."""
+) -> dict[str, object]:
+    """Score aligned labels; known-only accuracy is not overall accepted precision."""
+    known_labels = tuple(known_labels)
     known_set = set(known_labels)
+    if (len(y_true) != len(y_pred) or not known_labels
+            or len(known_set) != len(known_labels)
+            or unknown_label == abstain_label or {unknown_label, abstain_label} & known_set):
+        raise ValueError("invalid classification evaluation shape or labels")
+    if any(y not in known_set and y != unknown_label for y in y_true):
+        raise ValueError("unsupported truth label")
+    if any(y not in known_set and y != abstain_label for y in y_pred):
+        raise ValueError("unsupported prediction label")
     known_total = 0
     known_accepted = 0
     known_correct = 0
@@ -332,7 +345,10 @@ def classification_summary(
     fp = {c: 0 for c in known_labels}
     fn = {c: 0 for c in known_labels}
 
+    confusion = {y: dict.fromkeys((*known_labels, abstain_label), 0)
+                 for y in (*known_labels, unknown_label)}
     for yt, yp in zip(y_true, y_pred):
+        confusion[yt][yp] += 1
         if yt == unknown_label:
             unknown_total += 1
             if yp == abstain_label:
@@ -366,12 +382,20 @@ def classification_summary(
         recs.append(r)
         f1s.append(f)
 
+    unknown_false_accepted = unknown_total - unknown_rejected
+    accepted_total = known_accepted + unknown_false_accepted
     return {
         "known_total": float(known_total),
         "known_accepted": float(known_accepted),
         "known_correct": float(known_correct),
         "coverage": round(known_accepted / known_total, 4) if known_total else 0.0,
+        # Legacy key retains exact known-only definition for historical comparison.
         "accepted_accuracy": round(known_correct / known_accepted, 4) if known_accepted else 0.0,
+        "known_accepted_accuracy": round(known_correct / known_accepted, 4) if known_accepted else 0.0,
+        "accepted_precision_including_unknown": round(known_correct / accepted_total, 4) if accepted_total else None,
+        "accepted_total": accepted_total,
+        "unknown_false_accepted": unknown_false_accepted,
+        "confusion": confusion,
         "overall_known_accuracy": round(known_correct / known_total, 4) if known_total else 0.0,
         "macro_precision": round(sum(precs) / len(precs), 4) if precs else 0.0,
         "macro_recall": round(sum(recs) / len(recs), 4) if recs else 0.0,

@@ -5,6 +5,11 @@ Compares on identical disjoint splits: TRAIN=(2,3,4,5), CAL=(6,7), TEST=(8,9,10)
   2. Existing TITAN: `whoop.titan_activity_intelligence` (hierarchical multi-prototype)
   3. Shadow candidate: `whoop.titan_neural_shadow` (compact 1D CNN, CPU FP32 + temporal EMA)
 
+Classification metrics on the historical label-aligned windows are retained
+for comparison, not physical timing. Temporal evidence is evaluated on the
+fixed nominal sample clock, keeping unlabelled sensor context and gaps.
+Use --baseline-only for a dependency-free paired replay.
+
 Run with PyTorch venv:
   C:\\STRAP-MCP\\venvs\\titan\\Scripts\\python.exe -m tools.benchmark_titan_hybrid_cnn_shadow C:\\STRAP-MCP\\datasets\\mhealth\\MHEALTHDATASET
 """
@@ -17,11 +22,8 @@ import math
 from pathlib import Path
 import time
 
-import numpy as np
-import torch
-import torch.nn as nn
-
 from tools.benchmark_activity_mhealth import CALIBRATION, LABELS, TEST, TRAIN
+from tools.titan_temporal_evidence import fixed_clock_evaluation
 from whoop.accuracy.activity_family import MHEALTH_DOMAIN, features as af_features, fit as af_fit
 from whoop.accuracy.activity_family_calibration import calibrate as af_calibrate
 from whoop.titan_activity_intelligence import (
@@ -31,8 +33,6 @@ from whoop.titan_activity_intelligence import (
     score_titan_classifier,
 )
 from whoop.titan_neural_shadow import (
-    aggregate_temporal_probabilities,
-    boundary_error_stats,
     build_orientation_aware_tensor,
     build_torch_cnn,
     classification_summary,
@@ -43,7 +43,8 @@ from whoop.titan_neural_shadow import (
 )
 
 
-def softmax_np(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+def softmax_np(logits, temperature: float = 1.0):
+    import numpy as np
     return np.asarray([softmax_row(row.tolist(), temperature) for row in logits], dtype=np.float64)
 
 
@@ -70,26 +71,26 @@ def load_raw_windows(root: Path, subjects: tuple[int, ...]) -> list[tuple[int, l
                 buf.append([v / 9.80665 if i < 3 else v for i, v in enumerate(vals)])
                 if len(buf) == 500:
                     axes = [[sum(r[k] for r in buf[i : i + 5]) / 5.0 for i in range(0, 500, 5)] for k in range(6)]
-                    rows.append((subj, axes, LABELS[raw_lbl]))
+                    if all(math.isfinite(v) for a in axes for v in a):
+                        rows.append((subj, axes, LABELS[raw_lbl]))
                     buf = []
     return rows
 
 
-def run_benchmark(root: Path, *, seed: int = 20261223, epochs: int = 45) -> dict:
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    torch.set_num_threads(1)
-
+def run_benchmark(root: Path, *, seed: int = 20261223, epochs: int = 45,
+                  baseline_only: bool = False) -> dict:
     train_rows = load_raw_windows(root, TRAIN)
     cal_rows = load_raw_windows(root, CALIBRATION)
     test_rows = load_raw_windows(root, TEST)
 
-    # Assert strict subject disjointness
-    assert not ({r[0] for r in train_rows} & {r[0] for r in cal_rows})
-    assert not ({r[0] for r in train_rows} & {r[0] for r in test_rows})
-    assert not ({r[0] for r in cal_rows} & {r[0] for r in test_rows})
-
+    # Verify explicit nonempty frozen subject membership, including in -O.
+    groups = ({r[0] for r in train_rows}, {r[0] for r in cal_rows}, {r[0] for r in test_rows})
+    if (groups != (set(TRAIN), set(CALIBRATION), set(TEST))
+            or groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2]):
+        raise ValueError("invalid or incomplete frozen subject split")
     known_labels = sorted({y for _, _, y in train_rows if y != "unknown_jump"})
+    if set(known_labels) != set(LABELS.values()) - {"unknown_jump"}:
+        raise ValueError("incomplete known training label set")
     lbl_to_idx = {l: i for i, l in enumerate(known_labels)}
     y_test = [y for _, _, y in test_rows]
 
@@ -134,6 +135,55 @@ def run_benchmark(root: Path, *, seed: int = 20261223, epochs: int = 45) -> dict
         titan_closed_preds.append(p.top_label or "abstain")
         titan_open_preds.append(p.accepted_label or "abstain")
     titan_ms = (time.perf_counter() - t0) * 1000.0 / max(1, len(test_rows))
+
+    def fixed_subjects():
+        for subject in TEST:
+            with (root / f"mHealth_subject{subject}.log").open(encoding="utf-8") as f:
+                yield subject, f
+
+    def baseline_prediction(axes):
+        fv = af_features(axes)
+        return (af_pol.decide(fv, MHEALTH_DOMAIN) if fv is not None else None) or "abstain"
+
+    def titan_prediction(a):
+        fv = extract_titan_cardio_features(*a, sample_rate_hz=10.0)
+        return score_titan_classifier(fv, titan_bundle, use_calibrated_limits=True).accepted_label or "abstain"
+
+    predictors = {"activity_family": baseline_prediction, "titan_hierarchical": titan_prediction}
+    af_sum = classification_summary(y_test, af_open_preds, known_labels)
+    af_closed = classification_summary(y_test, af_closed_preds, known_labels)
+    ti_sum = classification_summary(y_test, titan_open_preds, known_labels)
+    ti_closed = classification_summary(y_test, titan_closed_preds, known_labels)
+    report = {
+        "split": {"train_subjects": list(TRAIN), "cal_subjects": list(CALIBRATION), "test_subjects": list(TEST)},
+        "window_counts": {"train_known": len(af_train), "cal_known": len(af_cal), "test_total": len(test_rows)},
+        "known_labels": known_labels,
+        "label_aligned_note": "Historical classification comparison only; not stream timing or transition evidence.",
+        "activity_family_baseline": {
+            "open_set": af_sum,
+            "closed_set_accuracy": af_closed["overall_known_accuracy"],
+            "closed_set_macro_f1": af_closed["macro_f1"],
+            "latency_ms_per_window": round(af_ms, 4),
+        },
+        "titan_hierarchical_baseline": {
+            "open_set": ti_sum,
+            "closed_set_accuracy": ti_closed["overall_known_accuracy"],
+            "closed_set_macro_f1": ti_closed["macro_f1"],
+            "latency_ms_per_window": round(titan_ms, 4),
+        },
+    }
+    if baseline_only:
+        report["fixed_clock_temporal_replay"] = fixed_clock_evaluation(fixed_subjects(), known_labels, predictors)
+        report["cnn_status"] = "not_run_baseline_only"
+        return report
+
+    # Keep dependencies optional for actual stdlib-only baseline validation.
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    torch.set_num_threads(1)
 
     # 3. Shadow lightweight 1D CNN (9-ch orientation-aware tensor)
     def make_xy(rows, include_unknown=False):
@@ -199,17 +249,6 @@ def run_benchmark(root: Path, *, seed: int = 20261223, epochs: int = 45) -> dict
         for p in test_probs
     ]
 
-    # Temporal EMA probability aggregation per subject (no cross-subject bleed)
-    cnn_ema_preds: list[str] = []
-    pos = 0
-    for subj in TEST:
-        n_sub = sum(1 for r in test_rows if r[0] == subj)
-        agg = aggregate_temporal_probabilities(test_probs[pos : pos + n_sub].tolist(), alpha=0.65)
-        for p in agg:
-            pa = np.asarray(p)
-            cnn_ema_preds.append(known_labels[int(np.argmax(pa))] if float(np.max(pa)) >= thresh else "abstain")
-        pos += n_sub
-
     # Top-3 recall on known test rows
     top3_hits = 0
     known_n = 0
@@ -221,48 +260,32 @@ def run_benchmark(root: Path, *, seed: int = 20261223, epochs: int = 45) -> dict
         if yt_lbl in top3:
             top3_hits += 1
 
-    af_sum = classification_summary(y_test, af_open_preds, known_labels)
-    af_closed = classification_summary(y_test, af_closed_preds, known_labels)
-    ti_sum = classification_summary(y_test, titan_open_preds, known_labels)
-    ti_closed = classification_summary(y_test, titan_closed_preds, known_labels)
     cn_sum = classification_summary(y_test, cnn_open_preds, known_labels)
     cn_closed = classification_summary(y_test, cnn_closed_preds, known_labels)
-    cn_ema = classification_summary(y_test, cnn_ema_preds, known_labels)
 
-    return {
-        "split": {"train_subjects": list(TRAIN), "cal_subjects": list(CALIBRATION), "test_subjects": list(TEST)},
-        "window_counts": {"train_known": len(x_tr), "cal_known": len(x_ca), "test_total": len(test_rows)},
-        "known_labels": known_labels,
-        "activity_family_baseline": {
-            "open_set": af_sum,
-            "closed_set_accuracy": af_closed["overall_known_accuracy"],
-            "closed_set_macro_f1": af_closed["macro_f1"],
-            "latency_ms_per_window": round(af_ms, 4),
-            "boundary_error": boundary_error_stats(y_test, af_open_preds),
-        },
-        "titan_hierarchical_baseline": {
-            "open_set": ti_sum,
-            "closed_set_accuracy": ti_closed["overall_known_accuracy"],
-            "closed_set_macro_f1": ti_closed["macro_f1"],
-            "latency_ms_per_window": round(titan_ms, 4),
-            "boundary_error": boundary_error_stats(y_test, titan_open_preds),
-        },
-        "titan_shadow_1d_cnn": {
-            "open_set": cn_sum,
-            "open_set_temporal_ema": cn_ema,
-            "closed_set_accuracy": cn_closed["overall_known_accuracy"],
-            "closed_set_macro_f1": cn_closed["macro_f1"],
-            "top3_known_accuracy": round(top3_hits / max(1, known_n), 4),
-            "temperature": round(temp, 4),
-            "open_set_threshold": round(thresh, 4),
-            "train_seconds": round(train_s, 3),
-            "latency_ms_per_window_cpu_batch1": round(cnn_ms, 4),
-            "boundary_error": boundary_error_stats(y_test, cnn_open_preds),
-            "boundary_error_temporal_ema": boundary_error_stats(y_test, cnn_ema_preds),
-            "complexity": estimate_cnn_macs(seq_len=100, in_channels=9, num_classes=len(known_labels)),
-            "note": "Shadow research only; no CoreML weight file exported (coremltools unavailable on Windows host).",
-        },
+    def cnn_probability(axes):
+        tensor = np.asarray([build_orientation_aware_tensor(axes)], dtype=np.float32)
+        with torch.no_grad():
+            logits = model(torch.from_numpy((tensor - mean) / std)).numpy()[0]
+        return softmax_row(logits.tolist(), temp)
+
+    report["fixed_clock_temporal_replay"] = fixed_clock_evaluation(
+        fixed_subjects(), known_labels, predictors,
+        probability_predictor=cnn_probability, threshold=thresh,
+    )
+    report["titan_shadow_1d_cnn"] = {
+        "open_set": cn_sum,
+        "closed_set_accuracy": cn_closed["overall_known_accuracy"],
+        "closed_set_macro_f1": cn_closed["macro_f1"],
+        "top3_known_accuracy": round(top3_hits / max(1, known_n), 4),
+        "temperature": round(temp, 4),
+        "open_set_threshold": round(thresh, 4),
+        "train_seconds": round(train_s, 3),
+        "latency_ms_per_window_cpu_batch1": round(cnn_ms, 4),
+        "complexity": estimate_cnn_macs(seq_len=100, in_channels=9, num_classes=len(known_labels)),
+        "note": "Shadow only; label-aligned timing and compressed EMA are not temporal evidence. See fixed-clock replay.",
     }
+    return report
 
 
 def main() -> None:
@@ -270,9 +293,10 @@ def main() -> None:
     p.add_argument("root", type=Path)
     p.add_argument("--seed", type=int, default=20261223)
     p.add_argument("--epochs", type=int, default=45)
+    p.add_argument("--baseline-only", action="store_true", help="Run both unchanged baselines without optional PyTorch.")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args()
-    res = run_benchmark(args.root, seed=args.seed, epochs=args.epochs)
+    res = run_benchmark(args.root, seed=args.seed, epochs=args.epochs, baseline_only=args.baseline_only)
     text = json.dumps(res, indent=2)
     if args.out is not None:
         args.out.write_text(text, encoding="utf-8")

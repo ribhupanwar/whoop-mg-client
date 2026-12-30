@@ -18,11 +18,24 @@ class StrapPresentationTests(unittest.TestCase):
         health = (IOS_DIR / "HealthView.swift").read_text(encoding="utf-8")
         self.assertNotIn('String(format: "≈%.0f", $0)', health)
         self.assertIn('healthMetric("BLOOD OXYGEN (SpO₂)"', health)
-        self.assertIn('value: "—",', health)
-        self.assertIn('unit: "", reading: oxygen', health)
+        start = health.index('healthMetric("BLOOD OXYGEN (SpO₂)"')
+        tile = health[start:health.index('healthMetric("RHR"', start)]
+        self.assertIn('value: oxygenEstimate ?? "—"', tile)
+        self.assertIn('unit: "", reading: oxygen', tile)
         self.assertNotIn("nightlyOxygenCandidate", health)
-        self.assertIn("reading.verifiedWithinRange || reading.monitorShowsPositiveDirection", health)
-        self.assertIn("positive ? Color.healthMonitorGood :", health)
+        presentation = (IOS_DIR / "HealthMonitorPresentation.swift").read_text(encoding="utf-8")
+        self.assertIn('reading.status == .withinRange, range.contains(value)', presentation)
+        self.assertIn('reading.status == .outsideRange, !range.contains(value)', presentation)
+        self.assertIn('if reading.monitorShowsPositiveDirection', presentation)
+        self.assertIn('case .withinRange, .favorableDeparture: return .positive', presentation)
+        self.assertIn('case .estimate, .baselinePending, .unavailable: return .neutral', presentation)
+        self.assertIn('demo || updating ? HealthMonitorPresentationTone.neutral : presentation.category.tone', health)
+        self.assertIn('case .positive: tint = .healthMonitorGood', health)
+        self.assertIn('var mathematicalOutside: Int { favorableOutside + otherOutside }', presentation)
+        self.assertIn('var compared: Int { within + favorableOutside + otherOutside }', presentation)
+        for view in (health, (IOS_DIR / "HomeView.swift").read_text(encoding="utf-8"),
+                     (IOS_DIR / "HealthHubView.swift").read_text(encoding="utf-8")):
+            self.assertIn('HealthMonitorPresentationSummary(', view)
 
     def test_home_keeps_device_sync_and_score_navigation_addressable(self):
         home = (IOS_DIR / "HomeView.swift").read_text(encoding="utf-8")

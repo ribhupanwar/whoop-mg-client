@@ -54,7 +54,7 @@ enum StressEngineV2 {
         let wearing: Bool        // band on wrist
         let source: StressSource // which live RR source contributed, if any
         let rrDurationSeconds: Double // sum of valid RR durations (s)
-        var samples: [V18Sample] = [] // per-second historical samples for gap-aware HRV
+        var samples: ArraySlice<V18Sample> = [] // immutable canonical slice for gap-aware HRV
         var liveSamples: [LiveSample] = [] // selected, deduplicated transport only
         var validHRSeconds: Int = 0
         var observedRRSeconds: Int = 0
@@ -266,7 +266,7 @@ enum StressEngineV2 {
         let calibrationDeviceID = personalArchiveCalibration ? nil : deviceID
         let calibration = reuseCalibration ? loadCalibration(deviceID: calibrationDeviceID) : nil
         // 1. Deduplicate samples by second, preferring richer RR payloads.
-        let ordered = HistoricalCaptureRecovery.merged(samples.filter { $0.unix > 0 && $0.unix <= nowUnix }).values.sorted { $0.unix < $1.unix }
+        let ordered = orderedArchiveSamples(samples, through: nowUnix)
         // 2. Scope retained live evidence to the worn device recorded at receipt.
         let deviceToken = LiveRRRecord.stressDeviceToken(deviceID)
         let wearableHistoryMinutes = Set(ordered.lazy.filter(\.wearing).map {
@@ -515,10 +515,25 @@ enum StressEngineV2 {
 
     // MARK: - Minute evidence construction
 
+    /// Canonical archive rows have one chronological observation per second.
+    /// Verify that invariant before sharing a bounded slice; arbitrary inputs
+    /// retain the exact whole-record replay winner and timestamp sort.
+    private static func orderedArchiveSamples(_ samples: [V18Sample], through nowUnix: Int)
+        -> ArraySlice<V18Sample> {
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            let lower = samples.firstIndex(where: { $0.unix > 0 }) ?? samples.endIndex
+            let upper = samples.firstIndex(where: { $0.unix > nowUnix }) ?? samples.endIndex
+            return lower < upper ? samples[lower..<upper] : []
+        }
+        return HistoricalCaptureRecovery.merged(samples.filter { $0.unix > 0 && $0.unix <= nowUnix })
+            .values.sorted { $0.unix < $1.unix }[...]
+    }
+
     /// Preserve the original invalid-beat slots, but reject entire seconds that
     /// cannot supply trustworthy worn RR. Removing a rejected second creates a
     /// hard timestamp boundary in the shared HRV estimator.
-    private static func qualifiedHistoricalRRRows(_ rows: [V18Sample]) -> [V18Sample] {
+    private static func qualifiedHistoricalRRRows<C: Collection>(_ rows: C) -> [V18Sample]
+        where C.Element == V18Sample {
         rows.filter {
             $0.wearing && (35...220).contains($0.heartRate) && $0.rrPaddingValid &&
                 ($0.dynamicAccelG.map { $0.isFinite && (0...0.10).contains($0) } ?? true)
@@ -526,24 +541,33 @@ enum StressEngineV2 {
     }
 
     private static func buildMinuteEvidence(
-        from samples: [V18Sample],
+        from rows: ArraySlice<V18Sample>,
         liveByMinute: [Int: [LiveRRRecord]],
         sleepWindows: [(start: Int, end: Int)],
         workoutWindows: [(start: Int, end: Int)],
         nowUnix: Int
     ) -> [MinuteEvidence] {
-        // Group samples by minute, deduplicating by second.
-        var byMinute: [Int: [V18Sample]] = [:]
-        for sample in samples {
-            let minute = sample.unix / scoringCadenceSeconds * scoringCadenceSeconds
-            byMinute[minute, default: []].append(sample)
+        // orderedArchiveSamples establishes strict chronology and uniqueness.
+        // Keep minute ranges on its shared immutable storage instead of
+        // allocating another full history of per-minute V18 arrays.
+        var byMinute: [Int: Range<Int>] = [:]
+        var start = rows.startIndex
+        var previousMinute: Int?
+        for index in rows.indices {
+            let minute = rows[index].unix / scoringCadenceSeconds * scoringCadenceSeconds
+            if let previousMinute, minute != previousMinute {
+                byMinute[previousMinute] = start..<index
+                start = index
+            }
+            previousMinute = minute
         }
+        if let previousMinute { byMinute[previousMinute] = start..<rows.endIndex }
 
         var evidence: [MinuteEvidence] = []
         let allMinutes = Set(byMinute.keys).union(Set(liveByMinute.keys)).sorted()
 
         for minute in allMinutes {
-            let samples = byMinute[minute] ?? []
+            let samples = byMinute[minute].map { rows[$0] } ?? []
             let live = liveByMinute[minute] ?? []
 
             // Canonical HR: median across valid wearing seconds in this minute (not a single-second fluke).
@@ -618,7 +642,7 @@ enum StressEngineV2 {
                 wearing: wearing,
                 source: source,
                 rrDurationSeconds: rrDuration,
-                samples: samples.sorted { $0.unix < $1.unix },
+                samples: samples,
                 liveSamples: selectedLive,
                 validHRSeconds: samples.filter { $0.wearing && (35...220).contains($0.heartRate) }.count,
                 observedRRSeconds: observedRRSeconds

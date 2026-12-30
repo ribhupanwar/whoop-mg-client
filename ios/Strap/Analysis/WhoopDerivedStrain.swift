@@ -38,13 +38,41 @@ enum WhoopDerivedStrain {
     static func raw(_ samples: [V18Sample], restingHR: Double, maxHR: Double) -> Double? {
         guard restingHR > 0, maxHR > restingHR,
               restingHR.isFinite, maxHR.isFinite else { return nil }
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            return integrateUnique(samples, restingHR: restingHR, maxHR: maxHR)
+        }
         let ordered = samples.sorted { $0.unix < $1.unix }
         var unique: [V18Sample] = []
         for sample in ordered where unique.last?.unix != sample.unix { unique.append(sample) }
-        guard !unique.isEmpty else { return nil }
+        return integrateUnique(unique, restingHR: restingHR, maxHR: maxHR)
+    }
+
+    /// Equivalent to scoring the caller's existing awake-only array. On a
+    /// verified canonical window, consume the filtered sequence directly.
+    /// Same inclusive exclusion predicate, same adjacent pairs (including
+    /// the established three-second cap across exclusions); no new resets.
+    static func raw(_ samples: [V18Sample], excludingSleepPeriods sleepPeriods: [SleepPeriod],
+                    restingHR: Double, maxHR: Double) -> Double? {
+        guard restingHR > 0, maxHR > restingHR,
+              restingHR.isFinite, maxHR.isFinite else { return nil }
+        func awake(_ sample: V18Sample) -> Bool {
+            !sleepPeriods.contains { $0.startUnix <= sample.unix && sample.unix <= $0.endUnix }
+        }
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            return integrateUnique(samples.lazy.filter(awake), restingHR: restingHR, maxHR: maxHR)
+        }
+        // Arbitrary callers retain the former filter, stable sort and
+        // first-record duplicate selection exactly.
+        return raw(samples.filter(awake), restingHR: restingHR, maxHR: maxHR)
+    }
+
+    private static func integrateUnique<S: Sequence>(_ unique: S, restingHR: Double, maxHR: Double) -> Double?
+        where S.Element == V18Sample {
+        var iterator = unique.makeIterator()
+        guard var current = iterator.next() else { return nil }
         var total = 0.0
-        for index in 0..<max(0, unique.count - 1) {
-            let current = unique[index], next = unique[index + 1]
+        while let next = iterator.next() {
+            defer { current = next }
             guard current.wearing, next.wearing,
                   (35...220).contains(current.heartRate),
                   (35...220).contains(next.heartRate),
@@ -230,6 +258,13 @@ enum WhoopDerivedStrain {
 
     static func score(_ samples: [V18Sample], restingHR: Double, maxHR: Double) -> Double? {
         guard let value = raw(samples, restingHR: restingHR, maxHR: maxHR) else { return nil }
+        return display(raw: value)
+    }
+
+    static func score(_ samples: [V18Sample], excludingSleepPeriods sleepPeriods: [SleepPeriod],
+                      restingHR: Double, maxHR: Double) -> Double? {
+        guard let value = raw(samples, excludingSleepPeriods: sleepPeriods,
+                              restingHR: restingHR, maxHR: maxHR) else { return nil }
         return display(raw: value)
     }
 }

@@ -166,7 +166,7 @@ struct BandAlarmsView: View {
     }
 
     private var isBandConfirmed: Bool {
-        WakeAlarm.isBandConfirmed(for: nextWake)
+        store.band.isCurrentBandAlarmAcknowledged(for: nextWake)
     }
 
     var body: some View {
@@ -220,7 +220,7 @@ struct BandAlarmsView: View {
                                 Circle()
                                     .fill(isBandConfirmed ? Color.appGood : Color.appWarn)
                                     .frame(width: 7, height: 7)
-                                Text(isBandConfirmed ? "Armed on band" : "Pending sync")
+                                Text(isBandConfirmed ? "Band acknowledged" : "Pending sync")
                                     .font(StrapTypography.body(11, weight: .semibold))
                                     .foregroundStyle(isBandConfirmed ? Color.appGood : Color.appWarn)
                             }
@@ -409,10 +409,100 @@ private struct DiagnosticRangeControls: View {
                 DatePicker("To (inclusive)", selection: $through, in: ...Date(), displayedComponents: .date)
             }
             Text(selection == .fullHistory
-                 ? "Full history includes retained diagnostic evidence across dates and can be large. It is not a restorable backup."
-                 : "Selected dates include timestamped history, complete attributed day metrics and BLE logs. Mixed-date raw captures and untimed caches are omitted; share a complete incident capture separately or choose Full history.")
+                 ? "Full history includes retained diagnostic evidence across dates and can be large. It is not a restorable backup. ZIPs contain private records that may identify you or the band."
+                 : "Selected dates include timestamped history, complete attributed day metrics and BLE logs. Mixed-date raw captures and untimed caches are omitted. ZIPs can still contain identifying sensor records and logs; use Quick Diagnostic Report for status only.")
                 .font(StrapTypography.body(10.5))
                 .foregroundStyle(Color.appMuted)
+        }
+    }
+}
+
+private struct QuickDiagnosticShareItem: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+private struct QuickDiagnosticShareController: UIViewControllerRepresentable {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            DispatchQueue.main.async { dismiss() }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// One tap prepares a small local status receipt and opens the system chooser.
+/// Actual sharing/saving is the user's decision; no automatic transmission.
+private struct QuickDiagnosticReportControl: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var progress: Progress?
+    @State private var shareItem: QuickDiagnosticShareItem?
+    @State private var error: String?
+    let exportBusy: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                makeReport()
+            } label: {
+                HStack {
+                    Image(systemName: "doc.text.magnifyingglass")
+                    Text("Quick Diagnostic Report")
+                        .font(StrapTypography.body(13.5, weight: .semibold))
+                    Spacer()
+                    if progress != nil { ProgressView().controlSize(.small) }
+                }
+                .foregroundStyle(Color.appAccent)
+                .padding(.vertical, 6)
+            }
+            .accessibilityIdentifier("diagnostics.quickReport")
+            .disabled(exportBusy || progress != nil || shareItem != nil)
+            Text("Small local JSON: build, sync state, reason codes, memory and file metadata only. No raw records, logs, food diary or hardware identifiers. Opens the system save/share menu; not a backup or integrity validation.")
+                .font(StrapTypography.body(10.5))
+                .foregroundStyle(Color.appMuted)
+            if let error {
+                Text(error).font(StrapTypography.body(11)).foregroundStyle(Color.appWarn)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            QuickDiagnosticShareController(url: item.url)
+        }
+        .onDisappear { progress?.cancel() }
+    }
+
+    @MainActor private func makeReport() {
+        guard !exportBusy, progress == nil, shareItem == nil else { return }
+        error = nil
+        let cancellation = Progress(totalUnitCount: 0)
+        progress = cancellation
+        let now = Date()
+        let snapshot = QuickDiagnosticReport.Snapshot(sampledAt: now,
+            build: .capture(algorithmVersion: SleepSession.algorithmVersion),
+            band: store.band.quickDiagnosticState(at: now),
+            metrics: .init(store.healthMonitor))
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        Task {
+            defer { progress = nil }
+            do {
+                let url = try await Task.detached(priority: .utility) {
+                    try QuickDiagnosticReport.write(snapshot: snapshot, support: support, cancellation: cancellation)
+                }.value
+                if cancellation.isCancelled {
+                    try? FileManager.default.removeItem(at: url)
+                    return
+                }
+                shareItem = .init(url: url)
+            } catch is CancellationError {
+                // Leaving the screen or cancelling does not publish a file.
+            } catch {
+                self.error = QuickDiagnosticReport.Failure().localizedDescription
+            }
         }
     }
 }
@@ -454,15 +544,19 @@ private func makeDiagnosticContext(store: AppStore, anonymized: Bool) -> Persist
 struct DataManagementView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
-    @State private var diagnosticSelection: DiagnosticDateScope.Selection = .lastSevenDays
-    @State private var diagnosticFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var diagnosticSelection: DiagnosticDateScope.Selection = DiagnosticDateScope.defaultSelection
+    @State private var diagnosticFrom = Date()
     @State private var diagnosticThrough = Date()
     @State private var exportError: String?
     @State private var preparingExport = false
     @State private var exportingBackup = false
+    @State private var diagnosticProgress: Progress?
+    @State private var diagnosticStage: PersistenceDiagnostics.Stage?
     @State private var showRestoreImporter = false
     @State private var restorePreview: StrapBackup.Preview?
     @State private var restoreStatus: String?
+    @State private var restoreBusy = false
+    @State private var restoreProgress: Progress?
     @State private var showWhoopImporter = false
     @State private var importingWhoop = false
     @State private var whoopImportStatus = "No WHOOP file imported"
@@ -477,6 +571,8 @@ struct DataManagementView: View {
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 6) {
+                StorageUsagePanel()
+
                 // SECTION 1: WHOOP DATA IMPORT
                 Panel {
                     SectionTitle("WHOOP ARCHIVE IMPORT")
@@ -567,12 +663,19 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
                     .disabled(backupUnavailable)
+                    Text("For history larger than 1 GB per file, use More → Backup & Restore → Create large backup ZIP. Both ZIP formats use the same verified restore option below.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
 
                     if backupUnavailable && store.band.isConnected {
                         Text("Disconnect band before full database backup to guarantee SQLite snapshot integrity.")
                             .font(StrapTypography.body(10.5))
                             .foregroundStyle(Color.appMuted)
                     }
+
+                    Divider().background(Color.appLine).padding(.vertical, 4)
+
+                    QuickDiagnosticReportControl(exportBusy: preparingExport)
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
 
@@ -597,6 +700,17 @@ struct DataManagementView: View {
                         .padding(.vertical, 6)
                     }
                     .disabled(preparingExport)
+
+                    if let diagnosticProgress {
+                        HStack {
+                            Text(diagnosticStage?.label ?? "Preparing diagnostics")
+                                .font(StrapTypography.body(11))
+                                .foregroundStyle(Color.appMuted)
+                            Spacer()
+                            Button("Cancel") { diagnosticProgress.cancel() }
+                                .font(StrapTypography.body(12, weight: .semibold))
+                        }
+                    }
 
                     if let exportURL {
                         Divider().background(Color.appLine).padding(.vertical, 4)
@@ -630,15 +744,23 @@ struct DataManagementView: View {
                         .foregroundStyle(Color.appAccent)
                         .padding(.vertical, 6)
                     }
+                    .disabled(restoreBusy || restorePreview != nil)
+                    Text("Select a fully available ZIP from local Files, iCloud Drive, Google Drive or Dropbox. STRAP verifies the archive before staging any restore.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
 
                     Button {
+                        guard !restoreBusy, restorePreview == nil else { return }
+                        restoreBusy = true
                         restoreStatus = "Verifying latest automatic backup…"
                         Task {
+                            defer { restoreBusy = false }
                             do {
                                 let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                                 restorePreview = try await Task.detached(priority: .userInitiated) {
                                     try StrapBackup.inspectLatestAutomatic(support: support)
                                 }.value
+                                restoreStatus = nil
                             } catch { restoreStatus = error.localizedDescription }
                         }
                     } label: {
@@ -651,7 +773,16 @@ struct DataManagementView: View {
                         .foregroundStyle(Color.appAccent)
                         .padding(.vertical, 6)
                     }
+                    .disabled(restoreBusy || restorePreview != nil)
 
+                    if let restoreProgress {
+                        Button("Cancel restore preparation") {
+                            restoreProgress.cancel()
+                            restoreStatus = "Canceling restore preparation…"
+                        }
+                        .font(StrapTypography.body(12, weight: .semibold))
+                        .foregroundStyle(Color.appAccent)
+                    }
                     if let restoreStatus {
                         Text(restoreStatus)
                             .font(StrapTypography.body(11))
@@ -727,32 +858,99 @@ struct DataManagementView: View {
             importWhoopFile(result)
         }
         .fileImporter(isPresented: $showRestoreImporter, allowedContentTypes: [.zip, .json]) { result in
+            guard !restoreBusy, restorePreview == nil else { return }
             do {
                 let url = try result.get()
-                let scoped = url.startAccessingSecurityScopedResource()
+                restoreBusy = true
+                restoreStatus = "Reading and verifying selected backup…"
                 Task {
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    do { restorePreview = try await Task.detached { try StrapBackup.inspect(url) }.value }
-                    catch { restoreStatus = error.localizedDescription }
+                    defer { restoreBusy = false }
+                    do {
+                        restorePreview = try await Task.detached(priority: .userInitiated) { () throws -> StrapBackup.Preview in
+                            if url.pathExtension.lowercased() == "json" {
+                                // Preserve the existing local repository manifest
+                                // route (its sibling chunks require repository access).
+                                let scoped = url.startAccessingSecurityScopedResource()
+                                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                                return try StrapBackup.inspect(url)
+                            }
+                            return try ExternalBackupTransport.withPickedZIP(url) {
+                                var preview: StrapBackup.Preview?
+                                do {
+                                    try ExternalBackupTransport.coordinatedRead(url) { coordinated in
+                                        guard coordinated.pathExtension.lowercased() != "json" else {
+                                            throw ExternalBackupTransport.Failure(message: "Files provider changed the selected archive.")
+                                        }
+                                        preview = try StrapBackup.inspect(coordinated)
+                                    }
+                                    guard let preview else {
+                                        throw ExternalBackupTransport.Failure(message: "Selected backup could not be read.")
+                                    }
+                                    return preview
+                                } catch {
+                                    if let preview { StrapBackup.discard(preview) }
+                                    throw error
+                                }
+                            }
+                        }.value
+                        restoreStatus = nil
+                    } catch { restoreStatus = error.localizedDescription }
                 }
             } catch { restoreStatus = error.localizedDescription }
         }
         .alert("Restore preview", isPresented: Binding(get: { restorePreview != nil }, set: { if !$0 { restorePreview = nil } })) {
             Button("Stage for next launch") {
-                guard let preview = restorePreview else { return }
-                do {
-                    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                    try StrapBackup.stage(preview, support: support)
-                    StrapBackup.discard(preview)
-                    restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
-                } catch { restoreStatus = error.localizedDescription }
+                guard let preview = restorePreview, !restoreBusy else { return }
                 restorePreview = nil
+                prepareRestore(preview)
             }
             Button("Cancel", role: .cancel) {
-                if let preview = restorePreview { StrapBackup.discard(preview) }
-                restorePreview = nil
+                if let preview = restorePreview {
+                    restorePreview = nil
+                    // Do not remove a multi-file extracted tree on the UI actor.
+                    Task.detached { StrapBackup.discard(preview) }
+                }
             }
         } message: { Text(restorePreview?.description ?? "") }
+    }
+
+    @MainActor private func prepareRestore(_ preview: StrapBackup.Preview) {
+        guard !restoreBusy else { return }
+        restoreBusy = true
+        let progress = Progress(totalUnitCount: 0)
+        restoreProgress = progress
+        restoreStatus = "Verifying and staging copied backup…"
+        Task {
+            defer {
+                restoreProgress = nil
+                restoreBusy = false
+            }
+            do {
+                let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                try await Task.detached(priority: .userInitiated) {
+                    do {
+                        try StrapBackup.stage(preview, support: support, cancellation: progress) { stage in
+                            Task { @MainActor in
+                                guard restoreProgress === progress, !progress.isCancelled else { return }
+                                restoreStatus = stage.label
+                            }
+                        }
+                    } catch {
+                        // The source export is unchanged. The UI no longer
+                        // owns this extracted private preview on either path.
+                        StrapBackup.discard(preview)
+                        throw error
+                    }
+                }.value
+                // A later Cancel cannot undo an already published pending
+                // restore. Stage itself only observes cancellation pre-rename.
+                restoreStatus = "Backup validated and staged. Restart STRAP to complete restore. Existing records take precedence."
+            } catch {
+                restoreStatus = error is CancellationError
+                    ? "Restore preparation canceled. Existing records are unchanged."
+                    : error.localizedDescription
+            }
+        }
     }
 
     private func importWhoopFile(_ result: Result<URL, Error>) {
@@ -806,7 +1004,16 @@ struct DataManagementView: View {
         exportError = nil
         exportingBackup = fullBackup
         preparingExport = true
+        // The already separate manual backup keeps its existing lifecycle.
+        let progress = fullBackup ? nil : Progress(totalUnitCount: 0)
+        diagnosticProgress = progress
+        diagnosticStage = nil
         Task {
+            defer {
+                diagnosticProgress = nil
+                diagnosticStage = nil
+                preparingExport = false
+            }
             do {
                 let scope: DiagnosticDateScope?
                 if fullBackup { scope = nil }
@@ -814,18 +1021,31 @@ struct DataManagementView: View {
                     scope = try DiagnosticDateScope.make(diagnosticSelection,
                         from: diagnosticFrom, through: diagnosticThrough)
                 }
-                if fullBackup { try await store.band.flushPersistedCaches() }
+                let backupProof = fullBackup ? try await store.band.flushPersistedCaches() : nil
                 let context = fullBackup ? nil : makeDiagnosticContext(store: store, anonymized: true)
                 let fm = FileManager.default
                 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                exportURL = try await Task.detached(priority: .userInitiated) {
+                let url = try await Task.detached(priority: .userInitiated) {
                     try PersistenceDiagnostics.write(support: support, documents: documents,
                         preferenceSource: { .defaults(excluding: fullBackup ? [] : PersistenceDiagnostics.anonymizedExclusions) },
-                        fullBackup: fullBackup, diagnosticScope: scope, skipSummary: context)
+                        fullBackup: fullBackup, diagnosticScope: scope, cancellation: progress, skipSummary: context,
+                        report: { stage in
+                            if let progress {
+                                DispatchQueue.main.async {
+                                    if diagnosticProgress === progress { diagnosticStage = stage }
+                                }
+                            }
+                        }, backupCaptureVerification: backupProof)
                 }.value
-            } catch { exportError = error.localizedDescription }
-            preparingExport = false
+                if progress?.isCancelled == true {
+                    try? fm.removeItem(at: url)
+                    throw CancellationError()
+                }
+                exportURL = url
+            } catch {
+                exportError = progress?.isCancelled == true ? "Diagnostics export canceled." : error.localizedDescription
+            }
         }
     }
 }
@@ -1090,7 +1310,7 @@ struct AppInfoView: View {
 
                 Panel {
                     SectionTitle("LOCAL-FIRST ARCHITECTURE")
-                    Text("STRAP is an offline-capable, clean-room client engineered for WHOOP 5.0 and WHOOP MG devices. All signal processing, heart rate tracking, HRV analysis, strain accumulation, and sleep calculations run directly on your iPhone. Your biometrics are never sent to external cloud servers.")
+                    Text("STRAP is an offline-capable, clean-room client engineered for WHOOP 5.0 and WHOOP MG devices. All signal processing, heart rate tracking, HRV analysis, strain accumulation, and sleep calculations run directly on your iPhone. These calculations do not require a cloud service. Data may leave your device through optional integrations you enable (such as Apple Health, Strava or cloud AI health sharing) or exports you choose. The optional Files backup handoff is manual and off by default. Backup ZIPs are not app-encrypted; your chosen Files provider may upload them, and STRAP cannot verify that upload.")
                         .font(StrapTypography.body(12.5))
                         .foregroundStyle(Color.appMuted)
                         .padding(.vertical, 4)
@@ -1152,8 +1372,8 @@ struct AppInfoView: View {
 struct DiagnosticsSupportView: View {
     @EnvironmentObject private var store: AppStore
     @State private var exportURL: URL?
-    @State private var diagnosticSelection: DiagnosticDateScope.Selection = .lastSevenDays
-    @State private var diagnosticFrom = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var diagnosticSelection: DiagnosticDateScope.Selection = DiagnosticDateScope.defaultSelection
+    @State private var diagnosticFrom = Date()
     @State private var diagnosticThrough = Date()
     @State private var activityDecisionURL: URL?
     @State private var pipelineDiagnosticsURL: URL?
@@ -1329,6 +1549,10 @@ struct DiagnosticsSupportView: View {
                     .padding(.vertical, 4)
                     .disabled(preparingExport)
                     .onChange(of: anonymizeDiagnostics) { _, _ in exportURL = nil }
+
+                    Divider().background(Color.appLine).padding(.vertical, 4)
+
+                    QuickDiagnosticReportControl(exportBusy: preparingExport)
 
                     Divider().background(Color.appLine).padding(.vertical, 4)
 

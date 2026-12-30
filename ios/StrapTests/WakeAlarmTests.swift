@@ -121,22 +121,27 @@ final class WakeAlarmTests: XCTestCase {
         XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
         XCTAssertNil(WakeAlarm.bandConfirmedDeviceID)
 
-        // GET_ALARM_TIME (0x43) armed vs disabled decoding
-        var armedFrame: [UInt8] = [0x24, 1, BandCommand.getAlarmTime.rawValue, 1, 0x01, 4, 1, 1]
+        // Candidate 0x43 fixture decoding must not expose a sendable command.
+        XCTAssertNil(BandCommand(rawValue: 0x43))
+        // Armed vs disabled decoding (synthetic responses only).
+        var armedFrame: [UInt8] = [0x24, 1, 0x43, 1, 0x01, 4, 1, 1]
         for shift in stride(from: 0, to: 32, by: 8) {
             armedFrame.append(UInt8(truncatingIfNeeded: UInt32(targetEpoch) >> shift))
         }
         let parsedArmed = try XCTUnwrap(Gen5AlarmTimeResponse.decodeFromCommandResponse(armedFrame))
         XCTAssertTrue(parsedArmed.isArmed)
         XCTAssertEqual(parsedArmed.epochSeconds, targetEpoch)
+        var wrongOpcode = armedFrame
+        wrongOpcode[2] = 0x44
+        XCTAssertNil(Gen5AlarmTimeResponse.decodeFromCommandResponse(wrongOpcode))
 
-        let disabledFrame: [UInt8] = [0x24, 2, BandCommand.getAlarmTime.rawValue, 2, 0x01, 1, 0]
+        let disabledFrame: [UInt8] = [0x24, 2, 0x43, 2, 0x01, 1, 0]
         let parsedDisabled = try XCTUnwrap(Gen5AlarmTimeResponse.decodeFromCommandResponse(disabledFrame))
         XCTAssertFalse(parsedDisabled.isArmed)
         XCTAssertNil(parsedDisabled.epochSeconds)
 
         // Failed result code does not decode as confirmed
-        let failedFrame: [UInt8] = [0x24, 3, BandCommand.getAlarmTime.rawValue, 3, 0x05, 4, 1, 1, 0, 0, 0, 0]
+        let failedFrame: [UInt8] = [0x24, 3, 0x43, 3, 0x05, 4, 1, 1, 0, 0, 0, 0]
         XCTAssertNil(Gen5AlarmTimeResponse.decodeFromCommandResponse(failedFrame))
     }
 
@@ -191,5 +196,133 @@ final class WakeAlarmTests: XCTestCase {
         )
         link.expireAlarmConfirmationTimeoutForTesting(deviceID: "band-A")
         XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+    }
+
+    func testUnverifiedReadbackCannotConsumeSetOrDisableOrMintCurrentAcknowledgement() throws {
+        // Use isolated local storage and preserve all affected test defaults.
+        let keys = ["strap.wake.alarm.enabled.v1", "strap.wake.alarm.oneTimeUnix.v1",
+                    "strap.wake.alarm.bandConfirmedEpoch.v1", "strap.wake.alarm.bandConfirmedDevice.v1",
+                    "strap.wake.alarm.bandConfirmedGen.v1"]
+        let defaults = UserDefaults.standard
+        let saved = keys.map { ($0, defaults.object(forKey: $0)) }
+        defer {
+            for (key, value) in saved {
+                if let value { defaults.set(value, forKey: key) }
+                else { defaults.removeObject(forKey: key) }
+            }
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let link = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.sqlite"))
+        link.setPreferredBandIDForTesting("alarm-band-A")
+        link.setConnectedReadyForLeaseTesting(true)
+        let epoch = Int(Date().timeIntervalSince1970) + 3600
+        let date = Date(timeIntervalSince1970: TimeInterval(epoch))
+        defaults.set(false, forKey: "strap.wake.alarm.enabled.v1")
+        defaults.set(epoch, forKey: "strap.wake.alarm.oneTimeUnix.v1")
+
+        // Even identical saved legacy provenance must not create a live badge.
+        WakeAlarm.confirmBandAlarm(deviceID: "alarm-band-A", generation: link.connectionGeneration, epoch: epoch)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        XCTAssertFalse(link.isCurrentBandAlarmAcknowledged(for: date))
+
+        // Every response here is synthetic and fed into the response handler;
+        // 0x43 must not be an emitted command or consume an actual SET exchange.
+        XCTAssertNil(BandCommand(rawValue: 0x43))
+        let different = UInt32(epoch + 120)
+        var queryArmed: [UInt8] = [0x24, 1, 0x43, 12, 0x01, 4, 1, 1]
+        for shift in stride(from: 0, to: 32, by: 8) {
+            queryArmed.append(UInt8(truncatingIfNeeded: different >> shift))
+        }
+        let queryDisabled: [UInt8] = [0x24, 2, 0x43, 12, 0x01, 1, 0]
+        let queryFailure: [UInt8] = [0x24, 3, 0x43, 12, 0x05]
+        let queryPending: [UInt8] = [0x24, 4, 0x43, 12, 0x02]
+        let success: [UInt8] = [0x24, 5, BandHaptics.alarmOpcode, 12, 0x01]
+
+        // A stale-generation SET is not accepted even with its exact sequence.
+        link.armPendingAlarmForTesting(deviceID: "alarm-band-A", opcode: BandHaptics.alarmOpcode,
+                                      targetEpoch: epoch, seq: 12,
+                                      pendingGeneration: link.connectionGeneration &- 1)
+        link.receiveCommandResponseFrameForTesting(success)
+        XCTAssertTrue(link.isAlarmAwaitingConfirmationForTesting)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+
+        // A legacy accepted transport response outside an authenticated link
+        // must not mint a presentation receipt that becomes current later.
+        link.setConnectedReadyForLeaseTesting(false)
+        link.armPendingAlarmForTesting(deviceID: "alarm-band-A", opcode: BandHaptics.alarmOpcode,
+                                      targetEpoch: epoch, seq: 12)
+        link.receiveCommandResponseFrameForTesting(success)
+        link.setConnectedReadyForLeaseTesting(true)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+
+        link.armPendingAlarmForTesting(deviceID: "alarm-band-A", opcode: BandHaptics.alarmOpcode,
+                                      targetEpoch: epoch, seq: 12)
+        link.clearCommandEmissionLogForTesting()
+        for frame in [queryArmed, queryDisabled, queryFailure, queryPending] {
+            link.receiveCommandResponseFrameForTesting(frame)
+            XCTAssertTrue(link.isAlarmAwaitingConfirmationForTesting)
+            XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+            XCTAssertEqual(WakeAlarm.bandConfirmedDeviceID, "alarm-band-A")
+            XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        }
+        XCTAssertTrue(link.commandEmissionLogForTesting.isEmpty)
+
+        // Wrong characteristic, sequence and peer cannot consume the SET.
+        link.feedClockCommandResponseForTesting(success, uuid: BandUUID.data)
+        link.receiveCommandResponseFrameForTesting([0x24, 6, BandHaptics.alarmOpcode, 13, 0x01])
+        link.setPreferredBandIDForTesting("alarm-band-B")
+        link.receiveCommandResponseFrameForTesting(success)
+        XCTAssertTrue(link.isAlarmAwaitingConfirmationForTesting)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        link.setPreferredBandIDForTesting("alarm-band-A")
+
+        // Actual correlated command acknowledgement remains unchanged.
+        link.receiveCommandResponseFrameForTesting(success)
+        XCTAssertFalse(link.isAlarmAwaitingConfirmationForTesting)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+        XCTAssertEqual(WakeAlarm.bandConfirmedDeviceID, "alarm-band-A")
+        XCTAssertEqual(WakeAlarm.bandConfirmedGeneration, link.connectionGeneration)
+        XCTAssertEqual(link.currentBandAlarmAcknowledgedEpoch, epoch)
+        XCTAssertTrue(link.isCurrentBandAlarmAcknowledged(for: date))
+        XCTAssertFalse(link.isCurrentBandAlarmAcknowledged(for: date.addingTimeInterval(35)))
+        XCTAssertFalse(link.isCurrentBandAlarmAcknowledged(for: nil))
+        XCTAssertFalse(link.isCurrentBandAlarmAcknowledged(for: Date(timeIntervalSince1970: 1e30)))
+
+        // An unsolicited fixture does not alter a legitimate new acknowledgement.
+        link.clearCommandEmissionLogForTesting()
+        for frame in [queryArmed, queryDisabled, queryFailure, queryPending] {
+            link.receiveCommandResponseFrameForTesting(frame)
+            XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+            XCTAssertEqual(link.currentBandAlarmAcknowledgedEpoch, epoch)
+            XCTAssertFalse(link.isAlarmAwaitingConfirmationForTesting)
+        }
+        XCTAssertTrue(link.commandEmissionLogForTesting.isEmpty)
+
+        // Presentation is live-link/source scoped, never readback or persisted proof.
+        link.setConnectedReadyForLeaseTesting(false)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        link.setConnectedReadyForLeaseTesting(true)
+        link.setPreferredBandIDForTesting("alarm-band-B")
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        link.setPreferredBandIDForTesting("alarm-band-A")
+
+        defaults.removeObject(forKey: "strap.wake.alarm.oneTimeUnix.v1")
+        link.armPendingAlarmForTesting(deviceID: "alarm-band-A", opcode: BandHaptics.disableOpcode,
+                                      targetEpoch: nil, seq: 12)
+        link.receiveCommandResponseFrameForTesting(queryDisabled)
+        XCTAssertTrue(link.isAlarmAwaitingConfirmationForTesting)
+        XCTAssertEqual(WakeAlarm.bandConfirmedEpoch, epoch)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        link.receiveCommandResponseFrameForTesting([0x24, 7, BandHaptics.disableOpcode, 12, 0x01])
+        XCTAssertFalse(link.isAlarmAwaitingConfirmationForTesting)
+        XCTAssertNil(WakeAlarm.bandConfirmedEpoch)
+        XCTAssertNil(link.currentBandAlarmAcknowledgedEpoch)
+        XCTAssertFalse(link.commandEmissionLogForTesting.contains { $0.opcode == 0x43 })
     }
 }

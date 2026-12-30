@@ -28,6 +28,12 @@ jobs:
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26.2'
+      - name: Record parity SDK and runner architecture
+        run: |
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          xcrun simctl list runtimes || echo "::warning::Initial simulator runtime catalog unavailable"
       - name: Build a fixture from Python (generated in the disposable checkout)
         run: |
           set -euo pipefail

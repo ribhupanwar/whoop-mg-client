@@ -471,8 +471,34 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(history.frame.width, 44)
         XCTAssertGreaterThanOrEqual(history.frame.height, 44)
         XCTAssertEqual(app.buttons.matching(identifier: "running.history").count, 1)
+        let map = element("running.prestartMap", in: app)
+        let picker = app.buttons["running.activityPicker"]
+        let close = app.buttons["running.closePicker"]
+        let strainTarget = app.buttons["running.strainTarget"]
+        XCTAssertTrue(map.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.frame.contains(map.frame))
+        XCTAssertFalse(map.frame.isEmpty, "Prestart must retain an interactive map region")
+        for control in [history, picker, close, strainTarget, start] {
+            XCTAssertTrue(control.exists)
+            XCTAssertFalse(control.frame.isEmpty)
+            let overlap = map.frame.intersection(control.frame)
+            XCTAssertTrue(overlap.isNull || overlap.isEmpty,
+                          "Interactive Map must not overlap the \(control.identifier) touch region")
+        }
+        XCTAssertTrue(app.frame.contains(start.frame))
+        assertHittable(start, "Start activity must be reachable before a workout begins")
+        for identifier in ["tab.home", "tab.health", "tab.humans", "tab.more", "nav.aiCoach"] {
+            let navigationButton = app.buttons[identifier]
+            XCTAssertTrue(navigationButton.exists, "Pushed activity must retain \(identifier)")
+            XCTAssertTrue(navigationButton.isHittable, "Pushed activity must keep \(identifier) reachable")
+            let startFrame = start.frame
+            let navigationFrame = navigationButton.frame
+            let overlap = startFrame.intersection(navigationFrame)
+            XCTAssertTrue(overlap.isNull || overlap.isEmpty,
+                          "Start activity must not be covered by \(identifier): start=\(startFrame), navigation=\(navigationFrame)")
+        }
         try capture("activity-prestart", in: app, anchors: ["start": start,
-                    "picker": app.buttons["running.activityPicker"], "history": history])
+                    "picker": picker, "history": history])
         // Do not start a sensor/GPS workout merely to manufacture a live screen.
         history.tap()
         let saved = element("running.savedActivities", in: app)
@@ -482,10 +508,11 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
         assertHittable(start, "History dismissal must return to prestart")
 
-        let picker = app.buttons["running.activityPicker"]
         picker.tap()
         let search = app.textFields["running.activityPicker.search"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(map.waitForNonExistence(timeout: 5),
+                      "The activity picker must not retain a competing interactive map")
         XCTAssertTrue(search.isHittable)
         XCTAssertEqual(app.textFields.matching(identifier: "running.activityPicker.search").count, 1)
         XCTAssertTrue(history.isHittable, "Saved activities must remain reachable while choosing an activity")
@@ -496,7 +523,8 @@ final class VisualCaptureTests: XCTestCase {
         assertHittable(search, "Returning from history must preserve the activity picker")
         app.buttons["running.closePicker"].tap()
         assertHittable(start, "Closing the picker must return to prestart")
-        let close = app.buttons["running.closePicker"]
+        XCTAssertTrue(map.waitForExistence(timeout: 5),
+                      "Closing the picker restores the interactive map")
         XCTAssertEqual(close.label, "Close activity")
         close.tap()
         XCTAssertTrue(start.waitForNonExistence(timeout: 5))
@@ -611,7 +639,7 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testDeviceStatusPairingAndConnectionSync() throws {
-        let app = launch()
+        let app = launch(arguments: ["--trace-tab-navigation-pair-first"])
         let device = app.buttons["home.deviceSettings"]
         XCTAssertTrue(device.waitForExistence(timeout: 12))
         device.tap()
@@ -626,6 +654,8 @@ final class VisualCaptureTests: XCTestCase {
         try capture("pair-band", in: app, anchors: ["navigation": pairingTitle])
 
         app.terminate()
+        app.launchArguments.removeAll { $0 == "--trace-tab-navigation-pair-first" }
+        app.launchArguments.append("--trace-tab-navigation-pair-relaunch")
         app.launch()
         selectTab("more", in: app)
         let sync = app.buttons["more.connectionSync"]
@@ -634,6 +664,13 @@ final class VisualCaptureTests: XCTestCase {
         let syncTitle = app.navigationBars["Connection & Sync"]
         XCTAssertTrue(syncTitle.waitForExistence(timeout: 8))
         try capture("connection-sync", in: app, anchors: ["navigation": syncTitle])
+    }
+
+    func testTabNavigationTraceFreshLaunchSingleTap() {
+        let app = launch(arguments: ["--trace-tab-navigation-fresh"])
+        selectTab("more", in: app)
+        XCTAssertTrue(app.buttons["more.connectionSync"].waitForExistence(timeout: 8),
+                      "Single tap must open the actual More screen, not only its selected trait")
     }
 
     func testIsolatedDevicePresentationStates() throws {
@@ -758,6 +795,88 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertEqual(keepAwake.value as? String, initialKeepAwake)
         XCTAssertEqual(selectedPreferencesTheme.firstMatch.label, initialTheme)
         XCTAssertFalse(app.keyboards.firstMatch.exists)
+    }
+
+    func testLocalFirstPrivacyDisclosureAndFilesConsentCancellation() {
+        let app = launch()
+        selectTab("more", in: app)
+
+        let backupLink = app.buttons["more.backupRestore"]
+        reveal(backupLink, in: app)
+        backupLink.tap()
+        let backupTitle = app.navigationBars["Backup & Restore"]
+        XCTAssertTrue(backupTitle.waitForExistence(timeout: 8))
+
+        let filesOption = app.switches["Open Save to Files after the next manual backup"]
+        reveal(filesOption, in: app, fullyVisible: true)
+        XCTAssertEqual(filesOption.value as? String, "0", "Files handoff must be off by default")
+        XCTAssertTrue(filesOption.isEnabled, "Files opt-in must be enabled before a manual backup")
+        // Air's native AX row was 380pt wide; its recorded computed tap
+        // hit the label at x=210, not the trailing switch at x=350.
+        // Tap the visible switch once. In the English LTR fixture its centre
+        // is about 50pt from the row edge; a switch-only frame uses its centre.
+        let switchFrame = filesOption.frame
+        XCTAssertGreaterThan(switchFrame.width, 0)
+        let trailingInset = min(switchFrame.width / 2, 50)
+        filesOption.coordinate(withNormalizedOffset: CGVector(
+            dx: 1 - trailingInset / switchFrame.width, dy: 0.5)).tap()
+        let optedIn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: filesOption)
+        let optInResult = XCTWaiter.wait(for: [optedIn], timeout: 5)
+        if optInResult != .completed {
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "Files opt-in failure - accessibility hierarchy"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "Files opt-in failure - synthetic screenshot"
+            screenshot.lifetime = .keepAlways
+            add(screenshot)
+        }
+        XCTAssertEqual(optInResult, .completed)
+
+        let filesBackup = app.buttons["Create backup & open Files"]
+        reveal(filesBackup, in: app)
+        filesBackup.tap()
+        let consentAlert = app.alerts["Export a private backup using Files?"]
+        let consentTitle = consentAlert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+            "Export a private backup using Files?")).firstMatch
+        XCTAssertTrue(consentTitle.waitForExistence(timeout: 8))
+        XCTAssertTrue(consentAlert.exists, "Files consent must be an explicit modal alert")
+        let disclosure = consentAlert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@",
+            "The provider may upload this unencrypted health-data ZIP")).firstMatch
+        XCTAssertTrue(disclosure.waitForExistence(timeout: 5))
+        XCTAssertTrue(disclosure.label.contains("You choose the destination in the system picker"))
+        XCTAssertTrue(disclosure.label.contains("STRAP will retain your local backup and cannot confirm remote upload"))
+        XCTAssertTrue(consentAlert.buttons["Create backup & open Files"].exists)
+        // Never confirm the export, create a backup, choose a provider or upload data.
+        let cancel = consentAlert.buttons["Cancel"]
+        assertHittable(cancel, "Files consent must be cancellable")
+        cancel.tap()
+        XCTAssertTrue(consentTitle.waitForNonExistence(timeout: 8))
+        XCTAssertFalse(consentAlert.exists)
+        let localBackup = app.buttons["Create backup ZIP"]
+        reveal(localBackup, in: app)
+        XCTAssertTrue(localBackup.isEnabled, "Cancelling must return to the local-only choice without starting a backup")
+        // The preceding consent button is below the toggle in the form.
+        for _ in 0..<5 where !filesOption.isHittable { app.swipeDown() }
+        assertHittable(filesOption, "Files opt-in must be reachable after cancellation")
+        XCTAssertEqual(filesOption.value as? String, "0", "Cancelling must reset Files opt-in")
+
+        goBack(in: app)
+        XCTAssertTrue(backupTitle.waitForNonExistence(timeout: 8))
+        let aboutLink = app.buttons["more.appInformation"]
+        reveal(aboutLink, in: app)
+        aboutLink.tap()
+        XCTAssertTrue(app.navigationBars["App Information"].waitForExistence(timeout: 8))
+        let privacy = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@",
+            "STRAP is an offline-capable")).firstMatch
+        XCTAssertTrue(privacy.waitForExistence(timeout: 8))
+        for statement in ["do not require a cloud service", "Data may leave your device",
+                          "integrations you enable", "exports you choose", "manual and off by default",
+                          "not app-encrypted", "cannot verify that upload"] {
+            XCTAssertTrue(privacy.label.contains(statement), "Missing privacy disclosure: \(statement)")
+        }
+        XCTAssertFalse(privacy.label.contains("never sent"))
     }
 
     func testMoreAndDailyPlanningRoutes() throws {

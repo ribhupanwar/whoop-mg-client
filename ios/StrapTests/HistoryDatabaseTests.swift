@@ -717,6 +717,170 @@ final class HistoryDatabaseTests: XCTestCase {
                      "Checkpoint alone cannot prove a missing SQLite row")
     }
 
+    func testWarmEmptyDrainRetainsExactPriorPositiveProofWithoutChangingTransportCheckpoint() throws {
+        let database = try HistoryDatabase(url: url)
+        let positive = HistoryDatabase.SyncCheckpoint(lastToken: "positive", checkpointSequence: 10,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 0, sequenceGaps: 0,
+            incompleteReason: nil, updatedUnix: 1000)
+        _ = try database.commitReportingProgress([historySample(1000)], token: "positive", checkpoint: positive)
+        XCTAssertEqual(try database.verifiedEmptyDrainFrontier(for: "band-a"), 1000)
+        let prior = try XCTUnwrap(database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: 10))
+        XCTAssertNil(try database.priorEmptyDrainFrontier(for: "band-b", checkpointSequence: 10))
+        XCTAssertNil(try database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: 9))
+        XCTAssertNil(try database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: 0))
+        XCTAssertNil(try database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: UInt64.max))
+        var empty = positive
+        empty.lastToken = "empty"; empty.checkpointSequence = 11
+        empty.receivedRecords = 0; empty.durableRecords = 0
+        empty.newestUnix = nil; empty.oldestUnix = nil; empty.contiguousDurableUnix = nil
+        _ = try database.commitReportingProgress([], token: "empty", checkpoint: empty)
+        let written = try XCTUnwrap(database.latestSyncCheckpoint())
+        XCTAssertEqual(written.checkpointSequence, 11)
+        XCTAssertEqual(written.lastToken, "empty")
+        XCTAssertEqual(written.receivedRecords, 0)
+        XCTAssertEqual(written.durableRecords, 0)
+        XCTAssertEqual(written.contiguousDurableUnix, 1000)
+        XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"),
+            "The latest zero checkpoint cannot be used as a new positive proof")
+        XCTAssertNil(try database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: 11))
+        let recheck = HistoryDatabase.EmptyDrainFrontierRecheck(prior: prior,
+            emptyCheckpointSequence: 11, acknowledgedToken: "empty")
+        XCTAssertEqual(try database.reverifiedEmptyDrainFrontier(recheck), 1000)
+        XCTAssertNil(try database.reverifiedEmptyDrainFrontier(.init(prior: prior,
+            emptyCheckpointSequence: 11, acknowledgedToken: "wrong")))
+        XCTAssertNil(try database.reverifiedEmptyDrainFrontier(.init(prior: prior,
+            emptyCheckpointSequence: 12, acknowledgedToken: "empty")))
+        XCTAssertNil(try database.reverifiedEmptyDrainFrontier(.init(prior: prior,
+            emptyCheckpointSequence: 0, acknowledgedToken: "empty")))
+        XCTAssertEqual(try database.samples(from: 1000, through: 1000), [historySample(1000)])
+
+        var probe: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &probe, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(probe) }
+        let changed = try JSONEncoder().encode(historySample(1000, hr: 99))
+            .map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(sqlite3_exec(probe, "UPDATE history_sample SET payload=X'"+changed+"' WHERE unix=1000",
+                                   nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(try database.reverifiedEmptyDrainFrontier(recheck),
+            "Identical timestamp is not identical durable evidence")
+        XCTAssertEqual(sqlite3_exec(probe, "DELETE FROM history_sample WHERE unix=1000", nil,nil,nil), SQLITE_OK)
+        XCTAssertNil(try database.reverifiedEmptyDrainFrontier(recheck))
+    }
+
+    func testWarmEmptyDrainProofReadPrecedesWriterCommitAndFailedCheckpointCannotCertify() throws {
+        let legacy = directory.appendingPathComponent("warm-empty-frontier.json")
+        let archive = legacy.deletingPathExtension().appendingPathExtension("sqlite")
+        let database = try HistoryDatabase(url: archive)
+        let seeded = HistoryDatabase.SyncCheckpoint(lastToken: "seeded", checkpointSequence: 100,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 0, sequenceGaps: 0,
+            incompleteReason: nil, updatedUnix: 1000)
+        _ = try database.commitReportingProgress([historySample(1000)], token: "seeded", checkpoint: seeded)
+        // Actual writer starts a new process-local sequence at one, not the
+        // already durable database value. Its first commit anchors base=100.
+        var positive = seeded
+        positive.lastToken = "positive"; positive.checkpointSequence = 1
+        var empty = positive
+        empty.lastToken = "empty"; empty.checkpointSequence = 2; empty.receivedRecords = 0; empty.durableRecords = 0
+        empty.newestUnix = nil; empty.oldestUnix = nil; empty.contiguousDurableUnix = nil
+        let writer = HistoricalArchiveWriter(url: legacy)
+        let done = expectation(description: "Serial anchored positive proof, empty checkpoint and post-save recheck")
+        var prior: HistoricalArchiveWriter.WarmPriorEmptyDrainFrontier?
+        writer.readPriorEmptyDrainFrontier(deviceID: "band-a", checkpointSequence: 100) { proof in
+            XCTAssertNil(proof, "A cold reader cannot initialize a sequence base from a durable checkpoint")
+        }
+        writer.persistRecordsReportingProgress([historySample(1000)], checkpoint: positive) { result in
+            do { _ = try result.get() } catch { XCTFail("Positive write failed: \(error)") }
+        }
+        writer.readPriorEmptyDrainFrontier(deviceID: "band-a", checkpointSequence: 1) { proof in
+            prior = proof
+            XCTAssertEqual(proof?.localCheckpointSequence, 1)
+            XCTAssertEqual(proof?.checkpointBase, 100)
+            XCTAssertEqual(proof?.frontier.checkpointSequence, 101)
+        }
+        writer.readPriorEmptyDrainFrontier(deviceID: "band-a", checkpointSequence: 101) { proof in
+            XCTAssertNil(proof, "An anchored sequence must not be interpreted as a local ordinal")
+        }
+        writer.readPriorEmptyDrainFrontier(deviceID: "band-a", checkpointSequence: UInt64.max) { proof in
+            XCTAssertNil(proof, "Overflow cannot wrap into another checkpoint")
+        }
+        writer.persistRecordsReportingProgress([], checkpoint: empty) { result in
+            do {
+                _ = try result.get()
+                let captured = try XCTUnwrap(prior)
+                XCTAssertEqual(try database.latestSyncCheckpoint()?.checkpointSequence, 102)
+                XCTAssertNil(try database.verifiedEmptyDrainFrontier(for: "band-a"))
+                writer.persistRecordsReportingProgress([], emptyDrainDeviceID: "band-a",
+                    emptyDrainRecheck: .init(prior: captured, localEmptyCheckpointSequence: 2, acknowledgedToken: "empty")) { result in
+                    do {
+                        let progress = try result.get()
+                        XCTAssertEqual(progress.verifiedEmptyDrainFrontierUnix, 1000)
+                    } catch { XCTFail("Unexpected frontier error: \(error)") }
+                    writer.persistRecordsReportingProgress([], emptyDrainDeviceID: "band-a",
+                        emptyDrainRecheck: .init(prior: captured, localEmptyCheckpointSequence: 102, acknowledgedToken: "empty")) { invalid in
+                        do {
+                            let progress = try invalid.get()
+                            XCTAssertNil(progress.verifiedEmptyDrainFrontierUnix)
+                        } catch { XCTFail("Unexpected frontier error: \(error)") }
+                        done.fulfill()
+                    }
+                }
+            } catch { XCTFail("Unexpected writer error: \(error)"); done.fulfill() }
+        }
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(writer.hydrationCount, 0)
+        var probe: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(archive.path, &probe, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { sqlite3_close(probe) }
+        // Failed transport checkpoint still cannot borrow earlier positive proof.
+        var next = empty; next.checkpointSequence = 103; next.lastToken = "failed"
+        XCTAssertEqual(sqlite3_exec(probe, """
+            CREATE TRIGGER deny_empty_checkpoint BEFORE UPDATE ON history_sync_checkpoint
+            WHEN NEW.checkpoint_sequence=103 BEGIN SELECT RAISE(ABORT,'fixture failure'); END
+            """, nil,nil,nil), SQLITE_OK)
+        XCTAssertThrowsError(try database.commitSyncCheckpoint(next))
+        XCTAssertEqual(try database.latestSyncCheckpoint()?.checkpointSequence, 102)
+        let proof = try XCTUnwrap(prior)
+        XCTAssertNil(try database.reverifiedEmptyDrainFrontier(.init(prior: proof.frontier,
+            emptyCheckpointSequence: 103, acknowledgedToken: "failed")))
+    }
+
+    func testWarmEmptyDrainPriorAndCurrentIntegrityMustBothQualify() throws {
+        let database = try HistoryDatabase(url: url)
+        var positive = HistoryDatabase.SyncCheckpoint(lastToken: "positive", checkpointSequence: 1,
+            deviceIdentifier: "band-a", receivedRecords: 1, durableRecords: 1,
+            recordEpoch: 0, lastRecordIndex: 1000, newestUnix: 1000, oldestUnix: 1000,
+            contiguousDurableUnix: 1000, missingPackets: 0, sequenceGaps: 0,
+            incompleteReason: nil, updatedUnix: 1000)
+        _ = try database.commitReportingProgress([historySample(1000)], token: "positive", checkpoint: positive)
+        for invalidate in [
+            { (c: inout HistoryDatabase.SyncCheckpoint) in c.missingPackets = 1 },
+            { (c: inout HistoryDatabase.SyncCheckpoint) in c.sequenceGaps = 1 },
+            { (c: inout HistoryDatabase.SyncCheckpoint) in c.corruptFrames = 1 },
+            { (c: inout HistoryDatabase.SyncCheckpoint) in c.unknownRecords = 1 },
+            { (c: inout HistoryDatabase.SyncCheckpoint) in c.incompleteReason = "fixture gap" }
+        ] {
+            var dirty = positive; dirty.checkpointSequence += 1; invalidate(&dirty)
+            try database.commitSyncCheckpoint(dirty)
+            XCTAssertNil(try database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: dirty.checkpointSequence))
+            positive.checkpointSequence = dirty.checkpointSequence + 1
+            try database.commitSyncCheckpoint(positive)
+            let proof = try XCTUnwrap(database.priorEmptyDrainFrontier(for: "band-a", checkpointSequence: positive.checkpointSequence))
+            var empty = positive; empty.checkpointSequence += 1; empty.lastToken = "empty"
+            empty.receivedRecords = 0; empty.durableRecords = 0
+            empty.newestUnix = nil; empty.oldestUnix = nil; empty.contiguousDurableUnix = nil
+            invalidate(&empty)
+            try database.commitSyncCheckpoint(empty)
+            XCTAssertNil(try database.reverifiedEmptyDrainFrontier(.init(prior: proof,
+                emptyCheckpointSequence: empty.checkpointSequence, acknowledgedToken: "empty")))
+            positive.checkpointSequence = empty.checkpointSequence + 1
+            try database.commitSyncCheckpoint(positive)
+        }
+    }
+
     func testChunkWriterCommitsBeforeCompletionAndSurvivesReopen() throws {
         let writer = HistoricalArchiveWriter(url: directory.appendingPathComponent("old.json"))
         let done = expectation(description: "Chunk is durable before an ACK can be sent")

@@ -244,7 +244,7 @@ final class WatchEliteNavigationTests: XCTestCase {
         try Data("not-json".utf8).write(to: ledger)
         let creds = WatchStravaCredentials(clientId: "test", clientSecret: "",
                                            accessToken: "test", refreshToken: "",
-                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600)
+                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write")
         let state = await queue.flush(credentials: creds)
         guard case .failed = state else { return XCTFail("Unreadable ledger must fail closed") }
         XCTAssertEqual(queue.pendingRuns().count, 1)
@@ -263,7 +263,7 @@ final class WatchEliteNavigationTests: XCTestCase {
         try files.write([run.id.uuidString: -1], to: dir.appendingPathComponent("strava_accepted.json"))
         let creds = WatchStravaCredentials(clientId: "test", clientSecret: "",
                                            accessToken: "test", refreshToken: "",
-                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600)
+                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write")
         let state = await queue.flush(credentials: creds)
         guard case .failed = state else { return XCTFail("Invalid upload ID must fail closed") }
         XCTAssertEqual(queue.pendingRuns().count, 1)

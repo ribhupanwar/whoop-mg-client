@@ -894,9 +894,9 @@ struct DeviceSettingsView: View {
                         .font(StrapTypography.body(10))
                         .foregroundStyle(Color.appMuted)
                 }
-                if let confirmedEpoch = WakeAlarm.bandConfirmedEpoch {
+                if let confirmedEpoch = store.band.currentBandAlarmAcknowledgedEpoch {
                     let date = Date(timeIntervalSince1970: Double(confirmedEpoch))
-                    Text("Alarm confirmed on band: \(date.formatted(date: .abbreviated, time: .shortened))")
+                    Text("Band acknowledged alarm: \(date.formatted(date: .abbreviated, time: .shortened))")
                         .font(StrapTypography.body(10))
                         .foregroundStyle(Color.appMuted)
                 }
