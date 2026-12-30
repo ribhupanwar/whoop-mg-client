@@ -52,7 +52,7 @@ struct ChunkedBackupRepository {
     /// Exact repository manifest identity. By itself this is metadata, not
     /// proof that chunks currently exist or have verified. The scheduler
     /// records it only after actual full validation and read-back.
-    struct SnapshotIdentity: Codable, Equatable {
+    struct SnapshotIdentity: Codable, Equatable, Sendable {
         let id: String
         let version: Int
         let createdAt: Date
@@ -652,6 +652,722 @@ struct ChunkedBackupRepository {
         }
     }
 
+    /// Trusted cancellation state for the indivisible final read-back. Reads
+    /// are plain locked Boolean loads, never caller-provided callbacks.
+    final class ReceiptProofCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    }
+
+    /// Explicit prior receipt authority, not a request to restore or certify
+    /// current capture ownership. Only an existing app-private scratch parent
+    /// is supported. No source, provider, receipt, or production caller writes.
+    /// Reserve one exclusive fd-relative scratch directory; callback-visible
+    /// work ends before independently verifying and publishing its exact bytes.
+    func materializeVerifiedReceipt(_ expected: SnapshotIdentity, to destination: URL,
+                                    cancellation: ReceiptProofCancellation? = nil,
+                                    cancelled: () -> Bool = { false }) throws {
+        guard expected.valid, expected.manifestBytes <= 32 * 1024 * 1024,
+              destination.isFileURL else { throw Self.receiptEvidenceFailure }
+        try Self.validateID(expected.id)
+        let trustedCancelled = { cancellation?.isCancelled == true }
+        func stagingCancelled() -> Bool { trustedCancelled() || cancelled() }
+        if stagingCancelled() { throw CancellationError() }
+        try withExistingReceiptReadLock {
+            // Acquire/pin parent and source directory BEFORE any admission
+            // callback; reserve/copy only through the resulting descriptors.
+            let scratch = try ReceiptScratch(destination: destination, repository: root)
+            let snapshot = try readReceiptBoundManifest(expected, cancelled: stagingCancelled)
+            try Self.validateReceiptProofPaths(snapshot)
+            try scratch.checkParentAndDestination()
+            var total: Int64 = 0
+            for file in snapshot.files {
+                guard file.bytes >= 0, file.bytes <= Int64.max - total else { throw Self.receiptEvidenceFailure }
+                total += file.bytes
+            }
+            guard let free = availableBytes(destination.deletingLastPathComponent()), reserveBytes >= 0,
+                  free >= reserveBytes, free - reserveBytes >= total else { throw Self.noSpace }
+            // availableBytes may invoke arbitrary test/client code. Recheck
+            // the actual opened parent and source root BEFORE any mkdir/write.
+            try scratch.checkParentAndDestination()
+            defer { scratch.cleanupOwnedFailure() }
+            try scratch.reserve()
+            var identityFailure: Error?
+            // Each potentially arbitrary staging poll is followed by identity
+            // checks, never followed by a write redirected via a new pathname.
+            func checkedStagingPoll() -> Bool {
+                if stagingCancelled() { return true }
+                do { try scratch.checkWhileStaging() }
+                catch { identityFailure = error; return true }
+                return false
+            }
+            do {
+                for file in snapshot.files {
+                    if checkedStagingPoll() { throw CancellationError() }
+                    let output = try scratch.createFile(file.path)
+                    defer { try? output.close() }
+                    try assemble(file, requireEncrypted: snapshot.version == 2,
+                        cancelled: checkedStagingPoll, strictReceiptSource: true) { data in
+                        try output.write(contentsOf: data)
+                    }
+                    try output.synchronize()
+                    try output.close()
+                }
+                // This is the LAST arbitrary caller poll. An injection here is
+                // examined by final read-back, not after it.
+                if checkedStagingPoll() { throw CancellationError() }
+            } catch { throw identityFailure ?? error }
+            try scratch.checkWhileStaging()
+            _ = try readReceiptBoundManifest(expected, cancelled: trustedCancelled)
+            let verified = try scratch.verifyPrivateCopy(snapshot, cancelled: trustedCancelled)
+            _ = try readReceiptBoundManifest(expected, cancelled: trustedCancelled)
+            // No caller callbacks from read-back through exclusive publication.
+            if trustedCancelled() { throw CancellationError() }
+            try scratch.publishVerified(snapshot: snapshot, verified: verified, cancelled: trustedCancelled)
+        }
+    }
+
+    /// Narrow explicitly requested prior evidence, not a restore or current
+    /// full backup validation. No published output, only privately staged
+    /// history.sqlite and streamed selected raw. Unrelated chunks not read.
+    enum PriorCaptureEvidenceFailure: LocalizedError, Equatable {
+        case unavailable, insufficientSpace
+        var errorDescription: String? {
+            switch self {
+            case .unavailable:
+                return "Prior backup recovery evidence is unavailable or changed. Original data and backups are unchanged."
+            case .insufficientSpace:
+                return "Not enough free storage to check the prior history copy. Original data and backups are unchanged."
+            }
+        }
+    }
+    /// Only a selected archived observation; no assertion of current live
+    /// capture ownership, current whole-snapshot availability or restore.
+    struct PriorCaptureEvidence: Sendable {
+        let receipt: SnapshotIdentity
+        let innerCreatedAt: Date
+        let archived: HistoryDatabase.CaptureInventoryEntry
+        let rawBytes: Int64
+        let rawSHA256: String
+        let stagedDatabaseBytes: Int64
+    }
+    /// Lower-level repository helper. The production entry is
+    /// DailyLocalBackup.inspectRecordedPriorCaptureEvidence, which selects
+    /// the existing persisted verified receipt. This method never mints one.
+    func inspectPriorCaptureEvidence(_ receipt:DailyLocalBackup.VerifiedReceipt,
+                                     captureName:String, scratchDestination:URL,
+                                     cancellation:ReceiptProofCancellation?=nil,
+                                     cancelled:()->Bool={false})throws->PriorCaptureEvidence {
+        do {
+            return try inspectPriorCaptureEvidenceBound(receipt,captureName:captureName,
+                scratchDestination:scratchDestination,cancellation:cancellation,cancelled:cancelled)
+        } catch is CancellationError { throw CancellationError() }
+        catch let failure as PriorCaptureEvidenceFailure { throw failure }
+        catch { throw PriorCaptureEvidenceFailure.unavailable }
+    }
+    private func inspectPriorCaptureEvidenceBound(_ receipt:DailyLocalBackup.VerifiedReceipt,
+                                      captureName:String,scratchDestination:URL,
+                                      cancellation:ReceiptProofCancellation?,
+                                      cancelled:()->Bool)throws->PriorCaptureEvidence {
+        let expected=receipt.identity
+        guard receipt.valid,expected.manifestBytes<=32*1024*1024,
+              scratchDestination.isFileURL,
+              captureName.range(of:"^capture-[0-9]{8}-[0-9]{6}-[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}\\.(jsonl|strapcap)$",options:.regularExpression)==captureName.startIndex..<captureName.endIndex else {throw Self.receiptEvidenceFailure}
+        let trusted={cancellation?.isCancelled==true}
+        func stop()->Bool {trusted() || cancelled()}
+        if stop(){throw CancellationError()}
+        return try withExistingReceiptReadLock {
+            let scratch=try ReceiptScratch(destination:scratchDestination,repository:root)
+            let snapshot=try readReceiptBoundManifest(expected,cancelled:stop)
+            guard snapshot.files.count<=100_000 else {throw Self.receiptEvidenceFailure}
+            try Self.validateReceiptProofPaths(snapshot)
+            // Existing full verification receipt is the history of full validation,
+            // not a claim of present-day unrelated chunks. Require current map exact.
+            var outer:[String:FileEntry]=[:]
+            for entry in snapshot.files {
+                guard entry.path.utf8.allSatisfy({(33...126).contains($0)}),
+                      entry.sha256.utf8.count==64,
+                      entry.sha256.utf8.allSatisfy({(48...57).contains($0)||(97...102).contains($0)}),
+                      entry.bytes>=0,
+                      Int64(entry.chunks.count)==entry.bytes/Int64(Self.chunkSize)+(entry.bytes%Int64(Self.chunkSize)==0 ? 0:1),
+                      outer.updateValue(entry,forKey:entry.path)==nil else {throw Self.receiptEvidenceFailure}
+            }
+            let path="captures/"+captureName
+            guard let mf=outer["manifest.json"],mf.bytes>0,mf.bytes<=4*1024*1024,
+                  let database=outer["history.sqlite"],database.bytes>=512,
+                  let raw=outer[path],raw.bytes>0 else {throw Self.receiptEvidenceFailure}
+            var innerBytes=Data()
+            try assemble(mf, requireEncrypted:snapshot.version==2,cancelled:stop,strictReceiptSource:true){innerBytes.append($0)}
+            let decoder=JSONDecoder();decoder.dateDecodingStrategy = .iso8601
+            let inner=try decoder.decode(PersistenceDiagnostics.Manifest.self,from:innerBytes)
+            guard inner.formatVersion==1,inner.purpose=="strap-backup",inner.scopedDiagnostic==nil,
+                  let summary=inner.database,summary.rows>=0,
+                  inner.createdAt==receipt.innerCreatedAt,inner.files.count<=100_000 else {throw Self.receiptEvidenceFailure}
+            var seen=Set<String>()
+            for item in inner.files {
+                if stop(){throw CancellationError()}
+                guard item.path.utf8.allSatisfy({(33...126).contains($0)}),Self.isSafe(item.path),
+                      item.sha256.utf8.count==64,item.bytes>=0,
+                      seen.insert(item.path).inserted else {throw Self.receiptEvidenceFailure}
+                // This is exact repository publication map used by DailyLocalBackup.
+                // Source inventory metadata was not copied into outer repository.
+                if item.path.hasPrefix("source-inventory/"){continue}
+                guard StrapBackup.allowedPath(item.path), let e=outer[item.path],
+                      let itemBytes=Int64(exactly:item.bytes), e.bytes==itemBytes,e.sha256==item.sha256 else {throw Self.receiptEvidenceFailure}
+            }
+            let materializedNames=Set(seen.filter{!$0.hasPrefix("source-inventory/")}).union(["manifest.json"])
+            guard materializedNames==Set(outer.keys),seen.contains("history.sqlite"),seen.contains(path) else {throw Self.receiptEvidenceFailure}
+            // Check only DB size with reserve. The selected capture is read but never staged.
+            try scratch.checkParentAndDestination()
+            guard let free=availableBytes(scratchDestination.deletingLastPathComponent()),reserveBytes>=0,
+                  free>=reserveBytes,free-reserveBytes>=database.bytes else {throw PriorCaptureEvidenceFailure.insufficientSpace}
+            try scratch.checkParentAndDestination()
+            defer {scratch.cleanupOwnedFailure()}
+            try scratch.reserve()
+            let partial=Snapshot(version:snapshot.version,id:snapshot.id,createdAt:snapshot.createdAt,files:[database])
+            var error:Error?
+            func checkedPoll()->Bool {
+                if stop(){return true}
+                do {try scratch.checkWhileStaging()}catch let e {error=e;return true}
+                return false
+            }
+            do {
+                let output=try scratch.createFile(database.path)
+                defer {try? output.close()}
+                var written: Int64 = 0, lastCapacityCheck: Int64 = 0
+                try assemble(database,requireEncrypted:snapshot.version==2,cancelled:checkedPoll,strictReceiptSource:true){ data in
+                    if written==0 || written-lastCapacityCheck>=16*1024*1024 {
+                        guard let free=availableBytes(scratchDestination.deletingLastPathComponent()),
+                              free>=reserveBytes,free-reserveBytes>=database.bytes-written else {
+                            throw PriorCaptureEvidenceFailure.insufficientSpace
+                        }
+                        // Capacity callback can be arbitrary only in staging.
+                        try scratch.checkWhileStaging()
+                        lastCapacityCheck=written
+                    }
+                    try output.write(contentsOf:data)
+                    written+=Int64(data.count)
+                }
+                try output.synchronize();try output.close()
+                // Actual selected raw is streamed to a hash sink; no copy/storage of raw.
+                try assemble(raw,requireEncrypted:snapshot.version==2,cancelled:checkedPoll,strictReceiptSource:true){_ in}
+                // Recheck the reserve before final verification. No further
+                // allocation or arbitrary capacity callback after this.
+                guard let free=availableBytes(scratchDestination.deletingLastPathComponent()),
+                      free>=reserveBytes else { throw PriorCaptureEvidenceFailure.insufficientSpace }
+                if checkedPoll(){throw CancellationError()}
+            }catch let e{throw error ?? e}
+            // Last arbitrary callback ran above. Receipt and staged exact hash/identity
+            // verified again; actual SQLite structure and exact row read in owned scratch.
+            try scratch.checkWhileStaging()
+            _=try readReceiptBoundManifest(expected,cancelled:trusted)
+            let before=try scratch.verifyPrivateCopy(partial,cancelled:trusted)
+            let dbPath=try scratch.verifiedInspectionFilePath("history.sqlite")
+            try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(dbPath,shouldCancel:trusted)
+            if trusted() { throw CancellationError() }
+            guard let row=try HistoryDatabase.readVerifiedPriorCaptureRow(dbPath,filename:captureName,shouldCancel:trusted)
+            else { throw Self.receiptEvidenceFailure }
+            if trusted() { throw CancellationError() }
+            guard Data(row.filename.utf8)==Data(captureName.utf8),let source=row.source,
+                  HistoryDatabase.isValidCaptureSource(source),
+                  ["explicit_runtime","verified_registry"].contains(row.sourceConfidence),
+                  row.status=="completed",row.v18Complete,row.revisionComplete,row.lastError==nil,
+                  row.rejectedRecords==0,row.failedTransactions==0,row.unattributedRecords==0,row.conflictingPayloads==0,
+                  row.fileSize==raw.bytes,row.retainedBytes==raw.bytes,row.byteOffset==raw.bytes,
+                  row.decodedOffset==raw.bytes,row.committedOffset==raw.bytes,
+                  row.prefixBytes==raw.bytes,row.prefixSha256==raw.sha256 else {throw Self.receiptEvidenceFailure}
+            let after=try scratch.verifyPrivateCopy(partial,cancelled:trusted)
+            guard before==after else {throw Self.receiptEvidenceFailure}
+            // Re-stream exact selected raw after SQLite read; receipt still exact.
+            try assemble(raw,requireEncrypted:snapshot.version==2,cancelled:trusted,strictReceiptSource:true){_ in}
+            _=try readReceiptBoundManifest(expected,cancelled:trusted)
+            try scratch.checkWhileStaging()
+            if trusted(){throw CancellationError()}
+            // Deliberately no publication. Defer only removes operation-owned scratch.
+            // Explicit successful cleanup required before returning proof.
+            try scratch.removeOwnedInspectionFiles()
+            if trusted(){throw CancellationError()}
+            return PriorCaptureEvidence(receipt:expected,innerCreatedAt:inner.createdAt,archived:row,
+                rawBytes:raw.bytes,rawSHA256:raw.sha256,stagedDatabaseBytes:database.bytes)
+        }
+    }
+    /// Recheck only the exact prior manifest while it is cooperatively locked.
+    /// This does not assert every chunk remains available or authorize restore.
+    func requirePriorEvidenceManifest(_ receipt: DailyLocalBackup.VerifiedReceipt,
+        cancellation: ReceiptProofCancellation) throws {
+        guard receipt.valid,receipt.identity.manifestBytes<=32*1024*1024 else { throw Self.receiptEvidenceFailure }
+        if cancellation.isCancelled { throw CancellationError() }
+        try withExistingReceiptReadLock {
+            let snapshot=try readReceiptBoundManifest(receipt.identity,cancelled:{cancellation.isCancelled})
+            try Self.validateReceiptProofPaths(snapshot)
+            if cancellation.isCancelled { throw CancellationError() }
+        }
+    }
+    private static var receiptEvidenceFailure: Failure {
+        Failure(message: "The prior automatic backup proof is unavailable or changed. Existing data is unchanged.")
+    }
+
+    private func withExistingReceiptReadLock<T>(_ body: () throws -> T) throws -> T {
+        let lockURL = root.appendingPathComponent(".lock")
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: lockURL.path),
+              attributes[.type] as? FileAttributeType == .typeRegular else { throw Self.receiptEvidenceFailure }
+        let descriptor = open(lockURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw Self.receiptEvidenceFailure }
+        defer { close(descriptor) }
+        var information = stat()
+        guard fstat(descriptor, &information) == 0,
+              (information.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { throw Self.receiptEvidenceFailure }
+        guard flock(descriptor, LOCK_SH | LOCK_NB) == 0 else {
+            throw Failure(message: "Another backup operation is running.")
+        }
+        return try body()
+    }
+
+    private func readReceiptBoundManifest(_ expected: SnapshotIdentity,
+                                          cancelled: () -> Bool) throws -> Snapshot {
+        let url = snapshotURL(expected.id)
+        guard (try FileManager.default.attributesOfItem(atPath: snapshotsURL.path)[.type]) as? FileAttributeType == .typeDirectory else {
+            throw Self.receiptEvidenceFailure
+        }
+        let input = try Self.receiptRegularInput(url, expectedBytes: expected.manifestBytes)
+        defer { try? input.close() }
+        var raw = Data()
+        while true {
+            if cancelled() { throw CancellationError() }
+            let remaining = expected.manifestBytes - Int64(raw.count)
+            guard let piece = try input.read(upToCount: Int(min(Int64(Self.chunkSize), remaining + 1))),
+                  !piece.isEmpty else { break }
+            guard Int64(piece.count) <= remaining else { throw Self.receiptEvidenceFailure }
+            raw.append(piece)
+        }
+        // Reject substituted bytes before decoding them or accessing chunks.
+        guard Int64(raw.count) == expected.manifestBytes,
+              Self.hex(SHA256.hash(data: raw)) == expected.manifestSHA256 else { throw Self.receiptEvidenceFailure }
+        let snapshot = try decode(raw, at: url)
+        guard try identity(snapshot, raw: raw) == expected else { throw Self.receiptEvidenceFailure }
+        return snapshot
+    }
+
+    // Only the new receipt-bound copy uses these strict descriptor reads. A
+    // FIFO or symbolic link must not redirect evidence reads to another file.
+    private static func receiptRegularInput(_ url: URL, expectedBytes: Int64? = nil) throws -> FileHandle {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw receiptEvidenceFailure }
+        var information = stat()
+        guard fstat(descriptor, &information) == 0,
+              (information.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              expectedBytes == nil || Int64(information.st_size) == expectedBytes else {
+            close(descriptor)
+            throw receiptEvidenceFailure
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    /// Refuse path aliases/parent-file clashes independent of host case/Unicode
+    /// behavior before making a private proof copy.
+    private static func validateReceiptProofPaths(_ snapshot: Snapshot) throws {
+        let normalized = snapshot.files.map { $0.path.precomposedStringWithCanonicalMapping.lowercased() }
+        let all = Set(normalized)
+        guard all.count == normalized.count else { throw receiptEvidenceFailure }
+        var directories: [String: String] = [:]
+        for file in snapshot.files {
+            guard file.path.utf8.elementsEqual(file.path.precomposedStringWithCanonicalMapping.utf8),
+                  !file.path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                throw receiptEvidenceFailure
+            }
+            let parts = file.path.split(separator: "/")
+            guard parts.count <= 128, file.path.utf8.count <= 4096 else { throw receiptEvidenceFailure }
+            for count in 1..<parts.count {
+                let original = parts.prefix(count).joined(separator: "/")
+                let normalized = original.precomposedStringWithCanonicalMapping.lowercased()
+                guard !all.contains(normalized), directories[normalized] == nil || directories[normalized] == original else {
+                    throw receiptEvidenceFailure
+                }
+                directories[normalized] = original
+            }
+        }
+    }
+
+    /// Exclusive private proof scratch. Parent, repository root, and scratch
+    /// directory identities are pinned by descriptors. Relative operations
+    /// cannot be redirected by swapping the caller's pathname. This is not a
+    /// provider security scope or a live capture/source lease.
+    private final class ReceiptScratch {
+        struct Node: Equatable {
+            let device: UInt64, inode: UInt64
+            init(_ s: stat) {
+                device = UInt64(truncatingIfNeeded: s.st_dev); inode = UInt64(truncatingIfNeeded: s.st_ino)
+            }
+        }
+        struct FileStamp: Equatable {
+            let node: Node
+            let bytes: Int64, modifiedSeconds: Int64, modifiedNanos: Int64, changeSeconds: Int64, changeNanos: Int64
+            init?(_ s: stat) {
+                guard (s.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), s.st_nlink == 1,
+                      let bytes = Int64(exactly: s.st_size), bytes >= 0 else { return nil }
+                self.node = Node(s); self.bytes = bytes
+                #if canImport(Darwin)
+                modifiedSeconds = Int64(s.st_mtimespec.tv_sec); modifiedNanos = Int64(s.st_mtimespec.tv_nsec)
+                changeSeconds = Int64(s.st_ctimespec.tv_sec); changeNanos = Int64(s.st_ctimespec.tv_nsec)
+                #else
+                modifiedSeconds = Int64(s.st_mtim.tv_sec); modifiedNanos = Int64(s.st_mtim.tv_nsec)
+                changeSeconds = Int64(s.st_ctim.tv_sec); changeNanos = Int64(s.st_ctim.tv_nsec)
+                #endif
+            }
+        }
+        private let parentURL: URL, repositoryURL: URL
+        private let destinationName: String, reservationName: String, stagingName: String
+        private let parentFD: Int32, repositoryFD: Int32
+        private let parentNode: Node, repositoryNode: Node
+        private var reservationFD: Int32?, reservationNode: Node?
+        private var stagingFD: Int32?
+        private var directories: [String: Node] = [:]
+        private var files: [String: Node] = [:]
+        private var published = false
+
+        private static var failure: Failure { ChunkedBackupRepository.receiptEvidenceFailure }
+
+        init(destination: URL, repository: URL) throws {
+            parentURL = destination.deletingLastPathComponent()
+            repositoryURL = repository
+            destinationName = destination.lastPathComponent
+            reservationName = destinationName + ".partial"
+            stagingName = "proof-" + UUID().uuidString
+            guard Self.safeComponent(destinationName), Self.safeComponent(reservationName) else { throw Self.failure }
+            let p = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard p >= 0 else { throw Self.failure }
+            let r = open(repositoryURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard r >= 0 else { close(p); throw Self.failure }
+            guard let pn = Self.directoryNode(p), let rn = Self.directoryNode(r) else {
+                close(p); close(r); throw Self.failure
+            }
+            parentFD = p; repositoryFD = r; parentNode = pn; repositoryNode = rn
+            // All properties initialized. If verification throws Swift deinit
+            // closes both descriptors; no new directory has been allocated.
+            try checkParentAndDestination()
+        }
+
+        deinit {
+            if let stagingFD { close(stagingFD) }
+            if let reservationFD { close(reservationFD) }
+            close(parentFD); close(repositoryFD)
+        }
+
+        private static func safeComponent(_ name: String) -> Bool {
+            !name.isEmpty && name.utf8.count <= 255 && name != "." && name != ".."
+                && !name.contains("/") && !name.contains("\\")
+                && !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        }
+
+        private static func directoryNode(_ fd: Int32) -> Node? {
+            var s = stat()
+            guard fstat(fd, &s) == 0, (s.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else { return nil }
+            return Node(s)
+        }
+
+        private static func entryStat(_ fd: Int32, _ name: String) -> stat? {
+            var s = stat()
+            guard name.withCString({ fstatat(fd, $0, &s, AT_SYMLINK_NOFOLLOW) }) == 0 else { return nil }
+            return s
+        }
+
+        private static func requireAbsent(_ fd: Int32, _ name: String) throws {
+            if entryStat(fd, name) != nil || errno != ENOENT { throw failure }
+        }
+
+        private static func pathNode(_ url: URL) -> Node? {
+            let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            return directoryNode(fd)
+        }
+
+        private func verifyParentPaths() throws {
+            guard Self.pathNode(parentURL) == parentNode,
+                  Self.pathNode(repositoryURL) == repositoryNode else { throw Self.failure }
+        }
+
+        // Check actual open-directory ancestry, not a caller-controlled path
+        // string or case spelling. The parent may be an ancestor of the repo,
+        // but must never be the repo or one of its descendants.
+        private func verifyParentOutsideRepository() throws {
+            var fd = dup(parentFD)
+            guard fd >= 0 else { throw Self.failure }
+            defer { close(fd) }
+            for _ in 0..<256 {
+                guard let here = Self.directoryNode(fd), here != repositoryNode else { throw Self.failure }
+                let upper = openat(fd, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard upper >= 0 else { throw Self.failure }
+                guard let parent = Self.directoryNode(upper) else { close(upper); throw Self.failure }
+                if here == parent { close(upper); return }
+                close(fd); fd = upper
+            }
+            throw Self.failure
+        }
+
+        func checkParentAndDestination() throws {
+            try verifyParentPaths()
+            try verifyParentOutsideRepository()
+            try Self.requireAbsent(parentFD, destinationName)
+            try Self.requireAbsent(parentFD, reservationName)
+        }
+
+        private static func reserveDirectory(_ parent: Int32, _ name: String) throws -> (Int32, Node) {
+            guard name.withCString({ mkdirat(parent, $0, mode_t(0o700)) }) == 0 else { throw failure }
+            // Do not unlink an unproved replacement if acquisition fails.
+            guard let observed = entryStat(parent, name),
+                  (observed.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else { throw failure }
+            let fd = name.withCString { openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+            guard fd >= 0 else { throw failure }
+            guard let node = directoryNode(fd), node == Node(observed) else { close(fd); throw failure }
+            return (fd, node)
+        }
+
+        func reserve() throws {
+            try checkParentAndDestination()
+            let (reserved, reservedNode) = try Self.reserveDirectory(parentFD, reservationName)
+            reservationFD = reserved; reservationNode = reservedNode
+            // Exclusive operation-owned parent plus private child. Publication
+            // renames the child FROM the pinned reserved parent, never the
+            // mutable outer name in the caller's directory.
+            let (fd, node) = try Self.reserveDirectory(reserved, stagingName)
+            stagingFD = fd; directories[""] = node
+            try checkWhileStaging()
+        }
+
+        private func verifyReservationEntry() throws {
+            guard let fd = reservationFD, let expected = reservationNode, Self.directoryNode(fd) == expected,
+                  let entry = Self.entryStat(parentFD, reservationName),
+                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == expected else { throw Self.failure }
+        }
+
+        private func verifyStageEntry() throws {
+            try verifyReservationEntry()
+            guard let reservationFD, let fd = stagingFD, let expected = directories[""], Self.directoryNode(fd) == expected,
+                  let entry = Self.entryStat(reservationFD, stagingName),
+                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == expected else { throw Self.failure }
+        }
+
+        func checkWhileStaging() throws {
+            try verifyParentPaths()
+            try verifyParentOutsideRepository()
+            try verifyStageEntry()
+            try Self.requireAbsent(parentFD, destinationName)
+        }
+
+        private func openDirectory(_ parts: [String], creating: Bool) throws -> Int32 {
+            guard let stagingFD, let root = directories[""], Self.directoryNode(stagingFD) == root else { throw Self.failure }
+            var fd = dup(stagingFD)
+            guard fd >= 0 else { throw Self.failure }
+            var prefix = ""
+            do {
+                for part in parts {
+                    guard Self.safeComponent(part) else { throw Self.failure }
+                    prefix = prefix.isEmpty ? part : prefix + "/" + part
+                    if directories[prefix] == nil {
+                        // If a caller inserted a directory, never adopt it.
+                        guard creating, part.withCString({ mkdirat(fd, $0, mode_t(0o700)) }) == 0,
+                              let entry = Self.entryStat(fd, part),
+                              (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else { throw Self.failure }
+                        directories[prefix] = Node(entry)
+                    }
+                    let next = part.withCString { openat(fd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+                    guard next >= 0 else { throw Self.failure }
+                    guard Self.directoryNode(next) == directories[prefix] else { close(next); throw Self.failure }
+                    close(fd); fd = next
+                }
+                return fd
+            } catch { close(fd); throw error }
+        }
+
+        func createFile(_ path: String) throws -> FileHandle {
+            let parts = path.split(separator: "/").map(String.init)
+            guard let name = parts.last, Self.safeComponent(name), files[path] == nil else { throw Self.failure }
+            let dir = try openDirectory(Array(parts.dropLast()), creating: true)
+            defer { close(dir) }
+            let fd = name.withCString { openat(dir, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600)) }
+            guard fd >= 0 else { throw Self.failure }
+            var information = stat()
+            guard fstat(fd, &information) == 0, let stamp = FileStamp(information) else { close(fd); throw Self.failure }
+            files[path] = stamp.node
+            return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
+
+        private func expectedChildren() -> [String: Set<Data>] {
+            var result: [String: Set<Data>] = [:]
+            for path in Array(directories.keys) + Array(files.keys) where !path.isEmpty {
+                let parts = path.split(separator: "/")
+                result[parts.dropLast().joined(separator: "/"), default: []].insert(Data(parts.last!.utf8))
+            }
+            return result
+        }
+
+        private static func children(_ fd: Int32, maximum: Int) throws -> Set<Data> {
+            // Fresh directory description: readdir must not mutate the held
+            // descriptor's shared offset or follow a path through a symlink.
+            let enumerationFD = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard enumerationFD >= 0 else { throw failure }
+            guard let stream = fdopendir(enumerationFD) else { close(enumerationFD); throw failure }
+            defer { closedir(stream) }
+            var result = Set<Data>()
+            while true {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    guard errno == 0 else { throw failure }
+                    return result
+                }
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) { Data($0.prefix(while: { $0 != 0 })) }
+                if name == Data(".".utf8) || name == Data("..".utf8) { continue }
+                guard !name.isEmpty, result.count < maximum, result.insert(name).inserted else { throw failure }
+            }
+        }
+
+        private func verifyInventory(_ snapshot: Snapshot) throws {
+            guard Set(files.keys) == Set(snapshot.files.map(\.path)) else { throw Self.failure }
+            let expected = expectedChildren()
+            for path in directories.keys {
+                let fd = try openDirectory(path.split(separator: "/").map(String.init), creating: false)
+                defer { close(fd) }
+                let names = expected[path, default: []]
+                guard try Self.children(fd, maximum: names.count) == names else { throw Self.failure }
+            }
+        }
+
+        private func openReadFile(_ path: String) throws -> (FileHandle, FileStamp) {
+            let parts = path.split(separator: "/").map(String.init)
+            guard let name = parts.last, let node = files[path] else { throw Self.failure }
+            let dir = try openDirectory(Array(parts.dropLast()), creating: false)
+            defer { close(dir) }
+            let fd = name.withCString { openat(dir, $0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
+            guard fd >= 0 else { throw Self.failure }
+            var information = stat()
+            guard fstat(fd, &information) == 0, let stamp = FileStamp(information), stamp.node == node else { close(fd); throw Self.failure }
+            return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), stamp)
+        }
+
+        func verifyPrivateCopy(_ snapshot: Snapshot, cancelled: () -> Bool) throws -> [String: FileStamp] {
+            // Caller passes ONLY the trusted monotonic token read here.
+            try checkWhileStaging()
+            guard let reservationFD, try Self.children(reservationFD, maximum: 1) == [Data(stagingName.utf8)] else { throw Self.failure }
+            try verifyInventory(snapshot)
+            var verified: [String: FileStamp] = [:]
+            for file in snapshot.files {
+                if cancelled() { throw CancellationError() }
+                let (input, before) = try openReadFile(file.path)
+                defer { try? input.close() }
+                guard before.bytes == file.bytes else { throw Self.failure }
+                var digest = SHA256()
+                var count: Int64 = 0
+                while let data = try input.read(upToCount: ChunkedBackupRepository.chunkSize), !data.isEmpty {
+                    if cancelled() { throw CancellationError() }
+                    guard Int64(data.count) <= file.bytes - count else { throw Self.failure }
+                    digest.update(data: data); count += Int64(data.count)
+                }
+                var information = stat()
+                guard fstat(input.fileDescriptor, &information) == 0, FileStamp(information) == before,
+                      count == file.bytes, ChunkedBackupRepository.hex(digest.finalize()) == file.sha256 else { throw Self.failure }
+                verified[file.path] = before
+            }
+            return verified
+        }
+
+        private func verifyFileStamps(_ verified: [String: FileStamp], cancelled: () -> Bool) throws {
+            guard Set(verified.keys) == Set(files.keys) else { throw Self.failure }
+            for (path, expected) in verified {
+                if cancelled() { throw CancellationError() }
+                let (handle, current) = try openReadFile(path)
+                try handle.close()
+                guard current == expected else { throw Self.failure }
+            }
+        }
+
+        func publishVerified(snapshot: Snapshot, verified: [String: FileStamp], cancelled: () -> Bool) throws {
+            try checkWhileStaging()
+            guard let reservationFD, try Self.children(reservationFD, maximum: 1) == [Data(stagingName.utf8)] else { throw Self.failure }
+            try verifyInventory(snapshot)
+            try verifyFileStamps(verified, cancelled: cancelled)
+            if cancelled() { throw CancellationError() }
+            // No arbitrary callback after independently verified read-back.
+            // Exclusive child rename from the pinned reserved private parent,
+            // not the mutable caller pathname, never overwrites a destination.
+            try checkWhileStaging()
+            let moved = stagingName.withCString { from in destinationName.withCString { to in
+                #if canImport(Darwin)
+                renameatx_np(reservationFD, from, parentFD, to, UInt32(RENAME_EXCL))
+                #else
+                strapBudgetRenameNoReplace(reservationFD, from, parentFD, to, 1)
+                #endif
+            } }
+            guard moved == 0 else { throw Self.failure }
+            // Once renamed, never clean a destination or replacement name.
+            published = true
+            guard let node = directories[""], let entry = Self.entryStat(parentFD, destinationName),
+                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == node else { throw Self.failure }
+            try verifyParentPaths()
+            try verifyParentOutsideRepository()
+            try verifyReservationEntry()
+            try verifyInventory(snapshot)
+            try verifyFileStamps(verified, cancelled: { false })
+            // Remove only the exact empty owned reservation, preserving any
+            // new/unknown entry. Errors after rename leave the proof bytes
+            // in place and do not constitute a successful receipt.
+            guard try Self.children(reservationFD, maximum: 0).isEmpty else { throw Self.failure }
+            try verifyReservationEntry()
+            guard reservationName.withCString({ unlinkat(parentFD, $0, AT_REMOVEDIR) }) == 0 else { throw Self.failure }
+        }
+
+        // Exact private inspection path only; never published as a restore. Caller uses only
+        // verified immutable SQLite and rechecks stage hashes/stamps afterward.
+        func verifiedInspectionFilePath(_ name:String)throws->URL {
+            try checkWhileStaging()
+            guard files[name] != nil else {throw Self.failure}
+            return parentURL.appendingPathComponent(reservationName).appendingPathComponent(stagingName).appendingPathComponent(name)
+        }
+        func removeOwnedInspectionFiles()throws {
+            cleanupOwnedFailure()
+            try Self.requireAbsent(parentFD,reservationName)
+            try Self.requireAbsent(parentFD,destinationName)
+            try verifyParentPaths()
+        }
+        /// Failure cleanup only unlinks entries this instance actually created,
+        /// using pinned descriptors and exact identities. Changed/replaced or
+        /// unexpected entries are retained, not traversed or deleted.
+        func cleanupOwnedFailure() {
+            guard !published, let reservationFD, (try? verifyReservationEntry()) != nil,
+                  (try? verifyParentOutsideRepository()) != nil else { return }
+            if stagingFD != nil, (try? verifyStageEntry()) != nil {
+                for (path, node) in files {
+                    let parts = path.split(separator: "/").map(String.init)
+                    guard let name = parts.last, let dir = try? openDirectory(Array(parts.dropLast()), creating: false) else { continue }
+                    if let entry = Self.entryStat(dir, name), (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), Node(entry) == node {
+                        _ = name.withCString { unlinkat(dir, $0, 0) }
+                    }
+                    close(dir)
+                }
+                for path in directories.keys.filter({ !$0.isEmpty }).sorted(by: { $0.split(separator: "/").count > $1.split(separator: "/").count }) {
+                    let parts = path.split(separator: "/").map(String.init)
+                    guard let name = parts.last, let node = directories[path],
+                          let dir = try? openDirectory(Array(parts.dropLast()), creating: false) else { continue }
+                    if let entry = Self.entryStat(dir, name), (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == node {
+                        _ = name.withCString { unlinkat(dir, $0, AT_REMOVEDIR) }
+                    }
+                    close(dir)
+                }
+                if (try? verifyStageEntry()) != nil {
+                    _ = stagingName.withCString { unlinkat(reservationFD, $0, AT_REMOVEDIR) }
+                }
+            }
+            if (try? verifyReservationEntry()) != nil {
+                // Nonempty/unknown/replaced entries prevent removal. Never
+                // follow a caller-replaced directory path to delete it.
+                _ = reservationName.withCString { unlinkat(parentFD, $0, AT_REMOVEDIR) }
+            }
+        }
+
+    }
+
     // MARK: - Retention and cleanup
 
     /// Removes snapshots older than `cutoff`, always keeping the newest, then
@@ -901,10 +1617,21 @@ struct ChunkedBackupRepository {
 
     /// Reads and verifies one chunk. Plain chunks must hash to their name;
     /// encrypted ones must authenticate and match their keyed name.
-    private func load(_ name: String, requireEncrypted: Bool = false) throws -> Data {
+    private func load(_ name: String, requireEncrypted: Bool = false, strictReceiptSource: Bool = false) throws -> Data {
         let damaged = Failure(message: "Backup data is missing or damaged.")
         guard Self.isChunkName(name) else { throw damaged }
-        let input = try FileHandle(forReadingFrom: chunkURL(name))
+        let url = chunkURL(name)
+        let input: FileHandle
+        if strictReceiptSource {
+            let fm = FileManager.default
+            guard (try fm.attributesOfItem(atPath: chunksURL.path)[.type]) as? FileAttributeType == .typeDirectory,
+                  (try fm.attributesOfItem(atPath: url.deletingLastPathComponent().path)[.type]) as? FileAttributeType == .typeDirectory else {
+                throw Self.receiptEvidenceFailure
+            }
+            input = try Self.receiptRegularInput(url)
+        } else {
+            input = try FileHandle(forReadingFrom: url)
+        }
         defer { try? input.close() }
         let record = try input.read(upToCount: BackupCrypto.maxEncryptedRecord + 1) ?? Data()
         guard record.count > 1, record.count <= BackupCrypto.maxEncryptedRecord else { throw damaged }
@@ -927,13 +1654,14 @@ struct ChunkedBackupRepository {
         }
     }
 
-    private func assemble(_ file: FileEntry, requireEncrypted: Bool, cancelled: () -> Bool, write: (Data) throws -> Void) throws {
+    private func assemble(_ file: FileEntry, requireEncrypted: Bool, cancelled: () -> Bool,
+                          strictReceiptSource: Bool = false, write: (Data) throws -> Void) throws {
         var hash = SHA256()
         var bytes: Int64 = 0
         for name in file.chunks {
             if cancelled() { throw CancellationError() }
             try autoreleasepool {
-                let data = try load(name, requireEncrypted: requireEncrypted)
+                let data = try load(name, requireEncrypted: requireEncrypted, strictReceiptSource: strictReceiptSource)
                 guard bytes <= file.bytes, Int64(data.count) <= file.bytes - bytes else {
                     throw Failure(message: "Backup exceeds declared logical file size.")
                 }

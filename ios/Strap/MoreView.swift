@@ -273,6 +273,7 @@ struct MoreView: View {
 /// Explicit backup controls, with no claim of guaranteed background execution.
 private struct BackupRestoreSettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.scenePhase) private var recoveryScenePhase
     @AppStorage(DailyLocalBackup.enabledKey) private var enabled = false
     @AppStorage(DailyLocalBackup.intervalKey) private var cadence = 86_400
     @AppStorage(DailyLocalBackup.retentionKey) private var retention = 30
@@ -296,6 +297,8 @@ private struct BackupRestoreSettingsView: View {
     }
     @State private var pendingFilesConsent: PendingFilesConsent?
     @State private var confirmingFilesConsent = false
+    @State private var recoveryPreviewTask: Task<Void,Never>?
+    @State private var recoveryPreview: BackupRecoveryPreview?
 
     var body: some View {
         Form {
@@ -340,7 +343,7 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
             }
             Section("Backup now") {
-                Button(busy ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
+                Button(busy && recoveryPreviewTask == nil ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
                     requestBackup()
                 }
                 .disabled(busy)
@@ -382,6 +385,7 @@ private struct BackupRestoreSettingsView: View {
             }
             Section("Restore") {
                 NavigationLink("View and restore backups") { DataManagementView() }
+                    .disabled(recoveryPreviewTask != nil)
                 Text("Restores use STRAP's existing validated restore workflow. Review the archive before restoring.")
                     .font(.footnote)
             }
@@ -408,8 +412,25 @@ private struct BackupRestoreSettingsView: View {
                 }
                 if let message { Text(message).font(.footnote) }
             }
+            Section("Backup recovery evidence") {
+                Text("If backup verification is blocked, check one supported older capture against the last recorded local automatic backup. This read-only check temporarily reconstructs the prior history database and needs free storage. It does not upload, restore, repair or create a backup.")
+                    .font(.footnote)
+                Button(recoveryPreviewTask == nil ? "Check backup recovery evidence" : "Checking recovery evidence…") {
+                    startRecoveryPreview()
+                }
+                .disabled(busy || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .accessibilityIdentifier("backup.recoveryEvidence.check")
+                if recoveryPreviewTask != nil {
+                    Button("Cancel recovery evidence check") { recoveryPreviewTask?.cancel() }
+                }
+                if let recoveryPreview { Text(recoveryPreview.message).font(.footnote) }
+            }
         }
         .navigationTitle("Backup & Restore")
+        .onDisappear { recoveryPreviewTask?.cancel() }
+        .onChange(of:recoveryScenePhase) { _,phase in
+            if phase == .background { recoveryPreviewTask?.cancel() }
+        }
         .onAppear { lastHandoff = ExternalBackupTransport.lastReceipt(); refreshPortableStatus() }
         // Privacy consent always needs an explicit, accessible Cancel action;
         // an adaptive action sheet may omit that control.
@@ -450,6 +471,19 @@ private struct BackupRestoreSettingsView: View {
             }
         } message: {
             Text("Live history, earlier backups and any already exported ZIP are unchanged.")
+        }
+    }
+
+    @MainActor private func startRecoveryPreview() {
+        guard !busy, recoveryPreviewTask == nil, !confirmingFilesConsent,
+              !confirmDiscardPortable, presentedFilesRequest == nil else { return }
+        recoveryPreview=nil
+        busy=true
+        recoveryPreviewTask=Task {
+            let outcome=await store.band.checkBackupRecoveryEvidence()
+            recoveryPreview=Task.isCancelled ? .cancelled : outcome
+            recoveryPreviewTask=nil
+            busy=false
         }
     }
 

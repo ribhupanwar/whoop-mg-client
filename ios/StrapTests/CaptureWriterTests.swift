@@ -402,4 +402,169 @@ final class CaptureWriterTests: XCTestCase {
         wait(for: [closed], timeout: 10)
     }
 
+    func testClosedCaptureLeaseWaitsForActualCloseAndInvalidatesReopenedGeneration() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixedDate = Date(timeIntervalSince1970: 1_500_000_000), fixedID = UUID()
+        let lock = NSLock(), entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        var hold = false
+        let operations = CaptureWriter.DiskOperations(write: { handle, data in
+            lock.lock(); let shouldHold = hold; lock.unlock()
+            if shouldHold {
+                entered.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+            }
+            try handle.write(contentsOf: data)
+        }, filenameDate: { fixedDate }, filenameID: { fixedID })
+        var active: CaptureWriter? = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact, diskOperations: operations))
+        let url = try XCTUnwrap(active?.url)
+        active?.marker("initial")
+        let first = expectation(description: "Initial admitted bytes durable")
+        active?.flushToDisk { saved in XCTAssertTrue(saved); first.fulfill() }
+        wait(for: [first], timeout: 10)
+        let initial = try Data(contentsOf: url)
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: url), "A successful flush is not file closure")
+        lock.lock(); hold = true; lock.unlock()
+        active?.marker("held admitted write")
+        XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
+        active?.marker("another admitted write")
+        let closed = expectation(description: "Actual resource close")
+        active?.close { _, _, _ in closed.fulfill() }
+        active = nil
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: url), "Nil owner pointer must not certify queued writes")
+        XCTAssertEqual(try Data(contentsOf: url), initial)
+        XCTAssertNil(CaptureWriter(directory: directory, format: .compact, diskOperations: operations))
+        lock.lock(); hold = false; lock.unlock(); release.signal()
+        wait(for: [closed], timeout: 10)
+        let receipt = try XCTUnwrap(CaptureWriter.closedCaptureReceipt(for: url))
+        let final = try Data(contentsOf: url)
+        var cursor = CaptureRecord.fileHeader.count, count = 0
+        while case .entry = CaptureRecord.read(final, at: &cursor) { count += 1 }
+        XCTAssertEqual(count, 3)
+        XCTAssertEqual(cursor, final.count)
+        var escaped: ClosedCaptureLease?
+        try CaptureWriter.withClosedCaptureLease(receipt) { lease in
+            escaped = lease
+            XCTAssertTrue(lease.isCurrent)
+            XCTAssertNil(CaptureWriter(directory: directory, format: .compact, diskOperations: operations))
+            XCTAssertNil(CaptureWriter(directory: directory, prefix: "CAPTURE", format: .compact, diskOperations: operations),
+                         "Case alias cannot reopen leased bytes")
+            XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(receipt) { _ in XCTFail("Overlapping lease") })
+            let other = try XCTUnwrap(CaptureWriter(directory: directory, prefix: "unrelated"))
+            other.marker("unrelated still admitted")
+            let otherClosed = expectation(description: "Unrelated actual close")
+            other.close { _, _, _ in otherClosed.fulfill() }
+            wait(for: [otherClosed], timeout: 10)
+            XCTAssertTrue(lease.isCurrent)
+        }
+        XCTAssertFalse(try XCTUnwrap(escaped).isCurrent)
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(receipt, cancelled: { true }) { _ in XCTFail("Canceled body") })
+        var canceled = false
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(receipt, cancelled: { canceled }) { lease in
+            XCTAssertTrue(lease.isCurrent); canceled = true
+        }) { XCTAssertTrue($0 is CancellationError) }
+        try CaptureWriter.withClosedCaptureLease(receipt) { XCTAssertTrue($0.isCurrent) }
+        let reopened = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact, diskOperations: operations))
+        XCTAssertEqual(reopened.url, url)
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: url))
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(receipt) { _ in XCTFail("Stale generation") })
+        reopened.marker("new generation")
+        let reopenedClosed = expectation(description: "New generation actual close")
+        reopened.close { _, _, _ in reopenedClosed.fulfill() }
+        wait(for: [reopenedClosed], timeout: 10)
+        let fresh = try XCTUnwrap(CaptureWriter.closedCaptureReceipt(for: url))
+        XCTAssertNotEqual(fresh, receipt)
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(receipt) { _ in XCTFail("Old generation after new close") })
+        try CaptureWriter.withClosedCaptureLease(fresh) { XCTAssertTrue($0.isCurrent) }
+        let after = try Data(contentsOf: url)
+        reopened.marker("cannot be admitted after close")
+        XCTAssertEqual(try Data(contentsOf: url), after)
+    }
+
+    func testClosedCaptureLeaseRejectsChangedObjectAndLateCancellationMutation() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func finished(_ prefix: String) throws -> (CaptureWriter, ClosedCaptureReceipt) {
+            let writer = try XCTUnwrap(CaptureWriter(directory: directory, prefix: prefix, format: .compact))
+            writer.marker("synthetic")
+            let done = expectation(description: "Actual close: " + prefix)
+            writer.close { _, _, _ in done.fulfill() }
+            wait(for: [done], timeout: 10)
+            return (writer, try XCTUnwrap(CaptureWriter.closedCaptureReceipt(for: writer.url)))
+        }
+        let (changed, changedReceipt) = try finished("changed")
+        let original = try Data(contentsOf: changed.url)
+        let modified = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: changed.url.path)[.modificationDate] as? Date)
+        var replacement = original; replacement[replacement.count - 1] ^= 1
+        Thread.sleep(forTimeInterval: 0.02)
+        try replacement.write(to: changed.url)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: changed.url.path)
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: changed.url))
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(changedReceipt) { _ in XCTFail("Changed same-size file") })
+        let (moved, movedReceipt) = try finished("moved")
+        let sameBytes = try Data(contentsOf: moved.url)
+        try FileManager.default.moveItem(at: moved.url, to: moved.url.appendingPathExtension("original"))
+        try sameBytes.write(to: moved.url)
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(movedReceipt) { _ in XCTFail("Same-byte different file") })
+        let (linked, linkReceipt) = try finished("linked")
+        try FileManager.default.linkItem(at: linked.url, to: linked.url.appendingPathExtension("alias"))
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(linkReceipt) { _ in XCTFail("Hardlink alias") })
+        let (late, lateReceipt) = try finished("late")
+        let bytes = try Data(contentsOf: late.url)
+        var checks = 0
+        XCTAssertThrowsError(try CaptureWriter.withClosedCaptureLease(lateReceipt, cancelled: {
+            checks += 1
+            if checks == 3 {
+                Thread.sleep(forTimeInterval: 0.02)
+                try! Data(repeating: 0x42, count: bytes.count).write(to: late.url)
+            }
+            return false
+        }) { lease in XCTAssertTrue(lease.isCurrent) })
+        XCTAssertEqual(checks, 3)
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: late.url))
+        let untracked = directory.appendingPathComponent("historical-untracked.jsonl")
+        try Data("evidence".utf8).write(to: untracked)
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: untracked), "No invented receipt for old process files")
+    }
+
+    func testClosedCaptureReceiptRequiresActualHandleCloseAndHealthyMetadata() throws {
+        for fault in ["write", "sync", "close", "no-op close", "attributes", "overload"] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var operations = CaptureWriter.DiskOperations()
+            switch fault {
+            case "write": operations.write = { _, _ in throw CocoaError(.fileWriteUnknown) }
+            case "sync": operations.synchronize = { _ in throw CocoaError(.fileWriteUnknown) }
+            case "close": operations.close = { _ in throw CocoaError(.fileWriteUnknown) }
+            case "no-op close": operations.close = { _ in }
+            case "attributes": operations.attributes = { _ in throw CocoaError(.fileReadUnknown) }
+            default: break
+            }
+            let writer = try XCTUnwrap(CaptureWriter(directory: directory,
+                queueBudgetBytes: fault == "overload" ? 1 : 16 * 1024 * 1024,
+                format: .compact, diskOperations: operations))
+            writer.marker("synthetic")
+            writer.close()
+            let settled = expectation(description: "Actual queue closure settled: " + fault)
+            writer.flushToDisk { saved in XCTAssertFalse(saved); settled.fulfill() }
+            wait(for: [settled], timeout: 10)
+            XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: writer.url), fault)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writer = try XCTUnwrap(CaptureWriter(directory: directory, format: .compact))
+        writer.marker("opened object")
+        let initial = expectation(description: "Previous open writer prefix durable")
+        writer.flushToDisk { saved in XCTAssertTrue(saved); initial.fulfill() }
+        wait(for: [initial], timeout: 10)
+        let bytes = try Data(contentsOf: writer.url)
+        try FileManager.default.moveItem(at: writer.url, to: writer.url.appendingPathExtension("old"))
+        try bytes.write(to: writer.url)
+        writer.close()
+        let settled = expectation(description: "Actual old resource closed after replacement")
+        writer.flushToDisk { saved in XCTAssertFalse(saved); settled.fulfill() }
+        wait(for: [settled], timeout: 10)
+        XCTAssertNil(CaptureWriter.closedCaptureReceipt(for: writer.url), "New path object was not the open writer's object")
+    }
+
 }

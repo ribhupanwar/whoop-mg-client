@@ -24,7 +24,17 @@ struct StrapApp: App {
                   let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
                 throw CocoaError(.fileNoSuchFile)
             }
-            try StrapBackup.activatePending(support: support, documents: documents)
+            let proofStartup = try CaptureWriter.beginPriorCaptureReadStartupRestore()
+            do {
+                try StrapBackup.activatePending(support: support, documents: documents)
+            } catch {
+                CaptureWriter.finishPriorCaptureReadStartupRestore(proofStartup, captureRoot: nil)
+                throw error
+            }
+            // Lightweight, read-only bootstrap after successful restore and
+            // before constructing RootView/BandLink. Missing root is a HOLD.
+            CaptureWriter.finishPriorCaptureReadStartupRestore(proofStartup,
+                captureRoot: documents.appendingPathComponent("captures", isDirectory: true))
             restoreIssue = nil
             LaunchMemoryTrace.shared.record(.restoreCheckSucceeded)
         } catch {

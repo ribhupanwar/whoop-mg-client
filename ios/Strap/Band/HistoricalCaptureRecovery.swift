@@ -15,6 +15,9 @@ enum CaptureSourceRegistry {
     private static let orderKey = "strap.capture.sourceOrder.v1"
     private static let lock = NSLock()
     private static let maxEntries = 8192
+    // Observation epoch only. Never changes registration/eviction policy.
+    private static var recoveryEpoch: UInt64 = 0
+    private static var recoveryEpochExhausted = false
 
     @discardableResult
     static func register(
@@ -48,6 +51,8 @@ enum CaptureSourceRegistry {
             }
             defaults.set(map, forKey: defaultsKey)
             defaults.set(order, forKey: orderKey)
+            if recoveryEpoch == UInt64.max { recoveryEpochExhausted = true }
+            else { recoveryEpoch += 1 }
         }
         lock.unlock()
 
@@ -61,6 +66,68 @@ enum CaptureSourceRegistry {
             }
         }
         return outcome
+    }
+
+    /// Private typed snapshot; absence of the whole map is not proof of a
+    /// readable absent source, and invalid storage is never interpreted as empty.
+    /// A caller brackets the actual DB observation with two of these on the
+    /// serial queue. Epoch + digest detect cooperative changes without holding
+    /// this registry lock across the SQLite census.
+    struct RecoveryObservation: Equatable, Sendable {
+        let epoch: UInt64
+        private let mapDigest: Data
+        private let exactSource: Data?
+        fileprivate init(epoch: UInt64, mapDigest: Data, exactSource: Data?) {
+            self.epoch = epoch; self.mapDigest = mapDigest; self.exactSource = exactSource
+        }
+        func agrees(with source: String) -> Bool {
+            exactSource == nil || exactSource == Data(source.utf8)
+        }
+    }
+    static func observeRecoveryMapping(filename: String, defaults: UserDefaults = .standard,
+        cancellation: BackupRecoveryReadCancellation)
+        throws -> RecoveryObservation {
+        guard BackupRecoveryReadHold.supportedName(filename) else { throw BackupRecoveryReadHold.filename }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.2
+        func check() throws {
+            if cancellation.isCancelled { throw BackupRecoveryReadHold.cancelled }
+            if ProcessInfo.processInfo.systemUptime >= deadline { throw BackupRecoveryReadHold.budget }
+        }
+        try check()
+        lock.lock()
+        let epoch = recoveryEpoch, exhausted = recoveryEpochExhausted
+        let raw = defaults.object(forKey:defaultsKey)
+        let rawOrder = defaults.object(forKey:orderKey)
+        lock.unlock()
+        guard !exhausted, let map = raw as? [String:Any], let order = rawOrder as? [String],
+              map.count <= maxEntries, order.count == map.count else { throw BackupRecoveryReadHold.registryUnavailable }
+        var exact: Data?, digest = SHA256(), folded = Set<String>()
+        var keys = Set<Data>()
+        for key in map.keys.sorted() {
+            if keys.count.isMultiple(of:128) { try check() }
+            guard HistoryDatabase.isValidCaptureFilename(key), key.utf8.allSatisfy({ (33...126).contains($0) }),
+                  let source = map[key] as? String, HistoryDatabase.isValidCaptureSource(source),
+                  folded.insert(key.lowercased()).inserted, keys.insert(Data(key.utf8)).inserted
+            else { throw BackupRecoveryReadHold.registryUnavailable }
+            if key.lowercased() == filename.lowercased() {
+                guard Data(key.utf8) == Data(filename.utf8) else { throw BackupRecoveryReadHold.registryConflict }
+                exact = Data(source.utf8)
+            }
+            // Valid names/source reject NUL, so ordered field boundaries exact.
+            digest.update(data:Data(key.utf8));digest.update(data:Data([0]))
+            digest.update(data:Data(source.utf8));digest.update(data:Data([0]))
+        }
+        digest.update(data:Data([255]))
+        var ordered = Set<Data>()
+        for key in order {
+            if ordered.count.isMultiple(of:128) { try check() }
+            let bytes = Data(key.utf8)
+            guard keys.contains(bytes), ordered.insert(bytes).inserted else { throw BackupRecoveryReadHold.registryUnavailable }
+            digest.update(data:bytes);digest.update(data:Data([0]))
+        }
+        guard ordered == keys else { throw BackupRecoveryReadHold.registryUnavailable }
+        try check()
+        return RecoveryObservation(epoch:epoch,mapDigest:Data(digest.finalize()),exactSource:exact)
     }
 
     static func snapshot(defaults: UserDefaults = .standard) -> [String: String] {

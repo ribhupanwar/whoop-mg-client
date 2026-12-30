@@ -2,6 +2,24 @@ import CryptoKit
 import Foundation
 import SQLite3
 
+/// Private fixed-category read-only observation outcome. Never print file,
+/// source identifiers, checksums or raw SQLite errors in UI/logging.
+enum BackupRecoveryReadHold: String, Error {
+    case filename, cancelled, budget, archiveUnavailable, pendingMetadata, schemaOrJournal
+    case noCurrentEntry, owner, checkpoint, prefix, alreadyFull, registryUnavailable, registryConflict, changed
+    static func supportedName(_ name: String) -> Bool {
+        let pattern = "^capture-[0-9]{8}-[0-9]{6}-[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}\\.(jsonl|strapcap)$"
+        guard let match = name.range(of:pattern,options:.regularExpression) else { return false }
+        return match == name.startIndex..<name.endIndex
+    }
+}
+final class BackupRecoveryReadCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    func cancel() { lock.lock(); stopped = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+}
+
 /// One connection per worker, never shared across queues. Keep raw history on
 /// disk and load only the bounded window needed by current analysis.
 final class HistoryDatabase {
@@ -38,6 +56,8 @@ final class HistoryDatabase {
         )
     }
 
+    // Ephemeral identity of this particular SQLite connection; never persisted.
+    private let recoveryObservationConnection = UUID()
     private let databaseURL: URL
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
@@ -2946,7 +2966,7 @@ final class HistoryDatabase {
         let detectedUnix: Int
     }
 
-    struct CaptureInventoryEntry: Equatable {
+    struct CaptureInventoryEntry: Equatable, Sendable {
         var filename: String
         var source: String?
         var sourceConfidence: String
@@ -6095,6 +6115,425 @@ final class HistoryDatabase {
         }
     }
 
+    // Read-only current archive evidence. No open, migration, raw file read,
+    // backup flush, sample or metadata mutation. Caller owns serial connection.
+    struct RecoveryDatabaseObservation: Equatable, Sendable {
+        let connection: UUID
+        let dataVersion: Int64
+        let totalChanges: Int64
+        let row: CaptureInventoryEntry
+        static func ==(a: Self, b: Self) -> Bool {
+            a.connection == b.connection && a.dataVersion == b.dataVersion && a.totalChanges == b.totalChanges &&
+            a.row == b.row && Self.bytesEqual(a.row.filename,b.row.filename) &&
+            Self.optionalBytesEqual(a.row.source,b.row.source) &&
+            Self.bytesEqual(a.row.sourceConfidence,b.row.sourceConfidence) &&
+            Self.bytesEqual(a.row.status,b.row.status) &&
+            Self.optionalBytesEqual(a.row.lastError,b.row.lastError) &&
+            Self.optionalBytesEqual(a.row.prefixSha256,b.row.prefixSha256) &&
+            a.row.modifiedUnix.bitPattern == b.row.modifiedUnix.bitPattern &&
+            a.row.updatedUnix.bitPattern == b.row.updatedUnix.bitPattern
+        }
+        private static func bytesEqual(_ a: String,_ b: String) -> Bool { Data(a.utf8) == Data(b.utf8) }
+        private static func optionalBytesEqual(_ a: String?,_ b: String?) -> Bool {
+            switch (a,b) { case (nil,nil): return true;case (.some(let a),.some(let b)): return bytesEqual(a,b);default: return false }
+        }
+    }
+    /// Reads the exact privately materialized prior history file only. The
+    /// caller has independently verified its inner and outer receipt-bound
+    /// digests and quick_check, and must recheck hash/stamp after this call.
+    /// Never open the live archive with immutable mode. No migration or writes.
+    private final class PriorCaptureEvidenceProbe {
+        let shouldCancel: () -> Bool
+        init(_ shouldCancel: @escaping () -> Bool) { self.shouldCancel = shouldCancel }
+        func check() throws { if shouldCancel() { throw CancellationError() } }
+    }
+    static func readVerifiedPriorCaptureRow(_ url: URL, filename: String,
+        shouldCancel: @escaping () -> Bool) throws -> CaptureInventoryEntry? {
+        let probe=PriorCaptureEvidenceProbe(shouldCancel)
+        try probe.check()
+        var row: CaptureInventoryEntry?
+        do {
+            try withVerifiedStandaloneRestoreSource(url) { incoming in
+                guard let handle=incoming.db else { throw incoming.failure() }
+                sqlite3_progress_handler(handle,4096,{ context in
+                    guard let context else { return 1 }
+                    return Unmanaged<PriorCaptureEvidenceProbe>.fromOpaque(context).takeUnretainedValue().shouldCancel() ? 1 : 0
+                },Unmanaged.passUnretained(probe).toOpaque())
+                defer { sqlite3_progress_handler(handle,0,nil,nil) }
+                try probe.check()
+                try incoming.recoveryRequireKnownCaptureInventory()
+                try incoming.recoveryRequireClearTypedJournal()
+                row=try incoming.recoveryObservedRow(filename)
+                try probe.check()
+            }
+        } catch {
+            try probe.check()
+            throw Failure(message: "Prior history recovery evidence is unavailable.")
+        }
+        try probe.check()
+        return row
+    }
+
+    private static let recoveryCaptureInventoryDDL = """
+        CREATE TABLE capture_inventory (
+        filename TEXT PRIMARY KEY,
+        source TEXT,
+        source_confidence TEXT NOT NULL DEFAULT 'unattributed',
+        file_size INTEGER NOT NULL DEFAULT 0,
+        modified_unix REAL NOT NULL DEFAULT 0,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
+        v18_complete INTEGER NOT NULL DEFAULT 0,
+        revision_complete INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempted_records INTEGER NOT NULL DEFAULT 0,
+        valid_records INTEGER NOT NULL DEFAULT 0,
+        newly_inserted_records INTEGER NOT NULL DEFAULT 0,
+        exact_duplicates INTEGER NOT NULL DEFAULT 0,
+        cross_transport_duplicates INTEGER NOT NULL DEFAULT 0,
+        conflicting_payloads INTEGER NOT NULL DEFAULT 0,
+        rejected_records INTEGER NOT NULL DEFAULT 0,
+        failed_transactions INTEGER NOT NULL DEFAULT 0,
+        unattributed_records INTEGER NOT NULL DEFAULT 0,
+        durably_persisted_records INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        updated_unix REAL NOT NULL DEFAULT 0,
+        retained_bytes INTEGER NOT NULL DEFAULT 0,
+        prefix_bytes INTEGER NOT NULL DEFAULT 0,
+        prefix_sha256 TEXT,
+        decoded_offset INTEGER NOT NULL DEFAULT 0,
+        committed_offset INTEGER NOT NULL DEFAULT 0,
+        anchor_checked_revision_count INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    private final class RecoveryObservationBudget {
+        let cancellation: BackupRecoveryReadCancellation
+        let deadline: TimeInterval
+        init(_ cancellation: BackupRecoveryReadCancellation) {
+            self.cancellation = cancellation
+            deadline = ProcessInfo.processInfo.systemUptime + 0.5
+        }
+        var stopped: Bool { cancellation.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline }
+        var reason: BackupRecoveryReadHold { cancellation.isCancelled ? .cancelled : .budget }
+        func check() throws { if stopped { throw reason } }
+    }
+    // This evidence belongs to the durable main archive, never a TEMP
+    // shadow or another attached database. Ordinary hydration stays unchanged.
+    private func recoveryMainDataVersion() throws -> Int64 {
+        let statement = try prepare("PRAGMA main.data_version")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              sqlite3_column_count(statement) == 1,
+              sqlite3_column_type(statement, 0) == SQLITE_INTEGER else { throw failure() }
+        let value = sqlite3_column_int64(statement, 0)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+        return value
+    }
+    func observeBackupRecoveryCurrentRow(filename: String,
+        cancellation: BackupRecoveryReadCancellation) throws -> RecoveryDatabaseObservation {
+        guard BackupRecoveryReadHold.supportedName(filename) else { throw BackupRecoveryReadHold.filename }
+        let budget = RecoveryObservationBudget(cancellation)
+        try budget.check()
+        guard let handle = db, transactionDepth == 0, !recoveryStepScopeStarted,
+              sqlite3_get_autocommit(handle) != 0 else { throw BackupRecoveryReadHold.archiveUnavailable }
+        // Only a quiescent existing connection, no active statements/transaction.
+        // No BEGIN/COMMIT or busy-timeout changes; an external connection commit
+        // will change data_version across our discrete finalized SELECT reads.
+        var statement = sqlite3_next_stmt(handle,nil), checked = 0
+        while let active = statement {
+            guard sqlite3_stmt_busy(active) == 0, checked < 1024 else { throw BackupRecoveryReadHold.archiveUnavailable }
+            checked += 1
+            statement = sqlite3_next_stmt(handle,active)
+        }
+        sqlite3_progress_handler(handle,4096,{ context in
+            guard let context else { return 1 }
+            return Unmanaged<RecoveryObservationBudget>.fromOpaque(context).takeUnretainedValue().stopped ? 1 : 0
+        },Unmanaged.passUnretained(budget).toOpaque())
+        defer { sqlite3_progress_handler(handle,0,nil,nil) }
+        do {
+            try budget.check()
+            let before = try recoveryMainDataVersion()
+            let ownBefore = sqlite3_total_changes64(handle)
+            try recoveryRequireKnownCaptureInventory()
+            try recoveryRequireClearTypedJournal()
+            guard let row = try recoveryObservedRow(filename) else { throw BackupRecoveryReadHold.noCurrentEntry }
+            try budget.check()
+            let after = try recoveryMainDataVersion()
+            let ownAfter = sqlite3_total_changes64(handle)
+            guard before == after, ownBefore == ownAfter, sqlite3_get_autocommit(handle) != 0 else {
+                throw BackupRecoveryReadHold.changed
+            }
+            let source = row.source
+            guard let source, Self.isValidCaptureSource(source),
+                  ["explicit_runtime","verified_registry"].contains(row.sourceConfidence) else {
+                throw BackupRecoveryReadHold.owner
+            }
+            guard row.status == "completed", row.v18Complete, row.revisionComplete,
+                  row.lastError == nil, row.rejectedRecords == 0, row.failedTransactions == 0,
+                  row.unattributedRecords == 0, row.conflictingPayloads == 0,
+                  row.fileSize > 0, row.retainedBytes == row.fileSize,
+                  row.byteOffset == row.fileSize, row.committedOffset == row.fileSize,
+                  row.decodedOffset == row.fileSize else { throw BackupRecoveryReadHold.checkpoint }
+            guard row.prefixBytes >= 0, row.prefixBytes <= row.fileSize else { throw BackupRecoveryReadHold.prefix }
+            if row.prefixBytes == 0 {
+                guard row.prefixSha256 == nil else { throw BackupRecoveryReadHold.prefix }
+            } else {
+                guard let digest = row.prefixSha256, digest.utf8.count == 64,
+                      digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                    throw BackupRecoveryReadHold.prefix
+                }
+                guard row.prefixBytes < row.fileSize else { throw BackupRecoveryReadHold.alreadyFull }
+            }
+            try budget.check()
+            return RecoveryDatabaseObservation(connection:recoveryObservationConnection,
+                dataVersion:after,totalChanges:ownAfter,row:row)
+        } catch {
+            if budget.stopped { throw budget.reason }
+            if let hold = error as? BackupRecoveryReadHold { throw hold }
+            throw BackupRecoveryReadHold.schemaOrJournal
+        }
+    }
+
+    /// Bounded candidate selection only. Never interprets an unsupported row
+    /// as repaired, and never reads any raw capture or opens another database.
+    /// The selected name is private and must be freshly observed under lease.
+    func firstBackupRecoveryCandidate(cancellation: BackupRecoveryReadCancellation) throws -> String? {
+        let budget = RecoveryObservationBudget(cancellation)
+        try budget.check()
+        guard let handle = db, transactionDepth == 0, !recoveryStepScopeStarted,
+              sqlite3_get_autocommit(handle) != 0 else { throw BackupRecoveryReadHold.archiveUnavailable }
+        var statement = sqlite3_next_stmt(handle,nil), checked = 0
+        while let active = statement {
+            guard sqlite3_stmt_busy(active) == 0, checked < 1024 else { throw BackupRecoveryReadHold.archiveUnavailable }
+            checked += 1
+            statement = sqlite3_next_stmt(handle,active)
+        }
+        sqlite3_progress_handler(handle,4096,{ context in
+            guard let context else { return 1 }
+            return Unmanaged<RecoveryObservationBudget>.fromOpaque(context).takeUnretainedValue().stopped ? 1 : 0
+        },Unmanaged.passUnretained(budget).toOpaque())
+        defer { sqlite3_progress_handler(handle,0,nil,nil) }
+        do {
+            let before = try recoveryMainDataVersion(), own = sqlite3_total_changes64(handle)
+            try recoveryRequireKnownCaptureInventory()
+            try recoveryRequireClearTypedJournal()
+            let selected: String? = try {
+                let query = try prepare("""
+                    SELECT CASE WHEN typeof(filename)='text' AND length(CAST(filename AS BLOB))<=255 THEN filename ELSE NULL END
+                    FROM main.capture_inventory
+                    WHERE typeof(source)='text' AND length(CAST(source AS BLOB)) BETWEEN 1 AND 128
+                      AND typeof(source_confidence)='text' AND length(CAST(source_confidence AS BLOB))<=32
+                      AND source_confidence COLLATE BINARY IN ('explicit_runtime','verified_registry')
+                      AND typeof(status)='text' AND length(CAST(status AS BLOB))<=32 AND status COLLATE BINARY='completed'
+                      AND typeof(file_size)='integer' AND file_size>0
+                      AND typeof(prefix_bytes)='integer' AND prefix_bytes>=0 AND prefix_bytes<file_size
+                      AND typeof(v18_complete)='integer' AND v18_complete=1
+                      AND typeof(revision_complete)='integer' AND revision_complete=1
+                      AND typeof(retained_bytes)='integer' AND retained_bytes=file_size
+                      AND typeof(byte_offset)='integer' AND byte_offset=file_size
+                      AND typeof(decoded_offset)='integer' AND decoded_offset=file_size
+                      AND typeof(committed_offset)='integer' AND committed_offset=file_size
+                      AND typeof(last_error)='null'
+                    ORDER BY filename COLLATE BINARY LIMIT 1
+                    """)
+                defer { sqlite3_finalize(query) }
+                let step = sqlite3_step(query)
+                if step == SQLITE_DONE { return nil }
+                guard step == SQLITE_ROW, sqlite3_column_type(query,0) == SQLITE_TEXT,
+                      let raw = sqlite3_column_text(query,0),
+                      let name = String(data: Data(bytes:raw,count:Int(sqlite3_column_bytes(query,0))),encoding:.utf8),
+                      BackupRecoveryReadHold.supportedName(name), sqlite3_step(query) == SQLITE_DONE else {
+                    throw BackupRecoveryReadHold.filename
+                }
+                return name
+            }()
+            try budget.check()
+            guard try recoveryMainDataVersion() == before,
+                  sqlite3_total_changes64(handle)==own, sqlite3_get_autocommit(handle) != 0 else {
+                throw BackupRecoveryReadHold.changed
+            }
+            return selected
+        } catch {
+            if budget.stopped { throw budget.reason }
+            if let hold = error as? BackupRecoveryReadHold { throw hold }
+            throw BackupRecoveryReadHold.schemaOrJournal
+        }
+    }
+
+    // Strict observer only; existing ordinary row decoder remains unchanged.
+    // No mutation, no SQLite coercion, no unbounded column materialization.
+    private func recoveryObservedRow(_ name:String) throws -> CaptureInventoryEntry? {
+        let names = ["filename","source","source_confidence","file_size","modified_unix","byte_offset",
+            "v18_complete","revision_complete","status","attempted_records","valid_records","newly_inserted_records",
+            "exact_duplicates","cross_transport_duplicates","conflicting_payloads","rejected_records",
+            "failed_transactions","unattributed_records","durably_persisted_records","last_error","updated_unix",
+            "retained_bytes","prefix_bytes","prefix_sha256","decoded_offset","committed_offset","anchor_checked_revision_count"]
+        // Exact known DDL/xinfo was checked by observer before this query.
+        // Narrow initial proof: inspect bounded ASCII names, reject ambiguous case alias
+        // even on a case-sensitive host (native APFS may be case-insensitive).
+        let census=try prepare("SELECT CASE WHEN typeof(filename)='text' AND length(CAST(filename AS BLOB))<=255 THEN filename ELSE NULL END FROM main.capture_inventory LIMIT 100001")
+        defer {sqlite3_finalize(census)}
+        var seen=0, matching=0
+        while true {
+            let rc=sqlite3_step(census)
+            if rc==SQLITE_DONE {break}
+            guard rc==SQLITE_ROW,seen<100000,sqlite3_column_type(census,0)==SQLITE_TEXT,
+                  let p=sqlite3_column_text(census,0) else {throw Failure(message:"names")}
+            let b=Data(bytes:p,count:Int(sqlite3_column_bytes(census,0)))
+            guard b.allSatisfy({(33...126).contains($0)}),let candidate=String(data:b,encoding:.utf8),
+                  Self.isValidCaptureFilename(candidate) else {throw Failure(message:"names")}
+            seen+=1
+            if candidate.lowercased()==name.lowercased(){
+                matching+=1
+                guard b==Data(name.utf8),matching==1 else {throw Failure(message:"name alias")}
+            }
+        }
+        // The exact current database must be a real table; future mutation CAS
+        // additionally validates known schema and trigger set under transaction.
+        let kind=try prepare("SELECT type FROM main.sqlite_schema WHERE name COLLATE BINARY='capture_inventory' COLLATE BINARY")
+        defer {sqlite3_finalize(kind)}
+        guard sqlite3_step(kind)==SQLITE_ROW, let kt=sqlite3_column_text(kind,0),
+              String(cString:kt)=="table",sqlite3_step(kind)==SQLITE_DONE else {throw Failure(message:"table")}
+        let texts:[Int:Int] = [0:255,1:128,2:64,8:64,19:512,23:64]
+        let optional:Set<Int> = [1,19,23], doubles:Set<Int> = [4,20], booleans:Set<Int> = [6,7]
+        // SQLite computes exact type/length guards before crossing its API.
+        // NULL projection is permitted only when original column is NULL.
+        let projections = names.enumerated().map { i,n -> String in
+            if let cap=texts[i] {
+                return "CASE WHEN typeof(\(n))='text' AND length(CAST(\(n) AS BLOB))<=\(cap) THEN \(n) ELSE NULL END, typeof(\(n))"
+            }
+            if doubles.contains(i) { return "CASE WHEN typeof(\(n))='real' THEN \(n) ELSE NULL END, typeof(\(n))" }
+            return "CASE WHEN typeof(\(n))='integer' THEN \(n) ELSE NULL END, typeof(\(n))"
+        }
+        // Interleaved guard columns, values are bounded and decoded here rather than coercive legacy getter.
+        let st=try prepare("SELECT "+projections.joined(separator:",")+" FROM main.capture_inventory WHERE filename COLLATE BINARY = ? COLLATE BINARY LIMIT 2")
+        defer {sqlite3_finalize(st)}
+        guard sqlite3_bind_text(st,1,name,-1,transient)==SQLITE_OK else {throw failure()}
+        let rc=sqlite3_step(st)
+        if rc==SQLITE_DONE {return nil}
+        guard rc==SQLITE_ROW else {throw failure()}
+        var ts:[Int:String]=[:], ints:[Int:Int64]=[:], ds:[Int:Double]=[:]
+        for i in names.indices {
+            let c=Int32(i*2)
+            let type=sqlite3_column_text(st,c+1).map{String(cString:$0)} ?? ""
+            if optional.contains(i),type=="null" {guard sqlite3_column_type(st,c)==SQLITE_NULL else {throw Failure(message:"type")};continue}
+            if texts[i] != nil {
+                guard type=="text",sqlite3_column_type(st,c)==SQLITE_TEXT,
+                      let src=sqlite3_column_text(st,c) else {throw Failure(message:"type")}
+                let bytes=Data(bytes:src,count:Int(sqlite3_column_bytes(st,c)))
+                guard !bytes.contains(0),let value=String(data:bytes,encoding:.utf8),!value.isEmpty else {throw Failure(message:"text")}
+                ts[i]=value
+            } else if doubles.contains(i) {
+                let v=sqlite3_column_double(st,c)
+                guard type=="real",sqlite3_column_type(st,c)==SQLITE_FLOAT,v.isFinite,v>=0 else {throw Failure(message:"real")}
+                ds[i]=v
+            } else {
+                let v=sqlite3_column_int64(st,c)
+                guard type=="integer",sqlite3_column_type(st,c)==SQLITE_INTEGER,v>=0,
+                      !booleans.contains(i) || v==0 || v==1 else {throw Failure(message:"integer")}
+                ints[i]=v
+            }
+        }
+        guard sqlite3_step(st)==SQLITE_DONE, let fn=ts[0],Data(fn.utf8)==Data(name.utf8) else {throw Failure(message:"ambiguous")}
+        return CaptureInventoryEntry(filename:fn,source:ts[1],sourceConfidence:ts[2]!,fileSize:ints[3]!,modifiedUnix:ds[4]!,byteOffset:ints[5]!,
+            v18Complete:ints[6]==1,revisionComplete:ints[7]==1,status:ts[8]!,
+            attemptedRecords:Int(ints[9]!),validRecords:Int(ints[10]!),newlyInsertedRecords:Int(ints[11]!),
+            exactDuplicates:Int(ints[12]!),crossTransportDuplicates:Int(ints[13]!),conflictingPayloads:Int(ints[14]!),
+            rejectedRecords:Int(ints[15]!),failedTransactions:Int(ints[16]!),unattributedRecords:Int(ints[17]!),
+            durablyPersistedRecords:Int(ints[18]!),lastError:ts[19],updatedUnix:ds[20]!,retainedBytes:ints[21]!,
+            prefixBytes:ints[22]!,prefixSha256:ts[23],decodedOffset:ints[24]!,committedOffset:ints[25]!,anchorCheckedRevisionCount:ints[26]!)
+    }
+    // Strict tokenization for read-only observer. Mandatory token boundaries retained
+    // (TEXTPRIMARYKEY is not TEXT PRIMARY KEY). No unrecognized bytes/comments.
+    private func recoverySQLTokens(_ sql:String)throws->[String] {
+        let pattern="[A-Za-z_][A-Za-z0-9_]*|[0-9]+|'(?:''|[^'])*'|[(),]"
+        let regex=try NSRegularExpression(pattern:pattern)
+        let ns=sql as NSString
+        var out:[String]=[], cursor=0
+        for match in regex.matches(in:sql,range:NSRange(location:0,length:ns.length)) {
+            guard ns.substring(with:NSRange(location:cursor,length:match.range.location-cursor)).allSatisfy({$0.isWhitespace}) else {throw failure()}
+            let token=ns.substring(with:match.range)
+            out.append(token.hasPrefix("'") ? token:token.lowercased())
+            cursor=match.range.location+match.range.length
+        }
+        guard ns.substring(from:cursor).allSatisfy({$0.isWhitespace}) else {throw failure()}
+        return out
+    }
+    private func recoveryRequireKnownTable(_ table:String,expected:String,columns:[(String,String,Int,String?,Int)])throws {
+        let stmt=try prepare("SELECT name,type,CASE WHEN typeof(sql)='text' AND length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM main.sqlite_schema WHERE name COLLATE NOCASE = ? COLLATE NOCASE LIMIT 2")
+        defer {sqlite3_finalize(stmt)}
+        guard sqlite3_bind_text(stmt,1,table,-1,transient)==SQLITE_OK,
+              sqlite3_step(stmt)==SQLITE_ROW,
+              sqlite3_column_type(stmt,0)==SQLITE_TEXT,sqlite3_column_type(stmt,1)==SQLITE_TEXT,sqlite3_column_type(stmt,2)==SQLITE_TEXT,
+              let nm=sqlite3_column_text(stmt,0),let tp=sqlite3_column_text(stmt,1),let raw=sqlite3_column_text(stmt,2),
+              Data(bytes:nm,count:Int(sqlite3_column_bytes(stmt,0)))==Data(table.utf8),
+              Data(bytes:tp,count:Int(sqlite3_column_bytes(stmt,1)))==Data("table".utf8) else {throw failure()}
+        let b=Data(bytes:raw,count:Int(sqlite3_column_bytes(stmt,2)))
+        guard b.allSatisfy({(32...126).contains($0)||[9,10,13].contains($0)}),
+              let actual=String(data:b,encoding:.utf8),
+              try recoverySQLTokens(actual)==recoverySQLTokens(expected),sqlite3_step(stmt)==SQLITE_DONE else {throw failure()}
+        let xinfo=try prepare("PRAGMA main.table_xinfo("+table+")")
+        defer {sqlite3_finalize(xinfo)}
+        for (i,c) in columns.enumerated() {
+            guard sqlite3_step(xinfo)==SQLITE_ROW,sqlite3_column_count(xinfo)==7,
+                  [0,3,5,6].allSatisfy({sqlite3_column_type(xinfo,Int32($0))==SQLITE_INTEGER}),
+                  sqlite3_column_type(xinfo,1)==SQLITE_TEXT,sqlite3_column_type(xinfo,2)==SQLITE_TEXT,
+                  sqlite3_column_int(xinfo,0)==i,let n=sqlite3_column_text(xinfo,1),let t=sqlite3_column_text(xinfo,2),
+                  Data(bytes:n,count:Int(sqlite3_column_bytes(xinfo,1)))==Data(c.0.utf8),
+                  let decl=String(data:Data(bytes:t,count:Int(sqlite3_column_bytes(xinfo,2))),encoding:.utf8),
+                  decl.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }),decl.uppercased()==c.1,
+                  sqlite3_column_int(xinfo,3)==c.2,sqlite3_column_int(xinfo,5)==c.4,sqlite3_column_int(xinfo,6)==0 else {throw failure()}
+            if let d=c.3 {
+                guard sqlite3_column_type(xinfo,4)==SQLITE_TEXT,let v=sqlite3_column_text(xinfo,4),
+                      Data(bytes:v,count:Int(sqlite3_column_bytes(xinfo,4)))==Data(d.utf8) else {throw failure()}
+            } else {guard sqlite3_column_type(xinfo,4)==SQLITE_NULL else {throw failure()}}
+        }
+        guard sqlite3_step(xinfo)==SQLITE_DONE else {throw failure()}
+        let trigger=try prepare("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE = ? COLLATE NOCASE LIMIT 1")
+        defer {sqlite3_finalize(trigger)}
+        guard sqlite3_bind_text(trigger,1,table,-1,transient)==SQLITE_OK,sqlite3_step(trigger)==SQLITE_DONE else {throw failure()}
+    }
+    private func recoveryRequireKnownCaptureInventory()throws {
+        let names=["filename","source","source_confidence","file_size","modified_unix","byte_offset","v18_complete",
+                   "revision_complete","status","attempted_records","valid_records","newly_inserted_records","exact_duplicates",
+                   "cross_transport_duplicates","conflicting_payloads","rejected_records","failed_transactions","unattributed_records",
+                   "durably_persisted_records","last_error","updated_unix","retained_bytes","prefix_bytes","prefix_sha256",
+                   "decoded_offset","committed_offset","anchor_checked_revision_count"]
+        let text:Set<Int>=[0,1,2,8,19,23],real:Set<Int>=[4,20],nullable:Set<Int>=[0,1,19,23]
+        let columns:[(String,String,Int,String?,Int)]=names.enumerated().map { (i,n) in
+            (n,text.contains(i) ? "TEXT":real.contains(i) ? "REAL":"INTEGER",nullable.contains(i) ? 0:1,
+                nullable.contains(i) ? nil:i==2 ? "'unattributed'":i==8 ? "'pending'":"0",i==0 ? 1:0)
+        }
+        try recoveryRequireKnownTable("capture_inventory",expected:Self.recoveryCaptureInventoryDDL,columns:columns)
+    }
+    private func recoveryRequireClearTypedJournal()throws {
+        try recoveryRequireKnownTable("history_meta",
+            expected:"CREATE TABLE history_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            columns:[("key","TEXT",0,nil,1),("value","TEXT",1,nil,0)])
+        // No unbounded SQL -> Swift values. Query key/value types and bytes
+        // before materializing (bounded). Hold any malformed entry, unknown
+        // journal-family marker/case alias or excessive inventory.
+        let st=try prepare("""
+            SELECT CASE WHEN typeof(key)='text' AND length(CAST(key AS BLOB)) BETWEEN 1 AND 1024 THEN key ELSE NULL END,
+                   CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END
+            FROM main.history_meta LIMIT 100001
+            """)
+        defer {sqlite3_finalize(st)}
+        var count=0
+        while true {
+            let rc=sqlite3_step(st)
+            if rc==SQLITE_DONE {return}
+            guard rc==SQLITE_ROW,count<100000,
+                  sqlite3_column_type(st,0)==SQLITE_TEXT,sqlite3_column_type(st,1)==SQLITE_TEXT,
+                  let k=sqlite3_column_text(st,0),let v=sqlite3_column_text(st,1) else {throw failure()}
+            let key=Data(bytes:k,count:Int(sqlite3_column_bytes(st,0)))
+            let value=Data(bytes:v,count:Int(sqlite3_column_bytes(st,1)))
+            guard !key.isEmpty,key.allSatisfy({(33...126).contains($0)}),
+                  let name=String(data:key,encoding:.utf8),
+                  !value.contains(0),String(data:value,encoding:.utf8) != nil,
+                  !name.lowercased().hasPrefix("backup-capture-metadata") else {throw failure()}
+            count+=1
+        }
+    }
     private func setMetadata(_ key: String, value: String) throws {
         let s = try prepare("INSERT INTO history_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE history_meta.value IS NOT excluded.value")
         defer { sqlite3_finalize(s) }

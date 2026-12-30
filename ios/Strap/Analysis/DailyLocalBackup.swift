@@ -30,7 +30,7 @@ actor DailyLocalBackup {
         var valid: Bool { identity.valid && innerCreatedAt.timeIntervalSince1970.isFinite }
     }
 
-    struct VerifiedReceipt: Codable, Equatable {
+    struct VerifiedReceipt: Codable, Equatable, Sendable {
         let version: Int
         let identity: ChunkedBackupRepository.SnapshotIdentity
         let innerCreatedAt: Date
@@ -355,6 +355,107 @@ actor DailyLocalBackup {
             defaults.set(error.localizedDescription, forKey: Self.lastErrorKey)
             return true
         }
+    }
+
+    /// Explicit local-only prior recovery evidence API.
+    /// The existing last verified receipt, not a selected filename/date or
+    /// newly minted receipt, binds this inspection. No scheduling/retention
+    /// state, current data, preferences or backup files are changed.
+    func inspectRecordedPriorCaptureEvidence(filename: String,
+        expectedReceipt: VerifiedReceipt? = nil,
+        supportDirectory: URL? = nil, defaults: UserDefaults = .standard,
+        keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore,
+        cancellation: ChunkedBackupRepository.ReceiptProofCancellation? = nil)
+        throws -> ChunkedBackupRepository.PriorCaptureEvidence {
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        guard !running, let receipt=Self.recordedReceipt(defaults),
+              expectedReceipt == nil || expectedReceipt == receipt,
+              let support=supportDirectory ?? FileManager.default.urls(
+                  for:.applicationSupportDirectory,in:.userDomainMask).first
+        else { throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable }
+        let repository=try Self.priorEvidenceRepository(support:support,receipt:receipt,keyStore:keyStore)
+        // Existing private support parent, no dedicated persistent scratch
+        // directory creation and no reuse of unknown interrupted artifacts.
+        let target=support.appendingPathComponent(".backup-recovery-evidence-"+UUID().uuidString,isDirectory:true)
+        let result=try repository.inspectPriorCaptureEvidence(receipt,
+            captureName:filename,scratchDestination:target,cancellation:cancellation)
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        guard Self.recordedReceipt(defaults)==receipt else {
+            throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+        }
+        return result
+    }
+
+    private static func recoveryPreviewDefaults(_ isolatedDefaultsSuite: String?) -> UserDefaults? {
+        if let isolatedDefaultsSuite { return UserDefaults(suiteName:isolatedDefaultsSuite) }
+        return .standard
+    }
+    static func recordedRecoveryPreviewReceipt(isolatedDefaultsSuite: String?) -> VerifiedReceipt? {
+        guard let defaults=recoveryPreviewDefaults(isolatedDefaultsSuite) else { return nil }
+        return recordedReceipt(defaults)
+    }
+    // Use the value-only suite selector across actor boundaries; never carry
+    // a mutable UserDefaults object across an async lease or actor hop.
+    func inspectRecordedPriorCaptureForRecoveryPreview(filename:String,expectedReceipt:VerifiedReceipt,
+        supportDirectory:URL?,isolatedDefaultsSuite:String?,
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation) throws -> ChunkedBackupRepository.PriorCaptureEvidence {
+        guard let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite) else {
+            throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+        }
+        return try inspectRecordedPriorCaptureEvidence(filename:filename,expectedReceipt:expectedReceipt,
+            supportDirectory:supportDirectory,defaults:defaults,cancellation:cancellation)
+    }
+
+    /// Exact receipt and manifest re-observation after a separately scoped
+    /// current-file read. No new key, backup, restore, or freshness receipt.
+    func requireRecordedPriorEvidenceManifest(_ receipt: VerifiedReceipt,
+        supportDirectory: URL? = nil, isolatedDefaultsSuite: String? = nil,
+        keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore,
+        cancellation: ChunkedBackupRepository.ReceiptProofCancellation) throws {
+        if cancellation.isCancelled { throw CancellationError() }
+        guard let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              !running, Self.recordedReceipt(defaults)==receipt,
+              let support=supportDirectory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first
+        else { throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable }
+        let repository=try Self.priorEvidenceRepository(support:support,receipt:receipt,keyStore:keyStore)
+        try repository.requirePriorEvidenceManifest(receipt,cancellation:cancellation)
+        if cancellation.isCancelled { throw CancellationError() }
+        guard Self.recordedReceipt(defaults)==receipt else { throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable }
+    }
+    private static func priorEvidenceRepository(support:URL,receipt:VerifiedReceipt,keyStore:BackupKeyStoring)
+        throws -> ChunkedBackupRepository {
+        let directory=support.appendingPathComponent("daily-backups",isDirectory:true)
+        var repository=ChunkedBackupRepository(root:directory.appendingPathComponent("repository",isDirectory:true))
+        let manager=BackupEncryptionManager(store:keyStore)
+        let envelope=BackupEncryptionManager.envelopeURL(repository.root)
+        // Bounded private key-envelope read for existing local credentials
+        // only; never create, recover, save or replace repository keys.
+        let envelopeExists: Bool
+        do {
+            let attributes=try FileManager.default.attributesOfItem(atPath:envelope.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let bytes=attributes[.size] as? NSNumber,
+                  bytes.int64Value>0,bytes.int64Value<=16*1024 else {
+                throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+            }
+            envelopeExists = true
+        } catch let e as NSError where e.domain==NSCocoaErrorDomain &&
+            (e.code==NSFileNoSuchFileError || e.code==NSFileReadNoSuchFileError) {
+            envelopeExists = false
+        } catch {
+            throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+        }
+        if envelopeExists {
+            do {
+                guard let keys=try manager.keys(repositoryRoot:repository.root) else {
+                    throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+                }
+                repository.keys=keys
+            } catch { throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable }
+        } else if receipt.identity.version != 1 {
+            throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+        }
+        return repository
     }
 
     /// Attaches the repository key when encryption is enabled and the Keychain
