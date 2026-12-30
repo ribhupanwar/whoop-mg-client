@@ -300,6 +300,8 @@ private struct BackupRestoreSettingsView: View {
     var body: some View {
         Form {
             Section("Automatic backups") {
+                Text(ManualCuffLogView.backupScopeNotice)
+                    .font(.footnote)
                 Toggle("Enable automatic local backups", isOn: $enabled)
                 Picker("Back Up When", selection: $cadence) {
                     Text("Hourly").tag(3_600)
