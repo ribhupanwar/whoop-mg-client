@@ -90,10 +90,13 @@ struct ECGArchiveView: View {
         .task { await refresh() }
         .refreshable { await refresh() }
         .fileExporter(isPresented: $exporting, document: exportDocument,
-                      contentType: .json, defaultFilename: "STRAP-ECG") { result in
-            if case .failure(let error) = result { exportError = error.localizedDescription }
-            exportDocument = nil
-        }
+                      contentTypes: [exportDocument?.contentType ?? .json],
+                      defaultFilename: exportDocument?.contentType == .pdf ? "STRAP-ECG-Waveform" : "STRAP-ECG",
+                      onCompletion: { result in
+                          if case .failure(let error) = result { exportError = error.localizedDescription }
+                          exportDocument = nil
+                      },
+                      onCancellation: { exportDocument = nil })
     }
 
     private func sessionLabel(_ session: ArchivedECGSession) -> Text {
@@ -136,6 +139,7 @@ struct ECGArchiveView: View {
                 }
             }
             .foregroundStyle(Color.appAccent)
+            .disabled(exporting)
         }
     }
 
@@ -179,6 +183,26 @@ struct ECGArchiveView: View {
                 }
             }
             .foregroundStyle(Color.appAccent)
+            .disabled(exporting)
+            Button("Export waveform PDF") {
+                exportWaveformPDF(segment)
+            }
+            .foregroundStyle(Color.appAccent)
+            .disabled(exporting)
+        }
+    }
+
+    @MainActor
+    private func exportWaveformPDF(_ segment: ArchivedECGSegment) {
+        guard !exporting else { return }
+        exportError = nil
+        do {
+            exportDocument = ECGSegmentDocument(data: try ArchivedECGWaveformPDF.data(for: segment),
+                                                contentType: .pdf)
+            exporting = true
+        } catch {
+            exportDocument = nil
+            exportError = "Waveform PDF could not be prepared. The saved ECG and JSON export are unchanged."
         }
     }
 
@@ -213,19 +237,28 @@ struct ECGArchiveView: View {
 }
 
 private struct ECGSegmentDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.json] }
+    static var readableContentTypes: [UTType] { [.json, .pdf] }
     let data: Data
+    let contentType: UTType
 
-    init(data: Data) { self.data = data }
+    init(data: Data, contentType: UTType = .json) {
+        self.data = data
+        self.contentType = contentType
+    }
 
     init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents else {
+        guard Self.readableContentTypes.contains(configuration.contentType),
+              let data = configuration.file.regularFileContents else {
             throw CocoaError(.fileReadCorruptFile)
         }
         self.data = data
+        self.contentType = configuration.contentType
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
+        guard configuration.contentType == contentType else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return FileWrapper(regularFileWithContents: data)
     }
 }
