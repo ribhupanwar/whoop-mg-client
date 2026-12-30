@@ -1,0 +1,144 @@
+import SwiftUI
+
+/// The existing Saved Activities sheet, with local-only presentation filters.
+/// The recorder, records and activity detail destinations are unchanged.
+struct SavedActivityHistoryView: View {
+    @ObservedObject var recorder: WorkoutRecorder
+    let onDone: () -> Void
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
+    @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .caption) private var historyDateSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .subheadline) private var historyDurationSize: CGFloat = 13
+    @State private var period: SavedActivityHistory.Period = .all
+    @State private var activityType: SavedActivityHistory.ActivityType = .all
+
+    init(recorder: WorkoutRecorder, onDone: @escaping () -> Void) {
+        self.recorder = recorder
+        self.onDone = onDone
+    }
+
+    var body: some View {
+        let entries = SavedActivityHistory.entries(workouts: recorder.savedWorkouts, live: store.liveActivities)
+        let available = SavedActivityHistory.availableTypes(in: entries)
+        // Keep a selected type visible even if its final entry was removed
+        // elsewhere while the sheet is open (shows a truthful empty result).
+        let types = available.contains(activityType) ? available : available + [activityType]
+        let labels = SavedActivityHistory.typeLabels(in: entries)
+        let weeks = SavedActivityHistory.weeks(entries: entries, period: period,
+                                               type: activityType, calendar: localCalendar)
+        NavigationStack {
+            List {
+                if entries.isEmpty {
+                    // Preserve the existing empty-history presentation.
+                    Section("Recorded activities") {
+                        Text("Activities you record and save in STRAP appear here.")
+                            .foregroundStyle(Color.appMuted)
+                    }
+                } else {
+                    Section("Filters") {
+                        Picker("Period", selection: $period) {
+                            ForEach(SavedActivityHistory.Period.allCases) { option in
+                                Text(option.rawValue).tag(option)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("running.history.period")
+                        Picker("Activity", selection: $activityType) {
+                            ForEach(types, id: \.self) { option in
+                                Text(SavedActivityHistory.title(for: option, labels: labels)).tag(option)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("running.history.type")
+                    }
+                    if weeks.isEmpty {
+                        Section {
+                            Text("No saved activities match these filters.")
+                                .foregroundStyle(Color.appMuted)
+                                .accessibilityIdentifier("running.history.noMatches")
+                            Button("Show all saved activities") {
+                                period = .all
+                                activityType = .all
+                            }
+                        }
+                    }
+                    ForEach(weeks) { week in
+                        Section {
+                            ForEach(week.entries) { entry in
+                                row(for: entry)
+                            }
+                        } header: {
+                            Text(weekTitle(week))
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.appBG)
+            .navigationTitle("SAVED ACTIVITIES")
+            .navigationBarTitleDisplayMode(.inline)
+            .accessibilityIdentifier("running.savedActivities")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done", action: onDone)
+                }
+            }
+        }
+    }
+
+    private var localCalendar: Calendar {
+        var result = calendar
+        result.timeZone = timeZone
+        return result
+    }
+
+    private func weekTitle(_ week: SavedActivityHistory.Week) -> String {
+        guard let start = week.start, let last = week.lastDay else { return "Date unavailable" }
+        let format = Date.FormatStyle(date: .abbreviated, time: .omitted, calendar: localCalendar, timeZone: timeZone)
+        return "\(start.formatted(format)) – \(last.formatted(format))"
+    }
+
+    @ViewBuilder
+    private func row(for entry: SavedActivityHistory.Entry) -> some View {
+        switch entry {
+        case .workout(let session):
+            NavigationLink {
+                ActivityDetailView(workout: session)
+            } label: {
+                savedActivityRow(title: session.activityLabel, source: "Recorded in STRAP",
+                                 startedAt: entry.startDate, seconds: session.metrics.elapsedSeconds)
+            }
+            .accessibilityIdentifier("running.savedWorkout." + session.id.uuidString)
+        case .live(let record):
+            NavigationLink {
+                ActivityDetailView(live: record, activeCalories: store.activeKcal(for: record))
+            } label: {
+                savedActivityRow(title: "Live heart-rate session", source: "Measured live session",
+                                 startedAt: entry.startDate, seconds: record.seconds)
+            }
+            .accessibilityIdentifier("running.savedLive." + record.id.uuidString)
+        }
+    }
+
+    private func savedActivityRow(title: String, source: String, startedAt: Date?, seconds: Int) -> some View {
+        VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
+            Text(title).font(StrapTypography.body(historyTitleSize, weight: .semibold)).foregroundStyle(Color.appFG)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(startedAt.map {
+                $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, calendar: localCalendar, timeZone: timeZone))
+            } ?? "Date unavailable")
+                .font(StrapTypography.body(historyDateSize)).foregroundStyle(Color.appMuted)
+            Text(source)
+                .font(StrapTypography.body(historyDateSize)).foregroundStyle(Color.appMuted)
+            if seconds >= 0 {
+                Text(Duration.seconds(seconds).formatted(.time(pattern: .hourMinuteSecond)))
+                    .font(StrapTypography.body(historyDurationSize, weight: .medium))
+                    .foregroundStyle(Color.appStrain)
+            }
+        }
+        .frame(minHeight: StrapDesign.Layout.minimumTarget)
+        .padding(.vertical, StrapDesign.Layout.compactSpacing)
+    }
+}

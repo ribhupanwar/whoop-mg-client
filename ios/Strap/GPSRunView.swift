@@ -37,9 +37,6 @@ struct GPSRunView: View {
     @Environment(\.workoutRootNavigationBarTop) private var rootNavigationBarTop
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
-    @ScaledMetric(relativeTo: .caption) private var historyDateSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .subheadline) private var historyDurationSize: CGFloat = 13
     @AppStorage("strap.workout.keepScreenOn") private var keepScreenOn = false
     @State private var previousIdleTimer: Bool?
     @State private var workoutScreenVisible = false
@@ -305,66 +302,7 @@ struct GPSRunView: View {
     }
 
     private var savedActivities: some View {
-        NavigationStack {
-            List {
-                Section("Recorded activities") {
-                    let saved = recorder.savedWorkouts.filter { $0.phase == .saved }
-                    if saved.isEmpty {
-                        Text("Activities you record and save in STRAP appear here.")
-                            .foregroundStyle(Color.appMuted)
-                    }
-                    ForEach(saved) { session in
-                        NavigationLink {
-                            ActivityDetailView(workout: session)
-                        } label: {
-                            savedActivityRow(title: session.activityLabel, startedAt: session.startedAt,
-                                             seconds: session.metrics.elapsedSeconds)
-                        }
-                        .accessibilityIdentifier("running.savedWorkout." + session.id.uuidString)
-                    }
-                }
-                if !store.liveActivities.isEmpty {
-                    Section("Live heart-rate sessions") {
-                        ForEach(store.liveActivities.sorted { $0.startedUnix > $1.startedUnix }) { record in
-                            NavigationLink {
-                                ActivityDetailView(live: record, activeCalories: store.activeKcal(for: record))
-                            } label: {
-                                savedActivityRow(title: "Live heart-rate session",
-                                                 startedAt: Date(timeIntervalSince1970: Double(record.startedUnix)),
-                                                 seconds: record.seconds)
-                            }
-                            .accessibilityIdentifier("running.savedLive." + record.id.uuidString)
-                        }
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Color.appBG)
-            .navigationTitle("SAVED ACTIVITIES")
-            .navigationBarTitleDisplayMode(.inline)
-            .accessibilityIdentifier("running.savedActivities")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { activitySheet = nil }
-                }
-            }
-        }
-    }
-
-    private func savedActivityRow(title: String, startedAt: Date, seconds: Int) -> some View {
-        VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
-            Text(title).font(StrapTypography.body(historyTitleSize, weight: .semibold)).foregroundStyle(Color.appFG)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(startedAt.formatted(date: .abbreviated, time: .shortened))
-                .font(StrapTypography.body(historyDateSize)).foregroundStyle(Color.appMuted)
-            if seconds >= 0 {
-                Text(Duration.seconds(seconds).formatted(.time(pattern: .hourMinuteSecond)))
-                    .font(StrapTypography.body(historyDurationSize, weight: .medium))
-                    .foregroundStyle(Color.appStrain)
-            }
-        }
-        .frame(minHeight: StrapDesign.Layout.minimumTarget)
-        .padding(.vertical, StrapDesign.Layout.compactSpacing)
+        SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil })
     }
 
     private var prestartView: some View {
