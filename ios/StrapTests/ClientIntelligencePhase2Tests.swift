@@ -1404,20 +1404,65 @@ final class ClientIntelligencePhase2Tests: XCTestCase {
         let archiveURL = dir.appendingPathComponent("strap-history-v18.json")
         let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
 
-        // Write a >16 KB corrupt SQLite file with no capture backups on disk.
-        try Data(repeating: 0xAA, count: 24_576).write(to: sqliteURL)
+        // A large unreadable source is not proof that a predecessor had no
+        // step receipts or revision conflicts. Never promote an empty DB or
+        // imply successful salvage when its schema cannot be verified.
+        let original = Data(repeating: 0xAA, count: 24_576)
+        try original.write(to: sqliteURL)
         let writer = HistoricalArchiveWriter(url: archiveURL, captureDirectory: captures)
         let done = expectation(description: "merge on corrupt populated DB without captures")
-        writer.merge([]) { _ in done.fulfill() }
+        var blockedReason: String?
+        writer.merge([]) { result in
+            switch result {
+            case .success: XCTFail("Unknown source authority must not publish an empty recovery")
+            case .failure(let error):
+                XCTAssertTrue(error is HistoryCorruptionRecovery.AuthorityBlocked, String(describing: error))
+                blockedReason = (error as? HistoryCorruptionRecovery.AuthorityBlocked)?.errorDescription
+            }
+            done.fulfill()
+        }
         wait(for: [done], timeout: 10)
 
         let audit = try XCTUnwrap(writer.lastRecoveryAudit)
-        if case .recovered(_, let restoredRows) = audit.outcome {
-            XCTAssertEqual(restoredRows, 0)
-        } else {
-            XCTFail("Expected safe quarantine recovery outcome")
+        XCTAssertEqual(audit.outcome, .authorityBlocked)
+        XCTAssertEqual(writer.lastRecoveryOutcome, .authorityBlocked)
+        XCTAssertEqual(audit.recoveredSamples, 0)
+        XCTAssertEqual(audit.recoveredRevisionFrames, 0)
+        XCTAssertEqual(audit.recoveredLiveRR, 0)
+        XCTAssertTrue(audit.incomplete, "Unverified source authority must flag incomplete recovery")
+        XCTAssertNotNil(blockedReason)
+        XCTAssertEqual(audit.reason, blockedReason)
+        let markerURL = HistoryCorruptionRecovery.markerURL(for: sqliteURL)
+        XCTAssertTrue(HistoryCorruptionRecovery.isPending(sqliteURL))
+        let marker = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: markerURL)) as? [String: Any])
+        XCTAssertEqual(marker["phase"] as? String, "building")
+        XCTAssertNil(marker["authoritySeal"])
+        let names = try XCTUnwrap(marker["evidence"] as? [String])
+        XCTAssertEqual(names.count, 1)
+        let evidence = HistoryCorruptionEvidence.quarantineDirectory(for: sqliteURL)
+            .appendingPathComponent(try XCTUnwrap(names.first))
+        XCTAssertEqual(try Data(contentsOf: sqliteURL), original)
+        XCTAssertEqual(try Data(contentsOf: evidence), original)
+        try HistoryCorruptionEvidence.verifyPreservedPair(at: evidence, evidenceName: evidence.lastPathComponent,
+                                                         databaseName: sqliteURL.lastPathComponent)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("recovering-" + sqliteURL.lastPathComponent).path))
+        // Relaunch must repeat the truthful hold, never erase the known
+        // unverified original or mistake an empty staged DB for completion.
+        let reopened = HistoricalArchiveWriter(url: archiveURL, captureDirectory: captures)
+        let retry = expectation(description: "authority hold after writer relaunch")
+        reopened.merge([]) { result in
+            if case .failure(let error) = result {
+                XCTAssertTrue(error is HistoryCorruptionRecovery.AuthorityBlocked, String(describing: error))
+            } else { XCTFail("Pending authority cannot become success on relaunch") }
+            retry.fulfill()
         }
-        XCTAssertTrue(audit.incomplete, "Quarantining a populated >16KB corrupt DB with 0 restored rows must flag incomplete recovery")
+        wait(for: [retry], timeout: 10)
+        let retryAudit = try XCTUnwrap(reopened.lastRecoveryAudit)
+        XCTAssertEqual(retryAudit.outcome, .authorityBlocked)
+        XCTAssertTrue(retryAudit.incomplete)
+        XCTAssertTrue(HistoryCorruptionRecovery.isPending(sqliteURL))
+        XCTAssertEqual(try Data(contentsOf: sqliteURL), original)
+        XCTAssertEqual(try Data(contentsOf: evidence), original)
     }
 
     // MARK: - 13. Claude Audit Fixes: PFP-1..3, Temporal Overlap, RR-4 Full-Night Burst Persistence & Reset Counters

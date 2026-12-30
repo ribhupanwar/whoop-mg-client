@@ -68,10 +68,10 @@ struct WatchRunView: View {
     @AppStorage("watch.coach.restingHR") private var restingHR = 0
     @AppStorage("watch.coach.language") private var language = "en-US"
     @AppStorage("watch.ui.batterySaver") private var forceBatterySaver = false
-    @State private var stravaClientId = WatchStravaKeychain.load()?.clientId ?? ""
-    @State private var stravaClientSecret = WatchStravaKeychain.load()?.clientSecret ?? ""
-    @State private var stravaAccessToken = WatchStravaKeychain.load()?.accessToken ?? ""
-    @State private var stravaRefreshToken = WatchStravaKeychain.load()?.refreshToken ?? ""
+    @State private var stravaClientId = WatchWorkout.shared.authorizedStravaCredentials()?.clientId ?? ""
+    @State private var stravaClientSecret = WatchWorkout.shared.authorizedStravaCredentials()?.clientSecret ?? ""
+    @State private var stravaAccessToken = WatchWorkout.shared.authorizedStravaCredentials()?.accessToken ?? ""
+    @State private var stravaRefreshToken = WatchWorkout.shared.authorizedStravaCredentials()?.refreshToken ?? ""
 
     var body: some View {
         Group {
@@ -226,11 +226,10 @@ struct WatchRunView: View {
                         consentGranted: true,
                         consentedAtUnix: Date().timeIntervalSince1970
                     )
-                    try? WatchStravaKeychain.save(creds)
-                    workout.retryStravaUpload()
+                    workout.replaceStravaAuthorization(creds)
                 }
                 Button("Revoke & Clear Credentials", role: .destructive) {
-                    WatchStravaKeychain.clear()
+                    workout.revokeStravaAuthorization()
                     stravaClientId = ""
                     stravaClientSecret = ""
                     stravaAccessToken = ""

@@ -449,7 +449,26 @@ struct NativeIMUClassifierEvidence: Equatable {
     func compare(samples: [V18Sample], sleep: [SleepPeriod],
                  activities: [ActivitySession]) -> Report? {
         guard !rows.isEmpty else { return nil }
-        let canonical = HistoricalCaptureRecovery.merged(samples)
+        // SQLite's ordered unique rows already have exactly one winner per
+        // second. Avoid a second full-window dictionary solely for sparse
+        // IMU lookups; arbitrary input retains the original replay selector.
+        let orderedUnique = zip(samples, samples.dropFirst()).allSatisfy { $0.0.unix < $0.1.unix }
+        let canonical: [Int: V18Sample]? = orderedUnique ? nil : HistoricalCaptureRecovery.merged(samples)
+        func sampleAt(_ unix: Int) -> V18Sample? {
+            if let canonical { return canonical[unix] }
+            var lower = 0
+            var upper = samples.count
+            while lower < upper {
+                let middle = lower + (upper - lower) / 2
+                if samples[middle].unix < unix {
+                    lower = middle + 1
+                } else {
+                    upper = middle
+                }
+            }
+            guard lower < samples.count, samples[lower].unix == unix else { return nil }
+            return samples[lower]
+        }
         var paired = 0
         var pairedGyro = 0
         var motionErrors: [Double] = []
@@ -458,7 +477,7 @@ struct NativeIMUClassifierEvidence: Equatable {
         var activityPairs = 0
         var activityMotion = 0
         for (unix, imu) in rows {
-            guard let sample = canonical[unix], sample.wearing,
+            guard let sample = sampleAt(unix), sample.wearing,
                   sample.header.recordIndex == imu.recordIndex,
                   sample.header.subsecQ15 == Int(imu.subsecond) else { continue }
             paired += 1

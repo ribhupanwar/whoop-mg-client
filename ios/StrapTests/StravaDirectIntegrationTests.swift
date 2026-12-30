@@ -707,7 +707,7 @@ final class StravaDirectIntegrationTests: XCTestCase {
 
         let creds = WatchStravaCredentials(
             clientId: "cid", clientSecret: "", accessToken: "tok", refreshToken: "ref",
-            expiresAtUnix: Date().timeIntervalSince1970 + 3600
+            expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write"
         )
         let state = await q.flush(credentials: creds)
         guard case .failed = state else { return XCTFail("Corrupt uploaded ledger must fail closed") }

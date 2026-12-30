@@ -19,6 +19,16 @@
 
 ## 2. Frozen Subject-Disjoint MHEALTH Benchmark
 
+**Evidence correction (2026-12-27):** This historical evaluation used
+label-aligned windows that remove unannotated samples, partial intervals and
+invalid rows. Its concatenated nearest-transition numbers are not physical
+boundary errors, and its compressed EMA/flip counts do not establish temporal
+performance. The accepted-accuracy column is known-class-only (unknown false
+accepts are excluded). Preserve the historical classification results, but use
+the [fixed-clock evidence replay](TITAN_FIXED_CLOCK_EVIDENCE_20261227.md) for
+actual continuous-window evidence, overall accepted precision and censored
+boundaries.
+
 Exact frozen split from `tools/benchmark_activity_mhealth.py`:
 - **TRAIN**: subjects `(2, 3, 4, 5)` — 261 known windows (10s @ 50 Hz -> 100 @ 10 Hz, right wrist 6-axis IMU)
 - **CALIBRATION**: subjects `(6, 7)` — 124 known windows
@@ -38,7 +48,7 @@ Exact frozen split from `tools/benchmark_activity_mhealth.py`:
 | Open-set Macro F1 | 0.5112 | **0.6869** | 0.6057 | 0.5825 |
 | Unknown Rejection (`unknown_jump`, n=6) | **6/6 (100%)** | **6/6 (100%)** | 0/6 (0.0%) | 0/6 (0.0%) |
 | Unknown False-Accept Rate | **0.0%** | **0.0%** | 100.0% | 100.0% |
-| Mean Boundary Error (25 true transitions) | 0.4s (75 pred) | 5.2s (66 pred) | 3.2s (37 pred) | 4.8s (34 pred) |
+| Historical compressed nearest-edge proxy (invalid as temporal evidence) | 0.4s (75 pred) | 5.2s (66 pred) | 3.2s (37 pred) | 4.8s (34 pred) |
 | CPU Latency (batch=1, ms/window) | **0.87 ms** | 4.25 ms | 2.17 ms | 2.17 ms |
 
 ### Complexity & Footprint Estimate (1D CNN)
@@ -52,7 +62,7 @@ Exact frozen split from `tools/benchmark_activity_mhealth.py`:
 
 1. On a small 261-window training split, the standalone 1D CNN substantially trails TITAN in closed-set accuracy (`79.26%` vs `92.55%`), closed-set macro F1 (`0.6625` vs `0.8780`), open-set accepted accuracy (`87.26%` vs `97.30%`), and open-set macro F1 (`0.6057` vs `0.6869`).
 2. **Critical safety gap**: softmax temperature scaling + max-prob thresholding failed completely on unseen `unknown_jump` (`0/6` rejected vs `6/6` for both existing baselines).
-3. Positive signal worth preserving for future hybrid work: compact footprint (`7.9k` params, `2.17 ms/window` CPU), `91.49%` top-3 known accuracy, and far fewer spurious transition flips (`37` vs `66` / `75`).
+3. Positive signal worth preserving for future hybrid work: compact footprint (`7.9k` params, `2.17 ms/window` CPU), `91.49%` top-3 known accuracy. The historical compressed transition counts cannot establish fewer spurious physical flips.
 4. **Recommended next experiment**: feed CNN embeddings/probabilities into TITAN's existing open-set OOD/prototype gate trained on larger multi-subject corpora (`DSADS` + `REALDISP` + `RecGym`/`MM-Fit`) with HR/R18/R22/wear-state late fusion (`WindowContext` already masks absent modalities without fabrication).
 
 ## 4. Verification

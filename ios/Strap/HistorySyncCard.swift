@@ -9,26 +9,35 @@ struct HistorySyncCard: View {
     private var stage: HistorySyncPresentation { band.historySyncPresentation }
 
     private var unresolvedIncident: HistoryOffloadIncident? {
-        guard band.hasIncompleteHistoryForContract else { return nil }
-        return band.lastHistoryOffloadIncident
+        HistorySyncWarningPresentation.incidentForCard(band.lastHistoryOffloadIncident,
+            incomplete: band.hasIncompleteHistoryForContract, currentError: band.historySyncError)
     }
 
     private var failed: Bool { stage == .failed }
 
     private var visible: Bool {
-        !store.isPreview && (stage.isWorking || failed)
+        !store.isPreview && (stage.isWorking || failed || stage == .awaitingSleepEvidence)
     }
 
     var body: some View {
         if visible {
             BandDevicePanel {
-                Label(title, systemImage: failed ? "exclamationmark.circle" : "arrow.trianglehead.clockwise")
+                Label(title, systemImage: failed ? "exclamationmark.circle"
+                    : (stage == .awaitingSleepEvidence ? "clock" : "arrow.trianglehead.clockwise"))
                     .font(StrapTypography.body(14, weight: .semibold))
                     .foregroundStyle(failed ? Color.appWarn : Color.appFG)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("historySync.title")
 
-                Text(detail)
+                Group {
+                    if stage == .analyzing, let progress = band.historyProgress {
+                        TimelineView(.periodic(from: progress.lastStepAt, by: 15)) { tick in
+                            Text(progress.detail(now: tick.date))
+                        }
+                    } else {
+                        Text(detail)
+                    }
+                }
                     .font(StrapTypography.body(13))
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -48,7 +57,7 @@ struct HistorySyncCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if !failed {
+                if stage.isWorking {
                     if stage == .analyzing,
                        let progress = band.historyProgress, let fraction = progress.fraction {
                         ProgressView(value: fraction) {
@@ -63,7 +72,7 @@ struct HistorySyncCard: View {
                     } else if !reduceMotion {
                         ProgressView().tint(Color.appAccent)
                     }
-                } else if band.connectionPresentation == .ready {
+                } else if failed && band.connectionPresentation == .ready {
                     Button("Retry sync") {
                         guard band.canRetryHistoryRecovery else { return }
                         band.retryHistorySync()
@@ -80,18 +89,23 @@ struct HistorySyncCard: View {
 
     private var title: String {
         switch stage {
-        case .failed: return "History sync needs attention"
+        case .failed: return band.awaitingOffBodyBacklogRetry
+            ? "Waiting to retry band history" : "History sync needs attention"
         case .preparing: return "Preparing band sync"
         case .receiving: return "Syncing band history"
         case .validating: return "Validating band history"
         case .saving: return "Saving band history"
         case .analyzing: return band.historyProgress?.title ?? "Analyzing band history"
+        case .awaitingSleepEvidence: return "Latest history saved"
         case .idle, .complete: return ""
         }
     }
 
     private var detail: String {
         if failed {
+            if band.awaitingOffBodyBacklogRetry {
+                return "The band reported stored pages but sent no sensor history during an off-wrist transfer. Saved records are retained. STRAP will retry after a short pause or confirmed wear, when the normal sync checks allow it."
+            }
             return band.historySyncError ?? "History is incomplete. The previous failure was retained locally."
         }
         if stage == .receiving || stage == .validating {
@@ -103,9 +117,10 @@ struct HistorySyncCard: View {
         if stage == .saving {
             return "STRAP is saving the transferred data to this iPhone."
         }
-        if let progress = band.historyProgress, progress.total > 0 {
-            let unit = progress.stage == .nights ? "nights" : "days"
-            return "\(progress.completed) of \(progress.total) \(unit) processed"
+        if stage == .awaitingSleepEvidence {
+            return band.summary?.latestHeldWakeEvaluationPending == true
+                ? "Waiting for qualifying evidence for the current sleep evaluation. Sleep and Recovery remain pending."
+                : "Waiting for qualifying sleep boundary evidence. Sleep and Recovery remain pending."
         }
         return "Your metrics will update as processing finishes."
     }

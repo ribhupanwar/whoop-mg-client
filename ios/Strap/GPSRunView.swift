@@ -2,6 +2,30 @@ import SwiftUI
 import MapKit
 import UIKit
 
+private struct WorkoutRootNavigationBarTopKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var workoutRootNavigationBarTop: CGFloat? {
+        get { self[WorkoutRootNavigationBarTopKey.self] }
+        set { self[WorkoutRootNavigationBarTopKey.self] = newValue }
+    }
+}
+
+enum WorkoutPrestartNavigationLayout {
+    /// A pushed NavigationStack can report a content frame that extends
+    /// beneath the root's safe-area-inset bar. Reserve only the actual shared
+    /// vertical region, not the bar's nominal height or a second safe area.
+    static func bottomClearance(content: CGRect, navigationTop: CGFloat?) -> CGFloat {
+        guard let navigationTop, navigationTop.isFinite,
+              !content.isNull, !content.isInfinite,
+              content.minY.isFinite, content.maxY.isFinite, content.height.isFinite,
+              content.height > 0 else { return 0 }
+        return min(content.height, max(0, content.maxY - navigationTop))
+    }
+}
+
 struct GPSRunView: View {
     private enum ActivitySheet: String, Identifiable {
         case history, strainTarget, workoutOptions
@@ -10,6 +34,7 @@ struct GPSRunView: View {
 
     @StateObject private var recorder: WorkoutRecorder
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.workoutRootNavigationBarTop) private var rootNavigationBarTop
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
@@ -40,8 +65,11 @@ struct GPSRunView: View {
     @State private var workoutPage: WorkoutPage = .strain
     private let visualFixture: Bool
     private let holdCountdown: Bool
+    private let reservesRootNavigationBar: Bool
 
-    init() {
+    init(reservesRootNavigationBar: Bool = false) {
+        // Modal Home/Plan activity screens are not under the root bar.
+        self.reservesRootNavigationBar = reservesRootNavigationBar
         #if DEBUG && targetEnvironment(simulator)
         let arguments = ProcessInfo.processInfo.arguments
         let fixture = StrapMotion.capturingFixture && arguments.contains("--activity-live-fixture")
@@ -342,45 +370,56 @@ struct GPSRunView: View {
     private var prestartView: some View {
         GeometryReader { geometry in
             let diameter = min(geometry.size.width * 0.52, 238)
-            ZStack {
-                Map(position: $mapPosition) { UserAnnotation() }
-                    .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
-                    .environment(\.colorScheme, .light)
-                    .ignoresSafeArea()
-                    .accessibilityIdentifier("running.prestartMap")
+            let clearance = WorkoutPrestartNavigationLayout.bottomClearance(
+                content: geometry.frame(in: .global),
+                navigationTop: reservesRootNavigationBar ? rootNavigationBarTop : nil
+            )
+            VStack(spacing: 0) {
+                prestartHeader
+                if showPicker {
+                    // The picker has its own passive map background. Do not
+                    // leave an interactive full-screen map under its controls.
+                    prestartActivityPicker
+                } else {
+                    ZStack {
+                        // Keep the UIKit-backed map inside the actual middle
+                        // region. Drawing a header over a full-screen map does
+                        // not establish disjoint touch regions for its buttons.
+                        Map(position: $mapPosition) { UserAnnotation() }
+                            .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+                            .environment(\.colorScheme, .light)
+                            .clipped()
+                            .contentShape(Rectangle())
+                            .accessibilityIdentifier("running.prestartMap")
 
-                VStack(spacing: 0) {
-                    prestartHeader
-                    if showPicker {
-                        prestartActivityPicker
-                    } else {
-                        ZStack {
-                            prestartHeartRate(diameter: diameter)
-                            HStack(spacing: 8) {
-                                Spacer()
-                                recenterButton("running.recenterPrestartMap", position: $mapPosition)
-                                Toggle("Track Route", isOn: Binding(
-                                    get: { trackingRoute },
-                                    set: { trackRoute = $0 }
-                                ))
-                                .font(.system(size: 13, weight: .semibold))
-                                .toggleStyle(TransparentPrestartToggleStyle())
-                                .fixedSize()
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 10)
-                                .background(.white, in: Capsule())
-                                .disabled(!canRecordGPS)
-                                .accessibilityIdentifier("running.trackRouteToggle")
-                            }
-                            .frame(maxHeight: .infinity, alignment: .topTrailing)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 16)
+                        prestartHeartRate(diameter: diameter)
+                        HStack(spacing: 8) {
+                            Spacer()
+                            recenterButton("running.recenterPrestartMap", position: $mapPosition)
+                            Toggle("Track Route", isOn: Binding(
+                                get: { trackingRoute },
+                                set: { trackRoute = $0 }
+                            ))
+                            .font(.system(size: 13, weight: .semibold))
+                            .toggleStyle(TransparentPrestartToggleStyle())
+                            .fixedSize()
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .background(.white, in: Capsule())
+                            .disabled(!canRecordGPS)
+                            .accessibilityIdentifier("running.trackRouteToggle")
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        prestartActions
+                        .frame(maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    prestartActions
                 }
             }
+            // Shrink the flexible map/picker region, never translate or hide the
+            // controls. An already-honored root inset produces zero clearance.
+            .padding(.bottom, clearance)
         }
     }
 

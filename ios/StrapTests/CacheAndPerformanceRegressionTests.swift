@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 #if canImport(UIKit)
 import UIKit
@@ -63,6 +64,66 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
 
     override func tearDownWithError() throws {
         try FileManager.default.removeItem(at: directory)
+    }
+
+    func testDailyCheckpointBindsLegacyPrimaryClassificationToCapturedCalendar() throws {
+        func calendar(_ id: String) throws -> Calendar {
+            var result = Calendar(identifier: .gregorian)
+            result.timeZone = try XCTUnwrap(TimeZone(identifier: id))
+            return result
+        }
+        let grouping = try calendar("UTC")
+        let india = try calendar("Asia/Kolkata")
+        let california = try calendar("America/Los_Angeles")
+        let aStart = 1_798_344_000 // Dec 27, 04:00 UTC
+        let bStart = 1_798_387_200 // Dec 27, 16:00 UTC
+        func session(start: Int, hours: Int, zone: String?) -> SleepSession {
+            let end = start + hours * 3600
+            return SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: start,
+                startUnix: start, endUnix: end,
+                staging: SleepStaging(segments: [SleepStageSegment(startUnix: start, endUnix: end, stage: .light)],
+                    deepMinutes: 0, lightMinutes: Double(hours * 60), remMinutes: 0, wakeMinutes: 0,
+                    epochs: hours * 120, hrCoverage: 1, reason: nil),
+                heartRate: [], movementBouts: 0, isEdited: false,
+                sourceEndUnix: end, bandSleepConfirmed: true, timezoneIdentifier: zone)
+        }
+        let rows = [cacheSample(aStart), cacheSample(bStart)]
+        let recordedZones: [String?] = [nil, "invalid-recorded-zone", "UTC"]
+        for (index, zone) in recordedZones.enumerated() {
+            let sessions = [session(start: aStart, hours: 4, zone: zone),
+                            session(start: bStart, hours: 6, zone: zone)]
+            let url = directory.appendingPathComponent("classification-\(index).sqlite")
+            func run(_ cache: HistoryAnalysisCache?, fallback: Calendar) -> ([DayMetrics], [Bool]) {
+                var reused: [Bool] = []
+                let days = DailyAnalysis.metrics(from: rows, sex: .male, maxHR: 180,
+                    calendar: grouping, classificationCalendar: fallback, analyzedSleepSessions: sessions,
+                    analysisCache: cache, progress: { _, _, hit in reused.append(hit) })
+                return (days, reused)
+            }
+            let firstReference = run(nil, fallback: india).0
+            let secondReference = run(nil, fallback: california).0
+            XCTAssertEqual(firstReference.count, 1)
+            XCTAssertEqual(secondReference.count, 1)
+            if zone == "UTC" {
+                XCTAssertEqual(firstReference, secondReference)
+            } else {
+                XCTAssertEqual(firstReference.first?.sleepStartUnix, bStart)
+                XCTAssertEqual(secondReference.first?.sleepStartUnix, aStart)
+            }
+            let cache = try HistoryAnalysisCache(url: url)
+            let first = run(cache, fallback: india)
+            XCTAssertEqual(first.0, firstReference)
+            XCTAssertEqual(first.1, [false])
+            let repeated = run(cache, fallback: india)
+            XCTAssertEqual(repeated.0, firstReference)
+            XCTAssertEqual(repeated.1, [true])
+            let changed = run(cache, fallback: california)
+            XCTAssertEqual(changed.0, secondReference)
+            XCTAssertEqual(changed.1, [zone == "UTC"])
+            let reopened = run(try HistoryAnalysisCache(url: url), fallback: california)
+            XCTAssertEqual(reopened.0, secondReference)
+            XCTAssertEqual(reopened.1, [true])
+        }
     }
 
     func testCanonicalHistoryAnalysisCacheInvalidatesOnAnySampleOrContextMutationAndServesL1Hits() throws {
@@ -248,6 +309,115 @@ final class CacheAndPerformanceRegressionTests: XCTestCase {
             var container = encoder.singleValueContainer()
             try container.encode(value)
         }
+    }
+
+    func testCheckpointReceiptsReportActualL1L2MissAndNoTicket() throws {
+        let url = directory.appendingPathComponent("receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let ticket = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "A"))
+        let changed = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "B"))
+        XCTAssertNotEqual(ticket.fingerprint, changed.fingerprint)
+        XCTAssertEqual(cache.loadReportingOutcome([Int].self, ticket: nil).outcome, .noTicket)
+        XCTAssertEqual(cache.save([1, 2], ticket: nil), .noTicket)
+        XCTAssertEqual(cache.loadReportingOutcome([Int].self, ticket: ticket).outcome, .miss)
+        XCTAssertEqual(cache.save([1, 2], ticket: ticket), .persisted)
+        let cached = cache.loadReportingOutcome([Int].self, ticket: ticket)
+        XCTAssertEqual(cached.value, [1, 2])
+        XCTAssertEqual(cached.outcome, .l1)
+        let reopened = try HistoryAnalysisCache(url: url)
+        let saved = reopened.loadReportingOutcome([Int].self, ticket: ticket)
+        XCTAssertEqual(saved.value, [1, 2])
+        XCTAssertEqual(saved.outcome, .l2)
+        XCTAssertEqual(reopened.loadReportingOutcome([Int].self, ticket: changed).outcome, .miss)
+        XCTAssertEqual(cache.telemetrySnapshot().noTicketReads, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().noTicketWrites, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 0)
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 1)
+    }
+
+    func testCheckpointFailedSQLiteWriteDoesNotClaimDurability() throws {
+        let url = directory.appendingPathComponent("failed-receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let ticket = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "A"))
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let db = try XCTUnwrap(connection)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER reject_checkpoint BEFORE INSERT ON analysis_checkpoint
+            BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END
+            """, nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(cache.save([3, 4], ticket: ticket), .failed)
+        XCTAssertNotNil(cache.lastError)
+        let computedOnly = cache.loadReportingOutcome([Int].self, ticket: ticket)
+        // The existing reconstructible in-process value remains usable, not durable.
+        XCTAssertEqual(computedOnly.value, [3, 4])
+        XCTAssertEqual(computedOnly.outcome, .l1)
+        let reopened = try HistoryAnalysisCache(url: url)
+        XCTAssertEqual(reopened.loadReportingOutcome([Int].self, ticket: ticket).outcome, .miss)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 1)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER reject_checkpoint", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(cache.save([3, 4], ticket: ticket), .persisted)
+        let retried = try HistoryAnalysisCache(url: url).loadReportingOutcome([Int].self, ticket: ticket)
+        XCTAssertEqual(retried.value, [3, 4])
+        XCTAssertEqual(retried.outcome, .l2)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 1)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 1)
+    }
+
+    func testCheckpointDecodeMissDoesNotCountAsL1Hit() throws {
+        let url = directory.appendingPathComponent("decode-receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let ticket = try XCTUnwrap(cache.ticket(key: "receipt", samples: [], context: "A"))
+        XCTAssertEqual(cache.save("wrong type", ticket: ticket), .persisted)
+        let invalid = cache.loadReportingOutcome(Int.self, ticket: ticket)
+        XCTAssertNil(invalid.value)
+        XCTAssertEqual(invalid.outcome, .miss)
+        XCTAssertEqual(cache.telemetrySnapshot().l1Hits, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().l2Hits, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().misses, 1)
+        XCTAssertEqual(cache.loadReportingOutcome(String.self, ticket: ticket).outcome, .l1)
+    }
+
+    func testDailyCheckpointDiagnosticsSeparateComputedFromDurableResults() throws {
+        let url = directory.appendingPathComponent("daily-receipt.sqlite")
+        let cache = try HistoryAnalysisCache(url: url)
+        let rows = (0..<120).map { cacheSample(1_800_000_000 + $0) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        func run(_ cache: HistoryAnalysisCache?) -> ([DayMetrics], [String]) {
+            var stages: [String] = []
+            let days = DailyAnalysis.metrics(from: rows, sex: .unspecified, maxHR: 190,
+                                             calendar: calendar, analyzedSleepSessions: [],
+                                             analysisCache: cache,
+                                             diagnostic: { _, stage, _ in stages.append(stage) })
+            return (days, stages)
+        }
+        let uncached = run(nil)
+        XCTAssertFalse(uncached.0.isEmpty)
+        XCTAssertTrue(uncached.1.contains("checkpoint computed dayWrite=unavailable incrementalWrite=not_requested"))
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        let db = try XCTUnwrap(connection)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER reject_checkpoint BEFORE INSERT ON analysis_checkpoint
+            BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END
+            """, nil, nil, nil), SQLITE_OK)
+        let failed = run(cache)
+        XCTAssertEqual(failed.0, uncached.0)
+        XCTAssertTrue(failed.1.contains("checkpoint computed dayWrite=failed incrementalWrite=failed"))
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 0)
+        XCTAssertEqual(cache.telemetrySnapshot().failedWrites, 2)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TRIGGER reject_checkpoint", nil, nil, nil), SQLITE_OK)
+        let retry = run(try HistoryAnalysisCache(url: url))
+        XCTAssertEqual(retry.0, uncached.0)
+        XCTAssertTrue(retry.1.contains("checkpoint computed dayWrite=persisted incrementalWrite=persisted"))
+        let durable = run(try HistoryAnalysisCache(url: url))
+        XCTAssertEqual(durable.0, uncached.0)
+        XCTAssertTrue(durable.1.contains("cache hit dayRead=l2 incrementalRead=l2 incrementalWrite=not_requested"))
     }
 
     func testHistoryCheckpointEncodesOnceAndDiskHitReusesOriginalBytes() throws {
@@ -504,6 +674,222 @@ extension CacheAndPerformanceRegressionTests {
         XCTAssertEqual(changed.periods, SleepDetect.detect(samples, calendar: calendar))
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
         XCTAssertFalse(reopened.sleepPeriods(samples: samples, calendar: calendar).reused)
+    }
+
+    func testExactCaptureWindowPhasesPreserveFullSummaryAcrossReopenAndInteriorRestore() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_800_000_000
+        let rows = (0..<720).filter { $0 != 310 }.map {
+            cacheSample(base + $0, hr: 58 + $0 % 4, rr: [970 + $0 % 37], motion: 0.02)
+        }
+        let archive = directory.appendingPathComponent("summary-cache.sqlite")
+        let db = try HistoryDatabase(url: archive)
+        _ = try db.commit(rows, token: "first")
+        let hydrated = try db.recentSamples()
+        let expected = CaptureSummary.make(samples: hydrated, sex: .male, maxHR: 180,
+            sleepCalendar: calendar, deferStressV2: true, deferStressWindows: true)
+        let cache = try HistoryAnalysisCache(url: archive)
+        let fresh = CaptureSummary.make(samples: hydrated, sex: .male, maxHR: 180,
+            analysisCache: cache, sleepCalendar: calendar, deferStressV2: true, deferStressWindows: true)
+        XCTAssertEqual(fresh, expected)
+        // New allocation-only phase keys share the detector digest. Short
+        // fixture has no qualifying night to introduce another fingerprint.
+        XCTAssertTrue(fresh.sleepPeriods.isEmpty)
+        XCTAssertEqual(cache.telemetrySnapshot().fingerprintedSampleCount, UInt64(hydrated.count))
+        let reopened = try HistoryAnalysisCache(url: archive, maxMemoryBytes: 0)
+        let replayed = CaptureSummary.make(samples: hydrated, sex: .male, maxHR: 180,
+            analysisCache: reopened, sleepCalendar: calendar, deferStressV2: true, deferStressWindows: true)
+        XCTAssertEqual(replayed, expected)
+        XCTAssertEqual(reopened.telemetrySnapshot().fingerprintedSampleCount, UInt64(hydrated.count))
+        let revision = SleepUpgradeReconciliation.BuildStamp.current().buildRevision.utf8
+        let verified = revision.count == 40 && revision.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, verified ? 6 : 1)
+        // A backup can restore a missing interior second without advancing
+        // the tail. Same tail is not an equivalence proof.
+        try db.restoreMissing([cacheSample(base + 310, hr: 85, rr: [650], motion: 0.17)],
+                              token: "interior", accompanyingWrites: {})
+        let changed = try db.recentSamples()
+        XCTAssertEqual(changed.last?.unix, hydrated.last?.unix)
+        XCTAssertEqual(changed.count, hydrated.count + 1)
+        let restoredCache = try HistoryAnalysisCache(url: archive, maxMemoryBytes: 0)
+        let restored = CaptureSummary.make(samples: changed, sex: .male, maxHR: 180,
+            analysisCache: restoredCache, sleepCalendar: calendar, deferStressV2: true, deferStressWindows: true)
+        let uncached = CaptureSummary.make(samples: changed, sex: .male, maxHR: 180,
+            sleepCalendar: calendar, deferStressV2: true, deferStressWindows: true)
+        XCTAssertEqual(restored, uncached)
+        XCTAssertEqual(restoredCache.telemetrySnapshot().l2Hits, 0)
+        XCTAssertEqual(restoredCache.telemetrySnapshot().fingerprintedSampleCount, UInt64(changed.count))
+    }
+
+    func testExactCaptureWindowQualificationCancellationAndDurableUnavailable() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_800_000_000
+        let rows = (0..<120).map { cacheSample(base + $0, hr: 0, rr: [], motion: nil) }
+        let archive = directory.appendingPathComponent("window-phase-cache.sqlite")
+        let build = SleepUpgradeReconciliation.BuildStamp(buildRevision: String(repeating: "a", count: 40),
+            bundleVersion: "1", sleepAlgorithmVersion: SleepSession.algorithmVersion,
+            historyCacheRecipe: HistoryAnalysisCache.recipe)
+        let cache = try HistoryAnalysisCache(url: archive)
+        let checkpoint = cache.exactWindowCheckpoint(samples: rows, calendar: calendar, build: build)
+        var runs = 0
+        let missing: Double?? = cache.captureWindowValue(.restingHR, checkpoint: checkpoint,
+                                                        shouldContinue: { true }) {
+            runs += 1
+            return Hrv.restingHeartRate(rows)
+        }
+        guard case .some(nil) = missing else { return XCTFail("Completed unavailable must not be a miss") }
+        XCTAssertEqual(runs, 1)
+        var continueWork = true
+        let cancelled: RespRate? = cache.captureWindowValue(.respiration, checkpoint: checkpoint,
+                                                           shouldContinue: { continueWork }) {
+            continueWork = false
+            return Respiration.estimate(rows)
+        }
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(cache.telemetrySnapshot().persistedWrites, 1)
+        let reopened = try HistoryAnalysisCache(url: archive, maxMemoryBytes: 0)
+        let same = reopened.exactWindowCheckpoint(samples: rows, calendar: calendar, build: build)
+        let cached: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: same,
+                                                         shouldContinue: { true }) {
+            runs += 1
+            return 999
+        }
+        guard case .some(nil) = cached else { return XCTFail("Unavailable result must be reusable") }
+        XCTAssertEqual(runs, 1)
+        let resumed: RespRate? = reopened.captureWindowValue(.respiration, checkpoint: same,
+                                                           shouldContinue: { true }) {
+            runs += 1
+            return Respiration.estimate(rows)
+        }
+        XCTAssertEqual(resumed, Respiration.estimate(rows))
+        XCTAssertEqual(runs, 2)
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 1)
+        XCTAssertEqual(reopened.telemetrySnapshot().fingerprintedSampleCount, UInt64(rows.count))
+
+        let changedBuild = SleepUpgradeReconciliation.BuildStamp(buildRevision: String(repeating: "b", count: 40),
+            bundleVersion: "1", sleepAlgorithmVersion: SleepSession.algorithmVersion,
+            historyCacheRecipe: HistoryAnalysisCache.recipe)
+        let next = reopened.exactWindowCheckpoint(samples: rows, calendar: calendar, build: changedBuild)
+        let invalidated: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: next,
+                                                              shouldContinue: { true }) { runs += 1; return nil }
+        guard case .some(nil) = invalidated else { return XCTFail("Changed build must compute") }
+        XCTAssertEqual(runs, 3)
+        let unknown = SleepUpgradeReconciliation.BuildStamp(buildRevision: "local",
+            bundleVersion: "1", sleepAlgorithmVersion: SleepSession.algorithmVersion,
+            historyCacheRecipe: HistoryAnalysisCache.recipe)
+        let local = reopened.exactWindowCheckpoint(samples: rows, calendar: calendar, build: unknown)
+        for _ in 0..<2 {
+            let fresh: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: local,
+                                                             shouldContinue: { true }) { runs += 1; return nil }
+            guard case .some(nil) = fresh else { return XCTFail("Unknown build must still compute") }
+        }
+        XCTAssertEqual(runs, 5)
+
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let changedCalendar = reopened.exactWindowCheckpoint(samples: rows, calendar: calendar, build: changedBuild)
+        let _: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: changedCalendar,
+                                                     shouldContinue: { true }) { runs += 1; return nil }
+        let reordered = reopened.exactWindowCheckpoint(samples: Array(rows.reversed()), calendar: calendar, build: changedBuild)
+        let _: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: reordered,
+                                                     shouldContinue: { true }) { runs += 1; return nil }
+        XCTAssertEqual(runs, 7)
+        // Cancelled fingerprint cannot admit a reusable value.
+        let cancelledWindow = reopened.exactWindowCheckpoint(samples: rows, calendar: calendar,
+                                                              build: changedBuild, shouldContinue: { false })
+        let _: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: cancelledWindow,
+                                                      shouldContinue: { true }) { runs += 1; return nil }
+        XCTAssertEqual(runs, 8)
+    }
+
+    func testCaptureWindowReceiptRejectsValidJSONCorruptionAndWrongScopeBeforeCacheHit() throws {
+        struct DetectorContext: Codable {
+            let build: SleepUpgradeReconciliation.BuildStamp
+            let onsetRecipe: Int
+            let calendar: Calendar
+            let operatingSystem: String
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let base = 1_800_000_000
+        let rows = (0..<720).map { cacheSample(base + $0, hr: 60) }
+        let changed = (0..<720).map { cacheSample(base + $0, hr: 80) }
+        let build = SleepUpgradeReconciliation.BuildStamp(buildRevision: String(repeating: "a", count: 40),
+            bundleVersion: "1", sleepAlgorithmVersion: SleepSession.algorithmVersion,
+            historyCacheRecipe: HistoryAnalysisCache.recipe)
+        let context = DetectorContext(build: build, onsetRecipe: SleepDetect.onsetRecipe,
+            calendar: calendar, operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString)
+        let url = directory.appendingPathComponent("sealed-window.sqlite")
+        let db = try HistoryDatabase(url: url)
+        let cache = try HistoryAnalysisCache(url: url)
+        func metricTicket(_ rows: [V18Sample], key: String) throws -> HistoryAnalysisCache.Ticket {
+            let detector = cache.ticket(key: "sleep-detector-exact-window-v1", samples: rows, context: context)
+            return try XCTUnwrap(cache.pairedTicket(from: detector, key: "capture-window-metric-v1:\(key)"))
+        }
+        let originalTicket = try metricTicket(rows, key: "restingHR")
+        let changedTicket = try metricTicket(changed, key: "restingHR")
+        let window = cache.exactWindowCheckpoint(samples: rows, calendar: calendar, build: build)
+        let initial: Double?? = cache.captureWindowValue(.restingHR, checkpoint: window, shouldContinue: { true }) {
+            Hrv.restingHeartRate(rows)
+        }
+        XCTAssertEqual(initial, .some(.some(60)))
+        let sealed = try XCTUnwrap(db.cachedPayload(key: originalTicket.key, fingerprint: originalTicket.fingerprint))
+        let reopened = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+        let warm = reopened.exactWindowCheckpoint(samples: rows, calendar: calendar, build: build)
+        let reused: Double?? = reopened.captureWindowValue(.restingHR, checkpoint: warm, shouldContinue: { true }) {
+            XCTFail("A valid seal must be reusable after reopen")
+            return nil
+        }
+        XCTAssertEqual(reused, initial)
+        XCTAssertEqual(reopened.telemetrySnapshot().l2Hits, 1)
+
+        func refuses(_ data: Data, ticket: HistoryAnalysisCache.Ticket,
+                     rows: [V18Sample], expected: Double) throws {
+            try db.cacheEncoded(data, key: ticket.key, fingerprint: ticket.fingerprint)
+            let cold = try HistoryAnalysisCache(url: url, maxMemoryBytes: 0)
+            let cp = cold.exactWindowCheckpoint(samples: rows, calendar: calendar, build: build)
+            var recomputed = 0
+            let actual: Double?? = cold.captureWindowValue(.restingHR, checkpoint: cp, shouldContinue: { true }) {
+                recomputed += 1
+                return Hrv.restingHeartRate(rows)
+            }
+            XCTAssertEqual(actual, .some(.some(expected)))
+            XCTAssertEqual(recomputed, 1)
+            XCTAssertEqual(cold.telemetrySnapshot().l1Hits, 0)
+            XCTAssertEqual(cold.telemetrySnapshot().l2Hits, 0)
+            XCTAssertEqual(cold.telemetrySnapshot().persistedWrites, 1)
+        }
+
+        // Valid JSON of the correct scalar type is not proof of integrity.
+        var tampered = try XCTUnwrap(JSONSerialization.jsonObject(with: sealed) as? [String: Any])
+        tampered["payload"] = Data("{\"value\":90}".utf8).base64EncodedString()
+        try refuses(JSONSerialization.data(withJSONObject: tampered), ticket: originalTicket, rows: rows, expected: 60)
+        // Old unsealed rows cannot accidentally become trusted checkpoints.
+        try refuses(Data("{\"value\":90}".utf8), ticket: originalTicket, rows: rows, expected: 60)
+
+        // A correctly sealed payload from another metric or another exact raw
+        // fingerprint cannot substitute for this result.
+        let stepsTicket = try metricTicket(rows, key: "steps")
+        let _: Int?? = cache.captureWindowValue(.steps, checkpoint: window, shouldContinue: { true }) { 90 }
+        let otherMetric = try XCTUnwrap(db.cachedPayload(key: stepsTicket.key, fingerprint: stepsTicket.fingerprint))
+        try refuses(otherMetric, ticket: originalTicket, rows: rows, expected: 60)
+        try refuses(sealed, ticket: changedTicket, rows: changed, expected: 80)
+
+        // An invalid L1 decoded object must not count as a hit either; the
+        // ordinary load fallback tries disk and then recomputes exact results.
+        struct LegacyValue: Codable { let value: Double }
+        let memory = try HistoryAnalysisCache(url: url)
+        memory.save(LegacyValue(value: 90), ticket: originalTicket)
+        let cp = memory.exactWindowCheckpoint(samples: rows, calendar: calendar, build: build)
+        let recomputed: Double?? = memory.captureWindowValue(.restingHR, checkpoint: cp, shouldContinue: { true }) {
+            Hrv.restingHeartRate(rows)
+        }
+        XCTAssertEqual(recomputed, initial)
+        XCTAssertEqual(memory.telemetrySnapshot().l1Hits, 0)
+        XCTAssertEqual(memory.telemetrySnapshot().l2Hits, 0)
     }
 
     func testDeferredLegacyStressPassDoesNotChangeOtherSummaryFields() {

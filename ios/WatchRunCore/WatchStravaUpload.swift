@@ -79,9 +79,11 @@ struct WatchStravaCredentials: Codable, Equatable {
     }
 
     var hasWriteScope: Bool {
-        guard let grantedScope, !grantedScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // Direct Watch entries prior to OAuth scope persistence default-allow only if access token is configured.
-            return true
+        // Missing scope metadata is not proof of permission. Older credentials
+        // must reauthorize before an upload can be attempted.
+        guard let grantedScope,
+              !grantedScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
         }
         let parts = grantedScope
             .split(separator: ",")
@@ -201,18 +203,28 @@ enum WatchStravaKeychain {
         #endif
     }
 
-    static func clear() {
+    static func clear() { _ = clearVerified() }
+
+    /// A nil load alone can mean that Keychain is currently inaccessible.
+    /// Confirm deletion status and the exact item's absence; never fetch a
+    /// token merely to verify that it was deleted.
+    static func clearVerified() -> Bool {
         #if canImport(Security)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        let deleted = SecItemDelete(query as CFDictionary)
+        guard deleted == errSecSuccess || deleted == errSecItemNotFound else { return false }
+        var verify = query
+        verify[kSecMatchLimit as String] = kSecMatchLimitOne
+        return SecItemCopyMatching(verify as CFDictionary, nil) == errSecItemNotFound
         #else
         fallbackLock.lock()
+        defer { fallbackLock.unlock() }
         fallbackData = nil
-        fallbackLock.unlock()
+        return fallbackData == nil
         #endif
     }
 }
@@ -223,9 +235,23 @@ struct WatchStravaCredentialStore {
     let load: () -> WatchStravaCredentials?
     let save: (WatchStravaCredentials) throws -> Void
     let clear: () -> Void
+    private let verifiedClear: (() -> Bool)?
+
+    init(load: @escaping () -> WatchStravaCredentials?, save: @escaping (WatchStravaCredentials) throws -> Void,
+         clear: @escaping () -> Void, verifiedClear: (() -> Bool)? = nil) {
+        self.load = load; self.save = save; self.clear = clear; self.verifiedClear = verifiedClear
+    }
+
+    func clearAndVerify() -> Bool {
+        if let verifiedClear { return verifiedClear() }
+        // Injectable stores support deterministic read-back failure tests.
+        clear()
+        return load() == nil
+    }
 
     static var keychain: Self {
-        Self(load: WatchStravaKeychain.load, save: WatchStravaKeychain.save, clear: WatchStravaKeychain.clear)
+        Self(load: WatchStravaKeychain.load, save: WatchStravaKeychain.save, clear: WatchStravaKeychain.clear,
+             verifiedClear: WatchStravaKeychain.clearVerified)
     }
 }
 
@@ -405,6 +431,20 @@ extension URLSession: StravaHTTPTransport {
 #endif
 
 final class WatchStravaUploadQueue {
+    enum LocalRevocationResult: Equatable {
+        case verifiedCleared
+        case durableHold
+        case unverified
+
+        var message: String {
+            switch self {
+            case .verifiedCleared: return "Strava authorization revoked locally and Keychain cleared."
+            case .durableHold: return "Strava uploads blocked locally. Keychain clearance could not be verified; explicit authorization required."
+            case .unverified: return "Strava uploads stopped in this session. Durable revocation and Keychain clearance could not be verified; do not rely on revocation after relaunch."
+            }
+        }
+    }
+
     struct QueuedJob: Codable {
         let storageKey: String
         let canonicalID: String
@@ -414,6 +454,9 @@ final class WatchStravaUploadQueue {
         var createdAtUnix: TimeInterval
         var revision: Int = 1
         var ownerAthleteID: Int? = nil
+        // Nil means a preexisting job whose admission origin was not recorded.
+        // Preserve compatibility; do not relabel it as known manual or automatic.
+        var automaticallyQueued: Bool? = nil
 
         init(
             storageKey: String,
@@ -423,7 +466,8 @@ final class WatchStravaUploadQueue {
             format: StravaUploadFormat,
             createdAtUnix: TimeInterval,
             revision: Int = 1,
-            ownerAthleteID: Int? = nil
+            ownerAthleteID: Int? = nil,
+            automaticallyQueued: Bool? = nil
         ) {
             self.storageKey = storageKey
             self.canonicalID = canonicalID
@@ -433,6 +477,7 @@ final class WatchStravaUploadQueue {
             self.createdAtUnix = createdAtUnix
             self.revision = revision
             self.ownerAthleteID = ownerAthleteID
+            self.automaticallyQueued = automaticallyQueued
         }
 
         init(from decoder: Decoder) throws {
@@ -445,6 +490,31 @@ final class WatchStravaUploadQueue {
             createdAtUnix = try c.decode(TimeInterval.self, forKey: .createdAtUnix)
             revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 1
             ownerAthleteID = try c.decodeIfPresent(Int.self, forKey: .ownerAthleteID)
+            automaticallyQueued = try c.decodeIfPresent(Bool.self, forKey: .automaticallyQueued)
+        }
+    }
+
+    // Keep the original flat WatchRun JSON decodable by earlier app versions.
+    // Only new admissions with known ownership write this optional Strava field.
+    private struct LegacyQueuedRun: Codable {
+        let run: WatchRun
+        let ownerAthleteID: Int?
+        private enum CodingKeys: String, CodingKey { case ownerAthleteID = "stravaOwnerAthleteID" }
+
+        init(run: WatchRun, ownerAthleteID: Int?) {
+            self.run = run
+            self.ownerAthleteID = ownerAthleteID
+        }
+
+        init(from decoder: Decoder) throws {
+            run = try WatchRun(from: decoder)
+            ownerAthleteID = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(Int.self, forKey: .ownerAthleteID)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try run.encode(to: encoder)
+            var keyed = encoder.container(keyedBy: CodingKeys.self)
+            try keyed.encodeIfPresent(ownerAthleteID, forKey: .ownerAthleteID)
         }
     }
 
@@ -476,14 +546,232 @@ final class WatchStravaUploadQueue {
     private let onUploadedReceipt: ((StravaUploadedReceipt) -> Void)?
     private let credentialStore: WatchStravaCredentialStore
     private let onCredentialsUpdated: ((WatchStravaCredentials) -> Void)?
+    // The queue is shared by async phone/watch upload callers. Account ledger
+    // selection, credential mutation and receipt writes must be one synchronous
+    // scope; never hold this lock across a network or HealthKit await.
+    private let authorizationLock = NSRecursiveLock()
     private var isFlushing = false
+    private var authorizationEpoch = UUID()
+    private var authorizationRevoked = false
+    private struct RevocationHold: Codable, Equatable {
+        let version: Int
+        let revision: UUID
+    }
+    private var revocationHoldURL: URL { files.root.appendingPathComponent("strava_authorization_revoked.json") }
+    private enum RevocationMarkerState { case absent, present, unreadable }
+    private var revocationMarkerState: RevocationMarkerState {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: revocationHoldURL.path)
+            return .present
+        } catch {
+            let ns = error as NSError
+            // Only established absence opens the gate. A malformed regular
+            // file, dangling link, directory, or inaccessible path never does.
+            if ns.domain == NSPOSIXErrorDomain && ns.code == 2 { return .absent }
+            if ns.domain == NSCocoaErrorDomain,
+               ns.code == CocoaError.fileNoSuchFile.rawValue || ns.code == CocoaError.fileReadNoSuchFile.rawValue {
+                if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
+                   underlying.domain == NSPOSIXErrorDomain && underlying.code != 2 { return .unreadable }
+                return .absent
+            }
+            return .unreadable
+        }
+    }
+    private var hasRevocationHold: Bool { revocationMarkerState != .absent }
+    private static let revocationHoldMessage = "Strava authorization revoked locally. Explicit authorization required; queued workouts retained."
+    private struct FlushScope: Equatable {
+        let epoch: UUID
+        let id: UUID
+        let athleteID: Int?
+    }
+    private var activeFlushScope: FlushScope?
+    private var expectedStoredCredentials: WatchStravaCredentials?
+    private enum AuthorizationChanged: LocalizedError {
+        case invalidated, explicitAthleteRequired
+        var errorDescription: String? {
+            switch self {
+            case .invalidated: return WatchStravaUploadQueue.authorizationChangedMessage
+            case .explicitAthleteRequired: return "Strava revocation hold retained. Sign in with a verified athlete account before uploading."
+            }
+        }
+    }
+    private static let authorizationChangedMessage = "Strava authorization changed. Unconfirmed upload and local workout retained. Reconcile with the original account before retrying."
+
+    private func accountMarker() throws -> Int? {
+        guard FileManager.default.fileExists(atPath: accountURL.path) else { return nil }
+        return try files.read(AccountMarker.self, at: accountURL).athleteID
+    }
+
+    // A current account's archive should contain no scoped files: they are
+    // moved into the active root on successful restoration. Their presence
+    // is evidence of an interrupted/ambiguous switch, not permission to erase
+    // an unconfirmed POST. Preserve both sides and stop until reconciled.
+    private func requireConsistentCurrentArchive(_ athleteID: Int?) throws {
+        // Presence (including a malformed intent) is itself a hold. There is
+        // no automatic crash recovery or permission to retry a pending POST.
+        guard !FileManager.default.fileExists(atPath: switchIntentURL.path) else {
+            throw AuthorizationChanged.invalidated
+        }
+        guard let athleteID else { return }
+        let archive = athletesDir.appendingPathComponent(String(athleteID), isDirectory: true)
+        guard FileManager.default.fileExists(atPath: archive.path) else { return }
+        let names = try FileManager.default.contentsOfDirectory(atPath: archive.path)
+        guard !names.contains(where: { accountScopedFilenames.contains($0) }) else {
+            throw AuthorizationChanged.invalidated
+        }
+    }
+
+    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+        authorizationLock.lock()
+        defer { authorizationLock.unlock() }
+        return try body()
+    }
+
+    private func withScope<T>(_ scope: FlushScope, _ body: () throws -> T) throws -> T {
+        try locked {
+            guard activeFlushScope == scope, authorizationEpoch == scope.epoch,
+                  !authorizationRevoked, !hasRevocationHold, credentialStore.load() == expectedStoredCredentials,
+                  try accountMarker() == scope.athleteID else { throw AuthorizationChanged.invalidated }
+            try requireConsistentCurrentArchive(scope.athleteID)
+            return try body()
+        }
+    }
+
+    private func requireScope(_ scope: FlushScope) throws {
+        try withScope(scope) {}
+    }
+
+    private func scopedRequest(_ request: URLRequest, scope: FlushScope) async throws -> (Data, URLResponse) {
+        try requireScope(scope)
+        do {
+            let response = try await transport.data(for: request)
+            try requireScope(scope)
+            return response
+        } catch {
+            // An error from a stale request cannot mutate the new account's ledger or credentials.
+            try requireScope(scope)
+            throw error
+        }
+    }
+
+    private func persistRefreshedCredentials(_ credentials: WatchStravaCredentials, scope: FlushScope) throws {
+        try withScope(scope) {
+            try credentialStore.save(credentials)
+            expectedStoredCredentials = credentials
+            onCredentialsUpdated?(credentials)
+        }
+    }
+
+    /// Explicit user authorization (also on same-athlete preference/token changes).
+    /// Retain the old attempt and outbox until its own account can reconcile.
+    func replaceAuthorization(_ credentials: WatchStravaCredentials, explicitNewAuthorization: Bool = true) throws {
+        try locked {
+            let held = hasRevocationHold
+            guard explicitNewAuthorization || (!authorizationRevoked && !held) else { throw AuthorizationChanged.invalidated }
+            let heldBytes: Data?
+            if held {
+                // A new unidentified manual token cannot prove which athlete
+                // is taking over after revocation, even if Keychain can save it.
+                guard credentials.isConfigured, let athlete = credentials.athleteID, athlete > 0 else {
+                    throw AuthorizationChanged.explicitAthleteRequired
+                }
+                let attributes = try FileManager.default.attributesOfItem(atPath: revocationHoldURL.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular,
+                      let size = attributes[.size] as? NSNumber, size.int64Value >= 0, size.int64Value <= 4096 else {
+                    throw AuthorizationChanged.invalidated
+                }
+                heldBytes = try Data(contentsOf: revocationHoldURL)
+            } else { heldBytes = nil }
+            authorizationEpoch = UUID()
+            authorizationRevoked = true
+            try requireConsistentCurrentArchive(try accountMarker())
+            if let athlete = credentials.athleteID { _ = try switchAccountLocked(to: athlete) }
+            try credentialStore.save(credentials)
+            guard credentialStore.load() == credentials else { throw AuthorizationChanged.invalidated }
+            if let heldBytes {
+                // Retire only the exact regular marker which this explicit
+                // known-account authorization began with. Never recursively
+                // delete a directory or silently retire a changed marker.
+                let attributes = try FileManager.default.attributesOfItem(atPath: revocationHoldURL.path)
+                guard try accountMarker() == credentials.athleteID,
+                      attributes[.type] as? FileAttributeType == .typeRegular,
+                      try Data(contentsOf: revocationHoldURL) == heldBytes else { throw AuthorizationChanged.invalidated }
+                try FileManager.default.removeItem(at: revocationHoldURL)
+                guard !hasRevocationHold else { throw AuthorizationChanged.invalidated }
+            }
+            authorizationRevoked = false
+        }
+    }
+
+    /// Even explicit OAuth cannot borrow uncertain account-scoped storage.
+    /// Local revocation remains possible; no external request is needed to hold.
+    func hasConsistentAuthorizationStorage() -> Bool {
+        locked {
+            do {
+                let current = try accountMarker()
+                try requireConsistentCurrentArchive(current)
+                let legacy = try unresolvedLegacyKeys(at: unassociatedArchive)
+                if current == nil {
+                    guard legacy.isEmpty, try scopedLedgerManifest(at: unassociatedArchive).isEmpty else { return false }
+                    _ = try unresolvedLegacyKeys(at: files.root)
+                }
+                return true
+            } catch { return false }
+        }
+    }
+
+    func authorizedCredentials() -> WatchStravaCredentials? {
+        locked {
+            guard !authorizationRevoked, !hasRevocationHold, hasConsistentAuthorizationStorage() else { return nil }
+            return credentialStore.load()
+        }
+    }
+
+    func requiresExplicitAuthorization() -> Bool { locked { hasRevocationHold } }
+
+    @discardableResult
+    func revokeLocalAuthorization() -> LocalRevocationResult {
+        locked {
+            authorizationEpoch = UUID()
+            authorizationRevoked = true
+            // Write a token-free durable hold before attempting Keychain clear:
+            // even a denied clear cannot revive a stale token on relaunch.
+            var durable = revocationMarkerState == .present
+            let existingType = (try? FileManager.default.attributesOfItem(atPath: revocationHoldURL.path))?[.type] as? FileAttributeType
+            if !durable || existingType == .typeRegular {
+                // Refresh an ordinary marker's revision on a new explicit
+                // revoke; preserve an unexpected directory or link unchanged.
+                let marker = RevocationHold(version: 1, revision: UUID())
+                do {
+                    try files.write(marker, to: revocationHoldURL)
+                    let readBack = try files.read(RevocationHold.self, at: revocationHoldURL)
+                    durable = readBack == marker || revocationMarkerState == .present
+                } catch {
+                    // An extant malformed marker is itself a fail-closed hold.
+                    durable = revocationMarkerState == .present
+                }
+            }
+            let cleared = credentialStore.clearAndVerify()
+            if cleared { return .verifiedCleared }
+            return durable ? .durableHold : .unverified
+        }
+    }
 
     struct AccountMarker: Codable, Equatable {
         var athleteID: Int?
     }
 
+    private struct AccountSwitchIntent: Codable, Equatable {
+        let fromAthleteID: Int?
+        let toAthleteID: Int
+        let previousActive: [String: String]
+        let targetArchived: [String: String]
+    }
+
+    private var switchIntentURL: URL { files.root.appendingPathComponent("strava_account_switch_pending.json") }
     private var accountURL: URL { files.root.appendingPathComponent("strava_account.json") }
     private var athletesDir: URL { files.root.appendingPathComponent("strava_athletes", isDirectory: true) }
+    private var unassociatedArchive: URL { athletesDir.appendingPathComponent("unassociated", isDirectory: true) }
     private var uploadedLedgerURL: URL { files.root.appendingPathComponent("strava_uploaded.json") }
     private var receiptsLedgerURL: URL { files.root.appendingPathComponent("strava_receipts.json") }
     private var acceptedURL: URL { files.root.appendingPathComponent("strava_accepted.json") }
@@ -493,6 +781,95 @@ final class WatchStravaUploadQueue {
     private var legacyQueueDir: URL { files.root.appendingPathComponent("strava_queue", isDirectory: true) }
     private var jobsDir: URL { files.root.appendingPathComponent("strava_jobs", isDirectory: true) }
     private var quarantineDir: URL { files.root.appendingPathComponent("strava_quarantine", isDirectory: true) }
+    private var unresolvedReceiptsDir: URL { files.root.appendingPathComponent("strava_unresolved_receipts", isDirectory: true) }
+
+    private struct UnresolvedExternalReceipt: Codable, Equatable {
+        let receipt: StravaUploadedReceipt
+        let legacyRunID: String?
+    }
+
+    private func unresolvedReceiptFolder(canonicalID: String) -> URL {
+        unresolvedReceiptsDir.appendingPathComponent(StravaDigest.sha256Hex(Data(canonicalID.utf8)), isDirectory: true)
+    }
+
+    /// Cross-device delivery carries its original athlete ID. Unknown or
+    /// mismatched identities are not evidence to remove a local queued job.
+    func receiveExternalReceipt(_ receipt: StravaUploadedReceipt, legacyRunID: String?) throws -> Bool {
+        try locked {
+            let unresolved = UnresolvedExternalReceipt(receipt: receipt, legacyRunID: legacyRunID)
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+            let digest = StravaDigest.sha256Hex(try encoder.encode(unresolved))
+            let destination = unresolvedReceiptFolder(canonicalID: receipt.canonicalID).appendingPathComponent(digest + ".json")
+            // Preserve the original receipt before attempting any ledger mutation.
+            try files.write(unresolved, to: destination)
+            let credentials = credentialStore.load()
+            let marker = try accountMarker()
+            try requireConsistentCurrentArchive(marker)
+            guard Self.receiptIdentityMatches(canonicalID: receipt.canonicalID, externalID: receipt.externalID, legacyRunID: legacyRunID),
+                  let owner = receipt.athleteID, let activity = receipt.activityID, activity > 0,
+                  !authorizationRevoked, !hasRevocationHold,
+                  credentials?.isConfigured == true, credentials?.athleteID == owner,
+                  marker == nil || marker == owner else { return false }
+            try applyVerifiedExternalReceipt(unresolved)
+            try FileManager.default.removeItem(at: destination)
+            return true
+        }
+    }
+
+    private static func receiptIdentityMatches(canonicalID: String, externalID: String?, legacyRunID: String?) -> Bool {
+        guard !canonicalID.isEmpty, externalID == nil || externalID == "strap:\(canonicalID)" else { return false }
+        if let legacyRunID {
+            guard let uuid = UUID(uuidString: legacyRunID),
+                  StravaCanonicalWorkout.canonicalRunID(for: uuid) == canonicalID else { return false }
+        }
+        return true
+    }
+
+    private func applyVerifiedExternalReceipt(_ pending: UnresolvedExternalReceipt) throws {
+        let receipt = pending.receipt
+        guard Self.receiptIdentityMatches(canonicalID: receipt.canonicalID, externalID: receipt.externalID, legacyRunID: pending.legacyRunID),
+              let owner = receipt.athleteID, let activity = receipt.activityID, activity > 0 else {
+            throw AuthorizationChanged.invalidated
+        }
+        try markExternallyUploaded(canonicalID: receipt.canonicalID, externalID: receipt.externalID,
+            activityID: activity, uploadID: receipt.uploadID, source: receipt.source, sport: receipt.sport,
+            startedAtUnix: receipt.startedAtUnix, endedAtUnix: receipt.endedAtUnix,
+            distanceMeters: receipt.distanceMeters, legacyRunID: pending.legacyRunID,
+            revision: receipt.revision, athleteID: owner)
+    }
+
+    private func reconcileRetainedExternalReceipts(scope: FlushScope) throws {
+        try withScope(scope) {
+            guard let athlete = scope.athleteID,
+                  credentialStore.load()?.athleteID == athlete,
+                  FileManager.default.fileExists(atPath: unresolvedReceiptsDir.path) else { return }
+            for folder in try FileManager.default.contentsOfDirectory(at: unresolvedReceiptsDir, includingPropertiesForKeys: nil) {
+                for url in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
+                    let pending = try files.read(UnresolvedExternalReceipt.self, at: url)
+                    guard pending.receipt.athleteID == athlete, (pending.receipt.activityID ?? 0) > 0 else { continue }
+                    // A verified same-account receipt can settle after reactivation.
+                    // Conflict remains unresolved; never remove another athlete's queued job.
+                    do { try applyVerifiedExternalReceipt(pending); try FileManager.default.removeItem(at: url) }
+                    catch { continue }
+                }
+            }
+        }
+    }
+
+    private func hasUnresolvedExternalReceipt(for job: QueuedJob, athleteID: Int?) throws -> Bool {
+        let folder = unresolvedReceiptFolder(canonicalID: job.canonicalID)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: folder.path) else { return false }
+        for url in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
+            let pending = try files.read(UnresolvedExternalReceipt.self, at: url)
+            guard pending.receipt.canonicalID == job.canonicalID else { throw AuthorizationChanged.invalidated }
+            // A known different athlete's receipt does not claim ownership of this
+            // account's job. Unknown identity, or same-account unresolved proof,
+            // must not trigger another automatic POST for the exact canonical ID.
+            if pending.receipt.athleteID == nil || athleteID == nil || pending.receipt.athleteID == athleteID { return true }
+        }
+        return false
+    }
 
     private var accountScopedFilenames: [String] {
         [
@@ -505,58 +882,160 @@ final class WatchStravaUploadQueue {
         ]
     }
 
+    private func scopedLedgerManifest(at directory: URL) throws -> [String: String] {
+        var result: [String: String] = [:]
+        for name in accountScopedFilenames {
+            let url = directory.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) {
+                result[name] = StravaDigest.sha256Hex(try Data(contentsOf: url))
+            }
+        }
+        return result
+    }
+
+    // Legacy unscoped ledger evidence may have been written by a manual token
+    // without an athlete ID. Never transfer that evidence to a later account.
+    // Retain the original bytes and block only the exact IDs they can name.
+    private func unresolvedLegacyKeys(at archive: URL) throws -> Set<String> {
+        var keys = Set<String>()
+        func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
+            let url = archive.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return try files.read(type, at: url)
+        }
+        if let ids = try read([String].self, name: "strava_uploaded.json") { keys.formUnion(ids) }
+        if let receipts = try read([String: StravaUploadedReceipt].self, name: "strava_receipts.json") {
+            keys.formUnion(receipts.keys)
+            keys.formUnion(receipts.values.map(\.canonicalID))
+        }
+        if let accepted = try read([String: Int].self, name: "strava_accepted.json") { keys.formUnion(accepted.keys) }
+        if let attempt = try read(InFlightAttempt.self, name: "strava_inflight.json") {
+            keys.insert(attempt.storageKey); keys.insert(attempt.canonicalID)
+        }
+        if let backoff = try read([String: JobBackoff].self, name: "strava_backoff.json") { keys.formUnion(backoff.keys) }
+        // A malformed scoped ledger is not an empty ledger.
+        _ = try read(StravaRateLimitSnapshot.self, name: "strava_rate_limit.json")
+        for key in Array(keys) {
+            if let id = UUID(uuidString: key) {
+                keys.insert(StravaCanonicalWorkout.canonicalRunID(for: id))
+            }
+        }
+        return keys
+    }
+
+    private func legacyEvidenceHolds(_ job: QueuedJob, keys: Set<String>) -> Bool {
+        if keys.contains(job.canonicalID) || keys.contains(job.storageKey) { return true }
+        if job.canonicalID.hasPrefix("run-"), let id = UUID(uuidString: String(job.canonicalID.dropFirst(4))) {
+            return keys.contains(id.uuidString)
+        }
+        return false
+    }
+
     /// Archives the previous athlete's ledgers and restores the target athlete's ledgers
     /// without ever discarding queued pending workouts.
     @discardableResult
     func switchAccount(to newAthleteID: Int?) throws -> Bool {
+        try locked {
+            guard !hasRevocationHold else { throw AuthorizationChanged.invalidated }
+            let changed = try switchAccountLocked(to: newAthleteID)
+            if changed { authorizationRevoked = false }
+            return changed
+        }
+    }
+
+    private func switchAccountLocked(to newAthleteID: Int?) throws -> Bool {
         let fm = FileManager.default
-        let current = try? files.read(AccountMarker.self, at: accountURL)
+        let current = try accountMarker()
+        try requireConsistentCurrentArchive(current)
         guard let target = newAthleteID else {
             return false
         }
-        if let existing = current?.athleteID, existing == target {
+        if let existing = current, existing == target {
             return false
         }
-        if let existing = current?.athleteID, existing != target {
-            let archiveDir = athletesDir.appendingPathComponent(String(existing), isDirectory: true)
+        // Before any account-scoped file moves, retire prior asynchronous work.
+        authorizationEpoch = UUID()
+        let archiveDir = current.map { athletesDir.appendingPathComponent(String($0), isDirectory: true) } ?? unassociatedArchive
+        let restoreDir = athletesDir.appendingPathComponent(String(target), isDirectory: true)
+        let previousActive = try scopedLedgerManifest(at: files.root)
+        let targetArchived = try scopedLedgerManifest(at: restoreDir)
+        if current == nil {
+            // A missing account marker with previous legacy archive evidence is
+            // ambiguous. Never overwrite that evidence or silently assign it.
+            guard try scopedLedgerManifest(at: unassociatedArchive).isEmpty else { throw AuthorizationChanged.invalidated }
+            _ = try unresolvedLegacyKeys(at: files.root)
+        }
+        if current != nil || !previousActive.isEmpty || !targetArchived.isEmpty {
+            let intent = AccountSwitchIntent(fromAthleteID: current, toAthleteID: target,
+                previousActive: previousActive, targetArchived: targetArchived)
+            // Persist and read back the transition BEFORE the first ledger move.
+            // If any subsequent move, proof, or write fails, the intent remains
+            // and all future upload/account transitions fail closed on relaunch.
+            try files.write(intent, to: switchIntentURL)
+            guard try files.read(AccountSwitchIntent.self, at: switchIntentURL) == intent else {
+                throw AuthorizationChanged.invalidated
+            }
             try fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
             for name in accountScopedFilenames {
                 let active = files.root.appendingPathComponent(name)
                 let archived = archiveDir.appendingPathComponent(name)
-                if fm.fileExists(atPath: archived.path) {
-                    try fm.removeItem(at: archived)
-                }
-                if fm.fileExists(atPath: active.path) {
+                guard !fm.fileExists(atPath: archived.path) else { throw AuthorizationChanged.invalidated }
+                if let expected = intent.previousActive[name] {
+                    guard fm.fileExists(atPath: active.path),
+                          StravaDigest.sha256Hex(try Data(contentsOf: active)) == expected else {
+                        throw AuthorizationChanged.invalidated
+                    }
                     try fm.moveItem(at: active, to: archived)
+                } else if fm.fileExists(atPath: active.path) {
+                    throw AuthorizationChanged.invalidated
                 }
             }
-            let restoreDir = athletesDir.appendingPathComponent(String(target), isDirectory: true)
-            if fm.fileExists(atPath: restoreDir.path) {
-                for name in accountScopedFilenames {
-                    let archived = restoreDir.appendingPathComponent(name)
-                    let active = files.root.appendingPathComponent(name)
-                    if fm.fileExists(atPath: archived.path) {
-                        if fm.fileExists(atPath: active.path) {
-                            try fm.removeItem(at: active)
-                        }
-                        try fm.moveItem(at: archived, to: active)
+            for name in accountScopedFilenames {
+                let archived = restoreDir.appendingPathComponent(name)
+                let active = files.root.appendingPathComponent(name)
+                guard !fm.fileExists(atPath: active.path) else { throw AuthorizationChanged.invalidated }
+                if let expected = intent.targetArchived[name] {
+                    guard fm.fileExists(atPath: archived.path),
+                          StravaDigest.sha256Hex(try Data(contentsOf: archived)) == expected else {
+                        throw AuthorizationChanged.invalidated
                     }
+                    try fm.moveItem(at: archived, to: active)
+                } else if fm.fileExists(atPath: archived.path) {
+                    throw AuthorizationChanged.invalidated
                 }
+            }
+            guard try scopedLedgerManifest(at: archiveDir) == intent.previousActive,
+                  try scopedLedgerManifest(at: files.root) == intent.targetArchived,
+                  try scopedLedgerManifest(at: restoreDir).isEmpty else {
+                throw AuthorizationChanged.invalidated
             }
             try files.write(AccountMarker(athleteID: target), to: accountURL)
-            return true
+            guard try accountMarker() == target,
+                  try files.read(AccountSwitchIntent.self, at: switchIntentURL) == intent else {
+                throw AuthorizationChanged.invalidated
+            }
+            // The marker and both account manifests have been verified. Only
+            // a complete transition may retire this durable hold.
+            try fm.removeItem(at: switchIntentURL)
+            return current != nil
         }
+        // Empty first-time bootstrap needs no ledger movement.
         try files.write(AccountMarker(athleteID: target), to: accountURL)
+        guard try accountMarker() == target else { throw AuthorizationChanged.invalidated }
         return false
     }
 
-    /// Clears transient in-flight state on disconnect/revocation while preserving
-    /// queued workouts, accepted upload IDs, and already-uploaded dedup receipts.
+    /// Invalidate authorization on disconnect. An in-flight POST is unresolved
+    /// until positively reconciled; deleting its marker could duplicate an upload.
     func clearTransientAuthState() {
-        try? FileManager.default.removeItem(at: inFlightURL)
+        locked {
+            authorizationEpoch = UUID()
+            authorizationRevoked = true
+        }
     }
 
     func hasUnreconciledUploads() -> Bool {
+        if FileManager.default.fileExists(atPath: switchIntentURL.path) { return true }
         if FileManager.default.fileExists(atPath: inFlightURL.path) { return true }
         if let accepted = try? readAccepted(), !accepted.isEmpty { return true }
         return false
@@ -643,11 +1122,16 @@ final class WatchStravaUploadQueue {
     // MARK: - Enqueue & Inspection
 
     func enqueue(_ run: WatchRun) throws {
+        authorizationLock.lock(); defer { authorizationLock.unlock() }
         guard run.phase == .finished else { return }
         let storageKey = run.id.uuidString
         let canonicalID = StravaCanonicalWorkout.canonicalRunID(for: run.id)
-        let existingIDs = (try? readUploadedIDs()) ?? []
-        let receipts = (try? uploadedReceipts()) ?? [:]
+        let existingIDs = try readUploadedIDs()
+        let receipts = try uploadedReceipts()
+        let marker = try accountMarker()
+        let stored = credentialStore.load()
+        let configuredOwner = !authorizationRevoked && !hasRevocationHold && stored?.isConfigured == true ? stored?.athleteID : nil
+        guard marker == nil || configuredOwner == nil || marker == configuredOwner else { throw AuthorizationChanged.invalidated }
         let endUnix = (run.endedAt ?? run.startedAt).timeIntervalSince1970
         guard !isAlreadyUploaded(
             storageKey: storageKey,
@@ -662,15 +1146,17 @@ final class WatchStravaUploadQueue {
         try FileManager.default.createDirectory(at: legacyQueueDir, withIntermediateDirectories: true)
         let url = legacyQueueDir.appendingPathComponent(storageKey + ".json")
         guard !FileManager.default.fileExists(atPath: url.path) else { return }
-        try files.write(run, to: url)
+        try files.write(LegacyQueuedRun(run: run, ownerAthleteID: configuredOwner), to: url)
     }
 
     func enqueue(
         _ workout: StravaCanonicalWorkout,
         format: StravaUploadFormat = .fit,
         revision: Int = 1,
-        ownerAthleteID: Int? = nil
+        ownerAthleteID: Int? = nil,
+        automaticallyQueued: Bool? = nil
     ) throws -> Bool {
+        authorizationLock.lock(); defer { authorizationLock.unlock() }
         try workout.validateForUpload()
         let existingIDs = try readUploadedIDs()
         let receipts = try uploadedReceipts()
@@ -690,7 +1176,14 @@ final class WatchStravaUploadQueue {
         if FileManager.default.fileExists(atPath: url.path) {
             return false
         }
-        let resolvedOwner = ownerAthleteID ?? (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
+        let resolvedOwner: Int?
+        if automaticallyQueued == true {
+            // An explicit account snapshot from the admission caller is the
+            // only known owner of a new automatic job.
+            resolvedOwner = ownerAthleteID
+        } else {
+            resolvedOwner = try ownerAthleteID ?? accountMarker()
+        }
         let job = QueuedJob(
             storageKey: workout.canonicalID,
             canonicalID: workout.canonicalID,
@@ -699,7 +1192,8 @@ final class WatchStravaUploadQueue {
             format: format,
             createdAtUnix: nowProvider().timeIntervalSince1970,
             revision: revision,
-            ownerAthleteID: resolvedOwner
+            ownerAthleteID: resolvedOwner,
+            automaticallyQueued: automaticallyQueued
         )
         try files.write(job, to: url)
         return true
@@ -709,12 +1203,25 @@ final class WatchStravaUploadQueue {
     /// Strava athlete to `athleteID`. Without explicit call, another account's
     /// queued workout is never uploaded on account switch.
     func authorizeQueuedJob(canonicalID: String, forAthleteID athleteID: Int) throws -> Bool {
+        authorizationLock.lock(); defer { authorizationLock.unlock() }
+        let current = try accountMarker()
+        try requireConsistentCurrentArchive(current)
+        guard current == athleteID, !authorizationRevoked, !hasRevocationHold,
+              let credentials = credentialStore.load(), credentials.isConfigured, credentials.athleteID == athleteID else {
+            throw AuthorizationChanged.invalidated
+        }
         let sanitized = canonicalID.replacingOccurrences(of: "/", with: "_")
         let url = jobsDir.appendingPathComponent(sanitized + ".json")
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         var job = try files.read(QueuedJob.self, at: url)
-        job.ownerAthleteID = athleteID
-        try files.write(job, to: url)
+        guard job.canonicalID == canonicalID else { throw AuthorizationChanged.invalidated }
+        if job.ownerAthleteID != athleteID {
+            // Explicit reassociation also retires any captured job snapshot
+            // before an awaiting flush can send or retire its old outbox.
+            authorizationEpoch = UUID()
+            job.ownerAthleteID = athleteID
+            try files.write(job, to: url)
+        }
         return true
     }
 
@@ -732,8 +1239,15 @@ final class WatchStravaUploadQueue {
         revision: Int? = nil,
         athleteID: Int? = nil
     ) throws {
+        authorizationLock.lock(); defer { authorizationLock.unlock() }
+        guard !authorizationRevoked, !hasRevocationHold,
+              Self.receiptIdentityMatches(canonicalID: canonicalID, externalID: externalID, legacyRunID: legacyRunID),
+              let activityID, activityID > 0 else { throw AuthorizationChanged.invalidated }
+        try requireConsistentCurrentArchive(try accountMarker())
         if let athleteID {
-            _ = try switchAccount(to: athleteID)
+            let current = try accountMarker()
+            guard current == nil || current == athleteID else { throw AuthorizationChanged.invalidated }
+            if current == nil { _ = try switchAccountLocked(to: athleteID) }
         }
         let activeAthleteID = athleteID ?? (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
 
@@ -745,28 +1259,32 @@ final class WatchStravaUploadQueue {
                 guard let job = try? files.read(QueuedJob.self, at: url) else { continue }
                 if job.canonicalID == canonicalID || job.storageKey == canonicalID ||
                     (legacyRunID != nil && job.storageKey == legacyRunID) {
+                    if let owner = job.ownerAthleteID, owner != activeAthleteID {
+                        throw AuthorizationChanged.invalidated
+                    }
                     matchingStorageKeys.append(job.storageKey)
                 }
             }
         }
         if let urls = try? FileManager.default.contentsOfDirectory(at: legacyQueueDir, includingPropertiesForKeys: nil) {
             for url in urls where url.pathExtension == "json" {
-                guard let run = try? files.read(WatchRun.self, at: url) else { continue }
+                guard let queued = try? files.read(LegacyQueuedRun.self, at: url) else { continue }
+                let run = queued.run
                 let runCanonical = StravaCanonicalWorkout.canonicalRunID(for: run.id)
                 if runCanonical == canonicalID || run.id.uuidString == canonicalID ||
                     (legacyRunID != nil && run.id.uuidString == legacyRunID) {
+                    if let owner = queued.ownerAthleteID, owner != activeAthleteID { throw AuthorizationChanged.invalidated }
                     matchingStorageKeys.append(run.id.uuidString)
                 }
             }
         }
 
         var ids = try readUploadedIDs()
+        var receipts = try uploadedReceipts()
+        if let previous = receipts[canonicalID], let old = previous.activityID, old > 0, old != activityID { throw AuthorizationChanged.invalidated }
         ids.insert(canonicalID)
         if let legacyRunID { ids.insert(legacyRunID) }
-        try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
-
-        var receipts = try uploadedReceipts()
-        receipts[canonicalID] = StravaUploadedReceipt(
+        let incomingReceipt = StravaUploadedReceipt(
             canonicalID: canonicalID,
             externalID: externalID ?? "strap:\(canonicalID)",
             activityID: activityID,
@@ -780,19 +1298,29 @@ final class WatchStravaUploadQueue {
             revision: revision,
             athleteID: activeAthleteID
         )
+        receipts[canonicalID] = incomingReceipt
         try files.write(receipts, to: receiptsLedgerURL)
+        try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
 
         // Verify durable persisted receipt is readable on disk BEFORE removing any outbox file.
         let persistedIDs = try readUploadedIDs()
         let persistedReceipts = try uploadedReceipts()
         guard persistedIDs.contains(canonicalID),
               let savedReceipt = persistedReceipts[canonicalID],
-              savedReceipt.canonicalID == canonicalID,
-              savedReceipt.revision == revision,
-              savedReceipt.athleteID == activeAthleteID else {
+              savedReceipt == incomingReceipt else {
             throw CocoaError(.fileWriteUnknown)
         }
 
+        if let owner = athleteID, owner == activeAthleteID {
+            var accepted = try readAccepted()
+            let exactKeys = Set(matchingStorageKeys + [canonicalID] + (legacyRunID.map { [$0] } ?? []))
+            let previousCount = accepted.count
+            for key in exactKeys { accepted.removeValue(forKey: key) }
+            if accepted.count != previousCount { try files.write(accepted, to: acceptedURL) }
+            if let pending = try readInFlight(), exactKeys.contains(pending.canonicalID) || exactKeys.contains(pending.storageKey) {
+                try FileManager.default.removeItem(at: inFlightURL)
+            }
+        }
         for key in Set(matchingStorageKeys) {
             removeQueuedFile(for: key)
         }
@@ -838,7 +1366,7 @@ final class WatchStravaUploadQueue {
         if let urls = try? FileManager.default.contentsOfDirectory(at: jobsDir, includingPropertiesForKeys: nil) {
             for url in urls where url.pathExtension == "json" {
                 if let job = try? files.read(QueuedJob.self, at: url) {
-                    if let owner = job.ownerAthleteID, let current = currentAthleteID, owner != current {
+                    if let owner = job.ownerAthleteID, owner != currentAthleteID {
                         continue
                     }
                     guard !isAlreadyUploaded(
@@ -856,7 +1384,9 @@ final class WatchStravaUploadQueue {
 
         if let urls = try? FileManager.default.contentsOfDirectory(at: legacyQueueDir, includingPropertiesForKeys: nil) {
             for url in urls where url.pathExtension == "json" {
-                guard let run = try? files.read(WatchRun.self, at: url) else { continue }
+                guard let queued = try? files.read(LegacyQueuedRun.self, at: url) else { continue }
+                if let owner = queued.ownerAthleteID, owner != currentAthleteID { continue }
+                let run = queued.run
                 let canonical = StravaCanonicalWorkout.canonicalRunID(for: run.id)
                 let workout = WatchStravaGPXEncoder.canonicalWorkout(from: run)
                 guard !isAlreadyUploaded(
@@ -875,7 +1405,9 @@ final class WatchStravaUploadQueue {
                         workout: workout,
                         legacyWatchRun: run,
                         format: hasHR ? .fit : .gpx,
-                        createdAtUnix: run.endedAt?.timeIntervalSince1970 ?? run.startedAt.timeIntervalSince1970
+                        createdAtUnix: run.endedAt?.timeIntervalSince1970 ?? run.startedAt.timeIntervalSince1970,
+                        ownerAthleteID: queued.ownerAthleteID,
+                        automaticallyQueued: true
                     )
                 }
             }
@@ -898,7 +1430,7 @@ final class WatchStravaUploadQueue {
                         count += 1
                     }
                 } else {
-                    if (try? files.read(WatchRun.self, at: url)) == nil {
+                    if (try? files.read(LegacyQueuedRun.self, at: url)) == nil {
                         quarantineFile(url)
                         count += 1
                     }
@@ -923,18 +1455,33 @@ final class WatchStravaUploadQueue {
         try? FileManager.default.removeItem(at: legacyQueueDir.appendingPathComponent(storageKey + ".json"))
     }
 
+    private func clearDefinitivelyRejectedPost(job: QueuedJob, scope: FlushScope) throws {
+        try withScope(scope) {
+            guard let current = try readInFlight(), current.canonicalID == job.canonicalID,
+                  current.storageKey == job.storageKey, current.uploadID == nil else { return }
+            try FileManager.default.removeItem(at: inFlightURL)
+        }
+    }
+
+    private func recordUploadedScoped(_ scope: FlushScope, job: QueuedJob, uploadID: Int?, activityID: Int?) throws {
+        guard let activityID, activityID > 0 else {
+            throw StravaTransportError.transient("Upload did not return a confirmed activity identity", nil)
+        }
+        try withScope(scope) { try recordUploaded(job: job, uploadID: uploadID, activityID: activityID) }
+    }
+
     private func recordUploaded(
         job: QueuedJob,
         uploadID: Int?,
         activityID: Int?
     ) throws {
         var ids = try readUploadedIDs()
+        var receipts = try uploadedReceipts()
+        let activeAthleteID = try accountMarker()
+        if let previous = receipts[job.canonicalID], let old = previous.activityID, let next = activityID,
+           old > 0, next > 0, old != next { throw AuthorizationChanged.invalidated }
         ids.insert(job.storageKey)
         ids.insert(job.canonicalID)
-        try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
-
-        let activeAthleteID = (try? files.read(AccountMarker.self, at: accountURL))?.athleteID
-        var receipts = try uploadedReceipts()
         let receipt = StravaUploadedReceipt(
             canonicalID: job.canonicalID,
             externalID: job.workout.externalID,
@@ -951,11 +1498,12 @@ final class WatchStravaUploadQueue {
         )
         receipts[job.canonicalID] = receipt
         try files.write(receipts, to: receiptsLedgerURL)
+        try files.write(Array(ids).sorted(), to: uploadedLedgerURL)
 
         let verifiedIDs = try readUploadedIDs()
         let verifiedReceipts = try uploadedReceipts()
         guard verifiedIDs.contains(job.canonicalID),
-              verifiedReceipts[job.canonicalID]?.revision == job.revision else {
+              verifiedReceipts[job.canonicalID] == receipt else {
             throw CocoaError(.fileWriteUnknown)
         }
 
@@ -982,47 +1530,85 @@ final class WatchStravaUploadQueue {
 
     // MARK: - Flush & Reconciliation
 
+    private func permits(_ job: QueuedJob, credentials: WatchStravaCredentials) -> Bool {
+        guard job.automaticallyQueued == true else { return true }
+        // Automatic Watch/phone admissions cannot infer a missing athlete from
+        // a later token or account switch. Retain the job for explicit review.
+        guard let owner = job.ownerAthleteID, owner == credentials.athleteID else { return false }
+        switch job.workout.source {
+        case .mgBandSession: return credentials.autoUploadBandWorkouts
+        case .watchRun: return credentials.autoUploadWatchRuns
+        case .phoneWorkout, .phoneGPSRun: return credentials.autoUploadPhoneWorkouts
+        }
+    }
+
     func flush(credentials: WatchStravaCredentials?) async -> WatchStravaUploadState {
-        guard !isFlushing else { return .uploading }
-        isFlushing = true
-        defer { isFlushing = false }
+        let reservation = locked { () -> Bool in
+            guard !isFlushing else { return false }
+            isFlushing = true
+            return true
+        }
+        guard reservation else { return .uploading }
+        defer { locked { isFlushing = false; activeFlushScope = nil; expectedStoredCredentials = nil } }
+        // A durable local revocation is not an ordinary offline queue.
+        // Even a failed Keychain clear or malformed marker must deny network.
+        if locked({ hasRevocationHold }) { return .failed(Self.revocationHoldMessage) }
+        // No authorization means no external work and no destructive quarantine.
+        guard let supplied = credentials, supplied.isConfigured else {
+            return locked { let count = pendingJobs().count; return count > 0 ? .queued(pendingCount: count) : .notConfigured }
+        }
+        let scope: FlushScope
+        do {
+            scope = try locked {
+                // Test/legacy callers may supply an unsaved credential explicitly,
+                // but must never replace a different stored account's credentials.
+                let stored = credentialStore.load()
+                if let stored, stored != supplied { throw AuthorizationChanged.invalidated }
+                guard !authorizationRevoked, !hasRevocationHold else { throw AuthorizationChanged.invalidated }
+                if let athlete = supplied.athleteID { _ = try switchAccountLocked(to: athlete) }
+                let marker = try accountMarker()
+                try requireConsistentCurrentArchive(marker)
+                // A known persisted account cannot be borrowed by unknown legacy credentials.
+                guard supplied.athleteID == marker else { throw AuthorizationChanged.invalidated }
+                let created = FlushScope(epoch: authorizationEpoch, id: UUID(), athleteID: marker)
+                activeFlushScope = created
+                expectedStoredCredentials = stored
+                return created
+            }
+        } catch {
+            return .failed(Self.authorizationChangedMessage)
+        }
 
         // Fail closed immediately on unreadable ledgers without mutating them.
-        var uploadedIDSet: Set<String>
-        var receipts: [String: StravaUploadedReceipt]
         var acceptedMap: [String: Int]
         var inFlight: InFlightAttempt?
         var backoffs: [String: JobBackoff]
         var rateLimit: StravaRateLimitSnapshot
+        let pending: [QueuedJob]
+        let legacyKeys: Set<String>
         do {
-            uploadedIDSet = try readUploadedIDs()
-            receipts = try uploadedReceipts()
-            acceptedMap = try readAccepted()
-            inFlight = try readInFlight()
-            backoffs = try readBackoffs()
-            rateLimit = try currentRateLimitState()
+            legacyKeys = try withScope(scope) { try unresolvedLegacyKeys(at: unassociatedArchive) }
+            try reconcileRetainedExternalReceipts(scope: scope)
+            (acceptedMap, inFlight, backoffs, rateLimit, pending) = try withScope(scope) {
+                _ = try readUploadedIDs()
+                _ = try uploadedReceipts()
+                let accepted = try readAccepted()
+                let inFlight = try readInFlight()
+                let backoffs = try readBackoffs()
+                let rateLimit = try currentRateLimitState()
+                _ = quarantineCorruptJobFilesIfAny()
+                return (accepted, inFlight, backoffs, rateLimit, pendingJobs(activeAthleteID: scope.athleteID))
+            }
+        } catch is AuthorizationChanged {
+            return .failed(Self.authorizationChangedMessage)
         } catch {
             return .failed("Upload ledger is unreadable — raw data preserved")
         }
-
-        if let athleteID = credentials?.athleteID {
-            do {
-                if try switchAccount(to: athleteID) {
-                    uploadedIDSet = try readUploadedIDs()
-                    receipts = try uploadedReceipts()
-                    acceptedMap = try readAccepted()
-                    inFlight = try readInFlight()
-                    backoffs = try readBackoffs()
-                    rateLimit = try currentRateLimitState()
-                }
-            } catch {
-                return .failed("Could not isolate account ledger: \(error.localizedDescription)")
-            }
+        // Integrity precedes readiness/automatic permission. A retained
+        // nonpositive accepted ID is invalid evidence, not a healthy queue.
+        if acceptedMap.values.contains(where: { $0 <= 0 }) {
+            return .failed("Invalid accepted Strava upload identity; local workout retained.")
         }
-
-        _ = quarantineCorruptJobFilesIfAny()
-
-        let pending = pendingJobs()
         if pending.isEmpty && acceptedMap.isEmpty && inFlight == nil {
             guard let credentials, credentials.isConfigured else { return .notConfigured }
             return .idle
@@ -1032,6 +1618,14 @@ final class WatchStravaUploadQueue {
             return pending.isEmpty ? .notConfigured : .queued(pendingCount: pending.count)
         }
         guard !pending.isEmpty || !acceptedMap.isEmpty || inFlight != nil else { return .idle }
+        if !pending.isEmpty && !pending.contains(where: { permits($0, credentials: activeCreds) }) {
+            return .queued(pendingCount: pending.count)
+        }
+        if !pending.isEmpty && !pending.contains(where: {
+            permits($0, credentials: activeCreds) && !legacyEvidenceHolds($0, keys: legacyKeys)
+        }) {
+            return .failed("Legacy upload identity is not verified. Exact local workout retained.")
+        }
 
         let now = nowProvider()
         if rateLimit.blockedUntilUnix > now.timeIntervalSince1970 {
@@ -1041,12 +1635,14 @@ final class WatchStravaUploadQueue {
 
         if activeCreds.needsRefresh(now: now) {
             do {
-                activeCreds = try await refreshToken(activeCreds)
-                try? credentialStore.save(activeCreds)
-                onCredentialsUpdated?(activeCreds)
+                activeCreds = try await refreshToken(activeCreds, scope: scope)
+                try persistRefreshedCredentials(activeCreds, scope: scope)
+            } catch is AuthorizationChanged {
+                return .failed(Self.authorizationChangedMessage)
             } catch let oauthErr as StravaOAuthError {
                 if case .revokedOrExpiredToken = oauthErr {
-                    invalidateExpiredTokens(&activeCreds)
+                    do { try invalidateExpiredTokens(&activeCreds, scope: scope) }
+                    catch { return .failed(Self.authorizationChangedMessage) }
                 }
                 return .failed(oauthErr.localizedDescription)
             } catch {
@@ -1056,8 +1652,28 @@ final class WatchStravaUploadQueue {
 
         var uploadedCount = 0
         var firstFailureMessage: String?
+        // Reconcile the exact unresolved job before any other can replace its marker.
+        let orderedPending = pending.sorted { lhs, rhs in
+            let l = inFlight.map { $0.storageKey == lhs.storageKey || $0.canonicalID == lhs.canonicalID } ?? false
+            let r = inFlight.map { $0.storageKey == rhs.storageKey || $0.canonicalID == rhs.canonicalID } ?? false
+            if l != r { return l }
+            return lhs.workout.startedAtUnix < rhs.workout.startedAtUnix
+        }
 
-        for job in pending {
+        for job in orderedPending {
+            do { try requireScope(scope) } catch { return .failed(Self.authorizationChangedMessage) }
+            guard permits(job, credentials: activeCreds) else { continue }
+            if legacyEvidenceHolds(job, keys: legacyKeys) {
+                if firstFailureMessage == nil { firstFailureMessage = "Legacy upload identity is not verified. Exact local workout retained." }
+                continue
+            }
+            do {
+                if try withScope(scope, { try hasUnresolvedExternalReceipt(for: job, athleteID: scope.athleteID) }) {
+                    if firstFailureMessage == nil { firstFailureMessage = "External upload identity is not verified. Exact local workout retained." }
+                    continue
+                }
+            } catch is AuthorizationChanged { return .failed(Self.authorizationChangedMessage) }
+            catch { return .failed("Unresolved upload receipt could not be read; local workout retained") }
             if let backoff = backoffs[job.storageKey] ?? backoffs[job.canonicalID] {
                 if backoff.permanentlyFailed {
                     if firstFailureMessage == nil { firstFailureMessage = backoff.lastError }
@@ -1069,8 +1685,13 @@ final class WatchStravaUploadQueue {
             }
 
             // Re-check canonical & overlap dedup plus HealthKit external dedup before uploading.
-            let latestIDs = (try? readUploadedIDs()) ?? uploadedIDSet
-            let latestReceipts = (try? uploadedReceipts()) ?? receipts
+            let latestIDs: Set<String>, latestReceipts: [String: StravaUploadedReceipt]
+            do {
+                (latestIDs, latestReceipts) = try withScope(scope) {
+                    (try readUploadedIDs(), try uploadedReceipts())
+                }
+            } catch is AuthorizationChanged { return .failed(Self.authorizationChangedMessage) }
+            catch { return .failed("Upload ledger is unreadable — raw data preserved") }
             if isAlreadyUploaded(
                 storageKey: job.storageKey,
                 canonicalID: job.canonicalID,
@@ -1079,16 +1700,8 @@ final class WatchStravaUploadQueue {
                 ids: latestIDs,
                 receipts: latestReceipts
             ) {
-                try? markExternallyUploaded(
-                    canonicalID: job.canonicalID,
-                    externalID: job.workout.externalID,
-                    source: job.workout.source,
-                    sport: job.workout.sport,
-                    startedAtUnix: job.workout.startedAtUnix,
-                    endedAtUnix: job.workout.endedAtUnix,
-                    distanceMeters: job.workout.distanceMeters,
-                    legacyRunID: job.storageKey
-                )
+                // The already-read durable receipts are the evidence. Do not replace
+                // a confirmed receipt with a fabricated nil activity ID on a racing recheck.
                 continue
             }
 
@@ -1098,6 +1711,7 @@ final class WatchStravaUploadQueue {
                     hasHealthOverlap = true
                 } else if let check = healthOverlapCheck {
                     hasHealthOverlap = await check(job.workout)
+                    do { try requireScope(scope) } catch { return .failed(Self.authorizationChangedMessage) }
                 } else {
                     hasHealthOverlap = false
                 }
@@ -1113,43 +1727,53 @@ final class WatchStravaUploadQueue {
                     guard existingID > 0 else {
                         return .failed("Invalid accepted upload ID \(existingID)")
                     }
-                    let outcome = try await confirmUploadWithRefresh(id: existingID, creds: &activeCreds, rateLimit: &rateLimit)
+                    let outcome = try await confirmUploadWithRefresh(id: existingID, externalID: job.workout.externalID, creds: &activeCreds, rateLimit: &rateLimit, scope: scope)
                     switch outcome {
                     case .ready(let activityID):
-                        try recordUploaded(job: job, uploadID: existingID, activityID: activityID)
+                        try recordUploadedScoped(scope, job: job, uploadID: existingID, activityID: activityID)
                         acceptedMap.removeValue(forKey: job.storageKey)
                         acceptedMap.removeValue(forKey: job.canonicalID)
+                        if inFlight?.canonicalID == job.canonicalID { inFlight = nil }
                         uploadedCount += 1
                     case .duplicate(let activityID):
-                        try recordUploaded(job: job, uploadID: existingID, activityID: activityID)
+                        try recordUploadedScoped(scope, job: job, uploadID: existingID, activityID: activityID)
                         acceptedMap.removeValue(forKey: job.storageKey)
+                        if inFlight?.canonicalID == job.canonicalID { inFlight = nil }
                         acceptedMap.removeValue(forKey: job.canonicalID)
                     case .stillProcessing:
                         try scheduleRetryBackoff(
                             for: job,
                             backoffs: &backoffs,
                             reason: "Upload \(existingID) is still processing on Strava",
-                            retryAfter: nil
+                            retryAfter: nil, scope: scope
                         )
                     }
                     continue
                 }
 
-                // Response-loss recovery: if app terminated after sending POST before writing accepted ledger,
-                // check Strava athlete activities by external_id / time window before uploading again.
+                // Response-loss recovery: require exact external_id or accepted upload ID;
+                // a time-overlap-only result cannot certify a prior POST.
                 if let previousInFlight = inFlight,
                    previousInFlight.canonicalID == job.canonicalID || previousInFlight.storageKey == job.storageKey {
                     if case .matched(let matchedActivityID) = try await reconcileResponseLoss(
                         for: previousInFlight,
                         creds: &activeCreds,
-                        rateLimit: &rateLimit
+                        rateLimit: &rateLimit,
+                        scope: scope
                     ) {
-                        try recordUploaded(job: job, uploadID: previousInFlight.uploadID, activityID: matchedActivityID)
+                        try recordUploadedScoped(scope, job: job, uploadID: previousInFlight.uploadID, activityID: matchedActivityID)
                         uploadedCount += 1
+                        inFlight = nil
                         continue
                     }
+                    // Empty/unreadable/not-yet-indexed response is not proof an old POST failed.
+                    // Preserve the single unresolved marker, and never overwrite it with another POST.
+                    return .failed("Previous Strava upload remains unconfirmed. Local workout retained; retry blocked until reconciliation.")
                 }
 
+                guard inFlight == nil else {
+                    return .failed("Previous Strava upload remains unconfirmed. Local workout retained; retry blocked until reconciliation.")
+                }
                 // Build & strictly validate upload payload without inventing data.
                 let payload = try buildUploadPayload(for: job)
                 let attempt = InFlightAttempt(
@@ -1162,49 +1786,69 @@ final class WatchStravaUploadQueue {
                     attemptStartedUnix: nowProvider().timeIntervalSince1970,
                     uploadID: nil
                 )
-                try files.write(attempt, to: inFlightURL)
+                let armed = try withScope(scope) { () -> Bool in
+                    if try hasUnresolvedExternalReceipt(for: job, athleteID: scope.athleteID) { return false }
+                    if try legacyEvidenceHolds(job, keys: unresolvedLegacyKeys(at: unassociatedArchive)) { return false }
+                    if isAlreadyUploaded(storageKey: job.storageKey, canonicalID: job.canonicalID,
+                        startUnix: job.workout.startedAtUnix, endUnix: job.workout.endedAtUnix,
+                        ids: try readUploadedIDs(), receipts: try uploadedReceipts()) { return false }
+                    guard try readInFlight() == nil else { throw AuthorizationChanged.invalidated }
+                    try files.write(attempt, to: inFlightURL)
+                    return true
+                }
+                guard armed else { continue }
+                inFlight = attempt
 
                 let uploadResponse = try await uploadPayloadWithRefresh(
                     payload: payload,
                     job: job,
                     creds: &activeCreds,
-                    rateLimit: &rateLimit
+                    rateLimit: &rateLimit,
+                    scope: scope
                 )
                 switch uploadResponse {
                 case .accepted(let uploadID):
                     guard uploadID > 0 else {
                         return .failed("Invalid accepted upload ID \(uploadID)")
                     }
-                    try markAccepted(storageKey: job.storageKey, uploadID: uploadID)
-                    acceptedMap[job.storageKey] = uploadID
                     var updatedAttempt = attempt
                     updatedAttempt.uploadID = uploadID
-                    try? files.write(updatedAttempt, to: inFlightURL)
+                    try withScope(scope) {
+                        try markAccepted(storageKey: job.storageKey, uploadID: uploadID)
+                        try files.write(updatedAttempt, to: inFlightURL)
+                    }
+                    acceptedMap[job.storageKey] = uploadID
+                    inFlight = updatedAttempt
 
-                    let outcome = try await confirmUploadWithRefresh(id: uploadID, creds: &activeCreds, rateLimit: &rateLimit)
+                    let outcome = try await confirmUploadWithRefresh(id: uploadID, externalID: job.workout.externalID, creds: &activeCreds, rateLimit: &rateLimit, scope: scope)
                     switch outcome {
                     case .ready(let activityID):
-                        try recordUploaded(job: job, uploadID: uploadID, activityID: activityID)
+                        try recordUploadedScoped(scope, job: job, uploadID: uploadID, activityID: activityID)
                         acceptedMap.removeValue(forKey: job.storageKey)
+                        if inFlight?.canonicalID == job.canonicalID { inFlight = nil }
                         uploadedCount += 1
                     case .duplicate(let activityID):
-                        try recordUploaded(job: job, uploadID: uploadID, activityID: activityID)
+                        try recordUploadedScoped(scope, job: job, uploadID: uploadID, activityID: activityID)
                         acceptedMap.removeValue(forKey: job.storageKey)
+                        if inFlight?.canonicalID == job.canonicalID { inFlight = nil }
                     case .stillProcessing:
                         try scheduleRetryBackoff(
                             for: job,
                             backoffs: &backoffs,
                             reason: "Upload \(uploadID) accepted; confirmation pending",
-                            retryAfter: nil
+                            retryAfter: nil, scope: scope
                         )
                     }
                 case .alreadyExists(let activityID):
-                    try recordUploaded(job: job, uploadID: nil, activityID: activityID)
+                    try recordUploadedScoped(scope, job: job, uploadID: nil, activityID: activityID)
+                    inFlight = nil
                     uploadedCount += 1
                 }
+            } catch is AuthorizationChanged {
+                return .failed(Self.authorizationChangedMessage)
             } catch let validationError as StravaUploadValidationError {
                 do {
-                    try markPermanentlyFailed(for: job, backoffs: &backoffs, reason: validationError.localizedDescription)
+                    try markPermanentlyFailed(for: job, backoffs: &backoffs, reason: validationError.localizedDescription, scope: scope)
                 } catch {
                     return .failed("Could not persist failed upload state: \(error.localizedDescription)")
                 }
@@ -1212,13 +1856,13 @@ final class WatchStravaUploadQueue {
                 continue
             } catch let oauthErr as StravaOAuthError {
                 if case .revokedOrExpiredToken = oauthErr {
-                    invalidateExpiredTokens(&activeCreds)
+                    do { try invalidateExpiredTokens(&activeCreds, scope: scope) } catch { return .failed(Self.authorizationChangedMessage) }
                 }
                 return .failed(oauthErr.localizedDescription)
             } catch let transportError as StravaTransportError {
                 switch transportError {
                 case .unauthorized:
-                    invalidateExpiredTokens(&activeCreds)
+                    do { try invalidateExpiredTokens(&activeCreds, scope: scope) } catch { return .failed(Self.authorizationChangedMessage) }
                     return .failed(StravaOAuthError.revokedOrExpiredToken.localizedDescription)
                 case .rateLimited(let retryAfter):
                     do {
@@ -1226,7 +1870,7 @@ final class WatchStravaUploadQueue {
                             for: job,
                             backoffs: &backoffs,
                             reason: "Strava rate limit reached",
-                            retryAfter: retryAfter
+                            retryAfter: retryAfter, scope: scope
                         )
                     } catch {
                         return .failed("Could not persist rate-limit backoff: \(error.localizedDescription)")
@@ -1234,7 +1878,8 @@ final class WatchStravaUploadQueue {
                     return .failed("Strava rate limit reached (HTTP 429)")
                 case .permanentUploadRejection(let message):
                     do {
-                        try markPermanentlyFailed(for: job, backoffs: &backoffs, reason: message)
+                        inFlight = try withScope(scope) { try readInFlight() }
+                        try markPermanentlyFailed(for: job, backoffs: &backoffs, reason: message, scope: scope)
                     } catch {
                         return .failed("Could not persist failed upload state: \(error.localizedDescription)")
                     }
@@ -1242,7 +1887,7 @@ final class WatchStravaUploadQueue {
                     continue
                 case .transient(let message, let retryAfter):
                     do {
-                        try scheduleRetryBackoff(for: job, backoffs: &backoffs, reason: message, retryAfter: retryAfter)
+                        try scheduleRetryBackoff(for: job, backoffs: &backoffs, reason: message, retryAfter: retryAfter, scope: scope)
                     } catch {
                         return .failed("Could not persist retry backoff: \(error.localizedDescription)")
                     }
@@ -1254,7 +1899,7 @@ final class WatchStravaUploadQueue {
                         for: job,
                         backoffs: &backoffs,
                         reason: error.localizedDescription,
-                        retryAfter: nil
+                        retryAfter: nil, scope: scope
                     )
                 } catch {
                     return .failed("Could not persist retry backoff: \(error.localizedDescription)")
@@ -1266,19 +1911,31 @@ final class WatchStravaUploadQueue {
         if let failure = firstFailureMessage {
             return .failed(failure)
         }
-        let remainingCount = pendingJobs().count
+        let remainingCount: Int
+        do {
+            remainingCount = try withScope(scope) {
+                if let current = try readInFlight(), !pendingJobs(activeAthleteID: scope.athleteID).contains(where: {
+                    $0.canonicalID == current.canonicalID || $0.storageKey == current.storageKey
+                }) {
+                    throw AuthorizationChanged.invalidated
+                }
+                return pendingJobs(activeAthleteID: scope.athleteID).count
+            }
+        }
+        catch { return .failed(Self.authorizationChangedMessage) }
         if remainingCount > 0 {
             return .queued(pendingCount: remainingCount)
         }
         return uploadedCount > 0 ? .uploaded : .idle
     }
 
-    private func invalidateExpiredTokens(_ creds: inout WatchStravaCredentials) {
-        creds.accessToken = ""
-        creds.refreshToken = ""
-        creds.expiresAtUnix = 0
-        try? credentialStore.save(creds)
-        onCredentialsUpdated?(creds)
+    private func invalidateExpiredTokens(_ creds: inout WatchStravaCredentials, scope: FlushScope) throws {
+        var invalidated = creds
+        invalidated.accessToken = ""
+        invalidated.refreshToken = ""
+        invalidated.expiresAtUnix = 0
+        try persistRefreshedCredentials(invalidated, scope: scope)
+        creds = invalidated
     }
 
     // MARK: - HTTP Operations
@@ -1338,7 +1995,7 @@ final class WatchStravaUploadQueue {
         }
     }
 
-    private func refreshToken(_ creds: WatchStravaCredentials) async throws -> WatchStravaCredentials {
+    private func refreshToken(_ creds: WatchStravaCredentials, scope: FlushScope) async throws -> WatchStravaCredentials {
         guard creds.canRefresh else {
             throw StravaOAuthError.revokedOrExpiredToken
         }
@@ -1349,7 +2006,7 @@ final class WatchStravaUploadQueue {
             refreshToken: creds.refreshToken,
             tokenURL: tokenURL
         )
-        let (data, response) = try await transport.data(for: req)
+        let (data, response) = try await scopedRequest(req, scope: scope)
         guard let http = response as? HTTPURLResponse else {
             throw StravaTransportError.transient("Invalid OAuth response", nil)
         }
@@ -1386,16 +2043,16 @@ final class WatchStravaUploadQueue {
         payload: EncodedPayload,
         job: QueuedJob,
         creds: inout WatchStravaCredentials,
-        rateLimit: inout StravaRateLimitSnapshot
+        rateLimit: inout StravaRateLimitSnapshot,
+        scope: FlushScope
     ) async throws -> UploadPostResult {
         do {
-            return try await uploadPayload(payload: payload, job: job, accessToken: creds.accessToken, rateLimit: &rateLimit)
+            return try await uploadPayload(payload: payload, job: job, accessToken: creds.accessToken, rateLimit: &rateLimit, scope: scope)
         } catch StravaTransportError.unauthorized {
             guard creds.canRefresh else { throw StravaTransportError.unauthorized }
-            creds = try await refreshToken(creds)
-            try? credentialStore.save(creds)
-            onCredentialsUpdated?(creds)
-            return try await uploadPayload(payload: payload, job: job, accessToken: creds.accessToken, rateLimit: &rateLimit)
+            creds = try await refreshToken(creds, scope: scope)
+            try persistRefreshedCredentials(creds, scope: scope)
+            return try await uploadPayload(payload: payload, job: job, accessToken: creds.accessToken, rateLimit: &rateLimit, scope: scope)
         }
     }
 
@@ -1403,7 +2060,8 @@ final class WatchStravaUploadQueue {
         payload: EncodedPayload,
         job: QueuedJob,
         accessToken: String,
-        rateLimit: inout StravaRateLimitSnapshot
+        rateLimit: inout StravaRateLimitSnapshot,
+        scope: FlushScope
     ) async throws -> UploadPostResult {
         var req = URLRequest(url: URL(string: "https://www.strava.com/api/v3/uploads")!)
         req.httpMethod = "POST"
@@ -1436,42 +2094,47 @@ final class WatchStravaUploadQueue {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         req.httpBody = body
 
-        let (data, response) = try await transport.data(for: req)
+        let (data, response) = try await scopedRequest(req, scope: scope)
         guard let http = response as? HTTPURLResponse else {
             throw StravaTransportError.transient("No HTTP response from Strava", nil)
         }
         rateLimit.update(from: http, now: nowProvider())
-        try? files.write(rateLimit, to: rateLimitURL)
+        try withScope(scope) { try? files.write(rateLimit, to: rateLimitURL) }
 
         if http.statusCode == 401 {
             throw StravaTransportError.unauthorized
         }
         if http.statusCode == 429 {
+            try clearDefinitivelyRejectedPost(job: job, scope: scope)
             let delay = max(5, rateLimit.blockedUntilUnix - nowProvider().timeIntervalSince1970)
             throw StravaTransportError.rateLimited(delay)
         }
         if http.statusCode == 409 {
-            let accepted = try? JSONDecoder().decode(StravaUploadResponse.self, from: data)
-            if let aid = accepted?.activity_id, aid > 0 {
-                return .alreadyExists(aid)
-            }
-            if let msg = accepted?.error, msg.lowercased().contains("duplicate") {
-                return .alreadyExists(extractDuplicateActivityID(from: msg))
-            }
-            return .alreadyExists(nil)
+            // Conflict alone is not proof this exact workout exists on this athlete.
+            // Retain the in-flight marker and reconcile its own external ID later.
+            throw StravaTransportError.transient("Strava conflict; exact upload is unconfirmed", nil)
         }
         if http.statusCode == 400 || http.statusCode == 422 {
             let msg = (try? JSONDecoder().decode(StravaUploadResponse.self, from: data))?.error
                 ?? "Strava rejected activity file (HTTP \(http.statusCode))"
+            // A duplicate/ambiguous rejection still needs exact reconciliation.
+            if msg.lowercased().contains("duplicate") { throw StravaTransportError.transient("Duplicate upload remains unconfirmed", nil) }
+            try clearDefinitivelyRejectedPost(job: job, scope: scope)
             throw StravaTransportError.permanentUploadRejection(msg)
         }
         guard (200..<300).contains(http.statusCode) else {
             throw StravaTransportError.transient("Upload rejected (HTTP \(http.statusCode))", nil)
         }
         let accepted = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
+        if let externalID = accepted.external_id, externalID != job.workout.externalID {
+            throw StravaTransportError.transient("Upload response identity did not match", nil)
+        }
         if let err = accepted.error, !err.isEmpty {
             if err.lowercased().contains("duplicate") {
-                return .alreadyExists(accepted.activity_id ?? extractDuplicateActivityID(from: err))
+                guard accepted.external_id == job.workout.externalID, let aid = accepted.activity_id, aid > 0 else {
+                    throw StravaTransportError.transient("Duplicate upload response has no confirmed exact activity identity", nil)
+                }
+                return .alreadyExists(aid)
             }
             throw StravaTransportError.permanentUploadRejection(err)
         }
@@ -1483,34 +2146,37 @@ final class WatchStravaUploadQueue {
 
     private func confirmUploadWithRefresh(
         id: Int,
+        externalID: String,
         creds: inout WatchStravaCredentials,
-        rateLimit: inout StravaRateLimitSnapshot
+        rateLimit: inout StravaRateLimitSnapshot,
+        scope: FlushScope
     ) async throws -> UploadConfirmResult {
         do {
-            return try await confirmUpload(id: id, accessToken: creds.accessToken, rateLimit: &rateLimit)
+            return try await confirmUpload(id: id, externalID: externalID, accessToken: creds.accessToken, rateLimit: &rateLimit, scope: scope)
         } catch StravaTransportError.unauthorized {
             guard creds.canRefresh else { throw StravaTransportError.unauthorized }
-            creds = try await refreshToken(creds)
-            try? credentialStore.save(creds)
-            onCredentialsUpdated?(creds)
-            return try await confirmUpload(id: id, accessToken: creds.accessToken, rateLimit: &rateLimit)
+            creds = try await refreshToken(creds, scope: scope)
+            try persistRefreshedCredentials(creds, scope: scope)
+            return try await confirmUpload(id: id, externalID: externalID, accessToken: creds.accessToken, rateLimit: &rateLimit, scope: scope)
         }
     }
 
     private func confirmUpload(
         id: Int,
+        externalID: String,
         accessToken: String,
-        rateLimit: inout StravaRateLimitSnapshot
+        rateLimit: inout StravaRateLimitSnapshot,
+        scope: FlushScope
     ) async throws -> UploadConfirmResult {
         for attempt in 0..<maxPollAttempts {
             var request = URLRequest(url: URL(string: "https://www.strava.com/api/v3/uploads/\(id)")!)
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            let (data, response) = try await transport.data(for: request)
+            let (data, response) = try await scopedRequest(request, scope: scope)
             guard let http = response as? HTTPURLResponse else {
                 throw StravaTransportError.transient("Invalid Strava upload status response", nil)
             }
             rateLimit.update(from: http, now: nowProvider())
-            try? files.write(rateLimit, to: rateLimitURL)
+            try withScope(scope) { try? files.write(rateLimit, to: rateLimitURL) }
 
             if http.statusCode == 401 { throw StravaTransportError.unauthorized }
             if http.statusCode == 429 {
@@ -1521,9 +2187,15 @@ final class WatchStravaUploadQueue {
                 throw StravaTransportError.transient("Strava upload confirmation failed (HTTP \(http.statusCode))", nil)
             }
             let status = try JSONDecoder().decode(StravaUploadResponse.self, from: data)
+            guard status.id == id, status.external_id == nil || status.external_id == externalID else {
+                throw StravaTransportError.transient("Upload status identity did not match", nil)
+            }
             if let error = status.error, !error.isEmpty {
                 if error.lowercased().contains("duplicate") {
-                    return .duplicate(status.activity_id ?? extractDuplicateActivityID(from: error))
+                    guard let activityID = status.activity_id, activityID > 0 else {
+                        return .stillProcessing
+                    }
+                    return .duplicate(activityID)
                 }
                 throw StravaTransportError.permanentUploadRejection(error)
             }
@@ -1545,10 +2217,11 @@ final class WatchStravaUploadQueue {
     private func reconcileResponseLoss(
         for attempt: InFlightAttempt,
         creds: inout WatchStravaCredentials,
-        rateLimit: inout StravaRateLimitSnapshot
+        rateLimit: inout StravaRateLimitSnapshot,
+        scope: FlushScope
     ) async throws -> ReconcileResult {
         if let uid = attempt.uploadID, uid > 0 {
-            let confirmed = try await confirmUploadWithRefresh(id: uid, creds: &creds, rateLimit: &rateLimit)
+            let confirmed = try await confirmUploadWithRefresh(id: uid, externalID: attempt.externalID, creds: &creds, rateLimit: &rateLimit, scope: scope)
             switch confirmed {
             case .ready(let aid), .duplicate(let aid): return .matched(aid)
             case .stillProcessing: return .notFound
@@ -1565,10 +2238,10 @@ final class WatchStravaUploadQueue {
         ]
         var req = URLRequest(url: components.url!)
         req.setValue("Bearer \(creds.accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await transport.data(for: req)
+        let (data, response) = try await scopedRequest(req, scope: scope)
         guard let http = response as? HTTPURLResponse else { return .notFound }
         rateLimit.update(from: http, now: nowProvider())
-        try? files.write(rateLimit, to: rateLimitURL)
+        try withScope(scope) { try? files.write(rateLimit, to: rateLimitURL) }
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 { throw StravaTransportError.unauthorized }
             return .notFound
@@ -1580,44 +2253,17 @@ final class WatchStravaUploadQueue {
             let elapsed_time: Double?
         }
         guard let list = try? JSONDecoder().decode([ActivitySummary].self, from: data) else { return .notFound }
-        if let exact = list.first(where: { $0.external_id == attempt.externalID }) {
-            return .matched(exact.id)
-        }
-        let iso = ISO8601DateFormatter()
-        for act in list {
-            if let s = act.start_date, let date = iso.date(from: s) {
-                let actStart = date.timeIntervalSince1970
-                let actEnd = actStart + (act.elapsed_time ?? 0)
-                let probe = StravaUploadedReceipt(
-                    canonicalID: attempt.canonicalID,
-                    externalID: attempt.externalID,
-                    activityID: act.id,
-                    uploadID: nil,
-                    source: .phoneWorkout,
-                    sport: .workout,
-                    startedAtUnix: actStart,
-                    endedAtUnix: actEnd,
-                    distanceMeters: 0,
-                    uploadedAtUnix: 0
-                )
-                if probe.overlapsWindow(startUnix: attempt.startedAtUnix, endUnix: attempt.endedAtUnix) {
-                    return .matched(act.id)
-                }
-            }
-        }
+        let exactIDs = Set(list.filter { $0.external_id == attempt.externalID && $0.id > 0 }.map(\.id))
+        if exactIDs.count == 1, let id = exactIDs.first { return .matched(id) }
         return .notFound
-    }
-
-    private func extractDuplicateActivityID(from errorText: String) -> Int? {
-        let tokens = errorText.split { !$0.isNumber }
-        return tokens.compactMap { Int($0) }.last
     }
 
     private func scheduleRetryBackoff(
         for job: QueuedJob,
         backoffs: inout [String: JobBackoff],
         reason: String,
-        retryAfter: TimeInterval?
+        retryAfter: TimeInterval?,
+        scope: FlushScope
     ) throws {
         let prior = backoffs[job.storageKey] ?? backoffs[job.canonicalID]
         let nextAttempts = (prior?.attemptCount ?? 0) + 1
@@ -1628,22 +2274,27 @@ final class WatchStravaUploadQueue {
             lastError: reason,
             permanentlyFailed: false
         )
-        backoffs[job.storageKey] = entry
-        try files.write(backoffs, to: backoffURL)
+        try withScope(scope) {
+            backoffs[job.storageKey] = entry
+            try files.write(backoffs, to: backoffURL)
+        }
     }
 
     private func markPermanentlyFailed(
         for job: QueuedJob,
         backoffs: inout [String: JobBackoff],
-        reason: String
+        reason: String,
+        scope: FlushScope
     ) throws {
         let prior = backoffs[job.storageKey] ?? backoffs[job.canonicalID]
-        backoffs[job.storageKey] = JobBackoff(
-            attemptCount: (prior?.attemptCount ?? 0) + 1,
-            nextRetryUnix: .greatestFiniteMagnitude,
-            lastError: reason,
-            permanentlyFailed: true
-        )
-        try files.write(backoffs, to: backoffURL)
+        try withScope(scope) {
+            backoffs[job.storageKey] = JobBackoff(
+                attemptCount: (prior?.attemptCount ?? 0) + 1,
+                nextRetryUnix: .greatestFiniteMagnitude,
+                lastError: reason,
+                permanentlyFailed: true
+            )
+            try files.write(backoffs, to: backoffURL)
+        }
     }
 }

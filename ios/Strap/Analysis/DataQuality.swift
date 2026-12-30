@@ -66,8 +66,8 @@ enum DataQuality {
             Item(name: "HRV", available: summary.hrv.rmssdMS == nil ? 0 : 1, total: 1,
                  reason: summary.hrv.rmssdMS == nil ? "No qualifying resting R-R window." :
                     "Resting R-R estimate available."),
-            Item(name: "Sleep stages", available: summary.latestSleepSession?.isComplete == true ? 1 : 0,
-                 total: 1, reason: summary.latestSleepSession?.durationReason ??
+            Item(name: "Sleep stages", available: !summary.latestHeldWakeEvaluationPending && summary.latestSleepSession?.isComplete == true ? 1 : 0,
+                 total: 1, reason: summary.latestHeldWakeEvaluationPending ? "Current sleep evaluation pending." : summary.latestSleepSession?.durationReason ??
                     "A complete estimated night is required for reliable sleep duration."),
             Item(name: "Activity detection", available: summary.activities.isEmpty ? 0 : 1, total: 1,
                  reason: summary.activities.isEmpty ?

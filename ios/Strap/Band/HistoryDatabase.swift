@@ -42,6 +42,10 @@ final class HistoryDatabase {
     private var db: OpaquePointer?
     private var historyStatements: [HistoryStatement: OpaquePointer] = [:]
     private var transactionDepth = 0
+    // Recovery-only scope; a fresh staged archive owns this connection.
+    private var recoveryStepScopeStarted = false
+    private var recoveryStepHasUnverifiedRaw = false
+    private var recoveryStepExplicitProofSeen = false
 
     private enum HistoryStatement: String {
         case insert = "INSERT INTO history_sample (unix, payload) VALUES (?, ?) ON CONFLICT(unix) DO NOTHING"
@@ -59,6 +63,50 @@ final class HistoryDatabase {
         let message: String
         var errorDescription: String? { message }
     }
+    /// Read ONLY the already validated, privately owned restore snapshot.
+    /// Never use immutable mode on generic archive readers or a live database.
+    /// A standalone legacy WAL-header main file must not cause a new -wal/-shm
+    /// pair when its committed contents are streamed into a restore.
+    private init(immutableRestoreURL url: URL) throws {
+        self.databaseURL = url
+        guard url.isFileURL, var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.query == nil, components.fragment == nil else {
+            throw Failure(message: "Cannot open private standalone restore snapshot.")
+        }
+        components.queryItems = [URLQueryItem(name: "immutable", value: "1")]
+        guard let uri = components.string,
+              sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            let error = failure(); sqlite3_close(db); db = nil; throw error
+        }
+        guard sqlite3_busy_timeout(db, 1000) == SQLITE_OK else {
+            let error = failure(); sqlite3_close(db); db = nil; throw error
+        }
+    }
+
+    /// The caller has checked the exact backup manifest and private source
+    /// inventory, and for a new stage its structural verification receipt.
+    /// This only verifies standalone files (not a second structural scan).
+    /// Existing SQLite-managed sidecars are never ignored or removed.
+    static func withVerifiedStandaloneRestoreSource(_ url: URL,
+                                                    _ body: (HistoryDatabase) throws -> Void) throws {
+        func requireStandalone() throws {
+            do { try BackupSQLiteIntegrity.requireStandaloneFile(url) }
+            catch { throw Failure(message: "Private restore history is not a verified standalone file.") }
+        }
+        try requireStandalone()
+        let incoming = try HistoryDatabase(immutableRestoreURL: url)
+        let result = Result { try body(incoming) }
+        incoming.finalizeHistoryStatements()
+        // All source statements have completed/finalized before closing.
+        // Check the actual close and absence of companions on either outcome.
+        guard let handle = incoming.db, sqlite3_close(handle) == SQLITE_OK else {
+            throw Failure(message: "Cannot close private restore history.")
+        }
+        incoming.db = nil
+        try requireStandalone()
+        try result.get()
+    }
+
     /// A priority reader must never wait behind the archive writer's serial
     /// queue or perform schema migrations. WAL exposes committed rows only.
     init(url: URL, readOnly: Bool = false) throws {
@@ -87,6 +135,20 @@ final class HistoryDatabase {
             // table during the first morning sync or retry on a slow device.
             try transaction {
                 try execute("CREATE TABLE IF NOT EXISTS history_sample (unix INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
+                // One source-qualified step receipt per globally selected raw second.
+                // An unowned row is a durable ambiguity barrier, not a device.
+                try execute("""
+                    CREATE TABLE IF NOT EXISTS durable_step_observation_v1 (
+                        unix INTEGER PRIMARY KEY,
+                        device_identifier TEXT,
+                        state INTEGER NOT NULL CHECK(state IN (0,1,2)),
+                        counter INTEGER,
+                        selector INTEGER,
+                        CHECK(device_identifier IS NOT NULL OR state = 2),
+                        CHECK((state = 1 AND counter IS NOT NULL AND counter >= 0 AND counter < 65536)
+                              OR (state != 1 AND counter IS NULL AND selector IS NULL))
+                    )
+                    """)
                 try execute("CREATE TABLE IF NOT EXISTS live_rr_record (source_id TEXT PRIMARY KEY, unix INTEGER NOT NULL, payload BLOB NOT NULL)")
                 try execute("CREATE INDEX IF NOT EXISTS live_rr_unix ON live_rr_record(unix)")
                 // Separate raw evidence archive, not a BLE acknowledgement frontier.
@@ -240,6 +302,7 @@ final class HistoryDatabase {
     }
 
     struct CommitProgress {
+        var stepEvidenceChanged = false
         var changed = 0
         var newestInserted: Int?
         var earliestChangedUnix: Int?
@@ -616,14 +679,15 @@ final class HistoryDatabase {
                                  token: String?,
                                  checkpoint: SyncCheckpoint? = nil,
                                  revisionBatches: [(source: String, frames: [[UInt8]])] = [],
-                                 burst: BurstCommit? = nil) throws -> CommitProgress {
+                                 burst: BurstCommit? = nil,
+                                 stepEvidence: [Int: DurableStepObservation] = [:]) throws -> CommitProgress {
         guard !rows.isEmpty || token != nil || checkpoint != nil || revisionBatches.contains(where: { !$0.frames.isEmpty }) else {
             return CommitProgress()
         }
         func commitBatch() throws -> CommitProgress {
             let started = Date()
             var result = try transaction {
-                var progress = try insert(rows)
+                var progress = try insert(rows, stepEvidence: stepEvidence)
                 for batch in revisionBatches where !batch.frames.isEmpty {
                     let outcome = try insertRevisionEvidenceChunked(source: batch.source, frames: batch.frames)
                     if outcome.opticalDirtyTouched,
@@ -801,6 +865,9 @@ final class HistoryDatabase {
     enum SafeRecoveryOutcome: Equatable {
         case healthy
         case transientLockPreserved
+        /// Failure-only audit classification. Recovery must still throw its
+        /// typed authority error; this is never a promoted database or rows.
+        case authorityBlocked
         case recovered(quarantinedURL: URL, restoredRows: Int)
     }
 
@@ -1040,6 +1107,73 @@ final class HistoryDatabase {
         sqlite3_bind_int64(s, 1, Int64(max(0, windowSeconds)))
         return try readSamples(s)
     }
+
+    /// Read-model diagnostics only. The wall clock bound is not peer clock
+    /// attestation; timestamp eligibility never establishes archival coverage,
+    /// canonical settlement, or any right to trim/ACK history. Keep invalid raw
+    /// keys and their payloads intact for later recovery and inspection.
+    struct RetainedTimestampEligibility: Equatable {
+        // This is a raw SQL key, not a decoded or verified sample.
+        let newestEligibleUnix: Int?
+        let outsidePlausibleRange: Int64
+        let beyondReference: Int64
+    }
+
+    func retainedTimestampEligibility(atOrBefore reference: Int) throws -> RetainedTimestampEligibility {
+        let minimum = DataRangeResponse.minPlausibleUnix
+        let maximum = DataRangeResponse.maxPlausibleUnix
+        let upper = min(reference, maximum)
+        // One SQLite snapshot. Every subquery uses the indexed INTEGER key;
+        // no payload decode, full-archive allocation, or mutation.
+        let statement = try prepare("""
+            SELECT
+                (SELECT MAX(unix) FROM history_sample WHERE unix BETWEEN ?1 AND ?3),
+                (SELECT COUNT(*) FROM history_sample WHERE unix < ?1) +
+                    (SELECT COUNT(*) FROM history_sample WHERE unix > ?2),
+                (SELECT COUNT(*) FROM history_sample WHERE unix BETWEEN ?1 AND ?2 AND unix > ?3)
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(minimum))
+        sqlite3_bind_int64(statement, 2, Int64(maximum))
+        sqlite3_bind_int64(statement, 3, Int64(upper))
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        let tail = sqlite3_column_type(statement, 0) == SQLITE_NULL ? nil : Int(exactly: sqlite3_column_int64(statement, 0))
+        return RetainedTimestampEligibility(newestEligibleUnix: tail,
+            outsidePlausibleRange: sqlite3_column_int64(statement, 1),
+            beyondReference: sqlite3_column_int64(statement, 2))
+    }
+
+    /// Explicit opt-in bounded read model, for display/research consumers only.
+    /// Anchor the window to the latest timestamp-eligible raw key, not the
+    /// unrestricted MAX(unix). Reject inconsistent payload identity instead
+    /// of silently skipping it. No caller may substitute these rows for a
+    /// successful full/canonical hydration or a verified durable frontier.
+    func timestampEligibleRecentSamples(windowSeconds: Int, atOrBefore reference: Int) throws -> [V18Sample] {
+        let minimum = DataRangeResponse.minPlausibleUnix
+        let upper = min(reference, DataRangeResponse.maxPlausibleUnix)
+        guard upper >= minimum else { return [] }
+        let statement = try prepare("""
+            SELECT unix,payload FROM history_sample
+            WHERE unix BETWEEN MAX(?1, (SELECT MAX(unix) FROM history_sample WHERE unix BETWEEN ?1 AND ?2) - ?3) AND ?2
+            ORDER BY unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(minimum))
+        sqlite3_bind_int64(statement, 2, Int64(upper))
+        sqlite3_bind_int64(statement, 3, Int64(min(max(0, windowSeconds), SleepUpgradeReconciliation.maxUpgradeHydrationWindowSeconds)))
+        var samples: [V18Sample] = []
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return samples }
+            guard status == SQLITE_ROW else { throw failure() }
+            let sample = try autoreleasepool { try decoder.decode(V18Sample.self, from: blob(statement, column: 1)) }
+            guard sample.header.version == 18, Int64(sample.unix) == sqlite3_column_int64(statement, 0) else {
+                throw Failure(message: "Timestamp-eligible history has an inconsistent record identity.")
+            }
+            samples.append(sample)
+        }
+    }
+
     func newestHistoryUnix() throws -> Int? {
         let statement = try historyStatement(.tail)
         defer { reset(statement) }
@@ -1086,6 +1220,86 @@ final class HistoryDatabase {
               let oldest = checkpoint.oldestUnix, oldest <= frontier else { return nil }
         let rows = try samples(from: frontier, through: frontier)
         return rows.count == 1 && rows.first?.unix == frontier ? frontier : nil
+    }
+
+    /// One row of immutable prior positive checkpoint evidence, scoped only to
+    /// an adjacent warm authenticated drain. This is not an ACK receipt.
+    struct PriorEmptyDrainFrontier: Equatable, Sendable {
+        let deviceID: String
+        let checkpointSequence: UInt64
+        let frontierUnix: Int
+        let payloadDigest: Data
+    }
+
+    struct EmptyDrainFrontierRecheck: Equatable, Sendable {
+        let prior: PriorEmptyDrainFrontier
+        let emptyCheckpointSequence: UInt64
+        let acknowledgedToken: String
+    }
+
+    /// Read the old positive checkpoint and its exact SQLite row under one
+    /// statement snapshot, before the next empty transfer overwrites the
+    /// transport counters. All original positive-frontier conditions remain.
+    func priorEmptyDrainFrontier(for deviceID: String, checkpointSequence: UInt64) throws -> PriorEmptyDrainFrontier? {
+        guard !deviceID.isEmpty, checkpointSequence > 0, checkpointSequence <= UInt64(Int64.max) else { return nil }
+        let statement = try prepare("""
+            SELECT c.contiguous_durable_unix, s.payload
+            FROM history_sync_checkpoint AS c
+            JOIN history_sample AS s ON s.unix = c.contiguous_durable_unix
+            WHERE c.id = 1 AND c.device_identifier = ? AND c.checkpoint_sequence = ?
+              AND c.durable_records > 0 AND c.received_records >= c.durable_records
+              AND c.missing_packets = 0 AND c.sequence_gaps = 0
+              AND c.corrupt_frames = 0 AND c.unknown_records = 0 AND c.incomplete_reason IS NULL
+              AND c.contiguous_durable_unix > 0 AND c.newest_unix = c.contiguous_durable_unix
+              AND c.oldest_unix <= c.contiguous_durable_unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, deviceID, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 2, Int64(checkpointSequence)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let frontierUnix = Int(sqlite3_column_int64(statement, 0))
+        let payload = try blob(statement, column: 1)
+        let sample = try decoder.decode(V18Sample.self, from: payload)
+        guard sample.header.version == 18, sample.unix == frontierUnix else { return nil }
+        return .init(deviceID: deviceID, checkpointSequence: checkpointSequence, frontierUnix: frontierUnix,
+                     payloadDigest: Data(SHA256.hash(data: payload)))
+    }
+
+    /// A validated current empty checkpoint must still be the exact one
+    /// acknowledged by the active transfer; even a same-second row replacement
+    /// invalidates the earlier proof. No transport checkpoint is rewritten here.
+    func reverifiedEmptyDrainFrontier(_ recheck: EmptyDrainFrontierRecheck) throws -> Int? {
+        let prior = recheck.prior
+        guard !prior.deviceID.isEmpty, prior.frontierUnix > 0, prior.payloadDigest.count == 32,
+              prior.checkpointSequence > 0,
+              recheck.emptyCheckpointSequence > prior.checkpointSequence,
+              recheck.emptyCheckpointSequence <= UInt64(Int64.max),
+              !recheck.acknowledgedToken.isEmpty else { return nil }
+        let statement = try prepare("""
+            SELECT s.payload
+            FROM history_sync_checkpoint AS c
+            JOIN history_sample AS s ON s.unix = c.contiguous_durable_unix
+            WHERE c.id = 1 AND c.device_identifier = ? AND c.checkpoint_sequence = ?
+              AND c.last_token = ? AND c.received_records = 0 AND c.durable_records = 0
+              AND c.missing_packets = 0 AND c.sequence_gaps = 0
+              AND c.corrupt_frames = 0 AND c.unknown_records = 0 AND c.incomplete_reason IS NULL
+              AND c.contiguous_durable_unix = ? AND c.newest_unix = c.contiguous_durable_unix
+              AND c.oldest_unix <= c.contiguous_durable_unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, prior.deviceID, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 2, Int64(recheck.emptyCheckpointSequence)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 3, recheck.acknowledgedToken, -1, transient) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 4, Int64(prior.frontierUnix)) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let payload = try blob(statement, column: 0)
+        guard Data(SHA256.hash(data: payload)) == prior.payloadDigest else { return nil }
+        let sample = try decoder.decode(V18Sample.self, from: payload)
+        return sample.header.version == 18 && sample.unix == prior.frontierUnix ? prior.frontierUnix : nil
     }
 
     func samples(from start: Int, through end: Int) throws -> [V18Sample] {
@@ -1334,6 +1548,7 @@ final class HistoryDatabase {
     func restoreMissing(token: String, stream: (_ accept: ([V18Sample]) throws -> Void) throws -> Void,
                         liveRRStream: (_ accept: ([LiveRRRecord]) throws -> Void) throws -> Void = { _ in },
                         revisionArchive: URL? = nil,
+                        verifiedStandaloneRestore: Bool = false,
                         documentsCapturesDirectory: URL? = nil,
                         backupCapturesDirectory: URL? = nil,
                         legacyJSON: URL? = nil,
@@ -1354,7 +1569,9 @@ final class HistoryDatabase {
                     if result == SQLITE_DONE { missing.append(row) }
                     else if result != SQLITE_ROW { throw failure() }
                 }
-                _ = try insert(missing)
+                // Missing restored raw rows start unowned. Their exact source
+                // receipt, if any, is reconciled below in this transaction.
+                _ = try insert(missing, recordUnattributedStepEvidence: false)
             }
             // The last lookup may still be positioned on SQLITE_ROW. Reset
             // it before temporary-schema DDL in the legacy savepoint.
@@ -1364,15 +1581,82 @@ final class HistoryDatabase {
             }
             try liveRRStream { _ = try insertLiveRR($0) }
             if let revisionArchive {
-                try restoreRevisionEvidence(
-                    from: HistoryDatabase(url: revisionArchive, readOnly: true),
-                    documentsCapturesDirectory: documentsCapturesDirectory,
-                    backupCapturesDirectory: backupCapturesDirectory
-                )
+                func restoreEvidence(from incoming: HistoryDatabase) throws {
+                    try restoreRevisionEvidence(
+                        from: incoming,
+                        documentsCapturesDirectory: documentsCapturesDirectory,
+                        backupCapturesDirectory: backupCapturesDirectory
+                    )
+                    try restoreDurableStepEvidence(from: incoming)
+                }
+                if verifiedStandaloneRestore {
+                    try Self.withVerifiedStandaloneRestoreSource(revisionArchive, restoreEvidence)
+                } else {
+                    // Existing generic/internal restore callers may hold an
+                    // active archive writer. Keep their normal WAL reader.
+                    let incoming = try HistoryDatabase(url: revisionArchive, readOnly: true)
+                    try restoreEvidence(from: incoming)
+                }
             }
             try accompanyingWrites()
             try setMetadata("restore:" + token, value: "committed")
         }
+    }
+
+    /// Transfer only an actual archived receipt tied to its exact source and
+    /// selected raw payload. Older backups carry no such proof. Existing
+    /// target raw rows retain their ordinary precedence; a conflict can only
+    /// reduce the source-qualified claim, never replace health history.
+    private func restoreDurableStepEvidence(from incoming: HistoryDatabase) throws {
+        guard transactionDepth > 0 else { throw Failure(message: "Step evidence restore requires transaction") }
+        guard try incoming.hasTable("durable_step_observation_v1") else { return }
+        let read = try incoming.prepare("""
+            SELECT e.unix, e.device_identifier, e.state, e.counter, e.selector, h.payload
+            FROM durable_step_observation_v1 AS e
+            LEFT JOIN history_sample AS h ON h.unix = e.unix
+            ORDER BY e.unix
+            """)
+        defer { sqlite3_finalize(read) }
+        let retained = try prepare("SELECT payload FROM history_sample WHERE unix = ?")
+        defer { sqlite3_finalize(retained) }
+        var batch: [Int: DurableStepObservation] = [:]
+        var identical: Set<Int> = []
+        var previousUnix: Int?
+        func flush() throws {
+            guard !batch.isEmpty else { return }
+            _ = try commitDurableStepEvidence(batch, selectedSeconds: identical)
+            batch.removeAll(keepingCapacity: true)
+            identical.removeAll(keepingCapacity: true)
+        }
+        while true {
+            let status = sqlite3_step(read)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW, sqlite3_column_type(read, 0) == SQLITE_INTEGER,
+                  sqlite3_column_type(read, 5) == SQLITE_BLOB else {
+                throw Failure(message: "Step backup receipt has no source raw row")
+            }
+            let unix = Int(sqlite3_column_int64(read, 0))
+            guard previousUnix.map({ $0 < unix }) ?? true else {
+                throw Failure(message: "Duplicate step backup receipt")
+            }
+            previousUnix = unix
+            let row = try incoming.readDurableStepObservation(read, unix: unix, column: 1)
+            let payload = try incoming.blob(read, column: 5)
+            let decoded = try incoming.decoder.decode(V18Sample.self, from: payload)
+            guard unix > 0, decoded.header.version == 18, decoded.unix == unix,
+                  row.state == .barrier || row.matchesSelectedSample(decoded) else {
+                throw Failure(message: "Step backup receipt contradicts source raw row")
+            }
+            sqlite3_reset(retained); sqlite3_clear_bindings(retained)
+            guard sqlite3_bind_int64(retained, 1, Int64(unix)) == SQLITE_OK,
+                  sqlite3_step(retained) == SQLITE_ROW else {
+                throw Failure(message: "Step backup receipt has no retained raw row")
+            }
+            batch[unix] = row
+            if try blob(retained, column: 0) == payload { identical.insert(unix) }
+            if batch.count >= 256 { try flush() }
+        }
+        try flush()
     }
 
     func rolledBackRestore(token: String) throws -> Bool {
@@ -1385,13 +1669,30 @@ final class HistoryDatabase {
         var errorDescription: String? { message }
     }
 
+    /// Permanent invalid source evidence in a checksummed backup. Activation
+    /// must roll back before the preserved input can leave the startup path.
+    struct RejectedRevisionAuthority: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
     /// Called only while adopting a previously absent legacy preference, inside
     /// the restore transaction. An RR count (including zero) is not an import
     /// receipt. Nor does the destination's receipt certify an incoming cache.
-    func restoreAdoptedLiveRRPreference(_ data: Data, source: URL?) throws {
+    func restoreAdoptedLiveRRPreference(_ data: Data, source: URL?,
+                                        verifiedStandaloneRestore: Bool = false) throws {
         guard transactionDepth > 0 else { throw Failure(message: "R-R restore requires the enclosing restore transaction.") }
+        if let source, verifiedStandaloneRestore {
+            try Self.withVerifiedStandaloneRestoreSource(source) { archive in
+                try restoreAdoptedLiveRRPreference(data, archive: archive)
+            }
+        } else {
+            try restoreAdoptedLiveRRPreference(data, archive: source.map { try HistoryDatabase(url: $0, readOnly: true) })
+        }
+    }
+
+    private func restoreAdoptedLiveRRPreference(_ data: Data, archive: HistoryDatabase?) throws {
         let key = "legacy_live_rr_preferences_imported"
-        let archive = try source.map { try HistoryDatabase(url: $0, readOnly: true) }
         let hasRR = try archive?.hasTable("live_rr_record") == true
         if hasRR, let archive, try archive.hasTable("history_meta"),
            let receipt = try archive.metadata(key) {
@@ -1524,6 +1825,48 @@ final class HistoryDatabase {
         return (source, frame)
     }
 
+    /// Corruption salvage verifies the stored identity and exact trust label.
+    /// An absent or malformed label is not evidence of a runtime observation.
+    func verifiedSalvageRevisionRow(_ statement: OpaquePointer) throws -> (source: String, frame: [UInt8], provenance: String)? {
+        guard let row = try backupRevisionFrame(statement),
+              let provenance = Self.salvageText(statement, column: 6, maxBytes: 32),
+              provenance == "runtime" || provenance == "inferred_anchor" else { return nil }
+        // Recovery can have multiple independently preserved evidence copies.
+        // The same stored bytes with contradictory trust labels have no safe
+        // ordering rule. Do not silently keep whichever label was read first.
+        let existing = try prepare("""
+            SELECT provenance FROM revision_evidence
+            WHERE source = ? AND revision = ? AND epoch = ? AND subsec = ? AND sequence = ? AND payload = ?
+            """)
+        defer { sqlite3_finalize(existing) }
+        guard sqlite3_bind_text(existing, 1, row.source, -1, transient) == SQLITE_OK else { throw failure() }
+        for column: Int32 in 1...4 {
+            guard sqlite3_bind_int64(existing, column + 1, sqlite3_column_int64(statement, column)) == SQLITE_OK else { throw failure() }
+        }
+        let payloadStatus = row.frame.withUnsafeBytes {
+            sqlite3_bind_blob(existing, 6, $0.baseAddress, Int32($0.count), transient)
+        }
+        guard payloadStatus == SQLITE_OK else { throw failure() }
+        switch sqlite3_step(existing) {
+        case SQLITE_DONE: break
+        case SQLITE_ROW:
+            guard Self.salvageText(existing, column: 0, maxBytes: 32) == provenance else {
+                throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery found contradictory revision provenance")
+            }
+        default: throw failure()
+        }
+        return (row.source, row.frame, provenance)
+    }
+
+    private static func salvageText(_ statement: OpaquePointer, column: Int32, maxBytes: Int) -> String? {
+        guard sqlite3_column_type(statement, column) == SQLITE_TEXT else { return nil }
+        let count = Int(sqlite3_column_bytes(statement, column))
+        guard (0...maxBytes).contains(count), let bytes = sqlite3_column_text(statement, column),
+              let value = String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8),
+              !value.utf8.contains(0) else { return nil }
+        return value
+    }
+
     private func tableColumns(_ table: String) throws -> Set<String> {
         let st = try prepare("PRAGMA table_info(\(table))")
         defer { sqlite3_finalize(st) }
@@ -1538,13 +1881,55 @@ final class HistoryDatabase {
         }
     }
 
+    /// An absent predecessor table is compatible. A view or unsupported
+    /// authority schema is not proof that no contradictory evidence exists.
+    private func restoreAuthorityColumns(_ name: String) throws -> Set<String>? {
+        let statement = try prepare("""
+            SELECT type, name, sql FROM sqlite_master
+            WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, name, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        guard Self.salvageText(statement, column: 0, maxBytes: 16) == "table",
+              Self.salvageText(statement, column: 1, maxBytes: 128) == name,
+              let sql = Self.salvageText(statement, column: 2, maxBytes: 65_536),
+              !sql.uppercased().contains("VIRTUAL TABLE") else {
+            throw RejectedRevisionAuthority(message: "Backup revision authority has an unsupported table layout.")
+        }
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+        // table_info hides generated columns, including an explicit but
+        // untrusted provenance expression. Only stored ordinary columns can
+        // establish the documented absent-provenance predecessor schema.
+        let fields = try prepare("PRAGMA table_xinfo(\(name))")
+        defer { sqlite3_finalize(fields) }
+        var columns: Set<String> = []
+        while true {
+            let status = sqlite3_step(fields)
+            if status == SQLITE_DONE { return columns }
+            guard status == SQLITE_ROW else { throw failure() }
+            guard sqlite3_column_type(fields, 6) == SQLITE_INTEGER,
+                  sqlite3_column_int64(fields, 6) == 0,
+                  let column = Self.salvageText(fields, column: 1, maxBytes: 128),
+                  columns.insert(column).inserted else {
+                throw RejectedRevisionAuthority(message: "Backup revision authority contains an unsupported column.")
+            }
+        }
+    }
+
     private func restoreRevisionEvidence(
         from archive: HistoryDatabase,
         documentsCapturesDirectory: URL? = nil,
         backupCapturesDirectory: URL? = nil
     ) throws {
-        if try archive.hasTable("revision_evidence") {
-            let hasProvenance = try archive.tableColumns("revision_evidence").contains("provenance")
+        if let columns = try archive.restoreAuthorityColumns("revision_evidence") {
+            let legacyColumns: Set<String> = ["source", "revision", "epoch", "subsec", "sequence", "payload"]
+            let hasProvenance = columns.contains("provenance")
+            guard legacyColumns.isSubset(of: columns), hasProvenance || columns == legacyColumns else {
+                throw RejectedRevisionAuthority(message: "Backup revision authority has an unsupported schema.")
+            }
             let sql = hasProvenance
                 ? """
                   SELECT source, revision, epoch, subsec, sequence, payload, provenance
@@ -1571,17 +1956,37 @@ final class HistoryDatabase {
                 let status = sqlite3_step(read)
                 if status == SQLITE_DONE { break }
                 guard status == SQLITE_ROW else { throw archive.failure() }
-                guard let row = try archive.backupRevisionFrame(read) else { continue }
-                let rowProvenance = sqlite3_column_text(read, 6).map { String(cString: $0) }
-                let normalizedProv = (rowProvenance == "inferred_anchor") ? "inferred_anchor" : "runtime"
-                if source != row.source || provenance != normalizedProv || batch.count == 256 { try flush() }
+                guard let row = try archive.backupRevisionFrame(read) else {
+                    // Unclassified/obsolete non-anchor layouts stay in the
+                    // preserved backup. An invalid, currently supported
+                    // revision key can hide a contradiction to a valid primary.
+                    guard sqlite3_column_type(read, 1) == SQLITE_INTEGER,
+                          ![16, 17, 20, 21, 22, 24, 26].contains(sqlite3_column_int64(read, 1)) else {
+                        throw RejectedRevisionAuthority(message: "Backup contains unverifiable revision authority.")
+                    }
+                    continue
+                }
+                // Only the documented absent-column predecessor supplies
+                // the runtime default through the SELECT above. An explicit
+                // label must be exact UTF-8 TEXT, never normalized to runtime.
+                guard let rowProvenance = Self.salvageText(read, column: 6, maxBytes: 32),
+                      rowProvenance == "runtime" || rowProvenance == "inferred_anchor" else {
+                    throw RejectedRevisionAuthority(message: "Backup contains unrecognized revision provenance.")
+                }
+                if source != row.source || provenance != rowProvenance || batch.count == 256 { try flush() }
                 source = row.source
-                provenance = normalizedProv
+                provenance = rowProvenance
                 batch.append(row.frame)
             }
             try flush()
         }
-        if try archive.hasTable("revision_evidence_conflict") {
+        if let columns = try archive.restoreAuthorityColumns("revision_evidence_conflict") {
+            let required: Set<String> = ["source", "revision", "epoch", "subsec", "sequence",
+                "conflicting_payload", "packet_type", "first_payload_sha256",
+                "conflicting_payload_sha256", "detected_unix"]
+            guard required.isSubset(of: columns) else {
+                throw RejectedRevisionAuthority(message: "Backup revision conflict authority has an unsupported schema.")
+            }
             try restoreRevisionConflicts(from: archive)
         }
         if try archive.hasTable("capture_inventory") {
@@ -1823,43 +2228,76 @@ final class HistoryDatabase {
             FROM revision_evidence_conflict
             """)
         defer { sqlite3_finalize(read) }
-        let insert = try prepare("""
-            INSERT OR IGNORE INTO revision_evidence_conflict(
-                source, revision, epoch, subsec, sequence, conflicting_payload,
-                packet_type, first_payload_sha256, conflicting_payload_sha256, detected_unix
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """)
+        let insert = try prepareRevisionConflictRestore()
         defer { sqlite3_finalize(insert) }
         while true {
             let status = sqlite3_step(read)
             if status == SQLITE_DONE { return }
             guard status == SQLITE_ROW else { throw archive.failure() }
-            guard let row = try archive.backupRevisionFrame(read),
-                  Int64(row.frame[0]) == sqlite3_column_int64(read, 6),
-                  sqlite3_column_bytes(read, 7) == 64, let first = sqlite3_column_text(read, 7),
-                  sqlite3_column_bytes(read, 8) == 64, let alternate = sqlite3_column_text(read, 8) else { continue }
-            let firstHash = String(cString: first)
-            let alternateHash = String(cString: alternate)
-            guard firstHash.utf8.count == 64, firstHash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  alternateHash == Self.sha256Hex(row.frame), alternateHash != firstHash else { continue }
-            sqlite3_reset(insert)
-            sqlite3_clear_bindings(insert)
-            guard sqlite3_bind_text(insert, 1, row.source, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_text(insert, 8, firstHash, -1, transient) == SQLITE_OK,
-                  sqlite3_bind_text(insert, 9, alternateHash, -1, transient) == SQLITE_OK else { throw failure() }
-            let integerColumns: [Int32] = [1, 2, 3, 4, 6, 9]
-            for column in integerColumns {
-                guard sqlite3_bind_int64(insert, column + 1, sqlite3_column_int64(read, column)) == SQLITE_OK else { throw failure() }
-            }
-            let payloadStatus = row.frame.withUnsafeBytes {
-                sqlite3_bind_blob(insert, 6, $0.baseAddress, Int32($0.count), transient)
-            }
-            guard payloadStatus == SQLITE_OK, sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
-            if sqlite3_changes(db) > 0, row.frame[1] == 20 || row.frame[1] == 26 {
-                let epoch = UInt32(sqlite3_column_int64(read, 2))
-                try markOpticalRespiratoryBurstDirty(source: row.source, minUnix: epoch, maxUnix: epoch)
+            // Dropping a malformed conflict would make its otherwise valid
+            // primary a new source anchor. Reject the entire restore instead.
+            guard sqlite3_column_type(read, 6) == SQLITE_INTEGER,
+                  sqlite3_column_type(read, 9) == SQLITE_INTEGER,
+                  Self.salvageText(read, column: 7, maxBytes: 64) != nil,
+                  Self.salvageText(read, column: 8, maxBytes: 64) != nil,
+                  try insertVerifiedRevisionConflictRow(read, using: insert) else {
+                throw RejectedRevisionAuthority(message: "Backup contains an unverifiable revision conflict.")
             }
         }
+    }
+
+    private func prepareRevisionConflictRestore() throws -> OpaquePointer {
+        try prepare("""
+            INSERT OR IGNORE INTO revision_evidence_conflict(
+                source, revision, epoch, subsec, sequence, conflicting_payload,
+                packet_type, first_payload_sha256, conflicting_payload_sha256, detected_unix
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """)
+    }
+
+    /// Same validation and insert used by backup restore, but corruption salvage
+    /// must never silently drop a conflict and make its primary a new anchor.
+    func salvageRevisionConflictRow(_ statement: OpaquePointer) throws {
+        guard sqlite3_column_type(statement, 6) == SQLITE_INTEGER,
+              sqlite3_column_type(statement, 9) == SQLITE_INTEGER,
+              Self.salvageText(statement, column: 7, maxBytes: 64) != nil,
+              Self.salvageText(statement, column: 8, maxBytes: 64) != nil else {
+            throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery cannot verify a stored revision conflict")
+        }
+        let insert = try prepareRevisionConflictRestore()
+        defer { sqlite3_finalize(insert) }
+        guard try insertVerifiedRevisionConflictRow(statement, using: insert) else {
+            throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery cannot verify a stored revision conflict")
+        }
+    }
+
+    private func insertVerifiedRevisionConflictRow(_ read: OpaquePointer, using insert: OpaquePointer) throws -> Bool {
+        guard let row = try backupRevisionFrame(read),
+              Int64(row.frame[0]) == sqlite3_column_int64(read, 6),
+              sqlite3_column_bytes(read, 7) == 64, let first = sqlite3_column_text(read, 7),
+              sqlite3_column_bytes(read, 8) == 64, let alternate = sqlite3_column_text(read, 8) else { return false }
+        let firstHash = String(cString: first)
+        let alternateHash = String(cString: alternate)
+        guard firstHash.utf8.count == 64, firstHash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              alternateHash == Self.sha256Hex(row.frame), alternateHash != firstHash else { return false }
+        sqlite3_reset(insert)
+        sqlite3_clear_bindings(insert)
+        guard sqlite3_bind_text(insert, 1, row.source, -1, transient) == SQLITE_OK,
+              sqlite3_bind_text(insert, 8, firstHash, -1, transient) == SQLITE_OK,
+              sqlite3_bind_text(insert, 9, alternateHash, -1, transient) == SQLITE_OK else { throw failure() }
+        let integerColumns: [Int32] = [1, 2, 3, 4, 6, 9]
+        for column in integerColumns {
+            guard sqlite3_bind_int64(insert, column + 1, sqlite3_column_int64(read, column)) == SQLITE_OK else { throw failure() }
+        }
+        let payloadStatus = row.frame.withUnsafeBytes {
+            sqlite3_bind_blob(insert, 6, $0.baseAddress, Int32($0.count), transient)
+        }
+        guard payloadStatus == SQLITE_OK, sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+        if sqlite3_changes(db) > 0, row.frame[1] == 20 || row.frame[1] == 26 {
+            let epoch = UInt32(sqlite3_column_int64(read, 2))
+            try markOpticalRespiratoryBurstDirty(source: row.source, minUnix: epoch, maxUnix: epoch)
+        }
+        return true
     }
 
     /// Ascending keys reduce interior B-tree writes. Keep the input ordering
@@ -1877,12 +2315,59 @@ final class HistoryDatabase {
         return rows
     }
 
-    private func insert(_ rows: [V18Sample]) throws -> CommitProgress {
+    private func insert(_ rows: [V18Sample],
+                        stepEvidence: [Int: DurableStepObservation] = [:],
+                        recordUnattributedStepEvidence: Bool = true,
+                        recoveringVerifiedSteps: Bool = false) throws -> CommitProgress {
         // Fast-path insert with conflict bypass: 99.9% of incoming sync records are new timestamps.
         // Inserting directly with ON CONFLICT DO NOTHING avoids redundant SELECT queries and
         // expensive JSON deserialization for every non-conflicting row.
         guard !rows.isEmpty else { return CommitProgress() }
         let rows = Self.ascendingByUnix(rows)
+        var evidence: [Int: DurableStepObservation] = [:]
+        if recoveringVerifiedSteps {
+            // Only the recovery helper can supply an exact archived receipt at
+            // any age. A receiptless rebuilt row must not manufacture a new
+            // ambiguity receipt which could erase a valid original receipt.
+            evidence = stepEvidence
+        } else {
+            let evidenceNow = Date()
+            // Outside the current-day admission horizon, do not create proofs
+            // for a full backfill. But never leave an earlier existing proof
+            // attached to a newly competing old raw second.
+            let priorProof = try prepare("SELECT 1 FROM durable_step_observation_v1 WHERE unix = ?")
+            defer { sqlite3_finalize(priorProof) }
+            for row in rows {
+                let admitted = stepEvidence[row.unix]
+                if recordUnattributedStepEvidence,
+                   DurableStepObservation.inAdmissionWindow(row.unix, now: evidenceNow) {
+                    evidence[row.unix] = admitted ?? .barrier(unix: row.unix)
+                    continue
+                }
+                sqlite3_reset(priorProof); sqlite3_clear_bindings(priorProof)
+                guard sqlite3_bind_int64(priorProof, 1, Int64(row.unix)) == SQLITE_OK else { throw failure() }
+                let status = sqlite3_step(priorProof)
+                if status == SQLITE_ROW {
+                    // Restore calls this mode only for missing raw rows. An
+                    // existing receipt there is an orphan, never a scope that
+                    // a newly inserted legacy payload can inherit.
+                    guard recordUnattributedStepEvidence else {
+                        throw Failure(message: "Orphan durable step receipt for missing restored raw row")
+                    }
+                    evidence[row.unix] = admitted ?? .barrier(unix: row.unix)
+                } else if status != SQLITE_DONE { throw failure() }
+            }
+            sqlite3_reset(priorProof)
+        }
+        var selectedEvidenceSeconds: Set<Int> = []
+        var changedOrConflictingEvidenceSeconds: Set<Int> = []
+        func noteSelectedEvidence(_ row: V18Sample) {
+            if evidence[row.unix]?.matchesSelectedSample(row) == true {
+                selectedEvidenceSeconds.insert(row.unix)
+            } else {
+                selectedEvidenceSeconds.remove(row.unix)
+            }
+        }
         let tryInsert = try historyStatement(.insert)
         defer { reset(tryInsert) }
         let lookup = try historyStatement(.lookup)
@@ -1901,6 +2386,8 @@ final class HistoryDatabase {
                     bind(data, to: tryInsert, column: 2)
                     guard sqlite3_step(tryInsert) == SQLITE_DONE else { throw failure() }
                     if sqlite3_changes(db) > 0 {
+                        if evidence[row.unix] != nil { changedOrConflictingEvidenceSeconds.insert(row.unix) }
+                        noteSelectedEvidence(row)
                         progress.changed += 1
                         progress.newestInserted = max(progress.newestInserted ?? row.unix, row.unix)
                         progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
@@ -1918,8 +2405,10 @@ final class HistoryDatabase {
                            data.withUnsafeBytes({ bytes in
                                bytes.elementsEqual(UnsafeRawBufferPointer(start: stored, count: data.count))
                            }) {
+                            noteSelectedEvidence(row)
                             continue
                         }
+                        if evidence[row.unix] != nil { changedOrConflictingEvidenceSeconds.insert(row.unix) }
                         let old = try? decoder.decode(V18Sample.self, from: blob(lookup, column: 0))
                         // A stored row that cannot be decoded holds no usable history, so the
                         // valid incoming row replaces it. Skipping it would let the commit
@@ -1929,6 +2418,7 @@ final class HistoryDatabase {
                             bind(data, to: update, column: 1)
                             sqlite3_bind_int64(update, 2, Int64(row.unix))
                             guard sqlite3_step(update) == SQLITE_DONE else { throw failure() }
+                            noteSelectedEvidence(row)
                             progress.changed += 1
                             progress.earliestChangedUnix = min(progress.earliestChangedUnix ?? row.unix, row.unix)
                         }
@@ -1938,8 +2428,301 @@ final class HistoryDatabase {
                 }
             }
         }
+        // A failure rolls back the enclosing raw transaction. The writer
+        // keeps its pending input and cannot authorize a trim ACK on failure.
+        // Generic capture/migration replay of unchanged bytes is not a new
+        // observation and cannot erase an existing exact admission receipt.
+        // A new or competing unowned row (including discarded candidates),
+        // or an explicit writer admission with ambiguous ownership, must
+        // still break continuity.
+        for unix in evidence.keys.filter({ stepEvidence[$0] == nil && !changedOrConflictingEvidenceSeconds.contains($0) }) {
+            evidence.removeValue(forKey: unix)
+        }
+        if !evidence.isEmpty {
+            progress.stepEvidenceChanged = try commitDurableStepEvidence(evidence, selectedSeconds: selectedEvidenceSeconds)
+        }
         return progress
     }
+
+    /// Atomic with raw insertion, including an exact same-payload replay. A
+    /// proof never survives a conflicting or unowned candidate at its second.
+    private func commitDurableStepEvidence(_ evidence: [Int: DurableStepObservation],
+                                           selectedSeconds: Set<Int>) throws -> Bool {
+        var changed = false
+        let lookup = try prepare("SELECT device_identifier, state, counter, selector FROM durable_step_observation_v1 WHERE unix = ?")
+        defer { sqlite3_finalize(lookup) }
+        let write = try prepare("""
+            INSERT INTO durable_step_observation_v1(unix, device_identifier, state, counter, selector)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(unix) DO UPDATE SET device_identifier = excluded.device_identifier,
+              state = excluded.state, counter = excluded.counter, selector = excluded.selector
+            """)
+        defer { sqlite3_finalize(write) }
+        for unix in evidence.keys.sorted() {
+            guard let incoming = evidence[unix] else { continue }
+            let admitted = incoming.requiringSelectedRow(selectedSeconds.contains(unix))
+            sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
+            guard sqlite3_bind_int64(lookup, 1, Int64(unix)) == SQLITE_OK else { throw failure() }
+            let status = sqlite3_step(lookup)
+            let value: DurableStepObservation
+            if status == SQLITE_ROW {
+                let old = try readDurableStepObservation(lookup, unix: unix, column: 0)
+                let merged = old.merging(admitted)
+                // A formerly selected counter cannot continue claiming the
+                // current raw row when a newly selected no-counter payload
+                // displaced it. Keep an explicit conservative barrier.
+                value = merged.state == .counter && admitted.state == .noCounter
+                    ? .barrier(unix: unix, source: merged.source) : merged
+                if value == old { continue }
+            } else if status == SQLITE_DONE {
+                value = admitted
+            } else { throw failure() }
+            sqlite3_reset(write); sqlite3_clear_bindings(write)
+            guard sqlite3_bind_int64(write, 1, Int64(unix)) == SQLITE_OK,
+                  (value.source.map { sqlite3_bind_text(write, 2, $0, -1, transient) } ?? sqlite3_bind_null(write, 2)) == SQLITE_OK,
+                  sqlite3_bind_int(write, 3, Int32(value.state.rawValue)) == SQLITE_OK,
+                  (value.counter.map { sqlite3_bind_int64(write, 4, Int64($0)) } ?? sqlite3_bind_null(write, 4)) == SQLITE_OK,
+                  (value.selector.map { sqlite3_bind_int64(write, 5, Int64($0)) } ?? sqlite3_bind_null(write, 5)) == SQLITE_OK,
+                  sqlite3_step(write) == SQLITE_DONE else { throw failure() }
+            changed = true
+        }
+        return changed
+    }
+
+    private func readDurableStepObservation(_ statement: OpaquePointer, unix: Int,
+                                            column: Int32) throws -> DurableStepObservation {
+        let sourceType = sqlite3_column_type(statement, column)
+        let counterType = sqlite3_column_type(statement, column + 2)
+        let selectorType = sqlite3_column_type(statement, column + 3)
+        guard (sourceType == SQLITE_NULL || sourceType == SQLITE_TEXT),
+              sqlite3_column_type(statement, column + 1) == SQLITE_INTEGER,
+              (counterType == SQLITE_NULL || counterType == SQLITE_INTEGER),
+              (selectorType == SQLITE_NULL || selectorType == SQLITE_INTEGER) else {
+            throw Failure(message: "Invalid durable step evidence column type")
+        }
+        let source = sqlite3_column_text(statement, column).map { String(cString: $0) }
+        guard sourceType == SQLITE_NULL || source?.utf8.count == Int(sqlite3_column_bytes(statement, column)),
+              let state = DurableStepObservation.State(rawValue: Int(sqlite3_column_int64(statement, column + 1))) else {
+            throw Failure(message: "Invalid durable step evidence state")
+        }
+        let counter = sqlite3_column_type(statement, column + 2) == SQLITE_NULL
+            ? nil : Int(sqlite3_column_int64(statement, column + 2))
+        let selector = sqlite3_column_type(statement, column + 3) == SQLITE_NULL
+            ? nil : Int(sqlite3_column_int64(statement, column + 3))
+        let validSource = DurableStepObservation.verifiedSource(source)
+        if source != validSource || (validSource == nil && state != .barrier)
+            || (state == .counter && (counter.map { !(0..<StepCounter.modulus).contains($0) } != false
+                                      || !StepCounter.isQualifiedStepSource(selector)))
+            || (state != .counter && (counter != nil || selector != nil)) {
+            throw Failure(message: "Invalid durable step evidence")
+        }
+        return .init(unix: unix, source: validSource, state: state, counter: counter, selector: selector)
+    }
+
+    /// Start on a new, isolated recovery target. This TEMP ledger records
+    /// actual competing raw candidates only, even outside the live horizon.
+    /// It is disk-backed and never becomes part of the promoted archive.
+    func prepareRecoveryStepEvidence() throws {
+        guard !recoveryStepScopeStarted, transactionDepth == 0 else {
+            throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "Invalid staged step recovery lifecycle")
+        }
+        let empty = try prepare("SELECT 1 FROM durable_step_observation_v1 LIMIT 1")
+        do {
+            defer { sqlite3_finalize(empty) }
+            guard sqlite3_step(empty) == SQLITE_DONE else {
+                throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "Step recovery target is not fresh")
+            }
+        }
+        try execute("PRAGMA temp_store=FILE")
+        try execute("CREATE TEMP TABLE recovery_step_raw_conflict (unix INTEGER PRIMARY KEY)")
+        recoveryStepScopeStarted = true
+    }
+
+    /// The source table is optional in predecessor archives. Once present, it
+    /// must be the real supported receipt schema, not a similarly named table.
+    func verifyRecoveryStepSchema(in source: OpaquePointer) throws {
+        let failed = HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery cannot verify the step receipt schema")
+        let sql = "SELECT sql FROM sqlite_master WHERE type='table' AND name='durable_step_observation_v1'"
+        var raw: OpaquePointer?
+        guard sqlite3_prepare_v2(source, sql, -1, &raw, nil) == SQLITE_OK, let raw else { throw failed }
+        defer { sqlite3_finalize(raw) }
+        let expected = try prepare(sql)
+        defer { sqlite3_finalize(expected) }
+        guard sqlite3_step(raw) == SQLITE_ROW, sqlite3_step(expected) == SQLITE_ROW,
+              let actualSQL = Self.salvageText(raw, column: 0, maxBytes: 4096),
+              let expectedSQL = Self.salvageText(expected, column: 0, maxBytes: 4096),
+              actualSQL.lowercased().filter({ !$0.isWhitespace }) == expectedSQL.lowercased().filter({ !$0.isWhitespace }),
+              sqlite3_step(raw) == SQLITE_DONE, sqlite3_step(expected) == SQLITE_DONE else { throw failed }
+    }
+
+    /// A retained receipt must have its own exact selected raw row in the same
+    /// verified original pair. Reuse the ordinary restore's typed decoder;
+    /// recovery is stricter about canonical selected bytes and ambiguities.
+    func verifyRecoveryStepReceiptRow(_ statement: OpaquePointer) throws -> (observation: DurableStepObservation, payload: Data) {
+        let failed = HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery cannot verify a stored step receipt and its raw row")
+        do {
+            return try autoreleasepool {
+                guard sqlite3_column_type(statement, 0) == SQLITE_INTEGER,
+                      sqlite3_column_type(statement, 5) == SQLITE_BLOB,
+                      sqlite3_column_type(statement, 6) == SQLITE_INTEGER,
+                      sqlite3_column_int64(statement, 6) == sqlite3_column_int64(statement, 0) else { throw failed }
+                let unix = Int(sqlite3_column_int64(statement, 0))
+                let observation = try readDurableStepObservation(statement, unix: unix, column: 1)
+                let payload = try blob(statement, column: 5)
+                let sample = try decoder.decode(V18Sample.self, from: payload)
+                guard unix > 0, sample.header.version == 18, sample.unix == unix,
+                      observation.state == .barrier || observation.matchesSelectedSample(sample),
+                      try encoder.encode(sample) == payload else { throw failed }
+                return (observation, payload)
+            }
+        } catch { throw failed }
+    }
+
+    func noteRecoveryRawUnverified() {
+        recoveryStepHasUnverifiedRaw = true
+    }
+
+    /// Raw salvage and its actual source receipts commit atomically through the
+    /// unchanged raw selector and typed merge. No source can be inferred from
+    /// a rebuilt timestamp. Contradictory raw/receipt evidence is held rather
+    /// than resolved by original-pair iteration order. An identical legacy
+    /// raw replay is not an observation and creates no receipt.
+    @discardableResult
+    func commitRecoveredStepSamples(_ rows: [(sample: V18Sample, payload: Data, receipt: DurableStepObservation?)]) throws -> Int {
+        let failed = HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery found conflicting or unverifiable step provenance")
+        guard recoveryStepScopeStarted else { throw failed }
+        guard !rows.isEmpty else { return 0 }
+        do {
+            return try transaction {
+                let raw = try prepare("SELECT payload FROM history_sample WHERE unix = ?")
+                defer { sqlite3_finalize(raw) }
+                let receipt = try prepare("SELECT device_identifier, state, counter, selector FROM durable_step_observation_v1 WHERE unix = ?")
+                defer { sqlite3_finalize(receipt) }
+                let conflicted = try prepare("SELECT 1 FROM temp.recovery_step_raw_conflict WHERE unix = ?")
+                defer { sqlite3_finalize(conflicted) }
+                let conflict = try prepare("INSERT OR IGNORE INTO temp.recovery_step_raw_conflict(unix) VALUES (?)")
+                defer { sqlite3_finalize(conflict) }
+                func start(_ statement: OpaquePointer, _ unix: Int) throws -> Int32 {
+                    reset(statement)
+                    guard sqlite3_bind_int64(statement, 1, Int64(unix)) == SQLITE_OK else { throw failure() }
+                    return sqlite3_step(statement)
+                }
+                func retainedRaw(_ unix: Int) throws -> Data? {
+                    switch try start(raw, unix) {
+                    case SQLITE_DONE: return nil
+                    case SQLITE_ROW:
+                        guard sqlite3_column_type(raw, 0) == SQLITE_BLOB else { throw failed }
+                        let data = try blob(raw, column: 0)
+                        guard sqlite3_step(raw) == SQLITE_DONE else { throw failed }
+                        return data
+                    default: throw failure()
+                    }
+                }
+                func retainedReceipt(_ unix: Int) throws -> DurableStepObservation? {
+                    switch try start(receipt, unix) {
+                    case SQLITE_DONE: return nil
+                    case SQLITE_ROW:
+                        let value = try readDurableStepObservation(receipt, unix: unix, column: 0)
+                        guard sqlite3_step(receipt) == SQLITE_DONE else { throw failed }
+                        return value
+                    default: throw failure()
+                    }
+                }
+                func hasConflict(_ unix: Int) throws -> Bool {
+                    switch try start(conflicted, unix) {
+                    case SQLITE_ROW: return true
+                    case SQLITE_DONE: return false
+                    default: throw failure()
+                    }
+                }
+                var seen: [Int: Data] = [:]
+                var admitted: [Int: DurableStepObservation] = [:]
+                var admittedPayload: [Int: Data] = [:]
+                for row in rows {
+                    let unix = row.sample.unix
+                    let previousRaw = try retainedRaw(unix)
+                    let previous = try retainedReceipt(unix)
+                    guard previous == nil || previousRaw != nil else { throw failed }
+                    if let incoming = row.receipt {
+                        guard incoming.unix == unix, unix > 0, row.sample.header.version == 18,
+                              incoming.state == .barrier || incoming.matchesSelectedSample(row.sample),
+                              try autoreleasepool(invoking: { try encoder.encode(row.sample) }) == row.payload,
+                              try !hasConflict(unix),
+                              previous == nil || previous == incoming,
+                              admitted[unix] == nil || admitted[unix] == incoming else { throw failed }
+                        admitted[unix] = incoming
+                        admittedPayload[unix] = row.payload
+                        if incoming.state != .barrier { recoveryStepExplicitProofSeen = true }
+                    }
+                    let hasDifferentRaw = previousRaw.map { $0 != row.payload } == true
+                        || seen[unix].map { $0 != row.payload } == true
+                    if hasDifferentRaw {
+                        // This includes a raw candidate discarded by the ordinary
+                        // selector. An actual receipt and a competing candidate
+                        // must never certify a source in either input order.
+                        guard previous == nil, admitted[unix] == nil else { throw failed }
+                        guard try start(conflict, unix) == SQLITE_DONE else { throw failure() }
+                    }
+                    if seen[unix] == nil { seen[unix] = row.payload }
+                }
+                reset(raw); reset(receipt); reset(conflicted); reset(conflict)
+                let progress = try insert(rows.map(\.sample), stepEvidence: admitted, recoveringVerifiedSteps: true)
+                for (unix, value) in admitted {
+                    guard let expected = admittedPayload[unix],
+                          try retainedRaw(unix) == expected, try retainedReceipt(unix) == value else { throw failed }
+                }
+                reset(raw); reset(receipt)
+                return progress.changed
+            }
+        } catch { throw failed }
+    }
+
+    /// A partial raw read from any nonempty original could hide a competing
+    /// sample. Never promote positive recovered receipt authority on that basis.
+    func finishRecoveryStepEvidence() throws {
+        guard recoveryStepScopeStarted,
+              !recoveryStepHasUnverifiedRaw || !recoveryStepExplicitProofSeen else {
+            throw HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery cannot exclude competing step evidence in unreadable raw history")
+        }
+        try execute("DROP TABLE temp.recovery_step_raw_conflict")
+        recoveryStepScopeStarted = false
+    }
+
+    /// Read only today's indexed raw seconds. Legacy or other-device raw rows
+    /// break continuity, without fabricating ownership or rewriting history.
+    func durableStepSnapshot(source: String, now: Date, calendar: Calendar) throws -> DailyStepLedger.TodaySnapshot {
+        guard let source = DurableStepObservation.verifiedSource(source),
+              let end = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) else {
+            return .init(steps: nil, lastObservedAt: nil, lastIncreaseAt: nil)
+        }
+        let lower = Int(calendar.startOfDay(for: now).timeIntervalSince1970)
+        let upper = Int(end.timeIntervalSince1970)
+        let statement = try prepare("""
+            SELECT h.unix, e.device_identifier, e.state, e.counter, e.selector
+            FROM history_sample AS h
+            LEFT JOIN durable_step_observation_v1 AS e ON e.unix = h.unix
+            WHERE h.unix >= ? AND h.unix < ?
+            ORDER BY h.unix
+            """)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int64(statement, 1, Int64(lower)) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 2, Int64(upper)) == SQLITE_OK else { throw failure() }
+        var rows: [DurableStepObservation] = []
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw failure() }
+            let unix = Int(sqlite3_column_int64(statement, 0))
+            if sqlite3_column_type(statement, 2) == SQLITE_NULL {
+                rows.append(.barrier(unix: unix))
+            } else {
+                let row = try readDurableStepObservation(statement, unix: unix, column: 1)
+                rows.append(row.source == source ? row : .barrier(unix: unix))
+            }
+        }
+        return DailyStepLedger.durableSnapshot(rows, source: source)
+    }
+
     func migrateLegacyLiveRR(_ samples: [LiveSample]) throws -> Int {
         try migrateLegacyLiveRR(.samples(samples))
     }
@@ -2245,6 +3028,11 @@ final class HistoryDatabase {
 
         var priorHasher = SHA256()
         var targetHasher = SHA256()
+        // Discovery commonly verifies the same committed prefix. Hash that
+        // exact byte range once, but reuse its digest only after the existing
+        // prior-digest comparison succeeds. Never skip reading or validation.
+        let equalPrefix = expectedPriorBytes > 0 && targetPrefixBytes == expectedPriorBytes
+        var verifiedPriorDigest: String?
         var offset: Int64 = 0
 
         while offset < targetPrefixBytes {
@@ -2261,13 +3049,14 @@ final class HistoryDatabase {
             if expectedPriorBytes > 0 && offset < expectedPriorBytes {
                 priorHasher.update(data: chunk)
             }
-            targetHasher.update(data: chunk)
+            if !equalPrefix { targetHasher.update(data: chunk) }
             offset += Int64(chunk.count)
             if expectedPriorBytes > 0 && offset == expectedPriorBytes {
                 let priorDigest = priorHasher.finalize().map { String(format: "%02x", $0) }.joined()
                 guard priorDigest == expectedPriorSha256 else {
                     throw Failure(message: "Capture prefix digest mismatch — existing prefix modified.")
                 }
+                verifiedPriorDigest = priorDigest
             }
         }
 
@@ -2281,7 +3070,13 @@ final class HistoryDatabase {
             throw Failure(message: "Capture file changed or shrunk during prefix verification.")
         }
 
-        let targetDigest = targetHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let targetDigest: String
+        if equalPrefix {
+            guard let verifiedPriorDigest else { throw Failure(message: "Missing or inconsistent prior prefix digest.") }
+            targetDigest = verifiedPriorDigest
+        } else {
+            targetDigest = targetHasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }
         return (fileSize: sizeAfter, prefixBytes: targetPrefixBytes, prefixSha256: targetDigest)
     }
 
@@ -3911,6 +4706,68 @@ final class HistoryDatabase {
         )
     }
 
+    /// Preserve readable, known capture identity and its original prefix/error.
+    /// Derived replay completion and offsets belong to the rebuilt archive and
+    /// are reset, so an unchanged file is re-evaluated rather than skipped.
+    func salvageCaptureInventoryRow(_ statement: OpaquePointer) throws {
+        let trustedConfidences: Set<String> = [
+            "explicit_runtime", "verified_registry", "owner_confirmed_same_band", "verified_payload_anchor"
+        ]
+        let failed = HistoryCorruptionRecovery.AuthorityBlocked(reason: "History recovery cannot verify capture ownership metadata")
+        guard let confidence = Self.salvageText(statement, column: 2, maxBytes: 128) else { throw failed }
+        // Retain the old policy: unattributed/unverified entries never become an
+        // owner claim. Their bytes remain in the immutable original evidence.
+        guard trustedConfidences.contains(confidence) else { return }
+        guard let filename = Self.salvageText(statement, column: 0, maxBytes: 255),
+              let source = Self.salvageText(statement, column: 1, maxBytes: 128),
+              Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source),
+              Self.salvageText(statement, column: 8, maxBytes: 128) != nil,
+              [4, 20].allSatisfy({ sqlite3_column_type(statement, $0) == SQLITE_FLOAT
+                  || sqlite3_column_type(statement, $0) == SQLITE_INTEGER }),
+              ([3, 5, 6, 7] + Array(9...18) + [21, 22, 24, 25, 26]).allSatisfy({
+                  sqlite3_column_type(statement, Int32($0)) == SQLITE_INTEGER
+                      && sqlite3_column_int64(statement, Int32($0)) >= 0
+              }) else { throw failed }
+        guard sqlite3_column_type(statement, 19) == SQLITE_NULL
+                || Self.salvageText(statement, column: 19, maxBytes: 4096) != nil,
+              sqlite3_column_type(statement, 23) == SQLITE_NULL
+                || Self.salvageText(statement, column: 23, maxBytes: 64) != nil else { throw failed }
+        var entry = Self.decodeCaptureInventoryRow(statement)
+        guard entry.modifiedUnix.isFinite, entry.updatedUnix.isFinite,
+              sqlite3_column_int(statement, 6) <= 1, sqlite3_column_int(statement, 7) <= 1,
+              entry.byteOffset <= entry.fileSize, entry.committedOffset <= entry.fileSize,
+              entry.decodedOffset <= entry.fileSize,
+              entry.prefixBytes <= entry.fileSize,
+              (entry.prefixBytes == 0 && sqlite3_column_type(statement, 23) == SQLITE_NULL)
+                  || (entry.prefixBytes > 0 && entry.prefixSha256?.utf8.count == 64
+                      && entry.prefixSha256?.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) == true),
+              confidence != "owner_confirmed_same_band" || (entry.fileSize > 0 && entry.modifiedUnix > 0)
+        else { throw failed }
+        // A predecessor prefixless registration remains exactly prefixless; this
+        // cannot manufacture a new verified digest or claim a new source.
+        entry.byteOffset = 0
+        entry.committedOffset = 0
+        entry.decodedOffset = 0
+        entry.anchorCheckedRevisionCount = 0
+        entry.v18Complete = false
+        entry.revisionComplete = false
+        if entry.status == "completed" || entry.status == "completed_v18_only" { entry.status = "pending" }
+
+        if var existing = try captureInventoryEntry(filename: filename) {
+            // Different evidence copies cannot silently overwrite ownership or
+            // erase an earlier prefix/rejection. Exact repeated copies are safe.
+            guard existing.source == source, existing.sourceConfidence == confidence,
+                  existing.fileSize == entry.fileSize, existing.modifiedUnix == entry.modifiedUnix,
+                  existing.prefixBytes == entry.prefixBytes, existing.prefixSha256 == entry.prefixSha256,
+                  existing.lastError == nil || entry.lastError == nil || existing.lastError == entry.lastError
+            else { throw failed }
+            existing.lastError = existing.lastError ?? entry.lastError
+            try upsertCaptureInventoryCheckpoint(existing)
+        } else {
+            try upsertCaptureInventoryCheckpoint(entry)
+        }
+    }
+
     func upsertCaptureInventoryCheckpoint(_ entry: CaptureInventoryEntry) throws {
         if let existing = try attributedSource(forCapture: entry.filename),
            let nextSource = entry.source, !nextSource.isEmpty, existing != nextSource {
@@ -4017,6 +4874,9 @@ final class HistoryDatabase {
         try transaction {
             var v18Inserted = 0
             if !v18Samples.isEmpty {
+                // Legacy capture attribution is not an authenticated step
+                // admission. Exact existing payload replay leaves its prior
+                // proof alone; newly selected / conflicting raw is unowned.
                 v18Inserted = try insert(v18Samples).changed
             }
             var revisionOutcome = RevisionInsertOutcome()
@@ -4975,6 +5835,264 @@ final class HistoryDatabase {
     /// Called only after every batch of a stable raw capture has committed.
     func markRawReplayComplete(key: String, fingerprint: String) throws {
         try transaction { try setMetadata(key, value: fingerprint) }
+    }
+
+    // Backup provenance only. These private history_meta receipts never authorize a
+    // history ACK, change capture attribution, or affect normal raw transaction admission.
+    enum BackupCaptureMetadataKind: String, Codable { case registration, checkpoint }
+    enum BackupCaptureMetadataFailure: String, Codable { case retryable, rejectedSource, rejectedPrefix }
+    struct BackupCapturePrefixAnchor: Codable, Equatable {
+        let bytes: Int64
+        let digest: String
+
+        var valid: Bool {
+            bytes > 0 && digest.utf8.count == 64
+                && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+    }
+    struct BackupCaptureMetadataIssue: Codable {
+        private(set) var version = 1
+        let sourceDigest: String
+        private(set) var requiredPrefixBytes: Int64
+        private(set) var anchors: [BackupCapturePrefixAnchor]
+        private(set) var requiresReview: Bool
+        private(set) var failure: BackupCaptureMetadataFailure
+
+        static let maximumAnchors = 4
+
+        var valid: Bool {
+            version == 1 && sourceDigest.utf8.count == 64 && requiredPrefixBytes >= 0
+                && sourceDigest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                && anchors.count <= Self.maximumAnchors && anchors.allSatisfy { $0.valid }
+        }
+
+        init(sourceDigest: String, requiredPrefixBytes: Int64, anchors: [BackupCapturePrefixAnchor],
+             failure: BackupCaptureMetadataFailure) {
+            self.sourceDigest = sourceDigest
+            self.requiredPrefixBytes = requiredPrefixBytes
+            self.anchors = []
+            self.failure = failure
+            self.requiresReview = false
+            merge(sourceDigest: sourceDigest, requiredPrefixBytes: requiredPrefixBytes,
+                  anchors: anchors, failure: failure)
+        }
+
+        mutating func merge(sourceDigest: String, requiredPrefixBytes: Int64,
+                            anchors: [BackupCapturePrefixAnchor], failure: BackupCaptureMetadataFailure) {
+            // A different asserted owner is not resolved by a later assertion that
+            // merely happens to match one of the competing sources.
+            if sourceDigest != self.sourceDigest { requiresReview = true }
+            self.requiredPrefixBytes = max(self.requiredPrefixBytes, requiredPrefixBytes)
+            for anchor in anchors {
+                guard anchor.valid else { requiresReview = true; continue }
+                if self.anchors.contains(anchor) { continue }
+                if self.anchors.contains(where: { $0.bytes == anchor.bytes && $0.digest != anchor.digest }) {
+                    requiresReview = true
+                }
+                // Bounded evidence; overflowing cannot turn uncertainty into success.
+                guard self.anchors.count < Self.maximumAnchors else { requiresReview = true; continue }
+                self.anchors.append(anchor)
+            }
+            if failure != .retryable { self.failure = failure }
+            if failure == .rejectedPrefix,
+               !anchors.contains(where: { $0.bytes == requiredPrefixBytes && $0.valid }) {
+                // The rejected target's original content was never verified.
+                // A later file of the same length alone cannot resolve that evidence.
+                requiresReview = true
+            }
+        }
+    }
+
+    struct BackupCaptureMetadataIssueReceipt {
+        let issue: BackupCaptureMetadataIssue
+        fileprivate let key: String
+        fileprivate let encoded: String
+    }
+
+    private static let backupCaptureIssuePrefix = "backup-capture-metadata-v1:"
+
+    static func backupCaptureDigest(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func backupCaptureIssueKey(filename: String, kind: BackupCaptureMetadataKind) -> String {
+        backupCaptureIssuePrefix + kind.rawValue + ":" + backupCaptureDigest(filename)
+    }
+
+    func backupCaptureMetadataIssue(filename: String, kind: BackupCaptureMetadataKind) throws
+        -> BackupCaptureMetadataIssueReceipt? {
+        let key = Self.backupCaptureIssueKey(filename: filename, kind: kind)
+        let statement = try prepare("SELECT value FROM history_meta WHERE key = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let bytes = Int(sqlite3_column_bytes(statement, 0))
+        guard bytes <= 4096, let raw = sqlite3_column_text(statement, 0) else {
+            throw Failure(message: "Unverified backup capture metadata receipt.")
+        }
+        let encoded = String(cString: raw)
+        guard encoded.utf8.count == bytes,
+              let issue = try? decoder.decode(BackupCaptureMetadataIssue.self, from: Data(encoded.utf8)),
+              issue.valid,
+              kind == .registration
+                  ? issue.requiredPrefixBytes == 0 && issue.anchors.isEmpty && issue.failure != .rejectedPrefix
+                  : issue.requiredPrefixBytes > 0 else {
+            throw Failure(message: "Unverified backup capture metadata receipt.")
+        }
+        return BackupCaptureMetadataIssueReceipt(issue: issue, key: key, encoded: encoded)
+    }
+
+    /// The receipt preserves failed metadata requirements without overwriting a raw
+    /// row or an earlier, contradictory assertion. One small row per file and kind.
+    func recordBackupCaptureMetadataIssue(filename: String, source: String, kind: BackupCaptureMetadataKind,
+                                          requiredPrefixBytes: Int64, anchors: [BackupCapturePrefixAnchor],
+                                          failure reason: BackupCaptureMetadataFailure) throws {
+        guard Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source),
+              kind == .registration
+                  ? requiredPrefixBytes == 0 && anchors.isEmpty && reason != .rejectedPrefix
+                  : requiredPrefixBytes > 0 else {
+            throw Failure(message: "Invalid backup capture metadata requirement.")
+        }
+        let sourceDigest = Self.backupCaptureDigest(source)
+        let key = Self.backupCaptureIssueKey(filename: filename, kind: kind)
+        try transaction {
+            var issue = try backupCaptureMetadataIssue(filename: filename, kind: kind)?.issue
+                ?? BackupCaptureMetadataIssue(sourceDigest: sourceDigest,
+                    requiredPrefixBytes: requiredPrefixBytes, anchors: [], failure: .retryable)
+            issue.merge(sourceDigest: sourceDigest, requiredPrefixBytes: requiredPrefixBytes,
+                        anchors: anchors, failure: reason)
+            guard issue.valid,
+                  let encoded = String(data: try encoder.encode(issue), encoding: .utf8),
+                  encoded.utf8.count <= 4096 else {
+                throw Failure(message: "Cannot retain backup capture metadata requirement.")
+            }
+            try setMetadata(key, value: encoded)
+        }
+    }
+
+    /// Caller has verified the exact durable source/prefix, including saved anchors.
+    /// CAS prevents a later unresolved assertion from being accidentally removed.
+    func clearVerifiedBackupCaptureMetadataIssue(filename: String, source: String,
+                                                  kind: BackupCaptureMetadataKind,
+                                                  receipt: BackupCaptureMetadataIssueReceipt,
+                                                  verifiedPrefixBytes: Int64 = 0,
+                                                  verifiedPrefixSha256: String? = nil) throws {
+        let key = Self.backupCaptureIssueKey(filename: filename, kind: kind)
+        guard !receipt.issue.requiresReview, receipt.key == key,
+              receipt.issue.sourceDigest == Self.backupCaptureDigest(source) else { return }
+        try transaction {
+            // Recheck the durable proof in the same transaction that clears the
+            // marker; another connection cannot swap the verified metadata under us.
+            guard let entry = try captureInventoryEntry(filename: filename), entry.source == source,
+                  BackupCaptureVerification.trustedConfidences.contains(entry.sourceConfidence) else { return }
+            if kind == .checkpoint {
+                guard verifiedPrefixBytes >= receipt.issue.requiredPrefixBytes,
+                      entry.prefixBytes == verifiedPrefixBytes,
+                      let verifiedPrefixSha256, entry.prefixSha256 == verifiedPrefixSha256 else { return }
+            }
+            let statement = try prepare("DELETE FROM history_meta WHERE key = ? AND value = ?")
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 2, receipt.encoded, -1, transient) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+        }
+    }
+
+    /// Read-only archives predating history_meta have no recorded issue receipts.
+    /// Unknown/corrupt issue contents still count as unresolved rather than success.
+    func unresolvedBackupCaptureMetadataCount() throws -> Int {
+        guard !(try tableColumns("history_meta")).isEmpty else { return 0 }
+        let statement = try prepare("SELECT COUNT(*) FROM history_meta WHERE substr(key, 1, ?) = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int(statement, 1, Int32(Self.backupCaptureIssuePrefix.utf8.count)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 2, Self.backupCaptureIssuePrefix, -1, transient) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW else { throw failure() }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// Older backups can have no capture inventory or the known predecessor
+    /// schema (before the six prefix/offset additions). Do not manufacture
+    /// current proof for those legacy rows, or treat an unknown schema/SQL
+    /// failure as a valid empty inventory. Present prefix evidence or a runtime
+    /// source assertion requires the current complete schema; malformed pairs
+    /// are never classified as prefixless legacy evidence.
+    func backupCaptureInventoryEntry(filename: String, requiresCurrentSchema: Bool) throws -> CaptureInventoryEntry? {
+        let columns = try tableColumns("capture_inventory")
+        if columns.isEmpty {
+            if requiresCurrentSchema { throw BackupCaptureVerification.Failure(reason: .unverifiedCapture) }
+            return nil
+        }
+        let legacy: Set<String> = [
+            "filename", "source", "source_confidence", "file_size", "modified_unix", "byte_offset",
+            "v18_complete", "revision_complete", "status", "attempted_records", "valid_records",
+            "newly_inserted_records", "exact_duplicates", "cross_transport_duplicates",
+            "conflicting_payloads", "rejected_records", "failed_transactions", "unattributed_records",
+            "durably_persisted_records", "last_error", "updated_unix"
+        ]
+        let additions: Set<String> = [
+            "retained_bytes", "prefix_bytes", "prefix_sha256", "decoded_offset",
+            "committed_offset", "anchor_checked_revision_count"
+        ]
+        let current = legacy.union(additions)
+        let isCurrent = columns == current
+        guard isCurrent || (!requiresCurrentSchema && legacy.isSubset(of: columns) && columns.isSubset(of: current)) else {
+            throw BackupCaptureVerification.Failure(reason: .unverifiedCapture)
+        }
+        let prefixColumn = columns.contains("prefix_bytes") ? "prefix_bytes" : "0"
+        let digestColumn = columns.contains("prefix_sha256") ? "prefix_sha256" : "NULL"
+        let statement = try prepare("SELECT source, last_error, \(prefixColumn), \(digestColumn) FROM capture_inventory WHERE filename = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_text(statement, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(statement)
+        if status == SQLITE_DONE { return nil }
+        guard status == SQLITE_ROW else { throw failure() }
+        let lastError = sqlite3_column_text(statement, 1).map { String(cString: $0) }
+        if BackupCaptureVerification.hasRejectedProvenanceError(lastError) {
+            throw BackupCaptureVerification.Failure(reason: .metadataRejected)
+        }
+        if let source = sqlite3_column_text(statement, 0), !String(cString: source).isEmpty {
+            // Check the original SQL pair before the ordinary inventory decoder
+            // normalizes empty digest strings. Only integer zero and NULL are
+            // genuinely prefixless; a malformed half-pair is not legacy.
+            let lengthType = sqlite3_column_type(statement, 2)
+            let length = sqlite3_column_int64(statement, 2)
+            let digestType = sqlite3_column_type(statement, 3)
+            let genuinelyPrefixless = lengthType == SQLITE_INTEGER && length == 0 && digestType == SQLITE_NULL
+            let currentPrefixShape = isCurrent && lengthType == SQLITE_INTEGER && length > 0 && digestType == SQLITE_TEXT
+            guard genuinelyPrefixless || currentPrefixShape else {
+                throw BackupCaptureVerification.Failure(reason: .unverifiedCapture)
+            }
+        }
+        return isCurrent ? try captureInventoryEntry(filename: filename) : nil
+    }
+
+    /// Fixed-category, redacted summary used solely for strict backup admission.
+    /// Read one bounded receipt at a time; a corrupt receipt is unresolved,
+    /// never a reason to ignore provenance.
+    func backupCaptureMetadataIssueSummary() throws -> (retryable: Int, rejected: Int) {
+        guard !(try tableColumns("history_meta")).isEmpty else { return (0, 0) }
+        let statement = try prepare("SELECT value FROM history_meta WHERE substr(key, 1, ?) = ?")
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_int(statement, 1, Int32(Self.backupCaptureIssuePrefix.utf8.count)) == SQLITE_OK,
+              sqlite3_bind_text(statement, 2, Self.backupCaptureIssuePrefix, -1, transient) == SQLITE_OK else {
+            throw failure()
+        }
+        var retryable = 0, rejected = 0
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return (retryable, rejected) }
+            guard status == SQLITE_ROW else { throw failure() }
+            if sqlite3_column_bytes(statement, 0) <= 4096,
+               let raw = sqlite3_column_text(statement, 0),
+               let issue = try? decoder.decode(BackupCaptureMetadataIssue.self, from: Data(String(cString: raw).utf8)),
+               issue.valid, !issue.requiresReview, issue.failure == .retryable {
+                retryable += 1
+            } else {
+                rejected += 1
+            }
+        }
     }
 
     private func setMetadata(_ key: String, value: String) throws {

@@ -4,6 +4,9 @@ import ZIPFoundation
 
 final class FoodDiaryPrivacyTests: XCTestCase {
     func testPrivateDiaryIsAbsentFromDiagnosticAndFullBackupArchives() throws {
+        let suite = "strap.tests.food.privacy.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let support = root.appendingPathComponent("support")
         let documents = root.appendingPathComponent("documents")
@@ -20,7 +23,8 @@ final class FoodDiaryPrivacyTests: XCTestCase {
         try privateBytes.write(to: file)
         for full in [false, true] {
             let zip = try PersistenceDiagnostics.write(support: support, documents: documents,
-                preferences: ["strap.nutrition.diary.v1": privateBytes], destinationDirectory: root, fullBackup: full)
+                preferences: ["strap.nutrition.diary.v1": privateBytes], destinationDirectory: root, fullBackup: full,
+                defaults: defaults)
             let archive = try Archive(url: zip, accessMode: .read)
             XCTAssertFalse(archive.contains { $0.path.contains("StrapNutrition") || $0.path.contains("diary-v1") })
             for member in archive where member.path == "manifest.json" || member.path == "persisted-records.plist" {

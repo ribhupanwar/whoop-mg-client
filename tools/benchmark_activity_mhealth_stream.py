@@ -42,7 +42,7 @@ def fixed_stream(lines, feature_fn):
                         for k, x in enumerate(p[14:20]))
         except ValueError:
             row = ()
-        block.append(row if len(row) == 6 and all(map(math.isfinite, row)) else None)
+        block.append(row if len(p) == 24 and len(row) == 6 and all(map(math.isfinite, row)) else None)
         if len(block) == WIDTH:
             vector = None
             if all(r is not None for r in block):

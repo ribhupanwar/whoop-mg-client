@@ -326,8 +326,6 @@ struct LiveMeasurementShadowWindow: Equatable {
                     stats.staleBufferedRejected += 1
                     return .rejectedStaleBuffered
                 }
-                // PacketProvenance stores the synchronization flag, not ClockResolution.clockVerified.
-                // The rejection, stale-buffer and resolved measurement checks remain mandatory.
                 guard prov.clockSynchronized, let mUnix = prov.measurementUnix, mUnix.isFinite else {
                     stats.invalidClockRejected += 1
                     return .rejectedInvalidOrUnsyncedClock

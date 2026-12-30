@@ -120,6 +120,42 @@ enum StepCounter {
         var total = 0
         var previous: (unix: Int, value: Int, source: Int?)?
         var sawValidCounter = false
+        func consume(_ sample: V18Sample) {
+            if !sample.wearing {
+                previous = nil
+                return
+            }
+            guard let value = sample.stepCounter,
+                  (0..<modulus).contains(value) else { return }
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            guard isQualifiedStepSource(source) else {
+                previous = nil
+                return
+            }
+            sawValidCounter = true
+            guard let before = previous, before.source == source else {
+                previous = (sample.unix, value, source)
+                return
+            }
+            // Replayed historical records can share a timestamp. Counting
+            // either delta would manufacture steps and distort activity gait.
+            guard sample.unix > before.unix else { return }
+            let seconds = sample.unix - before.unix
+            let change = delta(from: before.value, to: value, seconds: seconds)
+            // A counter reset or a gap cannot prove steps happened in the
+            // missing interval. Keep only plausible continuous deltas.
+            if seconds <= 10 && change <= maxStepsPerSecond * seconds {
+                total += change
+            }
+            previous = (sample.unix, value, source)
+        }
+        // Canonical SQLite history and trailing rate windows are normally
+        // already chronological and unique. Verify the invariant, then
+        // treat each row as its one-element second group without a dictionary.
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            for sample in samples { consume(sample) }
+            return sawValidCounter ? total : nil
+        }
         // Group before filtering nil counters so off-wrist rows break continuity
         // even when stepCounter itself is nil.
         let grouped = Dictionary(grouping: samples, by: { $0.unix })
@@ -139,30 +175,8 @@ enum StepCounter {
                 previous = nil
                 continue
             }
-            guard let sample = counterRecords.first,
-                  let value = sample.stepCounter,
-                  (0..<modulus).contains(value) else { continue }
-            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
-            guard isQualifiedStepSource(source) else {
-                previous = nil
-                continue
-            }
-            sawValidCounter = true
-            guard let before = previous, before.source == source else {
-                previous = (sample.unix, value, source)
-                continue
-            }
-            // Replayed historical records can share a timestamp. Counting
-            // either delta would manufacture steps and distort activity gait.
-            guard sample.unix > before.unix else { continue }
-            let seconds = sample.unix - before.unix
-            let change = delta(from: before.value, to: value, seconds: seconds)
-            // A counter reset or a gap cannot prove steps happened in the
-            // missing interval. Keep only plausible continuous deltas.
-            if seconds <= 10 && change <= maxStepsPerSecond * seconds {
-                total += change
-            }
-            previous = (sample.unix, value, source)
+            guard let sample = counterRecords.first else { continue }
+            consume(sample)
         }
         return sawValidCounter ? total : nil
     }

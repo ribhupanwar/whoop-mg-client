@@ -154,7 +154,11 @@ enum SleepReport {
         guard let baseline, baseline.days >= Recovery.minBaselineDays,
               period.endUnix >= period.startUnix else { return nil }
         var buckets: [Int: [V18Sample]] = [:]
-        for row in HistoricalCaptureRecovery.merged(samples).values {
+        // Canonical choice is per integer second; keep every candidate in
+        // the exact report window, then merge. Outside seconds cannot affect
+        // the winner or any of the window calculations below.
+        let nightSamples = samples.filter { $0.unix >= period.startUnix && $0.unix <= period.endUnix }
+        for row in HistoricalCaptureRecovery.merged(nightSamples).values {
             guard row.wearing, row.unix >= period.startUnix, row.unix <= period.endUnix,
                   row.rrIntervalsMS.contains(where: { (300...2000).contains($0) }) else { continue }
             buckets[(row.unix - period.startUnix) / stressWindowS, default: []].append(row)

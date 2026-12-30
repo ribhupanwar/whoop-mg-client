@@ -394,7 +394,7 @@ struct FoodDiaryView: View {
             Button("Export private food diary JSON") { exportDiary() }.disabled(busy || !loaded)
             Button("Merge a food diary JSON") { importing = true }.disabled(busy || !loaded)
         } header: { Text("Local diary backup") } footer: {
-            Text("This separate file is not in STRAP sensor backups or diagnostic ZIPs. Export it yourself before reinstalling. It contains private meal entries and is not encrypted; choose a trusted destination. Restore merges exact duplicates and refuses conflicting IDs.")
+            Text("Food Diary is separate from automatic, standard and large STRAP backups, diagnostic ZIPs and iOS device backups. Export this private JSON yourself before reinstalling. It contains private meal entries and is not encrypted; choose a trusted destination and check that the file is available there. STRAP does not verify destination bytes or cloud upload. Restore merges exact duplicates and refuses conflicting IDs.")
         }
     }
 
