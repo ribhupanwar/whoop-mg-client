@@ -365,23 +365,33 @@ actor DailyLocalBackup {
         expectedReceipt: VerifiedReceipt? = nil,
         supportDirectory: URL? = nil, defaults: UserDefaults = .standard,
         keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore,
-        cancellation: ChunkedBackupRepository.ReceiptProofCancellation? = nil)
+        cancellation: ChunkedBackupRepository.ReceiptProofCancellation? = nil,
+        includeRedactedStage: Bool = false)
         throws -> ChunkedBackupRepository.PriorCaptureEvidence {
         if cancellation?.isCancelled == true { throw CancellationError() }
-        guard !running, let receipt=Self.recordedReceipt(defaults),
+        guard !running else {
+            throw ChunkedBackupRepository.priorEvidenceFailure(.repositoryUnavailable,includeRedactedStage:includeRedactedStage)
+        }
+        guard let receipt=Self.recordedReceipt(defaults),
               expectedReceipt == nil || expectedReceipt == receipt,
               let support=supportDirectory ?? FileManager.default.urls(
                   for:.applicationSupportDirectory,in:.userDomainMask).first
-        else { throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable }
-        let repository=try Self.priorEvidenceRepository(support:support,receipt:receipt,keyStore:keyStore)
+        else { throw ChunkedBackupRepository.priorEvidenceFailure(.receiptOrContext,includeRedactedStage:includeRedactedStage) }
+        let repository: ChunkedBackupRepository
+        do { repository=try Self.priorEvidenceRepository(support:support,receipt:receipt,keyStore:keyStore) }
+        catch {
+            if includeRedactedStage { throw ChunkedBackupRepository.PriorEvidenceDiagnostic(stage:.keyOrEnvelope) }
+            throw error
+        }
         // Existing private support parent, no dedicated persistent scratch
         // directory creation and no reuse of unknown interrupted artifacts.
         let target=support.appendingPathComponent(".backup-recovery-evidence-"+UUID().uuidString,isDirectory:true)
         let result=try repository.inspectPriorCaptureEvidence(receipt,
-            captureName:filename,scratchDestination:target,cancellation:cancellation)
+            captureName:filename,scratchDestination:target,cancellation:cancellation,
+            includeRedactedStage:includeRedactedStage)
         if cancellation?.isCancelled == true { throw CancellationError() }
         guard Self.recordedReceipt(defaults)==receipt else {
-            throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+            throw ChunkedBackupRepository.priorEvidenceFailure(.priorRecheck,includeRedactedStage:includeRedactedStage)
         }
         return result
     }
@@ -398,12 +408,14 @@ actor DailyLocalBackup {
     // a mutable UserDefaults object across an async lease or actor hop.
     func inspectRecordedPriorCaptureForRecoveryPreview(filename:String,expectedReceipt:VerifiedReceipt,
         supportDirectory:URL?,isolatedDefaultsSuite:String?,
-        cancellation:ChunkedBackupRepository.ReceiptProofCancellation) throws -> ChunkedBackupRepository.PriorCaptureEvidence {
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation,
+        includeRedactedStage:Bool=false) throws -> ChunkedBackupRepository.PriorCaptureEvidence {
         guard let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite) else {
-            throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+            throw ChunkedBackupRepository.priorEvidenceFailure(.receiptOrContext,includeRedactedStage:includeRedactedStage)
         }
         return try inspectRecordedPriorCaptureEvidence(filename:filename,expectedReceipt:expectedReceipt,
-            supportDirectory:supportDirectory,defaults:defaults,cancellation:cancellation)
+            supportDirectory:supportDirectory,defaults:defaults,cancellation:cancellation,
+            includeRedactedStage:includeRedactedStage)
     }
 
     /// Exact receipt and manifest re-observation after a separately scoped

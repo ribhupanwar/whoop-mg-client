@@ -50,7 +50,8 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
 
     private let priorCaptureName = "capture-20261225-010203-00000000-1111-2222-3333-444444444444.jsonl"
 
-    private func selectedPriorFixture(prefixless: Bool = false, issueSQL: String? = nil)
+    private func selectedPriorFixture(prefixless: Bool = false, issueSQL: String? = nil,
+                                      innerPurpose: String = "strap-backup")
         throws -> (DailyLocalBackup.VerifiedReceipt,Int64,Data,ChunkedBackupRepository.Snapshot) {
         let fm=FileManager.default
         let captures=source.appendingPathComponent("captures",isDirectory:true)
@@ -91,7 +92,7 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         let records=try names.map {try PersistenceDiagnostics.fileRecord(source.appendingPathComponent($0),relativePath:$0)}
         let date=Date(timeIntervalSince1970:1_700_000_000)
         let summary=try PersistenceDiagnostics.inspectSnapshot(history)
-        let manifest=PersistenceDiagnostics.Manifest(formatVersion:1,purpose:"strap-backup",createdAt:date,
+        let manifest=PersistenceDiagnostics.Manifest(formatVersion:1,purpose:innerPurpose,createdAt:date,
             bundleIdentifier:"synthetic.test",build:"fixture",algorithmVersion:1,database:summary,files:records,
             persistedRecords:[],missing:[],note:"synthetic selected proof fixture",deviceIdentity:nil)
         let encoder=JSONEncoder()
@@ -104,6 +105,263 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         let receipt=DailyLocalBackup.VerifiedReceipt(version:1,identity:identity,innerCreatedAt:date,
             verifiedAt:date.addingTimeInterval(1))
         return (receipt,Int64(records.first(where:{$0.path=="history.sqlite"})!.bytes),capture,snap)
+    }
+
+    func testRecoveryPreviewReportRetainsOutcomesAndOnlyAddsFixedPriorStage() {
+        for stage in ChunkedBackupRepository.PriorEvidenceStage.allCases {
+            let report = BackupRecoveryPreview.Report(.priorUnavailable, priorStage: stage)
+            XCTAssertEqual(report.outcome, .priorUnavailable)
+            XCTAssertEqual(report.priorStage, stage)
+            XCTAssertTrue(report.message.hasPrefix(BackupRecoveryPreview.priorUnavailable.message))
+            XCTAssertTrue(report.message.contains("This is not a verified backup."))
+            XCTAssertTrue(report.message.contains("Check stopped at:"))
+            XCTAssertFalse(report.message.contains(priorCaptureName))
+            XCTAssertFalse(report.message.contains("synthetic-owner"))
+        }
+        let others: [BackupRecoveryPreview] = [.candidate, .noCandidate, .noPriorReceipt,
+            .insufficientSpace, .currentUnavailable, .evidenceMismatch, .cancelled, .alreadyChecking]
+        for outcome in others {
+            let report = BackupRecoveryPreview.Report(outcome, priorStage: .outerManifest)
+            XCTAssertEqual(report.outcome, outcome)
+            XCTAssertNil(report.priorStage)
+            XCTAssertEqual(report.message, outcome.message)
+        }
+        XCTAssertEqual(BackupRecoveryPreview.Report(.priorUnavailable).priorStage, .unspecified)
+    }
+
+    func testPriorDiagnosticsClassifyRealReadFailuresWithoutChangingLegacyResult() throws {
+        let fm = FileManager.default
+        let target = base.appendingPathComponent("classified-proof")
+        let (receipt, dbBytes, _, snapshot) = try selectedPriorFixture()
+        repository.availableBytes = { _ in dbBytes }
+        let alternate = "capture-20261226-010203-00000000-1111-2222-3333-444444444444.jsonl"
+        func expect(_ stage: ChunkedBackupRepository.PriorEvidenceStage,
+                    name: String? = nil, destination: URL? = nil,
+                    file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt,
+                captureName: name ?? priorCaptureName, scratchDestination: destination ?? target,
+                includeRedactedStage: true), file: file, line: line) { error in
+                XCTAssertEqual((error as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, stage,
+                               file: file, line: line)
+                XCTAssertFalse(error.localizedDescription.contains(self.priorCaptureName))
+                XCTAssertFalse(error.localizedDescription.contains(receipt.identity.id))
+            }
+            XCTAssertFalse(fm.fileExists(atPath: target.path))
+            XCTAssertFalse(fm.fileExists(atPath: target.path + ".partial"))
+        }
+        let proof = try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, includeRedactedStage: true)
+        XCTAssertEqual(proof.stagedDatabaseBytes, dbBytes)
+        expect(.receiptOrContext, name: "unsupported.jsonl")
+        expect(.selectedCaptureAbsent, name: alternate)
+        XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt, captureName: alternate,
+            scratchDestination: target)) {
+            XCTAssertEqual($0 as? ChunkedBackupRepository.PriorCaptureEvidenceFailure, .unavailable)
+        }
+
+        let lock = repository.root.appendingPathComponent(".lock")
+        let lockBefore = try Data(contentsOf: lock)
+        try fm.removeItem(at: lock)
+        expect(.repositoryUnavailable)
+        try lockBefore.write(to: lock)
+
+        let manifest = repository.root.appendingPathComponent("snapshots/" + snapshot.id + ".json")
+        let manifestBefore = try Data(contentsOf: manifest)
+        try fm.removeItem(at: manifest)
+        expect(.outerManifest)
+        try manifestBefore.write(to: manifest)
+
+        let occupied = base.appendingPathComponent("occupied")
+        let sentinel = Data("untouched".utf8)
+        try sentinel.write(to: occupied)
+        expect(.scratchIO, destination: occupied)
+        XCTAssertEqual(try Data(contentsOf: occupied), sentinel)
+
+        let raw = try XCTUnwrap(snapshot.files.first { $0.path == "captures/" + priorCaptureName })
+        let chunk = try XCTUnwrap(raw.chunks.first)
+        let chunkURL = repository.root.appendingPathComponent("chunks/" + String(chunk.prefix(2)) + "/" + chunk)
+        let chunkBefore = try Data(contentsOf: chunkURL)
+        try fm.removeItem(at: chunkURL)
+        expect(.selectedFileReadOrIO)
+        try chunkBefore.write(to: chunkURL)
+
+        repository.availableBytes = { _ in 0 }
+        XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, includeRedactedStage: true)) {
+            XCTAssertEqual($0 as? ChunkedBackupRepository.PriorCaptureEvidenceFailure, .insufficientSpace)
+        }
+        let cancelled = ChunkedBackupRepository.ReceiptProofCancellation()
+        cancelled.cancel()
+        XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, cancellation: cancelled, includeRedactedStage: true)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+
+        // External disappearance after initial exact manifest observation:
+        // only this synthetic fixture is mutated, never an installed archive.
+        var removed = false
+        repository.availableBytes = { _ in
+            if !removed { removed = true; try? fm.removeItem(at: manifest) }
+            return dbBytes
+        }
+        expect(.priorRecheck)
+        XCTAssertTrue(removed)
+        XCTAssertFalse(fm.fileExists(atPath: manifest.path))
+        try manifestBefore.write(to: manifest)
+        repository.availableBytes = { _ in dbBytes }
+        XCTAssertEqual(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, includeRedactedStage: true).rawSHA256, proof.rawSHA256)
+        XCTAssertEqual(try repository.identityStatus(receipt.identity), .matches)
+    }
+
+    func testPriorDiagnosticSeparatesInnerManifestDatabaseAndArchivedRowFailure() throws {
+        let target = base.appendingPathComponent("classified-row-proof")
+        func check(_ stage: ChunkedBackupRepository.PriorEvidenceStage,
+                   _ fixture: (DailyLocalBackup.VerifiedReceipt, Int64, Data, ChunkedBackupRepository.Snapshot),
+                   file: StaticString = #filePath, line: UInt = #line) {
+            repository.availableBytes = { _ in fixture.1 }
+            XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(fixture.0,
+                captureName: priorCaptureName, scratchDestination: target,
+                includeRedactedStage: true), file: file, line: line) { error in
+                XCTAssertEqual((error as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, stage,
+                               file: file, line: line)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path + ".partial"))
+        }
+        check(.innerManifestOrFileMap, try selectedPriorFixture(innerPurpose: "synthetic-not-backup"))
+        repository.availableBytes = { _ in Int64.max }
+        check(.priorRow, try selectedPriorFixture(prefixless: true))
+        repository.availableBytes = { _ in Int64.max }
+        check(.priorRow, try selectedPriorFixture(issueSQL: "DELETE FROM capture_inventory"))
+        repository.availableBytes = { _ in Int64.max }
+        check(.priorDatabase, try selectedPriorFixture(issueSQL:
+            "INSERT INTO history_meta(key,value) VALUES(CAST('backup-capture-metadata-v1:synthetic' AS BLOB),'{}')"))
+    }
+
+    func testPriorDiagnosticReceiptAndKeyStageLeavesReceiptAndKeysUnchanged() async throws {
+        let support = base.appendingPathComponent("support", isDirectory: true)
+        repository = ChunkedBackupRepository(root: support.appendingPathComponent("daily-backups/repository", isDirectory: true))
+        repository.reserveBytes = 0
+        repository.keys = try BackupKeys(master: bytes(32, seed: 95))
+        let (receipt, _, _, _) = try selectedPriorFixture()
+        XCTAssertEqual(receipt.identity.version, 2)
+        let suite = "classified-evidence-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let actor = DailyLocalBackup()
+        let store = InMemoryBackupKeyStore()
+        do {
+            _ = try await actor.inspectRecordedPriorCaptureEvidence(filename: priorCaptureName,
+                supportDirectory: support, defaults: defaults, keyStore: store, includeRedactedStage: true)
+            XCTFail("Missing receipt cannot authorize inspection")
+        } catch {
+            XCTAssertEqual((error as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, .receiptOrContext)
+        }
+        try DailyLocalBackup.recordVerified(.init(identity: receipt.identity, innerCreatedAt: receipt.innerCreatedAt),
+            defaults: defaults, verifiedAt: receipt.verifiedAt)
+        let before = defaults.data(forKey: DailyLocalBackup.verifiedReceiptKey)
+        // This sealed test snapshot has no existing envelope or key.
+        do {
+            _ = try await actor.inspectRecordedPriorCaptureEvidence(filename: priorCaptureName,
+                expectedReceipt: receipt, supportDirectory: support, defaults: defaults,
+                keyStore: store, includeRedactedStage: true)
+            XCTFail("Missing envelope cannot authorize inspection")
+        } catch {
+            XCTAssertEqual((error as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, .keyOrEnvelope)
+        }
+        XCTAssertEqual(defaults.data(forKey: DailyLocalBackup.verifiedReceiptKey), before)
+        XCTAssertNil(store.key)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: support.path), ["daily-backups"])
+    }
+
+    func testRecoveryPreviewReportDoesNotSkipFirstAbsentCandidateToAnotherProvablePrior() async throws {
+        let fm = FileManager.default
+        let support = base.appendingPathComponent("support", isDirectory: true)
+        repository = ChunkedBackupRepository(root: support.appendingPathComponent("daily-backups/repository", isDirectory: true))
+        repository.reserveBytes = 0
+        let (receipt, dbBytes, capture, _) = try selectedPriorFixture()
+        let current = base.appendingPathComponent("current", isDirectory: true)
+        let captures = current.appendingPathComponent("captures", isDirectory: true)
+        try fm.createDirectory(at: captures, withIntermediateDirectories: true)
+        let history = current.appendingPathComponent("history.sqlite")
+        try fm.copyItem(at: source.appendingPathComponent("history.sqlite"), to: history)
+        let alternate = "capture-20261224-010203-00000000-1111-2222-3333-444444444444.jsonl"
+        try capture.write(to: captures.appendingPathComponent(priorCaptureName))
+        try capture.write(to: captures.appendingPathComponent(alternate))
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(history.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let handle else { sqlite3_close(handle); return XCTFail("Synthetic current database unavailable") }
+        // Both rows satisfy candidate selection. The earlier filename is not
+        // in the recorded prior manifest; the second retains a complete prior
+        // receipt-bound proof. Do not silently inspect the second instead.
+        let sql = """
+            UPDATE capture_inventory SET prefix_bytes=0,prefix_sha256=NULL;
+            INSERT INTO capture_inventory(filename,source,source_confidence,file_size,modified_unix,byte_offset,
+                v18_complete,revision_complete,status,retained_bytes,prefix_bytes,prefix_sha256,decoded_offset,committed_offset)
+            SELECT '\(alternate)',source,source_confidence,file_size,modified_unix,byte_offset,
+                v18_complete,revision_complete,status,retained_bytes,0,NULL,decoded_offset,committed_offset
+            FROM capture_inventory WHERE filename='\(priorCaptureName)';
+            """
+        let updated = sqlite3_exec(handle, sql, nil, nil, nil)
+        let closed = sqlite3_close(handle)
+        XCTAssertEqual(updated, SQLITE_OK)
+        XCTAssertEqual(closed, SQLITE_OK)
+        let suite = "classified-preview-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try DailyLocalBackup.recordVerified(.init(identity: receipt.identity, innerCreatedAt: receipt.innerCreatedAt),
+            defaults: defaults, verifiedAt: receipt.verifiedAt)
+        XCTAssertEqual(CaptureSourceRegistry.register(filename: alternate, source: "synthetic-owner", defaults: defaults), .registered)
+        XCTAssertEqual(CaptureSourceRegistry.register(filename: priorCaptureName, source: "synthetic-owner", defaults: defaults), .registered)
+        let receiptBefore = defaults.data(forKey: DailyLocalBackup.verifiedReceiptKey)
+        let writer = HistoricalArchiveWriter(url: current.appendingPathComponent("history.json"), captureDirectory: captures)
+        _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int,Error>) in
+            writer.flush { continuation.resume(with: $0) }
+        }
+        let reader = try XCTUnwrap(writer.backupRecoveryPreviewReader())
+        let cancel = BackupRecoveryReadCancellation()
+        let selected = try await reader.firstCandidate(cancellation: cancel)
+        XCTAssertEqual(selected, alternate)
+        let firstBefore = try await reader.observe(filename: alternate, isolatedDefaultsSuite: suite, cancellation: cancel)
+        let secondBefore = try await reader.observe(filename: priorCaptureName, isolatedDefaultsSuite: suite, cancellation: cancel)
+
+        // Independently prove the second prior record and same synthetic raw
+        // file are present. This is not a global closed-capture lease and does
+        // not authorize repair; the full preview must still hold at candidate 1.
+        repository.availableBytes = { _ in dbBytes }
+        let otherProof = try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: base.appendingPathComponent("second-proof"), includeRedactedStage: true)
+        XCTAssertEqual(otherProof.archived.source, secondBefore.database.row.source)
+        XCTAssertEqual(otherProof.archived.sourceConfidence, secondBefore.database.row.sourceConfidence)
+        XCTAssertEqual(otherProof.rawBytes, secondBefore.database.row.fileSize)
+        XCTAssertEqual(otherProof.archived.byteOffset, secondBefore.database.row.byteOffset)
+        XCTAssertEqual(otherProof.archived.committedOffset, secondBefore.database.row.committedOffset)
+        XCTAssertEqual(otherProof.archived.decodedOffset, secondBefore.database.row.decodedOffset)
+        XCTAssertEqual(otherProof.archived.retainedBytes, secondBefore.database.row.retainedBytes)
+        XCTAssertEqual(otherProof.rawSHA256, PersistenceDiagnostics.digest(
+            try Data(contentsOf: captures.appendingPathComponent(priorCaptureName))))
+        XCTAssertEqual(otherProof.archived.prefixBytes, otherProof.rawBytes)
+        XCTAssertEqual(secondBefore.database.row.prefixBytes, 0)
+        XCTAssertNil(secondBefore.database.row.prefixSha256)
+
+        let report = await BackupRecoveryPreview.checkReport(reader: reader, supportDirectory: support, isolatedDefaultsSuite: suite)
+        XCTAssertEqual(report.outcome, .priorUnavailable)
+        XCTAssertEqual(report.priorStage, .selectedCaptureAbsent)
+        XCTAssertFalse(report.message.contains(alternate))
+        XCTAssertFalse(report.message.contains(priorCaptureName))
+        XCTAssertTrue(report.message.contains("not a verified backup"))
+        XCTAssertEqual(defaults.data(forKey: DailyLocalBackup.verifiedReceiptKey), receiptBefore)
+        XCTAssertEqual(try repository.identityStatus(receipt.identity), .matches)
+        let stillFirst = try await reader.firstCandidate(cancellation: cancel)
+        let firstAfter = try await reader.observe(filename: alternate, isolatedDefaultsSuite: suite, cancellation: cancel)
+        let secondAfter = try await reader.observe(filename: priorCaptureName, isolatedDefaultsSuite: suite, cancellation: cancel)
+        XCTAssertEqual(stillFirst, alternate)
+        XCTAssertEqual(firstAfter, firstBefore)
+        XCTAssertEqual(secondAfter, secondBefore)
+        XCTAssertEqual(try Data(contentsOf: captures.appendingPathComponent(alternate)), capture)
+        XCTAssertEqual(try Data(contentsOf: captures.appendingPathComponent(priorCaptureName)), capture)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: support.path), ["daily-backups"])
     }
 
     func testPriorSelectedEvidenceStagesOnlyDatabaseAndDoesNotClaimFullAvailability() throws {

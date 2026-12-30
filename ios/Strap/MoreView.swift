@@ -298,7 +298,7 @@ private struct BackupRestoreSettingsView: View {
     @State private var pendingFilesConsent: PendingFilesConsent?
     @State private var confirmingFilesConsent = false
     @State private var recoveryPreviewTask: Task<Void,Never>?
-    @State private var recoveryPreview: BackupRecoveryPreview?
+    @State private var recoveryPreview: BackupRecoveryPreview.Report?
 
     var body: some View {
         Form {
@@ -480,8 +480,8 @@ private struct BackupRestoreSettingsView: View {
         recoveryPreview=nil
         busy=true
         recoveryPreviewTask=Task {
-            let outcome=await store.band.checkBackupRecoveryEvidence()
-            recoveryPreview=Task.isCancelled ? .cancelled : outcome
+            let report=await store.band.checkBackupRecoveryEvidenceReport()
+            recoveryPreview=Task.isCancelled ? BackupRecoveryPreview.Report(.cancelled) : report
             recoveryPreviewTask=nil
             busy=false
         }

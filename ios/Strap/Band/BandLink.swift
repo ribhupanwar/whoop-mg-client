@@ -10492,8 +10492,12 @@ final class BandLink: NSObject, ObservableObject {
 
     /// Explicit local check, never calls the normal backup/flush or replay.
     @MainActor func checkBackupRecoveryEvidence() async -> BackupRecoveryPreview {
-        guard let reader=archiveWriter.backupRecoveryPreviewReader() else { return .currentUnavailable }
-        return await BackupRecoveryPreview.check(reader:reader)
+        return (await checkBackupRecoveryEvidenceReport()).outcome
+    }
+
+    @MainActor func checkBackupRecoveryEvidenceReport() async -> BackupRecoveryPreview.Report {
+        guard let reader=archiveWriter.backupRecoveryPreviewReader() else { return .init(.currentUnavailable) }
+        return await BackupRecoveryPreview.checkReport(reader:reader)
     }
 
     func flushPersistedCaches() async throws -> BackupCaptureVerification {

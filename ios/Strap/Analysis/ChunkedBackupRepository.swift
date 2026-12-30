@@ -743,6 +743,54 @@ struct ChunkedBackupRepository {
             }
         }
     }
+    /// Fixed, redacted observation of the stage where this read stopped.
+    /// A stage is not a root-cause verdict or authorization to repair.
+    enum PriorEvidenceStage: String, CaseIterable, Equatable, Sendable {
+        case receiptOrContext, repositoryUnavailable, keyOrEnvelope
+        case outerManifest, selectedCaptureAbsent, innerManifestOrFileMap
+        case scratchIO, selectedFileReadOrIO, priorDatabase, priorRow
+        case priorRecheck, unspecified
+
+        var explanation: String {
+            switch self {
+            case .receiptOrContext:
+                return "The recorded receipt or local inspection context could not be validated."
+            case .repositoryUnavailable:
+                return "The prior local repository could not be accessed or was busy."
+            case .keyOrEnvelope:
+                return "Existing local backup encryption evidence or its key could not be opened."
+            case .outerManifest:
+                return "The recorded prior snapshot manifest could not be read or matched to its receipt."
+            case .selectedCaptureAbsent:
+                return "The selected capture is not listed in the recorded prior snapshot."
+            case .innerManifestOrFileMap:
+                return "The prior snapshot's inner manifest or required file entries could not be verified."
+            case .scratchIO:
+                return "The temporary private inspection could not be prepared or cleaned up."
+            case .selectedFileReadOrIO:
+                return "The selected prior history or capture data could not be read, verified, or staged. Storage or I/O may be involved."
+            case .priorDatabase:
+                return "The selected prior history database, schema, or metadata journal could not be verified."
+            case .priorRow:
+                return "The selected prior capture row is missing or does not establish the required completed ownership and byte checkpoint."
+            case .priorRecheck:
+                return "The prior receipt, manifest or staged evidence could not be rechecked."
+            case .unspecified:
+                return "The specific stage could not be determined."
+            }
+        }
+    }
+
+    struct PriorEvidenceDiagnostic: LocalizedError, Equatable, Sendable {
+        let stage: PriorEvidenceStage
+        var errorDescription: String? { stage.explanation }
+    }
+
+    static func priorEvidenceFailure(_ stage: PriorEvidenceStage, includeRedactedStage: Bool) -> Error {
+        if includeRedactedStage { return PriorEvidenceDiagnostic(stage: stage) }
+        return PriorCaptureEvidenceFailure.unavailable
+    }
+
     /// Only a selected archived observation; no assertion of current live
     /// capture ownership, current whole-snapshot availability or restore.
     struct PriorCaptureEvidence: Sendable {
@@ -759,18 +807,23 @@ struct ChunkedBackupRepository {
     func inspectPriorCaptureEvidence(_ receipt:DailyLocalBackup.VerifiedReceipt,
                                      captureName:String, scratchDestination:URL,
                                      cancellation:ReceiptProofCancellation?=nil,
+                                     includeRedactedStage:Bool=false,
                                      cancelled:()->Bool={false})throws->PriorCaptureEvidence {
+        var stage = PriorEvidenceStage.receiptOrContext
         do {
             return try inspectPriorCaptureEvidenceBound(receipt,captureName:captureName,
-                scratchDestination:scratchDestination,cancellation:cancellation,cancelled:cancelled)
+                scratchDestination:scratchDestination,cancellation:cancellation,cancelled:cancelled,stage:&stage)
         } catch is CancellationError { throw CancellationError() }
-        catch let failure as PriorCaptureEvidenceFailure { throw failure }
-        catch { throw PriorCaptureEvidenceFailure.unavailable }
+        catch let failure as PriorCaptureEvidenceFailure {
+            if failure == .insufficientSpace { throw failure }
+            throw Self.priorEvidenceFailure(stage,includeRedactedStage:includeRedactedStage)
+        }
+        catch { throw Self.priorEvidenceFailure(stage,includeRedactedStage:includeRedactedStage) }
     }
     private func inspectPriorCaptureEvidenceBound(_ receipt:DailyLocalBackup.VerifiedReceipt,
                                       captureName:String,scratchDestination:URL,
                                       cancellation:ReceiptProofCancellation?,
-                                      cancelled:()->Bool)throws->PriorCaptureEvidence {
+                                      cancelled:()->Bool,stage:inout PriorEvidenceStage)throws->PriorCaptureEvidence {
         let expected=receipt.identity
         guard receipt.valid,expected.manifestBytes<=32*1024*1024,
               scratchDestination.isFileURL,
@@ -778,9 +831,13 @@ struct ChunkedBackupRepository {
         let trusted={cancellation?.isCancelled==true}
         func stop()->Bool {trusted() || cancelled()}
         if stop(){throw CancellationError()}
+        stage = .repositoryUnavailable
         return try withExistingReceiptReadLock {
+            stage = .scratchIO
             let scratch=try ReceiptScratch(destination:scratchDestination,repository:root)
+            stage = .outerManifest
             let snapshot=try readReceiptBoundManifest(expected,cancelled:stop)
+            stage = .innerManifestOrFileMap
             guard snapshot.files.count<=100_000 else {throw Self.receiptEvidenceFailure}
             try Self.validateReceiptProofPaths(snapshot)
             // Existing full verification receipt is the history of full validation,
@@ -796,8 +853,11 @@ struct ChunkedBackupRepository {
             }
             let path="captures/"+captureName
             guard let mf=outer["manifest.json"],mf.bytes>0,mf.bytes<=4*1024*1024,
-                  let database=outer["history.sqlite"],database.bytes>=512,
-                  let raw=outer[path],raw.bytes>0 else {throw Self.receiptEvidenceFailure}
+                  let database=outer["history.sqlite"],database.bytes>=512 else {throw Self.receiptEvidenceFailure}
+            stage = .selectedCaptureAbsent
+            guard let raw=outer[path] else {throw Self.receiptEvidenceFailure}
+            stage = .innerManifestOrFileMap
+            guard raw.bytes>0 else {throw Self.receiptEvidenceFailure}
             var innerBytes=Data()
             try assemble(mf, requireEncrypted:snapshot.version==2,cancelled:stop,strictReceiptSource:true){innerBytes.append($0)}
             let decoder=JSONDecoder();decoder.dateDecodingStrategy = .iso8601
@@ -820,6 +880,7 @@ struct ChunkedBackupRepository {
             let materializedNames=Set(seen.filter{!$0.hasPrefix("source-inventory/")}).union(["manifest.json"])
             guard materializedNames==Set(outer.keys),seen.contains("history.sqlite"),seen.contains(path) else {throw Self.receiptEvidenceFailure}
             // Check only DB size with reserve. The selected capture is read but never staged.
+            stage = .scratchIO
             try scratch.checkParentAndDestination()
             guard let free=availableBytes(scratchDestination.deletingLastPathComponent()),reserveBytes>=0,
                   free>=reserveBytes,free-reserveBytes>=database.bytes else {throw PriorCaptureEvidenceFailure.insufficientSpace}
@@ -834,6 +895,7 @@ struct ChunkedBackupRepository {
                 return false
             }
             do {
+                stage = .selectedFileReadOrIO
                 let output=try scratch.createFile(database.path)
                 defer {try? output.close()}
                 var written: Int64 = 0, lastCapacityCheck: Int64 = 0
@@ -861,14 +923,17 @@ struct ChunkedBackupRepository {
             }catch let e{throw error ?? e}
             // Last arbitrary callback ran above. Receipt and staged exact hash/identity
             // verified again; actual SQLite structure and exact row read in owned scratch.
+            stage = .priorRecheck
             try scratch.checkWhileStaging()
             _=try readReceiptBoundManifest(expected,cancelled:trusted)
             let before=try scratch.verifyPrivateCopy(partial,cancelled:trusted)
             let dbPath=try scratch.verifiedInspectionFilePath("history.sqlite")
+            stage = .priorDatabase
             try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(dbPath,shouldCancel:trusted)
             if trusted() { throw CancellationError() }
-            guard let row=try HistoryDatabase.readVerifiedPriorCaptureRow(dbPath,filename:captureName,shouldCancel:trusted)
-            else { throw Self.receiptEvidenceFailure }
+            let observedRow=try HistoryDatabase.readVerifiedPriorCaptureRow(dbPath,filename:captureName,shouldCancel:trusted)
+            stage = .priorRow
+            guard let row=observedRow else { throw Self.receiptEvidenceFailure }
             if trusted() { throw CancellationError() }
             guard Data(row.filename.utf8)==Data(captureName.utf8),let source=row.source,
                   HistoryDatabase.isValidCaptureSource(source),
@@ -878,6 +943,7 @@ struct ChunkedBackupRepository {
                   row.fileSize==raw.bytes,row.retainedBytes==raw.bytes,row.byteOffset==raw.bytes,
                   row.decodedOffset==raw.bytes,row.committedOffset==raw.bytes,
                   row.prefixBytes==raw.bytes,row.prefixSha256==raw.sha256 else {throw Self.receiptEvidenceFailure}
+            stage = .priorRecheck
             let after=try scratch.verifyPrivateCopy(partial,cancelled:trusted)
             guard before==after else {throw Self.receiptEvidenceFailure}
             // Re-stream exact selected raw after SQLite read; receipt still exact.
@@ -887,6 +953,7 @@ struct ChunkedBackupRepository {
             if trusted(){throw CancellationError()}
             // Deliberately no publication. Defer only removes operation-owned scratch.
             // Explicit successful cleanup required before returning proof.
+            stage = .scratchIO
             try scratch.removeOwnedInspectionFiles()
             if trusted(){throw CancellationError()}
             return PriorCaptureEvidence(receipt:expected,innerCreatedAt:inner.createdAt,archived:row,

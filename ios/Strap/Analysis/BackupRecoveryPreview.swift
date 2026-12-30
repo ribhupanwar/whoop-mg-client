@@ -30,6 +30,23 @@ enum BackupRecoveryPreview: Equatable, Sendable {
             return "A recovery evidence check is already running."
         }
     }
+    /// A diagnostic stage is additional presentation only. The underlying
+    /// preview outcome and all admission rules remain unchanged.
+    struct Report: Equatable, Sendable {
+        let outcome: BackupRecoveryPreview
+        let priorStage: ChunkedBackupRepository.PriorEvidenceStage?
+
+        init(_ outcome: BackupRecoveryPreview, priorStage: ChunkedBackupRepository.PriorEvidenceStage? = nil) {
+            self.outcome = outcome
+            self.priorStage = outcome == .priorUnavailable ? (priorStage ?? .unspecified) : nil
+        }
+
+        var message: String {
+            guard let priorStage else { return outcome.message }
+            return outcome.message + "\nCheck stopped at: " + priorStage.explanation
+        }
+    }
+
     private enum Hold: Error { case mismatch, priorChanged }
     private final class Admission: @unchecked Sendable {
         private let lock=NSLock()
@@ -44,34 +61,46 @@ enum BackupRecoveryPreview: Equatable, Sendable {
     // suite/support parameters allow synthetic source tests; no provider API.
     static func check(reader: HistoricalArchiveWriter.BackupRecoveryPreviewReader,
                       supportDirectory: URL? = nil, isolatedDefaultsSuite: String? = nil) async -> Self {
-        if Task.isCancelled { return .cancelled }
-        guard admission.enter() else { return .alreadyChecking }
+        return (await checkReport(reader:reader,supportDirectory:supportDirectory,
+            isolatedDefaultsSuite:isolatedDefaultsSuite)).outcome
+    }
+
+    static func checkReport(reader: HistoricalArchiveWriter.BackupRecoveryPreviewReader,
+                      supportDirectory: URL? = nil, isolatedDefaultsSuite: String? = nil) async -> Report {
+        if Task.isCancelled { return Report(.cancelled) }
+        guard admission.enter() else { return Report(.alreadyChecking) }
         defer { admission.leave() }
         let liveCancellation=BackupRecoveryReadCancellation()
         let priorCancellation=ChunkedBackupRepository.ReceiptProofCancellation()
         return await withTaskCancellationHandler(operation:{
             func stopped()->Bool {Task.isCancelled || liveCancellation.isCancelled || priorCancellation.isCancelled}
-            if stopped(){return .cancelled}
-            guard let receipt=DailyLocalBackup.recordedRecoveryPreviewReceipt(isolatedDefaultsSuite:isolatedDefaultsSuite) else{return .noPriorReceipt}
+            if stopped(){return Report(.cancelled)}
+            guard let receipt=DailyLocalBackup.recordedRecoveryPreviewReceipt(isolatedDefaultsSuite:isolatedDefaultsSuite) else{return Report(.noPriorReceipt)}
             let filename: String
             do {
                 guard let selected=try await reader.firstCandidate(cancellation:liveCancellation) else {
-                    return stopped() ? .cancelled : .noCandidate
+                    return Report(stopped() ? .cancelled : .noCandidate)
                 }
                 filename=selected
-            } catch {return stopped() ? .cancelled : .currentUnavailable}
+            } catch {return Report(stopped() ? .cancelled : .currentUnavailable)}
             // Exactly the current persisted receipt. Inspect the bounded prior
             // DB/raw evidence before holding the live path slot or FD.
             let prior: ChunkedBackupRepository.PriorCaptureEvidence
             do {
                 prior=try await DailyLocalBackup.shared.inspectRecordedPriorCaptureForRecoveryPreview(filename:filename,
-                    expectedReceipt:receipt,supportDirectory:supportDirectory,isolatedDefaultsSuite:isolatedDefaultsSuite,cancellation:priorCancellation)
-                guard prior.receipt==receipt.identity,prior.innerCreatedAt==receipt.innerCreatedAt else{return .priorUnavailable}
+                    expectedReceipt:receipt,supportDirectory:supportDirectory,isolatedDefaultsSuite:isolatedDefaultsSuite,
+                    cancellation:priorCancellation,includeRedactedStage:true)
+                guard prior.receipt==receipt.identity,prior.innerCreatedAt==receipt.innerCreatedAt else{
+                    return Report(.priorUnavailable,priorStage:.priorRecheck)
+                }
             } catch let error as ChunkedBackupRepository.PriorCaptureEvidenceFailure {
-                if stopped(){return .cancelled}
-                return error == .insufficientSpace ? .insufficientSpace : .priorUnavailable
-            } catch {return stopped() ? .cancelled : .priorUnavailable}
-            if stopped(){return .cancelled}
+                if stopped(){return Report(.cancelled)}
+                return Report(error == .insufficientSpace ? .insufficientSpace : .priorUnavailable)
+            } catch let detail as ChunkedBackupRepository.PriorEvidenceDiagnostic {
+                if stopped(){return Report(.cancelled)}
+                return Report(.priorUnavailable,priorStage:detail.stage)
+            } catch {return Report(stopped() ? .cancelled : .priorUnavailable)}
+            if stopped(){return Report(.cancelled)}
             do {
                 let result=try await CaptureWriter.withExistingCaptureReadLeaseAsync(filename:filename) { lease in
                     guard lease.bindsCaptureDirectory(reader.captureDirectory) else {throw ClosedCaptureLease.Failure()}
@@ -108,11 +137,14 @@ enum BackupRecoveryPreview: Equatable, Sendable {
                     try Task.checkCancellation()
                     return BackupRecoveryPreview.candidate
                 }
-                return stopped() ? .cancelled : result
+                return Report(stopped() ? .cancelled : result)
             } catch let hold as Hold {
-                if stopped(){return .cancelled}
-                switch hold {case .mismatch:return .evidenceMismatch;case .priorChanged:return .priorUnavailable}
-            } catch {return stopped() ? .cancelled : .currentUnavailable}
+                if stopped(){return Report(.cancelled)}
+                switch hold {
+                case .mismatch: return Report(.evidenceMismatch)
+                case .priorChanged: return Report(.priorUnavailable,priorStage:.priorRecheck)
+                }
+            } catch {return Report(stopped() ? .cancelled : .currentUnavailable)}
         },onCancel:{liveCancellation.cancel();priorCancellation.cancel()})
     }
 
