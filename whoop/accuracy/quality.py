@@ -68,6 +68,13 @@ class QualityReport:
     optical_non_saturated_seconds: int = 0
     optical_saturation_unknown_seconds: int = 0
     optical_unqualified_seconds: int = 0
+    # Shadow-only R18 inner[105..108] log-variance diagnostic metadata.
+    # Validated on 44,644 chronological holdout rows (AUC 0.9027 overall,
+    # 0.9705 in sleepState==2 for |HR-RR_HR|>10 bpm). Never score-gating.
+    signal_quality_log_variance_median: float | None = None
+    signal_quality_log_variance_assessed_seconds: int = 0
+    signal_quality_log_variance_elevated_seconds: int = 0
+    signal_quality_log_variance_threshold: float = -5.2
 
 
 class SensorQualityMonitor:
@@ -201,7 +208,15 @@ class SensorQualityMonitor:
         # positive signal-quality evidence. Do not use these for physiology.
         optical_rows = _canonical_by_unix(sorted_samples)
         motion_contam_opt = reliable_opt = non_saturated = saturation_unknown = 0
+        log_var_values: list[float] = []
+        log_var_threshold = -5.2
+        log_var_elevated = 0
         for row in optical_rows:
+            lv = row.signal_quality_log_variance
+            if lv is not None and math.isfinite(lv):
+                log_var_values.append(lv)
+                if lv >= log_var_threshold:
+                    log_var_elevated += 1
             saturation = row.optical_saturated
             motion = row.dynamic_accel_g
             quality = row.optical_quality_raw
@@ -296,4 +311,12 @@ class SensorQualityMonitor:
             optical_non_saturated_seconds=non_saturated,
             optical_saturation_unknown_seconds=saturation_unknown,
             optical_unqualified_seconds=len(optical_rows) - reliable_opt - motion_contam_opt,
+            signal_quality_log_variance_median=(
+                round(float(statistics.median(log_var_values)), 4)
+                if log_var_values
+                else None
+            ),
+            signal_quality_log_variance_assessed_seconds=len(log_var_values),
+            signal_quality_log_variance_elevated_seconds=log_var_elevated,
+            signal_quality_log_variance_threshold=log_var_threshold,
         )
