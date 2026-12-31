@@ -143,14 +143,21 @@ def _encode_chunk_payload(rows: list[tuple[int, bytes]], codec: str) -> tuple[by
                         }
                     else:
                         cols[k] = vals
-                col_envelope = json.dumps(
-                    {"mode": "col_json", "unix_d": unix_deltas, "cols": cols},
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ).encode("utf-8")
-                # Verify exact byte-for-byte restoration (key order / whitespace sensitivity)
-                test_rows = _decode_col_json(col_envelope)
-                if [p.decode("utf-8") for _, p in test_rows] == all_raw_utf8:
+                # Preserve exact original serialization by checking round-trip per row;
+                # store only the rare differing rows (e.g. "-0") in `ex` patch map.
+                ex: dict[str, str] = {}
+                re_objs = _decode_col_json(
+                    json.dumps({"mode": "col_json", "unix_d": unix_deltas, "cols": cols}, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                )
+                for idx_r, (_, re_bytes) in enumerate(re_objs):
+                    if re_bytes != rows[idx_r][1]:
+                        ex[str(idx_r)] = base64.b64encode(rows[idx_r][1]).decode("ascii")
+                # Only use col_json if exceptions are sparse (< 5% of rows)
+                if len(ex) * 20 < len(rows):
+                    payload_obj: dict[str, Any] = {"mode": "col_json", "unix_d": unix_deltas, "cols": cols}
+                    if ex:
+                        payload_obj["ex"] = ex
+                    col_envelope = json.dumps(payload_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
                     return canonical_raw, zlib.compress(col_envelope, 6)
         except Exception:
             pass
@@ -177,6 +184,7 @@ def _decode_col_json(envelope_bytes: bytes) -> list[tuple[int, bytes]]:
         return [(unix_vals[i], base64.b64decode(b)) for i, b in enumerate(env["payloads_b64"])]
 
     cols = env["cols"]
+    ex = env.get("ex") or {}
     hdr_keys = sorted(k[7:] for k in cols if k.startswith("header."))
     top_keys = sorted(k for k in cols if not k.startswith("header."))
 
@@ -194,6 +202,10 @@ def _decode_col_json(envelope_bytes: bytes) -> list[tuple[int, bytes]]:
     tmap = {k: _dec(k) for k in top_keys}
     rows: list[tuple[int, bytes]] = []
     for i, u in enumerate(unix_vals):
+        ov = ex.get(str(i))
+        if ov is not None:
+            rows.append((u, base64.b64decode(ov)))
+            continue
         obj: dict[str, Any] = {}
         if hdr_keys:
             obj["header"] = {hk: hmap[hk][i] for hk in hdr_keys if hmap[hk][i] is not None}
