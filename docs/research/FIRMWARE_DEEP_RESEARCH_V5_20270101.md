@@ -14,15 +14,26 @@
 
 ## 2. Genuinely New V5 Discoveries
 
-### 2.1 `inner[73]` bits 2–3 (`sleepStateByte & 0x0C` = `[r5 + 0x209] & 3`) — High-Motion / Low-RR Awake State
-From `maverick-50.41.1.0.bin` (`0x4f3f8..0x4f420`), `inner[73]` packs four distinct 2-bit fields (`[r5+0x208..0x20b]`). Across `217,975` contiguous seconds in `primary-archive`, **`1,226 / 1,226` (`100.0%`)** nonzero values occur exclusively in `sleepState == 0`:
+### 2.1 `inner[73]` bits 2–3 (`[r5 + 0x209] & 3`) — **PROVEN `STRAP_FIT_DETECTOR` (`0x000af1dc`)**
+**MAJOR CORRECTION to `docs/research/strap_firmware_utilization_matrix.json`** (which previously misclassified `fw_internal_fit_xgb` as `INTERNAL_ONLY` / `"Not transmitted"`):
+- `0x058c86: bl #0xaf1dc` (file `0x0661dc`, bracketed by `"SIGPROC: cnt %u, strap-fit runtime: %.2f ms"` at `0xd57a8` / `0xd57af` and referencing `STRAP_FIT_DETECTOR` strings at `0x108be6`/`0x108c2a`).
+- `0x058d02`: `strb.w r6, [r4, #0x209]` → `0x04f408..0x04f412` packs `[r5+0x209] & 3` directly into **`inner[73]` bits 2–3** (`V18Sample.strapFitStateRaw` in Swift; `strap_fit_state_raw` added in Python `whoop/records.py` for parity!).
+- `0x058cfc..0x058d0c`: When **`r6 == 2`**, it **also** sets bit 11 of `[r4+4]` (`0x800`) → **`inner[25]` bit 3 (`0x08`, `cardiacFlags & 0x08`)**.
+- **`217,975 / 217,975` (`100.000%`) cross-firmware confirmation on live `50.44.1.0`:**
+  - `fit = 0, cf_bit3 = False`: `216,749`
+  - `fit = 1, cf_bit3 = False`: `27`
+  - `fit = 2, cf_bit3 = True`: **`182`** (zero exceptions!)
+  - `fit = 3, cf_bit3 = False`: `1,017`
+- **`0x058bf6`**: `[r4 + 0x20b]` (`inner[73]` bits 6–7, `additional_state_raw`) is **hardcoded `0`** in `50.41.1.0` (never written elsewhere in `0x49000..0x6b000`).
 
-| `b73` bits 2–3 | `n` | `sleepState == 0` | RR Coverage | Median `dynAccelG` | Median HR (bpm) | Median PDAF `sq` |
-|---:|---:|---:|---:|---:|---:|---:|
-| `0` | `216,749` | `54.59%` (all 0..3) | `58.84%` | `0.0080 g` | `87.0` | `-5.2126` |
-| `1` | `27` | **`100.0%`** | **`0.00%`** | `0.1349 g` | `117.0` | `-2.8474` |
-| `2` | `182` | **`100.0%`** | **`18.13%`** | `0.1293 g` | `106.0` | `-3.1726` |
-| `3` | `1,017` | **`100.0%`** | **`1.47%`** | `0.1511 g` | `115.0` | `-2.8466` |
+Across `217,975` contiguous seconds in `primary-archive`, **`1,226 / 1,226` (`100.0%`)** nonzero `strap_fit_state_raw` values occur exclusively in `sleepState == 0`:
+
+| `fit_state` (`(b73>>2)&3`) | `n` | `cf_bit3` (`b25&8`) | `sleepState == 0` | RR Coverage | Median `dynAccelG` | Median HR (bpm) | Median PDAF `sq` |
+|---:|---:|:---:|---:|---:|---:|---:|---:|
+| `0` | `216,749` | `False` (`100%`) | `54.59%` (all 0..3) | `58.84%` | `0.0080 g` | `87.0` | `-5.2126` |
+| `1` | `27` | `False` (`100%`) | **`100.0%`** | **`0.00%`** | `0.1349 g` | `117.0` | `-2.8474` |
+| `2` | `182` | **`True` (`100%`)** | **`100.0%`** | **`18.13%`** | `0.1293 g` | `106.0` | `-3.1726` |
+| `3` | `1,017` | `False` (`100%`) | **`100.0%`** | **`1.47%`** | `0.1511 g` | `115.0` | `-2.8466` |
 
 ### 2.2 `inner[24]` Bit 6 (`0x40`) & Bit 7 (`0x80`) Relationships
 - **Bit 6 (`0x40`):** `True` (`n = 6,322`) → **`95.95%`** RR coverage vs **`57.41%`** when `False` (`n = 211,653`, **`+38.54 pp`**). Matches `inner[28]` bit 6 in **`217,965 / 217,975`** (`10` mismatches where `b24=1, b28=0`).

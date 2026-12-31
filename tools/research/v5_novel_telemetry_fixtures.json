@@ -3,10 +3,10 @@
   "note": "Aggregate sanitized statistics from 217,975 contiguous rich-schema R18 seconds. Zero raw rows, IDs, or timestamps.",
   "firmware_reference": "maverick-50.41.1.0.bin",
   "b73_bits23_sleep_aux": {
-    "0": {"n": 216749, "rr_cov_pct": 58.84, "acc_med": 0.008, "hr_med": 87.0, "sq_med": -5.2126, "sleep_state_0_pct": 54.59},
-    "1": {"n": 27, "rr_cov_pct": 0.0, "acc_med": 0.1349, "hr_med": 117.0, "sq_med": -2.8474, "sleep_state_0_pct": 100.0},
-    "2": {"n": 182, "rr_cov_pct": 18.13, "acc_med": 0.1293, "hr_med": 106.0, "sq_med": -3.1726, "sleep_state_0_pct": 100.0},
-    "3": {"n": 1017, "rr_cov_pct": 1.47, "acc_med": 0.1511, "hr_med": 115.0, "sq_med": -2.8466, "sleep_state_0_pct": 100.0}
+    "0": {"n": 216749, "cf_bit3_true": 0, "rr_cov_pct": 58.84, "acc_med": 0.008, "hr_med": 87.0, "sq_med": -5.2126, "sleep_state_0_pct": 54.59},
+    "1": {"n": 27, "cf_bit3_true": 0, "rr_cov_pct": 0.0, "acc_med": 0.1349, "hr_med": 117.0, "sq_med": -2.8474, "sleep_state_0_pct": 100.0},
+    "2": {"n": 182, "cf_bit3_true": 182, "rr_cov_pct": 18.13, "acc_med": 0.1293, "hr_med": 106.0, "sq_med": -3.1726, "sleep_state_0_pct": 100.0},
+    "3": {"n": 1017, "cf_bit3_true": 0, "rr_cov_pct": 1.47, "acc_med": 0.1511, "hr_med": 115.0, "sq_med": -2.8466, "sleep_state_0_pct": 100.0}
   },
   "b24_bits": {
     "bit6_false": {"n": 211653, "rr_cov_pct": 57.41},

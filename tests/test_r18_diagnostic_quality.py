@@ -139,6 +139,21 @@ class R18DiagnosticQualityTests(unittest.TestCase):
         self.assertEqual(rmses, sorted(rmses))
         self.assertEqual(sum(tiers[k]["n"] for k in tiers), data["type40_live_rr_cross_stream"]["matched_with_r18_sq"])
 
+    def test_strap_fit_state_raw_and_state2_cardiac_flag_parity(self):
+        # 50.41.1.0 trace: 0x58c86->0x58d02->0x4f408 packs STRAP_FIT_DETECTOR (0..3)
+        # into inner[73] bits 2..3; state==2 sets inner[25] bit 3 (0x08).
+        for fit in (0, 1, 2, 3):
+            raw = bytearray(112)
+            raw[:3] = bytes((0x2F, 18, 0x80))
+            struct.pack_into("<IIH", raw, 3, fit, 1_800_000_000 + fit, 0)
+            raw[14] = 80
+            raw[25] = 0x08 if fit == 2 else 0x00
+            raw[73] = (fit << 2) & 0x0C
+            sample = decode_v18(bytes(raw))
+            self.assertIsNotNone(sample)
+            self.assertEqual(sample.strap_fit_state_raw, fit)
+            self.assertEqual(sample.strap_fit_state2_flag, fit == 2)
+
 if __name__ == "__main__":
     unittest.main()
 
