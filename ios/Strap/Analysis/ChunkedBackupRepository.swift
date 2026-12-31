@@ -95,6 +95,10 @@ struct ChunkedBackupRepository {
     var keys: BackupKeys?
     /// When true, unauthenticated version 1 manifests are refused.
     var requireAuthenticatedManifests = false
+    /// Zlib compression level (1...9) for newly written chunks. Codec byte 1
+    /// stays RFC 1950 zlib, so chunks written at level 6 remain readable by
+    /// older readers that default to level 1.
+    var compressionLevel: Int32 = 1
 
     private var chunksURL: URL { root.appendingPathComponent("chunks", isDirectory: true) }
     private var snapshotsURL: URL { root.appendingPathComponent("snapshots", isDirectory: true) }
@@ -854,13 +858,14 @@ struct ChunkedBackupRepository {
     }
 
     /// Legacy record body: one codec byte (0 raw, 1 zlib) followed by the payload.
-    private static func pack(_ data: Data) -> Data {
+    private static func pack(_ data: Data, level: Int32 = 1) -> Data {
+        let clampedLevel = max(1, min(9, level))
         var length = compressBound(uLong(data.count))
         var packed = [UInt8](repeating: 0, count: Int(length) + 1)
         let status = data.withUnsafeBytes { source in
             packed.withUnsafeMutableBufferPointer { target in
                 compress2(target.baseAddress! + 1, &length,
-                          source.bindMemory(to: UInt8.self).baseAddress!, uLong(data.count), 1)
+                          source.bindMemory(to: UInt8.self).baseAddress!, uLong(data.count), clampedLevel)
             }
         }
         if status == Z_OK, Int(length) < data.count {
@@ -892,7 +897,7 @@ struct ChunkedBackupRepository {
 
     /// Compresses, then (when keys are set) encrypts with a fresh random nonce.
     private func store(_ data: Data, name: String, budget: Int64) throws -> Int64 {
-        var record = Self.pack(data)
+        var record = Self.pack(data, level: compressionLevel)
         if let keys { record = try BackupCrypto.sealChunk(record, name: name, keys: keys) }
         guard Int64(record.count) <= budget else { throw Self.noSpace }
         try publish(record, to: chunkURL(name))
