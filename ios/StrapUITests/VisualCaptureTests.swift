@@ -623,6 +623,169 @@ final class VisualCaptureTests: XCTestCase {
         // Prepare verifies the local writer; never invoke an external share destination.
     }
 
+    func testSavedHistoryIndependentSourcesDetailsAndReopen() throws {
+        let app = openSavedHistoryFixture()
+        let sharedID = "00000000-0000-0000-0000-000000000301"
+        let run = savedHistoryRow("running.savedWorkout." + sharedID,
+            includes: ["SAMPLE RUN · UI FIXTURE", "Recorded in STRAP", "Dec 6, 2026"], in: app)
+        assertSavedHistoryWeek("Nov 30, 2026", "Dec 6, 2026", in: app)
+        run.tap()
+        assertSavedHistoryDetail("SAMPLE RUN · UI FIXTURE", source: "Recorded in STRAP",
+                                 duration: "25:00", in: app)
+        returnFromSavedHistoryDetail(in: app)
+
+        chooseSavedHistoryFilter("type", option: "Live heart-rate sessions", in: app)
+        let live = savedHistoryRow("running.savedLive." + sharedID,
+            includes: ["Live heart-rate session", "Measured live session", "Dec 6, 2026"], in: app)
+        XCTAssertTrue(run.waitForNonExistence(timeout: 5), "Live-only must not include the recorded workout")
+        live.tap()
+        assertSavedHistoryDetail("Live heart-rate session", source: "Measured live session",
+                                 duration: "15:00", in: app)
+        returnFromSavedHistoryDetail(in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        _ = savedHistoryRow("running.savedLive." + sharedID,
+                            includes: ["Measured live session"], in: app)
+
+        let sheet = element("running.savedActivities", in: app)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5))
+        assertHittable(app.buttons["running.history"], "History must be reachable again")
+        app.buttons["running.history"].tap()
+        XCTAssertTrue(sheet.waitForExistence(timeout: 8))
+        // Reopen the same recorder: defaults are all time and all activities,
+        // and the earlier source selection did not hide or rewrite old rows.
+        _ = savedHistoryRow("running.savedWorkout." + sharedID,
+                            includes: ["Recorded in STRAP"], in: app)
+        _ = savedHistoryRow("running.savedLive." + sharedID,
+                            includes: ["Measured live session"], in: app)
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000302",
+                            includes: ["Boundary ride fixture", "Nov 30, 2026"], in: app)
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000303",
+                            includes: ["Legacy saved sport", "Oct 1, 2026"], in: app)
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
+                            includes: ["Archived walk fixture", "Dec 1, 2024"], in: app)
+    }
+
+    func testSavedHistoryPeriodTypeEmptyAndResetUTC() throws {
+        let app = openSavedHistoryFixture()
+        chooseSavedHistoryFilter("type", option: "Cycling", in: app)
+        let boundaryID = "running.savedWorkout.00000000-0000-0000-0000-000000000302"
+        _ = savedHistoryRow(boundaryID, includes: ["Boundary ride fixture", "Nov 30, 2026"], in: app)
+
+        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        let empty = element("running.history.noMatches", in: app)
+        XCTAssertTrue(empty.waitForExistence(timeout: 5), "UTC November 30 is outside the 30-day period")
+        XCTAssertTrue(element(boundaryID, in: app).waitForNonExistence(timeout: 5))
+        chooseSavedHistoryFilter("period", option: "Last 12 months", in: app)
+        _ = savedHistoryRow(boundaryID, includes: ["Boundary ride fixture"], in: app)
+        XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(element("running.savedLive.00000000-0000-0000-0000-000000000301",
+                              in: app).waitForNonExistence(timeout: 5),
+                      "Changing period must retain the selected recorded type")
+
+        chooseSavedHistoryFilter("type", option: "Legacy saved sport", in: app)
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000303",
+                            includes: ["Legacy saved sport"], in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        XCTAssertTrue(empty.waitForExistence(timeout: 5), "Legacy type remains selected when its only row is older")
+        app.buttons["Show all saved activities"].tap()
+        XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        _ = savedHistoryRow("running.savedLive.00000000-0000-0000-0000-000000000301",
+                            includes: ["Measured live session"], in: app)
+
+        chooseSavedHistoryFilter("type", option: "Walk", in: app)
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
+                            includes: ["Archived walk fixture"], in: app)
+        chooseSavedHistoryFilter("period", option: "Last 12 months", in: app)
+        XCTAssertTrue(empty.waitForExistence(timeout: 5), "Older archive must be excluded by the period, not deleted")
+        app.buttons["Show all saved activities"].tap()
+        XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
+                            includes: ["Archived walk fixture"], in: app)
+    }
+
+    func testSavedHistoryKolkataLocalDayAndWeekBoundary() throws {
+        let app = openSavedHistoryFixture(timeZone: "Asia/Kolkata")
+        let sharedID = "00000000-0000-0000-0000-000000000301"
+        _ = savedHistoryRow("running.savedWorkout." + sharedID,
+                            includes: ["Recorded in STRAP", "Dec 7, 2026"], in: app)
+        assertSavedHistoryWeek("Dec 7, 2026", "Dec 13, 2026", in: app)
+        _ = savedHistoryRow("running.savedLive." + sharedID,
+                            includes: ["Measured live session", "Dec 7, 2026"], in: app)
+
+        chooseSavedHistoryFilter("type", option: "Cycling", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000302",
+                            includes: ["Boundary ride fixture", "Dec 1, 2026"], in: app)
+        assertSavedHistoryWeek("Nov 30, 2026", "Dec 6, 2026", in: app)
+        XCTAssertFalse(element("running.history.noMatches", in: app).exists,
+                       "December 1 local midnight belongs to the Kolkata 30-day period")
+    }
+
+    private func openSavedHistoryFixture(timeZone: String = "UTC") -> XCUIApplication {
+        let app = launch(arguments: ["--preview-activity", "--activity-history-fixture"], timeZone: timeZone)
+        let button = app.buttons["running.history"]
+        XCTAssertTrue(button.waitForExistence(timeout: 8))
+        assertHittable(button, "Saved activities must be reachable")
+        button.tap()
+        XCTAssertTrue(element("running.savedActivities", in: app).waitForExistence(timeout: 8))
+        XCTAssertTrue(element("running.history.period", in: app).waitForExistence(timeout: 5))
+        XCTAssertTrue(element("running.history.type", in: app).waitForExistence(timeout: 5))
+        return app
+    }
+
+    private func chooseSavedHistoryFilter(_ filter: String, option: String, in app: XCUIApplication) {
+        let picker = element("running.history." + filter, in: app)
+        // Filters are always at the top; scroll back if a retained row was revealed.
+        for _ in 0..<4 {
+            if picker.exists && picker.isHittable { break }
+            app.swipeDown()
+        }
+        assertHittable(picker, "History " + filter + " filter must be reachable")
+        picker.tap()
+        let item = app.buttons[option]
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "Missing saved-history option: " + option)
+        item.tap()
+    }
+
+    @discardableResult
+    private func savedHistoryRow(_ identifier: String, includes fragments: [String],
+                                 in app: XCUIApplication) -> XCUIElement {
+        let row = element(identifier, in: app)
+        reveal(row, in: app)
+        XCTAssertTrue(row.exists)
+        for fragment in fragments {
+            let child = row.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS[c] %@", fragment)).firstMatch
+            XCTAssertTrue(row.label.localizedCaseInsensitiveContains(fragment) || child.exists,
+                          identifier + " must include " + fragment)
+        }
+        return row
+    }
+
+    private func assertSavedHistoryWeek(_ start: String, _ end: String, in app: XCUIApplication) {
+        let header = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@ AND label CONTAINS[c] %@",
+                                                          start, end)).firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 5), "Incorrect local Monday-start week")
+    }
+
+    private func assertSavedHistoryDetail(_ title: String, source: String, duration: String,
+                                          in app: XCUIApplication) {
+        let elapsed = app.staticTexts["activityDetail.duration"]
+        XCTAssertTrue(elapsed.waitForExistence(timeout: 12))
+        XCTAssertEqual(elapsed.label, duration)
+        XCTAssertTrue(app.staticTexts[title].exists)
+        XCTAssertTrue(app.staticTexts[source].exists)
+    }
+
+    private func returnFromSavedHistoryDetail(in app: XCUIApplication) {
+        let back = app.navigationBars["ACTIVITY DETAILS"].buttons.firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 8))
+        back.tap()
+        XCTAssertTrue(app.staticTexts["activityDetail.duration"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(element("running.savedActivities", in: app).waitForExistence(timeout: 8))
+    }
+
     func testActivitySheetClosesWithoutStartingWorkout() throws {
         let app = launch()
         let open = app.buttons["home.startActivity"]
@@ -920,12 +1083,12 @@ final class VisualCaptureTests: XCTestCase {
         try capture("training-plan", in: app, anchors: ["outlook": outlook])
     }
 
-    private func launch(preview: Bool = true, arguments: [String] = []) -> XCUIApplication {
+    private func launch(preview: Bool = true, arguments: [String] = [], timeZone: String = "UTC") -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--visual-capture", "-AppleLanguages", "(en-US)", "-AppleLocale", "en_US"]
         app.launchArguments.append(preview ? "--design-preview" : "--no-design-preview")
         app.launchArguments += arguments
-        app.launchEnvironment["TZ"] = "UTC"
+        app.launchEnvironment["TZ"] = timeZone
         app.launch()
         if preview { XCTAssertTrue(app.buttons["nav.aiCoach"].waitForExistence(timeout: 15)) }
         return app

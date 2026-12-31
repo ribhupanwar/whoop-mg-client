@@ -13,21 +13,32 @@ struct SavedActivityHistoryView: View {
     @ScaledMetric(relativeTo: .subheadline) private var historyDurationSize: CGFloat = 13
     @State private var period: SavedActivityHistory.Period = .all
     @State private var activityType: SavedActivityHistory.ActivityType = .all
+    #if DEBUG && targetEnvironment(simulator)
+    private var fixture: VisualCaptureFixtures.SavedHistory? = nil
+    #endif
 
     init(recorder: WorkoutRecorder, onDone: @escaping () -> Void) {
         self.recorder = recorder
         self.onDone = onDone
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    init(recorder: WorkoutRecorder, onDone: @escaping () -> Void,
+         fixture: VisualCaptureFixtures.SavedHistory) {
+        self.init(recorder: recorder, onDone: onDone)
+        precondition(fixture == VisualCaptureFixtures.savedHistory(), "Unexpected history fixture")
+        self.fixture = fixture
+    }
+    #endif
+
     var body: some View {
-        let entries = SavedActivityHistory.entries(workouts: recorder.savedWorkouts, live: store.liveActivities)
+        let entries = SavedActivityHistory.entries(workouts: recorder.savedWorkouts, live: liveRecords)
         let available = SavedActivityHistory.availableTypes(in: entries)
         // Keep a selected type visible even if its final entry was removed
         // elsewhere while the sheet is open (shows a truthful empty result).
         let types = available.contains(activityType) ? available : available + [activityType]
         let labels = SavedActivityHistory.typeLabels(in: entries)
-        let weeks = SavedActivityHistory.weeks(entries: entries, period: period,
-                                               type: activityType, calendar: localCalendar)
+        let weeks = historyWeeks(entries)
         NavigationStack {
             List {
                 if entries.isEmpty {
@@ -88,7 +99,35 @@ struct SavedActivityHistoryView: View {
         }
     }
 
+    private var liveRecords: [LiveActivityRecord] {
+        #if DEBUG && targetEnvironment(simulator)
+        if let fixture { return fixture.live }
+        #endif
+        return store.liveActivities
+    }
+
+    private func historyWeeks(_ entries: [SavedActivityHistory.Entry]) -> [SavedActivityHistory.Week] {
+        #if DEBUG && targetEnvironment(simulator)
+        if let fixture {
+            return SavedActivityHistory.weeks(entries: entries, period: period, type: activityType,
+                                              now: fixture.now, calendar: localCalendar)
+        }
+        #endif
+        return SavedActivityHistory.weeks(entries: entries, period: period,
+                                           type: activityType, calendar: localCalendar)
+    }
+
+    private func liveCalories(_ record: LiveActivityRecord) -> Double? {
+        #if DEBUG && targetEnvironment(simulator)
+        if fixture != nil { return nil } // No lookup against the normal app's activity store.
+        #endif
+        return store.activeKcal(for: record)
+    }
+
     private var localCalendar: Calendar {
+        #if DEBUG && targetEnvironment(simulator)
+        if let fixture { return fixture.calendar }
+        #endif
         var result = calendar
         result.timeZone = timeZone
         return result
@@ -96,7 +135,7 @@ struct SavedActivityHistoryView: View {
 
     private func weekTitle(_ week: SavedActivityHistory.Week) -> String {
         guard let start = week.start, let last = week.lastDay else { return "Date unavailable" }
-        let format = Date.FormatStyle(date: .abbreviated, time: .omitted, calendar: localCalendar, timeZone: timeZone)
+        let format = Date.FormatStyle(date: .abbreviated, time: .omitted, calendar: localCalendar, timeZone: localCalendar.timeZone)
         return "\(start.formatted(format)) – \(last.formatted(format))"
     }
 
@@ -113,7 +152,7 @@ struct SavedActivityHistoryView: View {
             .accessibilityIdentifier("running.savedWorkout." + session.id.uuidString)
         case .live(let record):
             NavigationLink {
-                ActivityDetailView(live: record, activeCalories: store.activeKcal(for: record))
+                ActivityDetailView(live: record, activeCalories: liveCalories(record))
             } label: {
                 savedActivityRow(title: "Live heart-rate session", source: "Measured live session",
                                  startedAt: entry.startDate, seconds: record.seconds)
@@ -127,7 +166,7 @@ struct SavedActivityHistoryView: View {
             Text(title).font(StrapTypography.body(historyTitleSize, weight: .semibold)).foregroundStyle(Color.appFG)
                 .fixedSize(horizontal: false, vertical: true)
             Text(startedAt.map {
-                $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, calendar: localCalendar, timeZone: timeZone))
+                $0.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, calendar: localCalendar, timeZone: localCalendar.timeZone))
             } ?? "Date unavailable")
                 .font(StrapTypography.body(historyDateSize)).foregroundStyle(Color.appMuted)
             Text(source)

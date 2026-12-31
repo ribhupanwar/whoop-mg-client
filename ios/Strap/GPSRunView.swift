@@ -63,6 +63,9 @@ struct GPSRunView: View {
     private let visualFixture: Bool
     private let holdCountdown: Bool
     private let reservesRootNavigationBar: Bool
+    #if DEBUG && targetEnvironment(simulator)
+    private let historyFixture: VisualCaptureFixtures.SavedHistory?
+    #endif
 
     init(reservesRootNavigationBar: Bool = false) {
         // Modal Home/Plan activity screens are not under the root bar.
@@ -70,9 +73,18 @@ struct GPSRunView: View {
         #if DEBUG && targetEnvironment(simulator)
         let arguments = ProcessInfo.processInfo.arguments
         let fixture = StrapMotion.capturingFixture && arguments.contains("--activity-live-fixture")
-        visualFixture = fixture
+        // A requested history fixture must validate its flags, never fall
+        // back to the shared recorder if synthetic configuration fails.
+        let historyFixture = arguments.contains("--activity-history-fixture")
+            ? VisualCaptureFixtures.savedHistory() : nil
+        self.historyFixture = historyFixture
+        visualFixture = fixture || historyFixture != nil
         holdCountdown = fixture && arguments.contains("--activity-countdown-fixture")
-        _recorder = StateObject(wrappedValue: fixture ? VisualCaptureFixtures.liveWorkoutRecorder() : .shared)
+        if let historyFixture {
+            _recorder = StateObject(wrappedValue: VisualCaptureFixtures.savedHistoryRecorder(historyFixture))
+        } else {
+            _recorder = StateObject(wrappedValue: fixture ? VisualCaptureFixtures.liveWorkoutRecorder() : .shared)
+        }
         #else
         visualFixture = false
         holdCountdown = false
@@ -216,6 +228,10 @@ struct GPSRunView: View {
     }
 
     private func startWorkout() {
+        #if DEBUG && targetEnvironment(simulator)
+        // A history fixture is read-only; never start even a synthetic workout.
+        guard historyFixture == nil else { return }
+        #endif
         recorder.updateProfile(
             weightKg: store.settings.weightKG,
             maxHR: store.maxHeartRate,
@@ -301,8 +317,18 @@ struct GPSRunView: View {
         self.previousIdleTimer = nil
     }
 
+    @ViewBuilder
     private var savedActivities: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if let historyFixture {
+            SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil },
+                                     fixture: historyFixture)
+        } else {
+            SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil })
+        }
+        #else
         SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil })
+        #endif
     }
 
     private var prestartView: some View {
@@ -836,6 +862,9 @@ struct GPSRunView: View {
     private func recenterButton(_ id: String, position: Binding<MapCameraPosition>,
                                 fallback: MapCameraPosition = .automatic) -> some View {
         Button {
+            #if DEBUG && targetEnvironment(simulator)
+            guard historyFixture == nil else { return }
+            #endif
             recorder.requestLocationAccess()
             position.wrappedValue = .userLocation(followsHeading: false, fallback: fallback)
         } label: {
