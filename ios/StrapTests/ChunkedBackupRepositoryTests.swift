@@ -81,11 +81,23 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
             try Data("synthetic preferences".utf8).write(to:preferencesURL)
         }
         let history=source.appendingPathComponent("history.sqlite")
-        if fm.fileExists(atPath:history.path) { try fm.removeItem(at:history) }
+        let seedHistory: URL
+        if publishThroughDailyBackup {
+            // Exercise the actual producer's online copy from a separate,
+            // owned synthetic WAL source into a fresh unpublished destination.
+            seedHistory=base.appendingPathComponent("publisher-source-"+UUID().uuidString+".sqlite")
+            guard !fm.fileExists(atPath:history.path), !fm.fileExists(atPath:seedHistory.path) else {
+                XCTFail("Synthetic publisher fixture requires fresh source and destination")
+                throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable
+            }
+        } else {
+            seedHistory=history
+            if fm.fileExists(atPath:history.path) { try fm.removeItem(at:history) }
+        }
         // Actual production schema, private synthetic file. No live history.
-        do { _=try HistoryDatabase(url:history) }
+        do { _=try HistoryDatabase(url:seedHistory) }
         var handle: OpaquePointer?
-        let opened=sqlite3_open_v2(history.path,&handle,SQLITE_OPEN_READWRITE,nil)
+        let opened=sqlite3_open_v2(seedHistory.path,&handle,SQLITE_OPEN_READWRITE,nil)
         guard opened==SQLITE_OK,let handle else {
             sqlite3_close(handle)
             XCTFail("Cannot open synthetic prior history")
@@ -93,8 +105,9 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         }
         let digest=PersistenceDiagnostics.digest(capture)
         let prefix=prefixless ? "0,NULL" : "\(capture.count),'\(digest)'"
+        let journalMode=publishThroughDailyBackup ? "WAL" : "DELETE"
         let sql="""
-            PRAGMA journal_mode=DELETE;
+            PRAGMA journal_mode=\(journalMode);
             INSERT INTO capture_inventory(filename,source,source_confidence,file_size,modified_unix,byte_offset,
               v18_complete,revision_complete,status,retained_bytes,prefix_bytes,prefix_sha256,decoded_offset,committed_offset)
             VALUES('\(priorCaptureName)','synthetic-owner','explicit_runtime',\(capture.count),1.25,\(capture.count),
@@ -107,16 +120,43 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         XCTAssertEqual(issueRC,SQLITE_OK)
         XCTAssertEqual(closed,SQLITE_OK)
         guard rc==SQLITE_OK,issueRC==SQLITE_OK,closed==SQLITE_OK else {throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable}
+        let publisherSummary: PersistenceDiagnostics.DatabaseRecord?
         if publishThroughDailyBackup {
-            // Match the full writer's closed standalone SQLite requirement
-            // before hashing the synthetic materialized history.
-            try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(history)
+            // Use the real producer, which closes and normalizes its private
+            // copied destination, verifies persisted DELETE mode and sidecar
+            // absence, and inspects its schema before any fixture hash.
+            do {
+                publisherSummary=try PersistenceDiagnostics.snapshot(seedHistory,to:history)
+            } catch {
+                XCTFail("Synthetic publisher fixture failed actual private SQLite snapshot")
+                throw error
+            }
+            do {
+                try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(history)
+            } catch {
+                XCTFail("Synthetic publisher fixture failed private-copy structural verification")
+                throw error
+            }
+        } else {
+            publisherSummary=nil
         }
         let names=["history.sqlite",relative,"captures/unrelated.jsonl","persisted-records.plist"]
         let records=try names.map {try PersistenceDiagnostics.fileRecord(source.appendingPathComponent($0),relativePath:$0)}
         let date=Date(timeIntervalSince1970:1_700_000_000)
-        let summary=try PersistenceDiagnostics.inspectSnapshot(history)
-        if publishThroughDailyBackup { try BackupSQLiteIntegrity.requireStandaloneFile(history) }
+        let summary: PersistenceDiagnostics.DatabaseRecord
+        if let publisherSummary {
+            summary=publisherSummary
+        } else {
+            summary=try PersistenceDiagnostics.inspectSnapshot(history)
+        }
+        if publishThroughDailyBackup {
+            do {
+                try BackupSQLiteIntegrity.requireStandaloneFile(history)
+            } catch {
+                XCTFail("Synthetic publisher fixture failed standalone recheck after snapshot verification")
+                throw error
+            }
+        }
         let manifest=PersistenceDiagnostics.Manifest(formatVersion:1,purpose:innerPurpose,createdAt:date,
             bundleIdentifier:"synthetic.test",build:"fixture",algorithmVersion:1,database:summary,
             files:transformInnerRecords(records),
@@ -128,8 +168,14 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         let identity: ChunkedBackupRepository.SnapshotIdentity
         let innerCreatedAt: Date
         if publishThroughDailyBackup {
-            let verified=try DailyLocalBackup.publishVerifiedSnapshot(folder:source,manifest:manifest,
-                repository:repository,now:date)
+            let verified: DailyLocalBackup.VerifiedSnapshot
+            do {
+                verified=try DailyLocalBackup.publishVerifiedSnapshot(folder:source,manifest:manifest,
+                    repository:repository,now:date)
+            } catch {
+                XCTFail("Synthetic publisher fixture failed actual verified publication")
+                throw error
+            }
             identity=verified.identity
             innerCreatedAt=verified.innerCreatedAt
             snap=try XCTUnwrap(repository.snapshots().first(where:{$0.id==identity.id}))
