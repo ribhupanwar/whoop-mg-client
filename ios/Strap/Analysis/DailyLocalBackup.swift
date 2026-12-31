@@ -357,6 +357,36 @@ actor DailyLocalBackup {
         }
     }
 
+    /// Phase B1 private source-copy lease only. Actual production export/UI
+    /// callers are deliberately absent. The exact recorded receipt and existing
+    /// key are required; the synchronous non-escaping consumer executes while
+    /// this actor and the repository's read lease remain owned.
+    func withRecordedPriorFullCopy<Value: Sendable>(expectedReceipt: VerifiedReceipt,
+        confirmedPrivateDatedInspection: Bool,supportDirectory: URL? = nil,
+        isolatedDefaultsSuite: String? = nil,keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore,
+        cancellation: ChunkedBackupRepository.ReceiptProofCancellation,
+        progress: Progress? = nil,
+        consume: @Sendable (ChunkedBackupRepository.DatedReceiptCopyLease) throws -> Value)
+        throws -> Value {
+        guard confirmedPrivateDatedInspection,!running,
+              let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              Self.recordedReceipt(defaults)==expectedReceipt,
+              let support=supportDirectory ?? FileManager.default.urls(
+                for:.applicationSupportDirectory,in:.userDomainMask).first
+        else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
+        if cancellation.isCancelled || progress?.isCancelled==true {throw CancellationError()}
+        let repository=try Self.priorEvidenceRepository(support:support,receipt:expectedReceipt,keyStore:keyStore)
+        let value=try repository.withDatedReceiptCopy(expectedReceipt,support:support,
+            cancellation:cancellation,progress:progress,currentReceipt:{Self.recordedReceipt(defaults)},consume:consume)
+        if cancellation.isCancelled || progress?.isCancelled==true {throw CancellationError()}
+        guard Self.recordedReceipt(defaults)==expectedReceipt else {
+            throw ChunkedBackupRepository.DatedCopyFailure.invalidContext
+        }
+        // A detached result of the now-closed inspection, never a backup,
+        // restore, ownership/checkpoint mutation or new verification receipt.
+        return value
+    }
+
     /// Explicit local-only prior recovery evidence API.
     /// The existing last verified receipt, not a selected filename/date or
     /// newly minted receipt, binds this inspection. No scheduling/retention

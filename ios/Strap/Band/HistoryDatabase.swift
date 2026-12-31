@@ -6586,3 +6586,180 @@ final class HistoryDatabase {
         Failure(message: db.map { String(cString: sqlite3_errmsg($0)) } ?? "Cannot open history database")
     }
 }
+
+
+// Phase A/B1 only. Private, verified standalone source census; not invoked by
+// restore, live replay, backup writers, or corruption recovery.
+extension HistoryDatabase {
+    private final class RestoreOriginCensusCancellation {
+        let shouldCancel: () -> Bool
+        init(_ shouldCancel: @escaping () -> Bool) { self.shouldCancel = shouldCancel }
+    }
+
+    static func readRestoreCaptureOriginCensus(privateArchive url: URL) throws -> RestoreCaptureOriginPlanner.Census {
+        try readRestoreCaptureOriginCensus(privateArchive: url, shouldCancel: { false })
+    }
+
+    /// The callback is a monotonic cancellation observation, never a writer
+    /// or source authority. SQLite is still an immutable pathname reader.
+    static func readRestoreCaptureOriginCensus(privateArchive url: URL,
+                                               shouldCancel: @escaping () -> Bool) throws -> RestoreCaptureOriginPlanner.Census {
+        if shouldCancel() { throw CancellationError() }
+        try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(url, shouldCancel: shouldCancel)
+        var census: RestoreCaptureOriginPlanner.Census?
+        do {
+            try withVerifiedStandaloneRestoreSource(url) { archive in
+                guard let handle = archive.db else { throw RestoreCaptureOriginPlanner.Failure.malformedInventory }
+                let probe = RestoreOriginCensusCancellation(shouldCancel)
+                sqlite3_progress_handler(handle, 4096, { context in
+                    guard let context else { return 1 }
+                    return Unmanaged<RestoreOriginCensusCancellation>.fromOpaque(context).takeUnretainedValue().shouldCancel() ? 1 : 0
+                }, Unmanaged.passUnretained(probe).toOpaque())
+                defer {
+                    sqlite3_progress_handler(handle, 0, nil, nil)
+                    withExtendedLifetime(probe) {}
+                }
+                census = try archive.readRestoreCaptureOriginCensus(shouldCancel: shouldCancel)
+            }
+        } catch {
+            if shouldCancel() { throw CancellationError() }
+            throw error
+        }
+        if shouldCancel() { throw CancellationError() }
+        guard let census else { throw RestoreCaptureOriginPlanner.Failure.malformedInventory }
+        return census
+    }
+
+    private func readRestoreCaptureOriginCensus(shouldCancel: () -> Bool) throws -> RestoreCaptureOriginPlanner.Census {
+        typealias Planner = RestoreCaptureOriginPlanner
+        func checkCancelled() throws { if shouldCancel() { throw CancellationError() } }
+        try checkCancelled()
+        // A missing table is a predecessor, but a view, case alias, generated
+        // column, unknown schema, or SQL failure is not an empty inventory.
+        let object = try prepare("""
+            SELECT type, name, CASE WHEN typeof(sql)='text' AND length(CAST(sql AS BLOB))<=16384 THEN sql END
+            FROM main.sqlite_schema WHERE name COLLATE NOCASE = 'capture_inventory' LIMIT 2
+            """)
+        defer { sqlite3_finalize(object) }
+        let first = sqlite3_step(object)
+        if first == SQLITE_DONE {
+            try checkCancelled()
+            return .init(schema: .absent, authorityJournalClear: false, rows: [])
+        }
+        guard first == SQLITE_ROW, Self.salvageText(object, column: 0, maxBytes: 16) == "table",
+              Self.salvageText(object, column: 1, maxBytes: 128) == "capture_inventory",
+              let ddl = Self.salvageText(object, column: 2, maxBytes: 16384),
+              !ddl.uppercased().contains("VIRTUAL TABLE"), sqlite3_step(object) == SQLITE_DONE else {
+            throw Planner.Failure.unsupportedInventory
+        }
+
+        let columnsStatement = try prepare("PRAGMA main.table_xinfo(capture_inventory)")
+        defer { sqlite3_finalize(columnsStatement) }
+        let texts: Set<String> = ["filename", "source", "source_confidence", "status", "last_error", "prefix_sha256"]
+        let reals: Set<String> = ["modified_unix", "updated_unix"]
+        let nullable: Set<String> = ["filename", "source", "last_error", "prefix_sha256"]
+        var columns = Set<String>()
+        while true {
+            try checkCancelled()
+            let rc = sqlite3_step(columnsStatement)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW, columns.count < Planner.currentColumns.count,
+                  sqlite3_column_count(columnsStatement) == 7,
+                  [0, 3, 5, 6].allSatisfy({ sqlite3_column_type(columnsStatement, Int32($0)) == SQLITE_INTEGER }),
+                  let name = Self.salvageText(columnsStatement, column: 1, maxBytes: 128),
+                  Planner.currentColumns.contains(name), columns.insert(name).inserted,
+                  let declaration = Self.salvageText(columnsStatement, column: 2, maxBytes: 16),
+                  declaration.uppercased() == (texts.contains(name) ? "TEXT" : reals.contains(name) ? "REAL" : "INTEGER"),
+                  sqlite3_column_int(columnsStatement, 3) == (nullable.contains(name) ? 0 : 1),
+                  sqlite3_column_int(columnsStatement, 5) == (name == "filename" ? 1 : 0),
+                  sqlite3_column_int(columnsStatement, 6) == 0 else {
+                throw Planner.Failure.unsupportedInventory
+            }
+        }
+        let schema = try Planner.Schema.known(columns)
+        let trigger = try prepare("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE = 'capture_inventory' LIMIT 1")
+        defer { sqlite3_finalize(trigger) }
+        guard sqlite3_step(trigger) == SQLITE_DONE else { throw Planner.Failure.unsupportedInventory }
+
+        var clear = false
+        if schema == .current {
+            try checkCancelled()
+            // Use the existing exact DDL/column/default contract rather than
+            // silently qualifying a lookalike complete column set.
+            try recoveryRequireKnownCaptureInventory()
+            do {
+                try recoveryRequireClearTypedJournal()
+                clear = true
+            } catch {
+                // Preserve readable descriptive rows, but no positive authority
+                // on an unresolved or unverified provenance journal.
+                try checkCancelled()
+                clear = false
+            }
+        }
+
+        try checkCancelled()
+        let read = try prepare(Planner.projectionSQL(schema))
+        defer { sqlite3_finalize(read) }
+        var rows = [Planner.PriorRow]()
+        var textBytes = 0
+        while true {
+            try checkCancelled()
+            let rc = sqlite3_step(read)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW, rows.count < Planner.maxFiles,
+                  sqlite3_column_count(read) == Int32(Planner.fields.count * 2) else {
+                throw Planner.Failure.malformedInventory
+            }
+            func kind(_ field: Int) throws -> String {
+                guard let value = Self.salvageText(read, column: Int32(field * 2), maxBytes: 8) else {
+                    throw Planner.Failure.malformedInventory
+                }
+                return value
+            }
+            func text(_ field: Int, optional: Bool) throws -> String? {
+                let type = try kind(field)
+                let column = Int32(field * 2 + 1)
+                if optional, (type == "null" || type == "absent"), sqlite3_column_type(read, column) == SQLITE_NULL {
+                    return nil
+                }
+                guard case let .text(limit) = Planner.fields[field].kind, type == "text",
+                      let value = Self.salvageText(read, column: column, maxBytes: limit) else {
+                    throw Planner.Failure.malformedInventory
+                }
+                textBytes += value.utf8.count
+                guard textBytes <= Planner.maxTextBytes else { throw Planner.Failure.capacity }
+                return value
+            }
+            func integer(_ field: Int, absentAllowed: Bool = false) throws -> Int64? {
+                let type = try kind(field)
+                let column = Int32(field * 2 + 1)
+                if absentAllowed, type == "absent", sqlite3_column_type(read, column) == SQLITE_NULL { return nil }
+                guard type == "integer", sqlite3_column_type(read, column) == SQLITE_INTEGER else {
+                    throw Planner.Failure.malformedInventory
+                }
+                return sqlite3_column_int64(read, column)
+            }
+            let modifiedKind = try kind(4)
+            let modifiedColumn: Int32 = 9
+            guard modifiedKind == "integer" || modifiedKind == "real",
+                  sqlite3_column_type(read, modifiedColumn) == SQLITE_INTEGER
+                    || sqlite3_column_type(read, modifiedColumn) == SQLITE_FLOAT,
+                  let name = try text(0, optional: false), Planner.safeComponent(name),
+                  let confidence = try text(2, optional: false),
+                  let size = try integer(3), let offset = try integer(5),
+                  let status = try text(6, optional: false) else {
+                throw Planner.Failure.malformedInventory
+            }
+            let modified = sqlite3_column_double(read, modifiedColumn)
+            guard modified.isFinite else { throw Planner.Failure.malformedInventory }
+            rows.append(.init(filename: name, source: try text(1, optional: true), confidence: confidence,
+                              fileSize: size, modifiedUnix: modified, byteOffset: offset, status: status,
+                              lastError: try text(7, optional: true), retainedBytes: try integer(8, absentAllowed: true),
+                              prefixBytes: try integer(9, absentAllowed: true), prefixSHA256: try text(10, optional: true),
+                              decodedOffset: try integer(11, absentAllowed: true), committedOffset: try integer(12, absentAllowed: true)))
+        }
+        try checkCancelled()
+        return .init(schema: schema, authorityJournalClear: clear, rows: rows)
+    }
+}

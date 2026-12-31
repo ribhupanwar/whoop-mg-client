@@ -100,10 +100,29 @@ struct ChunkedBackupRepository {
     // Deny-only test seam. Actual descriptor identity determines the pinned
     // parent boundary; no test value can manufacture a node or grant access.
     var denyReceiptScratchAscentAboveParentForTesting = false
+    // Deny-only: never substitutes a successful protection observation.
+    var denyDatedCopyProtectionForTesting = false
+    var denyDatedFileProtectionForTesting = false
     #endif
     private var denyReceiptScratchParentAscent: Bool {
         #if DEBUG
         return denyReceiptScratchAscentAboveParentForTesting
+        #else
+        return false
+        #endif
+    }
+
+    private var denyDatedCopyProtection: Bool {
+        #if DEBUG
+        return denyDatedCopyProtectionForTesting
+        #else
+        return false
+        #endif
+    }
+
+    private var denyDatedFileProtection: Bool {
+        #if DEBUG
+        return denyDatedFileProtectionForTesting
         #else
         return false
         #endif
@@ -743,6 +762,226 @@ struct ChunkedBackupRepository {
         }
     }
 
+    enum DatedCopyFailure: LocalizedError, Equatable {
+        case invalidContext, protectionUnavailable, scopeUnavailable, insufficientSpace
+        var errorDescription: String? {
+            switch self {
+            case .invalidContext: return "The recorded dated backup context is unavailable or changed."
+            case .protectionUnavailable: return "Private dated copy protection could not be established. No dated copy was authorized."
+            case .scopeUnavailable: return "The private dated copy scope changed or could not be closed."
+            case .insufficientSpace: return "Not enough free storage for the private dated inspection. Existing data is unchanged."
+            }
+        }
+    }
+
+    /// Synchronous, read-only source-copy view. References share one revoked
+    /// lifetime; no URL, file descriptor, writable handle, or cleanup authority
+    /// is exposed. A retained reference cannot read after the scoped callback.
+    /// This is not Sendable and is additionally bound to its creator thread.
+    final class DatedReceiptCopyLease {
+        fileprivate typealias Reader = (String, (Data) throws -> Void) throws -> Void
+        private let owner=pthread_self()
+        private let entries: [FileEntry]
+        private var reader: Reader?
+        private var reading=false
+        private var failed=false
+
+        fileprivate init(entries: [FileEntry],reader: @escaping Reader) {
+            self.entries=entries;self.reader=reader
+        }
+
+        private func requireOwner() throws {
+            guard pthread_equal(owner,pthread_self()) != 0 else { throw DatedCopyFailure.scopeUnavailable }
+        }
+
+        func fileEntries() throws -> [FileEntry] {
+            try requireOwner()
+            guard reader != nil,!failed,!reading else {
+                failed=true
+                throw DatedCopyFailure.scopeUnavailable
+            }
+            return entries
+        }
+
+        /// Stream an exact verified file from its held scope, not a path
+        /// acquired after the consumer callback. Memory is one chunk.
+        func forEachVerifiedChunk(_ path: String,consume: (Data) throws -> Void) throws {
+            try requireOwner()
+            guard let reader,!reading,!failed else {
+                failed=true
+                throw DatedCopyFailure.scopeUnavailable
+            }
+            reading=true
+            defer { reading=false }
+            do {
+                try withoutActuallyEscaping(consume) { body in
+                    try reader(path) { bytes in
+                        guard !self.failed else { throw DatedCopyFailure.scopeUnavailable }
+                        try body(bytes)
+                        guard !self.failed else { throw DatedCopyFailure.scopeUnavailable }
+                    }
+                }
+            } catch {
+                failed=true
+                throw error
+            }
+        }
+
+        fileprivate func finishConsumer() throws {
+            try requireOwner()
+            let usable=reader != nil && !reading && !failed
+            reader=nil
+            guard usable else { throw DatedCopyFailure.scopeUnavailable }
+        }
+
+        fileprivate func revoke() {
+            // Only the synchronous creator calls this on scope exit.
+            reader=nil
+        }
+    }
+
+    /// Bounded Phase B1 source-copy lease only. No published copy or package.
+    /// The receipt, source lock, actual descriptor identities, protection,
+    /// complete file bytes and owned cleanup must all remain qualified.
+    /// The production actor supplies the exact recorded receipt and key;
+    /// currentReceipt is sampled only before the final no-callback proof.
+    func withDatedReceiptCopy<Value: Sendable>(_ receipt: DailyLocalBackup.VerifiedReceipt,
+        support: URL, cancellation: ReceiptProofCancellation, progress: Progress?,
+        currentReceipt: () -> DailyLocalBackup.VerifiedReceipt?,
+        consume: (DatedReceiptCopyLease) throws -> Value) throws -> Value {
+        let expected=receipt.identity
+        guard receipt.valid,expected.manifestBytes<=32*1024*1024,support.isFileURL,
+              root.standardizedFileURL.path==support.appendingPathComponent("daily-backups/repository",
+                isDirectory:true).standardizedFileURL.path,
+              currentReceipt()==receipt else { throw DatedCopyFailure.invalidContext }
+        try Self.validateID(expected.id)
+        // Both are monotonic cancellation observations, not arbitrary callbacks.
+        let stopped={ cancellation.isCancelled || progress?.isCancelled==true }
+        if stopped(){throw CancellationError()}
+        let destination=support.appendingPathComponent(".dated-receipt-scope-"+UUID().uuidString,isDirectory:true)
+        return try withExistingReceiptReadLock {
+            let scratch=try ReceiptScratch(destination:destination,repository:root,
+                denyAboveParentForTesting:denyReceiptScratchParentAscent,
+                protectDatedPlaintext:true,denyDatedProtectionForTesting:denyDatedCopyProtection,
+                denyDatedFileProtectionForTesting:denyDatedFileProtection)
+            let snapshot=try readReceiptBoundManifest(expected,cancelled:stopped)
+            // Bound the cumulative ancestor expansion before allocating the
+            // existing normalized directory map. Source metadata only; no
+            // plaintext reservation has yet been made.
+            try Self.validateDatedPathBudget(snapshot,cancelled:stopped)
+            try Self.validateReceiptProofPaths(snapshot,cancelled:stopped)
+            // Explicit known full-backup roles. No packaging or transport.
+            var hasManifest=false,hasHistory=false,hasPreferences=false
+            let cap=Int64(StrapBackup.manualZIPMaxExpandedBytes)
+            var total:Int64=0
+            for file in snapshot.files {
+                if stopped(){throw CancellationError()}
+                guard file.path=="manifest.json" || StrapBackup.allowedPath(file.path),
+                      file.bytes>=0,file.bytes<=cap-total,
+                      file.sha256.utf8.count==64,
+                      file.sha256.utf8.allSatisfy({(48...57).contains($0)||(97...102).contains($0)}),
+                      Int64(file.chunks.count)==file.bytes/Int64(Self.chunkSize)
+                        + (file.bytes%Int64(Self.chunkSize)==0 ? 0:1)
+                else { throw DatedCopyFailure.invalidContext }
+                total+=file.bytes
+                hasManifest = hasManifest || (file.path=="manifest.json" && file.bytes>0 && file.bytes<=32*1024*1024)
+                hasHistory = hasHistory || (file.path=="history.sqlite" && file.bytes>=512)
+                hasPreferences = hasPreferences || (file.path=="persisted-records.plist" && file.bytes>0)
+            }
+            guard hasManifest,hasHistory,hasPreferences else {throw DatedCopyFailure.invalidContext}
+            func requireCapacity(remaining:Int64) throws {
+                guard remaining>=0,reserveBytes>=0,
+                      let free=availableBytes(support),free>=reserveBytes,
+                      free-reserveBytes>=remaining else { throw DatedCopyFailure.insufficientSpace }
+            }
+            try requireCapacity(remaining:total)
+            if stopped(){throw CancellationError()}
+            try scratch.checkParentAndDestination()
+            defer { scratch.cleanupOwnedFailure() }
+            try scratch.reserve()
+            var written:Int64=0,lastCapacity:Int64 = -16*1024*1024
+            // Count files plus an upper bound on directories each can create,
+            // including zero-byte entries. A single bounded path can account
+            // for at most 128 entries between capacity checks.
+            var entriesSinceCapacity=0
+            var identityFailure:Error?
+            func checkedPoll()->Bool {
+                if stopped(){return true}
+                do { try scratch.checkWhileStaging() }
+                catch { identityFailure=error;return true }
+                return false
+            }
+            do {
+                for file in snapshot.files {
+                    if checkedPoll(){throw CancellationError()}
+                    let entryWork=file.path.split(separator:"/").count
+                    if entriesSinceCapacity+entryWork>64 {
+                        try requireCapacity(remaining:total-written)
+                        if checkedPoll(){throw CancellationError()}
+                        lastCapacity=written;entriesSinceCapacity=0
+                    }
+                    entriesSinceCapacity+=entryWork
+                    let output=try scratch.createFile(file.path)
+                    defer { try? output.close() }
+                    try assemble(file,requireEncrypted:snapshot.version==2,cancelled:checkedPoll,
+                        strictReceiptSource:true){ bytes in
+                        if written-lastCapacity>=16*1024*1024 {
+                            try requireCapacity(remaining:total-written)
+                            if checkedPoll(){throw CancellationError()}
+                            try scratch.requireDatedFileProtection(file.path)
+                            lastCapacity=written;entriesSinceCapacity=0
+                        }
+                        if stopped(){throw CancellationError()}
+                        try scratch.writeDatedFile(bytes,path:file.path,output:output)
+                        written+=Int64(bytes.count)
+                    }
+                    // Seal the original output descriptor before closing it,
+                    // never acquire the initial stamp from a later path.
+                    try scratch.sealDatedFile(file.path,output:output,bytes:file.bytes)
+                    try output.close()
+                    try scratch.requireDatedFileProtection(file.path)
+                }
+                try requireCapacity(remaining:0)
+                if checkedPoll(){throw CancellationError()}
+            } catch { throw identityFailure ?? error }
+            guard written==total,currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
+            if stopped(){throw CancellationError()}
+            let before=try scratch.verifyPrivateCopy(snapshot,cancelled:stopped)
+            _=try readReceiptBoundManifest(expected,cancelled:stopped)
+            let observed=try scratch.datedCopyObservation(snapshot,stamps:before,cancelled:stopped)
+            guard var lifetime=DatedExportIdentityContract.CopyLease(receipt:receipt,verifiedCopy:observed),
+                  lifetime.enterConsumer(observed:observed,currentReceipt:receipt,cancelled:stopped())
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let lease=DatedReceiptCopyLease(entries:snapshot.files){ path,body in
+                try scratch.consumeDatedVerifiedFile(path,snapshot:snapshot,stamps:before,
+                    cancelled:stopped,consume:body)
+            }
+            defer { lease.revoke() }
+            let value=try consume(lease)
+            try lease.finishConsumer()
+            // Last potentially arbitrary checks. No identity is established
+            // from a newly observed path after the callback. Reverify the
+            // original held nodes, content, receipt, protection and inventory.
+            try requireCapacity(remaining:0)
+            guard currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
+            if stopped(){throw CancellationError()}
+            try scratch.checkWhileStaging()
+            let after=try scratch.verifyPrivateCopy(snapshot,cancelled:stopped)
+            guard before==after else {throw DatedCopyFailure.scopeUnavailable}
+            _=try readReceiptBoundManifest(expected,cancelled:stopped)
+            let final=try scratch.datedCopyObservation(snapshot,stamps:after,cancelled:stopped)
+            guard lifetime.recheckAfterConsumer(observed:final,currentReceipt:receipt,cancelled:stopped())
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try scratch.removeOwnedInspectionFiles()
+            _=try readReceiptBoundManifest(expected,cancelled:stopped)
+            if stopped(){throw CancellationError()}
+            guard lifetime.acceptCleanupObservation(support:observed.support,reservation:.absent,
+                destination:.absent,currentReceipt:receipt,cancelled:stopped())
+            else {throw DatedCopyFailure.scopeUnavailable}
+            return value
+        }
+    }
+
     /// Narrow explicitly requested prior evidence, not a restore or current
     /// full backup validation. No published output, only privately staged
     /// history.sqlite and streamed selected raw. Unrelated chunks not read.
@@ -1078,12 +1317,46 @@ struct ChunkedBackupRepository {
 
     /// Refuse path aliases/parent-file clashes independent of host case/Unicode
     /// behavior before making a private proof copy.
-    private static func validateReceiptProofPaths(_ snapshot: Snapshot) throws {
-        let normalized = snapshot.files.map { $0.path.precomposedStringWithCanonicalMapping.lowercased() }
+    /// Upper bounds include repeated ancestor visits, not just unique paths.
+    /// Compute each bounded prefix's exact normalized UTF-8 size before the
+    /// existing validator can expand its dictionary. No I/O, no proof grant.
+    static func validateDatedPathBudget(_ snapshot: Snapshot,cancelled: () -> Bool) throws {
+        guard snapshot.files.count<=100_000 else {throw DatedCopyFailure.invalidContext}
+        let maximumBytes=32*1024*1024,maximumAncestors=200_000
+        var expandedBytes=0,ancestorVisits=0
+        func account(_ path:String) throws {
+            if cancelled(){throw CancellationError()}
+            let bytes=path.utf8.count
+            let normalized=path.precomposedStringWithCanonicalMapping.lowercased().utf8.count
+            guard bytes<=maximumBytes-expandedBytes,
+                  normalized<=maximumBytes-expandedBytes-bytes else {throw DatedCopyFailure.invalidContext}
+            expandedBytes+=bytes+normalized
+        }
+        for file in snapshot.files {
+            if cancelled(){throw CancellationError()}
+            guard file.path.utf8.count<=4096 else {throw DatedCopyFailure.invalidContext}
+            let parts=file.path.split(separator:"/")
+            guard !parts.isEmpty,parts.count<=128 else {throw DatedCopyFailure.invalidContext}
+            try account(file.path)
+            for count in 1..<parts.count {
+                guard ancestorVisits<maximumAncestors else {throw DatedCopyFailure.invalidContext}
+                ancestorVisits+=1
+                try account(parts.prefix(count).joined(separator:"/"))
+            }
+        }
+    }
+
+    private static func validateReceiptProofPaths(_ snapshot: Snapshot,cancelled: () -> Bool = {false}) throws {
+        var normalized=[String]()
+        for file in snapshot.files {
+            if cancelled(){throw CancellationError()}
+            normalized.append(file.path.precomposedStringWithCanonicalMapping.lowercased())
+        }
         let all = Set(normalized)
         guard all.count == normalized.count else { throw receiptEvidenceFailure }
         var directories: [String: String] = [:]
         for file in snapshot.files {
+            if cancelled(){throw CancellationError()}
             guard file.path.utf8.elementsEqual(file.path.precomposedStringWithCanonicalMapping.utf8),
                   !file.path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw receiptEvidenceFailure
@@ -1091,6 +1364,7 @@ struct ChunkedBackupRepository {
             let parts = file.path.split(separator: "/")
             guard parts.count <= 128, file.path.utf8.count <= 4096 else { throw receiptEvidenceFailure }
             for count in 1..<parts.count {
+                if cancelled(){throw CancellationError()}
                 let original = parts.prefix(count).joined(separator: "/")
                 let normalized = original.precomposedStringWithCanonicalMapping.lowercased()
                 guard !all.contains(normalized), directories[normalized] == nil || directories[normalized] == original else {
@@ -1136,9 +1410,17 @@ struct ChunkedBackupRepository {
         private var stagingFD: Int32?
         private var directories: [String: Node] = [:]
         private var files: [String: Node] = [:]
+        // Only the dated writer uses these original-FD stamps. A known
+        // intermediate stamp may authorize failure cleanup, but only a
+        // finished, sealed stamp may authorize reading/verification.
+        private var datedOwnedStamps: [String: FileStamp] = [:]
+        private var datedSealedFiles = Set<String>()
         private var published = false
         private let reportPriorStages: Bool
         private let denyAboveParentForTesting: Bool
+        private let protectDatedPlaintext: Bool
+        private let denyDatedProtectionForTesting: Bool
+        private let denyDatedFileProtectionForTesting: Bool
 
         private static var failure: Failure { ChunkedBackupRepository.receiptEvidenceFailure }
 
@@ -1151,9 +1433,14 @@ struct ChunkedBackupRepository {
         }
 
         init(destination: URL, repository: URL, reportPriorStages: Bool = false,
-             denyAboveParentForTesting: Bool = false) throws {
+             denyAboveParentForTesting: Bool = false,protectDatedPlaintext: Bool = false,
+             denyDatedProtectionForTesting: Bool = false,
+             denyDatedFileProtectionForTesting: Bool = false) throws {
             self.reportPriorStages = reportPriorStages
             self.denyAboveParentForTesting = denyAboveParentForTesting
+            self.protectDatedPlaintext=protectDatedPlaintext
+            self.denyDatedProtectionForTesting=denyDatedProtectionForTesting
+            self.denyDatedFileProtectionForTesting=denyDatedFileProtectionForTesting
             parentURL = destination.deletingLastPathComponent()
             repositoryURL = repository
             destinationName = destination.lastPathComponent
@@ -1313,12 +1600,19 @@ struct ChunkedBackupRepository {
             do {
                 let (reserved, reservedNode) = try Self.reserveDirectory(parentFD, reservationName)
                 reservationFD = reserved; reservationNode = reservedNode
+                if protectDatedPlaintext {
+                    try protectDatedOwnedURL(datedReservationURL,fd:reserved,node:reservedNode,directory:true)
+                }
                 // Exclusive operation-owned parent plus private child. Publication
                 // renames the child FROM the pinned reserved parent, never the
                 // mutable outer name in the caller's directory.
                 let (fd, node) = try Self.reserveDirectory(reserved, stagingName)
                 stagingFD = fd; directories[""] = node
-            } catch { throw scratchFailure(.scratchReservation) }
+                if protectDatedPlaintext {
+                    try protectDatedOwnedURL(datedStageURL,fd:fd,node:node,directory:true)
+                }
+            } catch let error as DatedCopyFailure where protectDatedPlaintext { throw error }
+            catch { throw scratchFailure(.scratchReservation) }
             try checkWhileStaging()
         }
 
@@ -1346,6 +1640,153 @@ struct ChunkedBackupRepository {
             try requireUnusedDestination(destinationName)
         }
 
+        private var datedReservationURL: URL {
+            parentURL.appendingPathComponent(reservationName,isDirectory:true)
+        }
+        private var datedStageURL: URL {
+            datedReservationURL.appendingPathComponent(stagingName,isDirectory:true)
+        }
+
+        /// Apple exposes these attributes through public Foundation URL/path
+        /// APIs, not through this held descriptor. Bind the original descriptor
+        /// and lstat node before and after each synchronous metadata call; no
+        /// arbitrary callback occurs inside this interval. This is not an
+        /// atomic cross-process filesystem claim. Never inspect/saturate an
+        /// unowned subtree or accept an unavailable protection attribute.
+        private func requireDatedOwnedURL(_ url: URL,fd: Int32,node: Node,directory: Bool) throws {
+            try verifyParentPaths()
+            try verifyParentOutsideRepository()
+            try verifyReservationEntry()
+            if stagingFD != nil { try verifyStageEntry() }
+            var held=stat(),entry=stat()
+            let expectedMode=directory ? mode_t(S_IFDIR):mode_t(S_IFREG)
+            guard fstat(fd,&held)==0,lstat(url.path,&entry)==0,
+                  (held.st_mode & mode_t(S_IFMT))==expectedMode,
+                  (entry.st_mode & mode_t(S_IFMT))==expectedMode,
+                  Node(held)==node,Node(entry)==node,
+                  directory || (held.st_nlink==1 && entry.st_nlink==1)
+            else { throw DatedCopyFailure.scopeUnavailable }
+        }
+
+        private func readDatedProtection(_ url: URL,directory: Bool) throws {
+            #if os(iOS)
+            do {
+                // Fresh URL: do not accept a cached setResourceValues result.
+                let fresh=URL(fileURLWithPath:url.path,isDirectory:directory)
+                let attributes=try FileManager.default.attributesOfItem(atPath:fresh.path)
+                let protection=attributes[.protectionKey]
+                let complete = (protection as? FileProtectionType) == FileProtectionType.complete
+                    || (protection as? String) == FileProtectionType.complete.rawValue
+                let excluded=try fresh.resourceValues(forKeys:[.isExcludedFromBackupKey]).isExcludedFromBackup
+                guard complete,excluded==true else {throw DatedCopyFailure.protectionUnavailable}
+            } catch {throw DatedCopyFailure.protectionUnavailable}
+            #else
+            // No fabricated data-protection claim on a non-iOS host.
+            throw DatedCopyFailure.protectionUnavailable
+            #endif
+        }
+
+        private func protectDatedOwnedURL(_ url: URL,fd: Int32,node: Node,directory: Bool) throws {
+            guard protectDatedPlaintext,!denyDatedProtectionForTesting,
+                  directory || !denyDatedFileProtectionForTesting else {
+                throw DatedCopyFailure.protectionUnavailable
+            }
+            try requireDatedOwnedURL(url,fd:fd,node:node,directory:directory)
+            #if os(iOS)
+            do {
+                var fresh=URL(fileURLWithPath:url.path,isDirectory:directory)
+                var values=URLResourceValues()
+                // Apple's exclusion is backup guidance, not a guarantee that
+                // a system backup can never contain this item. Recheck after
+                // writes; do not persist or expose the plaintext scope.
+                values.isExcludedFromBackup=true
+                try fresh.setResourceValues(values)
+                try requireDatedOwnedURL(url,fd:fd,node:node,directory:directory)
+                try FileManager.default.setAttributes([.protectionKey:FileProtectionType.complete],
+                    ofItemAtPath:url.path)
+            } catch let failure as DatedCopyFailure {throw failure}
+            catch {throw DatedCopyFailure.protectionUnavailable}
+            #else
+            throw DatedCopyFailure.protectionUnavailable
+            #endif
+            try requireDatedOwnedURL(url,fd:fd,node:node,directory:directory)
+            try readDatedProtection(url,directory:directory)
+            try requireDatedOwnedURL(url,fd:fd,node:node,directory:directory)
+        }
+
+        private func verifyDatedOwnedProtection(_ url: URL,fd: Int32,node: Node,directory: Bool) throws {
+            guard protectDatedPlaintext else {throw DatedCopyFailure.protectionUnavailable}
+            try requireDatedOwnedURL(url,fd:fd,node:node,directory:directory)
+            try readDatedProtection(url,directory:directory)
+            try requireDatedOwnedURL(url,fd:fd,node:node,directory:directory)
+        }
+
+        /// Observe the exact original FD and its still-bound directory entry.
+        /// This never enrolls an identity from an independently reopened URL.
+        private func datedOutputStamp(_ path:String,fd:Int32) throws -> FileStamp {
+            guard protectDatedPlaintext,let node=files[path] else {throw DatedCopyFailure.scopeUnavailable}
+            let parts=path.split(separator:"/").map(String.init)
+            guard let name=parts.last else {throw DatedCopyFailure.scopeUnavailable}
+            try checkWhileStaging()
+            let parent=try openDirectory(Array(parts.dropLast()),creating:false)
+            defer {close(parent)}
+            var held=stat()
+            guard fstat(fd,&held)==0,let stamp=FileStamp(held),stamp.node==node,
+                  let entry=Self.entryStat(parent,name),FileStamp(entry)==stamp
+            else {throw DatedCopyFailure.scopeUnavailable}
+            return stamp
+        }
+
+        func requireDatedFileProtection(_ path: String) throws {
+            let (input,stamp)=try openReadFile(path)
+            defer {try? input.close()}
+            guard datedOwnedStamps[path]==stamp else {throw DatedCopyFailure.scopeUnavailable}
+            try verifyDatedOwnedProtection(datedStageURL.appendingPathComponent(path),
+                fd:input.fileDescriptor,node:stamp.node,directory:false)
+            guard try datedOutputStamp(path,fd:input.fileDescriptor)==stamp else {throw DatedCopyFailure.scopeUnavailable}
+        }
+
+        func writeDatedFile(_ data:Data,path:String,output:FileHandle) throws {
+            guard !datedSealedFiles.contains(path),let prior=datedOwnedStamps[path],
+                  try datedOutputStamp(path,fd:output.fileDescriptor)==prior,
+                  let nextBytes=Int64(exactly:data.count),nextBytes<=Int64.max-prior.bytes
+            else {throw DatedCopyFailure.scopeUnavailable}
+            // Protection was established on the still-empty original FD,
+            // and is rechecked at capacity callbacks and at final proof.
+            // No arbitrary callbacks between the old stamp check, our own
+            // synchronous write and acquisition of the next exact FD stamp.
+            // A throwing/uncertain write is never re-stamped for cleanup.
+            try output.write(contentsOf:data)
+            let after=try datedOutputStamp(path,fd:output.fileDescriptor)
+            guard after.bytes==prior.bytes+nextBytes else {throw DatedCopyFailure.scopeUnavailable}
+            datedOwnedStamps[path]=after
+        }
+
+        func sealDatedFile(_ path:String,output:FileHandle,bytes:Int64) throws {
+            guard !datedSealedFiles.contains(path),let prior=datedOwnedStamps[path],
+                  prior.bytes==bytes,try datedOutputStamp(path,fd:output.fileDescriptor)==prior
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try output.synchronize()
+            // Do not replace a changed stamp after sync or after a callback.
+            guard try datedOutputStamp(path,fd:output.fileDescriptor)==prior else {throw DatedCopyFailure.scopeUnavailable}
+            datedSealedFiles.insert(path)
+        }
+
+        private func requireDatedScopeProtection(cancelled: () -> Bool) throws {
+            guard protectDatedPlaintext,let reservationFD,let reservationNode else {
+                throw DatedCopyFailure.protectionUnavailable
+            }
+            if cancelled(){throw CancellationError()}
+            try verifyDatedOwnedProtection(datedReservationURL,fd:reservationFD,node:reservationNode,directory:true)
+            for (path,node) in directories {
+                if cancelled(){throw CancellationError()}
+                let fd=try openDirectory(path.split(separator:"/").map(String.init),creating:false)
+                defer {close(fd)}
+                let url=path.isEmpty ? datedStageURL:datedStageURL.appendingPathComponent(path,isDirectory:true)
+                try verifyDatedOwnedProtection(url,fd:fd,node:node,directory:true)
+            }
+        }
+
         private func openDirectory(_ parts: [String], creating: Bool) throws -> Int32 {
             guard let stagingFD, let root = directories[""], Self.directoryNode(stagingFD) == root else { throw Self.failure }
             var fd = dup(stagingFD)
@@ -1355,7 +1796,8 @@ struct ChunkedBackupRepository {
                 for part in parts {
                     guard Self.safeComponent(part) else { throw Self.failure }
                     prefix = prefix.isEmpty ? part : prefix + "/" + part
-                    if directories[prefix] == nil {
+                    let needsCreation = directories[prefix] == nil
+                    if needsCreation {
                         // If a caller inserted a directory, never adopt it.
                         guard creating, part.withCString({ mkdirat(fd, $0, mode_t(0o700)) }) == 0,
                               let entry = Self.entryStat(fd, part),
@@ -1365,6 +1807,11 @@ struct ChunkedBackupRepository {
                     let next = part.withCString { openat(fd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
                     guard next >= 0 else { throw Self.failure }
                     guard Self.directoryNode(next) == directories[prefix] else { close(next); throw Self.failure }
+                    if protectDatedPlaintext,needsCreation,let created=directories[prefix] {
+                        do {try protectDatedOwnedURL(datedStageURL.appendingPathComponent(prefix,isDirectory:true),
+                            fd:next,node:created,directory:true)}
+                        catch {close(next);throw error}
+                    }
                     close(fd); fd = next
                 }
                 return fd
@@ -1381,19 +1828,31 @@ struct ChunkedBackupRepository {
             var information = stat()
             guard fstat(fd, &information) == 0, let stamp = FileStamp(information) else { close(fd); throw Self.failure }
             files[path] = stamp.node
+            if protectDatedPlaintext {
+                datedOwnedStamps[path]=stamp
+                do {
+                    try protectDatedOwnedURL(datedStageURL.appendingPathComponent(path),fd:fd,node:stamp.node,directory:false)
+                    // These synchronous metadata operations can legitimately
+                    // change ctime on the still-empty original file.
+                    let protected=try datedOutputStamp(path,fd:fd)
+                    guard protected.bytes==0 else {throw DatedCopyFailure.scopeUnavailable}
+                    datedOwnedStamps[path]=protected
+                } catch {close(fd);throw error}
+            }
             return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }
 
-        private func expectedChildren() -> [String: Set<Data>] {
+        private func expectedChildren(cancelled: () -> Bool) throws -> [String: Set<Data>] {
             var result: [String: Set<Data>] = [:]
             for path in Array(directories.keys) + Array(files.keys) where !path.isEmpty {
+                if cancelled(){throw CancellationError()}
                 let parts = path.split(separator: "/")
                 result[parts.dropLast().joined(separator: "/"), default: []].insert(Data(parts.last!.utf8))
             }
             return result
         }
 
-        private static func children(_ fd: Int32, maximum: Int) throws -> Set<Data> {
+        private static func children(_ fd: Int32, maximum: Int,cancelled: () -> Bool = {false}) throws -> Set<Data> {
             // Fresh directory description: readdir must not mutate the held
             // descriptor's shared offset or follow a path through a symlink.
             let enumerationFD = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -1402,6 +1861,7 @@ struct ChunkedBackupRepository {
             defer { closedir(stream) }
             var result = Set<Data>()
             while true {
+                if cancelled(){throw CancellationError()}
                 errno = 0
                 guard let entry = readdir(stream) else {
                     guard errno == 0 else { throw failure }
@@ -1413,14 +1873,20 @@ struct ChunkedBackupRepository {
             }
         }
 
-        private func verifyInventory(_ snapshot: Snapshot) throws {
-            guard Set(files.keys) == Set(snapshot.files.map(\.path)) else { throw Self.failure }
-            let expected = expectedChildren()
+        private func verifyInventory(_ snapshot: Snapshot,cancelled: () -> Bool = {false}) throws {
+            guard files.count==snapshot.files.count else {throw Self.failure}
+            var paths=Set<String>()
+            for file in snapshot.files {
+                if cancelled(){throw CancellationError()}
+                guard files[file.path] != nil,paths.insert(file.path).inserted else {throw Self.failure}
+            }
+            let expected = try expectedChildren(cancelled:cancelled)
             for path in directories.keys {
+                if cancelled(){throw CancellationError()}
                 let fd = try openDirectory(path.split(separator: "/").map(String.init), creating: false)
                 defer { close(fd) }
                 let names = expected[path, default: []]
-                guard try Self.children(fd, maximum: names.count) == names else { throw Self.failure }
+                guard try Self.children(fd, maximum: names.count,cancelled:cancelled) == names else { throw Self.failure }
             }
         }
 
@@ -1440,13 +1906,20 @@ struct ChunkedBackupRepository {
             // Caller passes ONLY the trusted monotonic token read here.
             try checkWhileStaging()
             guard let reservationFD, try Self.children(reservationFD, maximum: 1) == [Data(stagingName.utf8)] else { throw Self.failure }
-            try verifyInventory(snapshot)
+            if protectDatedPlaintext {
+                guard datedSealedFiles.count==snapshot.files.count else {throw DatedCopyFailure.scopeUnavailable}
+                try verifyInventory(snapshot,cancelled:cancelled)
+            } else {try verifyInventory(snapshot)}
             var verified: [String: FileStamp] = [:]
             for file in snapshot.files {
                 if cancelled() { throw CancellationError() }
                 let (input, before) = try openReadFile(file.path)
                 defer { try? input.close() }
                 guard before.bytes == file.bytes else { throw Self.failure }
+                if protectDatedPlaintext {
+                    guard datedSealedFiles.contains(file.path),datedOwnedStamps[file.path]==before
+                    else {throw DatedCopyFailure.scopeUnavailable}
+                }
                 var digest = SHA256()
                 var count: Int64 = 0
                 while let data = try input.read(upToCount: ChunkedBackupRepository.chunkSize), !data.isEmpty {
@@ -1463,13 +1936,87 @@ struct ChunkedBackupRepository {
         }
 
         private func verifyFileStamps(_ verified: [String: FileStamp], cancelled: () -> Bool) throws {
-            guard Set(verified.keys) == Set(files.keys) else { throw Self.failure }
+            if protectDatedPlaintext {
+                guard verified.count==files.count,datedSealedFiles.count==files.count else {throw DatedCopyFailure.scopeUnavailable}
+            } else {
+                guard Set(verified.keys) == Set(files.keys) else {throw Self.failure}
+            }
             for (path, expected) in verified {
                 if cancelled() { throw CancellationError() }
                 let (handle, current) = try openReadFile(path)
                 try handle.close()
                 guard current == expected else { throw Self.failure }
+                if protectDatedPlaintext {
+                    guard datedSealedFiles.contains(path),datedOwnedStamps[path]==expected
+                    else {throw DatedCopyFailure.scopeUnavailable}
+                }
             }
+        }
+
+        private static func contractNode(_ node: Node) -> DatedExportIdentityContract.Node {
+            .init(device:node.device,inode:node.inode)
+        }
+
+        /// Convert only the originally held, already content-verified stamps.
+        /// Reconfirm current native protection, inventory, nodes and stamps;
+        /// no later path observation can enroll a different file.
+        func datedCopyObservation(_ snapshot: Snapshot,stamps: [String:FileStamp],
+            cancelled: () -> Bool) throws -> DatedExportIdentityContract.CopyObservation {
+            try checkWhileStaging()
+            try requireDatedScopeProtection(cancelled:cancelled)
+            try verifyInventory(snapshot,cancelled:cancelled)
+            try verifyFileStamps(stamps,cancelled:cancelled)
+            guard let reservationNode,let root=directories[""] else {throw DatedCopyFailure.scopeUnavailable}
+            var files=[String:DatedExportIdentityContract.FileStamp]()
+            for item in snapshot.files {
+                if cancelled(){throw CancellationError()}
+                guard let stamp=stamps[item.path],stamp.bytes==item.bytes,
+                      let modified=Int32(exactly:stamp.modifiedNanos),
+                      let changed=Int32(exactly:stamp.changeNanos) else {throw DatedCopyFailure.scopeUnavailable}
+                try requireDatedFileProtection(item.path)
+                files[item.path] = .init(node:Self.contractNode(stamp.node),bytes:stamp.bytes,
+                    modified:.init(seconds:stamp.modifiedSeconds,nanoseconds:modified),
+                    changed:.init(seconds:stamp.changeSeconds,nanoseconds:changed),sha256:item.sha256)
+            }
+            try verifyFileStamps(stamps,cancelled:cancelled)
+            try checkWhileStaging()
+            return .init(support:Self.contractNode(parentNode),reservation:Self.contractNode(reservationNode),
+                directory:Self.contractNode(root),files:files,protectionVerified:true,backupExclusionVerified:true)
+        }
+
+        /// Stream only the original verified file descriptor's bytes. No
+        /// descriptor or URL escapes; after every consumer callback, recheck
+        /// bindings and the exact held file stamp before accepting more data.
+        func consumeDatedVerifiedFile(_ path: String,snapshot: Snapshot,stamps: [String:FileStamp],
+            cancelled: () -> Bool,consume: (Data) throws -> Void) throws {
+            guard protectDatedPlaintext,let expected=stamps[path],
+                  let item=snapshot.files.first(where:{$0.path==path}) else {throw DatedCopyFailure.scopeUnavailable}
+            if cancelled(){throw CancellationError()}
+            try checkWhileStaging()
+            let (input,before)=try openReadFile(path)
+            defer {try? input.close()}
+            guard before==expected,before.bytes==item.bytes else {throw DatedCopyFailure.scopeUnavailable}
+            let url=datedStageURL.appendingPathComponent(path)
+            try verifyDatedOwnedProtection(url,fd:input.fileDescriptor,node:expected.node,directory:false)
+            var hash=SHA256(),count:Int64=0
+            while let data=try input.read(upToCount:ChunkedBackupRepository.chunkSize),!data.isEmpty {
+                if cancelled(){throw CancellationError()}
+                guard Int64(data.count)<=item.bytes-count else {throw DatedCopyFailure.scopeUnavailable}
+                hash.update(data:data);count+=Int64(data.count)
+                try consume(data)
+                if cancelled(){throw CancellationError()}
+                var current=stat()
+                guard fstat(input.fileDescriptor,&current)==0,FileStamp(current)==expected
+                else {throw DatedCopyFailure.scopeUnavailable}
+                try checkWhileStaging()
+                try verifyDatedOwnedProtection(url,fd:input.fileDescriptor,node:expected.node,directory:false)
+            }
+            var current=stat()
+            guard fstat(input.fileDescriptor,&current)==0,FileStamp(current)==expected,
+                  count==item.bytes,ChunkedBackupRepository.hex(hash.finalize())==item.sha256
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try verifyDatedOwnedProtection(url,fd:input.fileDescriptor,node:expected.node,directory:false)
+            try checkWhileStaging()
         }
 
         func publishVerified(snapshot: Snapshot, verified: [String: FileStamp], cancelled: () -> Bool) throws {
@@ -1533,7 +2080,12 @@ struct ChunkedBackupRepository {
                     let parts = path.split(separator: "/").map(String.init)
                     guard let name = parts.last, let dir = try? openDirectory(Array(parts.dropLast()), creating: false) else { continue }
                     if let entry = Self.entryStat(dir, name), (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), Node(entry) == node {
-                        _ = name.withCString { unlinkat(dir, $0, 0) }
+                        // The dated scope never cleans a changed/reused same
+                        // inode or an uncertain partial write. Its last exact
+                        // original-FD stamp, not a new path stamp, is authority.
+                        if !protectDatedPlaintext || (datedOwnedStamps[path] != nil && FileStamp(entry)==datedOwnedStamps[path]) {
+                            _ = name.withCString { unlinkat(dir, $0, 0) }
+                        }
                     }
                     close(dir)
                 }
