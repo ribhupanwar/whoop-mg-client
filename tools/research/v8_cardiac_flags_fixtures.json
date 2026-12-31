@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "batch": "V8",
+  "firmware_reference": "maverick-50.41.1.0.bin",
+  "firmware_reference_sha256": "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80",
+  "telemetry_checkpoint_version": "50.44.1.0",
+  "binary_equivalence_assumed": false,
+  "call_chain": {
+    "sigproc_caller_va": "0x000a189e",
+    "hr_tracker_va": "0x000a9314",
+    "cardiac_flag_builder_va": "0x000ac6ec",
+    "sleepflag_updater_va": "0x000afbbc",
+    "secondary_hr_clamp_va": "0x000ad514",
+    "stack_output_offset_verified": "0x1104",
+    "output_field_offset_in_hr_struct": "0xa3c"
+  },
+  "fft_spec": {
+    "points": 2048,
+    "sample_rate_hz": 25.0,
+    "bin_width_bpm_ieee754_hex": "0x3f3b8000",
+    "bin_width_bpm": 0.732421875
+  },
+  "inner24_27_bit_map": {
+    "inner24_bit0_0x00000001": "r4_0x23c_and_0x23d",
+    "inner24_bit1_0x00000002": "accel_rail_clip_ge_7.9628g_or_le_-7.9667g",
+    "inner24_bit2_0x00000004": "warmup_counter_le_9",
+    "inner24_bit3_0x00000008": "float_r4_0x214_changed",
+    "inner24_bit4_0x00000010": "float_pair_r4_0x21c_0x220_changed",
+    "inner24_bit6_0x00000040": "gt_21_of_30_ring_gt_2",
+    "inner24_bit7_0x00000080": "sp_0x88_eq_3",
+    "inner25_bit0_0x00000100": "r3_0xd78_nonzero_copied_to_r26_b73",
+    "inner25_bit3_0x00000800": "strap_fit_detector_eq_2",
+    "inner25_bit4_0x00001000": "ch1_spectral_ratio_ring_lt_5.0",
+    "inner25_bit5_0x00002000": "ch2_spectral_ratio_ring_lt_10.0",
+    "inner25_bit6_0x00004000": "abab8_output_gt_5",
+    "inner25_bit7_0x00008000": "abs_hr_minus_fft2048_peak_bpm_gt_10.0",
+    "inner27_bit4_0x10000000": "r4_0x23e_and_0x23f",
+    "inner27_bit5_0x20000000": "sleepflag_state_still_bit0",
+    "inner27_bit6_0x40000000": "sleepflag_state_sleep_bit1"
+  },
+  "inner29_clamp_spec": {
+    "min_bpm": 30.0,
+    "max_bpm": 210.0,
+    "round_offset": 0.5,
+    "le_zero_returns": 0
+  },
+  "inner25_bit7_archive_forensic": {
+    "n_with_hr_rr": 64491,
+    "signed_hr_minus_rr_p10_bpm": -17.63,
+    "signed_hr_minus_rr_p25_bpm": -10.56,
+    "signed_hr_minus_rr_med_bpm": 8.76,
+    "signed_hr_minus_rr_p75_bpm": 14.43,
+    "signed_hr_minus_rr_p90_bpm": 24.92,
+    "signed_hr_minus_rr_mean_bpm": 4.26,
+    "abs_med_bpm": 12.71,
+    "abs_mean_bpm": 16.32,
+    "abs_ge_20_bpm_pct": 21.84,
+    "ratio_ge_1_4_n": 7285,
+    "ratio_le_0_72_n": 3053,
+    "rr_cv_med": 0.0219,
+    "rr_cv_p75": 0.0827,
+    "run_len_med_s": 1.0,
+    "run_len_p90_s": 4.0,
+    "run_len_max_s": 48,
+    "control_low_motion_good_sq": {
+      "n": 100000,
+      "abs_med_bpm": 2.23,
+      "abs_mean_bpm": 3.16,
+      "signed_med_bpm": -0.11,
+      "rr_cv_med": 0.0108,
+      "rr_cv_p75": 0.0196
+    }
+  }
+}
