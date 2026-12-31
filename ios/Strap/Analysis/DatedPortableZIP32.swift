@@ -524,6 +524,31 @@ enum DatedPortableZIP32 {
         cancellation:Cancellation,availableBytes:@escaping ()->Int64?,checkMemory:Bool=false,
         willWrite:@escaping (Stamp)throws->Void,didWrite:@escaping (Stamp,Stamp)throws->Void,
         produce:(NextMember,AppendMember,CompareMember)throws->Void)throws->Proof {
+        try buildAndVerifySequentialSession(plan,parentFD:parentFD,creator:creator,expectedCreator:expectedCreator,
+            cancellation:cancellation,availableBytes:availableBytes,checkMemory:checkMemory,
+            willWrite:willWrite,didWrite:didWrite,produce:{next,append,compare in
+                try produce(next,append,compare)
+            })
+    }
+
+    #if DEBUG
+    /// The same private writer, with deliberately retainable weak callbacks
+    /// only for synthetic revocation and reentrancy tests. The ordinary
+    /// synchronous producer still cannot retain its callbacks in source.
+    static func testBuildAndVerifySequential(_ plan:Plan,parentFD:Int32,creator:FileHandle,expectedCreator:Stamp,
+        cancellation:Cancellation,availableBytes:@escaping ()->Int64?,checkMemory:Bool=false,
+        willWrite:@escaping (Stamp)throws->Void,didWrite:@escaping (Stamp,Stamp)throws->Void,
+        produce:(@escaping NextMember,@escaping AppendMember,@escaping CompareMember)throws->Void)throws->Proof {
+        try buildAndVerifySequentialSession(plan,parentFD:parentFD,creator:creator,expectedCreator:expectedCreator,
+            cancellation:cancellation,availableBytes:availableBytes,checkMemory:checkMemory,
+            willWrite:willWrite,didWrite:didWrite,produce:produce)
+    }
+    #endif
+
+    private static func buildAndVerifySequentialSession(_ plan:Plan,parentFD:Int32,creator:FileHandle,expectedCreator:Stamp,
+        cancellation:Cancellation,availableBytes:@escaping ()->Int64?,checkMemory:Bool,
+        willWrite:@escaping (Stamp)throws->Void,didWrite:@escaping (Stamp,Stamp)throws->Void,
+        produce:(@escaping NextMember,@escaping AppendMember,@escaping CompareMember)throws->Void)throws->Proof {
         let session=try SequentialSession(plan,parentFD:parentFD,creator:creator,expectedCreator:expectedCreator,
             cancellation:cancellation,availableBytes:availableBytes,checkMemory:checkMemory,willWrite:willWrite,didWrite:didWrite)
         defer {session.revoke()}

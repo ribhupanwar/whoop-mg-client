@@ -78,9 +78,14 @@ final class RestoreCaptureOriginRollbackCodecTests: XCTestCase {
     }
     private func prepared(_ a: A.Advisory, baselines: [String: R.Baseline]? = nil,
                           retained: [String: R.SealedBytes] = [:]) throws -> R.PreparedIntent {
-        let b = baselines ?? Dictionary(uniqueKeysWithValues: a.proposed.enumerated().map { i, item in
-            (item.targetPath, baseline(item, parent: .init(device: root.device, inode: UInt64(201 + i))))
-        })
+        let b: [String: R.Baseline]
+        if let baselines {
+            b = baselines
+        } else {
+            b = Dictionary(uniqueKeysWithValues: a.proposed.enumerated().map { i, item in
+                (item.targetPath, baseline(item, parent: .init(device: root.device, inode: UInt64(201 + i))))
+            })
+        }
         return try R.prepareIntent(advisory: a, restoreToken: token, destinationRoot: root,
                                    baselines: b, retainedPrivateOrigins: retained)
     }

@@ -553,7 +553,7 @@ final class DatedPortableZIP32Tests:XCTestCase {
                 var escapedNext:Codec.NextMember?,escapedAppend:Codec.AppendMember?,escapedCompare:Codec.CompareMember?
                 var last=stamp,transitions=0
                 let execute={
-                    try Codec.buildAndVerifySequential(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
+                    try Codec.testBuildAndVerifySequential(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
                         cancellation:.init(),availableBytes:{Int64.max},
                         willWrite:{expected in
                             XCTAssertEqual(expected,last)
@@ -597,7 +597,7 @@ final class DatedPortableZIP32Tests:XCTestCase {
         let f=try fixture()
         try withOutput(root){_,parent,handle,stamp in
             var escaped:Codec.NextMember?,attempted=false
-            XCTAssertThrowsError(try Codec.buildAndVerifySequential(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
+            XCTAssertThrowsError(try Codec.testBuildAndVerifySequential(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
                 cancellation:.init(),availableBytes:{Int64.max},
                 willWrite:{_ in
                     if let escaped,!attempted {
