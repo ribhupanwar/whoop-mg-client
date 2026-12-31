@@ -194,6 +194,27 @@ class R18DiagnosticQualityTests(unittest.TestCase):
         self.assertTrue(data["r18_serializer_tail_5041"]["inner102_104_hardcoded_zero"])
         self.assertTrue(data["r18_serializer_tail_5041"]["inner109_111_hardcoded_zero"])
 
+    def test_v8_cardiac_flags_and_fft_bit7_fixture_invariants(self):
+        import json
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "tools" / "research" / "v8_cardiac_flags_fixtures.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(data["binary_equivalence_assumed"])
+        self.assertAlmostEqual(
+            data["fft_spec"]["sample_rate_hz"] * 60.0 / data["fft_spec"]["points"],
+            data["fft_spec"]["bin_width_bpm"],
+            places=9,
+        )
+        b7 = data["inner25_bit7_archive_forensic"]
+        ctrl = b7["control_low_motion_good_sq"]
+        # Bit 7 fires when |HR - FFT_2048_peak| > 10 bpm; empirical median |HR - RR_HR| is >10 bpm and >5x control.
+        self.assertGreater(b7["abs_med_bpm"], 10.0)
+        self.assertGreater(b7["abs_mean_bpm"], ctrl["abs_mean_bpm"] * 5.0)
+        self.assertGreater(b7["rr_cv_p75"], ctrl["rr_cv_p75"] * 4.0)
+        self.assertEqual(data["inner29_clamp_spec"]["min_bpm"], 30.0)
+        self.assertEqual(data["inner29_clamp_spec"]["max_bpm"], 210.0)
+
 if __name__ == "__main__":
     unittest.main()
 
