@@ -92,6 +92,24 @@ def pdaf_hr_sigma_bpm(log_variance: float | None) -> float | None:
     return round(60.0 * math.exp(log_variance / 2.0), 3)
 
 
+def pdaf_uncertainty_tier(log_variance: float | None) -> str | None:
+    """Classify R18 PDAF log-variance into empirical dispersion tiers (non-gating).
+
+    Tiers align with cross-stream Type-40 BLE live RR validation (n=98,349;
+    separate telemetry stream, NOT clinical ECG/PSG). Returns None for
+    missing, non-finite, or implausible inputs.
+    """
+    if log_variance is None or not math.isfinite(log_variance) or not (-20.0 <= log_variance <= 20.0):
+        return None
+    if log_variance <= -5.2:
+        return "calibrated_band"
+    if log_variance <= -4.5:
+        return "elevated_dispersion"
+    if log_variance <= -3.5:
+        return "high_dispersion"
+    return "multimodal_jump_risk"
+
+
 class SensorQualityMonitor:
     """Evaluates telemetry stream health and flags data corruption or loss."""
 
