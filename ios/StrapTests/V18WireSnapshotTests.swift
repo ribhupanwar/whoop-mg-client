@@ -184,4 +184,22 @@ final class V18WireSnapshotTests: XCTestCase {
         XCTAssertNil(statusOnly.wireEvidence)
         XCTAssertNil(statusOnly.sampleObservedAt)
     }
+
+    func testStrapFitStateAndState2CardiacFlagParity() throws {
+        // 50.41.1.0: STRAP_FIT_DETECTOR (0..3) packs into inner[73] bits 2..3,
+        // and state == 2 sets inner[25] bit 3 (0x08).
+        for fit in 0...3 {
+            var inner = [UInt8](repeating: 0, count: 112)
+            inner[0] = 0x2F
+            inner[1] = 18
+            inner[2] = 0x80
+            inner[7] = 0x00; inner[8] = 0x56; inner[9] = 0x53; inner[10] = 0x6B
+            inner[14] = 80
+            inner[25] = fit == 2 ? 0x08 : 0x00
+            inner[73] = UInt8((fit << 2) & 0x0C)
+            let sample = try XCTUnwrap(V18Decoder.decode(inner))
+            XCTAssertEqual(sample.strapFitStateRaw, fit)
+            XCTAssertEqual(sample.strapFitState2Flag, fit == 2)
+        }
+    }
 }
