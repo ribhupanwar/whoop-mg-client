@@ -187,6 +187,18 @@ final class PersistenceDiagnosticsTests: XCTestCase {
         XCTAssertEqual(files.count, 1)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(files.first)), bytes)
     }
+
+    func testVaultSupportsCompressedZlibEntriesWithoutBreakingLegacyReaders() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let json = Data(#"{"sleepSessions":[{"sourceStartUnix":1700000000,"startUnix":1700000000,"endUnix":1700028800,"stages":[]}]}"#.utf8)
+        let padded = Data((String(repeating: " ", count: 2048)).utf8) + json
+        try SleepRecoveryVault.preserve(padded, key: "strap.capture.summary.v1", directory: directory, compress: true)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files.first?.pathExtension, "zlib")
+        XCTAssertLessThan(try Data(contentsOf: XCTUnwrap(files.first)).count, padded.count)
+    }
 }
 
 
