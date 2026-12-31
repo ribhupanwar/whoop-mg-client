@@ -1,9 +1,11 @@
 """Wire-level diagnostic quality evidence, not an HR/SpO2 admission gate."""
+import json
+import pathlib
 import struct
 import unittest
 from dataclasses import replace
 
-from whoop.accuracy.quality import SensorQualityMonitor, pdaf_hr_sigma_bpm
+from whoop.accuracy.quality import SensorQualityMonitor, pdaf_hr_sigma_bpm, pdaf_uncertainty_tier
 from whoop.records import decode_v18
 
 
@@ -112,6 +114,30 @@ class R18DiagnosticQualityTests(unittest.TestCase):
         self.assertIsNone(pdaf_hr_sigma_bpm(float("inf")))
         self.assertIsNone(pdaf_hr_sigma_bpm(25.0))
         self.assertIsNone(pdaf_hr_sigma_bpm(-25.0))
+
+    def test_pdaf_uncertainty_tier_matches_v4_cross_stream_fixture(self):
+        self.assertEqual(pdaf_uncertainty_tier(-5.25), "calibrated_band")
+        self.assertEqual(pdaf_uncertainty_tier(-5.2), "calibrated_band")
+        self.assertEqual(pdaf_uncertainty_tier(-4.9), "elevated_dispersion")
+        self.assertEqual(pdaf_uncertainty_tier(-4.5), "elevated_dispersion")
+        self.assertEqual(pdaf_uncertainty_tier(-4.0), "high_dispersion")
+        self.assertEqual(pdaf_uncertainty_tier(-3.5), "high_dispersion")
+        self.assertEqual(pdaf_uncertainty_tier(-2.0), "multimodal_jump_risk")
+        self.assertIsNone(pdaf_uncertainty_tier(None))
+        self.assertIsNone(pdaf_uncertainty_tier(float("nan")))
+        self.assertIsNone(pdaf_uncertainty_tier(25.0))
+
+        fixture = pathlib.Path(__file__).resolve().parents[1] / "tools" / "research" / "v4_pdaf_independent_fixtures.json"
+        data = json.loads(fixture.read_text(encoding="utf-8"))
+        tiers = data["type40_live_rr_cross_stream"]["tiers"]
+        self.assertEqual(
+            list(tiers.keys()),
+            ["calibrated_band", "elevated_dispersion", "high_dispersion", "multimodal_jump_risk"],
+        )
+        # Monotonic empirical RMSE & >10 bpm rate across tiers.
+        rmses = [tiers[k]["rmse_bpm"] for k in tiers]
+        self.assertEqual(rmses, sorted(rmses))
+        self.assertEqual(sum(tiers[k]["n"] for k in tiers), data["type40_live_rr_cross_stream"]["matched_with_r18_sq"])
 
 if __name__ == "__main__":
     unittest.main()
