@@ -208,10 +208,12 @@ extension ExternalBackupTransportTests {
         try fm.createDirectory(at: support, withIntermediateDirectories: true)
         try fm.createDirectory(at: documents, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "mp-e2e-" + UUID().uuidString))
+        let suite = "mp-e2e-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("[]".utf8), forKey: BandMetricsStorage.daysKey)
         let db = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
-        let row = HistorySample(
-            header: .init(version: 18, flags: 0, unix: 200, subsecQ15: 0, recordIndex: 2),
+        let row = V18Sample(header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: 2, unix: 200, subsecQ15: 0),
             heartRate: 61, rrIntervalsMS: [980], dynamicAccelG: 0.01,
             gravityXG: nil, gravityYG: nil, gravityZG: nil, stepCounter: 5, stepCadence: nil,
             activityClass: nil, skinTempC: nil, tempAux1C: nil, tempAux2C: nil,
