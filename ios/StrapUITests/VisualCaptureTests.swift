@@ -735,17 +735,46 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     private func chooseSavedHistoryFilter(_ filter: String, option: String, in app: XCUIApplication) {
-        let picker = element("running.history." + filter, in: app)
-        // Filters are always at the top; scroll back if a retained row was revealed.
+        let list = app.collectionViews["running.savedActivities"]
+        XCTAssertTrue(list.exists, "The saved-history collection must be present")
+        let picker = list.buttons["running.history." + filter]
+        // A standalone All activities or All time button belongs to the open
+        // menu, not the picker (its label includes Activity or Period).
+        let menuMarkers = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@",
+                                                           "All activities", "All time"))
+        XCTAssertEqual(menuMarkers.count, 0, "No history menu may be open before scrolling")
+        // Scroll only the saved-history collection, never through a menu overlay.
         for _ in 0..<4 {
             if picker.exists && picker.isHittable { break }
-            app.swipeDown()
+            XCTAssertEqual(menuMarkers.count, 0, "No history menu may be open while scrolling")
+            list.swipeDown()
         }
         assertHittable(picker, "History " + filter + " filter must be reachable")
         picker.tap()
-        let item = app.buttons[option]
-        XCTAssertTrue(item.waitForExistence(timeout: 5), "Missing saved-history option: " + option)
+
+        let options = app.buttons.matching(NSPredicate(format: "label == %@", option))
+        let item = options.firstMatch
+        // Menu elements can exist while their activation point is still invalid.
+        // Require one real, reachable option within the original readiness budget.
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard options.count == 1, item.exists, item.isHittable else { return false }
+            let frame = item.frame
+            return !frame.isNull && !frame.isInfinite && !frame.isEmpty
+                && frame.minX.isFinite && frame.minY.isFinite
+                && frame.maxX.isFinite && frame.maxY.isFinite && app.frame.contains(frame)
+        }, object: item)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed,
+                       "Saved-history option must be unique and hittable: " + option)
         item.tap()
+
+        // A reported tap is not proof of selection. Assert the committed
+        // picker label and menu dismissal before any later query or scroll.
+        let expected = (filter == "type" ? "Activity, " : "Period, ") + option
+        let committed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            menuMarkers.count == 0 && options.count == 0 && picker.exists && picker.label == expected
+        }, object: picker)
+        XCTAssertEqual(XCTWaiter.wait(for: [committed], timeout: 5), .completed,
+                       "History selection must commit and close its menu: " + expected)
     }
 
     @discardableResult
