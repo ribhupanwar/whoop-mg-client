@@ -201,6 +201,36 @@ enum ExternalBackupTransport {
         return try work()
     }
 
+    /// User-picked multipart backup directory read (`strap-multipart-backup-v1`).
+    /// Keeps `identity(of:)` strictly limited to single `.zip` files while
+    /// allowing Google Drive / Dropbox / iCloud Drive directory picks through
+    /// the same security-scoped + `NSFileCoordinator` path.
+    static func withPickedMultipartDirectory<T>(_ url: URL, _ work: (URL) throws -> T) throws -> T {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard url.isFileURL else {
+            throw Failure(message: "Files multipart backup requires a local or provider folder URL.")
+        }
+        var isDir: ObjCBool = false
+        let directoryURL: URL
+        if url.lastPathComponent == MultipartBackupArchive.manifestName {
+            directoryURL = url.deletingLastPathComponent()
+        } else if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            directoryURL = url
+        } else {
+            throw Failure(message: "Select a multipart backup folder or multipart-manifest.json.")
+        }
+        guard FileManager.default.fileExists(atPath: directoryURL.appendingPathComponent(MultipartBackupArchive.manifestName).path) else {
+            throw Failure(message: "Selected folder is missing multipart-manifest.json.")
+        }
+        var result: Result<T, Error>?
+        try coordinatedRead(directoryURL) { coordinatedURL in
+            result = Result { try work(coordinatedURL) }
+        }
+        guard let result else { throw Failure(message: "Files provider did not grant multipart folder access.") }
+        return try result.get()
+    }
+
     /// Use the actual coordinated read URL. If the provider refuses access,
     /// the existing restore inspector is never invoked.
     static func coordinatedRead(_ url: URL, work: (URL) throws -> Void) throws {

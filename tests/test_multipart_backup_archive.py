@@ -116,6 +116,24 @@ class MultipartBackupArchiveTests(unittest.TestCase):
             self.assertFalse(vd["ok"])
             self.assertIn("duplicate_part_filename", vd["error"])
 
+    def test_plan_parts_scales_past_65534_entries_and_4gib(self) -> None:
+        # 70,000 entries x 256 KiB = 17.5 GiB (exceeds BOTH 65,534 classic entries and 4 GiB classic ZIP)
+        entries = [(f"chunks/{i % 256:02x}/chunk_{i:06d}.bin", 262_144) for i in range(70_000)]
+        parts = plan_parts(entries)
+        self.assertGreaterEqual(len(parts), 3)
+        self.assertEqual(sum(len(p) for p in parts), 70_000)
+        self.assertEqual(sum(sz for p in parts for _, sz in p), 70_000 * 262_144)
+        for p in parts:
+            self.assertLessEqual(len(p), 32_000)
+            self.assertLessEqual(sum(sz for _, sz in p), 2 * 1024 * 1024 * 1024)
+
+        # 29 GB logical inventory (116,000 x 250,000 B) splits safely into <= 2 GiB / <= 32,000-entry parts
+        entries_29gb = [(f"chunks/{i % 256:02x}/c_{i:06d}.bin", 250_000) for i in range(116_000)]
+        parts_29gb = plan_parts(entries_29gb)
+        self.assertGreaterEqual(len(parts_29gb), 14)
+        self.assertEqual(sum(len(p) for p in parts_29gb), 116_000)
+        self.assertEqual(sum(sz for p in parts_29gb for _, sz in p), 29_000_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()
