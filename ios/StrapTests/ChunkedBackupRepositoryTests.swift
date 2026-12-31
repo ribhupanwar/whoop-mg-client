@@ -56,7 +56,10 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
     private let priorCaptureName = "capture-20261225-010203-00000000-1111-2222-3333-444444444444.jsonl"
 
     private func selectedPriorFixture(prefixless: Bool = false, issueSQL: String? = nil,
-                                      innerPurpose: String = "strap-backup")
+                                      innerPurpose: String = "strap-backup",
+                                      transformInnerRecords: ([PersistenceDiagnostics.FileRecord]) -> [PersistenceDiagnostics.FileRecord] = { $0 },
+                                      extraOuterPaths: [String] = [],
+                                      publishThroughDailyBackup: Bool = false)
         throws -> (DailyLocalBackup.VerifiedReceipt,Int64,Data,ChunkedBackupRepository.Snapshot) {
         let fm=FileManager.default
         let captures=source.appendingPathComponent("captures",isDirectory:true)
@@ -65,7 +68,18 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         let relative="captures/"+priorCaptureName
         try capture.write(to:source.appendingPathComponent(relative))
         try bytes(ChunkedBackupRepository.chunkSize*4+15,seed:92).write(to:captures.appendingPathComponent("unrelated.jsonl"))
-        try Data("synthetic preferences".utf8).write(to:source.appendingPathComponent("persisted-records.plist"))
+        let preferencesURL=source.appendingPathComponent("persisted-records.plist")
+        if publishThroughDailyBackup {
+            // The real publisher runs the streaming preference validator.
+            // Use a valid XML plist and one actual allowlisted settings key.
+            let key="strap.settings.v1"
+            XCTAssertTrue(PersistenceDiagnostics.permittedKey(key))
+            let plist=try PropertyListSerialization.data(fromPropertyList:[key:Data("{}".utf8)],format:.xml,options:0)
+            try plist.write(to:preferencesURL)
+        } else {
+            // Preserve the original selected-reader-only fixture bytes.
+            try Data("synthetic preferences".utf8).write(to:preferencesURL)
+        }
         let history=source.appendingPathComponent("history.sqlite")
         if fm.fileExists(atPath:history.path) { try fm.removeItem(at:history) }
         // Actual production schema, private synthetic file. No live history.
@@ -93,21 +107,40 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         XCTAssertEqual(issueRC,SQLITE_OK)
         XCTAssertEqual(closed,SQLITE_OK)
         guard rc==SQLITE_OK,issueRC==SQLITE_OK,closed==SQLITE_OK else {throw ChunkedBackupRepository.PriorCaptureEvidenceFailure.unavailable}
+        if publishThroughDailyBackup {
+            // Match the full writer's closed standalone SQLite requirement
+            // before hashing the synthetic materialized history.
+            try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(history)
+        }
         let names=["history.sqlite",relative,"captures/unrelated.jsonl","persisted-records.plist"]
         let records=try names.map {try PersistenceDiagnostics.fileRecord(source.appendingPathComponent($0),relativePath:$0)}
         let date=Date(timeIntervalSince1970:1_700_000_000)
         let summary=try PersistenceDiagnostics.inspectSnapshot(history)
+        if publishThroughDailyBackup { try BackupSQLiteIntegrity.requireStandaloneFile(history) }
         let manifest=PersistenceDiagnostics.Manifest(formatVersion:1,purpose:innerPurpose,createdAt:date,
-            bundleIdentifier:"synthetic.test",build:"fixture",algorithmVersion:1,database:summary,files:records,
+            bundleIdentifier:"synthetic.test",build:"fixture",algorithmVersion:1,database:summary,
+            files:transformInnerRecords(records),
             persistedRecords:[],missing:[],note:"synthetic selected proof fixture",deviceIdentity:nil)
         let encoder=JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(manifest).write(to:source.appendingPathComponent("manifest.json"))
-        let snap=try repository.commit(folder:source,files:(names+["manifest.json"]).map {
-            .init(path:$0,expectedSHA256:nil)
-        },now:date).snapshot
-        let identity=try repository.verifyAndIdentify(snap.id)
-        let receipt=DailyLocalBackup.VerifiedReceipt(version:1,identity:identity,innerCreatedAt:date,
+        let snap: ChunkedBackupRepository.Snapshot
+        let identity: ChunkedBackupRepository.SnapshotIdentity
+        let innerCreatedAt: Date
+        if publishThroughDailyBackup {
+            let verified=try DailyLocalBackup.publishVerifiedSnapshot(folder:source,manifest:manifest,
+                repository:repository,now:date)
+            identity=verified.identity
+            innerCreatedAt=verified.innerCreatedAt
+            snap=try XCTUnwrap(repository.snapshots().first(where:{$0.id==identity.id}))
+        } else {
+            snap=try repository.commit(folder:source,files:(names+["manifest.json"]+extraOuterPaths).map {
+                .init(path:$0,expectedSHA256:nil)
+            },now:date).snapshot
+            identity=try repository.verifyAndIdentify(snap.id)
+            innerCreatedAt=date
+        }
+        let receipt=DailyLocalBackup.VerifiedReceipt(version:1,identity:identity,innerCreatedAt:innerCreatedAt,
             verifiedAt:date.addingTimeInterval(1))
         return (receipt,Int64(records.first(where:{$0.path=="history.sqlite"})!.bytes),capture,snap)
     }
@@ -560,6 +593,142 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         let next = support.appendingPathComponent("next-proof")
         XCTAssertEqual(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
             scratchDestination: next, includeRedactedStage: true).rawSHA256, PersistenceDiagnostics.digest(capture))
+    }
+
+    func testPriorObservationMetadataUsesRealPublisherWithoutMaterializingLiveSQLite() throws {
+        // These are synthetic stand-ins, not the app's live files. Exercise
+        // the actual producer's size-only FileRecord and outer publication map.
+        let live=base.appendingPathComponent("observed-source",isDirectory:true)
+        try FileManager.default.createDirectory(at:live,withIntermediateDirectories:true)
+        var observations=[PersistenceDiagnostics.FileRecord]()
+        for name in ["strap-history-v18.sqlite",BandMetricsStorage.filename] {
+            for (index,suffix) in ["","-wal","-shm"].enumerated() {
+                let url=live.appendingPathComponent(name+suffix)
+                try Data(repeating:UInt8(index),count:index*13).write(to:url)
+                let record=PersistenceDiagnostics.observedRecord(url,relativePath:"source-inventory/"+url.lastPathComponent)
+                XCTAssertEqual(record.bytes,index*13)
+                XCTAssertEqual(record.sha256,PersistenceDiagnostics.unreadLiveFileDigest)
+                observations.append(record)
+            }
+        }
+        XCTAssertEqual(observations.count,6)
+        let (receipt,dbBytes,capture,snapshot)=try selectedPriorFixture(
+            transformInnerRecords:{$0+observations},publishThroughDailyBackup:true)
+        XCTAssertFalse(snapshot.files.contains(where:{$0.path.hasPrefix("source-inventory/")}))
+        XCTAssertEqual(Set(snapshot.files.map { $0.path }),
+            Set(["history.sqlite","captures/"+priorCaptureName,"captures/unrelated.jsonl","persisted-records.plist","manifest.json"]))
+        let manifestURL=repository.root.appendingPathComponent("snapshots/"+snapshot.id+".json")
+        let manifestBefore=try Data(contentsOf:manifestURL)
+        // A later size change in the source is not evidence for or against
+        // the receipt-bound selected materialized database/capture.
+        let observedFile=live.appendingPathComponent("strap-history-v18.sqlite")
+        let later=Data("later local observation".utf8)
+        try later.write(to:observedFile)
+        repository.availableBytes={_ in dbBytes}
+        let target=base.appendingPathComponent("observation-proof")
+        let proof=try repository.inspectPriorCaptureEvidence(receipt,captureName:priorCaptureName,
+            scratchDestination:target,includeRedactedStage:true)
+        XCTAssertEqual(proof.receipt,receipt.identity)
+        XCTAssertEqual(proof.innerCreatedAt,receipt.innerCreatedAt)
+        XCTAssertEqual(proof.rawBytes,Int64(capture.count))
+        XCTAssertEqual(proof.rawSHA256,PersistenceDiagnostics.digest(capture))
+        XCTAssertEqual(proof.archived.prefixBytes,Int64(capture.count))
+        XCTAssertEqual(proof.stagedDatabaseBytes,dbBytes)
+        XCTAssertEqual(try Data(contentsOf:manifestURL),manifestBefore)
+        XCTAssertEqual(try repository.identityStatus(receipt.identity),.matches)
+        XCTAssertEqual(try Data(contentsOf:observedFile),later)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:target.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:target.path+".partial"))
+    }
+
+    func testPriorObservationMetadataPreservesLegacyHashedHistoryRecords() throws {
+        // Pre-marker writers hashed these historical observations, but never
+        // published them as materialized files. Retain their old admission.
+        let live=base.appendingPathComponent("legacy-observed",isDirectory:true)
+        try FileManager.default.createDirectory(at:live,withIntermediateDirectories:true)
+        var observations=[PersistenceDiagnostics.FileRecord]()
+        for suffix in ["","-wal","-shm"] {
+            let url=live.appendingPathComponent("strap-history-v18.sqlite"+suffix)
+            try Data("synthetic historical observation".utf8).write(to:url)
+            observations.append(try PersistenceDiagnostics.fileRecord(url,relativePath:"source-inventory/"+url.lastPathComponent))
+        }
+        let (receipt,dbBytes,capture,snapshot)=try selectedPriorFixture(
+            transformInnerRecords:{$0+observations},publishThroughDailyBackup:true)
+        XCTAssertTrue(observations.allSatisfy{$0.sha256.utf8.count==64})
+        XCTAssertFalse(snapshot.files.contains(where:{$0.path.hasPrefix("source-inventory/")}))
+        repository.availableBytes={_ in dbBytes}
+        let target=base.appendingPathComponent("legacy-observation-proof")
+        XCTAssertEqual(try repository.inspectPriorCaptureEvidence(receipt,captureName:priorCaptureName,
+            scratchDestination:target).rawSHA256,PersistenceDiagnostics.digest(capture))
+        XCTAssertEqual(try repository.identityStatus(receipt.identity),.matches)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:target.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:target.path+".partial"))
+    }
+
+    func testPriorObservationMarkerRejectsUnknownAliasMalformedAndDuplicateRecords() throws {
+        typealias Record=PersistenceDiagnostics.FileRecord
+        let marker=PersistenceDiagnostics.unreadLiveFileDigest
+        let path="source-inventory/strap-history-v18.sqlite"
+        let valid=Record(path:path,bytes:0,sha256:marker)
+        let controls: [[Record]]=[
+            [Record(path:path,bytes:0,sha256:marker+"!")],
+            [Record(path:"source-inventory/not-a-live-db.sqlite",bytes:0,sha256:marker)],
+            [Record(path:"source-inventory/nested/strap-history-v18.sqlite",bytes:0,sha256:marker)],
+            [Record(path:"source-inventory/STRAP-history-v18.sqlite",bytes:0,sha256:marker)],
+            [Record(path:"source-inventory/../strap-history-v18.sqlite",bytes:0,sha256:marker)],
+            [Record(path:path,bytes:-1,sha256:marker)],
+            [valid,valid],
+            [valid,Record(path:path,bytes:1,sha256:String(repeating:"a",count:64))]
+        ]
+        let target=base.appendingPathComponent("invalid-observation-proof")
+        for extra in controls {
+            repository.availableBytes={_ in Int64.max}
+            let (receipt,_,_,_)=try selectedPriorFixture(transformInnerRecords:{$0+extra})
+            XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt,captureName:priorCaptureName,
+                scratchDestination:target,includeRedactedStage:true)) { error in
+                XCTAssertEqual((error as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage,.innerManifestOrFileMap)
+            }
+            XCTAssertEqual(try repository.identityStatus(receipt.identity),.matches)
+            XCTAssertFalse(FileManager.default.fileExists(atPath:target.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:target.path+".partial"))
+        }
+    }
+
+    func testPriorObservationMarkerCannotReplaceMaterializedFileOrAppearInOuterMap() throws {
+        typealias Record=PersistenceDiagnostics.FileRecord
+        let marker=PersistenceDiagnostics.unreadLiveFileDigest
+        let path="source-inventory/strap-history-v18.sqlite"
+        let target=base.appendingPathComponent("wrong-role-observation-proof")
+        func expectRejected(_ receipt: DailyLocalBackup.VerifiedReceipt) {
+            XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt,captureName:priorCaptureName,
+                scratchDestination:target,includeRedactedStage:true)) { error in
+                XCTAssertEqual((error as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage,.innerManifestOrFileMap)
+            }
+            XCTAssertEqual(try repository.identityStatus(receipt.identity),.matches)
+            XCTAssertFalse(FileManager.default.fileExists(atPath:target.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:target.path+".partial"))
+        }
+        for role in ["history.sqlite","captures/"+priorCaptureName,"persisted-records.plist"] {
+            repository.availableBytes={_ in Int64.max}
+            let (receipt,_,_,_)=try selectedPriorFixture(transformInnerRecords:{ records in
+                records.map{ $0.path==role ? Record(path:$0.path,bytes:$0.bytes,sha256:marker) : $0 }
+            })
+            expectRejected(receipt)
+        }
+        // Even a valid marker on its exact producer path cannot represent a
+        // copied file. This deliberately malformed synthetic publication has
+        // a checksum-valid outer file at the observational name.
+        let promoted=source.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at:promoted.deletingLastPathComponent(),withIntermediateDirectories:true)
+        let content=Data("synthetic promoted observation".utf8)
+        try content.write(to:promoted)
+        repository.availableBytes={_ in Int64.max}
+        let (receipt,_,_,snapshot)=try selectedPriorFixture(
+            transformInnerRecords:{$0+[Record(path:path,bytes:content.count,sha256:marker)]},
+            extraOuterPaths:[path])
+        XCTAssertTrue(snapshot.files.contains(where:{$0.path==path}))
+        expectRejected(receipt)
+        XCTAssertEqual(try Data(contentsOf:promoted),content)
     }
 
     func testPriorSelectedEvidenceStagesOnlyDatabaseAndDoesNotClaimFullAvailability() throws {

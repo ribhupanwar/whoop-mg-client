@@ -896,16 +896,29 @@ struct ChunkedBackupRepository {
             guard inner.formatVersion==1,inner.purpose=="strap-backup",inner.scopedDiagnostic==nil,
                   let summary=inner.database,summary.rows>=0,
                   inner.createdAt==receipt.innerCreatedAt,inner.files.count<=100_000 else {throw Self.receiptEvidenceFailure}
+            // The live SQLite files are size-only observations, not copied
+            // bytes or materialized proof. Older manifests may carry a digest
+            // for these observations instead of the current typed marker.
+            let observedLiveSQLitePaths = Set(["strap-history-v18.sqlite", BandMetricsStorage.filename]
+                .flatMap { name in ["", "-wal", "-shm"].map { "source-inventory/" + name + $0 } })
             var seen=Set<String>()
             for item in inner.files {
                 if stop(){throw CancellationError()}
                 guard item.path.utf8.allSatisfy({(33...126).contains($0)}),Self.isSafe(item.path),
-                      item.sha256.utf8.count==64,item.bytes>=0,
-                      seen.insert(item.path).inserted else {throw Self.receiptEvidenceFailure}
+                      item.bytes>=0,seen.insert(item.path).inserted else {throw Self.receiptEvidenceFailure}
                 // This is exact repository publication map used by DailyLocalBackup.
-                // Source inventory metadata was not copied into outer repository.
-                if item.path.hasPrefix("source-inventory/"){continue}
-                guard StrapBackup.allowedPath(item.path), let e=outer[item.path],
+                // Preserve legacy digest-shaped observations. The current
+                // marker is accepted only on the producer's exact six paths
+                // and only when it does not identify an outer materialized file.
+                if item.path.hasPrefix("source-inventory/") {
+                    guard outer[item.path] == nil,
+                          item.sha256.utf8.count == 64 ||
+                          (observedLiveSQLitePaths.contains(item.path) &&
+                           item.sha256 == PersistenceDiagnostics.unreadLiveFileDigest)
+                    else { throw Self.receiptEvidenceFailure }
+                    continue
+                }
+                guard item.sha256.utf8.count==64, StrapBackup.allowedPath(item.path), let e=outer[item.path],
                       let itemBytes=Int64(exactly:item.bytes), e.bytes==itemBytes,e.sha256==item.sha256 else {throw Self.receiptEvidenceFailure}
             }
             let materializedNames=Set(seen.filter{!$0.hasPrefix("source-inventory/")}).union(["manifest.json"])
