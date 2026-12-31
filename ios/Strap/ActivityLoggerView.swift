@@ -223,8 +223,10 @@ struct ActivityLoggerView: View {
                     .font(StrapTypography.body(14, weight: .semibold))
                     .foregroundStyle(Color.appFG)
             }
+            // A group-level accessibility identifier is inherited by its
+            // template buttons. Keep the disclosure's own label and each
+            // button's original saved-activity identifier independent.
             .tint(Color.appAccent)
-            .accessibilityIdentifier("manual.strengthRepeat")
         }
     }
 
