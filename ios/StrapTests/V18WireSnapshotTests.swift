@@ -121,6 +121,41 @@ final class V18WireSnapshotTests: XCTestCase {
             XCTAssertEqual(report.nonSaturated + report.saturated + report.saturationUnknown, report.total, c.name)
         }
         XCTAssertEqual(DataQuality.opticalDiagnostics([]).total, 0)
+        XCTAssertNil(DataQuality.opticalDiagnostics([]).signalQualityLogVarianceMedian)
+    }
+
+    func testSignalQualityLogVarianceDiagnosticsParity() throws {
+        var rows: [V18Sample] = []
+        for second in 0..<60 {
+            var bytes = [UInt8](repeating: 0, count: 112)
+            bytes[0] = 47; bytes[1] = 18; bytes[2] = 128
+            put32(UInt32(second), at: 3, into: &bytes)
+            put32(unix + UInt32(second), at: 7, into: &bytes)
+            bytes[14] = 65; bytes[15] = 1
+            put16(900, at: 16, into: &bytes)
+            put32(Float(0.01).bitPattern, at: 33, into: &bytes)
+            put32(Float(-1).bitPattern, at: 41, into: &bytes)
+            put16(3400, at: 65, into: &bytes)
+            let lv: Float = second < 36 ? -5.8 : (second == 36 ? -5.2 : -4.0)
+            put32(lv.bitPattern, at: 105, into: &bytes)
+            rows.append(try XCTUnwrap(V18Decoder.decode(bytes)))
+        }
+        // Append a row with missing (NaN) log-variance; must be ignored cleanly.
+        var missingBytes = [UInt8](repeating: 0, count: 112)
+        missingBytes[0] = 47; missingBytes[1] = 18; missingBytes[2] = 128
+        put32(60, at: 3, into: &missingBytes)
+        put32(unix + 60, at: 7, into: &missingBytes)
+        missingBytes[14] = 65; missingBytes[15] = 1
+        put16(900, at: 16, into: &missingBytes)
+        put32(Float.nan.bitPattern, at: 105, into: &missingBytes)
+        rows.append(try XCTUnwrap(V18Decoder.decode(missingBytes)))
+
+        let report = DataQuality.opticalDiagnostics(rows)
+        XCTAssertEqual(report.signalQualityLogVarianceAssessed, 60)
+        XCTAssertEqual(report.signalQualityLogVarianceElevated, 24) // seconds 36..59 inclusive
+        XCTAssertEqual(DataQuality.OpticalDiagnostics.signalQualityLogVarianceThreshold, -5.2)
+        let median = try XCTUnwrap(report.signalQualityLogVarianceMedian)
+        XCTAssertEqual(median, -5.8, accuracy: 0.001)
     }
 
     func testLegacyAndStatusOnlyEvidenceDoNotInventMissingWireFields() throws {
