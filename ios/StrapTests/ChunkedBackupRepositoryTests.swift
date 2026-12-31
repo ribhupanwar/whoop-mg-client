@@ -1,5 +1,10 @@
 import Foundation
 import SQLite3
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 import XCTest
 @testable import Strap
 
@@ -174,7 +179,7 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         let occupied = base.appendingPathComponent("occupied")
         let sentinel = Data("untouched".utf8)
         try sentinel.write(to: occupied)
-        expect(.scratchIO, destination: occupied)
+        expect(.scratchDestination, destination: occupied)
         XCTAssertEqual(try Data(contentsOf: occupied), sentinel)
 
         let raw = try XCTUnwrap(snapshot.files.first { $0.path == "captures/" + priorCaptureName })
@@ -362,6 +367,199 @@ final class ChunkedBackupRepositoryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: captures.appendingPathComponent(alternate)), capture)
         XCTAssertEqual(try Data(contentsOf: captures.appendingPathComponent(priorCaptureName)), capture)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: support.path), ["daily-backups"])
+    }
+
+    /// Actual execute-only ancestor fixture (not a fabricated POSIX result).
+    /// Path traversal into the private tree remains available, but opening
+    /// the directory above its scratch parent for reading is denied.
+    func testPriorScratchStrictAncestorDoesNotOpenBeyondPrivateTree() throws {
+        let fm = FileManager.default
+        let restricted = base.appendingPathComponent("restricted-ancestor", isDirectory: true)
+        let support = restricted.appendingPathComponent("support", isDirectory: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        repository = ChunkedBackupRepository(root: support.appendingPathComponent("daily-backups/repository", isDirectory: true))
+        repository.reserveBytes = 0
+        let (receipt, dbBytes, capture, _) = try selectedPriorFixture()
+        repository.availableBytes = { _ in dbBytes }
+        let permissions = try XCTUnwrap(fm.attributesOfItem(atPath: restricted.path)[.posixPermissions])
+        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o111)], ofItemAtPath: restricted.path)
+        defer { try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: restricted.path) }
+        let parent = open(support.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard parent >= 0 else { return XCTFail("Private fixture parent is not accessible") }
+        defer { close(parent) }
+        let denied = openat(parent, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if denied >= 0 {
+            close(denied)
+            // A privileged host can defeat discretionary permissions. The
+            // separate DEBUG deny-only regression still tests the boundary.
+            throw XCTSkip("Runner cannot induce actual directory read denial")
+        }
+        XCTAssertEqual(errno, EACCES, "The old traversal actually fails at the restricted ancestor")
+
+        let target = support.appendingPathComponent("selected-proof")
+        let proof = try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, includeRedactedStage: true)
+        XCTAssertEqual(proof.stagedDatabaseBytes, dbBytes)
+        XCTAssertEqual(proof.rawSHA256, PersistenceDiagnostics.digest(capture))
+        XCTAssertEqual(try repository.identityStatus(receipt.identity), .matches)
+        XCTAssertFalse(fm.fileExists(atPath: target.path))
+        XCTAssertFalse(fm.fileExists(atPath: target.path + ".partial"))
+    }
+
+    #if DEBUG
+    func testPriorScratchDenyOnlyBoundaryNeverAcceptsUnrelatedOrUnsafePaths() throws {
+        let fm = FileManager.default
+        let support = base.appendingPathComponent("private-support", isDirectory: true)
+        repository = ChunkedBackupRepository(root: support.appendingPathComponent("daily-backups/repository", isDirectory: true))
+        repository.reserveBytes = 0
+        let (receipt, dbBytes, capture, _) = try selectedPriorFixture()
+        repository.availableBytes = { _ in dbBytes }
+        // This test value can only deny a real open above the pinned parent.
+        repository.denyReceiptScratchAscentAboveParentForTesting = true
+        let target = support.appendingPathComponent("selected-proof")
+        let proof = try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, includeRedactedStage: true)
+        XCTAssertEqual(proof.rawSHA256, PersistenceDiagnostics.digest(capture))
+        XCTAssertFalse(fm.fileExists(atPath: target.path))
+        XCTAssertFalse(fm.fileExists(atPath: target.path + ".partial"))
+
+        func expect(_ stage: ChunkedBackupRepository.PriorEvidenceStage, destination: URL,
+                    file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+                scratchDestination: destination, includeRedactedStage: true), file: file, line: line) {
+                XCTAssertEqual(($0 as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, stage, file: file, line: line)
+            }
+        }
+
+        let unrelated = base.appendingPathComponent("unrelated", isDirectory: true)
+        try fm.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        let unrelatedTarget = unrelated.appendingPathComponent("proof")
+        expect(.scratchContainment, destination: unrelatedTarget)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: unrelated.path).isEmpty)
+        let same = repository.root.appendingPathComponent("proof")
+        expect(.scratchContainment, destination: same)
+        XCTAssertFalse(fm.fileExists(atPath: same.path))
+        XCTAssertFalse(fm.fileExists(atPath: same.path + ".partial"))
+
+        // With the deny-only seam off, the ordinary containment proof must
+        // reject a descendant by actual ancestor identity, not the seam.
+        repository.denyReceiptScratchAscentAboveParentForTesting = false
+        let descendant = repository.root.appendingPathComponent("descendant", isDirectory: true)
+        try fm.createDirectory(at: descendant, withIntermediateDirectories: true)
+        expect(.scratchContainment, destination: descendant.appendingPathComponent("proof"))
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: descendant.path).isEmpty)
+        let symlink = base.appendingPathComponent("alias")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: support)
+        expect(.scratchPin, destination: symlink.appendingPathComponent("alias-proof"))
+        XCTAssertFalse(fm.fileExists(atPath: support.appendingPathComponent("alias-proof").path))
+
+        repository.denyReceiptScratchAscentAboveParentForTesting = true
+        let occupied = support.appendingPathComponent("occupied")
+        let sentinel = Data("unowned".utf8)
+        try sentinel.write(to: occupied)
+        expect(.scratchDestination, destination: occupied)
+        XCTAssertEqual(try Data(contentsOf: occupied), sentinel)
+
+        // Replace the actual parent after initial successful positive proof
+        // in the existing capacity callback. Neither name can be adopted.
+        let retained = base.appendingPathComponent("retained-support")
+        var redirected = false
+        var redirectError: Error?
+        repository.availableBytes = { _ in
+            if !redirected {
+                do {
+                    try fm.moveItem(at: support, to: retained)
+                    try fm.createSymbolicLink(at: support, withDestinationURL: retained.appendingPathComponent("daily-backups/repository"))
+                    redirected = true
+                } catch { redirectError = error }
+            }
+            return dbBytes
+        }
+        expect(.scratchPin, destination: support.appendingPathComponent("redirected-proof"))
+        XCTAssertNil(redirectError)
+        XCTAssertTrue(redirected)
+        XCTAssertFalse(fm.fileExists(atPath: retained.appendingPathComponent("redirected-proof").path))
+        XCTAssertFalse(fm.fileExists(atPath: retained.appendingPathComponent("redirected-proof.partial").path))
+        XCTAssertFalse(fm.fileExists(atPath: retained.appendingPathComponent("daily-backups/repository/redirected-proof").path))
+        XCTAssertEqual(try Data(contentsOf: retained.appendingPathComponent("occupied")), sentinel)
+        if redirected {
+            try fm.removeItem(at: support) // test-created symlink only
+            try fm.moveItem(at: retained, to: support)
+        }
+        repository.denyReceiptScratchAscentAboveParentForTesting = false
+        repository.availableBytes = { _ in dbBytes }
+        XCTAssertEqual(try repository.identityStatus(receipt.identity), .matches)
+        XCTAssertEqual(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: target, includeRedactedStage: true).rawSHA256, proof.rawSHA256)
+    }
+    #endif
+
+    func testPriorScratchReservationAndCleanupDenialLeaveReceiptAndEvidenceUnchanged() throws {
+        // These specific permission failures require a nonprivileged process.
+        // The other containment/identity regressions are not permission-dependent.
+        guard geteuid() != 0 else { throw XCTSkip("Privileged runner cannot enforce scratch write denial") }
+        let fm = FileManager.default
+        let support = base.appendingPathComponent("private-support", isDirectory: true)
+        repository = ChunkedBackupRepository(root: support.appendingPathComponent("daily-backups/repository", isDirectory: true))
+        repository.reserveBytes = 0
+        let (receipt, dbBytes, capture, _) = try selectedPriorFixture()
+        let original = try XCTUnwrap(fm.attributesOfItem(atPath: support.path)[.posixPermissions])
+        defer { try? fm.setAttributes([.posixPermissions: original], ofItemAtPath: support.path) }
+
+        let reservedTarget = support.appendingPathComponent("no-reservation")
+        var deniedReservation = false
+        repository.availableBytes = { _ in
+            if !deniedReservation {
+                do {
+                    try fm.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: support.path)
+                    deniedReservation = true
+                } catch { XCTFail("Cannot set synthetic scratch permission") }
+            }
+            return dbBytes
+        }
+        XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: reservedTarget, includeRedactedStage: true)) {
+            XCTAssertEqual(($0 as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, .scratchReservation)
+        }
+        XCTAssertTrue(deniedReservation)
+        try fm.setAttributes([.posixPermissions: original], ofItemAtPath: support.path)
+        XCTAssertFalse(fm.fileExists(atPath: reservedTarget.path))
+        XCTAssertFalse(fm.fileExists(atPath: reservedTarget.path + ".partial"))
+
+        let cleanupTarget = support.appendingPathComponent("no-cleanup")
+        var lockedStage: URL?
+        var stagePermissions: Any?
+        defer {
+            if let stage = lockedStage, let permissions = stagePermissions {
+                try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: stage.path)
+            }
+        }
+        repository.availableBytes = { _ in
+            // After the actual DB bytes are fully staged, before final
+            // independent verification and cleanup, deny unlinking the file.
+            if lockedStage == nil, let stage = self.receiptScratchChild(cleanupTarget),
+               let size = (try? fm.attributesOfItem(atPath: stage.appendingPathComponent("history.sqlite").path)[.size]) as? NSNumber,
+               size.int64Value == dbBytes {
+                do {
+                    stagePermissions = try fm.attributesOfItem(atPath: stage.path)[.posixPermissions]
+                    try fm.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: stage.path)
+                    lockedStage = stage
+                } catch { XCTFail("Cannot set synthetic cleanup permission") }
+            }
+            return dbBytes
+        }
+        XCTAssertThrowsError(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: cleanupTarget, includeRedactedStage: true)) {
+            XCTAssertEqual(($0 as? ChunkedBackupRepository.PriorEvidenceDiagnostic)?.stage, .scratchCleanup)
+        }
+        let stage = try XCTUnwrap(lockedStage)
+        XCTAssertTrue(fm.fileExists(atPath: stage.appendingPathComponent("history.sqlite").path))
+        XCTAssertFalse(fm.fileExists(atPath: cleanupTarget.path))
+        XCTAssertEqual(try repository.identityStatus(receipt.identity), .matches)
+        repository.availableBytes = { _ in dbBytes }
+        let next = support.appendingPathComponent("next-proof")
+        XCTAssertEqual(try repository.inspectPriorCaptureEvidence(receipt, captureName: priorCaptureName,
+            scratchDestination: next, includeRedactedStage: true).rawSHA256, PersistenceDiagnostics.digest(capture))
     }
 
     func testPriorSelectedEvidenceStagesOnlyDatabaseAndDoesNotClaimFullAvailability() throws {

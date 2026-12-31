@@ -96,6 +96,19 @@ struct ChunkedBackupRepository {
     /// When true, unauthenticated version 1 manifests are refused.
     var requireAuthenticatedManifests = false
 
+    #if DEBUG
+    // Deny-only test seam. Actual descriptor identity determines the pinned
+    // parent boundary; no test value can manufacture a node or grant access.
+    var denyReceiptScratchAscentAboveParentForTesting = false
+    #endif
+    private var denyReceiptScratchParentAscent: Bool {
+        #if DEBUG
+        return denyReceiptScratchAscentAboveParentForTesting
+        #else
+        return false
+        #endif
+    }
+
     private var chunksURL: URL { root.appendingPathComponent("chunks", isDirectory: true) }
     private var snapshotsURL: URL { root.appendingPathComponent("snapshots", isDirectory: true) }
 
@@ -678,7 +691,8 @@ struct ChunkedBackupRepository {
         try withExistingReceiptReadLock {
             // Acquire/pin parent and source directory BEFORE any admission
             // callback; reserve/copy only through the resulting descriptors.
-            let scratch = try ReceiptScratch(destination: destination, repository: root)
+            let scratch = try ReceiptScratch(destination: destination, repository: root,
+                denyAboveParentForTesting: denyReceiptScratchParentAscent)
             let snapshot = try readReceiptBoundManifest(expected, cancelled: stagingCancelled)
             try Self.validateReceiptProofPaths(snapshot)
             try scratch.checkParentAndDestination()
@@ -748,7 +762,8 @@ struct ChunkedBackupRepository {
     enum PriorEvidenceStage: String, CaseIterable, Equatable, Sendable {
         case receiptOrContext, repositoryUnavailable, keyOrEnvelope
         case outerManifest, selectedCaptureAbsent, innerManifestOrFileMap
-        case scratchIO, selectedFileReadOrIO, priorDatabase, priorRow
+        case scratchIO, scratchPin, scratchContainment, scratchDestination, scratchReservation, scratchCleanup
+        case selectedFileReadOrIO, priorDatabase, priorRow
         case priorRecheck, unspecified
 
         var explanation: String {
@@ -767,6 +782,16 @@ struct ChunkedBackupRepository {
                 return "The prior snapshot's inner manifest or required file entries could not be verified."
             case .scratchIO:
                 return "The temporary private inspection could not be prepared or cleaned up."
+            case .scratchPin:
+                return "The private inspection directory or repository could not be opened or re-identified."
+            case .scratchContainment:
+                return "The private inspection directory could not be proved safely outside the backup repository."
+            case .scratchDestination:
+                return "The temporary private inspection name could not be confirmed unused."
+            case .scratchReservation:
+                return "The private inspection directory could not be reserved or its ownership confirmed."
+            case .scratchCleanup:
+                return "Removal of the operation-owned temporary inspection could not be confirmed. No unowned cleanup was authorized."
             case .selectedFileReadOrIO:
                 return "The selected prior history or capture data could not be read, verified, or staged. Storage or I/O may be involved."
             case .priorDatabase:
@@ -812,8 +837,12 @@ struct ChunkedBackupRepository {
         var stage = PriorEvidenceStage.receiptOrContext
         do {
             return try inspectPriorCaptureEvidenceBound(receipt,captureName:captureName,
-                scratchDestination:scratchDestination,cancellation:cancellation,cancelled:cancelled,stage:&stage)
+                scratchDestination:scratchDestination,cancellation:cancellation,cancelled:cancelled,
+                reportPriorStages:includeRedactedStage,stage:&stage)
         } catch is CancellationError { throw CancellationError() }
+        catch let detail as PriorEvidenceDiagnostic {
+            throw Self.priorEvidenceFailure(detail.stage,includeRedactedStage:includeRedactedStage)
+        }
         catch let failure as PriorCaptureEvidenceFailure {
             if failure == .insufficientSpace { throw failure }
             throw Self.priorEvidenceFailure(stage,includeRedactedStage:includeRedactedStage)
@@ -823,7 +852,8 @@ struct ChunkedBackupRepository {
     private func inspectPriorCaptureEvidenceBound(_ receipt:DailyLocalBackup.VerifiedReceipt,
                                       captureName:String,scratchDestination:URL,
                                       cancellation:ReceiptProofCancellation?,
-                                      cancelled:()->Bool,stage:inout PriorEvidenceStage)throws->PriorCaptureEvidence {
+                                      cancelled:()->Bool,reportPriorStages:Bool,
+                                      stage:inout PriorEvidenceStage)throws->PriorCaptureEvidence {
         let expected=receipt.identity
         guard receipt.valid,expected.manifestBytes<=32*1024*1024,
               scratchDestination.isFileURL,
@@ -834,7 +864,8 @@ struct ChunkedBackupRepository {
         stage = .repositoryUnavailable
         return try withExistingReceiptReadLock {
             stage = .scratchIO
-            let scratch=try ReceiptScratch(destination:scratchDestination,repository:root)
+            let scratch=try ReceiptScratch(destination:scratchDestination,repository:root,
+                reportPriorStages:reportPriorStages,denyAboveParentForTesting:denyReceiptScratchParentAscent)
             stage = .outerManifest
             let snapshot=try readReceiptBoundManifest(expected,cancelled:stop)
             stage = .innerManifestOrFileMap
@@ -1093,22 +1124,37 @@ struct ChunkedBackupRepository {
         private var directories: [String: Node] = [:]
         private var files: [String: Node] = [:]
         private var published = false
+        private let reportPriorStages: Bool
+        private let denyAboveParentForTesting: Bool
 
         private static var failure: Failure { ChunkedBackupRepository.receiptEvidenceFailure }
 
-        init(destination: URL, repository: URL) throws {
+        private static func scratchFailure(_ stage: PriorEvidenceStage, report: Bool) -> Error {
+            if report { return PriorEvidenceDiagnostic(stage: stage) }
+            return failure
+        }
+        private func scratchFailure(_ stage: PriorEvidenceStage) -> Error {
+            Self.scratchFailure(stage, report: reportPriorStages)
+        }
+
+        init(destination: URL, repository: URL, reportPriorStages: Bool = false,
+             denyAboveParentForTesting: Bool = false) throws {
+            self.reportPriorStages = reportPriorStages
+            self.denyAboveParentForTesting = denyAboveParentForTesting
             parentURL = destination.deletingLastPathComponent()
             repositoryURL = repository
             destinationName = destination.lastPathComponent
             reservationName = destinationName + ".partial"
             stagingName = "proof-" + UUID().uuidString
-            guard Self.safeComponent(destinationName), Self.safeComponent(reservationName) else { throw Self.failure }
+            guard Self.safeComponent(destinationName), Self.safeComponent(reservationName) else {
+                throw Self.scratchFailure(.scratchDestination, report: reportPriorStages)
+            }
             let p = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-            guard p >= 0 else { throw Self.failure }
+            guard p >= 0 else { throw Self.scratchFailure(.scratchPin, report: reportPriorStages) }
             let r = open(repositoryURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-            guard r >= 0 else { close(p); throw Self.failure }
+            guard r >= 0 else { close(p); throw Self.scratchFailure(.scratchPin, report: reportPriorStages) }
             guard let pn = Self.directoryNode(p), let rn = Self.directoryNode(r) else {
-                close(p); close(r); throw Self.failure
+                close(p); close(r); throw Self.scratchFailure(.scratchPin, report: reportPriorStages)
             }
             parentFD = p; repositoryFD = r; parentNode = pn; repositoryNode = rn
             // All properties initialized. If verification throws Swift deinit
@@ -1153,32 +1199,89 @@ struct ChunkedBackupRepository {
 
         private func verifyParentPaths() throws {
             guard Self.pathNode(parentURL) == parentNode,
-                  Self.pathNode(repositoryURL) == repositoryNode else { throw Self.failure }
+                  Self.pathNode(repositoryURL) == repositoryNode else { throw scratchFailure(.scratchPin) }
         }
 
-        // Check actual open-directory ancestry, not a caller-controlled path
-        // string or case spelling. The parent may be an ancestor of the repo,
-        // but must never be the repo or one of its descendants.
-        private func verifyParentOutsideRepository() throws {
-            var fd = dup(parentFD)
-            guard fd >= 0 else { throw Self.failure }
+        private func openAncestor(_ fd: Int32) -> Int32 {
+            #if DEBUG
+            if denyAboveParentForTesting, Self.directoryNode(fd) == parentNode {
+                return -1
+            }
+            #endif
+            return openat(fd, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        }
+
+        /// Positive evidence only: an actual strict ancestor of the pinned
+        /// repository is outside it. Stop at the pinned parent instead of
+        /// opening an ancestor outside the app's private directory tree.
+        /// A missing, denied, excessive or unrelated traversal proves nothing.
+        private func provesStrictParentAncestor() -> Bool {
+            guard parentNode != repositoryNode else { return false }
+            var fd = dup(repositoryFD)
+            guard fd >= 0 else { return false }
             defer { close(fd) }
             for _ in 0..<256 {
-                guard let here = Self.directoryNode(fd), here != repositoryNode else { throw Self.failure }
-                let upper = openat(fd, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                guard upper >= 0 else { throw Self.failure }
-                guard let parent = Self.directoryNode(upper) else { close(upper); throw Self.failure }
+                guard let here = Self.directoryNode(fd) else { return false }
+                if here == parentNode { return true }
+                let upper = openAncestor(fd)
+                guard upper >= 0 else { return false }
+                guard let parent = Self.directoryNode(upper) else { close(upper); return false }
+                if here == parent || parent == repositoryNode { close(upper); return false }
+                close(fd); fd = upper
+            }
+            return false
+        }
+
+        // A lexical relationship is only a work hint: do not walk an
+        // unrelated repository unnecessarily. It cannot authorize success.
+        private var mayBeStrictParentAncestor: Bool {
+            let parent = parentURL.standardizedFileURL.pathComponents
+            let repository = repositoryURL.standardizedFileURL.pathComponents
+            return repository.count > parent.count && repository.prefix(parent.count).elementsEqual(parent)
+        }
+
+        // Check actual open-directory ancestry, not path spelling. Same-node
+        // or descendant paths still fail. Unproved shortcuts defer to the
+        // original complete parent-to-root proof, which never accepts denial.
+        private func verifyParentOutsideRepository() throws {
+            guard parentNode != repositoryNode else { throw scratchFailure(.scratchContainment) }
+            if mayBeStrictParentAncestor {
+                // Explicitly bind both current paths before and after a
+                // positive proof. A failed final check cannot fall back.
+                try verifyParentPaths()
+                if provesStrictParentAncestor() {
+                    try verifyParentPaths()
+                    return
+                }
+            }
+            var fd = dup(parentFD)
+            guard fd >= 0 else { throw scratchFailure(.scratchContainment) }
+            defer { close(fd) }
+            for _ in 0..<256 {
+                guard let here = Self.directoryNode(fd), here != repositoryNode else {
+                    throw scratchFailure(.scratchContainment)
+                }
+                let upper = openAncestor(fd)
+                guard upper >= 0 else { throw scratchFailure(.scratchContainment) }
+                guard let parent = Self.directoryNode(upper) else {
+                    close(upper); throw scratchFailure(.scratchContainment)
+                }
                 if here == parent { close(upper); return }
                 close(fd); fd = upper
             }
-            throw Self.failure
+            throw scratchFailure(.scratchContainment)
+        }
+
+        private func requireUnusedDestination(_ name: String) throws {
+            do { try Self.requireAbsent(parentFD, name) }
+            catch { throw scratchFailure(.scratchDestination) }
         }
 
         func checkParentAndDestination() throws {
             try verifyParentPaths()
             try verifyParentOutsideRepository()
-            try Self.requireAbsent(parentFD, destinationName)
-            try Self.requireAbsent(parentFD, reservationName)
+            try requireUnusedDestination(destinationName)
+            try requireUnusedDestination(reservationName)
         }
 
         private static func reserveDirectory(_ parent: Int32, _ name: String) throws -> (Int32, Node) {
@@ -1194,34 +1297,40 @@ struct ChunkedBackupRepository {
 
         func reserve() throws {
             try checkParentAndDestination()
-            let (reserved, reservedNode) = try Self.reserveDirectory(parentFD, reservationName)
-            reservationFD = reserved; reservationNode = reservedNode
-            // Exclusive operation-owned parent plus private child. Publication
-            // renames the child FROM the pinned reserved parent, never the
-            // mutable outer name in the caller's directory.
-            let (fd, node) = try Self.reserveDirectory(reserved, stagingName)
-            stagingFD = fd; directories[""] = node
+            do {
+                let (reserved, reservedNode) = try Self.reserveDirectory(parentFD, reservationName)
+                reservationFD = reserved; reservationNode = reservedNode
+                // Exclusive operation-owned parent plus private child. Publication
+                // renames the child FROM the pinned reserved parent, never the
+                // mutable outer name in the caller's directory.
+                let (fd, node) = try Self.reserveDirectory(reserved, stagingName)
+                stagingFD = fd; directories[""] = node
+            } catch { throw scratchFailure(.scratchReservation) }
             try checkWhileStaging()
         }
 
         private func verifyReservationEntry() throws {
             guard let fd = reservationFD, let expected = reservationNode, Self.directoryNode(fd) == expected,
                   let entry = Self.entryStat(parentFD, reservationName),
-                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == expected else { throw Self.failure }
+                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == expected else {
+                throw scratchFailure(.scratchReservation)
+            }
         }
 
         private func verifyStageEntry() throws {
             try verifyReservationEntry()
             guard let reservationFD, let fd = stagingFD, let expected = directories[""], Self.directoryNode(fd) == expected,
                   let entry = Self.entryStat(reservationFD, stagingName),
-                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == expected else { throw Self.failure }
+                  (entry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR), Node(entry) == expected else {
+                throw scratchFailure(.scratchReservation)
+            }
         }
 
         func checkWhileStaging() throws {
             try verifyParentPaths()
             try verifyParentOutsideRepository()
             try verifyStageEntry()
-            try Self.requireAbsent(parentFD, destinationName)
+            try requireUnusedDestination(destinationName)
         }
 
         private func openDirectory(_ parts: [String], creating: Bool) throws -> Int32 {
@@ -1394,9 +1503,11 @@ struct ChunkedBackupRepository {
         }
         func removeOwnedInspectionFiles()throws {
             cleanupOwnedFailure()
-            try Self.requireAbsent(parentFD,reservationName)
-            try Self.requireAbsent(parentFD,destinationName)
-            try verifyParentPaths()
+            do {
+                try Self.requireAbsent(parentFD,reservationName)
+                try Self.requireAbsent(parentFD,destinationName)
+                try verifyParentPaths()
+            } catch { throw scratchFailure(.scratchCleanup) }
         }
         /// Failure cleanup only unlinks entries this instance actually created,
         /// using pinned descriptors and exact identities. Changed/replaced or
