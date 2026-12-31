@@ -79,8 +79,10 @@ struct ActivityLoggerView: View {
             .fullScreenCover(isPresented: $showsActivityPicker) {
                 activityPicker
             }
-            .confirmationDialog("Repeat this strength log?", isPresented: $showStrengthRepeatConfirmation,
-                                titleVisibility: .visible, presenting: pendingStrengthTemplate) { template in
+            // An adaptive confirmation popover can omit the explicit Cancel
+            // action. Keep a native alert with both real choices.
+            .alert("Repeat this strength log?", isPresented: $showStrengthRepeatConfirmation,
+                   presenting: pendingStrengthTemplate) { template in
                 Button("Use as starting point") {
                     applyStrengthTemplate(template)
                     pendingStrengthTemplate = nil
