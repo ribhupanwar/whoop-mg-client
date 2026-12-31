@@ -1,4 +1,5 @@
 import Foundation
+import zlib
 
 /// Append-only evidence of replaced sleep caches, including undecodable bytes.
 /// Hash naming makes replay idempotent. Never pruned automatically.
@@ -9,12 +10,20 @@ enum SleepRecoveryVault {
     }
     static let keys: Set<String> = BandMetricsStorage.legacyKeys
     private static let retainedEvidenceKeys = keys.union(["strap.live.rr.samples.v1"])
-    static func preserve(_ data: Data, key: String, directory: URL = directory) throws {
+    static func preserve(_ data: Data, key: String, directory: URL = directory, compress: Bool = false) throws {
         guard retainedEvidenceKeys.contains(key) else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent(key + "-" + PersistenceDiagnostics.digest(data) + ".json")
+        let digest = PersistenceDiagnostics.digest(data)
+        let url = directory.appendingPathComponent(key + "-" + digest + (compress ? ".json.zlib" : ".json"))
         if !FileManager.default.fileExists(atPath: url.path) {
-            try data.write(to: url, options: .atomic)
+            if compress, let deflated = try? zlibCompress(data) {
+                try deflated.write(to: url, options: .atomic)
+            } else {
+                let rawURL = directory.appendingPathComponent(key + "-" + digest + ".json")
+                if !FileManager.default.fileExists(atPath: rawURL.path) {
+                    try data.write(to: rawURL, options: .atomic)
+                }
+            }
         }
     }
     struct Candidate: Identifiable {
@@ -46,11 +55,53 @@ enum SleepRecoveryVault {
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 where url.lastPathComponent.hasPrefix("strap.capture.summary.v1-") {
                 try autoreleasepool {
-                    let data = try Data(contentsOf: url)
+                    let raw = try Data(contentsOf: url)
+                    let data = url.pathExtension == "zlib" ? ((try? zlibDecompress(raw)) ?? raw) : raw
                     appendCandidates(data, provenance: url.lastPathComponent)
                 }
             }
         }
         return result.sorted { $0.session.endUnix > $1.session.endUnix }
+    }
+
+    private static func zlibCompress(_ data: Data) throws -> Data {
+        var length = compressBound(uLong(data.count))
+        var out = [UInt8](repeating: 0, count: Int(length))
+        let status = data.withUnsafeBytes { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                compress2(dst.baseAddress!, &length,
+                          src.bindMemory(to: UInt8.self).baseAddress!, uLong(data.count), 6)
+            }
+        }
+        guard status == Z_OK else { throw CocoaError(.fileWriteUnknown) }
+        return Data(out[0..<Int(length)])
+    }
+
+    private static func zlibDecompress(_ data: Data) throws -> Data {
+        var stream = z_stream()
+        guard inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        defer { inflateEnd(&stream) }
+        var out = Data()
+        let chunk = 64 * 1024
+        var buf = [UInt8](repeating: 0, count: chunk)
+        let status: Int32 = data.withUnsafeBytes { src in
+            stream.next_in = UnsafeMutablePointer(mutating: src.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(data.count)
+            while true {
+                let res: Int32 = buf.withUnsafeMutableBufferPointer { dst in
+                    stream.next_out = dst.baseAddress
+                    stream.avail_out = uInt(chunk)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let produced = chunk - Int(stream.avail_out)
+                if produced > 0 { out.append(buf, count: produced) }
+                if res == Z_STREAM_END { return Z_OK }
+                if res != Z_OK { return res }
+            }
+        }
+        guard status == Z_OK else { throw CocoaError(.fileReadCorruptFile) }
+        return out
     }
 }
