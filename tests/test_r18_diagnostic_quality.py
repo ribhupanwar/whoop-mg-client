@@ -215,6 +215,24 @@ class R18DiagnosticQualityTests(unittest.TestCase):
         self.assertEqual(data["inner29_clamp_spec"]["min_bpm"], 30.0)
         self.assertEqual(data["inner29_clamp_spec"]["max_bpm"], 210.0)
 
+    def test_v9_spectral_burst_and_sleepflag_fixture_invariants(self):
+        import json
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "tools" / "research" / "v9_spectral_burst_and_aux_fixtures.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(data["binary_equivalence_assumed"])
+        tail = data["live_archive_400k_tail"]
+        self.assertEqual(sum(tail["inner27_bits5_6_equals_sleep_state_exact"].values()), tail["n_aux12_rows"])
+        self.assertTrue(tail["inner27_bit7_all_runs_1s"])
+        self.assertEqual(tail["inner30_nonzero_count"], 0)
+        self.assertEqual(tail["inner31_nonzero_count"], 0)
+        lags = data["inner26_lag_mae_inside_bursts"]
+        # Exact 5-byte stride: lag 5 MAE and median must be sharply lower than lags 1..4 and 6..9.
+        self.assertLess(lags["5"]["mae"], min(lags[str(k)]["mae"] for k in (1, 2, 3, 4, 6, 7, 8, 9)) / 4.0)
+        self.assertLess(lags["5"]["med"], 5.0)
+        self.assertLess(lags["10"]["mae"], lags["5"]["mae"] * 2.0)
+
 if __name__ == "__main__":
     unittest.main()
 
