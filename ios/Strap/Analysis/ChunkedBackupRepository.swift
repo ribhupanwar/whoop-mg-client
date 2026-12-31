@@ -890,6 +890,19 @@ struct ChunkedBackupRepository {
         }
     }
 
+    /// Verifies a plaintext chunk record (codec 0 raw or 1 zlib) in memory
+    /// against its SHA-256 content-addressed name without touching disk.
+    static func verifyPlainChunkRecord(_ record: Data, expectedName: String) throws {
+        let damaged = Failure(message: "Backup data is missing or damaged.")
+        guard isChunkName(expectedName),
+              record.count > 1, record.count <= chunkSize + 1,
+              record[record.startIndex] == 0 || record[record.startIndex] == 1 else {
+            throw damaged
+        }
+        let data = try unpack(record)
+        guard hex(SHA256.hash(data: data)) == expectedName else { throw damaged }
+    }
+
     /// Compresses, then (when keys are set) encrypts with a fresh random nonce.
     private func store(_ data: Data, name: String, budget: Int64) throws -> Int64 {
         var record = Self.pack(data)

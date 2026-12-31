@@ -451,6 +451,16 @@ final class StrapBackupTests: XCTestCase {
         let tooLarge = ChunkedBackupRepository.FileEntry(path: "history.sqlite",
             bytes: Int64(StrapBackup.manualZIPMaxExpandedBytes) + 1, sha256: hash, chunks: [])
         XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, tooLarge])))
+
+        // Legitimate 29 GB logical backup with deduplicated chunks passes the 64 GiB ceiling,
+        // while > 64 GiB fails closed even with a matching chunk count.
+        let size29GB: Int64 = 29_000_000_000
+        let chunks29GB = Array(repeating: hash, count: Int((size29GB + length - 1) / length))
+        let db29GB = ChunkedBackupRepository.FileEntry(path: "history.sqlite", bytes: size29GB, sha256: hash, chunks: chunks29GB)
+        XCTAssertEqual(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, db29GB])).logicalBytes, UInt64(size29GB + 2))
+        let overCap = ChunkedBackupRepository.FileEntry(path: "history.sqlite",
+            bytes: Int64(PortableChunkedBackup.maximumLogicalBytes) + 1, sha256: hash, chunks: [])
+        XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, overCap])))
     }
 
     func testPortableChunkArchiveMissingOrUnexpectedMembersFailsClosed() throws {

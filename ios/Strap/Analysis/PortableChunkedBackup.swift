@@ -8,6 +8,11 @@ import ZIPFoundation
 enum PortableChunkedBackup {
     static let marker = "portable-snapshot.json"
     static let maximumManifestBytes = 32 * 1024 * 1024
+    // Legitimate chunked portable backups (e.g. 27-29 GB STRAP app data) exceed
+    // the legacy single-file ZIP cap of 16 GiB. Enforce a 64 GiB logical ceiling
+    // here while keeping StrapBackup.manualZIPMaxExpandedBytes (16 GiB) intact
+    // for untrusted legacy single-file ZIPs.
+    static let maximumLogicalBytes: UInt64 = 64 * 1024 * 1024 * 1024
     // This transport uses ordinary uncompressed ZIP records. Until native
     // ZIP64/provider validation, reject physical ZIP64 independently of the
     // larger logical history size and the existing legacy ZIP path.
@@ -155,7 +160,7 @@ enum PortableChunkedBackup {
               snapshot.files.count <= StrapBackup.manualZIPMaxEntries else {
             throw failure("Unsupported portable backup manifest.")
         }
-        let cap = StrapBackup.manualZIPMaxExpandedBytes
+        let cap = maximumLogicalBytes
         let segment = UInt64(ChunkedBackupRepository.chunkSize)
         var paths = Set<String>(), foldedPaths = Set<String>(), names = Set<String>()
         var logical: UInt64 = 0
@@ -413,6 +418,53 @@ enum PortableChunkedBackup {
         return repository
     }
 
+    /// Verifies a packaged portable ZIP strictly in memory (bounded to one
+    /// 256 KiB chunk buffer) without re-extracting the repository to disk.
+    private static func verifyPackagedChunksInMemory(_ archive: Archive, transport: Transport,
+                                                     cancellation: Progress? = nil) throws {
+        guard try classicDirectory(archive.url) == transport.directory else {
+            throw failure("Portable ZIP directory changed after preflight.")
+        }
+        var remaining = transport.directory
+        for entry in archive {
+            try check(cancellation)
+            guard entry.type == .file, let record = remaining.removeValue(forKey: entry.path),
+                  record == DirectoryEntry(bytes: UInt64(entry.uncompressedSize), checksum: entry.checksum) else {
+                throw failure("Portable backup entry changed after preflight.")
+            }
+            if entry.path == marker {
+                var offset = 0
+                let checksum = try archive.extract(entry) { chunk in
+                    if cancellation?.isCancelled == true { throw CancellationError() }
+                    guard chunk.count <= transport.metadata.count - offset,
+                          transport.metadata[offset..<(offset + chunk.count)].elementsEqual(chunk) else {
+                        throw failure("Portable backup manifest changed after preflight.")
+                    }
+                    offset += chunk.count
+                }
+                guard offset == transport.metadata.count, checksum == record.checksum else {
+                    throw failure("Incomplete or damaged portable backup manifest.")
+                }
+                continue
+            }
+            let expectedName = (entry.path as NSString).lastPathComponent
+            var chunkData = Data()
+            chunkData.reserveCapacity(Int(min(UInt64(entry.uncompressedSize), UInt64(ChunkedBackupRepository.chunkSize + 1))))
+            let checksum = try archive.extract(entry) { part in
+                if cancellation?.isCancelled == true { throw CancellationError() }
+                guard UInt64(chunkData.count + part.count) <= UInt64(entry.uncompressedSize) else {
+                    throw failure("Portable chunk exceeds its declared size.")
+                }
+                chunkData.append(part)
+            }
+            guard UInt64(chunkData.count) == UInt64(entry.uncompressedSize), checksum == record.checksum else {
+                throw failure("Incomplete or damaged portable backup chunk.")
+            }
+            try ChunkedBackupRepository.verifyPlainChunkRecord(chunkData, expectedName: expectedName)
+        }
+        guard remaining.isEmpty else { throw failure("Portable backup entries disappeared after preflight.") }
+    }
+
     /// Only the disposable private extraction tree is written. The package,
     /// live history and any older backup are never altered.
     static func inspect(_ archive: Archive, staging: URL) throws -> StrapBackup.Preview {
@@ -587,9 +639,9 @@ enum PortableChunkedBackup {
         var total: UInt64 = 0
         guard expected.count <= StrapBackup.manualZIPMaxEntries else { throw failure("Too many portable backup files.") }
         for file in expected {
-            let cap = StrapBackup.manualZIPMaxExpandedBytes
+            let cap = maximumLogicalBytes
             guard file.bytes >= 0, UInt64(file.bytes) <= cap, total <= cap - UInt64(file.bytes) else {
-                throw failure("Portable backup exceeds supported logical expansion.")
+                throw failure("Portable backup exceeds supported logical expansion (64 GiB).")
             }
             total += UInt64(file.bytes)
         }
@@ -632,20 +684,24 @@ enum PortableChunkedBackup {
         // Retain the verified preparation until the person explicitly discards
         // this private job. A verified Files read-back does not prove upload.
         // A relaunch / failed provider copy can resume the same saved date.
-        let url = try package(layout, repository: repository, cancellation: cancellation, destinationDirectory: destinationDirectory)
+        let url = try package(layout, repository: repository, cancellation: cancellation,
+                              destinationDirectory: destinationDirectory, alreadyVerified: true)
         let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "archive", cancellation: cancellation)
         return PreparedExport(url: url, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
                               snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt, archiveRecord: record)
     }
 
     /// Stream the existing compressed chunk records as stored ZIP entries, and
-    /// read back every stored byte before the unique final filename is visible.
+    /// read back every stored byte in bounded memory before the unique final filename is visible.
     private static func package(_ layout: Layout, repository: ChunkedBackupRepository,
-                        cancellation: Progress? = nil, destinationDirectory: URL) throws -> URL {
+                        cancellation: Progress? = nil, destinationDirectory: URL,
+                        alreadyVerified: Bool = false) throws -> URL {
         // Validate even a caller-constructed Layout; its chunk inventory cannot
         // override the actual verified repository manifest.
         let layout = try validateLayout(layout.snapshot)
-        try repository.verify(layout.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+        if !alreadyVerified {
+            try repository.verify(layout.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+        }
         let fm = FileManager.default
         let source = repository.root.appendingPathComponent("snapshots/" + layout.snapshot.id + ".json")
         let metadata = try readBounded(source, maximum: maximumManifestBytes)
@@ -702,21 +758,16 @@ enum PortableChunkedBackup {
             }
             try PersistenceDiagnostics.verifyPackagedArchive(partial, expected: expected, cancellation: cancellation)
             try check(cancellation)
-            // Verify the actual packaged chunks against the complete logical
-            // file digests too, not only encoded bytes checked earlier. This
-            // reuses the existing decoder without another multi-GB DB copy.
-            defer { try? fm.removeItem(at: verification) }
+            // Stream-verify manifest bytes, classic ZIP structure, and every
+            // chunk's decoded SHA-256 name in memory (no full portable-verify/ copy).
             let archive = try Archive(url: partial, accessMode: .read)
             let copied = try transport(archive)
             guard copied.layout.snapshot.id == layout.snapshot.id,
                   copied.layout.snapshot.files == layout.snapshot.files,
-                  copied.layout.snapshot.createdAt == layout.snapshot.createdAt,
-                  let available = ChunkedBackupRepository.freeBytes(repository.root), available > reserve,
-                  copied.physicalBytes <= UInt64(available - reserve) else {
-                throw failure("Portable backup read-back identity or verification storage changed.")
+                  copied.layout.snapshot.createdAt == layout.snapshot.createdAt else {
+                throw failure("Portable backup read-back identity changed.")
             }
-            let readBack = try extractRepository(archive, transport: copied, staging: verification, cancellation: cancellation)
-            try readBack.verify(layout.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+            try verifyPackagedChunksInMemory(archive, transport: copied, cancellation: cancellation)
             try check(cancellation)
             try fm.moveItem(at: partial, to: final)
             return final
