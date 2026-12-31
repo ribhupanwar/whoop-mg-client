@@ -176,6 +176,24 @@ class R18DiagnosticQualityTests(unittest.TestCase):
         self.assertGreater(b7["hr_rr_mae_bpm"], 15.0)
         self.assertGreater(abs(b7d["hr_med_bpm"] - b7d["rr_hr_med_bpm"]), 5.0)
 
+    def test_v7_r26_channel_state_fixture_invariants(self):
+        import json
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "tools" / "research" / "v7_r26_channel_state_fixtures.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(data["binary_equivalence_assumed"])
+        self.assertEqual(data["r26_layout_verified"]["channel_state_u16_offset"], 71)
+        tbl = data["r26_motion_b73_morphology_table"]
+        self.assertEqual(sum(tbl.values()), data["r26_layout_verified"]["total_valid_rows"])
+        self.assertEqual(tbl["mot_le_003_b73_0_mp_0"], 0)
+        self.assertGreater(tbl["mot_le_003_b73_0_mp_1"], 20_000)
+        link = data["r26_b73_vs_r18_inner25_bit0"]
+        self.assertEqual(link["match"] + link["mismatch"], link["matched_pairs"])
+        self.assertGreater(link["match"] / link["matched_pairs"], 0.9999)
+        self.assertTrue(data["r18_serializer_tail_5041"]["inner102_104_hardcoded_zero"])
+        self.assertTrue(data["r18_serializer_tail_5041"]["inner109_111_hardcoded_zero"])
+
 if __name__ == "__main__":
     unittest.main()
 
