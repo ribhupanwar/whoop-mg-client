@@ -645,7 +645,8 @@ enum PortableChunkedBackup {
             }
             total += UInt64(file.bytes)
         }
-        let repository = ChunkedBackupRepository(root: root.appendingPathComponent("repository", isDirectory: true))
+        var repository = ChunkedBackupRepository(root: root.appendingPathComponent("repository", isDirectory: true))
+        repository.compressionLevel = 6
         // A completed commit can be reused from the exact same saved snapshot.
         // If the persisted index is damaged, rebuild from the verified source.
         let expectedByPath = Dictionary(uniqueKeysWithValues: expected.map { ($0.path, $0) })
