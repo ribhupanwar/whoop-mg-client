@@ -29,6 +29,10 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     private enum FixtureFailure: Error { case mismatch }
     private final class QueryProgress:Progress,@unchecked Sendable {
         var onQuery:(()->Void)?
+        init(initialUnitCount:Int64) {
+            super.init(parent:nil,userInfo:nil)
+            totalUnitCount=initialUnitCount
+        }
         override var isCancelled:Bool {
             onQuery?()
             return super.isCancelled
@@ -624,7 +628,7 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         // The same small real producer fixture, once normally, establishes
         // the actual number of queries to this overridable getter.
         var last=0
-        let baseline=QueryProgress(totalUnitCount:0)
+        let baseline=QueryProgress(initialUnitCount:0)
         baseline.onQuery={last+=1}
         _=try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:.init(),progress:baseline,currentReceipt:{f.receipt},consume:{_ in true})
@@ -634,7 +638,7 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         var foreign=f.originalManifest
         foreign[foreign.startIndex]^=0x01
         var query=0,injected=false,afterConsumer=false,injectionError:Error?
-        let progress=QueryProgress(totalUnitCount:0)
+        let progress=QueryProgress(initialUnitCount:0)
         progress.onQuery={
             query+=1
             if query==last {
@@ -667,7 +671,7 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     func testActorNeverQueriesOverridableProgressAfterOwnedScopeCleanup() async throws {
         let f=try fixture();defer {dispose(f)}
         try requireActualProtectionCapability(f)
-        let state=QueryState(),progress=QueryProgress(totalUnitCount:0)
+        let state=QueryState(),progress=QueryProgress(initialUnitCount:0)
         let source=f.repository.root.appendingPathComponent("snapshots/"+f.selected.id+".json")
         var corrupted=f.originalManifest
         corrupted[corrupted.startIndex]^=0x01

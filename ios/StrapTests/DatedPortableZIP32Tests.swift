@@ -20,6 +20,10 @@ final class DatedPortableZIP32Tests:XCTestCase {
     private enum FixtureError:Error {case missing}
     private final class QueryProgress:Progress,@unchecked Sendable {
         var onQuery:(()->Void)?
+        init(initialUnitCount:Int64) {
+            super.init(parent:nil,userInfo:nil)
+            totalUnitCount=initialUnitCount
+        }
         override var isCancelled:Bool {
             onQuery?()
             return super.isCancelled
@@ -352,7 +356,7 @@ final class DatedPortableZIP32Tests:XCTestCase {
         // creator check and could return success on the cached stamp.
         var lastQuery=0,baselineCompleteChecks=0
         try withOutput(root){_,parent,handle,stamp in
-            let progress=QueryProgress(totalUnitCount:0)
+            let progress=QueryProgress(initialUnitCount:0)
             progress.onQuery={lastQuery+=1}
             _=try Codec.buildAndVerify(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
                 cancellation:.init(progress:progress),availableBytes:{
@@ -364,7 +368,7 @@ final class DatedPortableZIP32Tests:XCTestCase {
         }
         XCTAssertGreaterThan(lastQuery,0);XCTAssertEqual(baselineCompleteChecks,2)
         try withOutput(root){url,parent,handle,stamp in
-            let progress=QueryProgress(totalUnitCount:0)
+            let progress=QueryProgress(initialUnitCount:0)
             let foreign=Data("foreign last query".utf8)
             let moved=url.deletingLastPathComponent().appendingPathComponent("displaced-last-query")
             var query=0,completeChecks=0,injected:Error?,changed=false
