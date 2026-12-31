@@ -429,6 +429,11 @@ struct V18Sample: Equatable, Codable {
         guard let byte = sleepStateByte else { return nil }
         return (byte >> 2) & 0x03
     }
+    /// Mirrors firmware `STRAP_FIT_DETECTOR == 2` flag (`inner[25]` bit 3, `0x08`).
+    /// Confirmed 2,503,129 / 2,503,129 match on retained archive; does not assign loose/tight labels.
+    var strapFitState2Flag: Bool? {
+        cardiacFlags.map { ($0 & 0x08) != 0 }
+    }
     var primaryFlagsRaw: Int? {
         guard let byte = sleepStateByte else { return nil }
         return byte & 0x03

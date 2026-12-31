@@ -154,6 +154,28 @@ class R18DiagnosticQualityTests(unittest.TestCase):
             self.assertEqual(sample.strap_fit_state_raw, fit)
             self.assertEqual(sample.strap_fit_state2_flag, fit == 2)
 
+    def test_v6_wrist_fit_cardiac_fixture_invariants(self):
+        import json
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parents[1] / "tools" / "research" / "v6_wrist_fit_cardiac_fixtures.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(data["binary_equivalence_assumed"])
+        self.assertFalse(data["strap_fit_detector_spec"]["loose_tight_labels_assigned"])
+        totals = data["archive_totals"]
+        self.assertEqual(sum(totals["fit_state_counts"].values()), totals["total_r18_rows"])
+        self.assertEqual(totals["fit2_equals_inner25_bit3"]["match"], totals["total_r18_rows"])
+        self.assertEqual(totals["fit2_equals_inner25_bit3"]["mismatch"], 0)
+        self.assertEqual(data["inner25_cardiac_flags_bits"]["3"]["n"], totals["fit_state_counts"]["2"])
+        self.assertEqual(data["inner25_cardiac_flags_bits"]["1"]["n"], 0)
+        self.assertEqual(data["inner25_cardiac_flags_bits"]["2"]["n"], 0)
+        # Bit 7 paradox: high RR coverage (>60%) yet >15 bpm HR-RR MAE and >5 bpm median divergence.
+        b7 = data["inner25_cardiac_flags_bits"]["7"]
+        b7d = data["inner25_bit7_detail"]
+        self.assertGreater(b7["rr_cov_pct"], 60.0)
+        self.assertGreater(b7["hr_rr_mae_bpm"], 15.0)
+        self.assertGreater(abs(b7d["hr_med_bpm"] - b7d["rr_hr_med_bpm"]), 5.0)
+
 if __name__ == "__main__":
     unittest.main()
 
