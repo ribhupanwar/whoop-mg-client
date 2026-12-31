@@ -36,7 +36,7 @@ final class BackgroundPreferencesWriter {
             do {
                 let data = try JSONEncoder().encode(value)
                 if SleepRecoveryVault.keys.contains(key), let previous = self.defaults.data(forKey: key), previous != data {
-                    try SleepRecoveryVault.preserve(previous, key: key)
+                    try SleepRecoveryVault.preserve(previous, key: key, compress: true)
                 }
                 self.defaults.set(data, forKey: key)
                 saved = true
@@ -48,7 +48,7 @@ final class BackgroundPreferencesWriter {
         enqueue {
             do {
                 if SleepRecoveryVault.keys.contains(key), let previous = self.defaults.data(forKey: key) {
-                    try SleepRecoveryVault.preserve(previous, key: key)
+                    try SleepRecoveryVault.preserve(previous, key: key, compress: true)
                 }
                 self.defaults.removeObject(forKey: key)
             } catch { /* Keep the original if evidence could not be preserved. */ }
