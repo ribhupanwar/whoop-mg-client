@@ -82,6 +82,40 @@ class MultipartBackupArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             plan_parts([("a.bin", 10), ("a.bin", 10)])
 
+    def test_verify_rejects_reordered_and_duplicated_parts(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            arch = Path(tmp) / "arch"
+            src.mkdir()
+            (src / "a.bin").write_bytes(b"a" * 80)
+            (src / "b.bin").write_bytes(b"b" * 80)
+            manifest = create_multipart_archive(
+                src, arch, snapshot_id="snap-order", max_part_bytes=120, max_part_entries=1
+            )
+            self.assertEqual(manifest["part_count"], 2)
+            mpath = arch / MANIFEST_NAME
+
+            # Reordered parts
+            reordered = dict(manifest)
+            reordered["parts"] = list(reversed(manifest["parts"]))
+            mpath.write_text(json.dumps(reordered), encoding="utf-8")
+            vr = verify_multipart_archive(arch)
+            self.assertFalse(vr["ok"])
+            self.assertIn("part_order_mismatch", vr["error"])
+
+            # Duplicated part filename
+            dup = dict(manifest)
+            p1 = dict(manifest["parts"][0])
+            p2 = dict(p1)
+            p2["part_index"] = 2
+            dup["parts"] = [p1, p2]
+            mpath.write_text(json.dumps(dup), encoding="utf-8")
+            vd = verify_multipart_archive(arch)
+            self.assertFalse(vd["ok"])
+            self.assertIn("duplicate_part_filename", vd["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

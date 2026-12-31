@@ -777,4 +777,80 @@ enum PortableChunkedBackup {
             throw error
         }
     }
+
+    // MARK: - Multipart Classic-ZIP Transport (> 4 GiB / > 65,534 entries)
+
+    /// Packages a validated chunked repository snapshot into verified classic-ZIP
+    /// parts (`strap-multipart-backup-v1`) so backups exceeding 4 GiB or 65,534
+    /// entries remain directly readable across Google Drive, Dropbox, and iCloud Drive.
+    @discardableResult
+    static func packageMultipart(
+        layout: Layout,
+        repository: ChunkedBackupRepository,
+        destinationDirectory: URL,
+        maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
+        maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries,
+        cancellation: Progress? = nil
+    ) throws -> (directory: URL, manifest: MultipartBackupArchive.Manifest) {
+        let validated = try validateLayout(layout.snapshot)
+        try repository.verify(validated.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+        let fm = FileManager.default
+        let source = repository.root.appendingPathComponent("snapshots/" + validated.snapshot.id + ".json")
+        let metadata = try readBounded(source, maximum: maximumManifestBytes)
+        let markerURL = repository.root.appendingPathComponent(marker)
+        try metadata.write(to: markerURL, options: .atomic)
+        defer { try? fm.removeItem(at: markerURL) }
+        let paths = [marker] + validated.names.sorted().map(chunkPath)
+        let outputDir = destinationDirectory.appendingPathComponent("STRAP-multipart-backup-" + UUID().uuidString, isDirectory: true)
+        let manifest = try MultipartBackupArchive.createArchive(
+            sourceRoot: repository.root,
+            relativePaths: paths,
+            outputDirectory: outputDir,
+            snapshotID: validated.snapshot.id,
+            maxPartBytes: maxPartBytes,
+            maxPartEntries: maxPartEntries,
+            cancellation: cancellation
+        )
+        _ = try MultipartBackupArchive.verifyArchive(at: outputDir, cancellation: cancellation)
+        return (outputDir, manifest)
+    }
+
+    /// Verifies and restores a `strap-multipart-backup-v1` directory through
+    /// the existing `ChunkedBackupRepository` + `StrapBackup.validate` pipeline.
+    static func inspectMultipart(
+        directory: URL,
+        staging: URL,
+        cancellation: Progress? = nil
+    ) throws -> StrapBackup.Preview {
+        let fm = FileManager.default
+        let repoStaging = staging.appendingPathComponent("repository", isDirectory: true)
+        let restored = staging.deletingLastPathComponent()
+            .appendingPathComponent("restore-preview-" + UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        let manifest = try MultipartBackupArchive.restoreArchive(
+            from: directory,
+            to: repoStaging,
+            overwrite: true,
+            cancellation: cancellation
+        )
+        let markerURL = repoStaging.appendingPathComponent(marker)
+        let metadata = try readBounded(markerURL, maximum: maximumManifestBytes)
+        let layout = try decode(metadata)
+        guard layout.snapshot.id == manifest.snapshotID else {
+            throw failure("Multipart snapshot ID mismatch.")
+        }
+        let snapshotManifestURL = repoStaging.appendingPathComponent("snapshots/" + layout.snapshot.id + ".json")
+        try fm.createDirectory(at: snapshotManifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try metadata.write(to: snapshotManifestURL, options: .atomic)
+        let repository = ChunkedBackupRepository(root: repoStaging)
+        do {
+            try repository.materialize(layout.snapshot.id, to: restored)
+            var preview = try StrapBackup.validate(restored)
+            preview.isDisposable = true
+            return preview
+        } catch {
+            try? fm.removeItem(at: restored)
+            throw error
+        }
+    }
 }
