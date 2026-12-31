@@ -226,7 +226,7 @@ enum BandMetricsStorage {
             for key in legacyKeys {
                 try autoreleasepool {
                     if let original = defaults.data(forKey: key) {
-                        try SleepRecoveryVault.preserve(original, key: key, directory: vault)
+                        try SleepRecoveryVault.preserve(original, key: key, directory: vault, compress: true)
                     }
                 }
             }

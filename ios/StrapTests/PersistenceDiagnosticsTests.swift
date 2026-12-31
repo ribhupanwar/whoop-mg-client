@@ -199,6 +199,31 @@ final class PersistenceDiagnosticsTests: XCTestCase {
         XCTAssertEqual(files.first?.pathExtension, "zlib")
         XCTAssertLessThan(try Data(contentsOf: XCTUnwrap(files.first)).count, padded.count)
     }
+
+    func testVaultCompactsLegacyJSONAndRemovesOnlyAfterVerifiedRoundTrip() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let json = Data((String(repeating: " ", count: 1024) + #"{"sleepSessions":[{"sourceStartUnix":1700000000,"startUnix":1700000000,"endUnix":1700028800,"stages":[]}]}"#).utf8)
+        // Write legacy uncompressed .json entry
+        try SleepRecoveryVault.preserve(json, key: "strap.capture.summary.v1", directory: directory, compress: false)
+        let before = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(before.first?.pathExtension, "json")
+
+        let report = SleepRecoveryVault.compactLegacyFiles(directory: directory)
+        XCTAssertEqual(report.compressedCount, 1)
+        XCTAssertEqual(report.failedCount, 0)
+        XCTAssertLessThan(report.bytesAfter, report.bytesBefore)
+
+        let after = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(after.count, 1)
+        XCTAssertEqual(after.first?.pathExtension, "zlib")
+
+        // Second run is an idempotent no-op
+        let rerun = SleepRecoveryVault.compactLegacyFiles(directory: directory)
+        XCTAssertEqual(rerun.compressedCount, 0)
+        XCTAssertEqual(rerun.deduplicatedCount, 0)
+        XCTAssertEqual(rerun.failedCount, 0)
+    }
 }
 
 

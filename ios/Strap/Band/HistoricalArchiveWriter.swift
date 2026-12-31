@@ -999,7 +999,8 @@ final class HistoricalArchiveWriter {
                 liveRRCount = try opened.migrateLegacyLiveRR(legacy)
                 if case .encoded(let data) = legacy {
                     try SleepRecoveryVault.preserve(data, key: "strap.live.rr.samples.v1",
-                        directory: databaseURL.deletingLastPathComponent().appendingPathComponent("sleep-recovery", isDirectory: true))
+                        directory: databaseURL.deletingLastPathComponent().appendingPathComponent("sleep-recovery", isDirectory: true),
+                        compress: true)
                 }
                 pendingLegacyLiveRR = nil
             }

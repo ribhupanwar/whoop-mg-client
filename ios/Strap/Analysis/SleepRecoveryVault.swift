@@ -64,6 +64,88 @@ enum SleepRecoveryVault {
         return result.sorted { $0.session.endUnix > $1.session.endUnix }
     }
 
+    struct CompactionReport: Equatable {
+        var compressedCount = 0
+        var deduplicatedCount = 0
+        var skippedCount = 0
+        var failedCount = 0
+        var bytesBefore: Int64 = 0
+        var bytesAfter: Int64 = 0
+    }
+
+    /// Resumable, fail-closed migration of existing uncompressed `.json` vault
+    /// entries to `.json.zlib`. Never removes an original `.json` until the
+    /// `.json.zlib` copy decompresses byte-identically to the original.
+    @discardableResult
+    static func compactLegacyFiles(directory: URL = directory, cancelled: () -> Bool = { false }) -> CompactionReport {
+        var report = CompactionReport()
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path),
+              let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return report
+        }
+        for url in entries where url.pathExtension == "json" {
+            if cancelled() { break }
+            autoreleasepool {
+                do {
+                    guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                        report.skippedCount += 1
+                        return
+                    }
+                    let original = try Data(contentsOf: url)
+                    report.bytesBefore += Int64(original.count)
+                    let zlibURL = url.appendingPathExtension("zlib")
+                    if fm.fileExists(atPath: zlibURL.path) {
+                        let existingCompressed = try Data(contentsOf: zlibURL)
+                        if (try? zlibDecompress(existingCompressed)) == original {
+                            report.bytesAfter += Int64(existingCompressed.count)
+                            try fm.removeItem(at: url)
+                            report.deduplicatedCount += 1
+                            return
+                        }
+                        // Existing .zlib does not match — preserve both safely.
+                        report.bytesAfter += Int64(original.count)
+                        report.failedCount += 1
+                        return
+                    }
+                    let deflated = try zlibCompress(original)
+                    guard deflated.count < original.count else {
+                        report.bytesAfter += Int64(original.count)
+                        report.skippedCount += 1
+                        return
+                    }
+                    // Verify exact round-trip before publishing or removing original.
+                    guard (try zlibDecompress(deflated)) == original else {
+                        report.bytesAfter += Int64(original.count)
+                        report.failedCount += 1
+                        return
+                    }
+                    let tmpURL = zlibURL.appendingPathExtension("tmp")
+                    try deflated.write(to: tmpURL, options: .atomic)
+                    if fm.fileExists(atPath: zlibURL.path) {
+                        try? fm.removeItem(at: tmpURL)
+                        report.bytesAfter += Int64(original.count)
+                        report.skippedCount += 1
+                        return
+                    }
+                    try fm.moveItem(at: tmpURL, to: zlibURL)
+                    let check = try Data(contentsOf: zlibURL)
+                    guard (try zlibDecompress(check)) == original else {
+                        report.bytesAfter += Int64(original.count)
+                        report.failedCount += 1
+                        return
+                    }
+                    try fm.removeItem(at: url)
+                    report.bytesAfter += Int64(check.count)
+                    report.compressedCount += 1
+                } catch {
+                    report.failedCount += 1
+                }
+            }
+        }
+        return report
+    }
+
     private static func zlibCompress(_ data: Data) throws -> Data {
         var length = compressBound(uLong(data.count))
         var out = [UInt8](repeating: 0, count: Int(length))
