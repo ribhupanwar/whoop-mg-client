@@ -16,6 +16,7 @@ struct StrapApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @UIApplicationDelegateAdaptor(StrapAppDelegate.self) private var appDelegate
     private let restoreIssue: String?
+    private let restoreNeedsReview: Bool
     init() {
         LaunchMemoryTrace.shared.record(.appInitBegan)
         do {
@@ -26,7 +27,7 @@ struct StrapApp: App {
             }
             let proofStartup = try CaptureWriter.beginPriorCaptureReadStartupRestore()
             do {
-                try StrapBackup.activatePending(support: support, documents: documents)
+                try StrapBackup.activatePending(support: support, documents: documents, startupRestoreToken: proofStartup)
             } catch {
                 CaptureWriter.finishPriorCaptureReadStartupRestore(proofStartup, captureRoot: nil)
                 throw error
@@ -36,9 +37,11 @@ struct StrapApp: App {
             CaptureWriter.finishPriorCaptureReadStartupRestore(proofStartup,
                 captureRoot: documents.appendingPathComponent("captures", isDirectory: true))
             restoreIssue = nil
+            restoreNeedsReview = false
             LaunchMemoryTrace.shared.record(.restoreCheckSucceeded)
         } catch {
             restoreIssue = error.localizedDescription
+            restoreNeedsReview = error is StrapBackup.RestoreHold
             LaunchMemoryTrace.shared.record(.restoreCheckFailed)
         }
         _ = PrivateTypography.activeNames
@@ -52,7 +55,11 @@ struct StrapApp: App {
                 VStack(spacing: 16) {
                     Text("Restore paused").font(.title)
                     Text(restoreIssue)
-                    Text("Original records are preserved. Restart STRAP to retry before live data writers start.")
+                    if restoreNeedsReview {
+                        Text("Keep the existing app and staged archive. Live data writers remain paused until recovery is verified.")
+                    } else {
+                        Text("Original records are preserved. Restart STRAP to retry before live data writers start.")
+                    }
                 }.padding()
             } else {
                 RootView()

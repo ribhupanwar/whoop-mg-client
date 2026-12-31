@@ -1123,6 +1123,232 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     }
 
 
+    // MARK: - Dated local handoff and restart identity (B3)
+
+    func testDatedRoutePresentationNeverLabelsCurrentBackupOrEnablesRestoreDuringDatedWork() {
+        // This is the exact presentation helper used by both actual More
+        // controls. Ordinary idle/current/recovery behavior is unchanged.
+        typealias Route=DatedArchiveHandoff.RoutePresentation
+        let idle=Route(busy:false,recoveryActive:false,datedTaskActive:false,datedTokenActive:false,
+            datedFilesActive:false,datedConsentActive:false)
+        XCTAssertFalse(idle.showsCurrentCreating);XCTAssertFalse(idle.restoreDisabled)
+        let current=Route(busy:true,recoveryActive:false,datedTaskActive:false,datedTokenActive:false,
+            datedFilesActive:false,datedConsentActive:false)
+        XCTAssertTrue(current.showsCurrentCreating);XCTAssertFalse(current.restoreDisabled)
+        let recovery=Route(busy:true,recoveryActive:true,datedTaskActive:false,datedTokenActive:false,
+            datedFilesActive:false,datedConsentActive:false)
+        XCTAssertFalse(recovery.showsCurrentCreating);XCTAssertTrue(recovery.restoreDisabled)
+        // Consent (before busy), protected backend task/token, Files picker
+        // and post-callback local recheck each block restore. Busy alone
+        // cannot turn a dated-only preparation into "Creating backup…".
+        for phase in 1...15 {
+            for busy in [false,true] {
+                let dated=Route(busy:busy,recoveryActive:false,
+                    datedTaskActive:(phase & 1) != 0,datedTokenActive:(phase & 2) != 0,
+                    datedFilesActive:(phase & 4) != 0,datedConsentActive:(phase & 8) != 0)
+                XCTAssertFalse(dated.showsCurrentCreating,"Dated phase \(phase)")
+                XCTAssertTrue(dated.restoreDisabled,"Dated phase \(phase)")
+            }
+        }
+    }
+
+    func testDatedPrivateArtifactReceiptIsNotBackupPreferenceOrFreshnessKey() throws {
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey(DatedArchiveHandoff.receiptKey))
+        XCTAssertFalse(PersistenceDiagnostics.PreferenceSource.defaults().keys.contains(DatedArchiveHandoff.receiptKey))
+        XCTAssertNotEqual(DatedArchiveHandoff.receiptKey,DailyLocalBackup.verifiedReceiptKey)
+        XCTAssertNotEqual(DatedArchiveHandoff.receiptKey,ExternalBackupTransport.receiptKey)
+    }
+
+    func testDatedSavedArtifactReverifiesAfterActorRestartAndNewerAutomaticReceipt() async throws {
+        let f=try fixture(encrypted:true);defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        let actor=DailyLocalBackup()
+        let prepared=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+            confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+            isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+        let saved=try XCTUnwrap(DatedArchiveHandoff.recorded(f.defaults))
+        XCTAssertEqual(saved,prepared.pendingReceipt)
+        XCTAssertEqual(DatedArchiveHandoff.pendingStatus(support:f.support,defaults:f.defaults),
+            .recorded(operationID:prepared.operationID,date:prepared.capturedAt,bytes:Int64(prepared.archiveBytes)))
+        let savedBytes=try XCTUnwrap(f.defaults.data(forKey:DatedArchiveHandoff.receiptKey))
+        // Another genuine automatic snapshot advances the currently
+        // recorded receipt. It must never relabel the immutable older ZIP.
+        try f.database.commit([sample(200)])
+        let later=try publish(support:f.support,documents:f.documents,defaults:f.defaults,repository:f.repository,
+            destination:f.root,outerDate:Date())
+        try DailyLocalBackup.recordVerified(later,defaults:f.defaults)
+        let current=try XCTUnwrap(DailyLocalBackup.recordedReceipt(f.defaults))
+        XCTAssertNotEqual(current,f.receipt)
+        let currentBytes=try XCTUnwrap(f.defaults.data(forKey:DailyLocalBackup.verifiedReceiptKey))
+        // A different actor instance with no previous in-memory lease.
+        // All local pending expected identity comes from the durable receipt.
+        let restarted=DailyLocalBackup()
+        do {
+            _=try await restarted.prepareDatedFilesHandoff(expectedOperationID:prepared.operationID,
+                confirmedOlderPlaintextExport:false,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,cancellation:.init())
+            XCTFail("Files plaintext consent is required independently of preparation")
+        } catch {}
+        let token=ChunkedBackupRepository.ReceiptProofCancellation();token.cancel()
+        do {
+            _=try await restarted.prepareDatedFilesHandoff(expectedOperationID:prepared.operationID,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,cancellation:token)
+            XCTFail("Cancelled relaunch revalidation must not return Files URL")
+        } catch {XCTAssertTrue(error is CancellationError)}
+        let request=try await restarted.prepareDatedFilesHandoff(expectedOperationID:prepared.operationID,
+            confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+            isolatedDefaultsSuite:f.suite,cancellation:.init())
+        XCTAssertEqual(request.artifact,saved)
+        XCTAssertEqual(request.transport.localZIP,prepared.archiveURL)
+        XCTAssertEqual(request.transport.snapshotCreatedAt,f.receipt.capturedAt)
+        XCTAssertEqual(request.transport.archive.sha256,prepared.sha256)
+        XCTAssertEqual(request.transport.archive.bytes,Int64(prepared.archiveBytes))
+        let cancelled=try await restarted.finishDatedFilesHandoff(request,outcome:.cancelled,
+            supportDirectory:f.support,isolatedDefaultsSuite:f.suite,cancellation:.init())
+        XCTAssertFalse(cancelled)
+        let handedOff=try await restarted.finishDatedFilesHandoff(request,outcome:.handedOff,
+            supportDirectory:f.support,isolatedDefaultsSuite:f.suite,cancellation:.init())
+        XCTAssertTrue(handedOff) // local source recheck only, no destination proof
+        XCTAssertNil(ExternalBackupTransport.lastReceipt(defaults:f.defaults))
+        XCTAssertEqual(f.defaults.data(forKey:DatedArchiveHandoff.receiptKey),savedBytes)
+        XCTAssertEqual(f.defaults.data(forKey:DailyLocalBackup.verifiedReceiptKey),currentBytes)
+        let preview=try StrapBackup.inspect(request.transport.localZIP)
+        defer {StrapBackup.discard(preview)}
+        XCTAssertEqual(preview.manifest.createdAt,f.receipt.innerCreatedAt)
+        let old=try HistoryDatabase(url:preview.folder.appendingPathComponent("history.sqlite"),readOnly:true)
+        XCTAssertEqual(try old.samples(from:0,through:1000).map(\.unix),[100])
+        XCTAssertEqual(try f.database.samples(from:0,through:1000).map(\.unix),[100,200])
+        XCTAssertTrue(FileManager.default.fileExists(atPath:prepared.archiveURL.path))
+    }
+
+    func testDatedPendingMarkerAloneNeverAdoptedAfterMissingDurableReceipt() async throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        let actor=DailyLocalBackup()
+        let saved=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+            confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+            isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+        let markerURL=datedPending(f).appendingPathComponent("dated-origin.json")
+        let marker=try Data(contentsOf:markerURL),zip=try Data(contentsOf:saved.archiveURL)
+        // Simulated interruption/loss of the separate trusted local receipt.
+        // The marker and ZIP alone cannot be adopted or overwritten.
+        f.defaults.removeObject(forKey:DatedArchiveHandoff.receiptKey)
+        XCTAssertEqual(DatedArchiveHandoff.pendingStatus(support:f.support,defaults:f.defaults),.held)
+        let restarted=DailyLocalBackup()
+        do {
+            _=try await restarted.prepareDatedFilesHandoff(expectedOperationID:saved.operationID,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,cancellation:.init())
+            XCTFail("No durable expected identity, no Files handoff")
+        } catch {}
+        do {
+            _=try await restarted.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+            XCTFail("Existing unknown dated pending must not be overwritten")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf:markerURL),marker)
+        XCTAssertEqual(try Data(contentsOf:saved.archiveURL),zip)
+        XCTAssertNil(f.defaults.data(forKey:DatedArchiveHandoff.receiptKey))
+        try originalUnchanged(f)
+    }
+
+    func testDatedPendingMalformedDurableReceiptWithoutFolderBlocksNewPreparation() async throws {
+        let f=try fixture();defer {dispose(f)}
+        let malformed=Data("unknown durable identity".utf8)
+        f.defaults.set(malformed,forKey:DatedArchiveHandoff.receiptKey)
+        XCTAssertEqual(DatedArchiveHandoff.pendingStatus(support:f.support,defaults:f.defaults),.held)
+        let actor=DailyLocalBackup()
+        do {
+            _=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+            XCTFail("Malformed prior identity must not be replaced")
+        } catch {}
+        try assertNoDatedOutput(f)
+        XCTAssertEqual(f.defaults.data(forKey:DatedArchiveHandoff.receiptKey),malformed)
+        try originalUnchanged(f)
+    }
+
+    func testDatedPendingRelaunchRejectsSameBytesReplacementAndUnrecognizedDirectoryEntries() async throws {
+        for mode in 0..<5 {
+            let f=try fixture();defer {dispose(f)}
+            try requireActualProtectionCapability(f)
+            let actor=DailyLocalBackup()
+            let saved=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+            let marker=datedPending(f).appendingPathComponent("dated-origin.json")
+            let encoded=try Data(contentsOf:saved.archiveURL),origin=try Data(contentsOf:marker)
+            let receipt=try XCTUnwrap(f.defaults.data(forKey:DatedArchiveHandoff.receiptKey))
+            let displaced=f.root.appendingPathComponent("displaced-synthetic")
+            let extra=datedPending(f).appendingPathComponent("unknown-entry")
+            if mode==0 {
+                try FileManager.default.moveItem(at:saved.archiveURL,to:displaced)
+                try encoded.write(to:saved.archiveURL)
+            } else if mode==1 {
+                try FileManager.default.moveItem(at:marker,to:displaced)
+                try origin.write(to:marker)
+            } else if mode==2 {
+                try FileManager.default.moveItem(at:datedPending(f),to:displaced)
+                try FileManager.default.createDirectory(at:datedPending(f),withIntermediateDirectories:false)
+                try encoded.write(to:saved.archiveURL);try origin.write(to:marker)
+            } else if mode==3 {
+                try Data("unrecognized extra".utf8).write(to:extra)
+            } else {
+                XCTAssertEqual(chmod(saved.archiveURL.path,mode_t(0o644)),0)
+            }
+            let restarted=DailyLocalBackup()
+            do {
+                _=try await restarted.prepareDatedFilesHandoff(expectedOperationID:saved.operationID,
+                    confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                    isolatedDefaultsSuite:f.suite,cancellation:.init())
+                XCTFail("Replacement or unknown inventory must not become a Files source")
+            } catch {}
+            XCTAssertEqual(try Data(contentsOf:saved.archiveURL),encoded)
+            XCTAssertEqual(try Data(contentsOf:marker),origin)
+            if mode==0 {XCTAssertEqual(try Data(contentsOf:displaced),encoded)}
+            if mode==1 {XCTAssertEqual(try Data(contentsOf:displaced),origin)}
+            if mode==2 {
+                XCTAssertEqual(try Data(contentsOf:displaced.appendingPathComponent("archive.zip")),encoded)
+            }
+            if mode==3 {XCTAssertEqual(try Data(contentsOf:extra),Data("unrecognized extra".utf8))}
+            if mode==4 {
+                var permissions=stat()
+                XCTAssertEqual(lstat(saved.archiveURL.path,&permissions),0)
+                XCTAssertNotEqual(permissions.st_mode & mode_t(0o077),0)
+            }
+            XCTAssertEqual(f.defaults.data(forKey:DatedArchiveHandoff.receiptKey),receipt)
+            try originalUnchanged(f)
+        }
+    }
+
+    func testDatedFilesCallbackRechecksExactLocalBytesAndNeverRecordsLegacyHandoff() async throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        let actor=DailyLocalBackup()
+        let saved=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+            confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+            isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+        let request=try await actor.prepareDatedFilesHandoff(expectedOperationID:saved.operationID,
+            confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+            isolatedDefaultsSuite:f.suite,cancellation:.init())
+        var changed=try Data(contentsOf:saved.archiveURL)
+        changed[changed.startIndex]^=1
+        try changed.write(to:saved.archiveURL) // disposable synthetic adversary
+        do {
+            _=try await actor.finishDatedFilesHandoff(request,outcome:.handedOff,
+                supportDirectory:f.support,isolatedDefaultsSuite:f.suite,cancellation:.init())
+            XCTFail("System callback cannot bless a changed local archive")
+        } catch {}
+        XCTAssertNil(ExternalBackupTransport.lastReceipt(defaults:f.defaults))
+        XCTAssertEqual(try Data(contentsOf:saved.archiveURL),changed)
+        XCTAssertEqual(DatedArchiveHandoff.recorded(f.defaults),saved.pendingReceipt)
+        try originalUnchanged(f)
+    }
+
+
     #if DEBUG && targetEnvironment(simulator)
     // Parallel logic coverage only. The physical tests above keep their
     // actual native Complete/exclusion probe and all original assertions.
@@ -1621,6 +1847,47 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         XCTAssertEqual(try f.repository.verifyAndIdentify(receipt.identity.id),receipt.identity)
         XCTAssertEqual(try f.repository.verifyAndIdentify(f.selected.id),f.receipt.identity)
         XCTAssertEqual(try f.database.samples(from:0,through:1000).map(\.unix),[100])
+    }
+
+
+    // Contextual B3 integration must not promote model-only output into a
+    // durable native receipt, even when its bytes/marker are valid. Keep
+    // this on the main actor: the scope owns one synchronous fixture thread.
+    @MainActor
+    func testSimulatorModelOutputRemainsHeldAndCannotEnterNativeFilesHandoff() async throws {
+        let (f,scope)=try syntheticFixture(encrypted:true)
+        defer {disposeSynthetic(f,scope)}
+        XCTAssertNil(f.defaults.object(forKey:DatedArchiveHandoff.receiptKey))
+        XCTAssertEqual(DatedArchiveHandoff.pendingStatus(support:f.support,defaults:f.defaults),.none)
+        let modeled=try f.repository.testPrepareSyntheticDatedArchive(f.receipt,scope:scope,
+            cancellation:.init(),progress:nil,currentReceipt:{f.receipt})
+        let markerURL=datedPending(f).appendingPathComponent("dated-origin.json")
+        let marker=try Data(contentsOf:markerURL)
+        let archive=try Data(contentsOf:modeled.archiveURL)
+        XCTAssertFalse(archive.isEmpty)
+        let origin=try JSONDecoder().decode(DatedArchiveHandoff.Origin.self,from:marker)
+        XCTAssertEqual(origin.archiveSHA256,modeled.sha256)
+        XCTAssertEqual(origin.sourceReceipt,f.receipt)
+        XCTAssertEqual(UInt64(archive.count),modeled.archiveBytes)
+        XCTAssertNil(DatedArchiveHandoff.recorded(f.defaults))
+        XCTAssertNil(f.defaults.object(forKey:DatedArchiveHandoff.receiptKey))
+        XCTAssertEqual(DatedArchiveHandoff.pendingStatus(support:f.support,defaults:f.defaults),.held)
+        let actor=DailyLocalBackup()
+        do {
+            _=try await actor.prepareDatedFilesHandoff(expectedOperationID:origin.operationID,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,cancellation:.init())
+            XCTFail("Modeled metadata cannot produce a native Files request")
+        } catch {
+            XCTAssertEqual(error as? DatedArchiveHandoff.Failure,DatedArchiveHandoff.Failure.held)
+        }
+        XCTAssertNil(DatedArchiveHandoff.recorded(f.defaults))
+        XCTAssertNil(f.defaults.object(forKey:DatedArchiveHandoff.receiptKey))
+        XCTAssertNil(ExternalBackupTransport.lastReceipt(defaults:f.defaults))
+        XCTAssertEqual(DatedArchiveHandoff.pendingStatus(support:f.support,defaults:f.defaults),.held)
+        XCTAssertEqual(try Data(contentsOf:markerURL),marker)
+        XCTAssertEqual(try Data(contentsOf:modeled.archiveURL),archive)
+        try originalUnchanged(f)
     }
 
     #endif

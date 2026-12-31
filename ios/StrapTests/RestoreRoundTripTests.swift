@@ -117,7 +117,15 @@ final class RestoreRoundTripTests: XCTestCase {
         let database = try HistoryDatabase(url: source.appendingPathComponent("strap-history-v18.sqlite"))
         try database.commit(rows)
         let capture = Data("{\"fixture\":true}\n".utf8)
-        try capture.write(to: documents.appendingPathComponent("captures/fixture.jsonl"))
+        let captureURL = documents.appendingPathComponent("captures/fixture.jsonl")
+        try capture.write(to: captureURL)
+        // Independent full historic attestation at synthetic file creation;
+        // the restore no longer creates ownership by hashing a legacy file.
+        let verified = try HistoryDatabase.verifiedPrefixSnapshot(of: captureURL,
+            expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: Int64(capture.count))
+        try database.checkpointCaptureFileMetadata(filename: "fixture.jsonl", source: "fixture-source",
+            fileSize: verified.fileSize, modifiedUnix: 100, prefixBytes: verified.prefixBytes,
+            prefixSha256: verified.prefixSha256, status: "closed", priorPrefixVerified: true)
         let preferences: [String: Any] = ["strap.settings.v1": Data("{\"a\":1}".utf8), "strap.preferences.useMetric": true]
         return Fixture(root: root, source: source, documents: documents, preferences: preferences, rows: rows, capture: capture)
     }
@@ -134,6 +142,10 @@ final class RestoreRoundTripTests: XCTestCase {
         let restored = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
         XCTAssertEqual(try restored.samples(from: 0, through: 400), f.rows, file: file, line: line)
         XCTAssertEqual(try Data(contentsOf: documents.appendingPathComponent("captures/fixture.jsonl")), f.capture, file: file, line: line)
+        let owner = try XCTUnwrap(restored.captureInventoryEntry(filename: "fixture.jsonl"), file: file, line: line)
+        XCTAssertEqual(owner.source, "fixture-source", file: file, line: line)
+        XCTAssertEqual(owner.prefixBytes, Int64(f.capture.count), file: file, line: line)
+        XCTAssertEqual(owner.prefixSha256, PersistenceDiagnostics.digest(f.capture), file: file, line: line)
         XCTAssertEqual(defaults.data(forKey: "strap.settings.v1"), Data("{\"a\":1}".utf8), file: file, line: line)
         XCTAssertEqual(defaults.object(forKey: "strap.preferences.useMetric") as? Bool, true, file: file, line: line)
     }
@@ -245,19 +257,28 @@ final class RestoreRoundTripTests: XCTestCase {
 
     // MARK: Recovery
 
-    func testStagedBackupThatFailsValidationIsSetAsideAndStartupContinues() throws {
+    func testUnverifiedLegacyStageAndSiblingAreHeldWithoutRestartMutation() throws {
         let root = try makeRoot()
         let pending = root.appendingPathComponent("restore-pending")
         try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: pending.appendingPathComponent("manifest.json"))
+        let invalid = Data("{}".utf8)
+        try invalid.write(to: pending.appendingPathComponent("manifest.json"))
         let stale = root.appendingPathComponent("restore-staging-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        let sibling = Data("unverified retained staging bytes".utf8)
+        try sibling.write(to: stale.appendingPathComponent("retained.raw"))
         let defaults = try freshDefaults()
-        XCTAssertThrowsError(try StrapBackup.activatePending(support: root, documents: root, defaults: defaults))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: pending.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path), "Interrupted staging copy must be removed")
-        XCTAssertTrue((try FileManager.default.contentsOfDirectory(atPath: root.path)).contains { $0.hasPrefix("restore-rejected-") })
-        XCTAssertNoThrow(try StrapBackup.activatePending(support: root, documents: root, defaults: defaults))
+        for _ in 0..<2 {
+            XCTAssertThrowsError(try StrapBackup.activatePending(support: root, documents: root, defaults: defaults)) {
+                XCTAssertTrue($0 is StrapBackup.RestoreHold)
+                XCTAssertTrue($0.localizedDescription.contains("Restore held"))
+            }
+            XCTAssertEqual(try Data(contentsOf: pending.appendingPathComponent("manifest.json")), invalid)
+            XCTAssertEqual(try Data(contentsOf: stale.appendingPathComponent("retained.raw")), sibling)
+            XCTAssertFalse((try FileManager.default.contentsOfDirectory(atPath: root.path)).contains { $0.hasPrefix("restore-rejected-") })
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("strap-history-v18.sqlite").path))
+            XCTAssertNil(defaults.object(forKey: "strap.settings.v1"))
+        }
     }
 
     func testRestoreDoesNotOverwriteExistingPreferencesAndReplayIsIdempotent() throws {

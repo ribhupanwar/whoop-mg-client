@@ -570,4 +570,160 @@ final class RestoreCaptureOriginQuarantineIntegrationTests: XCTestCase {
                            try Data(contentsOf: captures.appendingPathComponent(name)))
         }
     }
+
+    private func setSyntheticCaptureMtime(_ file: URL, seconds: Int, nanos: Int) throws {
+        let fd = open(file.path, O_RDWR | O_NOFOLLOW)
+        guard fd >= 0 else { throw TrialFailure.invalid }
+        defer { close(fd) }
+        var disk = stat()
+        guard fstat(fd, &disk) == 0, (disk.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              disk.st_nlink == 1 else { throw TrialFailure.invalid }
+        let times = [disk.st_atimespec, timespec(tv_sec: seconds, tv_nsec: nanos)]
+        let result: Int32 = times.withUnsafeBufferPointer { buffer in
+            guard let address = buffer.baseAddress else { return -1 }
+            return futimens(fd, address)
+        }
+        guard result == 0 else { throw TrialFailure.invalid }
+    }
+
+    /// Use the real full-snapshot producer with its existing directory
+    /// packager seam. ZIP extraction/materialization that loses an original
+    /// owner-confirmed mtime must remain a conservative HOLD; a verified
+    /// directory package can retain the positive closed file attestation.
+    private func ownerConfirmedPackage(root: URL, label: String, defaults: UserDefaults,
+                                       missingHistoricalTime: Bool = false) throws -> (URL, Data, Double) {
+        let support = try directory(root, label + "-source-support")
+        let docs = try directory(root, label + "-source-documents")
+        let captures = try directory(docs, "captures")
+        let exports = try directory(root, label + "-exports")
+        let name = "owner-confirmed.jsonl"
+        let relative = "captures/" + name
+        let file = captures.appendingPathComponent(name)
+        let raw = try wire(beforeUnix, sequence: 77)
+        try raw.write(to: file)
+        // Far from the current write time, at a nonintegral native second.
+        try setSyntheticCaptureMtime(file, seconds: Int(beforeUnix) - 60, nanos: 123_456_789)
+        let expected = digest(raw)
+        let (_, originalStamp) = try A.observeExactLocalCaptureStamp(documents: docs, path: relative, expected: expected)
+        XCTAssertEqual(originalStamp.modifiedSeconds, Int64(beforeUnix) - 60)
+        XCTAssertEqual(originalStamp.modifiedNanos, 123_456_789)
+        let db = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
+        try db.commit([sample(beforeUnix, hr: 67)])
+        try db.registerCaptureSource(filename: name, source: owner, confidence: "owner_confirmed_same_band")
+        let prior = try HistoryDatabase.verifiedPrefixSnapshot(of: file, expectedPriorBytes: 0,
+            expectedPriorSha256: nil, targetPrefixBytes: Int64(raw.count))
+        let historic = missingHistoricalTime ? 0 : originalStamp.modifiedUnix
+        try db.checkpointCaptureFileMetadata(filename: name, source: owner, fileSize: prior.fileSize,
+            modifiedUnix: historic, prefixBytes: prior.prefixBytes, prefixSha256: prior.prefixSha256,
+            status: "closed", priorPrefixVerified: true)
+        let recorded = try XCTUnwrap(db.captureInventoryEntry(filename: name))
+        XCTAssertEqual(recorded.sourceConfidence, "owner_confirmed_same_band")
+        XCTAssertEqual(recorded.modifiedUnix, historic)
+        let fence = try BackupCaptureVerification.prepare(directory: captures, database: db, registry: [:])
+        let packaged = root.appendingPathComponent(label + "-verified-directory")
+        let archive = try PersistenceDiagnostics.write(support: support, documents: docs,
+            preferenceSource: { .dictionary([:]) }, destinationDirectory: exports, fullBackup: true,
+            defaults: defaults, backupCaptureVerification: fence, packager: { folder, _ in
+                try FileManager.default.copyItem(at: folder, to: packaged)
+                return packaged
+            })
+        XCTAssertEqual(archive, packaged)
+        XCTAssertEqual(try Data(contentsOf: file), raw)
+        XCTAssertEqual(try db.captureInventoryEntry(filename: name), recorded)
+        XCTAssertEqual(try A.observeExactLocalCaptureStamp(documents: docs, path: relative, expected: expected).1, originalStamp)
+        return (archive, raw, historic)
+    }
+
+    func testOwnerConfirmedRestorePreservesOriginalMtimeThroughReplayAndRepeatImport() throws {
+        let fm = FileManager.default, root = try newRoot()
+        defer { try? fm.removeItem(at: root) }
+        let suite = "OwnerConfirmedExactMtime-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (archive, raw, historic) = try ownerConfirmedPackage(root: root, label: "positive", defaults: defaults)
+        let target = try directory(root, "target-support"), docs = try directory(root, "target-documents")
+        let relative = "captures/owner-confirmed.jsonl", name = "owner-confirmed.jsonl"
+        let preview = try StrapBackup.validate(archive)
+        try StrapBackup.stage(preview, support: target)
+        let pending = target.appendingPathComponent("restore-pending-v1")
+        XCTAssertTrue(fm.fileExists(atPath: pending.appendingPathComponent(RestoreCaptureActivationAdmission.receiptName).path))
+        let (_, stagedStamp) = try A.observeExactLocalCaptureStamp(documents: pending, path: relative, expected: digest(raw))
+        XCTAssertLessThanOrEqual(abs(stagedStamp.modifiedUnix - historic), 0.001)
+        try StrapBackup.activatePending(support: target, documents: docs, defaults: defaults)
+        let (_, installedStamp) = try A.observeExactLocalCaptureStamp(documents: docs, path: relative, expected: digest(raw))
+        XCTAssertEqual(installedStamp.modifiedSeconds, stagedStamp.modifiedSeconds)
+        XCTAssertEqual(installedStamp.modifiedNanos, stagedStamp.modifiedNanos)
+        let db = try HistoryDatabase(url: target.appendingPathComponent("strap-history-v18.sqlite"))
+        let installed = try XCTUnwrap(db.captureInventoryEntry(filename: name))
+        XCTAssertEqual(installed.sourceConfidence, "owner_confirmed_same_band")
+        XCTAssertEqual(installed.modifiedUnix, historic)
+        XCTAssertEqual(installed.prefixBytes, Int64(raw.count))
+        XCTAssertEqual(installed.prefixSha256, digest(raw).sha256)
+
+        for _ in 0..<2 {
+            let audit = try HistoricalCaptureRecovery.replayIntoAudited(directory: docs.appendingPathComponent("captures"),
+                database: db, rebuildOpticalBeforeReturn: false, sourceResolver: { _ in nil })
+            XCTAssertTrue(audit.completed)
+            XCTAssertEqual(audit.skippedChangedOrReplacedFiles, 0)
+            XCTAssertEqual(try db.revisionEvidenceCounts(source: owner)[26], 1)
+            XCTAssertEqual(try db.attributedSource(forCapture: name), owner)
+        }
+        let completed = try XCTUnwrap(db.captureInventoryEntry(filename: name))
+        XCTAssertTrue(completed.revisionComplete)
+        XCTAssertEqual(completed.sourceConfidence, "owner_confirmed_same_band")
+        let preserved = try A.observeExactLocalCaptureStamp(documents: docs, path: relative, expected: digest(raw)).1
+        try StrapBackup.stage(try StrapBackup.validate(archive), support: target)
+        try StrapBackup.activatePending(support: target, documents: docs, defaults: defaults)
+        XCTAssertEqual(try A.observeExactLocalCaptureStamp(documents: docs, path: relative, expected: digest(raw)).1, preserved)
+        XCTAssertEqual(try db.captureInventoryEntry(filename: name), completed)
+        let repeatAudit = try HistoricalCaptureRecovery.replayIntoAudited(directory: docs.appendingPathComponent("captures"),
+            database: db, rebuildOpticalBeforeReturn: false, sourceResolver: { _ in nil })
+        XCTAssertEqual(repeatAudit.skippedChangedOrReplacedFiles, 0)
+        XCTAssertEqual(try db.revisionEvidenceCounts(source: owner)[26], 1)
+        XCTAssertEqual(try Data(contentsOf: archive.appendingPathComponent(relative)), raw)
+        XCTAssertFalse(fm.fileExists(atPath: pending.path))
+    }
+
+    func testOwnerConfirmedWrongOrMissingHistoricalMtimeHoldsOriginalArchive() throws {
+        let fm = FileManager.default, root = try newRoot()
+        defer { try? fm.removeItem(at: root) }
+        let suite = "OwnerConfirmedHoldMtime-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (positive, raw, historic) = try ownerConfirmedPackage(root: root, label: "positive", defaults: defaults)
+        let wrong = root.appendingPathComponent("wrong-mtime-archive")
+        try fm.copyItem(at: positive, to: wrong)
+        let relative = "captures/owner-confirmed.jsonl"
+        try setSyntheticCaptureMtime(wrong.appendingPathComponent(relative),
+            seconds: Int(beforeUnix) + 30, nanos: 987_654_321)
+        let (_, wrongStamp) = try A.observeExactLocalCaptureStamp(documents: wrong, path: relative, expected: digest(raw))
+        XCTAssertGreaterThan(abs(wrongStamp.modifiedUnix - historic), 0.001)
+        let (missing, missingRaw, missingHistoric) = try ownerConfirmedPackage(
+            root: root, label: "missing", defaults: defaults, missingHistoricalTime: true)
+        XCTAssertEqual(missingHistoric, 0)
+        for (label, archive, bytes) in [("wrong", wrong, raw), ("missing", missing, missingRaw)] {
+            let target = try directory(root, label + "-target-support")
+            let docs = try directory(root, label + "-target-documents")
+            let originalManifest = try Data(contentsOf: archive.appendingPathComponent("manifest.json"))
+            try StrapBackup.stage(try StrapBackup.validate(archive), support: target)
+            let pending = target.appendingPathComponent("restore-pending-v1")
+            XCTAssertFalse(fm.fileExists(atPath: pending.appendingPathComponent(RestoreCaptureActivationAdmission.receiptName).path))
+            let pendingStamp = try A.observeExactLocalCaptureStamp(documents: pending, path: relative, expected: digest(bytes)).1
+            let savedHistory = try fileIdentity(pending.appendingPathComponent("history.sqlite"))
+            for _ in 0..<2 {
+                XCTAssertThrowsError(try StrapBackup.activatePending(support: target, documents: docs, defaults: defaults)) {
+                    XCTAssertTrue($0 is StrapBackup.RestoreHold)
+                    XCTAssertTrue($0.localizedDescription.contains("Restore held"))
+                }
+                XCTAssertEqual(try A.observeExactLocalCaptureStamp(documents: pending, path: relative, expected: digest(bytes)).1, pendingStamp)
+                XCTAssertEqual(try fileIdentity(pending.appendingPathComponent("history.sqlite")), savedHistory)
+                XCTAssertEqual(try Data(contentsOf: pending.appendingPathComponent("manifest.json")), originalManifest)
+                XCTAssertFalse(try fm.contentsOfDirectory(atPath: target.path).contains { $0.hasPrefix("restore-rejected-") })
+            }
+            XCTAssertEqual(try Data(contentsOf: archive.appendingPathComponent(relative)), bytes)
+            XCTAssertFalse(fm.fileExists(atPath: target.appendingPathComponent("strap-history-v18.sqlite").path))
+            XCTAssertFalse(fm.fileExists(atPath: docs.appendingPathComponent(relative).path))
+        }
+        XCTAssertEqual(try Data(contentsOf: positive.appendingPathComponent(relative)), raw)
+    }
 }

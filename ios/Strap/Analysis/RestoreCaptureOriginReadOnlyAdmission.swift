@@ -236,6 +236,387 @@ enum RestoreCaptureOriginReadOnlyAdmission {
         }
     }
 
+    /// Reopen only in the same app-owned private staging tree after the
+    /// stage owner recorded exact independently verified descriptor stamps.
+    /// This is a final observation, not a capability for arbitrary paths.
+    static func requireOwnedStageStamps(root: URL, expectedRoot: Node, stamps: [String: Stamp]) throws {
+        guard stamps.count <= P.maxFiles + 4 else { throw Failure.capacity }
+        let reader = try Reader(root, expected: expectedRoot)
+        var text = 0
+        for path in stamps.keys.sorted() {
+            guard let stamp = stamps[path], path.utf8.count <= P.maxTextBytes - text else { throw Failure.capacity }
+            text += path.utf8.count
+            try reader.checkPath(path, stamp: stamp)
+        }
+        try reader.checkRoot()
+    }
+
+    /// Strictly bounded local staging marker read, never archive metadata.
+    static func readOwnedSmallRecord(root: URL, expectedRoot: Node, path: String, maximum: Int) throws -> Data {
+        guard maximum > 0, maximum <= maximumManifestBytes else { throw Failure.capacity }
+        let reader = try Reader(root, expected: expectedRoot)
+        let (handle, stamp) = try reader.openFile(path)
+        defer { try? handle.close() }
+        guard stamp.bytes > 0, stamp.bytes <= Int64(maximum), let size = Int(exactly: stamp.bytes) else {
+            throw Failure.capacity
+        }
+        var bytes = Data()
+        bytes.reserveCapacity(size)
+        while bytes.count < size {
+            guard let piece = try handle.read(upToCount: min(readPiece, size - bytes.count)),
+                  !piece.isEmpty, piece.count <= size - bytes.count else { throw Failure.changed }
+            bytes.append(piece)
+        }
+        guard fileStamp(handle.fileDescriptor) == stamp else { throw Failure.changed }
+        try reader.checkPath(path, stamp: stamp)
+        try reader.checkRoot()
+        try boundedManifestJSON(bytes, cancelled: { false })
+        return bytes
+    }
+
+    /// An existing private destination is positive only when its held
+    /// descriptor and complete bytes match the original archived identity.
+    static func observeExactLocalCapture(documents: URL, path: String, expected: Identity) throws -> P.StableFile {
+        try observeExactLocalCaptureStamp(documents: documents, path: path, expected: expected).0
+    }
+
+    static func observeExactLocalCaptureStamp(documents: URL, path: String, expected: Identity) throws -> (P.StableFile, Stamp) {
+        guard try P.replayVisibleBasename(path) != nil else { throw Failure.malformed }
+        let root = try observeRoot(documents)
+        let reader = try Reader(documents, expected: root)
+        let (handle, stamp) = try reader.openFile(path)
+        defer { try? handle.close() }
+        var budget = ReadBudget(remaining: maximumReadBytes)
+        _ = try readExact(handle, stamp: stamp, identity: expected, collect: false, budget: &budget, cancelled: { false })
+        try reader.checkPath(path, stamp: stamp)
+        try reader.checkRoot()
+        return (.init(identity: expected.planner, modifiedUnix: stamp.modifiedUnix, closed: true), stamp)
+    }
+
+    /// Same-path active raw publication: a successful observation comes
+    /// only from the original exclusive creator held through the rename and
+    /// the immediate pinned final entry check. It is NOT a deletion receipt.
+    struct ActivePublication {
+        let path: String
+        let identity: Identity
+        let root: Node
+        let parents: [Node]
+        let birth: Stamp
+        let published: Stamp
+    }
+
+    private static func activeFields(_ path: String) throws -> [String] {
+        guard try P.replayVisibleBasename(path) != nil else { throw Failure.malformed }
+        return try parts(path)
+    }
+    private static func absent(_ fd: Int32, _ leaf: String) throws {
+        var status = stat()
+        let code = leaf.withCString { fstatat(fd, $0, &status, AT_SYMLINK_NOFOLLOW) }
+        guard code != 0, errno == ENOENT else { throw Failure.changed }
+    }
+    private static func requireEntry(_ fd: Int32, _ leaf: String, _ expected: Stamp) throws {
+        var status = stat()
+        let code = leaf.withCString { fstatat(fd, $0, &status, AT_SYMLINK_NOFOLLOW) }
+        guard code == 0, Stamp(status) == expected else { throw Failure.changed }
+    }
+
+    private static func activeDestinationRoot(_ url: URL, create: Bool) throws -> (FileHandle, Node) {
+        let parent = url.deletingLastPathComponent(), leaf = url.lastPathComponent
+        guard P.safeComponent(leaf), url.isFileURL else { throw Failure.malformed }
+        let parentFD = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard parentFD >= 0 else { throw Failure.changed }
+        defer { close(parentFD) }
+        guard let parentNode = directoryNode(parentFD) else { throw Failure.changed }
+        var fd = leaf.withCString { openat(parentFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+        if fd < 0, errno == ENOENT, create {
+            // A competing or uncertain creator is a HOLD, not an adopted
+            // directory. No created path is removed on any error.
+            guard leaf.withCString({ mkdirat(parentFD, $0, mode_t(0o700)) }) == 0 else { throw Failure.changed }
+            fd = leaf.withCString { openat(parentFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+        }
+        guard fd >= 0 else { throw Failure.changed }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard let node = directoryNode(fd), node.device == parentNode.device,
+              try observeRoot(parent) == parentNode, try observeRoot(url) == node else { throw Failure.changed }
+        return (handle, node)
+    }
+
+    private static func activeEndParent(root: Int32, fields: [String], create: Bool) throws -> (FileHandle, [Node]) {
+        guard let rootNode = directoryNode(root), fields.count >= 2 else { throw Failure.changed }
+        var current = dup(root)
+        guard current >= 0 else { throw Failure.changed }
+        var nodes = [rootNode]
+        do {
+            for component in fields.dropLast() {
+                var next = component.withCString { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+                if next < 0, errno == ENOENT, create {
+                    guard component.withCString({ mkdirat(current, $0, mode_t(0o700)) }) == 0 else { throw Failure.changed }
+                    next = component.withCString { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+                }
+                guard next >= 0 else { throw Failure.changed }
+                guard let node = directoryNode(next), node.device == rootNode.device else {
+                    close(next)
+                    throw Failure.changed
+                }
+                nodes.append(node)
+                close(current)
+                current = next
+            }
+            return (FileHandle(fileDescriptor: current, closeOnDealloc: true), nodes)
+        } catch {
+            close(current)
+            throw error
+        }
+    }
+
+    /// Preserve the exact already verified source modification time on the
+    /// original exclusive creator, not on a later pathname observation.
+    /// Historical owner-confirmed consent covers a closed file's mtime;
+    /// neither wall-clock time nor a new historical checkpoint is valid.
+    private static func preserveVerifiedModification(_ fd: Int32, birth: Stamp,
+                                                     source: Stamp, byteCount: Int64) throws {
+        var status = stat()
+        guard fstat(fd, &status) == 0, let current = Stamp(status),
+              current.node == birth.node, current.bytes == byteCount,
+              let seconds = time_t(exactly: source.modifiedSeconds),
+              let nanos = Int(exactly: source.modifiedNanos),
+              (0..<1_000_000_000).contains(nanos) else { throw Failure.changed }
+        // Preserve the newly created file's current access time; only
+        // the observed source mtime is transferred, at native precision.
+        #if canImport(Darwin)
+        let access = status.st_atimespec
+        #else
+        let access = status.st_atim
+        #endif
+        let times = [access, timespec(tv_sec: seconds, tv_nsec: nanos)]
+        let result: Int32 = times.withUnsafeBufferPointer { buffer in
+            guard let address = buffer.baseAddress else { return -1 }
+            return futimens(fd, address)
+        }
+        guard result == 0, let updated = fileStamp(fd), updated.node == birth.node,
+              updated.bytes == byteCount, updated.modifiedSeconds == source.modifiedSeconds,
+              updated.modifiedNanos == source.modifiedNanos else {
+            // Unsupported precision or changed creator is a HOLD. Never
+            // round the timestamp into a fabricated ownership receipt.
+            throw Failure.changed
+        }
+    }
+
+    /// A two-phase, streaming exclusive creator. The production caller
+    /// immediately completes and publishes without a callback. Native
+    /// synthetic tests can observe phase boundaries; no phase authorizes
+    /// unlinking a temporary, final, renamed or substituted file. All bytes
+    /// and the pending journal remain on any uncertain failure.
+    final class ActiveRestoreCopy {
+        private typealias Outer = RestoreCaptureOriginReadOnlyAdmission
+        private let sourceReader: Outer.Reader
+        private let input: FileHandle
+        private let sourceStamp: Stamp
+        private let destination: URL
+        private let destinationRoot: FileHandle
+        private let destinationNode: Node
+        private let parent: FileHandle
+        private let parents: [Node]
+        private let fields: [String]
+        private let path: String
+        private let leaf: String
+        private let temporary: String
+        private let output: FileHandle
+        private let birth: Stamp
+        private let expected: Identity
+        private var attemptedWrite = false
+        private var attemptedPublish = false
+        private var completed: Stamp?
+
+        init(source: URL, expectedRoot: Node, path: String, sourceStamp: Stamp, expected: Identity,
+             documents: URL, temporaryLeaf: String) throws {
+            let fields = try Outer.activeFields(path)
+            guard let leaf = fields.last, Outer.P.safeComponent(temporaryLeaf), temporaryLeaf != leaf,
+                  expected.valid, expected.bytes > 0, expected.bytes <= Outer.maximumReadBytes,
+                  sourceStamp.bytes == expected.bytes else { throw Failure.malformed }
+            let reader = try Outer.Reader(source, expected: expectedRoot)
+            let (input, currentSource) = try reader.openFile(path)
+            guard currentSource == sourceStamp else { throw Failure.changed }
+            let (root, rootNode) = try Outer.activeDestinationRoot(documents, create: true)
+            guard rootNode != expectedRoot else { throw Failure.changed }
+            let (parent, parents) = try Outer.activeEndParent(root: root.fileDescriptor, fields: fields, create: true)
+            guard let endNode = parents.last else { throw Failure.changed }
+            try Outer.absent(parent.fileDescriptor, leaf)
+            try Outer.absent(parent.fileDescriptor, temporaryLeaf)
+            let created = temporaryLeaf.withCString {
+                openat(parent.fileDescriptor, $0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600))
+            }
+            guard created >= 0 else { throw Failure.changed }
+            let output = FileHandle(fileDescriptor: created, closeOnDealloc: true)
+            guard let birth = Outer.fileStamp(created), birth.bytes == 0, birth.node.device == rootNode.device,
+                  birth.node != sourceStamp.node, birth.node != endNode, !parents.contains(birth.node) else {
+                throw Failure.changed
+            }
+            try Outer.requireEntry(parent.fileDescriptor, temporaryLeaf, birth)
+            self.sourceReader = reader; self.input = input; self.sourceStamp = sourceStamp
+            self.destination = documents; destinationRoot = root; destinationNode = rootNode
+            self.parent = parent; self.parents = parents; self.fields = fields; self.path = path
+            self.leaf = leaf; temporary = temporaryLeaf; self.output = output; self.birth = birth; self.expected = expected
+        }
+
+        private func recheckParents() throws {
+            guard Outer.directoryNode(destinationRoot.fileDescriptor) == destinationNode,
+                  try Outer.observeRoot(destination) == destinationNode else { throw Failure.changed }
+            let (current, nodes) = try Outer.activeEndParent(root: destinationRoot.fileDescriptor, fields: fields, create: false)
+            defer { try? current.close() }
+            guard nodes == parents, Outer.directoryNode(parent.fileDescriptor) == nodes.last else { throw Failure.changed }
+        }
+        private func checkSource() throws {
+            guard Outer.fileStamp(input.fileDescriptor) == sourceStamp else { throw Failure.changed }
+            try sourceReader.checkPath(path, stamp: sourceStamp)
+            try sourceReader.checkRoot()
+        }
+
+        func complete() throws {
+            guard !attemptedWrite, !attemptedPublish else { throw Failure.changed }
+            attemptedWrite = true
+            try checkSource()
+            try recheckParents()
+            guard Outer.fileStamp(output.fileDescriptor) == birth else { throw Failure.changed }
+            try Outer.requireEntry(parent.fileDescriptor, temporary, birth)
+            try input.seek(toOffset: 0)
+            var count: Int64 = 0
+            var digest = SHA256()
+            while count < expected.bytes {
+                let limit = Int(min(Int64(Outer.readPiece), expected.bytes - count))
+                guard let piece = try input.read(upToCount: limit), !piece.isEmpty,
+                      Int64(piece.count) <= expected.bytes - count else { throw Failure.changed }
+                digest.update(data: piece)
+                try output.write(contentsOf: piece)
+                count += Int64(piece.count)
+            }
+            try checkSource()
+            guard digest.finalize().map({ String(format: "%02x", $0) }).joined() == expected.sha256 else {
+                throw Failure.changed
+            }
+            guard let written = Outer.fileStamp(output.fileDescriptor), written.node == birth.node,
+                  written.bytes == expected.bytes else { throw Failure.changed }
+            try Outer.requireEntry(parent.fileDescriptor, temporary, written)
+            try recheckParents()
+            try Outer.preserveVerifiedModification(output.fileDescriptor, birth: birth,
+                source: sourceStamp, byteCount: expected.bytes)
+            try output.synchronize()
+            guard let saved = Outer.fileStamp(output.fileDescriptor), saved.node == birth.node,
+                  saved.bytes == expected.bytes, saved.modifiedSeconds == sourceStamp.modifiedSeconds,
+                  saved.modifiedNanos == sourceStamp.modifiedNanos else { throw Failure.changed }
+            try output.seek(toOffset: 0)
+            var budget = Outer.ReadBudget(remaining: expected.bytes)
+            _ = try Outer.readExact(output, stamp: saved, identity: expected, collect: false, budget: &budget, cancelled: { false })
+            try Outer.requireEntry(parent.fileDescriptor, temporary, saved)
+            try recheckParents()
+            completed = saved
+        }
+
+        func publish() throws -> ActivePublication {
+            guard let completed, !attemptedPublish else { throw Failure.changed }
+            attemptedPublish = true
+            try checkSource()
+            try recheckParents()
+            guard Outer.fileStamp(output.fileDescriptor) == completed else { throw Failure.changed }
+            try Outer.requireEntry(parent.fileDescriptor, temporary, completed)
+            try Outer.absent(parent.fileDescriptor, leaf)
+            #if canImport(Darwin)
+            let code = temporary.withCString { from in
+                leaf.withCString { to in renameatx_np(parent.fileDescriptor, from, parent.fileDescriptor, to, UInt32(RENAME_EXCL)) }
+            }
+            guard code == 0 else { throw Failure.changed }
+            #else
+            // No nonexclusive fallback.
+            throw Failure.changed
+            #endif
+            // The original writable descriptor remains held. A replacement
+            // with equal bytes at the final name is not the creator.
+            guard let final = Outer.fileStamp(output.fileDescriptor), final.node == birth.node,
+                  final.bytes == expected.bytes, final.modifiedSeconds == completed.modifiedSeconds,
+                  final.modifiedNanos == completed.modifiedNanos,
+                  final.modifiedSeconds == sourceStamp.modifiedSeconds,
+                  final.modifiedNanos == sourceStamp.modifiedNanos else { throw Failure.changed }
+            try output.seek(toOffset: 0)
+            var budget = Outer.ReadBudget(remaining: expected.bytes)
+            _ = try Outer.readExact(output, stamp: final, identity: expected, collect: false, budget: &budget, cancelled: { false })
+            try Outer.requireEntry(parent.fileDescriptor, leaf, final)
+            try Outer.absent(parent.fileDescriptor, temporary)
+            try recheckParents()
+            try checkSource()
+            try Outer.requireEntry(parent.fileDescriptor, leaf, final)
+            return .init(path: path, identity: expected, root: destinationNode, parents: parents, birth: birth, published: final)
+        }
+    }
+
+    /// Re-observe the same published creator before SQLite commit. This
+    /// does not infer a deletion target, even when the digest is identical.
+    static func verifyActivePublication(documents: URL, publication: ActivePublication) throws {
+        let fields = try activeFields(publication.path)
+        guard let name = fields.last, publication.birth.node == publication.published.node else { throw Failure.changed }
+        let (root, node) = try activeDestinationRoot(documents, create: false)
+        guard node == publication.root else { throw Failure.changed }
+        let (parent, parents) = try activeEndParent(root: root.fileDescriptor, fields: fields, create: false)
+        guard parents == publication.parents else { throw Failure.changed }
+        try requireEntry(parent.fileDescriptor, name, publication.published)
+        let reader = try Reader(documents, expected: node)
+        let (handle, stamp) = try reader.openFile(publication.path)
+        defer { try? handle.close() }
+        guard stamp == publication.published else { throw Failure.changed }
+        var budget = ReadBudget(remaining: publication.identity.bytes)
+        _ = try readExact(handle, stamp: stamp, identity: publication.identity, collect: false, budget: &budget, cancelled: { false })
+        try reader.checkPath(publication.path, stamp: stamp)
+        try reader.checkRoot()
+        let (again, finalParents) = try activeEndParent(root: root.fileDescriptor, fields: fields, create: false)
+        defer { try? again.close() }
+        guard finalParents == publication.parents else { throw Failure.changed }
+        try requireEntry(parent.fileDescriptor, name, stamp)
+        try requireEntry(again.fileDescriptor, name, stamp)
+    }
+
+
+    /// Private active-operation journal: exclusive creation and readback
+    /// on its original descriptor. Never truncate or remove an unknown
+    /// journal; interrupted/partial bytes remain for the recovery HOLD.
+    struct ActiveJournalObservation {
+        let root: Node
+        let identity: Identity
+        let stamp: Stamp
+    }
+    static func writeActiveJournal(root: URL, expectedRoot: Node, bytes: Data) throws -> ActiveJournalObservation {
+        guard !bytes.isEmpty, bytes.count <= maximumJournalBytes else { throw Failure.capacity }
+        let reader = try Reader(root, expected: expectedRoot)
+        let leaf = "restore-journal.json"
+        try absent(reader.fd, leaf)
+        let fd = leaf.withCString { openat(reader.fd, $0,
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600)) }
+        guard fd >= 0 else { throw Failure.changed }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard let birth = fileStamp(fd), birth.bytes == 0, birth.node.device == expectedRoot.device,
+              birth.node != expectedRoot else { throw Failure.changed }
+        try requireEntry(reader.fd, leaf, birth)
+        try handle.write(contentsOf: bytes)
+        try handle.synchronize()
+        let identity = Identity(bytes: Int64(bytes.count), sha256: PersistenceDiagnostics.digest(bytes))
+        guard let completed = fileStamp(fd), completed.node == birth.node else { throw Failure.changed }
+        try handle.seek(toOffset: 0)
+        var budget = ReadBudget(remaining: identity.bytes)
+        _ = try readExact(handle, stamp: completed, identity: identity, collect: false, budget: &budget, cancelled: { false })
+        try requireEntry(reader.fd, leaf, completed)
+        try reader.checkRoot()
+        return .init(root: expectedRoot, identity: identity, stamp: completed)
+    }
+
+    static func verifyActiveJournal(root: URL, observation: ActiveJournalObservation) throws {
+        let reader = try Reader(root, expected: observation.root)
+        let (handle, stamp) = try reader.openFile("restore-journal.json")
+        defer { try? handle.close() }
+        guard stamp == observation.stamp else { throw Failure.changed }
+        var budget = ReadBudget(remaining: observation.identity.bytes)
+        _ = try readExact(handle, stamp: stamp, identity: observation.identity, collect: false, budget: &budget, cancelled: { false })
+        try reader.checkPath("restore-journal.json", stamp: stamp)
+        try reader.checkRoot()
+    }
+
     private struct ReadBudget {
         var remaining: Int64
         mutating func reserve(_ bytes: Int64) throws {
@@ -274,29 +655,182 @@ enum RestoreCaptureOriginReadOnlyAdmission {
         return bytes
     }
 
-    // Bound structure before the Foundation decoder allocates the manifest
-    // model. Its full syntax, types and date semantics still come from the
-    // existing PersistenceDiagnostics.Manifest decoder.
-    private static func boundedManifestJSON(_ data: Data, cancelled: () -> Bool) throws {
-        guard !data.isEmpty, data.count <= maximumManifestBytes else { throw Failure.capacity }
-        var quoted = false, escaped = false, depth = 0, syntax = 0
-        for (index, byte) in data.enumerated() {
-            if index % 4096 == 0 { try check(cancelled) }
-            if quoted {
-                if escaped { escaped = false; continue }
-                if byte == 0x5C { escaped = true; continue }
-                if byte == 0x22 { quoted = false; continue }
-                guard byte >= 0x20 else { throw Failure.malformed }
-                continue
-            }
-            if byte == 0x22 { quoted = true; continue }
-            if byte == 0x7B || byte == 0x5B { depth += 1; syntax += 1 }
-            else if byte == 0x7D || byte == 0x5D { depth -= 1; syntax += 1 }
-            else if byte == 0x2C || byte == 0x3A { syntax += 1 }
-            guard depth >= 0, depth <= 64, syntax <= 2_000_000 else { throw Failure.capacity }
+    /// Bounded JSON grammar/duplicate-name validation before a Foundation
+    /// decoder may collapse object keys. Key tokens are decoded as JSON
+    /// strings, so literal and escaped-equivalent names collide at *every*
+    /// object depth. Unsorted predecessor encodings remain valid; this is
+    /// not a requirement for canonical JSON bytes. No whole-input copy.
+    private struct UniqueJSONScanner {
+        private typealias Outer = RestoreCaptureOriginReadOnlyAdmission
+        let bytes: UnsafeRawBufferPointer
+        let cancelled: () -> Bool
+        private var index = 0
+        private var syntax = 0
+        private var keyBytes = 0
+        private let decoder = JSONDecoder()
+
+        init(bytes: UnsafeRawBufferPointer, cancelled: @escaping () -> Bool) {
+            self.bytes = bytes; self.cancelled = cancelled
         }
-        guard !quoted, !escaped, depth == 0 else { throw Failure.malformed }
-        try check(cancelled)
+        private var next: UInt8? { index < bytes.count ? bytes[index] : nil }
+        private mutating func advance() throws {
+            guard index < bytes.count else { throw Failure.malformed }
+            if index % 4096 == 0 { try Outer.check(cancelled) }
+            index += 1
+        }
+        private mutating func whitespace() throws {
+            while let b = next, b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                try advance()
+            }
+        }
+        private mutating func punctuation(_ expected: UInt8) throws {
+            guard next == expected, syntax < 2_000_000 else { throw Failure.malformed }
+            syntax += 1
+            try advance()
+        }
+        private func digit(_ b: UInt8?) -> Bool {
+            guard let b else { return false }
+            return (0x30...0x39).contains(b)
+        }
+        private func hexDigit(_ b: UInt8?) -> Bool {
+            guard let b else { return false }
+            return (0x30...0x39).contains(b) || (0x41...0x46).contains(b) || (0x61...0x66).contains(b)
+        }
+
+        private mutating func quotedToken() throws -> Range<Int> {
+            guard next == 0x22 else { throw Failure.malformed }
+            let start = index
+            try advance()
+            while let b = next {
+                if b == 0x22 {
+                    try advance()
+                    return start..<index
+                }
+                guard b >= 0x20 else { throw Failure.malformed }
+                try advance()
+                if b == 0x5C {
+                    guard let escape = next else { throw Failure.malformed }
+                    try advance()
+                    if escape == 0x75 {
+                        for _ in 0..<4 {
+                            guard hexDigit(next) else { throw Failure.malformed }
+                            try advance()
+                        }
+                    } else {
+                        let escapes: [UInt8] = [0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74]
+                        guard escapes.contains(escape) else {
+                            throw Failure.malformed
+                        }
+                    }
+                }
+            }
+            throw Failure.malformed
+        }
+        private mutating func key() throws -> String {
+            let token = try quotedToken()
+            // Actual manifest/journal/receipt field names and path keys
+            // are small. Charge every decoded key, even after an object is
+            // finished, and never allocate an enormous escaped key.
+            guard token.count <= 16_384,
+                  let value = try? decoder.decode(String.self, from: Data(bytes[token])),
+                  value.utf8.count <= Outer.P.maxTextBytes - keyBytes else { throw Failure.capacity }
+            keyBytes += value.utf8.count
+            return value
+        }
+        private mutating func literal(_ token: [UInt8]) throws {
+            for b in token {
+                guard next == b else { throw Failure.malformed }
+                try advance()
+            }
+        }
+        private mutating func number() throws {
+            if next == 0x2D { try advance() }
+            guard digit(next) else { throw Failure.malformed }
+            if next == 0x30 { try advance() }
+            else { while digit(next) { try advance() } }
+            if next == 0x2E {
+                try advance()
+                guard digit(next) else { throw Failure.malformed }
+                while digit(next) { try advance() }
+            }
+            if next == 0x65 || next == 0x45 {
+                try advance()
+                if next == 0x2B || next == 0x2D { try advance() }
+                guard digit(next) else { throw Failure.malformed }
+                while digit(next) { try advance() }
+            }
+        }
+        private mutating func value(depth: Int) throws {
+            try whitespace()
+            guard depth <= 64, let b = next else { throw Failure.capacity }
+            switch b {
+            case 0x7B:
+                try object(depth: depth + 1)
+            case 0x5B:
+                try array(depth: depth + 1)
+            case 0x22:
+                _ = try quotedToken()
+            case 0x74: try literal([0x74, 0x72, 0x75, 0x65])
+            case 0x66: try literal([0x66, 0x61, 0x6C, 0x73, 0x65])
+            case 0x6E: try literal([0x6E, 0x75, 0x6C, 0x6C])
+            default:
+                try number()
+            }
+        }
+        private mutating func object(depth: Int) throws {
+            guard depth <= 64 else { throw Failure.capacity }
+            try punctuation(0x7B)
+            try whitespace()
+            if next == 0x7D { try punctuation(0x7D); return }
+            var names = Set<String>()
+            while true {
+                try whitespace()
+                let name = try key()
+                // Swift String equality also conservatively rejects
+                // canonically equivalent Unicode aliases.
+                guard names.insert(name).inserted else { throw Failure.malformed }
+                try whitespace()
+                try punctuation(0x3A)
+                try value(depth: depth)
+                try whitespace()
+                if next == 0x7D { try punctuation(0x7D); return }
+                try punctuation(0x2C)
+            }
+        }
+        private mutating func array(depth: Int) throws {
+            guard depth <= 64 else { throw Failure.capacity }
+            try punctuation(0x5B)
+            try whitespace()
+            if next == 0x5D { try punctuation(0x5D); return }
+            while true {
+                try value(depth: depth)
+                try whitespace()
+                if next == 0x5D { try punctuation(0x5D); return }
+                try punctuation(0x2C)
+            }
+        }
+        mutating func validate() throws {
+            try Outer.check(cancelled)
+            // Foundation accepts a UTF-8 BOM on older JSON exports. It
+            // cannot contain a key; preserve that legitimate encoding.
+            if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF { index = 3 }
+            try value(depth: 0)
+            try whitespace()
+            guard index == bytes.count else { throw Failure.malformed }
+            try Outer.check(cancelled)
+        }
+    }
+
+    static func requireUniqueJSONKeys(_ data: Data, cancelled: @escaping () -> Bool = { false }) throws {
+        guard !data.isEmpty, data.count <= maximumManifestBytes else { throw Failure.capacity }
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var scanner = UniqueJSONScanner(bytes: bytes, cancelled: cancelled)
+            try scanner.validate()
+        }
+    }
+
+    private static func boundedManifestJSON(_ data: Data, cancelled: @escaping () -> Bool) throws {
+        try requireUniqueJSONKeys(data, cancelled: cancelled)
     }
 
     private static func manifestRecords(_ manifest: PersistenceDiagnostics.Manifest,
@@ -391,6 +925,8 @@ enum RestoreCaptureOriginReadOnlyAdmission {
         let markerBytes = try proof("restore-stage.json", identity: expected.stageMarker, collect: true)
         let preflightBytes = try proof("restore-preflight.json", identity: expected.preflightMarker, collect: true)
         try boundedManifestJSON(manifestBytes, cancelled: cancelled)
+        try requireUniqueJSONKeys(markerBytes, cancelled: cancelled)
+        try requireUniqueJSONKeys(preflightBytes, cancelled: cancelled)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let manifest = try decoder.decode(PersistenceDiagnostics.Manifest.self, from: manifestBytes)

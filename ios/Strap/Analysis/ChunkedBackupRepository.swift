@@ -1314,16 +1314,36 @@ struct ChunkedBackupRepository {
         let sourceVerifiedAt:Date
         let archiveBytes:UInt64
         let sha256:String
+        // Exact final descriptor observation for the separate local dated
+        // preparation receipt. Never current freshness or deletion authority.
+        let pendingReceipt:DatedArchiveHandoff.Receipt
     }
 
-    private struct DatedArchiveOrigin:Codable {
-        let version:Int
-        let operationID:UUID
-        let sourceReceipt:DailyLocalBackup.VerifiedReceipt
-        let portableSnapshotID:String
-        let innerManifestSHA256:String
-        let archiveBytes:UInt64
-        let archiveSHA256:String
+    private typealias DatedArchiveOrigin=DatedArchiveHandoff.Origin
+
+    // The modeled metadata branch can prove archive logic, but must never
+    // make a native handoff receipt, even as a temporary engine value.
+    private enum DatedArchiveVerifiedObservation {
+        case native(DatedExportIdentityContract.ArchiveObservation,DatedArchiveHandoff.Receipt)
+        #if DEBUG && targetEnvironment(simulator)
+        case synthetic(DatedExportIdentityContract.ArchiveObservation)
+        #endif
+
+        var archive:DatedExportIdentityContract.ArchiveObservation {
+            switch self {
+            case let .native(archive,_):return archive
+            #if DEBUG && targetEnvironment(simulator)
+            case let .synthetic(archive):return archive
+            #endif
+            }
+        }
+    }
+
+    private enum DatedArchiveEngineResult {
+        case native(PreparedDatedArchive)
+        #if DEBUG && targetEnvironment(simulator)
+        case synthetic(SyntheticDatedArchiveResult)
+        #endif
     }
 
     private struct DatedArchivePlan {
@@ -1457,8 +1477,14 @@ struct ChunkedBackupRepository {
     func prepareDatedPriorArchive(_ receipt:DailyLocalBackup.VerifiedReceipt,support:URL,
         cancellation:ReceiptProofCancellation,progress:Progress?,
         currentReceipt:()->DailyLocalBackup.VerifiedReceipt?)throws->PreparedDatedArchive {
-        try prepareDatedPriorArchiveEngine(receipt,support:support,cancellation:cancellation,
+        let result=try prepareDatedPriorArchiveEngine(receipt,support:support,cancellation:cancellation,
             progress:progress,protection:.native,currentReceipt:currentReceipt)
+        switch result {
+        case let .native(prepared):return prepared
+        #if DEBUG && targetEnvironment(simulator)
+        case .synthetic:throw DatedCopyFailure.scopeUnavailable
+        #endif
+        }
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -1468,14 +1494,14 @@ struct ChunkedBackupRepository {
         try scope.begin(repository:root);defer {scope.end()}
         let result=try prepareDatedPriorArchiveEngine(receipt,support:scope.supportURL,cancellation:cancellation,
             progress:progress,protection:.synthetic(scope),currentReceipt:currentReceipt)
-        return .init(archiveURL:result.archiveURL,capturedAt:result.capturedAt,sourceVerifiedAt:result.sourceVerifiedAt,
-            archiveBytes:result.archiveBytes,sha256:result.sha256)
+        guard case let .synthetic(prepared)=result else {throw DatedCopyFailure.scopeUnavailable}
+        return prepared
     }
     #endif
 
     private func prepareDatedPriorArchiveEngine(_ receipt:DailyLocalBackup.VerifiedReceipt,support:URL,
         cancellation:ReceiptProofCancellation,progress:Progress?,protection:DatedProtectionAuthority,
-        currentReceipt:()->DailyLocalBackup.VerifiedReceipt?)throws->PreparedDatedArchive {
+        currentReceipt:()->DailyLocalBackup.VerifiedReceipt?)throws->DatedArchiveEngineResult {
         guard receipt.valid,reserveBytes>=0,currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
         if cancellation.isCancelled {throw CancellationError()}
         try requireDatedArchiveMemory()
@@ -1497,7 +1523,7 @@ struct ChunkedBackupRepository {
             return free-excessReserve
         }
         let zipCancellation=DatedPortableZIP32.Cancellation(cancellation,progress:progress)
-        return try withExistingReceiptReadLock {
+        return try withExistingReceiptReadLock { () throws -> DatedArchiveEngineResult in
             // B1 owns the source copy and all-file/private structural proof.
             // Its shared nested read lock is released only back into this
             // still-held outer shared lock. No live capture gate is bypassed.
@@ -1560,12 +1586,23 @@ struct ChunkedBackupRepository {
             // original output FD after publication, never reopen a path.
             _=try readReceiptBoundManifest(receipt.identity,cancelled:{cancellation.isCancelled})
             let observed=try output.verifyPublishedDatedArchive(creator,proof:proof,stamp:renamed.stamp,
-                originBytes:originBytes,token:cancellation)
-            guard boundary.finishAfterCallbacks(observed,currentReceipt:receipt,cancelled:cancellation.isCancelled) != nil
+                origin:origin,originBytes:originBytes,token:cancellation)
+            guard boundary.finishAfterCallbacks(observed.archive,currentReceipt:receipt,cancelled:cancellation.isCancelled) != nil
             else {throw DatedCopyFailure.scopeUnavailable}
-            return .init(operationID:operationID,archiveURL:destination.appendingPathComponent("archive.zip"),
-                capturedAt:receipt.capturedAt,sourceVerifiedAt:receipt.verifiedAt,
-                archiveBytes:proof.archiveBytes,sha256:proof.sha256)
+            let archiveURL=destination.appendingPathComponent("archive.zip")
+            switch observed {
+            case let .native(_,pendingReceipt):
+                guard case .native=protection else {throw DatedCopyFailure.scopeUnavailable}
+                return .native(PreparedDatedArchive(operationID:operationID,archiveURL:archiveURL,
+                    capturedAt:receipt.capturedAt,sourceVerifiedAt:receipt.verifiedAt,
+                    archiveBytes:proof.archiveBytes,sha256:proof.sha256,pendingReceipt:pendingReceipt))
+            #if DEBUG && targetEnvironment(simulator)
+            case .synthetic:
+                guard case .synthetic=protection else {throw DatedCopyFailure.scopeUnavailable}
+                return .synthetic(SyntheticDatedArchiveResult(archiveURL:archiveURL,capturedAt:receipt.capturedAt,
+                    sourceVerifiedAt:receipt.verifiedAt,archiveBytes:proof.archiveBytes,sha256:proof.sha256))
+            #endif
+            }
         }
     }
 
@@ -2679,15 +2716,15 @@ struct ChunkedBackupRepository {
         /// relative entries, origin bytes and native protection are checked
         /// around the independent final whole archive digest. No callbacks.
         func verifyPublishedDatedArchive(_ creator:FileHandle,proof:DatedPortableZIP32.Proof,
-            stamp:DatedPortableZIP32.Stamp,originBytes:Data,token:ReceiptProofCancellation)
-            throws->DatedExportIdentityContract.ArchiveObservation {
+            stamp:DatedPortableZIP32.Stamp,origin:DatedArchiveOrigin,originBytes:Data,token:ReceiptProofCancellation)
+            throws->DatedArchiveVerifiedObservation {
             guard let known=datedOwnedStamps["archive.zip"],Self.matchesCodec(known,stamp),
-                  let origin=datedOwnedStamps["dated-origin.json"]
+                  let knownOrigin=datedOwnedStamps["dated-origin.json"]
             else {throw DatedCopyFailure.scopeUnavailable}
             let root=try requirePublishedDatedRoot()
             let (originFile,originStamp)=try openReadFile("dated-origin.json")
             defer {try? originFile.close()}
-            guard originStamp==origin else {throw DatedCopyFailure.scopeUnavailable}
+            guard originStamp==knownOrigin else {throw DatedCopyFailure.scopeUnavailable}
             func bindings()throws {
                 if token.isCancelled {throw CancellationError()}
                 let current=try requirePublishedDatedRoot()
@@ -2695,7 +2732,7 @@ struct ChunkedBackupRepository {
                       try Self.children(root.fd,maximum:2,cancelled:{token.isCancelled}) ==
                         [Data("archive.zip".utf8),Data("dated-origin.json".utf8)]
                 else {throw DatedCopyFailure.scopeUnavailable}
-                for (name,handle,expected) in [("archive.zip",creator,known),("dated-origin.json",originFile,origin)] {
+                for (name,handle,expected) in [("archive.zip",creator,known),("dated-origin.json",originFile,knownOrigin)] {
                     var held=stat(),path=stat()
                     guard fstat(handle.fileDescriptor,&held)==0,FileStamp(held)==expected,
                           let entry=Self.entryStat(root.fd,name),FileStamp(entry)==expected,
@@ -2706,7 +2743,7 @@ struct ChunkedBackupRepository {
             try bindings()
             try readDatedProtection(root.url,directory:true,node:root.node)
             try readDatedProtection(root.url.appendingPathComponent("archive.zip"),directory:false,node:known.node)
-            try readDatedProtection(root.url.appendingPathComponent("dated-origin.json"),directory:false,node:origin.node)
+            try readDatedProtection(root.url.appendingPathComponent("dated-origin.json"),directory:false,node:knownOrigin.node)
             try bindings()
             var marker=Data()
             while marker.count<originBytes.count {
@@ -2720,7 +2757,31 @@ struct ChunkedBackupRepository {
                 entryName:"archive.zip",expectedStamp:stamp,token:token)
             try bindings()
             if token.isCancelled {throw CancellationError()}
-            return try archiveObservation("archive.zip",stamp:known,sha:proof.sha256)
+            switch datedProtection {
+            case .native:
+                // Freeze the final actual original descriptor/marker stamps and
+                // the exact support/directory identities for read-only relaunch.
+                // The local actor may persist this expected observation, but
+                // never re-enroll unknown files from a later pathname or grant
+                // current backup freshness / deletion.
+                func handoff(_ stamp:FileStamp)->DatedArchiveHandoff.Stamp {
+                    .init(node:.init(device:stamp.node.device,inode:stamp.node.inode),bytes:stamp.bytes,
+                        modifiedSeconds:stamp.modifiedSeconds,modifiedNanos:stamp.modifiedNanos,
+                        changedSeconds:stamp.changeSeconds,changedNanos:stamp.changeNanos)
+                }
+                let receipt=DatedArchiveHandoff.Receipt(version:1,origin:origin,
+                    support:.init(device:parentNode.device,inode:parentNode.inode),
+                    directory:.init(device:root.node.device,inode:root.node.inode),
+                    archive:handoff(known),marker:handoff(knownOrigin),
+                    markerSHA256:ChunkedBackupRepository.hex(SHA256.hash(data:originBytes)))
+                guard receipt.valid else {throw DatedCopyFailure.scopeUnavailable}
+                return .native(try archiveObservation("archive.zip",stamp:known,sha:proof.sha256),receipt)
+            #if DEBUG && targetEnvironment(simulator)
+            case .synthetic:
+                // Modeled metadata never reaches native receipt construction.
+                return .synthetic(try archiveObservation("archive.zip",stamp:known,sha:proof.sha256))
+            #endif
+            }
         }
 
         private func expectedChildren(cancelled: () -> Bool) throws -> [String: Set<Data>] {

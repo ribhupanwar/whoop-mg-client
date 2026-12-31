@@ -130,6 +130,37 @@ enum CaptureSourceRegistry {
         return RecoveryObservation(epoch:epoch,mapDigest:Data(digest.finalize()),exactSource:exact)
     }
 
+    /// Restore-only typed snapshot, while startup admission excludes capture
+    /// writers. Both keys genuinely absent is a fresh local registry. Any
+    /// partial, malformed, case/Unicode-aliased or unordered map is a HOLD.
+    /// Never expose these source labels in the restore UI or diagnostics.
+    static func checkedRestoreMapping(defaults: UserDefaults) throws -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let raw = defaults.object(forKey: defaultsKey)
+        let rawOrder = defaults.object(forKey: orderKey)
+        if raw == nil, rawOrder == nil { return [:] }
+        guard let map = raw as? [String: Any], let order = rawOrder as? [String],
+              map.count <= maxEntries, order.count == map.count else {
+            throw BackupRecoveryReadHold.registryUnavailable
+        }
+        var typed = [String: String](), folded = Set<String>(), keys = Set<Data>()
+        for (name, rawSource) in map {
+            guard HistoryDatabase.isValidCaptureFilename(name), name.utf8.allSatisfy({ (33...126).contains($0) }),
+                  let source = rawSource as? String, HistoryDatabase.isValidCaptureSource(source),
+                  folded.insert(name.precomposedStringWithCanonicalMapping.lowercased()).inserted,
+                  keys.insert(Data(name.utf8)).inserted else { throw BackupRecoveryReadHold.registryUnavailable }
+            typed[name] = source
+        }
+        var ordered = Set<Data>()
+        for name in order {
+            let bytes = Data(name.utf8)
+            guard keys.contains(bytes), ordered.insert(bytes).inserted else { throw BackupRecoveryReadHold.registryUnavailable }
+        }
+        guard ordered == keys else { throw BackupRecoveryReadHold.registryUnavailable }
+        return typed
+    }
+
     static func snapshot(defaults: UserDefaults = .standard) -> [String: String] {
         lock.lock()
         defer { lock.unlock() }

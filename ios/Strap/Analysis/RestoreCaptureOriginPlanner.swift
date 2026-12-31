@@ -53,7 +53,7 @@ enum RestoreCaptureOriginPlanner {
 
     // Deliberately retain missing predecessor columns separately from SQL NULL
     // or a real zero. This is descriptive metadata, never a new source claim.
-    struct PriorRow: Equatable, Sendable {
+    struct PriorRow: Codable, Equatable, Sendable {
         var filename: String
         var source: String?
         var confidence: String

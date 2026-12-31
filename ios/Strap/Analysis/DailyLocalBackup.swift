@@ -406,15 +406,70 @@ actor DailyLocalBackup {
         else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
         if cancellation.isCancelled {throw CancellationError()}
         if progress?.isCancelled==true {cancellation.cancel();throw CancellationError()}
+        guard DatedArchiveHandoff.pendingStatus(support:support,defaults:defaults)==.none
+        else {throw DatedArchiveHandoff.Failure.held}
         let repository=try Self.priorEvidenceRepository(support:support,receipt:expectedReceipt,keyStore:keyStore)
         let result=try repository.prepareDatedPriorArchive(expectedReceipt,support:support,cancellation:cancellation,
             progress:progress,currentReceipt:{Self.recordedReceipt(defaults)})
         // Terminal actual actor receipt/token only; never query overridable
         // Progress after the protected local archive's final FD proof.
         if cancellation.isCancelled {throw CancellationError()}
-        guard Self.recordedReceipt(defaults)==expectedReceipt
+        guard Self.recordedReceipt(defaults)==expectedReceipt,
+              result.pendingReceipt.origin.sourceReceipt==expectedReceipt
         else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
+        // Confirm the actual original published identity still qualifies
+        // after the creator scope closes, before persisting any durable
+        // expected identity. This is read-only, never adoption by path.
+        let local=try DatedArchiveHandoff.reverify(support:support,expected:result.pendingReceipt,token:cancellation)
+        if cancellation.isCancelled {throw CancellationError()}
+        guard local==result.archiveURL,Self.recordedReceipt(defaults)==expectedReceipt
+        else {throw DatedArchiveHandoff.Failure.changed}
+        // Separate private *dated artifact identity* only. If interrupted
+        // before persistence, unknown pending remains held. This does not
+        // change the automatic receipt, verification date or restore state.
+        try DatedArchiveHandoff.record(result.pendingReceipt,defaults:defaults)
+        if cancellation.isCancelled {throw CancellationError()}
         return result
+    }
+
+    /// User specifically selected this already-prepared older artifact and
+    /// confirmed unencrypted Files copy. Reverify exact saved identity on
+    /// actual held descriptors. The automatic receipt may have advanced:
+    /// the saved local dated artifact never gains later/current coverage.
+    func prepareDatedFilesHandoff(expectedOperationID:UUID,confirmedOlderPlaintextExport:Bool,
+        supportDirectory:URL?=nil,isolatedDefaultsSuite:String?=nil,
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation)
+        throws->DatedArchiveHandoff.FilesRequest {
+        guard confirmedOlderPlaintextExport,!running,
+              let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              let receipt=DatedArchiveHandoff.recorded(defaults),receipt.operationID==expectedOperationID,
+              let support=supportDirectory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first
+        else {throw DatedArchiveHandoff.Failure.held}
+        let archive=try DatedArchiveHandoff.reverify(support:support,expected:receipt,token:cancellation)
+        if cancellation.isCancelled {throw CancellationError()}
+        guard DatedArchiveHandoff.recorded(defaults)==receipt else {throw DatedArchiveHandoff.Failure.changed}
+        let transport=ExternalBackupTransport.Request(id:UUID(),localZIP:archive,archive:receipt.identity,
+            snapshotCreatedAt:receipt.date)
+        return .init(transport:transport,artifact:receipt)
+    }
+
+    /// Local source recheck after the system picker only. A callback is
+    /// not destination verification or cloud upload, and does not update
+    /// either automatic or legacy Files handoff receipts. No cleanup.
+    func finishDatedFilesHandoff(_ request:DatedArchiveHandoff.FilesRequest,outcome:ExternalBackupTransport.Outcome,
+        supportDirectory:URL?=nil,isolatedDefaultsSuite:String?=nil,
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation)throws->Bool {
+        guard outcome == .handedOff else {return false}
+        guard !running,let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              let receipt=DatedArchiveHandoff.recorded(defaults),receipt==request.artifact,
+              request.transport.archive==receipt.identity,request.transport.snapshotCreatedAt==receipt.date,
+              let support=supportDirectory ?? FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first
+        else {throw DatedArchiveHandoff.Failure.changed}
+        let archive=try DatedArchiveHandoff.reverify(support:support,expected:receipt,token:cancellation)
+        if cancellation.isCancelled {throw CancellationError()}
+        guard archive==request.transport.localZIP,DatedArchiveHandoff.recorded(defaults)==receipt
+        else {throw DatedArchiveHandoff.Failure.changed}
+        return true
     }
 
     /// Explicit local-only prior recovery evidence API.

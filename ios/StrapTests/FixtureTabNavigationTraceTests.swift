@@ -125,4 +125,142 @@ final class FixtureTabNavigationTraceTests: XCTestCase {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+final class FixtureActivitySheetTraceTests: XCTestCase {
+    private let arguments = ["--visual-capture", "--design-preview", "--preview-activity",
+                             "--trace-activity-sheet"]
+    private let screen = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+
+    private func withDirectory(_ test: (URL) throws -> Void) rethrows {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("STRAP-ActivityTrace-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try test(directory)
+    }
+
+    private func snapshot(_ selection: FixtureActivitySheetTrace.Selection,
+                          picker: Bool = false, active: Bool = true) -> FixtureActivitySheetTrace.Snapshot {
+        .init(screenID: screen, selection: selection, pickerOpen: picker,
+              sceneActive: active, showsPrestart: true)
+    }
+
+    func testActivityTraceRequiresExplicitIsolatedSimulatorHistoryFixture() throws {
+        let trace = FixtureActivitySheetTrace.self
+        XCTAssertEqual(trace.scenario(arguments: arguments), .prestart)
+        XCTAssertEqual(trace.scenario(arguments: arguments + ["--activity-history-fixture"]), .populated)
+        XCTAssertEqual(trace.scenario(arguments: arguments + ["--activity-live-fixture"]), .live)
+        let noVisualCapture: [String] = arguments.filter { $0 != "--visual-capture" }
+        let noDesignPreview: [String] = arguments.filter { $0 != "--design-preview" }
+        let noPreviewActivity: [String] = arguments.filter { $0 != "--preview-activity" }
+        let noTraceFlag: [String] = arguments.filter { $0 != "--trace-activity-sheet" }
+        let duplicateTraceFlag: [String] = arguments + ["--trace-activity-sheet"]
+        let conflictingPreview: [String] = arguments + ["--no-design-preview"]
+        let liveWithoutTrace: [String] = noTraceFlag + ["--activity-live-fixture"]
+        let liveWithoutCapture: [String] = noVisualCapture + ["--activity-live-fixture"]
+        let liveWithoutPreview: [String] = noDesignPreview + ["--activity-live-fixture"]
+        let liveWithoutActivity: [String] = noPreviewActivity + ["--activity-live-fixture"]
+        let liveWithConflictingPreview: [String] = conflictingPreview + ["--activity-live-fixture"]
+        let liveWithDuplicateTrace: [String] = duplicateTraceFlag + ["--activity-live-fixture"]
+        let countdownFixture: [String] = arguments + ["--activity-countdown-fixture"]
+        let duplicateLive: [String] = arguments + ["--activity-live-fixture", "--activity-live-fixture"]
+        let conflictingLiveHistory: [String] = arguments + ["--activity-live-fixture", "--activity-history-fixture"]
+        let conflictingLiveCountdown: [String] = arguments + ["--activity-live-fixture", "--activity-countdown-fixture"]
+        let rejected: [[String]] = [
+            noVisualCapture, noDesignPreview, noPreviewActivity, noTraceFlag,
+            duplicateTraceFlag, conflictingPreview, liveWithoutTrace, countdownFixture,
+            liveWithoutCapture, liveWithoutPreview, liveWithoutActivity,
+            liveWithConflictingPreview, liveWithDuplicateTrace,
+            duplicateLive, conflictingLiveHistory, conflictingLiveCountdown
+        ]
+        withDirectory { directory in
+            for invalid in rejected {
+                XCTAssertNil(trace.scenario(arguments: invalid))
+                XCTAssertNil(trace.init(arguments: invalid, directory: directory))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        }
+    }
+
+    func testActualActivityTraceDistinguishesHandlerAssignmentAndPresentation() throws {
+        try withDirectory { directory in
+            let trace = try XCTUnwrap(FixtureActivitySheetTrace(arguments: arguments, directory: directory))
+            XCTAssertTrue(trace.fileURL.lastPathComponent.hasPrefix("activity-sheet-prestart-"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: trace.fileURL.path))
+            let events: [FixtureActivitySheetTrace.EventKind] = [
+                .screenAppeared, .historyTapBefore, .historyTapAfter, .selectionChanged,
+                .historyAppeared, .selectionChanged, .historyDisappeared, .screenDisappeared
+            ]
+            let snapshots = [snapshot(.none), snapshot(.none), snapshot(.history), snapshot(.history),
+                             snapshot(.history), snapshot(.none), snapshot(.none), snapshot(.none, active: false)]
+            for (event, state) in zip(events, snapshots) { trace.record(event, snapshot: state) }
+            trace.drainForTesting()
+            let data = try Data(contentsOf: trace.fileURL)
+            let rows = try data.split(separator: 10).map {
+                try JSONDecoder().decode(FixtureActivitySheetTrace.Record.self, from: Data($0))
+            }
+            XCTAssertEqual(rows.map(\.ordinal), Array(0..<events.count))
+            XCTAssertEqual(rows.map(\.event), events)
+            XCTAssertEqual(rows.map(\.snapshot), snapshots)
+            XCTAssertTrue(rows.allSatisfy { $0.uptime.isFinite && $0.uptime >= 0 })
+        }
+    }
+
+    func testLiveStrainTargetTraceDistinguishesDoneHandlerAssignmentAndPresentation() throws {
+        try withDirectory { directory in
+            let liveArguments: [String] = arguments + ["--activity-live-fixture"]
+            let trace = try XCTUnwrap(FixtureActivitySheetTrace(arguments: liveArguments, directory: directory))
+            XCTAssertTrue(trace.fileURL.lastPathComponent.hasPrefix("activity-sheet-live-"))
+            let events: [FixtureActivitySheetTrace.EventKind] = [
+                .screenAppeared, .selectionChanged, .strainTargetAppeared,
+                .strainTargetDoneBefore, .strainTargetDoneAfter, .selectionChanged, .strainTargetDisappeared
+            ]
+            let initial: FixtureActivitySheetTrace.Snapshot = snapshot(.none)
+            let presented: FixtureActivitySheetTrace.Snapshot = snapshot(.strainTarget)
+            let snapshots: [FixtureActivitySheetTrace.Snapshot] = [
+                initial, presented, presented, presented, initial, initial, initial
+            ]
+            for (event, state) in zip(events, snapshots) { trace.record(event, snapshot: state) }
+            trace.drainForTesting()
+            let data = try Data(contentsOf: trace.fileURL)
+            let rows = try data.split(separator: 10).map {
+                try JSONDecoder().decode(FixtureActivitySheetTrace.Record.self, from: Data($0))
+            }
+            XCTAssertEqual(rows.map(\.ordinal), Array(0..<events.count))
+            XCTAssertEqual(rows.map(\.event), events)
+            XCTAssertEqual(rows.map(\.snapshot), snapshots)
+            XCTAssertTrue(rows.allSatisfy { $0.uptime.isFinite && $0.uptime >= 0 })
+        }
+    }
+
+    func testActivityTraceUsesSeparateBoundedEvidenceWithoutReplacingTabTrace() throws {
+        try withDirectory { directory in
+            let tab = try XCTUnwrap(FixtureTabNavigationTrace(arguments: ["--visual-capture", "--design-preview",
+                "--trace-tab-navigation-fresh"], directory: directory))
+            tab.record(.rootAppeared, snapshot: .init(rootID: screen, tab: .home,
+                homeDepth: 0, homeTop: .other, healthDepth: 0, moreDepth: 0, barTop: nil, viewportWidth: nil))
+            tab.drainForTesting()
+            let tabBytes = try Data(contentsOf: tab.fileURL)
+            let activity = try XCTUnwrap(FixtureActivitySheetTrace(arguments: arguments + ["--activity-history-fixture"],
+                                                                   directory: directory))
+            XCTAssertTrue(activity.fileURL.lastPathComponent.hasPrefix("activity-sheet-populated-"))
+            XCTAssertNotEqual(activity.fileURL, tab.fileURL)
+            for _ in 0..<2_000 { activity.record(.selectionChanged, snapshot: snapshot(.history, picker: true)) }
+            activity.drainForTesting()
+            let before = try Data(contentsOf: activity.fileURL)
+            let rows = try before.split(separator: 10).map {
+                try JSONDecoder().decode(FixtureActivitySheetTrace.Record.self, from: Data($0))
+            }
+            XCTAssertGreaterThan(rows.count, 0)
+            XCTAssertLessThanOrEqual(rows.count, FixtureActivitySheetTrace.maximumEvents)
+            XCTAssertLessThanOrEqual(before.count, FixtureActivitySheetTrace.maximumBytes)
+            XCTAssertEqual(rows.map(\.ordinal), Array(0..<rows.count))
+            activity.record(.historyAppeared, snapshot: snapshot(.history))
+            activity.drainForTesting()
+            XCTAssertEqual(try Data(contentsOf: activity.fileURL), before)
+            XCTAssertEqual(try Data(contentsOf: tab.fileURL), tabBytes)
+        }
+    }
+}
+#endif
 #endif

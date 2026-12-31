@@ -299,6 +299,40 @@ private struct BackupRestoreSettingsView: View {
     @State private var confirmingFilesConsent = false
     @State private var recoveryPreviewTask: Task<Void,Never>?
     @State private var recoveryPreview: BackupRecoveryPreview.Report?
+    @State private var datedStatus:DatedArchiveHandoff.PendingStatus = .none
+    @State private var datedMessage:String?
+    @State private var datedChecksum:String?
+    @State private var datedTask:Task<Void,Never>?
+    @State private var datedToken:ChunkedBackupRepository.ReceiptProofCancellation?
+    @State private var datedFilesRequest:DatedArchiveHandoff.FilesRequest?
+    private enum DatedConsent {
+        case prepare(DailyLocalBackup.VerifiedReceipt)
+        case files(UUID,Date)
+
+        var confirmLabel:String {
+            switch self {
+            case .prepare:return "Prepare older ZIP"
+            case .files:return "Verify & open Files"
+            }
+        }
+        var explanation:String {
+            switch self {
+            case .prepare(let receipt):
+                return "Create a local ZIP only from the recorded snapshot dated "+receipt.capturedAt.formatted()
+                    + ". It excludes data saved later and is not a current backup. The ZIP is unencrypted private health data. Preparing it needs free storage; STRAP will not delete or upload anything."
+            case .files(_,let date):
+                return "Reverify and copy the older dated ZIP from "+date.formatted()
+                    + ". It does not include later changes. Choose a new trusted Files destination and do not replace an earlier backup. The unencrypted health-data ZIP may be uploaded by that provider. No automatic upload or destination verification occurs."
+            }
+        }
+    }
+    @State private var pendingDatedConsent:DatedConsent?
+    @State private var confirmingDatedConsent=false
+    private var backupRoutePresentation:DatedArchiveHandoff.RoutePresentation {
+        .init(busy:busy,recoveryActive:recoveryPreviewTask != nil,
+            datedTaskActive:datedTask != nil,datedTokenActive:datedToken != nil,
+            datedFilesActive:datedFilesRequest != nil,datedConsentActive:confirmingDatedConsent)
+    }
 
     var body: some View {
         Form {
@@ -343,7 +377,7 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
             }
             Section("Backup now") {
-                Button(busy && recoveryPreviewTask == nil ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
+                Button(backupRoutePresentation.showsCurrentCreating ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
                     requestBackup()
                 }
                 .disabled(busy)
@@ -383,9 +417,10 @@ private struct BackupRestoreSettingsView: View {
                 Text("Confirm that the ZIP is saved in your chosen provider before explicitly discarding temporary preparation. STRAP never removes it after the Files handoff. An interrupted ZIP may need to be rebuilt from the same saved snapshot.")
                     .font(.footnote)
             }
+            datedSection
             Section("Restore") {
                 NavigationLink("View and restore backups") { DataManagementView() }
-                    .disabled(recoveryPreviewTask != nil)
+                    .disabled(backupRoutePresentation.restoreDisabled)
                 Text("Restores use STRAP's existing validated restore workflow. Review the archive before restoring.")
                     .font(.footnote)
             }
@@ -418,7 +453,7 @@ private struct BackupRestoreSettingsView: View {
                 Button(recoveryPreviewTask == nil ? "Check backup recovery evidence" : "Checking recovery evidence…") {
                     startRecoveryPreview()
                 }
-                .disabled(busy || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .disabled(busy || confirmingFilesConsent || confirmingDatedConsent || confirmDiscardPortable || presentedFilesRequest != nil)
                 .accessibilityIdentifier("backup.recoveryEvidence.check")
                 if recoveryPreviewTask != nil {
                     Button("Cancel recovery evidence check") { recoveryPreviewTask?.cancel() }
@@ -427,11 +462,14 @@ private struct BackupRestoreSettingsView: View {
             }
         }
         .navigationTitle("Backup & Restore")
-        .onDisappear { recoveryPreviewTask?.cancel() }
+        .onDisappear { recoveryPreviewTask?.cancel(); cancelDatedWork() }
         .onChange(of:recoveryScenePhase) { _,phase in
-            if phase == .background { recoveryPreviewTask?.cancel() }
+            if phase == .background { recoveryPreviewTask?.cancel(); cancelDatedWork() }
         }
-        .onAppear { lastHandoff = ExternalBackupTransport.lastReceipt(); refreshPortableStatus() }
+        .onAppear {
+            lastHandoff = ExternalBackupTransport.lastReceipt()
+            refreshPortableStatus();refreshDatedStatus()
+        }
         // Privacy consent always needs an explicit, accessible Cancel action;
         // an adaptive action sheet may omit that control.
         .alert("Export a private backup using Files?", isPresented: $confirmingFilesConsent) {
@@ -475,7 +513,7 @@ private struct BackupRestoreSettingsView: View {
     }
 
     @MainActor private func startRecoveryPreview() {
-        guard !busy, recoveryPreviewTask == nil, !confirmingFilesConsent,
+        guard !busy, recoveryPreviewTask == nil, !confirmingFilesConsent,!confirmingDatedConsent,
               !confirmDiscardPortable, presentedFilesRequest == nil else { return }
         recoveryPreview=nil
         busy=true
@@ -494,7 +532,7 @@ private struct BackupRestoreSettingsView: View {
 
     @MainActor private func requestBackup(mode: BackupMode = .legacy,
                                           expectedPortable: PortableChunkedBackup.PendingStatus? = nil) {
-        guard !busy else { return }
+        guard !busy,!confirmingDatedConsent else { return }
         if openFilesAfterBackup {
             pendingFilesConsent = PendingFilesConsent(mode: mode, expectedPortable: expectedPortable)
             confirmingFilesConsent = true
@@ -506,6 +544,15 @@ private struct BackupRestoreSettingsView: View {
     @MainActor private func finishFilesHandoff(_ completion: ExternalBackupTransport.Completion) {
         guard let request = filesGate.take(completion.requestID) else { return }
         if presentedFilesRequest?.id == completion.requestID { presentedFilesRequest = nil }
+        if let dated=datedFilesRequest {
+            datedFilesRequest=nil
+            guard dated.transport==request else {
+                datedMessage="The dated Files request changed. No handoff was verified."
+                busy=false;refreshDatedStatus();return
+            }
+            finishDatedFilesHandoff(dated,outcome:completion.outcome)
+            return
+        }
         if completion.outcome == .cancelled {
             message = "Files export cancelled. STRAP did not remove your local backup or saved preparation; temporary ZIPs may be reclaimed by iOS."
             busy = false
@@ -524,6 +571,158 @@ private struct BackupRestoreSettingsView: View {
                 message = "System Files handoff completed; destination bytes and cloud upload are not verified. Check the saved ZIP in your selected provider before relying on it."
             } catch {
                 message = "Files handoff could not be tied to the verified local ZIP. Check the provider copy; no handoff receipt was recorded. " + error.localizedDescription
+            }
+        }
+    }
+
+    private var datedSection:some View {
+        // A deliberately separate dated rescue route. It never uses
+        // the current/live backup button, live writer fence, automatic
+        // Files toggle, or a current-backup success message.
+        Section("Older dated backup rescue") {
+            Text("If the current backup is blocked, a previously recorded automatic snapshot may be exportable. This is older data only, not a replacement for a verified current backup.")
+                .font(.footnote)
+            switch datedStatus {
+            case .none:
+                if let receipt=DailyLocalBackup.recordedReceipt() {
+                    Text("Recorded older snapshot: "+receipt.capturedAt.formatted()+". Later changes are excluded.")
+                        .font(.footnote)
+                    Button("Prepare older dated backup ZIP") {
+                        requestDatedConsent(.prepare(receipt))
+                    }
+                    .disabled(busy || confirmingDatedConsent || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                    .accessibilityIdentifier("backup.dated.prepare")
+                } else {
+                    Text("No recorded older snapshot is available.").font(.footnote)
+                }
+            case .recorded(let operationID,let date,let bytes):
+                Text("Saved dated preparation: "+date.formatted()+" · "
+                     + ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+                     + ". This recorded preparation must be reverified before Files. It is not a current backup.")
+                    .font(.footnote)
+                Button("Verify & save older ZIP to Files") {
+                    requestDatedConsent(.files(operationID,date))
+                }
+                .disabled(busy || confirmingDatedConsent || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .accessibilityIdentifier("backup.dated.verifyFiles")
+            case .held:
+                Text("A dated preparation is interrupted, changed or has no trusted local identity. STRAP will not overwrite, adopt or delete it.")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .accessibilityIdentifier("backup.dated.held")
+            }
+            if datedTask != nil {
+                Button("Cancel dated backup work"){cancelDatedWork()}
+                    .accessibilityIdentifier("backup.dated.cancel")
+            }
+            if let datedMessage {
+                Text(datedMessage).font(.footnote)
+                    .accessibilityIdentifier("backup.dated.status")
+            }
+            if let datedChecksum {
+                Text("Expected dated ZIP SHA-256: "+datedChecksum)
+                    .font(.caption.monospaced()).textSelection(.enabled)
+            }
+            Text("A Files handoff does not prove destination bytes, off-device availability or cloud upload. Keep STRAP installed and your existing data until an independent saved copy matches the ZIP checksum and an isolated restore is verified. No automatic cleanup is offered for this dated preparation.")
+                .font(.footnote)
+        }
+        .alert("Older dated snapshot export",isPresented:$confirmingDatedConsent) {
+            Button(pendingDatedConsent?.confirmLabel ?? "Continue"){
+                guard let consent=pendingDatedConsent else {return}
+                pendingDatedConsent=nil
+                startDatedWork(consent)
+            }
+            Button("Cancel",role:.cancel){pendingDatedConsent=nil}
+        } message: {
+            Text(pendingDatedConsent?.explanation ?? "")
+        }
+    }
+
+    @MainActor private func refreshDatedStatus() {
+        guard let support=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first else {
+            datedStatus = .held;datedChecksum=nil;return
+        }
+        datedStatus=DatedArchiveHandoff.pendingStatus(support:support)
+        if case .held=datedStatus {datedChecksum=nil}
+        if case .none=datedStatus {datedChecksum=nil}
+    }
+
+    @MainActor private func requestDatedConsent(_ consent:DatedConsent) {
+        guard !busy,!confirmingDatedConsent,!confirmingFilesConsent,!confirmDiscardPortable,
+              recoveryPreviewTask==nil,presentedFilesRequest==nil else {return}
+        pendingDatedConsent=consent;confirmingDatedConsent=true
+    }
+
+    @MainActor private func cancelDatedWork() {
+        // Real UI cancellation always reaches the monotonic locked token,
+        // including the terminal indivisible proofs. No external Progress
+        // getter is relied on as the terminal cancellation authority.
+        datedToken?.cancel();datedTask?.cancel()
+    }
+
+    @MainActor private func startDatedWork(_ consent:DatedConsent) {
+        guard !busy,datedTask==nil,filesGate.active==nil,presentedFilesRequest==nil else {return}
+        let token=ChunkedBackupRepository.ReceiptProofCancellation()
+        datedToken=token;busy=true;datedMessage=nil;datedChecksum=nil
+        datedTask=Task {
+            defer {
+                datedTask=nil;datedToken=nil
+                if filesGate.active==nil {busy=false}
+                refreshDatedStatus()
+            }
+            do {
+                switch consent {
+                case .prepare(let receipt):
+                    datedMessage="Preparing the older snapshot only. Keep STRAP open."
+                    let result=try await DailyLocalBackup.shared.prepareRecordedPriorDatedArchive(
+                        expectedReceipt:receipt,confirmedOlderPlaintextExport:true,cancellation:token)
+                    if token.isCancelled || Task.isCancelled {throw CancellationError()}
+                    datedChecksum=result.sha256
+                    datedMessage="Verified local dated ZIP prepared from "+result.capturedAt.formatted()
+                        + ". Not a current backup. Use Verify & save older ZIP to Files."
+                case .files(let operationID,_):
+                    datedMessage="Reverifying the exact saved dated ZIP…"
+                    let request=try await DailyLocalBackup.shared.prepareDatedFilesHandoff(
+                        expectedOperationID:operationID,confirmedOlderPlaintextExport:true,cancellation:token)
+                    if token.isCancelled || Task.isCancelled {throw CancellationError()}
+                    guard filesGate.begin(request.transport) else {throw DatedArchiveHandoff.Failure.held}
+                    datedFilesRequest=request;datedChecksum=request.transport.archive.sha256
+                    datedMessage="Choose a new trusted Files destination for the older snapshot. Do not replace earlier backups. Local ZIP retained."
+                    presentedFilesRequest=request.transport
+                }
+            } catch {
+                if token.isCancelled || Task.isCancelled || error is CancellationError {
+                    datedMessage="Dated work cancelled. Any existing saved preparation is retained; no current backup was created."
+                } else if (error as? ChunkedBackupRepository.DatedCopyFailure) == .insufficientSpace
+                    || (error as? DatedPortableZIP32.Failure) == .insufficientSpace {
+                    datedMessage="Not enough free storage for the dated preparation. Existing data and backups are retained."
+                } else {
+                    // No raw filesystem paths, source identifiers or private
+                    // metadata in a user-facing error. Remain fail-closed.
+                    datedMessage="The dated preparation or exact local ZIP could not be verified. Existing data and backups are retained. No current backup was created."
+                }
+            }
+        }
+    }
+
+    @MainActor private func finishDatedFilesHandoff(_ request:DatedArchiveHandoff.FilesRequest,
+                                                    outcome:ExternalBackupTransport.Outcome) {
+        if outcome == .cancelled {
+            datedMessage="Files copy cancelled. The local older ZIP is retained; nothing was deleted."
+            busy=false;refreshDatedStatus();return
+        }
+        let token=ChunkedBackupRepository.ReceiptProofCancellation()
+        datedToken=token
+        datedTask=Task {
+            defer {datedTask=nil;datedToken=nil;busy=false;refreshDatedStatus()}
+            do {
+                guard try await DailyLocalBackup.shared.finishDatedFilesHandoff(request,outcome:outcome,cancellation:token),
+                      !token.isCancelled,!Task.isCancelled else {throw CancellationError()}
+                datedChecksum=request.transport.archive.sha256
+                datedMessage="System Files handoff completed for the older snapshot "
+                    + request.transport.snapshotCreatedAt.formatted()
+                    + ". Destination bytes, off-device availability and cloud upload are NOT verified. Keep STRAP and existing data until an independent copy and isolated restore are verified."
+            } catch {
+                datedMessage="STRAP could not reverify the local dated ZIP after Files handoff. No destination verification or deletion occurred."
             }
         }
     }

@@ -1571,6 +1571,7 @@ final class HistoryDatabase {
                         verifiedStandaloneRestore: Bool = false,
                         documentsCapturesDirectory: URL? = nil,
                         backupCapturesDirectory: URL? = nil,
+                        admittedCaptureOwners: [String: Bool] = [:],
                         legacyJSON: URL? = nil,
                         allowMalformedLegacy: Bool = false,
                         accompanyingWrites: () throws -> Void) throws {
@@ -1605,7 +1606,8 @@ final class HistoryDatabase {
                     try restoreRevisionEvidence(
                         from: incoming,
                         documentsCapturesDirectory: documentsCapturesDirectory,
-                        backupCapturesDirectory: backupCapturesDirectory
+                        backupCapturesDirectory: backupCapturesDirectory,
+                        admittedCaptureOwners: admittedCaptureOwners
                     )
                     try restoreDurableStepEvidence(from: incoming)
                 }
@@ -1942,7 +1944,8 @@ final class HistoryDatabase {
     private func restoreRevisionEvidence(
         from archive: HistoryDatabase,
         documentsCapturesDirectory: URL? = nil,
-        backupCapturesDirectory: URL? = nil
+        backupCapturesDirectory: URL? = nil,
+        admittedCaptureOwners: [String: Bool]
     ) throws {
         if let columns = try archive.restoreAuthorityColumns("revision_evidence") {
             let legacyColumns: Set<String> = ["source", "revision", "epoch", "subsec", "sequence", "payload"]
@@ -2009,11 +2012,15 @@ final class HistoryDatabase {
             }
             try restoreRevisionConflicts(from: archive)
         }
-        if try archive.hasTable("capture_inventory") {
+        if !admittedCaptureOwners.isEmpty {
+            guard try archive.hasTable("capture_inventory") else {
+                throw RejectedRevisionAuthority(message: "Admitted capture ownership changed.")
+            }
             try restoreCaptureInventory(
                 from: archive,
                 documentsCapturesDirectory: documentsCapturesDirectory,
-                backupCapturesDirectory: backupCapturesDirectory
+                backupCapturesDirectory: backupCapturesDirectory,
+                admittedCaptureOwners: admittedCaptureOwners
             )
         }
     }
@@ -2039,30 +2046,25 @@ final class HistoryDatabase {
     private func restoreCaptureInventory(
         from archive: HistoryDatabase,
         documentsCapturesDirectory: URL?,
-        backupCapturesDirectory: URL?
+        backupCapturesDirectory: URL?,
+        admittedCaptureOwners: [String: Bool]
     ) throws {
+        // Startup admission must have accounted for every replay-visible
+        // source path and the original, complete historic prefix. An archive
+        // row for an omitted file never conveys new active authority.
+        guard !admittedCaptureOwners.isEmpty else { return }
         let trustedConfidences: Set<String> = [
-            "explicit_runtime",
-            "verified_registry",
-            "owner_confirmed_same_band",
-            "verified_payload_anchor"
+            "explicit_runtime", "verified_registry", "owner_confirmed_same_band", "verified_payload_anchor"
         ]
-        let archiveCols = try archive.tableColumns("capture_inventory")
-        let hasPrefixCols = archiveCols.contains("prefix_bytes") && archiveCols.contains("prefix_sha256")
-        let sql = hasPrefixCols
-            ? """
-              SELECT filename, source, source_confidence, file_size, modified_unix, status, prefix_bytes, prefix_sha256
-              FROM capture_inventory
-              WHERE source IS NOT NULL AND source != ''
-              """
-            : """
-              SELECT filename, source, source_confidence, file_size, modified_unix, status, 0, NULL
-              FROM capture_inventory
-              WHERE source IS NOT NULL AND source != ''
-              """
-        let read = try archive.prepare(sql)
+        guard try archive.tableColumns("capture_inventory").isSuperset(of: ["prefix_bytes", "prefix_sha256"]) else {
+            throw RejectedRevisionAuthority(message: "Admitted capture ownership changed.")
+        }
+        let read = try archive.prepare("""
+            SELECT filename, source, source_confidence, file_size, modified_unix, status, prefix_bytes, prefix_sha256
+            FROM capture_inventory WHERE source IS NOT NULL AND source != ''
+            """)
         defer { sqlite3_finalize(read) }
-        let lookup = try prepare("SELECT source, last_error FROM capture_inventory WHERE filename = ?")
+        let lookup = try prepare("SELECT source FROM capture_inventory WHERE filename = ?")
         defer { sqlite3_finalize(lookup) }
         let insert = try prepare("""
             INSERT INTO capture_inventory(
@@ -2072,166 +2074,78 @@ final class HistoryDatabase {
             ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, 0, 0)
             """)
         defer { sqlite3_finalize(insert) }
-        let promote = try prepare("""
-            UPDATE capture_inventory
-            SET source = ?, source_confidence = ?, file_size = ?, modified_unix = ?,
-                revision_complete = 0, byte_offset = 0, decoded_offset = 0, committed_offset = 0,
-                status = ?, updated_unix = ?, retained_bytes = ?, prefix_bytes = ?, prefix_sha256 = ?
-            WHERE filename = ?
-            """)
-        defer { sqlite3_finalize(promote) }
-        let recordConflict = try prepare("""
-            UPDATE capture_inventory
-            SET last_error = COALESCE(last_error, ?), updated_unix = ?
-            WHERE filename = ?
-            """)
-        defer { sqlite3_finalize(recordConflict) }
         let nowUnix = Date().timeIntervalSince1970
-
+        var seen = Set<String>()
         while true {
-            let status = sqlite3_step(read)
-            if status == SQLITE_DONE { return }
-            guard status == SQLITE_ROW else { throw archive.failure() }
-            guard let fnPtr = sqlite3_column_text(read, 0),
-                  let srcPtr = sqlite3_column_text(read, 1),
-                  let confPtr = sqlite3_column_text(read, 2) else { continue }
+            let step = sqlite3_step(read)
+            if step == SQLITE_DONE {
+                guard seen == Set(admittedCaptureOwners.keys) else {
+                    throw RejectedRevisionAuthority(message: "Admitted capture ownership changed.")
+                }
+                return
+            }
+            guard step == SQLITE_ROW else { throw archive.failure() }
+            guard let fnPtr = sqlite3_column_text(read, 0) else { continue }
             let filename = String(cString: fnPtr)
-            let source = String(cString: srcPtr)
-            let confidence = String(cString: confPtr)
-            guard Self.isValidCaptureFilename(filename),
-                  Self.isValidCaptureSource(source),
-                  trustedConfidences.contains(confidence) else { continue }
-
-            let backupRecordedSize = sqlite3_column_int64(read, 3)
-            let backupModifiedUnix = sqlite3_column_double(read, 4)
-            let backupStatus = sqlite3_column_text(read, 5).map { String(cString: $0) } ?? "pending"
-            let backupPrefixBytes = sqlite3_column_int64(read, 6)
-            let backupPrefixSha = sqlite3_column_text(read, 7).map { String(cString: $0) }.flatMap { $0.isEmpty ? nil : $0 }
-
+            guard let expectedExisting = admittedCaptureOwners[filename] else { continue }
+            guard seen.insert(filename).inserted,
+                  let source = Self.salvageText(read, column: 1, maxBytes: 128),
+                  let confidence = Self.salvageText(read, column: 2, maxBytes: 128),
+                  Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source),
+                  trustedConfidences.contains(confidence),
+                  sqlite3_column_type(read, 3) == SQLITE_INTEGER,
+                  sqlite3_column_type(read, 6) == SQLITE_INTEGER,
+                  let prefixSHA = Self.salvageText(read, column: 7, maxBytes: 64),
+                  RestoreCaptureOriginPlanner.digestValid(prefixSHA) else {
+                throw RejectedRevisionAuthority(message: "Admitted capture ownership changed.")
+            }
+            let size = sqlite3_column_int64(read, 3)
+            let modified = sqlite3_column_double(read, 4)
+            let prefixBytes = sqlite3_column_int64(read, 6)
+            guard size > 0, prefixBytes == size, modified.isFinite,
+                  let backupFile = Self.locateCaptureFile(filename: filename, in: backupCapturesDirectory),
+                  try Int64(backupFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? -1) == size,
+                  try Self.prefixSHA256(of: backupFile, byteCount: size) == prefixSHA else {
+                throw RejectedRevisionAuthority(message: "Admitted capture file changed.")
+            }
+            // Compare only the already attested size/digest. Do not derive a
+            // replacement checkpoint from new bytes or a missing prefix.
             let destFile = Self.locateCaptureFile(filename: filename, in: documentsCapturesDirectory)
-            let backupFile = Self.locateCaptureFile(filename: filename, in: backupCapturesDirectory)
-
-            var verifiedFileSize: Int64 = backupRecordedSize
-            var verifiedModifiedUnix: Double = confidence == "owner_confirmed_same_band" ? backupModifiedUnix : 0
-            var verifiedPrefixBytes: Int64 = backupPrefixBytes
-            var verifiedPrefixSha: String? = backupPrefixSha
-
-            // Verify backup capture content against its own prefix attestation if present.
-            var backupFileSha: String?
-            if let backupFile {
-                let bVals = try backupFile.resourceValues(forKeys: [.fileSizeKey])
-                let bSize = Int64(bVals.fileSize ?? 0)
-                if backupPrefixBytes > 0 {
-                    guard let expected = backupPrefixSha, bSize >= backupPrefixBytes,
-                          let actual = try Self.prefixSHA256(of: backupFile, byteCount: backupPrefixBytes),
-                          actual == expected else { continue }
-                }
-                if confidence == "owner_confirmed_same_band", backupRecordedSize > 0, bSize != backupRecordedSize {
-                    continue
-                }
-                if bSize > 0 {
-                    backupFileSha = try Self.prefixSHA256(of: backupFile, byteCount: bSize)
-                    guard backupFileSha != nil else { continue }
-                    verifiedFileSize = bSize
-                    verifiedPrefixBytes = bSize
-                    verifiedPrefixSha = backupFileSha
-                } else {
-                    verifiedFileSize = 0
-                    verifiedPrefixBytes = 0
-                    verifiedPrefixSha = nil
-                }
+            guard (destFile != nil) == expectedExisting else {
+                throw RejectedRevisionAuthority(message: "Admitted local capture slot changed.")
             }
-
-            // Never attribute a pre-existing destination file merely because its filename matches.
             if let destFile {
-                let dVals = try destFile.resourceValues(forKeys: [.fileSizeKey])
-                let dSize = Int64(dVals.fileSize ?? 0)
-                var contentVerified = false
-                if let backupFile {
-                    let bVals = try backupFile.resourceValues(forKeys: [.fileSizeKey])
-                    let bSize = Int64(bVals.fileSize ?? 0)
-                    if dSize == bSize {
-                        if dSize == 0 {
-                            contentVerified = true
-                        } else if let backupFileSha,
-                                  let destSha = try Self.prefixSHA256(of: destFile, byteCount: dSize),
-                                  destSha == backupFileSha {
-                            contentVerified = true
-                        }
-                    }
-                } else if backupPrefixBytes > 0, backupRecordedSize == backupPrefixBytes,
-                          let expected = backupPrefixSha, dSize == backupRecordedSize,
-                          let destSha = try Self.prefixSHA256(of: destFile, byteCount: dSize),
-                          destSha == expected {
-                    contentVerified = true
-                    verifiedFileSize = dSize
+                guard try Int64(destFile.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? -1) == size,
+                      try Self.prefixSHA256(of: destFile, byteCount: size) == prefixSHA else {
+                    throw RejectedRevisionAuthority(message: "Admitted local capture file changed.")
                 }
-                guard contentVerified else {
-                    sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
-                    guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
-                    if sqlite3_step(lookup) == SQLITE_ROW {
-                        sqlite3_reset(recordConflict); sqlite3_clear_bindings(recordConflict)
-                        guard sqlite3_bind_text(recordConflict, 1, "Backup restore skipped source for changed existing file \(filename)", -1, transient) == SQLITE_OK,
-                              sqlite3_bind_double(recordConflict, 2, nowUnix) == SQLITE_OK,
-                              sqlite3_bind_text(recordConflict, 3, filename, -1, transient) == SQLITE_OK,
-                              sqlite3_step(recordConflict) == SQLITE_DONE else { throw failure() }
-                    }
-                    continue
-                }
-            } else {
-                // Without a destination file already present, require the backed-up file itself.
-                guard backupFile != nil else { continue }
             }
-
+            let backupStatus = Self.salvageText(read, column: 5, maxBytes: 128) ?? "pending"
             let targetStatus = backupStatus == "passive_live_retained" ? "passive_live_retained" : "pending"
-
+            let verifiedModified = confidence == "owner_confirmed_same_band" ? modified : 0
             sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
             guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
             let lookupStatus = sqlite3_step(lookup)
             if lookupStatus == SQLITE_DONE {
+                guard !expectedExisting else { throw RejectedRevisionAuthority(message: "Admitted local capture ownership changed.") }
                 sqlite3_reset(insert); sqlite3_clear_bindings(insert)
                 guard sqlite3_bind_text(insert, 1, filename, -1, transient) == SQLITE_OK,
                       sqlite3_bind_text(insert, 2, source, -1, transient) == SQLITE_OK,
                       sqlite3_bind_text(insert, 3, confidence, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_int64(insert, 4, verifiedFileSize) == SQLITE_OK,
-                      sqlite3_bind_double(insert, 5, verifiedModifiedUnix) == SQLITE_OK,
+                      sqlite3_bind_int64(insert, 4, size) == SQLITE_OK,
+                      sqlite3_bind_double(insert, 5, verifiedModified) == SQLITE_OK,
                       sqlite3_bind_text(insert, 6, targetStatus, -1, transient) == SQLITE_OK,
                       sqlite3_bind_double(insert, 7, nowUnix) == SQLITE_OK,
-                      sqlite3_bind_int64(insert, 8, verifiedFileSize) == SQLITE_OK,
-                      sqlite3_bind_int64(insert, 9, verifiedPrefixBytes) == SQLITE_OK else { throw failure() }
-                if let verifiedPrefixSha, !verifiedPrefixSha.isEmpty {
-                    guard sqlite3_bind_text(insert, 10, verifiedPrefixSha, -1, transient) == SQLITE_OK else { throw failure() }
-                } else {
-                    guard sqlite3_bind_null(insert, 10) == SQLITE_OK else { throw failure() }
-                }
-                guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+                      sqlite3_bind_int64(insert, 8, size) == SQLITE_OK,
+                      sqlite3_bind_int64(insert, 9, prefixBytes) == SQLITE_OK,
+                      sqlite3_bind_text(insert, 10, prefixSHA, -1, transient) == SQLITE_OK,
+                      sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
             } else if lookupStatus == SQLITE_ROW {
-                let existingSource = sqlite3_column_text(lookup, 0).map { String(cString: $0) }
-                if let existingSource, !existingSource.isEmpty {
-                    if existingSource != source {
-                        sqlite3_reset(recordConflict); sqlite3_clear_bindings(recordConflict)
-                        guard sqlite3_bind_text(recordConflict, 1, "Backup restore skipped conflicting source for \(filename)", -1, transient) == SQLITE_OK,
-                              sqlite3_bind_double(recordConflict, 2, nowUnix) == SQLITE_OK,
-                              sqlite3_bind_text(recordConflict, 3, filename, -1, transient) == SQLITE_OK,
-                              sqlite3_step(recordConflict) == SQLITE_DONE else { throw failure() }
-                    }
-                } else {
-                    sqlite3_reset(promote); sqlite3_clear_bindings(promote)
-                    guard sqlite3_bind_text(promote, 1, source, -1, transient) == SQLITE_OK,
-                          sqlite3_bind_text(promote, 2, confidence, -1, transient) == SQLITE_OK,
-                          sqlite3_bind_int64(promote, 3, verifiedFileSize) == SQLITE_OK,
-                          sqlite3_bind_double(promote, 4, verifiedModifiedUnix) == SQLITE_OK,
-                          sqlite3_bind_text(promote, 5, targetStatus, -1, transient) == SQLITE_OK,
-                          sqlite3_bind_double(promote, 6, nowUnix) == SQLITE_OK,
-                          sqlite3_bind_int64(promote, 7, verifiedFileSize) == SQLITE_OK,
-                          sqlite3_bind_int64(promote, 8, verifiedPrefixBytes) == SQLITE_OK else { throw failure() }
-                    if let verifiedPrefixSha, !verifiedPrefixSha.isEmpty {
-                        guard sqlite3_bind_text(promote, 9, verifiedPrefixSha, -1, transient) == SQLITE_OK else { throw failure() }
-                    } else {
-                        guard sqlite3_bind_null(promote, 9) == SQLITE_OK else { throw failure() }
-                    }
-                    guard sqlite3_bind_text(promote, 10, filename, -1, transient) == SQLITE_OK,
-                          sqlite3_step(promote) == SQLITE_DONE else { throw failure() }
+                // Only the previously admitted positively owned local file
+                // is reusable. Its existing checkpoint remains unchanged.
+                guard expectedExisting, let current = Self.salvageText(lookup, column: 0, maxBytes: 128),
+                      current.utf8.elementsEqual(source.utf8) else {
+                    throw RejectedRevisionAuthority(message: "Admitted local capture ownership changed.")
                 }
             } else {
                 throw failure()
@@ -6628,6 +6542,26 @@ extension HistoryDatabase {
         if shouldCancel() { throw CancellationError() }
         guard let census else { throw RestoreCaptureOriginPlanner.Failure.malformedInventory }
         return census
+    }
+
+    /// A previously structurally verified private staged snapshot can
+    /// re-read only its bounded capture census at startup. The owner has
+    /// already verified its exact manifest/file stamps; no second
+    /// whole-database integrity scan is performed here.
+    static func readAdmittedPrivateStageCaptureCensus(_ url: URL) throws -> RestoreCaptureOriginPlanner.Census {
+        var result: RestoreCaptureOriginPlanner.Census?
+        try withVerifiedStandaloneRestoreSource(url) { archive in
+            result = try archive.readRestoreCaptureOriginCensus(shouldCancel: { false })
+        }
+        guard let result else { throw RestoreCaptureOriginPlanner.Failure.malformedInventory }
+        return result
+    }
+
+    /// Startup restore's existing local destination uses its ordinary
+    /// read-only WAL connection. No schema migration or source authority
+    /// is produced by this typed observation.
+    func readLocalRestoreCaptureOriginCensus() throws -> RestoreCaptureOriginPlanner.Census {
+        try readRestoreCaptureOriginCensus(shouldCancel: { false })
     }
 
     private func readRestoreCaptureOriginCensus(shouldCancel: () -> Bool) throws -> RestoreCaptureOriginPlanner.Census {

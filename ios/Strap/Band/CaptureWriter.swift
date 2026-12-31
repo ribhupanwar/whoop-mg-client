@@ -397,6 +397,10 @@ final class CaptureWriter {
     static func beginPriorCaptureReadStartupRestore() throws -> UUID {
         try CaptureCloseAuthority.shared.beginStartupRestore()
     }
+    /// Actual startup-only writer exclusion, never a historical close receipt.
+    static func requireStartupRestoreWriterExclusion(_ token: UUID, captureRoot: URL) throws {
+        try CaptureCloseAuthority.shared.requireStartupRestoreWriterExclusion(token, captureRoot: captureRoot)
+    }
     static func finishPriorCaptureReadStartupRestore(_ token: UUID, captureRoot: URL?) {
         CaptureCloseAuthority.shared.finishStartupRestore(token, root: captureRoot)
     }
@@ -834,6 +838,9 @@ fileprivate final class CaptureCloseAuthority {
     func begin(_ url: URL) -> Begin {
         let path = Self.key(url)
         lock.lock(); defer { lock.unlock() }
+        // Startup restore is exclusive of new capture writers, including
+        // untracked admission. There is no change outside this startup slot.
+        guard startupRestore == nil else { return .denied }
         writerAdmissionSeen = true
         guard let path else { proofDisabled = true; return .untracked }
         let key = Self.slotKey(path)
@@ -878,6 +885,16 @@ fileprivate final class CaptureCloseAuthority {
         let token = UUID()
         startupRestore = token
         return token
+    }
+
+    func requireStartupRestoreWriterExclusion(_ token: UUID, captureRoot: URL) throws {
+        guard let path = Self.key(captureRoot) else { throw ClosedCaptureLease.Failure() }
+        let prefix = Self.slotKey(path) + "/"
+        lock.lock(); defer { lock.unlock() }
+        guard startupRestore == token, !proofDisabled, !slots.contains(where: { key, value in
+            guard key.hasPrefix(prefix) else { return false }
+            switch value { case .active, .uncertain, .existingRead, .leased: return true; case .closed: return false }
+        }) else { throw ClosedCaptureLease.Failure() }
     }
 
     func finishStartupRestore(_ token: UUID, root: URL?) {
