@@ -855,27 +855,34 @@ struct ChunkedBackupRepository {
                 isDirectory:true).standardizedFileURL.path,
               currentReceipt()==receipt else { throw DatedCopyFailure.invalidContext }
         try Self.validateID(expected.id)
-        // Both are monotonic cancellation observations, not arbitrary callbacks.
-        let stopped={ cancellation.isCancelled || progress?.isCancelled==true }
-        if stopped(){throw CancellationError()}
+        // Foundation Progress.isCancelled is an overridable external
+        // observation. Only the locked token is terminal proof authority.
+        // A production caller must bridge UI cancellation into this token.
+        let trustedStopped={ cancellation.isCancelled }
+        let observedStopped={
+            if cancellation.isCancelled {return true}
+            if progress?.isCancelled==true {cancellation.cancel()}
+            return cancellation.isCancelled
+        }
+        if observedStopped(){throw CancellationError()}
         let destination=support.appendingPathComponent(".dated-receipt-scope-"+UUID().uuidString,isDirectory:true)
         return try withExistingReceiptReadLock {
             let scratch=try ReceiptScratch(destination:destination,repository:root,
                 denyAboveParentForTesting:denyReceiptScratchParentAscent,
                 protectDatedPlaintext:true,denyDatedProtectionForTesting:denyDatedCopyProtection,
                 denyDatedFileProtectionForTesting:denyDatedFileProtection)
-            let snapshot=try readReceiptBoundManifest(expected,cancelled:stopped)
+            let snapshot=try readReceiptBoundManifest(expected,cancelled:observedStopped)
             // Bound the cumulative ancestor expansion before allocating the
             // existing normalized directory map. Source metadata only; no
             // plaintext reservation has yet been made.
-            try Self.validateDatedPathBudget(snapshot,cancelled:stopped)
-            try Self.validateReceiptProofPaths(snapshot,cancelled:stopped)
+            try Self.validateDatedPathBudget(snapshot,cancelled:observedStopped)
+            try Self.validateReceiptProofPaths(snapshot,cancelled:observedStopped)
             // Explicit known full-backup roles. No packaging or transport.
             var hasManifest=false,hasHistory=false,hasPreferences=false
             let cap=Int64(StrapBackup.manualZIPMaxExpandedBytes)
             var total:Int64=0
             for file in snapshot.files {
-                if stopped(){throw CancellationError()}
+                if observedStopped(){throw CancellationError()}
                 guard file.path=="manifest.json" || StrapBackup.allowedPath(file.path),
                       file.bytes>=0,file.bytes<=cap-total,
                       file.sha256.utf8.count==64,
@@ -895,7 +902,7 @@ struct ChunkedBackupRepository {
                       free-reserveBytes>=remaining else { throw DatedCopyFailure.insufficientSpace }
             }
             try requireCapacity(remaining:total)
-            if stopped(){throw CancellationError()}
+            if observedStopped(){throw CancellationError()}
             try scratch.checkParentAndDestination()
             defer { scratch.cleanupOwnedFailure() }
             try scratch.reserve()
@@ -906,7 +913,7 @@ struct ChunkedBackupRepository {
             var entriesSinceCapacity=0
             var identityFailure:Error?
             func checkedPoll()->Bool {
-                if stopped(){return true}
+                if observedStopped(){return true}
                 do { try scratch.checkWhileStaging() }
                 catch { identityFailure=error;return true }
                 return false
@@ -931,7 +938,7 @@ struct ChunkedBackupRepository {
                             try scratch.requireDatedFileProtection(file.path)
                             lastCapacity=written;entriesSinceCapacity=0
                         }
-                        if stopped(){throw CancellationError()}
+                        if observedStopped(){throw CancellationError()}
                         try scratch.writeDatedFile(bytes,path:file.path,output:output)
                         written+=Int64(bytes.count)
                     }
@@ -944,39 +951,45 @@ struct ChunkedBackupRepository {
                 try requireCapacity(remaining:0)
                 if checkedPoll(){throw CancellationError()}
             } catch { throw identityFailure ?? error }
+            // Sample all external cancellation/receipt observations before
+            // establishing the first exact copy proof and consumer entry.
+            if observedStopped(){throw CancellationError()}
             guard written==total,currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
-            if stopped(){throw CancellationError()}
-            let before=try scratch.verifyPrivateCopy(snapshot,cancelled:stopped)
-            _=try readReceiptBoundManifest(expected,cancelled:stopped)
-            let observed=try scratch.datedCopyObservation(snapshot,stamps:before,cancelled:stopped)
+            if trustedStopped(){throw CancellationError()}
+            let before=try scratch.verifyPrivateCopy(snapshot,cancelled:trustedStopped)
+            _=try readReceiptBoundManifest(expected,cancelled:trustedStopped)
+            let observed=try scratch.datedCopyObservation(snapshot,stamps:before,cancelled:trustedStopped)
             guard var lifetime=DatedExportIdentityContract.CopyLease(receipt:receipt,verifiedCopy:observed),
-                  lifetime.enterConsumer(observed:observed,currentReceipt:receipt,cancelled:stopped())
+                  lifetime.enterConsumer(observed:observed,currentReceipt:receipt,cancelled:trustedStopped())
             else {throw DatedCopyFailure.scopeUnavailable}
             let lease=DatedReceiptCopyLease(entries:snapshot.files){ path,body in
                 try scratch.consumeDatedVerifiedFile(path,snapshot:snapshot,stamps:before,
-                    cancelled:stopped,consume:body)
+                    cancelled:observedStopped,consume:body)
             }
             defer { lease.revoke() }
             let value=try consume(lease)
             try lease.finishConsumer()
-            // Last potentially arbitrary checks. No identity is established
-            // from a newly observed path after the callback. Reverify the
-            // original held nodes, content, receipt, protection and inventory.
+            // Last potentially arbitrary capacity, Progress and receipt
+            // observations. Everything after these uses ONLY the locked
+            // cancellation token, original descriptor/stamp proof and
+            // actual receipt-bound source. No overridable getter after
+            // full recheck, cleanup or final source manifest observation.
             try requireCapacity(remaining:0)
+            if observedStopped(){throw CancellationError()}
             guard currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
-            if stopped(){throw CancellationError()}
+            if trustedStopped(){throw CancellationError()}
             try scratch.checkWhileStaging()
-            let after=try scratch.verifyPrivateCopy(snapshot,cancelled:stopped)
+            let after=try scratch.verifyPrivateCopy(snapshot,cancelled:trustedStopped)
             guard before==after else {throw DatedCopyFailure.scopeUnavailable}
-            _=try readReceiptBoundManifest(expected,cancelled:stopped)
-            let final=try scratch.datedCopyObservation(snapshot,stamps:after,cancelled:stopped)
-            guard lifetime.recheckAfterConsumer(observed:final,currentReceipt:receipt,cancelled:stopped())
+            _=try readReceiptBoundManifest(expected,cancelled:trustedStopped)
+            let final=try scratch.datedCopyObservation(snapshot,stamps:after,cancelled:trustedStopped)
+            guard lifetime.recheckAfterConsumer(observed:final,currentReceipt:receipt,cancelled:trustedStopped())
             else {throw DatedCopyFailure.scopeUnavailable}
             try scratch.removeOwnedInspectionFiles()
-            _=try readReceiptBoundManifest(expected,cancelled:stopped)
-            if stopped(){throw CancellationError()}
+            _=try readReceiptBoundManifest(expected,cancelled:trustedStopped)
+            if trustedStopped(){throw CancellationError()}
             guard lifetime.acceptCleanupObservation(support:observed.support,reservation:.absent,
-                destination:.absent,currentReceipt:receipt,cancelled:stopped())
+                destination:.absent,currentReceipt:receipt,cancelled:trustedStopped())
             else {throw DatedCopyFailure.scopeUnavailable}
             return value
         }
@@ -2347,6 +2360,21 @@ struct ChunkedBackupRepository {
         default:
             throw damaged
         }
+    }
+
+    /// Pure version-1 portable-record codec for the disconnected dated ZIP
+    /// format proof. The caller still needs receipt, ownership and output
+    /// proof; these functions neither open files nor grant backup authority.
+    static func encodeDatedPortableRecord(_ data: Data) throws -> Data {
+        guard !data.isEmpty,data.count<=chunkSize else {throw receiptEvidenceFailure}
+        return pack(data)
+    }
+
+    static func decodeDatedPortableRecord(_ record:Data,named name:String,expectedBytes:Int) throws -> Data {
+        guard isChunkName(name),expectedBytes>0,expectedBytes<=chunkSize else {throw receiptEvidenceFailure}
+        let data=try unpack(record)
+        guard data.count==expectedBytes,hex(SHA256.hash(data:data))==name else {throw receiptEvidenceFailure}
+        return data
     }
 
     /// Compresses, then (when keys are set) encrypts with a fresh random nonce.

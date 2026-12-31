@@ -374,11 +374,14 @@ actor DailyLocalBackup {
               let support=supportDirectory ?? FileManager.default.urls(
                 for:.applicationSupportDirectory,in:.userDomainMask).first
         else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
-        if cancellation.isCancelled || progress?.isCancelled==true {throw CancellationError()}
+        if cancellation.isCancelled {throw CancellationError()}
+        if progress?.isCancelled==true {cancellation.cancel();throw CancellationError()}
         let repository=try Self.priorEvidenceRepository(support:support,receipt:expectedReceipt,keyStore:keyStore)
         let value=try repository.withDatedReceiptCopy(expectedReceipt,support:support,
             cancellation:cancellation,progress:progress,currentReceipt:{Self.recordedReceipt(defaults)},consume:consume)
-        if cancellation.isCancelled || progress?.isCancelled==true {throw CancellationError()}
+        // Repository completed its terminal no-callback receipt/file/cleanup
+        // proof. Never invoke an overridable Progress getter after it.
+        if cancellation.isCancelled {throw CancellationError()}
         guard Self.recordedReceipt(defaults)==expectedReceipt else {
             throw ChunkedBackupRepository.DatedCopyFailure.invalidContext
         }

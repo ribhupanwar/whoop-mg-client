@@ -27,6 +27,21 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     }
 
     private enum FixtureFailure: Error { case mismatch }
+    private final class QueryProgress:Progress,@unchecked Sendable {
+        var onQuery:(()->Void)?
+        override var isCancelled:Bool {
+            onQuery?()
+            return super.isCancelled
+        }
+    }
+    private final class QueryState:@unchecked Sendable {
+        private let lock=NSLock()
+        private var consumed=false,injected=false
+        func markConsumed(){lock.lock();consumed=true;lock.unlock()}
+        func markInjected(){lock.lock();injected=true;lock.unlock()}
+        var didConsume:Bool {lock.lock();defer{lock.unlock()};return consumed}
+        var didInject:Bool {lock.lock();defer{lock.unlock()};return injected}
+    }
 
     private func sample(_ unix: Int) -> V18Sample {
         V18Sample(header:BandRecordHeader(version:18,flags:0,recordIndex:UInt32(unix),unix:UInt32(unix),subsecQ15:0),
@@ -61,7 +76,7 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         let suite="DatedLease-"+UUID().uuidString
         let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))
         defaults.set(Data("[]".utf8),forKey:BandMetricsStorage.daysKey)
-        let repository=ChunkedBackupRepository(root:support.appendingPathComponent("daily-backups/repository",isDirectory:true))
+        var repository=ChunkedBackupRepository(root:support.appendingPathComponent("daily-backups/repository",isDirectory:true))
         let store=InMemoryBackupKeyStore()
         if encrypted {
             let manager=BackupEncryptionManager(store:store,recoveryWorkflowAvailable:true)
@@ -222,9 +237,10 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
 
     func testDatedProtectionDenialNeverInvokesConsumerOrLeavesPlaintext() throws {
         let f=try fixture();defer {dispose(f)}
-        f.repository.denyDatedCopyProtectionForTesting=true
+        var repository=f.repository
+        repository.denyDatedCopyProtectionForTesting=true
         var entered=false
-        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        XCTAssertThrowsError(try repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:.init(),progress:nil,currentReceipt:{f.receipt},consume:{_ in
                 entered=true
                 return true
@@ -254,10 +270,11 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     func testDenyAtFirstEmptyFileCannotPermitPlaintextWrites() throws {
         let f=try fixture();defer {dispose(f)}
         try requireActualProtectionCapability(f)
-        f.repository.denyDatedFileProtectionForTesting=true
+        var repository=f.repository
+        repository.denyDatedFileProtectionForTesting=true
         var entered=false,periodicCapacityCalls=0
-        f.repository.availableBytes={_ in periodicCapacityCalls+=1;return Int64.max}
-        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        repository.availableBytes={_ in periodicCapacityCalls+=1;return Int64.max}
+        XCTAssertThrowsError(try repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:.init(),progress:nil,currentReceipt:{f.receipt},consume:{_ in
                 entered=true;return true
             })) {
@@ -273,18 +290,19 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
 
     func testLowCapacityAndCancellationBeforeScopeCreateNoPrivateCopy() throws {
         let f=try fixture();defer {dispose(f)}
-        f.repository.availableBytes={_ in 0}
-        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        var repository=f.repository
+        repository.availableBytes={_ in 0}
+        XCTAssertThrowsError(try repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:.init(),progress:nil,currentReceipt:{f.receipt},consume:{_ in true})) {
                 XCTAssertEqual($0 as? ChunkedBackupRepository.DatedCopyFailure,.insufficientSpace)
             }
         let token=ChunkedBackupRepository.ReceiptProofCancellation();token.cancel()
-        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        XCTAssertThrowsError(try repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:token,progress:nil,currentReceipt:{f.receipt},consume:{_ in true})) {
                 XCTAssertTrue($0 is CancellationError)
             }
         let progress=Progress(totalUnitCount:0);progress.cancel()
-        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        XCTAssertThrowsError(try repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:.init(),progress:progress,currentReceipt:{f.receipt},consume:{_ in true})) {
                 XCTAssertTrue($0 is CancellationError)
             }
@@ -299,7 +317,8 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
             var checks=0
             let token=ChunkedBackupRepository.ReceiptProofCancellation()
             let progress=Progress(totalUnitCount:0)
-            f.repository.availableBytes={_ in
+            var repository=f.repository
+            repository.availableBytes={_ in
                 checks+=1
                 if checks>1 {
                     if mode==0 {return 0}
@@ -308,7 +327,7 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
                 return Int64.max
             }
             do {
-                _=try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+                _=try repository.withDatedReceiptCopy(f.receipt,support:f.support,
                     cancellation:token,progress:progress,currentReceipt:{f.receipt},consume:{_ in
                         XCTFail("Stopped staging must not reach consumer")
                         return true
@@ -331,7 +350,8 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         XCTAssertEqual(empties.count,80)
         XCTAssertLessThan(f.selected.files.reduce(Int64(0)){$0+$1.bytes},16*1024*1024)
         var partialCount:Int?,entered=false
-        f.repository.availableBytes={_ in
+        var repository=f.repository
+        repository.availableBytes={_ in
             // The actual producer yielded many zero-byte files. Byte-only
             // capacity polling would miss this partial metadata inventory.
             if let scopes=try? self.scopeNames(f),scopes.count==1,
@@ -343,7 +363,7 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
             }
             return Int64.max
         }
-        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        XCTAssertThrowsError(try repository.withDatedReceiptCopy(f.receipt,support:f.support,
             cancellation:.init(),progress:nil,currentReceipt:{f.receipt},consume:{_ in entered=true;return true})) {
                 XCTAssertEqual($0 as? ChunkedBackupRepository.DatedCopyFailure,.insufficientSpace)
             }
@@ -384,9 +404,10 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     func testActualAncestorScopedProtectionAndRevokedEscapedView() throws {
         let f=try fixture();defer {dispose(f)}
         try requireActualProtectionCapability(f)
-        f.repository.denyReceiptScratchAscentAboveParentForTesting=true
+        var repository=f.repository
+        repository.denyReceiptScratchAscentAboveParentForTesting=true
         var escaped:ChunkedBackupRepository.DatedReceiptCopyLease?
-        _=try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+        _=try repository.withDatedReceiptCopy(f.receipt,support:f.support,
                 cancellation:.init(),progress:nil,currentReceipt:{f.receipt}){ lease in
                 escaped=lease
                 let privateScope=try self.stage(f)
@@ -593,6 +614,81 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
             XCTFail("Consumer cancellation cannot be swallowed")
         } catch {}
         XCTAssertTrue(entered)
+        XCTAssertTrue(try scopeNames(f).isEmpty)
+        try originalUnchanged(f)
+    }
+
+    func testLastOverridableProgressGetterMutationFailsBeforeTerminalProof() throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        // The same small real producer fixture, once normally, establishes
+        // the actual number of queries to this overridable getter.
+        var last=0
+        let baseline=QueryProgress(totalUnitCount:0)
+        baseline.onQuery={last+=1}
+        _=try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+            cancellation:.init(),progress:baseline,currentReceipt:{f.receipt},consume:{_ in true})
+        baseline.onQuery=nil
+        XCTAssertGreaterThan(last,0);XCTAssertTrue(try scopeNames(f).isEmpty)
+        let source=f.repository.root.appendingPathComponent("snapshots/"+f.selected.id+".json")
+        var foreign=f.originalManifest
+        foreign[foreign.startIndex]^=0x01
+        var query=0,injected=false,afterConsumer=false,injectionError:Error?
+        let progress=QueryProgress(totalUnitCount:0)
+        progress.onQuery={
+            query+=1
+            if query==last {
+                do {
+                    // Old code queried Progress even after exact cleanup and
+                    // the final source manifest check. The last permitted
+                    // query must instead occur before the complete terminal
+                    // proof, while its original private scope is still held.
+                    XCTAssertTrue(afterConsumer)
+                    XCTAssertFalse(try self.scopeNames(f).isEmpty)
+                    try foreign.write(to:source)
+                    injected=true
+                } catch {injectionError=error}
+            }
+        }
+        defer {progress.onQuery=nil;try? f.originalManifest.write(to:source)}
+        XCTAssertThrowsError(try f.repository.withDatedReceiptCopy(f.receipt,support:f.support,
+            cancellation:.init(),progress:progress,currentReceipt:{f.receipt},consume:{_ in
+                afterConsumer=true;return true
+            }))
+        XCTAssertTrue(injected);XCTAssertNil(injectionError);XCTAssertEqual(query,last)
+        // The synthetic adversary changed the manifest; the operation must
+        // neither accept nor rewrite/repair that changed source.
+        XCTAssertEqual(try Data(contentsOf:source),foreign)
+        XCTAssertTrue(try scopeNames(f).isEmpty)
+        try f.originalManifest.write(to:source)
+        try originalUnchanged(f)
+    }
+
+    func testActorNeverQueriesOverridableProgressAfterOwnedScopeCleanup() async throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        let state=QueryState(),progress=QueryProgress(totalUnitCount:0)
+        let source=f.repository.root.appendingPathComponent("snapshots/"+f.selected.id+".json")
+        var corrupted=f.originalManifest
+        corrupted[corrupted.startIndex]^=0x01
+        let foreign=corrupted
+        progress.onQuery={
+            // This synthetic adversary only acts after the consumer has
+            // returned AND its private scope has vanished. An actor-level
+            // post-return Progress getter is just as unsafe as a repository
+            // getter after cleanup. No such query may occur.
+            if state.didConsume,(try? self.scopeNames(f).isEmpty)==true {
+                state.markInjected()
+                try? foreign.write(to:source)
+            }
+        }
+        defer {progress.onQuery=nil;try? f.originalManifest.write(to:source)}
+        let actor=DailyLocalBackup()
+        let result:Bool=try await actor.withRecordedPriorFullCopy(expectedReceipt:f.receipt,
+            confirmedPrivateDatedInspection:true,supportDirectory:f.support,
+            isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init(),progress:progress,
+            consume:{_ in state.markConsumed();return true})
+        XCTAssertTrue(result);XCTAssertTrue(state.didConsume);XCTAssertFalse(state.didInject)
         XCTAssertTrue(try scopeNames(f).isEmpty)
         try originalUnchanged(f)
     }
