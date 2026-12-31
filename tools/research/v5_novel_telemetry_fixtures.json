@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5-novel-telemetry-fixture-v1",
+  "note": "Aggregate sanitized statistics from 217,975 contiguous rich-schema R18 seconds. Zero raw rows, IDs, or timestamps.",
+  "firmware_reference": "maverick-50.41.1.0.bin",
+  "b73_bits23_sleep_aux": {
+    "0": {"n": 216749, "rr_cov_pct": 58.84, "acc_med": 0.008, "hr_med": 87.0, "sq_med": -5.2126, "sleep_state_0_pct": 54.59},
+    "1": {"n": 27, "rr_cov_pct": 0.0, "acc_med": 0.1349, "hr_med": 117.0, "sq_med": -2.8474, "sleep_state_0_pct": 100.0},
+    "2": {"n": 182, "rr_cov_pct": 18.13, "acc_med": 0.1293, "hr_med": 106.0, "sq_med": -3.1726, "sleep_state_0_pct": 100.0},
+    "3": {"n": 1017, "rr_cov_pct": 1.47, "acc_med": 0.1511, "hr_med": 115.0, "sq_med": -2.8466, "sleep_state_0_pct": 100.0}
+  },
+  "b24_bits": {
+    "bit6_false": {"n": 211653, "rr_cov_pct": 57.41},
+    "bit6_true": {"n": 6322, "rr_cov_pct": 95.95},
+    "bit7_false_hr_rr_mae": 5.704,
+    "bit7_true_hr_rr_mae": 9.307,
+    "bit6_matches_b28_bit6": 217965,
+    "total_rows": 217975
+  },
+  "b27_bit15": {
+    "false": {"n": 217502, "hr0_pct": 0.01, "rr_cov_pct": 58.53},
+    "true": {"n": 473, "hr0_pct": 0.63, "rr_cov_pct": 58.14}
+  },
+  "rr_dropout_runs": {"n_runs": 3705, "p50_s": 1.0, "p90_s": 55.0, "p99_s": 372.84, "max_s": 2425, "pct_le_3s": 73.47, "pct_ge_60s": 9.15},
+  "subsec_1s_phase_jitter": {"nonzero_pct": 0.21, "abs_p50": 0.0, "abs_p95": 0.0, "abs_max_ticks": 3277},
+  "skin_temp_unchanged_1s_pct": 30.72,
+  "active_stepping_cadence": {
+    "walk_ac1": {"n": 4656, "cad_med": 126.0, "step_delta_spm_mean": 103.9},
+    "run_ac2": {"n": 21, "cad_med": 67.0, "step_delta_spm_mean": 174.3}
+  }
+}
