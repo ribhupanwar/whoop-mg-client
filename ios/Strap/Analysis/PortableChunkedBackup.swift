@@ -780,6 +780,58 @@ enum PortableChunkedBackup {
 
     // MARK: - Multipart Classic-ZIP Transport (> 4 GiB / > 65,534 entries)
 
+    enum PackagedOutput: Equatable {
+        case singleZIP(URL)
+        case multipart(directory: URL, partCount: Int, totalLogicalBytes: Int64)
+    }
+
+    static func requiresMultipart(entryCount: Int, totalBytes: UInt64, overheadBytes: UInt64) -> Bool {
+        if entryCount > maximumPhysicalEntries || totalBytes > maximumPhysicalZIPBytes {
+            return true
+        }
+        return overheadBytes > maximumPhysicalZIPBytes - totalBytes
+    }
+
+    /// Automatically emits a classic single ZIP when within classic limits,
+    /// or a verified `strap-multipart-backup-v1` directory when exceeding
+    /// 4 GiB physical bytes or 65,534 entries.
+    static func packageAuto(
+        layout: Layout,
+        repository: ChunkedBackupRepository,
+        destinationDirectory: URL,
+        maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
+        maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries,
+        cancellation: Progress? = nil,
+        alreadyVerified: Bool = false
+    ) throws -> PackagedOutput {
+        let validated = try validateLayout(layout.snapshot)
+        let paths = [marker] + validated.names.sorted().map(chunkPath)
+        let overhead = UInt64(paths.reduce(22) { $0 + 76 + 2 * $1.utf8.count })
+        var estimatedBytes: UInt64 = 0
+        for path in paths {
+            let url = repository.root.appendingPathComponent(path)
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value {
+                let (sum, overflow) = estimatedBytes.addingReportingOverflow(size)
+                estimatedBytes = overflow ? UInt64.max : sum
+            }
+        }
+        if requiresMultipart(entryCount: paths.count, totalBytes: estimatedBytes, overheadBytes: overhead) {
+            let result = try packageMultipart(
+                layout: validated,
+                repository: repository,
+                destinationDirectory: destinationDirectory,
+                maxPartBytes: maxPartBytes,
+                maxPartEntries: maxPartEntries,
+                cancellation: cancellation
+            )
+            return .multipart(directory: result.directory, partCount: result.manifest.partCount,
+                              totalLogicalBytes: result.manifest.totalLogicalBytes)
+        }
+        let zipURL = try package(validated, repository: repository, cancellation: cancellation,
+                                 destinationDirectory: destinationDirectory, alreadyVerified: alreadyVerified)
+        return .singleZIP(zipURL)
+    }
+
     /// Packages a validated chunked repository snapshot into verified classic-ZIP
     /// parts (`strap-multipart-backup-v1`) so backups exceeding 4 GiB or 65,534
     /// entries remain directly readable across Google Drive, Dropbox, and iCloud Drive.
@@ -801,18 +853,37 @@ enum PortableChunkedBackup {
         try metadata.write(to: markerURL, options: .atomic)
         defer { try? fm.removeItem(at: markerURL) }
         let paths = [marker] + validated.names.sorted().map(chunkPath)
+        var totalPhysical: UInt64 = 0
+        for path in paths {
+            let url = repository.root.appendingPathComponent(path)
+            let size = try regularSize(url, maximum: path == marker ? maximumManifestBytes : ChunkedBackupRepository.chunkSize + 1)
+            let (sum, overflow) = totalPhysical.addingReportingOverflow(size)
+            guard !overflow else { throw failure("Multipart backup size overflow; saved preparation retained.") }
+            totalPhysical = sum
+        }
+        let reserve = ChunkedBackupRepository.defaultReserveBytes
+        guard let destinationFree = ChunkedBackupRepository.freeBytes(destinationDirectory),
+              destinationFree > reserve,
+              totalPhysical <= UInt64(destinationFree - reserve) else {
+            throw failure("Insufficient storage to package multipart backup; saved preparation retained.")
+        }
         let outputDir = destinationDirectory.appendingPathComponent("STRAP-multipart-backup-" + UUID().uuidString, isDirectory: true)
-        let manifest = try MultipartBackupArchive.createArchive(
-            sourceRoot: repository.root,
-            relativePaths: paths,
-            outputDirectory: outputDir,
-            snapshotID: validated.snapshot.id,
-            maxPartBytes: maxPartBytes,
-            maxPartEntries: maxPartEntries,
-            cancellation: cancellation
-        )
-        _ = try MultipartBackupArchive.verifyArchive(at: outputDir, cancellation: cancellation)
-        return (outputDir, manifest)
+        do {
+            let manifest = try MultipartBackupArchive.createArchive(
+                sourceRoot: repository.root,
+                relativePaths: paths,
+                outputDirectory: outputDir,
+                snapshotID: validated.snapshot.id,
+                maxPartBytes: maxPartBytes,
+                maxPartEntries: maxPartEntries,
+                cancellation: cancellation
+            )
+            _ = try MultipartBackupArchive.verifyArchive(at: outputDir, cancellation: cancellation)
+            return (outputDir, manifest)
+        } catch {
+            try? fm.removeItem(at: outputDir)
+            throw error
+        }
     }
 
     /// Verifies and restores a `strap-multipart-backup-v1` directory through

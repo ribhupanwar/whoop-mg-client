@@ -10,6 +10,7 @@ enum SleepRecoveryVault {
     }
     static let keys: Set<String> = BandMetricsStorage.legacyKeys
     private static let retainedEvidenceKeys = keys.union(["strap.live.rr.samples.v1"])
+    private static let maintenanceLock = NSLock()
     static func preserve(_ data: Data, key: String, directory: URL = directory, compress: Bool = false) throws {
         guard retainedEvidenceKeys.contains(key) else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -76,13 +77,20 @@ enum SleepRecoveryVault {
     /// Resumable, fail-closed migration of existing uncompressed `.json` vault
     /// entries to `.json.zlib`. Never removes an original `.json` until the
     /// `.json.zlib` copy decompresses byte-identically to the original.
+    /// Non-blocking single-flight lock prevents concurrent compaction races.
     @discardableResult
     static func compactLegacyFiles(directory: URL = directory, cancelled: () -> Bool = { false }) -> CompactionReport {
         var report = CompactionReport()
+        guard maintenanceLock.try() else { return report }
+        defer { maintenanceLock.unlock() }
         let fm = FileManager.default
         guard fm.fileExists(atPath: directory.path),
               let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) else {
             return report
+        }
+        // Clean only interrupted `.zlib.tmp` staging files from an earlier crash.
+        for stale in entries where stale.lastPathComponent.hasSuffix(".json.zlib.tmp") {
+            try? fm.removeItem(at: stale)
         }
         for url in entries where url.pathExtension == "json" {
             if cancelled() { break }

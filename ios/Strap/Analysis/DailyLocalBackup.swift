@@ -263,11 +263,11 @@ actor DailyLocalBackup {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             // The opted-in cap never removes old interrupted artifacts or
             // prunes existing backups to make room.
-            if repositoryLimit == nil, budgetStillSelected() {
+            if repositoryLimit == nil, budgetStillSelected(), !PortableBackupCoordinator.isAnyJobRunning {
                 Self.removeInterruptedStaging(in: directory)
                 let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
                 _ = SleepRecoveryVault.compactLegacyFiles(directory: vault,
-                    cancelled: { Task<Never, Never>.isCancelled })
+                    cancelled: { Task<Never, Never>.isCancelled || PortableBackupCoordinator.isAnyJobRunning })
             }
             // If a previous commit reached manifest publication but not its
             // receipt, prove an actually recent saved snapshot before skipping.

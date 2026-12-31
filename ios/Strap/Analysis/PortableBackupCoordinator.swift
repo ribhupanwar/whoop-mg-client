@@ -18,6 +18,22 @@ final class PortableBackupCoordinator: ObservableObject {
     static let shared = PortableBackupCoordinator()
     static let stateDefaultsKey = "strap.backup.coordinator.state.v1"
 
+    /// Thread-safe active-job indicator so background maintenance (e.g.
+    /// `SleepRecoveryVault.compactLegacyFiles`) never races with a manual or
+    /// portable backup/restore operation without hopping to `@MainActor`.
+    private static let activeLock = NSLock()
+    private static var _isAnyJobRunning = false
+    static var isAnyJobRunning: Bool {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        return _isAnyJobRunning
+    }
+    private static func setAnyJobRunning(_ value: Bool) {
+        activeLock.lock()
+        _isAnyJobRunning = value
+        activeLock.unlock()
+    }
+
     enum Phase: String, Codable, Equatable {
         case idle
         case preparing
@@ -95,6 +111,7 @@ final class PortableBackupCoordinator: ObservableObject {
     ) -> Bool {
         guard !isRunning else { return false }
         isRunning = true
+        Self.setAnyJobRunning(true)
         let progress = Progress(totalUnitCount: totalBytes ?? 0)
         activeProgress = progress
         persist(phase: .preparing, jobID: jobID, message: "Preparing backup snapshot…", bytesProcessed: 0, totalBytes: totalBytes)
@@ -122,6 +139,7 @@ final class PortableBackupCoordinator: ObservableObject {
                 self?.endBackgroundTaskIfNeeded()
                 #endif
                 self?.isRunning = false
+                Self.setAnyJobRunning(false)
                 self?.activeProgress = nil
                 self?.activeTask = nil
             }
