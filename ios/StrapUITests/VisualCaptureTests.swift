@@ -745,13 +745,34 @@ final class VisualCaptureTests: XCTestCase {
         let row = list.buttons["running.history." + filter]
         let pages = app.collectionViews.matching(NSPredicate(format: "identifier BEGINSWITH %@",
                                                             "running.history.options."))
+        let navBar = app.navigationBars["SAVED ACTIVITIES"]
+        // A scrolled row can report isHittable while hidden under the translucent
+        // navigation bar. Require its complete frame in the unobscured list.
+        func filterIsFullyVisible() -> Bool {
+            guard row.exists, row.isHittable, list.exists, navBar.exists else { return false }
+            let rowFrame = row.frame
+            let listFrame = list.frame
+            let appFrame = app.frame
+            let navBarFrame = navBar.frame
+            let frames = [rowFrame, listFrame, appFrame, navBarFrame]
+            guard frames.allSatisfy({ frame in
+                !frame.isNull && !frame.isInfinite && !frame.isEmpty
+                    && frame.minX.isFinite && frame.minY.isFinite
+                    && frame.maxX.isFinite && frame.maxY.isFinite
+            }) else { return false }
+            let viewport = listFrame.intersection(appFrame)
+            return !viewport.isNull && !viewport.isEmpty
+                && viewport.contains(rowFrame) && rowFrame.minY >= navBarFrame.maxY
+        }
         XCTAssertEqual(pages.count, 0, "No filter option page may be open before scrolling history")
         for _ in 0..<4 {
-            if row.exists && row.isHittable { break }
+            if filterIsFullyVisible() { break }
             XCTAssertEqual(pages.count, 0, "No filter option page may be open while scrolling")
             list.swipeDown()
         }
         assertHittable(row, "History " + filter + " filter must be reachable")
+        XCTAssertTrue(filterIsFullyVisible(),
+                      "History " + filter + " filter must be fully visible below the navigation bar")
         row.tap()
         return app.collectionViews["running.history.options." + filter]
     }
