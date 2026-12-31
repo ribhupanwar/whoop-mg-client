@@ -50,6 +50,18 @@ class HistoryColumnarCodecTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length mismatch"):
             decode_block(bytes(block[:-1]))
 
+    def test_golden_fixture_round_trip_with_negative_zero_ex(self) -> None:
+        import base64
+        from pathlib import Path
+
+        fixture = json.loads(Path("tests/fixtures/scol0001_golden.json").read_text(encoding="utf-8"))
+        block = base64.b64decode(fixture["block_b64"])
+        expected = [(r["unix"], base64.b64decode(r["payload_b64"])) for r in fixture["rows"]]
+        restored = decode_block(block)
+        self.assertEqual(restored, expected)
+        # Ensure negative zero byte sequence survived exactly
+        self.assertIn(b'"gravityYG":-0', restored[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()
