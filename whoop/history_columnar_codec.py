@@ -66,14 +66,26 @@ def encode_envelope(rows: list[tuple[int, bytes]]) -> bytes:
                     cols[k] = {"__d__": _delta_encode_ints(vals)}
                 else:
                     cols[k] = vals
-            env = json.dumps(
+            base_env = json.dumps(
                 {"v": SUPPORTED_ENVELOPE_VERSION, "mode": "col_json", "unix_d": unix_deltas, "cols": cols},
                 separators=(",", ":"),
                 sort_keys=True,
             ).encode("utf-8")
-            # Guarantee exact byte-for-byte payload preservation (whitespace/key-order)
-            if [p.decode("utf-8") for _, p in decode_envelope(env)] == raw_utf8:
-                return env
+            re_rows = decode_envelope(base_env)
+            ex: dict[str, str] = {}
+            for idx_r, (_, re_bytes) in enumerate(re_rows):
+                if re_bytes != rows[idx_r][1]:
+                    ex[str(idx_r)] = base64.b64encode(rows[idx_r][1]).decode("ascii")
+            if len(ex) * 20 < len(rows):
+                payload_obj: dict[str, Any] = {
+                    "v": SUPPORTED_ENVELOPE_VERSION,
+                    "mode": "col_json",
+                    "unix_d": unix_deltas,
+                    "cols": cols,
+                }
+                if ex:
+                    payload_obj["ex"] = ex
+                return json.dumps(payload_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
     except Exception:
         pass
 
@@ -105,6 +117,7 @@ def decode_envelope(envelope_bytes: bytes) -> list[tuple[int, bytes]]:
         raise ValueError(f"unsupported columnar mode: {mode!r}")
 
     cols = env["cols"]
+    ex = env.get("ex") or {}
     hdr_keys = sorted(k[7:] for k in cols if k.startswith("header."))
     top_keys = sorted(k for k in cols if not k.startswith("header."))
 
@@ -122,6 +135,10 @@ def decode_envelope(envelope_bytes: bytes) -> list[tuple[int, bytes]]:
 
     rows: list[tuple[int, bytes]] = []
     for i, u in enumerate(unix_vals):
+        ov = ex.get(str(i))
+        if ov is not None:
+            rows.append((u, base64.b64decode(ov)))
+            continue
         obj: dict[str, Any] = {}
         if hdr_keys:
             obj["header"] = {hk: hmap[hk][i] for hk in hdr_keys if hmap[hk][i] is not None}

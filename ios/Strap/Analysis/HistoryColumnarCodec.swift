@@ -117,9 +117,15 @@ enum HistoryColumnarCodec {
         var tmap: [String: [Any]] = [:]
         for tk in topKeys { tmap[tk] = try decodeCol(tk) }
 
+        let ex = env["ex"] as? [String: String] ?? [:]
         var rows: [Row] = []
         rows.reserveCapacity(unixVals.count)
         for i in 0..<unixVals.count {
+            if let ov = ex[String(i)] {
+                guard let payload = Data(base64Encoded: ov) else { throw CodecError.invalidEnvelope }
+                rows.append(Row(unix: unixVals[i], payload: payload))
+                continue
+            }
             var obj: [String: Any] = [:]
             if !hdrKeys.isEmpty {
                 var hdr: [String: Any] = [:]
