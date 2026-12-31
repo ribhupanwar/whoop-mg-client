@@ -652,8 +652,8 @@ private struct BackupRestoreSettingsView: View {
                     .font(.caption.monospaced()).textSelection(.enabled)
             }
             if let matched=datedReadbackObservation {
-                Text("Selected ZIP bytes matched the older snapshot "+matched.date.formatted()
-                    +" at "+matched.matchedAt.formatted()+". Exact length and SHA-256 matched when read. This does not prove off-device availability, future provider access, a restored backup, or current backup coverage.")
+                Text("Selected ZIP bytes matched the older snapshot "+matched.date.formatted() +
+                    " at "+matched.matchedAt.formatted()+". Exact length and SHA-256 matched when read. This does not prove off-device availability, future provider access, a restored backup, or current backup coverage.")
                     .font(.footnote).accessibilityIdentifier("backup.dated.readbackMatched")
             }
             Text("A Files handoff does not prove destination bytes, off-device availability or cloud upload. Keep STRAP installed and your existing data until an independent saved copy matches the ZIP checksum and an isolated restore is verified. No automatic cleanup is offered for this dated preparation.")
