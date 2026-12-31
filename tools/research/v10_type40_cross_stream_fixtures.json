@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "batch": "V10",
+  "firmware_reference": "maverick-50.41.1.0.bin",
+  "firmware_reference_sha256": "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80",
+  "telemetry_checkpoint_version": "50.44.1.0",
+  "binary_equivalence_assumed": false,
+  "reference_stream_disclaimer": "Type-40 live_rr_record is a separate telemetry stream, NOT clinical ECG ground truth.",
+  "burst_cap_and_peak_count_specs": {
+    "burst_index_cap_hex": "0x1cc",
+    "burst_index_cap_s": 460,
+    "inner27_nibble_payload": "75_sample_3s_quantized_diff_snapshot_230B",
+    "inner25_bit6_helper_va": "0x000abab8",
+    "inner25_bit6_peak_threshold_ieee754_hex": "0x3ea1e89b",
+    "inner25_bit6_peak_threshold_db": -10.0,
+    "inner25_bit6_min_smoothed_peaks_exclusive": 5
+  },
+  "type40_live_rr_total_matched_s": 414659,
+  "cross_stream_type40_by_inner25_bit": {
+    "0": {"n_on": 56682, "mae_on": 13.883, "rmse_on": 22.616, "ge10_on_pct": 35.57, "n_off": 357977, "mae_off": 4.735, "rmse_off": 10.462, "ge10_off_pct": 8.29},
+    "3": {"n_on": 0, "mae_on": null, "rmse_on": null, "ge10_on_pct": null, "n_off": 414659, "mae_off": 5.986, "rmse_off": 12.822, "ge10_off_pct": 12.02},
+    "4": {"n_on": 3898, "mae_on": 21.242, "rmse_on": 29.394, "ge10_on_pct": 58.39, "n_off": 410761, "mae_off": 5.841, "rmse_off": 12.561, "ge10_off_pct": 11.58},
+    "5": {"n_on": 120853, "mae_on": 12.743, "rmse_on": 21.032, "ge10_on_pct": 32.75, "n_off": 293806, "mae_off": 3.206, "rmse_off": 7.077, "ge10_off_pct": 3.49},
+    "6": {"n_on": 48916, "mae_on": 17.413, "rmse_on": 25.793, "ge10_on_pct": 46.81, "n_off": 365743, "mae_off": 4.457, "rmse_off": 9.871, "ge10_off_pct": 7.37},
+    "7": {"n_on": 17969, "mae_on": 8.551, "rmse_on": 15.099, "ge10_on_pct": 21.67, "n_off": 396690, "mae_off": 5.869, "rmse_off": 12.71, "ge10_off_pct": 11.58}
+  },
+  "r20_r21_byte_variability": {
+    "R20": {"n": 197, "len": 2128, "const_bytes": 1779, "always_zero_bytes": 1714, "variable_bytes": 349},
+    "R21": {"n": 197, "len": 1232, "const_bytes": 22, "always_zero_bytes": 12, "variable_bytes": 1210}
+  }
+}

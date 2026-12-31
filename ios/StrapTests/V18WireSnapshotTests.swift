@@ -202,4 +202,23 @@ final class V18WireSnapshotTests: XCTestCase {
             XCTAssertEqual(sample.strapFitState2Flag, fit == 2)
         }
     }
+
+    func testCardiacFlagDiagnosticBitsAndBurstStartParity() throws {
+        var inner = [UInt8](repeating: 0, count: 112)
+        inner[0] = 0x2F
+        inner[1] = 18
+        inner[2] = 0x80
+        inner[7] = 0x00; inner[8] = 0x56; inner[9] = 0x53; inner[10] = 0x6B
+        inner[14] = 74
+        inner[25] = 0xD1 // bits 0, 4, 6, 7
+        inner[27] = 0x80 // burst-start marker
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(sample.ppgGateBit0Flag, true)
+        XCTAssertEqual(sample.strapFitState2Flag, false)
+        XCTAssertEqual(sample.ch1SpectralRatioLowFlag, true)
+        XCTAssertEqual(sample.ch2SpectralRatioLowFlag, false)
+        XCTAssertEqual(sample.multimodalPeaksFlag, true)
+        XCTAssertEqual(sample.fftHRDisagreementFlag, true)
+        XCTAssertEqual(sample.spectralBurstStartFlag, true)
+    }
 }
