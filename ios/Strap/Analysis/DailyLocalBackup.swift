@@ -362,6 +362,7 @@ actor DailyLocalBackup {
     static func repository(in directory: URL, keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore) -> ChunkedBackupRepository {
         var repository = ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
         repository.keys = try? BackupEncryptionManager(store: keyStore).keys(repositoryRoot: repository.root)
+        repository.compressionLevel = 6
         return repository
     }
 
