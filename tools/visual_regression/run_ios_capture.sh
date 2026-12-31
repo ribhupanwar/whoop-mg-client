@@ -84,10 +84,13 @@ fi
 # Retain the optional DEBUG/design-preview-only navigation trace without
 # reading other app files or changing the original XCTest status.
 if app_container=$(xcrun simctl get_app_container "$device" com.ribhupanwar.strap data 2>/dev/null); then
-    if ! python3 - "$app_container/Library/Caches/STRAPTabNavigationTrace" "$output/report/tab-navigation-trace" <<'PYTRACE'
+    if ! python3 - "$app_container/Library/Caches/STRAPTabNavigationTrace" "$output/report/tab-navigation-trace" \
+        "$app_container/Library/Caches/STRAPActivitySheetTrace" "$output/report/activity-sheet-trace" <<'PYTRACE'
 from pathlib import Path
 import itertools, json, math, os, re, stat, sys, uuid
-source, destination = map(Path, sys.argv[1:])
+if len(sys.argv) not in {3, 5}:
+    raise SystemExit("expected tab trace paths and optionally activity trace paths")
+source, destination = map(Path, sys.argv[1:3])
 tabs = {"home", "health", "humans", "train", "plan", "more"}
 tops = {"empty", "sleepAnalysis", "settings", "other"}
 events = {"rootAppeared", "rootConfigured", "activeStart", "activeEnd", "inactive", "background",
@@ -134,8 +137,40 @@ def validated(data):
         return output if len(output) <= 32 * 1024 else None
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return None
-if source.is_dir() and not source.is_symlink():
-    pattern = re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl")
+activity_events = {"screen.appeared", "screen.disappeared", "scene.changed", "history.tap.before",
+                   "history.tap.after", "selection.changed", "history.appeared", "history.disappeared"}
+activity_selections = {"none", "history", "strainTarget", "workoutOptions"}
+def validated_activity(data):
+    try:
+        lines = data.splitlines()
+        if not 0 < len(lines) <= 128:
+            return None
+        canonical = []
+        for ordinal, line in enumerate(lines):
+            item = json.loads(line, object_pairs_hook=unique_object)
+            if (type(item) is not dict or set(item) != {"ordinal", "uptime", "event", "snapshot"}
+                    or type(item["ordinal"]) is not int or item["ordinal"] != ordinal):
+                return None
+            if item["event"] not in activity_events or not finite(item["uptime"]) or item["uptime"] < 0:
+                return None
+            snap = item["snapshot"]
+            required = {"screenID", "selection", "pickerOpen", "sceneActive", "showsPrestart"}
+            if type(snap) is not dict or set(snap) != required:
+                return None
+            if str(uuid.UUID(snap["screenID"])) != snap["screenID"].lower():
+                return None
+            if snap["selection"] not in activity_selections:
+                return None
+            if any(type(snap[k]) is not bool for k in ("pickerOpen", "sceneActive", "showsPrestart")):
+                return None
+            canonical.append(json.dumps(item, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        output = b"\n".join(canonical) + b"\n"
+        return output if len(output) <= 32 * 1024 else None
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        return None
+def copy_traces(source, destination, pattern, validate):
+    if not source.is_dir() or source.is_symlink():
+        return
     directory_fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         with os.scandir(directory_fd) as entries:
@@ -153,12 +188,20 @@ if source.is_dir() and not source.is_symlink():
                     data = handle.read(32 * 1024 + 1)
             except OSError:
                 continue
-            output = validated(data) if 0 < len(data) <= 32 * 1024 else None
+            output = validate(data) if 0 < len(data) <= 32 * 1024 else None
             if output is not None:
                 destination.mkdir(parents=True, exist_ok=True)
                 (destination / name).write_bytes(output)
     finally:
         os.close(directory_fd)
+copy_traces(source, destination,
+    re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
+    validated)
+if len(sys.argv) == 5:
+    activity_source, activity_destination = map(Path, sys.argv[3:5])
+    copy_traces(activity_source, activity_destination,
+        re.compile(r"activity-sheet-(?:prestart|populated)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
+        validated_activity)
 PYTRACE
     then
         printf 'Warning: optional synthetic navigation trace copy failed.\n' >&2

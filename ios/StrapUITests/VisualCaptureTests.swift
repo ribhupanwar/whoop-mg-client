@@ -462,7 +462,7 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testActivityPrestartAndSavedHistoryRemainReachable() throws {
-        let app = launch(arguments: ["--preview-activity"])
+        let app = launch(arguments: ["--preview-activity", "--trace-activity-sheet"])
         let start = app.buttons["running.startActivity"]
         XCTAssertTrue(start.waitForExistence(timeout: 12))
         let history = app.buttons["running.history"]
@@ -727,7 +727,8 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     private func openSavedHistoryFixture(timeZone: String = "UTC") -> XCUIApplication {
-        let app = launch(arguments: ["--preview-activity", "--activity-history-fixture"], timeZone: timeZone)
+        let app = launch(arguments: ["--preview-activity", "--activity-history-fixture", "--trace-activity-sheet"],
+                         timeZone: timeZone)
         let button = app.buttons["running.history"]
         XCTAssertTrue(button.waitForExistence(timeout: 8))
         assertHittable(button, "Saved activities must be reachable")

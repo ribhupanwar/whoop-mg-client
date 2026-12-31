@@ -65,6 +65,7 @@ struct GPSRunView: View {
     private let reservesRootNavigationBar: Bool
     #if DEBUG && targetEnvironment(simulator)
     private let historyFixture: VisualCaptureFixtures.SavedHistory?
+    @State private var activityTraceID = UUID()
     #endif
 
     init(reservesRootNavigationBar: Bool = false) {
@@ -174,18 +175,27 @@ struct GPSRunView: View {
             workoutScreenVisible = true
             updateIdleTimer()
             reconcilePrestartLease()
+            #if DEBUG && targetEnvironment(simulator)
+            traceActivitySheet("screen.appeared")
+            #endif
         }
         .onDisappear {
             workoutScreenVisible = false
             countdown.cancel()
             restoreIdleTimer()
             reconcilePrestartLease()
+            #if DEBUG && targetEnvironment(simulator)
+            traceActivitySheet("screen.disappeared")
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { recorder.refreshLocationServices() }
             else { countdown.cancel() }
             updateIdleTimer()
             reconcilePrestartLease()
+            #if DEBUG && targetEnvironment(simulator)
+            traceActivitySheet("scene.changed")
+            #endif
         }
         .onChange(of: activitySheet) { _, _ in traceActivitySheet("selection.changed") }
         .onChange(of: keepScreenOn) { _, _ in updateIdleTimer() }
@@ -282,6 +292,12 @@ struct GPSRunView: View {
         #if DEBUG && targetEnvironment(simulator)
         guard StrapMotion.capturingFixture else { return }
         print("STRAP_ACTIVITY_SHEET event=\(event) selection=\(activitySheet?.rawValue ?? "none") picker=\(showPicker)")
+        guard let trace = FixtureActivitySheetTrace.shared,
+              let kind = FixtureActivitySheetTrace.EventKind(rawValue: event),
+              let selection = FixtureActivitySheetTrace.Selection(rawValue: activitySheet?.rawValue ?? "none")
+        else { return }
+        trace.record(kind, snapshot: .init(screenID: activityTraceID, selection: selection,
+            pickerOpen: showPicker, sceneActive: scenePhase == .active, showsPrestart: showsPrestart))
         #endif
     }
 
