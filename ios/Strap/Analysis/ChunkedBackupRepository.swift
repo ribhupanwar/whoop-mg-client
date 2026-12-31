@@ -2864,10 +2864,17 @@ struct ChunkedBackupRepository {
                 }
                 var digest = SHA256()
                 var count: Int64 = 0
-                while let data = try input.read(upToCount: ChunkedBackupRepository.chunkSize), !data.isEmpty {
-                    if cancelled() { throw CancellationError() }
-                    guard Int64(data.count) <= file.bytes - count else { throw Self.failure }
-                    digest.update(data: data); count += Int64(data.count)
+                while true {
+                    let consumed = try autoreleasepool { () -> Bool in
+                        guard let data = try input.read(upToCount: ChunkedBackupRepository.chunkSize), !data.isEmpty else {
+                            return false
+                        }
+                        if cancelled() { throw CancellationError() }
+                        guard Int64(data.count) <= file.bytes - count else { throw Self.failure }
+                        digest.update(data: data); count += Int64(data.count)
+                        return true
+                    }
+                    if !consumed { break }
                 }
                 var information = stat()
                 guard fstat(input.fileDescriptor, &information) == 0, FileStamp(information) == before,
@@ -3004,17 +3011,24 @@ struct ChunkedBackupRepository {
             let url=datedStageURL.appendingPathComponent(path)
             try verifyDatedOwnedProtection(url,fd:input.fileDescriptor,node:expected.node,directory:false)
             var hash=SHA256(),count:Int64=0
-            while let data=try input.read(upToCount:ChunkedBackupRepository.chunkSize),!data.isEmpty {
-                if cancelled(){throw CancellationError()}
-                guard Int64(data.count)<=item.bytes-count else {throw DatedCopyFailure.scopeUnavailable}
-                hash.update(data:data);count+=Int64(data.count)
-                try consume(data)
-                if cancelled(){throw CancellationError()}
-                var current=stat()
-                guard fstat(input.fileDescriptor,&current)==0,FileStamp(current)==expected
-                else {throw DatedCopyFailure.scopeUnavailable}
-                try checkWhileStaging()
-                try verifyDatedOwnedProtection(url,fd:input.fileDescriptor,node:expected.node,directory:false)
+            while true {
+                let consumed = try autoreleasepool { () -> Bool in
+                    guard let data=try input.read(upToCount:ChunkedBackupRepository.chunkSize),!data.isEmpty else {
+                        return false
+                    }
+                    if cancelled(){throw CancellationError()}
+                    guard Int64(data.count)<=item.bytes-count else {throw DatedCopyFailure.scopeUnavailable}
+                    hash.update(data:data);count+=Int64(data.count)
+                    try consume(data)
+                    if cancelled(){throw CancellationError()}
+                    var current=stat()
+                    guard fstat(input.fileDescriptor,&current)==0,FileStamp(current)==expected
+                    else {throw DatedCopyFailure.scopeUnavailable}
+                    try checkWhileStaging()
+                    try verifyDatedOwnedProtection(url,fd:input.fileDescriptor,node:expected.node,directory:false)
+                    return true
+                }
+                if !consumed {break}
             }
             var current=stat()
             guard fstat(input.fileDescriptor,&current)==0,FileStamp(current)==expected,

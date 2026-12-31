@@ -152,6 +152,62 @@ final class DatedPortableZIP32Tests:XCTestCase {
     private func u16(_ d:Data,_ i:Int)->Int {Int(d[i]) | (Int(d[i+1])<<8)}
     private func u32(_ d:Data,_ i:Int)->Int {u16(d,i) | (u16(d,i+2)<<16)}
 
+    /// Exercise both stored-member and later repeated logical-chunk reads
+    /// with the existing verifier, using only a bounded synthetic archive.
+    /// The exact read trace selects the same body at each proof stage.
+    func testPooledReadbackPreservesExactBytesAndRejectsShortCancelOrChangedBody()throws {
+        struct Read:Hashable {
+            let offset:UInt64
+            let length:Int
+        }
+        enum Fault:CaseIterable, Equatable {case short,cancel,changed}
+        let root=try root();defer {try? FileManager.default.removeItem(at:root)}
+        let f=try fixture(extraFiles:72)
+        XCTAssertGreaterThan(f.plan.orderedPaths.count,64)
+        let first=try build(f,root:root),second=try build(f,root:root)
+        XCTAssertLessThan(first.1.count,16*1024*1024)
+        XCTAssertEqual(first.1,second.1)
+        XCTAssertEqual(first.0.sha256,second.0.sha256)
+        let archive=first.1
+        var trace=[Read]()
+        try Codec.verifyArchive(f.plan,physicalBytes:UInt64(archive.count),cancellation:.init(),readAt:{offset,n in
+            trace.append(.init(offset:offset,length:n))
+            return archive.subdata(in:Int(offset)..<(Int(offset)+n))
+        })
+        // Only the repeated history chunk is read once as a stored member
+        // and twice in the logical file. No magic physical offset or count.
+        let repeated=Dictionary(grouping:trace.indices,by:{trace[$0]}).values.filter{$0.count==3}
+        XCTAssertEqual(repeated.count,1)
+        let selected=try XCTUnwrap(repeated.first)
+        XCTAssertGreaterThan(trace[selected[0]].length,1)
+        for chosen in [selected[0],selected[2]] {
+            for fault in Fault.allCases {
+                let token=ChunkedBackupRepository.ReceiptProofCancellation()
+                var index=0,injected=false
+                XCTAssertThrowsError(try Codec.verifyArchive(f.plan,physicalBytes:UInt64(archive.count),
+                    cancellation:.init(token),readAt:{offset,n in
+                        let current=index;index+=1
+                        var data=archive.subdata(in:Int(offset)..<(Int(offset)+n))
+                        guard current==chosen else {return data}
+                        XCTAssertEqual(Read(offset:offset,length:n),trace[chosen])
+                        injected=true
+                        switch fault {
+                        case .short:return Data(data.dropLast())
+                        case .cancel:token.cancel()
+                        case .changed:data[data.startIndex] ^= 0x80
+                        }
+                        return data
+                    })) {error in
+                    if fault == .short {XCTAssertEqual(error as? Codec.Failure,.invalidArchive)}
+                    if fault == .cancel {XCTAssertTrue(error is CancellationError)}
+                }
+                XCTAssertTrue(injected)
+                XCTAssertEqual(archive,first.1)
+                XCTAssertEqual(hash(archive),first.0.sha256)
+            }
+        }
+    }
+
     func testIndependentParserRejectsGeometryAliasesCRCAndPayloadDefects()throws {
         let root=try root();defer {try? FileManager.default.removeItem(at:root)}
         let f=try fixture(),archive=try build(f,root:root).1

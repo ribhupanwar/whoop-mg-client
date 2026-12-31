@@ -669,9 +669,16 @@ final class VisualCaptureTests: XCTestCase {
                             includes: ["Archived walk fixture", "Dec 1, 2024"], in: app)
     }
 
-    func testSavedHistoryPeriodTypeEmptyAndResetUTC() throws {
+    // Back is a no-mutation interaction: its own fixture keeps this check
+    // independent of later period/type choices and their timing.
+    func testSavedHistoryBackKeepsPeriodUTC() throws {
         let app = openSavedHistoryFixture()
         assertSavedHistoryBackKeepsPeriod(in: app)
+    }
+
+    func testSavedHistoryPeriodTypeEmptyAndResetUTC() throws {
+        let app = openSavedHistoryFixture()
+        assertSavedHistoryDefaultFilters(in: app)
         chooseSavedHistoryFilter("type", option: "Cycling", key: "workout.cycling", in: app)
         let boundaryID = "running.savedWorkout.00000000-0000-0000-0000-000000000302"
         _ = savedHistoryRow(boundaryID, includes: ["Boundary ride fixture", "Nov 30, 2026"], in: app)
@@ -694,9 +701,21 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "Legacy type remains selected when its only row is older")
         app.buttons["Show all saved activities"].tap()
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        assertSavedHistoryDefaultFilters(in: app)
         _ = savedHistoryRow("running.savedLive.00000000-0000-0000-0000-000000000301",
                             includes: ["Measured live session"], in: app)
+        // Verify that the reset also retained the old archive before the
+        // independent archive-exclusion test opens the exact same fixture.
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
+                            includes: ["Archived walk fixture"], in: app)
+    }
 
+    // This scenario starts from the same verified default filter state as
+    // the first reset. A fresh synthetic history prevents test-order coupling.
+    func testSavedHistoryOlderArchivePeriodExclusionAndResetUTC() throws {
+        let app = openSavedHistoryFixture()
+        assertSavedHistoryDefaultFilters(in: app)
+        let empty = element("running.history.noMatches", in: app)
         chooseSavedHistoryFilter("type", option: "Walk", key: "workout.walk", in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
                             includes: ["Archived walk fixture"], in: app)
@@ -704,8 +723,15 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "Older archive must be excluded by the period, not deleted")
         app.buttons["Show all saved activities"].tap()
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        assertSavedHistoryDefaultFilters(in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
                             includes: ["Archived walk fixture"], in: app)
+    }
+
+    private func assertSavedHistoryDefaultFilters(in app: XCUIApplication) {
+        let list = app.collectionViews["running.savedActivities"]
+        XCTAssertEqual(list.buttons["running.history.period"].label, "Period, All time")
+        XCTAssertEqual(list.buttons["running.history.type"].label, "Activity, All activities")
     }
 
     func testSavedHistoryKolkataLocalDayAndWeekBoundary() throws {

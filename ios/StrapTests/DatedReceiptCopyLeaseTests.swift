@@ -97,7 +97,8 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
             emptyRecoveryFiles:emptyRecoveryFiles)
     }
 
-    private func buildFixture(root:URL,support:URL,documents:URL,encrypted:Bool,emptyRecoveryFiles:Int)throws->Fixture {
+    private func buildFixture(root:URL,support:URL,documents:URL,encrypted:Bool,emptyRecoveryFiles:Int,
+                              recoveryPayload:Data?=nil)throws->Fixture {
         let fm=FileManager.default
         let suite="DatedLease-"+UUID().uuidString
         let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))
@@ -111,13 +112,16 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         }
         let database=try HistoryDatabase(url:support.appendingPathComponent("strap-history-v18.sqlite"))
         try database.commit([sample(100)])
-        if emptyRecoveryFiles>0 {
+        if emptyRecoveryFiles>0 || recoveryPayload != nil {
             // Deliberately zero-byte synthetic files exercise metadata/file
             // count capacity; the real producer records and hashes each.
             let vault=support.appendingPathComponent("sleep-recovery",isDirectory:true)
             try fm.createDirectory(at:vault,withIntermediateDirectories:false)
             for i in 0..<emptyRecoveryFiles {
                 try Data().write(to:vault.appendingPathComponent("empty-\(i).json"))
+            }
+            if let recoveryPayload {
+                try recoveryPayload.write(to:vault.appendingPathComponent("multi-piece.json"))
             }
         }
         let verified=try publish(support:support,documents:documents,defaults:defaults,repository:repository,
@@ -1354,11 +1358,12 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
     // actual native Complete/exclusion probe and all original assertions.
     // No synthetic result is passed to DailyLocalBackup's real dated route.
     private typealias SyntheticScope=ChunkedBackupRepository.SyntheticDatedFixtureScope
-    private func syntheticFixture(encrypted:Bool=false,emptyRecoveryFiles:Int=0)throws->(Fixture,SyntheticScope) {
+    private func syntheticFixture(encrypted:Bool=false,emptyRecoveryFiles:Int=0,
+                                  recoveryPayload:Data?=nil)throws->(Fixture,SyntheticScope) {
         let scope=try SyntheticScope()
         do {
             let f=try buildFixture(root:scope.rootURL,support:scope.supportURL,documents:scope.documentsURL,
-                encrypted:encrypted,emptyRecoveryFiles:emptyRecoveryFiles)
+                encrypted:encrypted,emptyRecoveryFiles:emptyRecoveryFiles,recoveryPayload:recoveryPayload)
             return (f,scope)
         } catch {
             try? scope.dispose()
@@ -1372,6 +1377,36 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
             return
         }
         do {try scope.dispose()} catch {XCTFail("Generated fixture root identity changed; retained")}
+    }
+
+    /// The real producer and same dated engine consume multiple read pieces;
+    /// synthetic protection models remain distinct from physical metadata.
+    func testSimulatorModelPooledMultiPieceSourceAndArchivedBytesRemainExact()throws {
+        let size=ChunkedBackupRepository.chunkSize
+        var payload=Data("\"".utf8)
+        payload.append(Data(repeating:0x61,count:3*size+17))
+        payload.append(0x22)
+        let logicalPath="sleep-recovery/multi-piece.json"
+        let (f,scope)=try syntheticFixture(recoveryPayload:payload)
+        defer {disposeSynthetic(f,scope)}
+        let entry=try XCTUnwrap(f.selected.files.first(where:{$0.path==logicalPath}))
+        XCTAssertEqual(entry.bytes,Int64(payload.count))
+        XCTAssertEqual(entry.chunks.count,4)
+        XCTAssertEqual(entry.sha256,SHA256.hash(data:payload).map{String(format:"%02x",$0)}.joined())
+        let result=try f.repository.testPrepareSyntheticDatedArchive(f.receipt,scope:scope,
+            cancellation:.init(),progress:nil,currentReceipt:{f.receipt})
+        let archive=try PersistenceDiagnostics.fileRecord(result.archiveURL,relativePath:"archive.zip")
+        XCTAssertEqual(UInt64(archive.bytes),result.archiveBytes)
+        XCTAssertEqual(archive.sha256,result.sha256)
+        let preview=try StrapBackup.inspect(result.archiveURL)
+        defer {StrapBackup.discard(preview)}
+        XCTAssertTrue(preview.isDisposable)
+        let recovered=preview.folder.appendingPathComponent(logicalPath)
+        XCTAssertEqual(try Data(contentsOf:recovered),payload)
+        XCTAssertEqual(try PersistenceDiagnostics.fileRecord(recovered,relativePath:logicalPath).sha256,entry.sha256)
+        XCTAssertTrue(try scopeNames(f).isEmpty)
+        XCTAssertEqual(try Data(contentsOf:f.support.appendingPathComponent(logicalPath)),payload)
+        try originalUnchanged(f)
     }
 
     func testSimulatorModelRealV1V2ProducerFullDatedArchiveOnlyContainsOldRows()throws {

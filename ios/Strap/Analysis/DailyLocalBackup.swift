@@ -472,6 +472,59 @@ actor DailyLocalBackup {
         return true
     }
 
+    #if os(iOS)
+    /// Bind the exact recorded local dated artifact before a user selection.
+    /// This is not a new backup or verification receipt. There is no saved
+    /// external URL or bookmark; the request exists only for this picker.
+    func prepareDatedReadback(expectedOperationID:UUID,confirmedReadOnlySelection:Bool,
+        supportDirectory:URL?=nil,isolatedDefaultsSuite:String?=nil,
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation)throws->DatedExternalReadback.Request {
+        guard confirmedReadOnlySelection,!running,
+              let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              let receipt=DatedArchiveHandoff.recorded(defaults),receipt.operationID==expectedOperationID,
+              let support=supportDirectory ?? FileManager.default.urls(
+                for:.applicationSupportDirectory,in:.userDomainMask).first,
+              DatedArchiveHandoff.pendingStatus(support:support,defaults:defaults)
+                == .recorded(operationID:receipt.operationID,date:receipt.date,bytes:receipt.archive.bytes)
+        else {throw DatedExternalReadback.Failure.staleArtifact}
+        if cancellation.isCancelled {throw CancellationError()}
+        return .init(id:UUID(),artifact:receipt)
+    }
+
+    /// After an explicit open-in-place Files selection, reverify the exact
+    /// old local artifact before and after an independent bounded read of
+    /// the selected ZIP. Only the observed matching bytes/time are returned.
+    /// No restore, file mutation, external receipt, or new automatic freshness.
+    func verifyDatedSelectedCopy(_ request:DatedExternalReadback.Request,selected:URL,
+        supportDirectory:URL?=nil,isolatedDefaultsSuite:String?=nil,
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation)throws->DatedExternalReadback.Observation {
+        guard !running,let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              request.artifact.valid,DatedArchiveHandoff.recorded(defaults)==request.artifact,
+              let support=supportDirectory ?? FileManager.default.urls(
+                for:.applicationSupportDirectory,in:.userDomainMask).first
+        else {throw DatedExternalReadback.Failure.staleArtifact}
+        if cancellation.isCancelled {throw CancellationError()}
+        let original:URL
+        do {original=try DatedArchiveHandoff.reverify(support:support,expected:request.artifact,token:cancellation)}
+        catch is CancellationError {throw CancellationError()}
+        catch {throw DatedExternalReadback.Failure.staleArtifact}
+        guard DatedArchiveHandoff.recorded(defaults)==request.artifact else {throw DatedExternalReadback.Failure.staleArtifact}
+        let matchedAt=try DatedExternalReadback.readSelected(selected,expected:request,token:cancellation)
+        // Scope/coordination and the external reader have already closed.
+        // Later receipt/identity mismatch cannot create an observation.
+        if cancellation.isCancelled {throw CancellationError()}
+        guard DatedArchiveHandoff.recorded(defaults)==request.artifact else {throw DatedExternalReadback.Failure.staleArtifact}
+        do {
+            guard try DatedArchiveHandoff.reverify(support:support,expected:request.artifact,token:cancellation)==original
+            else {throw DatedExternalReadback.Failure.staleArtifact}
+        } catch is CancellationError {throw CancellationError()}
+        catch {throw DatedExternalReadback.Failure.staleArtifact}
+        if cancellation.isCancelled {throw CancellationError()}
+        guard DatedArchiveHandoff.recorded(defaults)==request.artifact else {throw DatedExternalReadback.Failure.staleArtifact}
+        return .init(request:request,matchedAt:matchedAt)
+    }
+    #endif
+
     /// Explicit local-only prior recovery evidence API.
     /// The existing last verified receipt, not a selected filename/date or
     /// newly minted receipt, binds this inspection. No scheduling/retention

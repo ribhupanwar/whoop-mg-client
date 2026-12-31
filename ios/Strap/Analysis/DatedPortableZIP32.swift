@@ -569,10 +569,12 @@ enum DatedPortableZIP32 {
     private static func wholeDigest(_ output:Descriptor,stamp:Stamp,cancellation:Cancellation)throws->String {
         var actualHash=SHA256(),offset:UInt64=0
         while offset<stamp.bytes {
-            try cancellation.checkTrusted()
-            let n=Int(min(UInt64(chunkSize),stamp.bytes-offset))
-            let data=try output.read(offset,n,cancellation:cancellation,terminal:true)
-            actualHash.update(data:data);offset+=UInt64(n)
+            try autoreleasepool {
+                try cancellation.checkTrusted()
+                let n=Int(min(UInt64(chunkSize),stamp.bytes-offset))
+                let data=try output.read(offset,n,cancellation:cancellation,terminal:true)
+                actualHash.update(data:data);offset+=UInt64(n)
+            }
         }
         let sha=hex(actualHash.finalize())
         try cancellation.checkTrusted()
@@ -635,42 +637,44 @@ enum DatedPortableZIP32 {
         else {throw Failure.invalidArchive}
         var central=centralStart,local:UInt64=0,locations=[String:Location]()
         for (index,expected) in plan.members.enumerated() {
-            try cancellation.check()
-            if index%64==0 {try requireMemory()}
-            guard central<=trailer,46<=trailer-central else {throw Failure.invalidArchive}
-            let c=try read(central,46)
-            let n=Int(u16(c,28)),bytes=UInt64(u32(c,24)),crc=u32(c,16)
-            guard u32(c,0)==0x02014b50,u16(c,4)==0x0314,u16(c,6)==20,u16(c,8)==0x0800,
-                  u16(c,10)==0,u16(c,12)==0,u16(c,14)==0x0021,
-                  u32(c,20)==u32(c,24),bytes==expected.bytes,crc==expected.crc32,
-                  n>0,n<=128,UInt64(n)<=trailer-central-46,
-                  u16(c,30)==0,u16(c,32)==0,u16(c,34)==0,u16(c,36)==0,
-                  u32(c,38)==(UInt32(0o100600)<<16),UInt64(u32(c,42))==local
-            else {throw Failure.invalidArchive}
-            let nameBytes=try read(central+46,n)
-            guard let path=String(data:nameBytes,encoding:.utf8),Data(path.utf8)==nameBytes,
-                  path==expected.path,locations[path]==nil,
-                  (index==0 ? path==marker : canonicalChunk(path)),
-                  local<=centralStart,30+UInt64(n)<=centralStart-local,
-                  bytes<=centralStart-local-30-UInt64(n)
-            else {throw Failure.invalidArchive}
-            let l=try read(local,30)
-            guard u32(l,0)==0x04034b50,u16(l,4)==20,u16(l,6)==0x0800,u16(l,8)==0,
-                  u16(l,10)==0,u16(l,12)==0x0021,u32(l,14)==crc,
-                  UInt64(u32(l,18))==bytes,UInt64(u32(l,22))==bytes,
-                  Int(u16(l,26))==n,u16(l,28)==0,
-                  try read(local+30,n)==nameBytes else {throw Failure.invalidArchive}
-            let dataOffset=local+30+UInt64(n)
-            let body=try read(dataOffset,Int(bytes))
-            guard try fingerprint(body,path:path,cancellation:cancellation)==expected else {throw Failure.invalidArchive}
-            if index==0 {
-                try requireMemory()
-                let actual=try JSONDecoder().decode(ChunkedBackupRepository.Snapshot.self,from:body)
-                guard sameSnapshot(actual,plan.snapshot) else {throw Failure.invalidArchive}
-                try requireMemory()
+            try autoreleasepool {
+                try cancellation.check()
+                if index%64==0 {try requireMemory()}
+                guard central<=trailer,46<=trailer-central else {throw Failure.invalidArchive}
+                let c=try read(central,46)
+                let n=Int(u16(c,28)),bytes=UInt64(u32(c,24)),crc=u32(c,16)
+                guard u32(c,0)==0x02014b50,u16(c,4)==0x0314,u16(c,6)==20,u16(c,8)==0x0800,
+                      u16(c,10)==0,u16(c,12)==0,u16(c,14)==0x0021,
+                      u32(c,20)==u32(c,24),bytes==expected.bytes,crc==expected.crc32,
+                      n>0,n<=128,UInt64(n)<=trailer-central-46,
+                      u16(c,30)==0,u16(c,32)==0,u16(c,34)==0,u16(c,36)==0,
+                      u32(c,38)==(UInt32(0o100600)<<16),UInt64(u32(c,42))==local
+                else {throw Failure.invalidArchive}
+                let nameBytes=try read(central+46,n)
+                guard let path=String(data:nameBytes,encoding:.utf8),Data(path.utf8)==nameBytes,
+                      path==expected.path,locations[path]==nil,
+                      (index==0 ? path==marker : canonicalChunk(path)),
+                      local<=centralStart,30+UInt64(n)<=centralStart-local,
+                      bytes<=centralStart-local-30-UInt64(n)
+                else {throw Failure.invalidArchive}
+                let l=try read(local,30)
+                guard u32(l,0)==0x04034b50,u16(l,4)==20,u16(l,6)==0x0800,u16(l,8)==0,
+                      u16(l,10)==0,u16(l,12)==0x0021,u32(l,14)==crc,
+                      UInt64(u32(l,18))==bytes,UInt64(u32(l,22))==bytes,
+                      Int(u16(l,26))==n,u16(l,28)==0,
+                      try read(local+30,n)==nameBytes else {throw Failure.invalidArchive}
+                let dataOffset=local+30+UInt64(n)
+                let body=try read(dataOffset,Int(bytes))
+                guard try fingerprint(body,path:path,cancellation:cancellation)==expected else {throw Failure.invalidArchive}
+                if index==0 {
+                    try requireMemory()
+                    let actual=try JSONDecoder().decode(ChunkedBackupRepository.Snapshot.self,from:body)
+                    guard sameSnapshot(actual,plan.snapshot) else {throw Failure.invalidArchive}
+                    try requireMemory()
+                }
+                locations[path] = .init(offset:dataOffset,bytes:Int(bytes))
+                local=dataOffset+bytes;central+=46+UInt64(n)
             }
-            locations[path] = .init(offset:dataOffset,bytes:Int(bytes))
-            local=dataOffset+bytes;central+=46+UInt64(n)
         }
         guard local==centralStart,central==trailer,locations.count==count else {throw Failure.invalidArchive}
         // Every decoded logical byte is verified from these actual stored
@@ -682,14 +686,16 @@ enum DatedPortableZIP32 {
             if fileIndex%64==0 {try requireMemory()}
             var whole=SHA256(),remaining=file.bytes
             for name in file.chunks {
-                try cancellation.check()
-                logicalWork+=1
-                if logicalWork%64==0 {try requireMemory()}
-                guard remaining>0,let loc=locations[chunkPath(name)] else {throw Failure.invalidArchive}
-                let expectedBytes=Int(min(Int64(chunkSize),remaining))
-                let record=try read(loc.offset,loc.bytes)
-                let decoded=try ChunkedBackupRepository.decodeDatedPortableRecord(record,named:name,expectedBytes:expectedBytes)
-                remaining-=Int64(decoded.count);whole.update(data:decoded)
+                try autoreleasepool {
+                    try cancellation.check()
+                    logicalWork+=1
+                    if logicalWork%64==0 {try requireMemory()}
+                    guard remaining>0,let loc=locations[chunkPath(name)] else {throw Failure.invalidArchive}
+                    let expectedBytes=Int(min(Int64(chunkSize),remaining))
+                    let record=try read(loc.offset,loc.bytes)
+                    let decoded=try ChunkedBackupRepository.decodeDatedPortableRecord(record,named:name,expectedBytes:expectedBytes)
+                    remaining-=Int64(decoded.count);whole.update(data:decoded)
+                }
             }
             guard remaining==0,hex(whole.finalize())==file.sha256 else {throw Failure.invalidArchive}
         }
