@@ -540,4 +540,72 @@ final class DatedPortableZIP32Tests:XCTestCase {
         XCTAssertEqual(try Data(contentsOf:markerFile),metadata)
         XCTAssertEqual(defaults.data(forKey:DailyLocalBackup.verifiedReceiptKey),originalReceipt)
     }
+
+    func testSequentialLiteralDedupeAndRevocationOfEscapedWriterClosures()throws {
+        let root=try root();defer {try? FileManager.default.removeItem(at:root)}
+        let f=try fixture()
+        for mutate in [false,true] {
+            try withOutput(root){url,parent,handle,stamp in
+                var escapedNext:Codec.NextMember?,escapedAppend:Codec.AppendMember?,escapedCompare:Codec.CompareMember?
+                var last=stamp,transitions=0
+                let execute={
+                    try Codec.buildAndVerifySequential(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
+                        cancellation:.init(),availableBytes:{Int64.max},
+                        willWrite:{expected in
+                            XCTAssertEqual(expected,last)
+                            XCTAssertEqual(try Codec.observeHeldStamp(handle),last)
+                        },didWrite:{before,after in
+                            XCTAssertEqual(before,last);XCTAssertEqual(after.node,stamp.node)
+                            XCTAssertGreaterThan(after.bytes,before.bytes);last=after;transitions+=1
+                        },produce:{next,append,compare in
+                            escapedNext=next;escapedAppend=append;escapedCompare=compare
+                            while let path=try next() {
+                                let body=try self.body(f,path)
+                                try append(path,body)
+                                if path != PortableChunkedBackup.marker {
+                                    var repeated=body
+                                    if mutate {repeated[repeated.startIndex]^=1}
+                                    try compare(path,repeated)
+                                }
+                            }
+                        })
+                }
+                if mutate {
+                    XCTAssertThrowsError(try execute()) {
+                        XCTAssertEqual($0 as? Codec.Failure,.invalidArchive)
+                    }
+                } else {
+                    let result=try execute()
+                    XCTAssertEqual(result.originalFinalStamp,last)
+                    XCTAssertEqual(result.sha256,hash(try Data(contentsOf:url)))
+                }
+                XCTAssertGreaterThan(transitions,0)
+                let next=try XCTUnwrap(escapedNext),append=try XCTUnwrap(escapedAppend),compare=try XCTUnwrap(escapedCompare)
+                XCTAssertThrowsError(try next())
+                XCTAssertThrowsError(try append("foreign",Data([1])))
+                XCTAssertThrowsError(try compare("foreign",Data([1])))
+            }
+        }
+    }
+
+    func testSequentialReentrantWriterDenialCannotBeCaughtIntoSuccess()throws {
+        let root=try root();defer {try? FileManager.default.removeItem(at:root)}
+        let f=try fixture()
+        try withOutput(root){_,parent,handle,stamp in
+            var escaped:Codec.NextMember?,attempted=false
+            XCTAssertThrowsError(try Codec.buildAndVerifySequential(f.plan,parentFD:parent,creator:handle,expectedCreator:stamp,
+                cancellation:.init(),availableBytes:{Int64.max},
+                willWrite:{_ in
+                    if let escaped,!attempted {
+                        attempted=true
+                        XCTAssertThrowsError(try escaped())
+                    }
+                },didWrite:{_,_ in},produce:{next,append,_ in
+                    escaped=next
+                    while let path=try next() {try append(path,try self.body(f,path))}
+                })) {XCTAssertEqual($0 as? Codec.Failure,.changedCreator)}
+            XCTAssertTrue(attempted)
+        }
+    }
+
 }

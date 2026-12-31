@@ -493,8 +493,13 @@ enum RestoreCaptureOriginRollbackCodec {
                 bindings.append(.init(originID: receipt.originID, fileID: receipt.fileID,
                                       privateRecord: privateRecord.expectedIdentity))
             }
-            let addition = 2048 + 2 * (item.sourcePath.utf8.count + item.targetPath.utf8.count +
-                (temporary?.utf8.count ?? 0) + baseline.parentPath.utf8.count) + bindings.count * 350
+            let sourceAndTargetBytes: Int = item.sourcePath.utf8.count + item.targetPath.utf8.count
+            let temporaryBytes: Int = temporary?.utf8.count ?? 0
+            let sourceTargetAndTemporaryBytes: Int = sourceAndTargetBytes + temporaryBytes
+            let allPathBytes: Int = sourceTargetAndTemporaryBytes + baseline.parentPath.utf8.count
+            let estimatedPathBytes: Int = 2 * allPathBytes
+            let estimatedBindingBytes: Int = bindings.count * 350
+            let addition: Int = 2048 + estimatedPathBytes + estimatedBindingBytes
             guard addition <= maximumJournalBytes - estimated else { throw Failure.capacity }
             estimated += addition
             entries.append(.init(entryID: id, sourcePath: item.sourcePath, targetPath: item.targetPath,

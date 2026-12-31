@@ -715,4 +715,371 @@ final class DatedReceiptCopyLeaseTests: XCTestCase {
         XCTAssertTrue(try scopeNames(f).isEmpty)
         try originalUnchanged(f)
     }
+
+    // MARK: - Dated-only integrated local archive backend
+
+    private func datedPending(_ f:Fixture)->URL {
+        f.support.appendingPathComponent("dated-prior-export-pending-v1",isDirectory:true)
+    }
+    private func datedReservation(_ f:Fixture)->URL {
+        f.support.appendingPathComponent("dated-prior-export-pending-v1.partial",isDirectory:true)
+    }
+    private func datedArchiveStage(_ f:Fixture)throws->URL? {
+        let reservation=datedReservation(f)
+        guard FileManager.default.fileExists(atPath:reservation.path) else {return nil}
+        let children=try FileManager.default.contentsOfDirectory(at:reservation,includingPropertiesForKeys:nil)
+        guard children.count==1,let stage=children.first,stage.lastPathComponent.hasPrefix("proof-")
+        else {return nil}
+        return stage
+    }
+    private func stageAfterSourceCleanup(_ f:Fixture)throws->URL? {
+        guard try scopeNames(f).isEmpty,let stage=try datedArchiveStage(f),
+              FileManager.default.fileExists(atPath:stage.appendingPathComponent("archive.zip.partial").path)
+        else {return nil}
+        return stage
+    }
+    private func assertNoDatedOutput(_ f:Fixture,file:StaticString=#filePath,line:UInt=#line)throws {
+        XCTAssertFalse(FileManager.default.fileExists(atPath:datedPending(f).path),file:file,line:line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:datedReservation(f).path),file:file,line:line)
+        XCTAssertTrue(try scopeNames(f).isEmpty,file:file,line:line)
+    }
+
+    func testActualV1V2ProducerDatedArchiveReconstructsOnlyOldRowsInDisposablePreview() async throws {
+        for encrypted in [false,true] {
+            let f=try fixture(encrypted:encrypted);defer {dispose(f)}
+            try requireActualProtectionCapability(f)
+            let originalKey=f.keyStore.key
+            // The earlier real automatic snapshot remains the sole recorded
+            // receipt. The actual live source is newer and must not be
+            // taken as if it belonged to that older dated archive.
+            try f.database.commit([sample(200)])
+            let legacy=f.support.appendingPathComponent("portable-backup-pending",isDirectory:true)
+            try FileManager.default.createDirectory(at:legacy,withIntermediateDirectories:false)
+            let legacyMarker=legacy.appendingPathComponent("unrelated-legacy-job")
+            let sentinel=Data("existing separate pending".utf8);try sentinel.write(to:legacyMarker)
+            let actor=DailyLocalBackup()
+            do {
+                _=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                    confirmedOlderPlaintextExport:false,supportDirectory:f.support,
+                    isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+                XCTFail("Explicit dated plaintext consent required")
+            } catch {}
+            try assertNoDatedOutput(f)
+            if encrypted {
+                let missing=InMemoryBackupKeyStore()
+                do {
+                    _=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                        confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                        isolatedDefaultsSuite:f.suite,keyStore:missing,cancellation:.init())
+                    XCTFail("Existing key required; never mint a replacement")
+                } catch {}
+                XCTAssertNil(missing.key);try assertNoDatedOutput(f)
+            }
+            let result=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+            XCTAssertEqual(result.capturedAt,f.receipt.capturedAt)
+            XCTAssertEqual(result.sourceVerifiedAt,f.receipt.verifiedAt)
+            XCTAssertEqual(result.archiveURL,datedPending(f).appendingPathComponent("archive.zip"))
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath:datedPending(f).path)),
+                ["archive.zip","dated-origin.json"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath:datedReservation(f).path))
+            XCTAssertTrue(try scopeNames(f).isEmpty)
+            for url in [datedPending(f),result.archiveURL,datedPending(f).appendingPathComponent("dated-origin.json")] {
+                let attrs=try FileManager.default.attributesOfItem(atPath:url.path)
+                XCTAssertTrue((attrs[.protectionKey] as? FileProtectionType)==FileProtectionType.complete
+                    || (attrs[.protectionKey] as? String)==FileProtectionType.complete.rawValue)
+                XCTAssertEqual(try URL(fileURLWithPath:url.path).resourceValues(
+                    forKeys:[.isExcludedFromBackupKey]).isExcludedFromBackup,true)
+            }
+            let archiveRecord=try PersistenceDiagnostics.fileRecord(result.archiveURL,relativePath:"archive.zip")
+            XCTAssertEqual(UInt64(archiveRecord.bytes),result.archiveBytes)
+            XCTAssertEqual(archiveRecord.sha256,result.sha256)
+            let markerURL=datedPending(f).appendingPathComponent("dated-origin.json")
+            let marker=try Data(contentsOf:markerURL)
+            let object=try XCTUnwrap(JSONSerialization.jsonObject(with:marker) as? [String:Any])
+            XCTAssertEqual(object["version"] as? Int,1)
+            XCTAssertEqual(object["archiveSHA256"] as? String,result.sha256)
+            XCTAssertEqual((object["archiveBytes"] as? NSNumber)?.uint64Value,result.archiveBytes)
+            let preview=try StrapBackup.inspect(result.archiveURL)
+            defer {StrapBackup.discard(preview)}
+            XCTAssertTrue(preview.isDisposable)
+            XCTAssertEqual(preview.manifest.createdAt,f.receipt.innerCreatedAt)
+            XCTAssertEqual(preview.manifest.database?.rows,1)
+            XCTAssertTrue(preview.manifest.files.contains(where:{
+                $0.path=="source-inventory/strap-history-v18.sqlite"
+                    && $0.sha256==PersistenceDiagnostics.unreadLiveFileDigest
+            }))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:preview.folder.appendingPathComponent("source-inventory").path))
+            for entry in f.selected.files {
+                let actual=try PersistenceDiagnostics.fileRecord(preview.folder.appendingPathComponent(entry.path),relativePath:entry.path)
+                XCTAssertEqual(Int64(actual.bytes),entry.bytes);XCTAssertEqual(actual.sha256,entry.sha256)
+            }
+            let old=try HistoryDatabase(url:preview.folder.appendingPathComponent("history.sqlite"),readOnly:true)
+            XCTAssertEqual(try old.samples(from:0,through:1000).map(\.unix),[100])
+            // No legacy or prior dated pending replacement, no fresh
+            // receipt, no current/live source mutation, no new key.
+            do {
+                _=try await actor.prepareRecordedPriorDatedArchive(expectedReceipt:f.receipt,
+                    confirmedOlderPlaintextExport:true,supportDirectory:f.support,
+                    isolatedDefaultsSuite:f.suite,keyStore:f.keyStore,cancellation:.init())
+                XCTFail("Existing dated pending cannot be overwritten or resumed")
+            } catch {}
+            XCTAssertEqual(try Data(contentsOf:markerURL),marker)
+            XCTAssertEqual(try PersistenceDiagnostics.fileRecord(result.archiveURL,relativePath:"archive.zip").sha256,result.sha256)
+            XCTAssertEqual(try Data(contentsOf:legacyMarker),sentinel)
+            XCTAssertEqual(f.keyStore.key,originalKey)
+            try originalUnchanged(f,liveUnix:[100,200])
+        }
+    }
+
+    func testDatedArchiveUnknownOccupiedRootOrReservationNeverAdoptedOrDeleted() throws {
+        for reservation in [false,true] {
+            let f=try fixture();defer {dispose(f)}
+            let root=reservation ? datedReservation(f):datedPending(f)
+            try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
+            let sentinel=root.appendingPathComponent("foreign")
+            let bytes=Data("unknown prior pending".utf8);try bytes.write(to:sentinel)
+            XCTAssertThrowsError(try f.repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+                cancellation:.init(),progress:nil,currentReceipt:{f.receipt}))
+            XCTAssertEqual(try Data(contentsOf:sentinel),bytes)
+            XCTAssertTrue(try scopeNames(f).isEmpty)
+            try originalUnchanged(f)
+        }
+    }
+
+    func testDatedArchiveMemoryDenialBeforeAnySourceOrOutputReservation() throws {
+        let f=try fixture();defer {dispose(f)}
+        var repository=f.repository
+        repository.denyDatedArchiveMemoryForTesting=true
+        XCTAssertThrowsError(try repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+            cancellation:.init(),progress:nil,currentReceipt:{f.receipt})) {
+                XCTAssertTrue($0 is PersistenceDiagnostics.Failure)
+            }
+        try assertNoDatedOutput(f)
+        try originalUnchanged(f)
+    }
+
+    func testDatedArchiveOutputOnlyProtectionDenialsRetainOriginalAndNoPlaintext() throws {
+        for denyFile in [false,true] {
+            let f=try fixture();defer {dispose(f)}
+            try requireActualProtectionCapability(f)
+            var repository=f.repository
+            repository.denyDatedArchiveProtectionForTesting = !denyFile
+            repository.denyDatedArchiveFileProtectionForTesting = denyFile
+            XCTAssertThrowsError(try repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+                cancellation:.init(),progress:nil,currentReceipt:{f.receipt})) {
+                    XCTAssertEqual($0 as? ChunkedBackupRepository.DatedCopyFailure,.protectionUnavailable)
+                }
+            try assertNoDatedOutput(f)
+            try originalUnchanged(f)
+        }
+    }
+
+    func testDatedArchiveLowSpaceAndBothCancelLatchesCleanProvenPartialOnly() throws {
+        for mode in 0..<3 {
+            let f=try fixture();defer {dispose(f)}
+            try requireActualProtectionCapability(f)
+            var repository=f.repository,triggered=false
+            let token=ChunkedBackupRepository.ReceiptProofCancellation()
+            let progress=Progress(totalUnitCount:0)
+            repository.availableBytes={_ in
+                if let stage=try? self.datedArchiveStage(f),
+                   let attrs=try? FileManager.default.attributesOfItem(atPath:stage.appendingPathComponent("archive.zip.partial").path),
+                   let bytes=(attrs[.size] as? NSNumber)?.int64Value,bytes>0 {
+                    triggered=true
+                    if mode==0{return 0}
+                    if mode==1{token.cancel()}else{progress.cancel()}
+                }
+                return Int64.max
+            }
+            XCTAssertThrowsError(try repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+                cancellation:token,progress:progress,currentReceipt:{f.receipt})) {
+                    if mode==0 {XCTAssertEqual($0 as? DatedPortableZIP32.Failure,.insufficientSpace)}
+                    else {XCTAssertTrue($0 is CancellationError)}
+                }
+            XCTAssertTrue(triggered)
+            // Ordinary cancel/low capacity after real successful writes
+            // retains exact transition stamps and cleans just this partial.
+            try assertNoDatedOutput(f)
+            try originalUnchanged(f)
+        }
+    }
+
+    func testDatedArchiveOuterSharedLockActuallyRemainsHeldAfterSourceCleanup() throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        var checked=false,probeError:Error?
+        let result=try f.repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+            cancellation:.init(),progress:nil,currentReceipt:{
+                do {
+                    if !checked,try self.stageAfterSourceCleanup(f) != nil {
+                        let lock=f.repository.root.appendingPathComponent(".lock")
+                        let fd=open(lock.path,O_RDWR|O_NOFOLLOW)
+                        guard fd>=0 else {throw FixtureFailure.mismatch}
+                        defer {close(fd)}
+                        let probe=flock(fd,LOCK_EX|LOCK_NB)
+                        let code=errno
+                        if probe==0 {_ = flock(fd,LOCK_UN)}
+                        XCTAssertEqual(probe,-1,"Separate exclusive writer must not enter between source cleanup and output proof")
+                        XCTAssertTrue(code==EWOULDBLOCK || code==EAGAIN)
+                        checked=true
+                    }
+                } catch {probeError=error}
+                return f.receipt
+            })
+        XCTAssertTrue(checked);XCTAssertNil(probeError)
+        XCTAssertTrue(FileManager.default.fileExists(atPath:result.archiveURL.path))
+        XCTAssertTrue(try scopeNames(f).isEmpty)
+        try originalUnchanged(f)
+    }
+
+    func testDatedArchiveReceiptSourceChangeOrCancelAfterSourceCleanupFailsClosed() throws {
+        for mode in 0..<3 {
+            let f=try fixture();defer {dispose(f)}
+            try requireActualProtectionCapability(f)
+            let token=ChunkedBackupRepository.ReceiptProofCancellation()
+            let source=f.repository.root.appendingPathComponent("snapshots/"+f.selected.id+".json")
+            var mutated=f.originalManifest;mutated[mutated.startIndex]^=1
+            let other=DailyLocalBackup.VerifiedReceipt(version:1,identity:f.receipt.identity,
+                innerCreatedAt:f.receipt.innerCreatedAt.addingTimeInterval(-1),verifiedAt:f.receipt.verifiedAt)
+            var triggered=false,injectedError:Error?
+            defer {try? f.originalManifest.write(to:source)}
+            XCTAssertThrowsError(try f.repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+                cancellation:token,progress:nil,currentReceipt:{
+                    do {
+                        if !triggered,try self.stageAfterSourceCleanup(f) != nil {
+                            triggered=true
+                            if mode==0{return other}
+                            if mode==1{try mutated.write(to:source)}
+                            if mode==2{token.cancel()}
+                        }
+                    } catch {injectedError=error}
+                    return f.receipt
+                }))
+            XCTAssertTrue(triggered);XCTAssertNil(injectedError)
+            try assertNoDatedOutput(f)
+            if mode==1 {
+                XCTAssertEqual(try Data(contentsOf:source),mutated)
+                try f.originalManifest.write(to:source)
+            }
+            try originalUnchanged(f)
+        }
+    }
+
+    func testDatedArchiveOriginalOutputReplacementOrOccupiedFinalAfterSourceCleanupIsNeverBlessedOrRemoved() throws {
+        for replace in [false,true] {
+            let f=try fixture();defer {dispose(f)}
+            try requireActualProtectionCapability(f)
+            let sentinel=Data("foreign dated artifact".utf8)
+            var foreign:URL?,displaced:URL?,original=Data(),injectedError:Error?
+            XCTAssertThrowsError(try f.repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+                cancellation:.init(),progress:nil,currentReceipt:{
+                    do {
+                        if foreign==nil,let stage=try self.stageAfterSourceCleanup(f) {
+                            let partial=stage.appendingPathComponent("archive.zip.partial")
+                            if replace {
+                                let old=stage.appendingPathComponent("displaced-owned-synthetic")
+                                original=try Data(contentsOf:partial)
+                                try FileManager.default.moveItem(at:partial,to:old)
+                                try sentinel.write(to:partial)
+                                displaced=old;foreign=partial
+                            } else {
+                                let occupied=stage.appendingPathComponent("archive.zip")
+                                try sentinel.write(to:occupied);foreign=occupied
+                            }
+                        }
+                    } catch {injectedError=error}
+                    return f.receipt
+                }))
+            XCTAssertNil(injectedError)
+            XCTAssertEqual(try Data(contentsOf:XCTUnwrap(foreign)),sentinel)
+            if replace {XCTAssertEqual(try Data(contentsOf:XCTUnwrap(displaced)),original)}
+            XCTAssertFalse(FileManager.default.fileExists(atPath:datedPending(f).path))
+            XCTAssertTrue(try scopeNames(f).isEmpty)
+            try originalUnchanged(f)
+        }
+    }
+
+    func testDatedArchiveSameInodeChangedBytesAfterRenameRetainsUnownedFinal() throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        var repository=f.repository
+        repository.alterDatedArchiveAfterRenameForTesting=true
+        var stage:URL?,original=Data(),oldStamp:stat?,captureError:Error?
+        XCTAssertThrowsError(try repository.prepareDatedPriorArchive(f.receipt,support:f.support,
+            cancellation:.init(),progress:nil,currentReceipt:{
+                do {
+                    if stage==nil,let copy=try self.stageAfterSourceCleanup(f) {
+                        let partial=copy.appendingPathComponent("archive.zip.partial")
+                        var info=stat()
+                        guard lstat(partial.path,&info)==0 else {throw FixtureFailure.mismatch}
+                        oldStamp=info;original=try Data(contentsOf:partial);stage=copy
+                    }
+                } catch {captureError=error}
+                return f.receipt
+            })) {
+                // A real post-rename original-FD digest mismatch, not just
+                // a test denial or a different inode, must refuse authority.
+                XCTAssertEqual($0 as? DatedPortableZIP32.Failure,.changedCreator)
+            }
+        XCTAssertNil(captureError)
+        let copy=try XCTUnwrap(stage),before=try XCTUnwrap(oldStamp)
+        let final=copy.appendingPathComponent("archive.zip")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:copy.appendingPathComponent("archive.zip.partial").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:copy.appendingPathComponent("dated-origin.json").path))
+        var after=stat()
+        XCTAssertEqual(lstat(final.path,&after),0)
+        XCTAssertEqual(after.st_dev,before.st_dev);XCTAssertEqual(after.st_ino,before.st_ino)
+        XCTAssertEqual(after.st_size,before.st_size)
+        XCTAssertEqual(after.st_mtimespec.tv_sec,before.st_mtimespec.tv_sec)
+        XCTAssertEqual(after.st_mtimespec.tv_nsec,before.st_mtimespec.tv_nsec)
+        XCTAssertTrue(after.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
+            || after.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec)
+        let first=try XCTUnwrap(original.first)
+        var changed=original;changed[changed.startIndex]=first ^ 0xff
+        // Same inode, size and restored mtime do not permit cached SHA or
+        // new cleanup authority. The uncertain final bytes are retained.
+        XCTAssertEqual(try Data(contentsOf:final),changed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:datedPending(f).path))
+        XCTAssertTrue(try scopeNames(f).isEmpty)
+        try originalUnchanged(f)
+    }
+
+    func testDatedArchiveRefusesStructurallyInvalidButHashBoundSyntheticPriorReceipt() throws {
+        let f=try fixture();defer {dispose(f)}
+        try requireActualProtectionCapability(f)
+        // The actual publisher validates inner inventory/hash/preference
+        // roles, but source structural proof must be freshly checked by
+        // this dated backend. Only a disposable synthetic copy is damaged.
+        let folder=f.root.appendingPathComponent("synthetic-damaged-source",isDirectory:true)
+        try f.repository.materialize(f.selected.id,to:folder)
+        let db=folder.appendingPathComponent("history.sqlite")
+        var bytes=try Data(contentsOf:db)
+        bytes[bytes.startIndex]^=0xff;try bytes.write(to:db)
+        let manifestURL=folder.appendingPathComponent("manifest.json")
+        var json=try XCTUnwrap(JSONSerialization.jsonObject(with:Data(contentsOf:manifestURL)) as? [String:Any])
+        var records=try XCTUnwrap(json["files"] as? [[String:Any]])
+        let index=try XCTUnwrap(records.firstIndex(where:{($0["path"] as? String)=="history.sqlite"}))
+        records[index]["sha256"]=PersistenceDiagnostics.digest(bytes);records[index]["bytes"]=bytes.count
+        json["files"]=records
+        let metadata=try JSONSerialization.data(withJSONObject:json,options:[.sortedKeys])
+        try metadata.write(to:manifestURL)
+        let decoder=JSONDecoder();decoder.dateDecodingStrategy = .iso8601
+        let manifest=try decoder.decode(PersistenceDiagnostics.Manifest.self,from:metadata)
+        let published=try DailyLocalBackup.publishVerifiedSnapshot(folder:folder,manifest:manifest,
+            repository:f.repository,now:Date())
+        try DailyLocalBackup.recordVerified(published,defaults:f.defaults)
+        let receipt=try XCTUnwrap(DailyLocalBackup.recordedReceipt(f.defaults))
+        let selectedReceipt=try XCTUnwrap(f.defaults.data(forKey:DailyLocalBackup.verifiedReceiptKey))
+        XCTAssertEqual(try f.repository.verifyAndIdentify(receipt.identity.id),receipt.identity)
+        XCTAssertThrowsError(try f.repository.prepareDatedPriorArchive(receipt,support:f.support,
+            cancellation:.init(),progress:nil,currentReceipt:{receipt}))
+        try assertNoDatedOutput(f)
+        XCTAssertEqual(f.defaults.data(forKey:DailyLocalBackup.verifiedReceiptKey),selectedReceipt)
+        XCTAssertEqual(try f.repository.verifyAndIdentify(receipt.identity.id),receipt.identity)
+        XCTAssertEqual(try f.repository.verifyAndIdentify(f.selected.id),f.receipt.identity)
+        XCTAssertEqual(try f.database.samples(from:0,through:1000).map(\.unix),[100])
+    }
+
 }

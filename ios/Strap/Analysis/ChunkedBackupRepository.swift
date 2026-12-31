@@ -103,6 +103,14 @@ struct ChunkedBackupRepository {
     // Deny-only: never substitutes a successful protection observation.
     var denyDatedCopyProtectionForTesting = false
     var denyDatedFileProtectionForTesting = false
+    // Dated output-only denial: the actual source capability must still
+    // qualify. Never supplies or fabricates a successful protection result.
+    var denyDatedArchiveProtectionForTesting = false
+    var denyDatedArchiveFileProtectionForTesting = false
+    var denyDatedArchiveMemoryForTesting = false
+    // Synthetic derived archive fault only, after actual file rename.
+    // Cannot affect a source capture/receipt or grant any proof.
+    var alterDatedArchiveAfterRenameForTesting = false
     #endif
     private var denyReceiptScratchParentAscent: Bool {
         #if DEBUG
@@ -126,6 +134,39 @@ struct ChunkedBackupRepository {
         #else
         return false
         #endif
+    }
+
+    private var denyDatedArchiveProtection:Bool {
+        #if DEBUG
+        return denyDatedArchiveProtectionForTesting
+        #else
+        return false
+        #endif
+    }
+    private var denyDatedArchiveFileProtection:Bool {
+        #if DEBUG
+        return denyDatedArchiveFileProtectionForTesting
+        #else
+        return false
+        #endif
+    }
+
+    private var alterDatedArchiveAfterRename:Bool {
+        #if DEBUG
+        return alterDatedArchiveAfterRenameForTesting
+        #else
+        return false
+        #endif
+    }
+
+    private func requireDatedArchiveMemory()throws {
+        #if DEBUG
+        if denyDatedArchiveMemoryForTesting {
+            // Deny-only, not a synthetic grant on a low-memory device.
+            try PersistenceDiagnostics.requireMemoryHeadroom(0)
+        }
+        #endif
+        try PersistenceDiagnostics.requireMemoryHeadroom(PersistenceDiagnostics.availableMemoryBytes())
     }
 
     private var chunksURL: URL { root.appendingPathComponent("chunks", isDirectory: true) }
@@ -840,6 +881,18 @@ struct ChunkedBackupRepository {
         }
     }
 
+    /// Adapter for existing private SQLite/plist validators: the only
+    /// overridden getter is our final internal locked-token observation.
+    /// It never calls caller-provided Progress or any arbitrary code.
+    private final class DatedTokenProgress:Progress,@unchecked Sendable {
+        private let token:ReceiptProofCancellation
+        init(_ token:ReceiptProofCancellation) {
+            self.token=token
+            super.init(parent:nil,userInfo:nil)
+        }
+        override var isCancelled:Bool {token.isCancelled}
+    }
+
     /// Bounded Phase B1 source-copy lease only. No published copy or package.
     /// The receipt, source lock, actual descriptor identities, protection,
     /// complete file bytes and owned cleanup must all remain qualified.
@@ -847,6 +900,7 @@ struct ChunkedBackupRepository {
     /// currentReceipt is sampled only before the final no-callback proof.
     func withDatedReceiptCopy<Value: Sendable>(_ receipt: DailyLocalBackup.VerifiedReceipt,
         support: URL, cancellation: ReceiptProofCancellation, progress: Progress?,
+        validateDatedSource:Bool=false,
         currentReceipt: () -> DailyLocalBackup.VerifiedReceipt?,
         consume: (DatedReceiptCopyLease) throws -> Value) throws -> Value {
         let expected=receipt.identity
@@ -871,6 +925,7 @@ struct ChunkedBackupRepository {
                 denyAboveParentForTesting:denyReceiptScratchParentAscent,
                 protectDatedPlaintext:true,denyDatedProtectionForTesting:denyDatedCopyProtection,
                 denyDatedFileProtectionForTesting:denyDatedFileProtection)
+            if validateDatedSource {try requireDatedArchiveMemory()}
             let snapshot=try readReceiptBoundManifest(expected,cancelled:observedStopped)
             // Bound the cumulative ancestor expansion before allocating the
             // existing normalized directory map. Source metadata only; no
@@ -897,9 +952,11 @@ struct ChunkedBackupRepository {
             }
             guard hasManifest,hasHistory,hasPreferences else {throw DatedCopyFailure.invalidContext}
             func requireCapacity(remaining:Int64) throws {
+                if validateDatedSource {try requireDatedArchiveMemory()}
                 guard remaining>=0,reserveBytes>=0,
                       let free=availableBytes(support),free>=reserveBytes,
                       free-reserveBytes>=remaining else { throw DatedCopyFailure.insufficientSpace }
+                if validateDatedSource {try requireDatedArchiveMemory()}
             }
             try requireCapacity(remaining:total)
             if observedStopped(){throw CancellationError()}
@@ -957,6 +1014,15 @@ struct ChunkedBackupRepository {
             guard written==total,currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
             if trustedStopped(){throw CancellationError()}
             let before=try scratch.verifyPrivateCopy(snapshot,cancelled:trustedStopped)
+            if validateDatedSource {
+                try requireDatedArchiveMemory()
+                try scratch.validateDatedWholeSource(snapshot,receipt:receipt,token:cancellation)
+                try requireDatedArchiveMemory()
+                // Existing path-based read-only validators may not introduce
+                // a sidecar or change/re-enroll any original source-copy node.
+                guard try scratch.verifyPrivateCopy(snapshot,cancelled:trustedStopped)==before
+                else {throw DatedCopyFailure.scopeUnavailable}
+            }
             _=try readReceiptBoundManifest(expected,cancelled:trustedStopped)
             let observed=try scratch.datedCopyObservation(snapshot,stamps:before,cancelled:trustedStopped)
             guard var lifetime=DatedExportIdentityContract.CopyLease(receipt:receipt,verifiedCopy:observed),
@@ -992,6 +1058,250 @@ struct ChunkedBackupRepository {
                 destination:.absent,currentReceipt:receipt,cancelled:trustedStopped())
             else {throw DatedCopyFailure.scopeUnavailable}
             return value
+        }
+    }
+
+    // MARK: - Disconnected dated local archive backend (B2b)
+
+    /// Dated private artifact, not a current backup receipt or restore
+    /// authority. External provider/UI handoff remains deliberately absent.
+    struct PreparedDatedArchive:Sendable {
+        let operationID:UUID
+        let archiveURL:URL
+        let capturedAt:Date
+        let sourceVerifiedAt:Date
+        let archiveBytes:UInt64
+        let sha256:String
+    }
+
+    private struct DatedArchiveOrigin:Codable {
+        let version:Int
+        let operationID:UUID
+        let sourceReceipt:DailyLocalBackup.VerifiedReceipt
+        let portableSnapshotID:String
+        let innerManifestSHA256:String
+        let archiveBytes:UInt64
+        let archiveSHA256:String
+    }
+
+    private struct DatedArchivePlan {
+        let sourceEntries:[FileEntry]
+        let metadata:Data
+        let zip:DatedPortableZIP32.Plan
+    }
+
+    /// B1's regular descriptor reads may use shorter slices than the store's
+    /// exact segment boundaries. Reassemble deterministically with one
+    /// bounded segment buffer and verify each whole logical file.
+    private static func forEachDatedSegment(_ lease:DatedReceiptCopyLease,entry:FileEntry,
+        token:ReceiptProofCancellation,consume:(Data)throws->Void)throws {
+        var segment=Data(),hash=SHA256(),total:Int64=0
+        segment.reserveCapacity(chunkSize)
+        try lease.forEachVerifiedChunk(entry.path){ bytes in
+            if token.isCancelled {throw CancellationError()}
+            guard total<=entry.bytes,Int64(bytes.count)<=entry.bytes-total
+            else {throw DatedCopyFailure.invalidContext}
+            total+=Int64(bytes.count);hash.update(data:bytes)
+            var offset=0
+            while offset<bytes.count {
+                if token.isCancelled {throw CancellationError()}
+                let length=min(chunkSize-segment.count,bytes.count-offset)
+                let lower=bytes.startIndex+offset
+                segment.append(bytes.subdata(in:lower..<(lower+length)))
+                offset+=length
+                if segment.count==chunkSize {
+                    try consume(segment);segment.removeAll(keepingCapacity:true)
+                }
+            }
+        }
+        if !segment.isEmpty {try consume(segment)}
+        guard total==entry.bytes,hex(hash.finalize())==entry.sha256
+        else {throw DatedCopyFailure.invalidContext}
+        if token.isCancelled {throw CancellationError()}
+    }
+
+    /// First sequential pass. No chunk payload cache or derived repository.
+    /// The second pass also compares literal repeated encoded bytes against
+    /// the original earlier emitted archive member, not hash-only dedupe.
+    private static func planDatedArchive(_ lease:DatedReceiptCopyLease,receipt:DailyLocalBackup.VerifiedReceipt,
+        operationID:UUID,cancellation:DatedPortableZIP32.Cancellation,checkMemory:()throws->Void)throws->DatedArchivePlan {
+        try checkMemory()
+        let source=try lease.fileEntries()
+        let maxMetadata=Int64(PortableChunkedBackup.maximumManifestBytes)
+        var boundedMetadata:Int64=1024,referenceCount=0
+        var files=[FileEntry](),members=[DatedPortableZIP32.Member](),unique=[String:DatedPortableZIP32.Member]()
+        var segmentWork=0
+        for (fileIndex,entry) in source.enumerated() {
+            try cancellation.check()
+            if fileIndex%64==0 {try checkMemory()}
+            let segments=entry.bytes/Int64(chunkSize)+(entry.bytes%Int64(chunkSize)==0 ? 0:1)
+            guard let count=Int(exactly:segments),count<=200_000-referenceCount else {throw DatedCopyFailure.invalidContext}
+            // Conservative upper bound BEFORE retaining/encoding the
+            // marker: fixed fields/JSON escapes and every SHA reference.
+            let estimate=Int64(512)+Int64(entry.path.utf8.count)*6+Int64(count)*70
+            guard estimate<=maxMetadata-boundedMetadata else {throw DatedCopyFailure.invalidContext}
+            boundedMetadata+=estimate;referenceCount+=count
+            var names=[String]();names.reserveCapacity(count)
+            try forEachDatedSegment(lease,entry:entry,token:cancellation.token){ data in
+                segmentWork+=1
+                if segmentWork%64==0 {try checkMemory()}
+                let name=hex(SHA256.hash(data:data))
+                let encoded=try encodeDatedPortableRecord(data)
+                let member=try DatedPortableZIP32.describeChunk(named:name,encoded:encoded,cancellation:cancellation)
+                if let prior=unique[name] {
+                    guard prior==member else {throw DatedCopyFailure.invalidContext}
+                } else {
+                    guard members.count<PortableChunkedBackup.maximumPhysicalEntries-1
+                    else {throw DatedCopyFailure.invalidContext}
+                    unique[name]=member;members.append(member)
+                }
+                names.append(name)
+            }
+            guard names.count==count else {throw DatedCopyFailure.invalidContext}
+            files.append(.init(path:entry.path,bytes:entry.bytes,sha256:entry.sha256,chunks:names))
+        }
+        let snapshot=Snapshot(version:1,id:"dated-"+operationID.uuidString,
+            createdAt:receipt.innerCreatedAt,files:files)
+        try checkMemory()
+        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
+        let metadata=try encoder.encode(snapshot)
+        try checkMemory()
+        let zip=try DatedPortableZIP32.makePlan(metadata:metadata,chunks:members,cancellation:cancellation)
+        try checkMemory()
+        return .init(sourceEntries:source,metadata:metadata,zip:zip)
+    }
+
+    /// Second sequential pass. One logical file read, one segment at a time;
+    /// unique records are emitted in first-occurrence order. Repeated
+    /// records compare literal encoded bytes on the already-held output FD.
+    private static func emitDatedArchive(_ source:DatedReceiptCopyLease,plan:DatedArchivePlan,
+        token:ReceiptProofCancellation,checkMemory:()throws->Void,next:DatedPortableZIP32.NextMember,
+        append:DatedPortableZIP32.AppendMember,compare:DatedPortableZIP32.CompareMember)throws {
+        try checkMemory()
+        guard try next()==PortableChunkedBackup.marker else {throw DatedCopyFailure.invalidContext}
+        try append(PortableChunkedBackup.marker,plan.metadata)
+        var emitted=Set<String>(),segmentWork=0
+        guard plan.sourceEntries.count==plan.zip.snapshot.files.count else {throw DatedCopyFailure.invalidContext}
+        for (fileIndex,pair) in zip(plan.sourceEntries,plan.zip.snapshot.files).enumerated() {
+            if fileIndex%64==0 {try checkMemory()}
+            let (entry,planned)=pair
+            guard entry.path==planned.path,entry.bytes==planned.bytes,entry.sha256==planned.sha256
+            else {throw DatedCopyFailure.invalidContext}
+            var index=0
+            try forEachDatedSegment(source,entry:entry,token:token){ data in
+                segmentWork+=1
+                if segmentWork%64==0 {try checkMemory()}
+                let name=hex(SHA256.hash(data:data))
+                guard index<planned.chunks.count,planned.chunks[index]==name else {throw DatedCopyFailure.invalidContext}
+                index+=1
+                let encoded=try encodeDatedPortableRecord(data)
+                let path="chunks/"+String(name.prefix(2))+"/"+name
+                if emitted.insert(name).inserted {
+                    guard try next()==path else {throw DatedCopyFailure.invalidContext}
+                    try append(path,encoded)
+                } else {
+                    try compare(path,encoded)
+                }
+            }
+            guard index==planned.chunks.count else {throw DatedCopyFailure.invalidContext}
+        }
+        guard try next()==nil else {throw DatedCopyFailure.invalidContext}
+    }
+
+    /// One dated-only, one-shot private archive preparation. The outer
+    /// repository read lock stays held across source-copy cleanup and final
+    /// output proof. A prior pending root/reservation is never adopted,
+    /// overwritten, resumed, discarded or cleaned by this operation.
+    func prepareDatedPriorArchive(_ receipt:DailyLocalBackup.VerifiedReceipt,support:URL,
+        cancellation:ReceiptProofCancellation,progress:Progress?,
+        currentReceipt:()->DailyLocalBackup.VerifiedReceipt?)throws->PreparedDatedArchive {
+        guard receipt.valid,reserveBytes>=0,currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
+        if cancellation.isCancelled {throw CancellationError()}
+        try requireDatedArchiveMemory()
+        let operationID=UUID()
+        let destination=support.appendingPathComponent("dated-prior-export-pending-v1",isDirectory:true)
+        let output=try ReceiptScratch(destination:destination,repository:root,
+            denyAboveParentForTesting:denyReceiptScratchParentAscent,protectDatedPlaintext:true,
+            denyDatedProtectionForTesting:denyDatedCopyProtection || denyDatedArchiveProtection,
+            denyDatedFileProtectionForTesting:denyDatedFileProtection || denyDatedArchiveFileProtection)
+        try output.checkParentAndDestination()
+        var creator:FileHandle?,portableID:String?,innerManifestSHA:String?
+        defer {output.cleanupOwnedFailure();try? creator?.close()}
+        let reserve=max(reserveBytes,Self.defaultReserveBytes)
+        let excessReserve=reserve-Self.defaultReserveBytes
+        let archiveCapacity:()->Int64?={
+            guard let free=self.availableBytes(support),free>=excessReserve else {return nil}
+            return free-excessReserve
+        }
+        let zipCancellation=DatedPortableZIP32.Cancellation(cancellation,progress:progress)
+        return try withExistingReceiptReadLock {
+            // B1 owns the source copy and all-file/private structural proof.
+            // Its shared nested read lock is released only back into this
+            // still-held outer shared lock. No live capture gate is bypassed.
+            let proof=try withDatedReceiptCopy(receipt,support:support,cancellation:cancellation,
+                progress:progress,validateDatedSource:true,currentReceipt:currentReceipt){ source in
+                let plan=try Self.planDatedArchive(source,receipt:receipt,operationID:operationID,cancellation:zipCancellation,
+                    checkMemory:{try requireDatedArchiveMemory()})
+                guard let manifest=plan.sourceEntries.first(where:{$0.path=="manifest.json"}),
+                      let free=archiveCapacity(),free>=Self.defaultReserveBytes,
+                      plan.zip.physicalBytes<=UInt64(free-Self.defaultReserveBytes)
+                else {throw DatedCopyFailure.insufficientSpace}
+                try zipCancellation.check()
+                try requireDatedArchiveMemory()
+                try output.checkParentAndDestination()
+                try output.reserve()
+                let owned=try output.createDatedArchiveCreator()
+                creator=owned.handle;portableID=plan.zip.snapshot.id;innerManifestSHA=manifest.sha256
+                let archive=try DatedPortableZIP32.buildAndVerifySequential(plan.zip,parentFD:owned.parentFD,
+                    creator:owned.handle,expectedCreator:owned.stamp,cancellation:zipCancellation,
+                    availableBytes:archiveCapacity,checkMemory:true,
+                    willWrite:{try output.requireDatedArchiveWrite(owned.handle,stamp:$0)},
+                    didWrite:{try output.trackDatedArchiveWrite(owned.handle,before:$0,after:$1)},
+                    produce:{next,append,compare in
+                        try Self.emitDatedArchive(source,plan:plan,token:cancellation,
+                            checkMemory:{try requireDatedArchiveMemory()},next:next,append:append,compare:compare)
+                    })
+                try output.sealDatedArchiveCreator(owned.handle,proof:archive)
+                return archive
+            }
+            // The source consumer is revoked and its exact original protected
+            // scratch is fully removed. Only the separately retained output's
+            // original creator FD and reservation remain.
+            guard let creator,let portableID,let innerManifestSHA else {throw DatedCopyFailure.scopeUnavailable}
+            try requireDatedArchiveMemory()
+            let origin=DatedArchiveOrigin(version:1,operationID:operationID,sourceReceipt:receipt,
+                portableSnapshotID:portableID,innerManifestSHA256:innerManifestSHA,
+                archiveBytes:proof.archiveBytes,archiveSHA256:proof.sha256)
+            let originEncoder=JSONEncoder();originEncoder.outputFormatting=[.sortedKeys]
+            let originBytes=try originEncoder.encode(origin)
+            guard originBytes.count>0,originBytes.count<=16*1024,
+                  let free=archiveCapacity(),free>=Self.defaultReserveBytes,
+                  Int64(originBytes.count)<=free-Self.defaultReserveBytes
+            else {throw DatedCopyFailure.insufficientSpace}
+            // Last arbitrary capacity, Progress and recorded-receipt
+            // observations precede both final source and output proofs.
+            if progress?.isCancelled==true {cancellation.cancel()}
+            if cancellation.isCancelled {throw CancellationError()}
+            guard currentReceipt()==receipt else {throw DatedCopyFailure.invalidContext}
+            _=try readReceiptBoundManifest(receipt.identity,cancelled:{cancellation.isCancelled})
+            if cancellation.isCancelled {throw CancellationError()}
+            let renamed=try output.renameDatedArchive(creator,proof:proof,operationID:operationID,
+                receipt:receipt,token:cancellation,alterAfterRenameForTesting:alterDatedArchiveAfterRename)
+            var boundary=renamed.boundary
+            try output.writeDatedOrigin(originBytes)
+            try output.publishDatedArchive(proof:proof,originBytes:originBytes,token:cancellation)
+            // The directory is now exclusively published in the private
+            // dated-only pending root. If anything fails, do not delete or
+            // bless an uncertain final artifact. Recheck the source and
+            // original output FD after publication, never reopen a path.
+            _=try readReceiptBoundManifest(receipt.identity,cancelled:{cancellation.isCancelled})
+            let observed=try output.verifyPublishedDatedArchive(creator,proof:proof,stamp:renamed.stamp,
+                originBytes:originBytes,token:cancellation)
+            guard boundary.finishAfterCallbacks(observed,currentReceipt:receipt,cancelled:cancellation.isCancelled) != nil
+            else {throw DatedCopyFailure.scopeUnavailable}
+            return .init(operationID:operationID,archiveURL:destination.appendingPathComponent("archive.zip"),
+                capturedAt:receipt.capturedAt,sourceVerifiedAt:receipt.verifiedAt,
+                archiveBytes:proof.archiveBytes,sha256:proof.sha256)
         }
     }
 
@@ -1831,12 +2141,14 @@ struct ChunkedBackupRepository {
             } catch { close(fd); throw error }
         }
 
-        func createFile(_ path: String) throws -> FileHandle {
+        func createFile(_ path: String,readWriteDated:Bool=false) throws -> FileHandle {
+            guard !readWriteDated || protectDatedPlaintext else {throw Self.failure}
             let parts = path.split(separator: "/").map(String.init)
             guard let name = parts.last, Self.safeComponent(name), files[path] == nil else { throw Self.failure }
             let dir = try openDirectory(Array(parts.dropLast()), creating: true)
             defer { close(dir) }
-            let fd = name.withCString { openat(dir, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600)) }
+            let access=readWriteDated ? O_RDWR:O_WRONLY
+            let fd = name.withCString { openat(dir, $0, access | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600)) }
             guard fd >= 0 else { throw Self.failure }
             var information = stat()
             guard fstat(fd, &information) == 0, let stamp = FileStamp(information) else { close(fd); throw Self.failure }
@@ -1853,6 +2165,275 @@ struct ChunkedBackupRepository {
                 } catch {close(fd);throw error}
             }
             return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
+
+        // MARK: - Dated archive creator and exclusive publication
+
+        private static func matchesCodec(_ local:FileStamp,_ codec:DatedPortableZIP32.Stamp)->Bool {
+            local.node.device==codec.node.device && local.node.inode==codec.node.inode
+                && UInt64(exactly:local.bytes)==codec.bytes
+                && local.modifiedSeconds==codec.modifiedSeconds && local.modifiedNanos==codec.modifiedNanos
+                && local.changeSeconds==codec.changedSeconds && local.changeNanos==codec.changedNanos
+        }
+
+        func createDatedArchiveCreator()throws->(handle:FileHandle,parentFD:Int32,stamp:DatedPortableZIP32.Stamp) {
+            guard protectDatedPlaintext,let stagingFD,files.isEmpty,datedSealedFiles.isEmpty
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let file=try createFile("archive.zip.partial",readWriteDated:true)
+            do {
+                let stamp=try DatedPortableZIP32.creatorStamp(file)
+                guard let known=datedOwnedStamps["archive.zip.partial"],Self.matchesCodec(known,stamp),
+                      try datedOutputStamp("archive.zip.partial",fd:file.fileDescriptor)==known
+                else {throw DatedCopyFailure.scopeUnavailable}
+                return (file,stagingFD,stamp)
+            } catch {try? file.close();throw error}
+        }
+
+        func requireDatedArchiveWrite(_ file:FileHandle,stamp:DatedPortableZIP32.Stamp)throws {
+            let path="archive.zip.partial"
+            guard !datedSealedFiles.contains(path),let known=datedOwnedStamps[path],Self.matchesCodec(known,stamp),
+                  try datedOutputStamp(path,fd:file.fileDescriptor)==known else {throw DatedCopyFailure.scopeUnavailable}
+            // Small exact reservation hierarchy only. Recheck actual native
+            // metadata after arbitrary capacity/Progress callbacks and
+            // before the next original descriptor's own plaintext write.
+            try requireDatedScopeProtection(cancelled:{false})
+            try verifyDatedOwnedProtection(datedStageURL.appendingPathComponent(path),
+                fd:file.fileDescriptor,node:known.node,directory:false)
+            guard try datedOutputStamp(path,fd:file.fileDescriptor)==known else {throw DatedCopyFailure.scopeUnavailable}
+        }
+
+        func trackDatedArchiveWrite(_ file:FileHandle,before:DatedPortableZIP32.Stamp,
+            after:DatedPortableZIP32.Stamp)throws {
+            let path="archive.zip.partial"
+            guard !datedSealedFiles.contains(path),let known=datedOwnedStamps[path],Self.matchesCodec(known,before),
+                  before.node==after.node,after.bytes>before.bytes else {throw DatedCopyFailure.scopeUnavailable}
+            let actual=try datedOutputStamp(path,fd:file.fileDescriptor)
+            guard Self.matchesCodec(actual,after) else {throw DatedCopyFailure.scopeUnavailable}
+            // This exact writer-reported synchronous own-write transition,
+            // independently checked on the retained original FD, is the
+            // ONLY new cleanup authority. Unknown partials remain held.
+            datedOwnedStamps[path]=actual
+        }
+
+        func sealDatedArchiveCreator(_ file:FileHandle,proof:DatedPortableZIP32.Proof)throws {
+            let path="archive.zip.partial"
+            guard !datedSealedFiles.contains(path),let known=datedOwnedStamps[path],
+                  Self.matchesCodec(known,proof.originalFinalStamp),
+                  try datedOutputStamp(path,fd:file.fileDescriptor)==known
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try requireDatedFileProtection(path)
+            guard try datedOutputStamp(path,fd:file.fileDescriptor)==known else {throw DatedCopyFailure.scopeUnavailable}
+            datedSealedFiles.insert(path)
+        }
+
+        private func archiveObservation(_ name:String,stamp:FileStamp,sha:String)throws->DatedExportIdentityContract.ArchiveObservation {
+            guard let directory=directories[""],let modified=Int32(exactly:stamp.modifiedNanos),
+                  let changed=Int32(exactly:stamp.changeNanos) else {throw DatedCopyFailure.scopeUnavailable}
+            return .init(parent:Self.contractNode(directory),name:name,
+                regularFile:.init(node:Self.contractNode(stamp.node),bytes:stamp.bytes,
+                    modified:.init(seconds:stamp.modifiedSeconds,nanoseconds:modified),
+                    changed:.init(seconds:stamp.changeSeconds,nanoseconds:changed),sha256:sha))
+        }
+
+        /// Both names are in the pinned, still-private protected staging
+        /// directory. An actual exclusive rename is required; ctime may
+        /// change, but the original creator inode, bytes, mtime and SHA are
+        /// preserved. No arbitrary callback is accepted in this transition.
+        func renameDatedArchive(_ file:FileHandle,proof:DatedPortableZIP32.Proof,operationID:UUID,
+            receipt:DailyLocalBackup.VerifiedReceipt,token:ReceiptProofCancellation,alterAfterRenameForTesting:Bool=false)
+            throws->(boundary:DatedExportIdentityContract.ArchiveBoundary,stamp:DatedPortableZIP32.Stamp) {
+            let partial="archive.zip.partial",final="archive.zip"
+            if token.isCancelled {throw CancellationError()}
+            guard let stagingFD,let root=directories[""],files.count==1,datedSealedFiles==[partial],
+                  let prior=datedOwnedStamps[partial],Self.matchesCodec(prior,proof.originalFinalStamp)
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try DatedPortableZIP32.reverifyHeld(proof,parentFD:stagingFD,creator:file,
+                entryName:partial,expectedStamp:proof.originalFinalStamp,token:token)
+            try requireDatedScopeProtection(cancelled:{token.isCancelled})
+            try requireDatedFileProtection(partial)
+            guard try datedOutputStamp(partial,fd:file.fileDescriptor)==prior,
+                  try Self.children(stagingFD,maximum:1,cancelled:{token.isCancelled})==[Data(partial.utf8)]
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let original=try archiveObservation(partial,stamp:prior,sha:proof.sha256)
+            let node=Self.contractNode(root)
+            let creation=DatedExportIdentityContract.ArchiveCreation(operationID:operationID,
+                partialParent:node,partialName:partial,createdFile:Self.contractNode(prior.node),
+                finalParent:node,finalName:final)
+            guard var boundary=DatedExportIdentityContract.ArchiveBoundary(creation:creation,receipt:receipt),
+                  boundary.sealVerifiedPartial(original,currentReceipt:receipt,cancelled:token.isCancelled)
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try Self.requireAbsent(stagingFD,final)
+            try checkWhileStaging()
+            guard try datedOutputStamp(partial,fd:file.fileDescriptor)==prior,
+                  boundary.admitExclusiveRename(original,destination:.absent,currentReceipt:receipt,cancelled:token.isCancelled)
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let moved=partial.withCString{ from in final.withCString{to in
+                #if canImport(Darwin)
+                renameatx_np(stagingFD,from,stagingFD,to,UInt32(RENAME_EXCL))
+                #else
+                strapBudgetRenameNoReplace(stagingFD,from,stagingFD,to,1)
+                #endif
+            }}
+            guard moved==0 else {throw DatedCopyFailure.scopeUnavailable}
+            // A failing post-rename observation must not adopt or delete
+            // the new name. Its ctime can legitimately change during rename,
+            // so node/size/mtime continuity alone cannot authenticate bytes.
+            try Self.requireAbsent(stagingFD,partial)
+            try checkWhileStaging()
+            #if DEBUG
+            if alterAfterRenameForTesting {
+                // Deterministic synthetic adversary, on this operation's
+                // actual derived output FD only. Preserve exact mtime and
+                // size while changing bytes, so digest proof is essential.
+                // No caller callback and no source/receipt mutation.
+                var before=stat()
+                guard fstat(file.fileDescriptor,&before)==0,let original=FileStamp(before),
+                      original.node==prior.node,original.bytes==prior.bytes,
+                      let entry=Self.entryStat(stagingFD,final),FileStamp(entry)==original
+                else {throw DatedCopyFailure.scopeUnavailable}
+                try file.seek(toOffset:0)
+                guard let first=try file.read(upToCount:1)?.first else {throw DatedCopyFailure.scopeUnavailable}
+                try file.seek(toOffset:0)
+                try file.write(contentsOf:Data([first ^ 0xff]));try file.synchronize()
+                #if canImport(Darwin)
+                let timestamps=[before.st_atimespec,before.st_mtimespec]
+                #else
+                let timestamps=[before.st_atim,before.st_mtim]
+                #endif
+                guard timestamps.withUnsafeBufferPointer({futimens(file.fileDescriptor,$0.baseAddress)})==0
+                else {throw DatedCopyFailure.scopeUnavailable}
+            }
+            #endif
+            var held=stat()
+            guard fstat(file.fileDescriptor,&held)==0,let actual=FileStamp(held),
+                  let entry=Self.entryStat(stagingFD,final),FileStamp(entry)==actual,
+                  actual.node==prior.node,actual.bytes==prior.bytes,
+                  actual.modifiedSeconds==prior.modifiedSeconds,actual.modifiedNanos==prior.modifiedNanos
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let stamp=try DatedPortableZIP32.observeHeldStamp(file)
+            guard Self.matchesCodec(actual,stamp) else {throw DatedCopyFailure.scopeUnavailable}
+            try verifyDatedOwnedProtection(datedStageURL.appendingPathComponent(final),
+                fd:file.fileDescriptor,node:prior.node,directory:false)
+            // Rehash the SAME original FD at its actual post-rename stamp,
+            // BEFORE enrolling that stamp or granting final cleanup authority.
+            // Never accept a cached pre-rename SHA for new ctime alone.
+            try DatedPortableZIP32.reverifyHeld(proof,parentFD:stagingFD,creator:file,
+                entryName:final,expectedStamp:stamp,token:token)
+            try verifyDatedOwnedProtection(datedStageURL.appendingPathComponent(final),
+                fd:file.fileDescriptor,node:prior.node,directory:false)
+            try Self.requireAbsent(stagingFD,partial)
+            try checkWhileStaging()
+            var checked=stat()
+            guard fstat(file.fileDescriptor,&checked)==0,FileStamp(checked)==actual,
+                  let confirmed=Self.entryStat(stagingFD,final),FileStamp(confirmed)==actual,
+                  try DatedPortableZIP32.observeHeldStamp(file)==stamp,
+                  try Self.children(stagingFD,maximum:1,cancelled:{token.isCancelled})==[Data(final.utf8)]
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let observed=try archiveObservation(final,stamp:actual,sha:proof.sha256)
+            guard boundary.observeExclusiveRename(succeeded:true,source:.absent,published:observed,
+                currentReceipt:receipt,cancelled:token.isCancelled)
+            else {throw DatedCopyFailure.scopeUnavailable}
+            // Only this actually rehashed original creator may transfer
+            // cleanup authority. An earlier failure leaves the partial map
+            // unchanged (its name is absent), retaining uncertain final bytes.
+            files.removeValue(forKey:partial);files[final]=prior.node
+            datedOwnedStamps.removeValue(forKey:partial);datedOwnedStamps[final]=actual
+            datedSealedFiles.remove(partial);datedSealedFiles.insert(final)
+            return (boundary,stamp)
+        }
+
+        func writeDatedOrigin(_ bytes:Data)throws {
+            guard bytes.count>0,bytes.count<=16*1024,files.count==1,datedSealedFiles==["archive.zip"]
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let path="dated-origin.json"
+            let output=try createFile(path)
+            defer {try? output.close()}
+            try writeDatedFile(bytes,path:path,output:output)
+            try sealDatedFile(path,output:output,bytes:Int64(bytes.count))
+            try output.close()
+            try requireDatedFileProtection(path)
+        }
+
+        /// Only a private directory inventory, not a minted repository
+        /// snapshot, receipt or restore stage. The existing exact scratch
+        /// directory publication performs the actual exclusive parent move.
+        func publishDatedArchive(proof:DatedPortableZIP32.Proof,originBytes:Data,token:ReceiptProofCancellation)throws {
+            guard let count=Int64(exactly:proof.archiveBytes),
+                  datedSealedFiles==["archive.zip","dated-origin.json"] else {throw DatedCopyFailure.scopeUnavailable}
+            let inventory=Snapshot(version:1,id:"dated-output-inventory",createdAt:Date(timeIntervalSince1970:0),files:[
+                .init(path:"archive.zip",bytes:count,sha256:proof.sha256,chunks:[]),
+                .init(path:"dated-origin.json",bytes:Int64(originBytes.count),
+                    sha256:ChunkedBackupRepository.hex(SHA256.hash(data:originBytes)),chunks:[])
+            ])
+            try requireDatedScopeProtection(cancelled:{token.isCancelled})
+            try requireDatedFileProtection("archive.zip")
+            try requireDatedFileProtection("dated-origin.json")
+            let verified=try verifyPrivateCopy(inventory,cancelled:{token.isCancelled})
+            try publishVerified(snapshot:inventory,verified:verified,cancelled:{token.isCancelled})
+        }
+
+        private func requirePublishedDatedRoot()throws->(fd:Int32,node:Node,url:URL) {
+            try verifyParentPaths()
+            try verifyParentOutsideRepository()
+            guard published,let fd=stagingFD,let node=directories[""],Self.directoryNode(fd)==node,
+                  let entry=Self.entryStat(parentFD,destinationName),
+                  (entry.st_mode & mode_t(S_IFMT))==mode_t(S_IFDIR),Node(entry)==node
+            else {throw DatedCopyFailure.scopeUnavailable}
+            try Self.requireAbsent(parentFD,reservationName)
+            let url=parentURL.appendingPathComponent(destinationName,isDirectory:true)
+            var info=stat()
+            guard lstat(url.path,&info)==0,(info.st_mode & mode_t(S_IFMT))==mode_t(S_IFDIR),Node(info)==node
+            else {throw DatedCopyFailure.scopeUnavailable}
+            return (fd,node,url)
+        }
+
+        /// Terminal post-publication proof. Its original archive creator FD
+        /// and the renamed private directory remain held. Both path and
+        /// relative entries, origin bytes and native protection are checked
+        /// around the independent final whole archive digest. No callbacks.
+        func verifyPublishedDatedArchive(_ creator:FileHandle,proof:DatedPortableZIP32.Proof,
+            stamp:DatedPortableZIP32.Stamp,originBytes:Data,token:ReceiptProofCancellation)
+            throws->DatedExportIdentityContract.ArchiveObservation {
+            guard let known=datedOwnedStamps["archive.zip"],Self.matchesCodec(known,stamp),
+                  let origin=datedOwnedStamps["dated-origin.json"]
+            else {throw DatedCopyFailure.scopeUnavailable}
+            let root=try requirePublishedDatedRoot()
+            let (originFile,originStamp)=try openReadFile("dated-origin.json")
+            defer {try? originFile.close()}
+            guard originStamp==origin else {throw DatedCopyFailure.scopeUnavailable}
+            func bindings()throws {
+                if token.isCancelled {throw CancellationError()}
+                let current=try requirePublishedDatedRoot()
+                guard current.fd==root.fd,current.node==root.node,
+                      try Self.children(root.fd,maximum:2,cancelled:{token.isCancelled}) ==
+                        [Data("archive.zip".utf8),Data("dated-origin.json".utf8)]
+                else {throw DatedCopyFailure.scopeUnavailable}
+                for (name,handle,expected) in [("archive.zip",creator,known),("dated-origin.json",originFile,origin)] {
+                    var held=stat(),path=stat()
+                    guard fstat(handle.fileDescriptor,&held)==0,FileStamp(held)==expected,
+                          let entry=Self.entryStat(root.fd,name),FileStamp(entry)==expected,
+                          lstat(root.url.appendingPathComponent(name).path,&path)==0,FileStamp(path)==expected
+                    else {throw DatedCopyFailure.scopeUnavailable}
+                }
+            }
+            try bindings()
+            try readDatedProtection(root.url,directory:true)
+            try readDatedProtection(root.url.appendingPathComponent("archive.zip"),directory:false)
+            try readDatedProtection(root.url.appendingPathComponent("dated-origin.json"),directory:false)
+            try bindings()
+            var marker=Data()
+            while marker.count<originBytes.count {
+                if token.isCancelled {throw CancellationError()}
+                guard let bytes=try originFile.read(upToCount:originBytes.count-marker.count),!bytes.isEmpty
+                else {throw DatedCopyFailure.scopeUnavailable}
+                marker.append(bytes)
+            }
+            guard marker==originBytes else {throw DatedCopyFailure.scopeUnavailable}
+            try DatedPortableZIP32.reverifyHeld(proof,parentFD:root.fd,creator:creator,
+                entryName:"archive.zip",expectedStamp:stamp,token:token)
+            try bindings()
+            if token.isCancelled {throw CancellationError()}
+            return try archiveObservation("archive.zip",stamp:known,sha:proof.sha256)
         }
 
         private func expectedChildren(cancelled: () -> Bool) throws -> [String: Set<Data>] {
@@ -1968,6 +2549,66 @@ struct ChunkedBackupRepository {
 
         private static func contractNode(_ node: Node) -> DatedExportIdentityContract.Node {
             .init(device:node.device,inode:node.inode)
+        }
+
+        /// Complete old snapshot structural and inner/outer map validation.
+        /// Uses only this operation-owned protected private source tree,
+        /// never live history or a restore stage. The caller independently
+        /// rechecks all original file stamps, hashes and inventory afterwards.
+        func validateDatedWholeSource(_ snapshot:Snapshot,receipt:DailyLocalBackup.VerifiedReceipt,
+            token:ReceiptProofCancellation)throws {
+            if token.isCancelled {throw CancellationError()}
+            try checkWhileStaging()
+            let progress=DatedTokenProgress(token)
+            let preview=try StrapBackup.validate(datedStageURL,cancellation:progress)
+            let inner=preview.manifest
+            var outer=[String:FileEntry]()
+            for item in snapshot.files {
+                if token.isCancelled {throw CancellationError()}
+                guard outer.updateValue(item,forKey:item.path)==nil else {throw DatedCopyFailure.invalidContext}
+            }
+            guard let manifest=outer["manifest.json"],preview.manifestSHA256==manifest.sha256,
+                  inner.formatVersion==1,inner.purpose=="strap-backup",inner.scopedDiagnostic==nil,
+                  inner.createdAt==receipt.innerCreatedAt,let summary=inner.database,
+                  summary.rows>=0,inner.files.count<=100_000
+            else {throw DatedCopyFailure.invalidContext}
+            let observedLiveSQLitePaths=Set(["strap-history-v18.sqlite",BandMetricsStorage.filename]
+                .flatMap{name in ["","-wal","-shm"].map{"source-inventory/"+name+$0}})
+            var names=Set<String>(),materialized=Set<String>()
+            for item in inner.files {
+                if token.isCancelled {throw CancellationError()}
+                guard item.path.utf8.allSatisfy({(33...126).contains($0)}),
+                      ChunkedBackupRepository.isSafe(item.path),item.bytes>=0,names.insert(item.path).inserted
+                else {throw DatedCopyFailure.invalidContext}
+                if item.path.hasPrefix("source-inventory/") {
+                    // Legacy digest-shaped observations or the exact typed
+                    // current producer sentinel, never materialized bytes.
+                    guard outer[item.path]==nil,
+                          item.sha256.utf8.count==64 ||
+                          (observedLiveSQLitePaths.contains(item.path) &&
+                           item.sha256==PersistenceDiagnostics.unreadLiveFileDigest)
+                    else {throw DatedCopyFailure.invalidContext}
+                    continue
+                }
+                guard StrapBackup.allowedPath(item.path),let entry=outer[item.path],
+                      let count=Int64(exactly:item.bytes),entry.bytes==count,entry.sha256==item.sha256,
+                      materialized.insert(item.path).inserted
+                else {throw DatedCopyFailure.invalidContext}
+            }
+            guard materialized.contains("history.sqlite"),materialized.contains("persisted-records.plist"),
+                  materialized.union(["manifest.json"])==Set(outer.keys)
+            else {throw DatedCopyFailure.invalidContext}
+            let database=try verifiedInspectionFilePath("history.sqlite")
+            try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(database,shouldCancel:{token.isCancelled})
+            let actual=try PersistenceDiagnostics.inspectSnapshot(database,cancellation:progress)
+            guard actual.rows==summary.rows,actual.oldestUnix==summary.oldestUnix,
+                  actual.latestUnix==summary.latestUnix,actual.schema==summary.schema,
+                  summary.liveRRRecords.map({actual.liveRRRecords==$0}) ?? true,
+                  summary.liveRROldestUnix.map({actual.liveRROldestUnix==$0}) ?? true,
+                  summary.liveRRLatestUnix.map({actual.liveRRLatestUnix==$0}) ?? true
+            else {throw DatedCopyFailure.invalidContext}
+            if token.isCancelled {throw CancellationError()}
+            try checkWhileStaging()
         }
 
         /// Convert only the originally held, already content-verified stamps.

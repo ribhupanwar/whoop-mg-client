@@ -390,6 +390,33 @@ actor DailyLocalBackup {
         return value
     }
 
+    /// Disconnected dated-only local archive backend. Consent describes an
+    /// older plaintext package, not a fresh backup or restore. The actor
+    /// retains the exact recorded old receipt/key and has no active caller.
+    func prepareRecordedPriorDatedArchive(expectedReceipt:VerifiedReceipt,
+        confirmedOlderPlaintextExport:Bool,supportDirectory:URL?=nil,
+        isolatedDefaultsSuite:String?=nil,keyStore:BackupKeyStoring=StrapBackup.defaultKeyStore,
+        cancellation:ChunkedBackupRepository.ReceiptProofCancellation,progress:Progress?=nil)
+        throws->ChunkedBackupRepository.PreparedDatedArchive {
+        guard confirmedOlderPlaintextExport,!running,
+              let defaults=Self.recoveryPreviewDefaults(isolatedDefaultsSuite),
+              Self.recordedReceipt(defaults)==expectedReceipt,
+              let support=supportDirectory ?? FileManager.default.urls(
+                for:.applicationSupportDirectory,in:.userDomainMask).first
+        else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
+        if cancellation.isCancelled {throw CancellationError()}
+        if progress?.isCancelled==true {cancellation.cancel();throw CancellationError()}
+        let repository=try Self.priorEvidenceRepository(support:support,receipt:expectedReceipt,keyStore:keyStore)
+        let result=try repository.prepareDatedPriorArchive(expectedReceipt,support:support,cancellation:cancellation,
+            progress:progress,currentReceipt:{Self.recordedReceipt(defaults)})
+        // Terminal actual actor receipt/token only; never query overridable
+        // Progress after the protected local archive's final FD proof.
+        if cancellation.isCancelled {throw CancellationError()}
+        guard Self.recordedReceipt(defaults)==expectedReceipt
+        else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
+        return result
+    }
+
     /// Explicit local-only prior recovery evidence API.
     /// The existing last verified receipt, not a selected filename/date or
     /// newly minted receipt, binds this inspection. No scheduling/retention
