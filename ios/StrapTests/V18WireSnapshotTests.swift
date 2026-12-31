@@ -156,6 +156,12 @@ final class V18WireSnapshotTests: XCTestCase {
         XCTAssertEqual(DataQuality.OpticalDiagnostics.signalQualityLogVarianceThreshold, -5.2)
         let median = try XCTUnwrap(report.signalQualityLogVarianceMedian)
         XCTAssertEqual(median, -5.8, accuracy: 0.001)
+        let sigma = try XCTUnwrap(DataQuality.pdafHRSigmaBPM(-5.2))
+        XCTAssertEqual(sigma, 4.456, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(DataQuality.pdafHRSigmaBPM(0.0)), 60.0, accuracy: 0.001)
+        XCTAssertNil(DataQuality.pdafHRSigmaBPM(nil))
+        XCTAssertNil(DataQuality.pdafHRSigmaBPM(.nan))
+        XCTAssertNil(DataQuality.pdafHRSigmaBPM(25.0))
     }
 
     func testLegacyAndStatusOnlyEvidenceDoNotInventMissingWireFields() throws {

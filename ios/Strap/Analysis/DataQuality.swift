@@ -26,6 +26,16 @@ enum DataQuality {
         var signalQualityLogVarianceElevated = 0
         var signalQualityLogVarianceMedian: Double?
         static let signalQualityLogVarianceThreshold = -5.2
+        /// Derived HR tracker 1-sigma (BPM) from median `ln(Var[Hz^2])`: `60 * exp(lv / 2)`.
+        /// Traced in Maverick 50.41.1.0 (0x63d08 -> logf, 0x63d56 -> *60). Diagnostic-only.
+        var pdafHRSigmaBPMMedian: Double? {
+            DataQuality.pdafHRSigmaBPM(signalQualityLogVarianceMedian)
+        }
+    }
+
+    static func pdafHRSigmaBPM(_ logVariance: Double?) -> Double? {
+        guard let lv = logVariance, lv.isFinite, (-20.0...20.0).contains(lv) else { return nil }
+        return (60.0 * exp(lv / 2.0) * 1000.0).rounded() / 1000.0
     }
 
     /// Non-gating shadow reliability summary from the validated two-feature
@@ -215,11 +225,12 @@ enum DataQuality {
             }
             if optical.signalQualityLogVarianceAssessed > 0 {
                 let lvMedian = optical.signalQualityLogVarianceMedian.map { String(format: "%.2f", $0) } ?? "n/a"
+                let sigma = optical.pdafHRSigmaBPMMedian.map { String(format: " (~%.1f bpm 1σ)", $0) } ?? ""
                 items.append(Item(
                     name: "R18 log-variance quality (shadow)",
                     available: optical.signalQualityLogVarianceAssessed - optical.signalQualityLogVarianceElevated,
-                    total: optical.signalQualityLogVarianceAssessed,
-                    reason: String(format: "Median: %@; >= %.1f: %d s (non-gating diagnostic parity with Python; trailing indicator).", lvMedian, OpticalDiagnostics.signalQualityLogVarianceThreshold, optical.signalQualityLogVarianceElevated)
+                    total: optical.total > 0 ? optical.signalQualityLogVarianceAssessed : 0,
+                    reason: String(format: "Median: %@%@; >= %.1f: %d s (PDAF tracker log-var; non-gating).", lvMedian, sigma, OpticalDiagnostics.signalQualityLogVarianceThreshold, optical.signalQualityLogVarianceElevated)
                 ))
             }
             items.append(Item(

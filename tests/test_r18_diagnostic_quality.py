@@ -3,7 +3,7 @@ import struct
 import unittest
 from dataclasses import replace
 
-from whoop.accuracy.quality import SensorQualityMonitor
+from whoop.accuracy.quality import SensorQualityMonitor, pdaf_hr_sigma_bpm
 from whoop.records import decode_v18
 
 
@@ -101,6 +101,17 @@ class R18DiagnosticQualityTests(unittest.TestCase):
         self.assertIsNone(report.signal_quality_log_variance_median)
         self.assertEqual(report.signal_quality_log_variance_assessed_seconds, 0)
         self.assertEqual(report.signal_quality_log_variance_elevated_seconds, 0)
+        self.assertIsNone(report.pdaf_hr_sigma_bpm_median)
+
+    def test_pdaf_hr_sigma_bpm_firmware_formula_and_guards(self):
+        # 50.41.1.0 trace: ln(pdaf_filter.variance [Hz^2]); sigma_bpm = 60 * exp(lv / 2).
+        self.assertAlmostEqual(pdaf_hr_sigma_bpm(-5.2), 4.456, places=3)
+        self.assertAlmostEqual(pdaf_hr_sigma_bpm(0.0), 60.0, places=3)
+        self.assertIsNone(pdaf_hr_sigma_bpm(None))
+        self.assertIsNone(pdaf_hr_sigma_bpm(float("nan")))
+        self.assertIsNone(pdaf_hr_sigma_bpm(float("inf")))
+        self.assertIsNone(pdaf_hr_sigma_bpm(25.0))
+        self.assertIsNone(pdaf_hr_sigma_bpm(-25.0))
 
 if __name__ == "__main__":
     unittest.main()
