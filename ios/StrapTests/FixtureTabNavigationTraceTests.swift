@@ -149,15 +149,17 @@ final class FixtureActivitySheetTraceTests: XCTestCase {
         let trace = FixtureActivitySheetTrace.self
         XCTAssertEqual(trace.scenario(arguments: arguments), .prestart)
         XCTAssertEqual(trace.scenario(arguments: arguments + ["--activity-history-fixture"]), .populated)
-        let rejected = [
-            arguments.filter { $0 != "--visual-capture" },
-            arguments.filter { $0 != "--design-preview" },
-            arguments.filter { $0 != "--preview-activity" },
-            arguments.filter { $0 != "--trace-activity-sheet" },
-            arguments + ["--trace-activity-sheet"],
-            arguments + ["--no-design-preview"],
-            arguments + ["--activity-live-fixture"],
-            arguments + ["--activity-countdown-fixture"]
+        let noVisualCapture: [String] = arguments.filter { $0 != "--visual-capture" }
+        let noDesignPreview: [String] = arguments.filter { $0 != "--design-preview" }
+        let noPreviewActivity: [String] = arguments.filter { $0 != "--preview-activity" }
+        let noTraceFlag: [String] = arguments.filter { $0 != "--trace-activity-sheet" }
+        let duplicateTraceFlag: [String] = arguments + ["--trace-activity-sheet"]
+        let conflictingPreview: [String] = arguments + ["--no-design-preview"]
+        let liveFixture: [String] = arguments + ["--activity-live-fixture"]
+        let countdownFixture: [String] = arguments + ["--activity-countdown-fixture"]
+        let rejected: [[String]] = [
+            noVisualCapture, noDesignPreview, noPreviewActivity, noTraceFlag,
+            duplicateTraceFlag, conflictingPreview, liveFixture, countdownFixture
         ]
         withDirectory { directory in
             for invalid in rejected {
