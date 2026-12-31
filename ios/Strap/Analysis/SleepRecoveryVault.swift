@@ -14,16 +14,16 @@ enum SleepRecoveryVault {
         guard retainedEvidenceKeys.contains(key) else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let digest = PersistenceDiagnostics.digest(data)
-        let url = directory.appendingPathComponent(key + "-" + digest + (compress ? ".json.zlib" : ".json"))
-        if !FileManager.default.fileExists(atPath: url.path) {
-            if compress, let deflated = try? zlibCompress(data) {
-                try deflated.write(to: url, options: .atomic)
-            } else {
-                let rawURL = directory.appendingPathComponent(key + "-" + digest + ".json")
-                if !FileManager.default.fileExists(atPath: rawURL.path) {
-                    try data.write(to: rawURL, options: .atomic)
-                }
-            }
+        let rawURL = directory.appendingPathComponent(key + "-" + digest + ".json")
+        let zlibURL = directory.appendingPathComponent(key + "-" + digest + ".json.zlib")
+        // Never write a duplicate copy if either raw or compressed entry exists.
+        if FileManager.default.fileExists(atPath: rawURL.path) || FileManager.default.fileExists(atPath: zlibURL.path) {
+            return
+        }
+        if compress, let deflated = try? zlibCompress(data) {
+            try deflated.write(to: zlibURL, options: .atomic)
+        } else {
+            try data.write(to: rawURL, options: .atomic)
         }
     }
     struct Candidate: Identifiable {
