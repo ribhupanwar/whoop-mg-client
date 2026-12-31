@@ -74,6 +74,34 @@ class R18DiagnosticQualityTests(unittest.TestCase):
                 self.assertEqual(row.psnr_a, -128)
                 self.assertIsNone(row.available_psnr_a)
 
+    def test_signal_quality_log_variance_diagnostics_are_non_gating(self):
+        known = (0x50, 0x51, 0x52)
+        rows = []
+        for i in range(60):
+            lv = -5.8 if i < 36 else (-5.2 if i == 36 else -4.0)
+            rows.append(replace(packet(i, 255, 35, .01, known, hr=65), signal_quality_log_variance=lv))
+        # Add duplicate unix with lower recordIndex and a non-finite sample (ignored).
+        stale_dup = replace(packet(0, 255, 35, .01, known, hr=65, index=999), signal_quality_log_variance=-1.0)
+        missing_lv = replace(packet(60, 255, 35, .01, known, hr=65), signal_quality_log_variance=None)
+        nan_lv = replace(packet(61, 255, 35, .01, known, hr=65), signal_quality_log_variance=float("nan"))
+        report = SensorQualityMonitor().assess_samples(rows + [stale_dup, missing_lv, nan_lv])
+        # Duplicate second 0 resolves deterministically by canonical_by_unix; NaN/None excluded.
+        self.assertEqual(report.signal_quality_log_variance_assessed_seconds, 60)
+        self.assertEqual(report.signal_quality_log_variance_elevated_seconds, 25)  # dup 0 + 36..59
+        self.assertAlmostEqual(report.signal_quality_log_variance_threshold, -5.2)
+        self.assertIsNotNone(report.signal_quality_log_variance_median)
+        # Non-gating: status remains VALID and issues do not add a log-variance failure.
+        self.assertEqual(report.status.value, "VALID")
+        self.assertFalse(any("log_variance" in issue.lower() for issue in report.issues))
+
+    def test_signal_quality_log_variance_missing_reports_none(self):
+        known = (0x50, 0x51, 0x52)
+        rows = [replace(packet(i, 255, 35, .01, known, hr=65), signal_quality_log_variance=None) for i in range(60)]
+        report = SensorQualityMonitor().assess_samples(rows)
+        self.assertIsNone(report.signal_quality_log_variance_median)
+        self.assertEqual(report.signal_quality_log_variance_assessed_seconds, 0)
+        self.assertEqual(report.signal_quality_log_variance_elevated_seconds, 0)
+
 if __name__ == "__main__":
     unittest.main()
 
