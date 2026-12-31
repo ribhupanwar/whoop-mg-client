@@ -634,7 +634,7 @@ final class VisualCaptureTests: XCTestCase {
                                  duration: "25:00", in: app)
         returnFromSavedHistoryDetail(in: app)
 
-        chooseSavedHistoryFilter("type", option: "Live heart-rate sessions", in: app)
+        chooseSavedHistoryFilter("type", option: "Live heart-rate sessions", key: "live", in: app)
         let live = savedHistoryRow("running.savedLive." + sharedID,
             includes: ["Live heart-rate session", "Measured live session", "Dec 6, 2026"], in: app)
         XCTAssertTrue(run.waitForNonExistence(timeout: 5), "Live-only must not include the recorded workout")
@@ -642,7 +642,7 @@ final class VisualCaptureTests: XCTestCase {
         assertSavedHistoryDetail("Live heart-rate session", source: "Measured live session",
                                  duration: "15:00", in: app)
         returnFromSavedHistoryDetail(in: app)
-        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", key: "last30Days", in: app)
         _ = savedHistoryRow("running.savedLive." + sharedID,
                             includes: ["Measured live session"], in: app)
 
@@ -652,6 +652,9 @@ final class VisualCaptureTests: XCTestCase {
         assertHittable(app.buttons["running.history"], "History must be reachable again")
         app.buttons["running.history"].tap()
         XCTAssertTrue(sheet.waitForExistence(timeout: 8))
+        let reopened = app.collectionViews["running.savedActivities"]
+        XCTAssertEqual(reopened.buttons["running.history.period"].label, "Period, All time")
+        XCTAssertEqual(reopened.buttons["running.history.type"].label, "Activity, All activities")
         // Reopen the same recorder: defaults are all time and all activities,
         // and the earlier source selection did not hide or rewrite old rows.
         _ = savedHistoryRow("running.savedWorkout." + sharedID,
@@ -668,35 +671,36 @@ final class VisualCaptureTests: XCTestCase {
 
     func testSavedHistoryPeriodTypeEmptyAndResetUTC() throws {
         let app = openSavedHistoryFixture()
-        chooseSavedHistoryFilter("type", option: "Cycling", in: app)
+        assertSavedHistoryBackKeepsPeriod(in: app)
+        chooseSavedHistoryFilter("type", option: "Cycling", key: "workout.cycling", in: app)
         let boundaryID = "running.savedWorkout.00000000-0000-0000-0000-000000000302"
         _ = savedHistoryRow(boundaryID, includes: ["Boundary ride fixture", "Nov 30, 2026"], in: app)
 
-        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", key: "last30Days", in: app)
         let empty = element("running.history.noMatches", in: app)
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "UTC November 30 is outside the 30-day period")
         XCTAssertTrue(element(boundaryID, in: app).waitForNonExistence(timeout: 5))
-        chooseSavedHistoryFilter("period", option: "Last 12 months", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 12 months", key: "last12Months", in: app)
         _ = savedHistoryRow(boundaryID, includes: ["Boundary ride fixture"], in: app)
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
         XCTAssertTrue(element("running.savedLive.00000000-0000-0000-0000-000000000301",
                               in: app).waitForNonExistence(timeout: 5),
                       "Changing period must retain the selected recorded type")
 
-        chooseSavedHistoryFilter("type", option: "Legacy saved sport", in: app)
+        chooseSavedHistoryFilter("type", option: "Legacy saved sport", key: "workout.fixture_legacy_sport", in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000303",
                             includes: ["Legacy saved sport"], in: app)
-        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", key: "last30Days", in: app)
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "Legacy type remains selected when its only row is older")
         app.buttons["Show all saved activities"].tap()
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
         _ = savedHistoryRow("running.savedLive.00000000-0000-0000-0000-000000000301",
                             includes: ["Measured live session"], in: app)
 
-        chooseSavedHistoryFilter("type", option: "Walk", in: app)
+        chooseSavedHistoryFilter("type", option: "Walk", key: "workout.walk", in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
                             includes: ["Archived walk fixture"], in: app)
-        chooseSavedHistoryFilter("period", option: "Last 12 months", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 12 months", key: "last12Months", in: app)
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "Older archive must be excluded by the period, not deleted")
         app.buttons["Show all saved activities"].tap()
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
@@ -713,8 +717,8 @@ final class VisualCaptureTests: XCTestCase {
         _ = savedHistoryRow("running.savedLive." + sharedID,
                             includes: ["Measured live session", "Dec 7, 2026"], in: app)
 
-        chooseSavedHistoryFilter("type", option: "Cycling", in: app)
-        chooseSavedHistoryFilter("period", option: "Last 30 days", in: app)
+        chooseSavedHistoryFilter("type", option: "Cycling", key: "workout.cycling", in: app)
+        chooseSavedHistoryFilter("period", option: "Last 30 days", key: "last30Days", in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000302",
                             includes: ["Boundary ride fixture", "Dec 1, 2026"], in: app)
         assertSavedHistoryWeek("Nov 30, 2026", "Dec 6, 2026", in: app)
@@ -734,30 +738,29 @@ final class VisualCaptureTests: XCTestCase {
         return app
     }
 
-    private func chooseSavedHistoryFilter(_ filter: String, option: String, in app: XCUIApplication) {
+    private func openSavedHistoryOptions(_ filter: String, in app: XCUIApplication) -> XCUIElement {
         let list = app.collectionViews["running.savedActivities"]
         XCTAssertTrue(list.exists, "The saved-history collection must be present")
-        let picker = list.buttons["running.history." + filter]
-        // A standalone All activities or All time button belongs to the open
-        // menu, not the picker (its label includes Activity or Period).
-        let menuMarkers = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@",
-                                                           "All activities", "All time"))
-        XCTAssertEqual(menuMarkers.count, 0, "No history menu may be open before scrolling")
-        // Scroll only the saved-history collection, never through a menu overlay.
+        let row = list.buttons["running.history." + filter]
+        let pages = app.collectionViews.matching(NSPredicate(format: "identifier BEGINSWITH %@",
+                                                            "running.history.options."))
+        XCTAssertEqual(pages.count, 0, "No filter option page may be open before scrolling history")
         for _ in 0..<4 {
-            if picker.exists && picker.isHittable { break }
-            XCTAssertEqual(menuMarkers.count, 0, "No history menu may be open while scrolling")
+            if row.exists && row.isHittable { break }
+            XCTAssertEqual(pages.count, 0, "No filter option page may be open while scrolling")
             list.swipeDown()
         }
-        assertHittable(picker, "History " + filter + " filter must be reachable")
-        picker.tap()
+        assertHittable(row, "History " + filter + " filter must be reachable")
+        row.tap()
+        return app.collectionViews["running.history.options." + filter]
+    }
 
-        let options = app.buttons.matching(NSPredicate(format: "label == %@", option))
+    private func savedHistoryOption(_ filter: String, option: String, key: String,
+                                    page: XCUIElement, in app: XCUIApplication) -> XCUIElement {
+        let options = page.buttons.matching(identifier: "running.history.option." + filter + "." + key)
         let item = options.firstMatch
-        // Menu elements can exist while their activation point is still invalid.
-        // Require one real, reachable option within the original readiness budget.
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            guard options.count == 1, item.exists, item.isHittable else { return false }
+            guard page.exists, options.count == 1, item.exists, item.isHittable else { return false }
             let frame = item.frame
             return !frame.isNull && !frame.isInfinite && !frame.isEmpty
                 && frame.minX.isFinite && frame.minY.isFinite
@@ -765,16 +768,50 @@ final class VisualCaptureTests: XCTestCase {
         }, object: item)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed,
                        "Saved-history option must be unique and hittable: " + option)
-        item.tap()
+        XCTAssertEqual(item.label, option)
+        XCTAssertGreaterThanOrEqual(item.frame.height, 44, "A choice must have a full touch target")
+        return item
+    }
 
-        // A reported tap is not proof of selection. Assert the committed
-        // picker label and menu dismissal before any later query or scroll.
-        let expected = (filter == "type" ? "Activity, " : "Period, ") + option
+    private func assertSavedHistoryOptionsClosed(_ filter: String, expected: String,
+                                                 page: XCUIElement, in app: XCUIApplication) {
+        let list = app.collectionViews["running.savedActivities"]
+        let row = list.buttons["running.history." + filter]
+        let pages = app.collectionViews.matching(NSPredicate(format: "identifier BEGINSWITH %@",
+                                                            "running.history.options."))
         let committed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            menuMarkers.count == 0 && options.count == 0 && picker.exists && picker.label == expected
-        }, object: picker)
+            !page.exists && pages.count == 0 && list.exists
+                && app.navigationBars["SAVED ACTIVITIES"].exists && row.exists && row.label == expected
+        }, object: row)
         XCTAssertEqual(XCTWaiter.wait(for: [committed], timeout: 5), .completed,
-                       "History selection must commit and close its menu: " + expected)
+                       "History must remain open with the option page closed and filter committed: " + expected)
+    }
+
+    private func chooseSavedHistoryFilter(_ filter: String, option: String, key: String, in app: XCUIApplication) {
+        let page = openSavedHistoryOptions(filter, in: app)
+        let item = savedHistoryOption(filter, option: option, key: key, page: page, in: app)
+        item.tap()
+        let expected = (filter == "type" ? "Activity, " : "Period, ") + option
+        assertSavedHistoryOptionsClosed(filter, expected: expected, page: page, in: app)
+    }
+
+    private func assertSavedHistoryBackKeepsPeriod(in app: XCUIApplication) {
+        let archiveID = "running.savedWorkout.00000000-0000-0000-0000-000000000304"
+        let before = savedHistoryRow(archiveID, includes: ["Archived walk fixture", "Dec 1, 2024"], in: app)
+        let previousLabel = before.label
+        let page = openSavedHistoryOptions("period", in: app)
+        let current = savedHistoryOption("period", option: "All time", key: "all", page: page, in: app)
+        XCTAssertTrue(current.isSelected, "The current choice must have the selected accessibility trait")
+        let other = savedHistoryOption("period", option: "Last 30 days", key: "last30Days", page: page, in: app)
+        XCTAssertFalse(other.isSelected, "An unselected choice must not claim selection")
+        let back = app.navigationBars["PERIOD"].buttons.firstMatch
+        assertHittable(back, "Back must return from filter options without applying a choice")
+        back.tap()
+        assertSavedHistoryOptionsClosed("period", expected: "Period, All time", page: page, in: app)
+        XCTAssertEqual(app.collectionViews["running.savedActivities"].buttons["running.history.type"].label,
+                       "Activity, All activities", "Back must not change the other filter")
+        let after = savedHistoryRow(archiveID, includes: ["Archived walk fixture", "Dec 1, 2024"], in: app)
+        XCTAssertEqual(after.label, previousLabel, "Backing out must leave the retained row unchanged")
     }
 
     @discardableResult

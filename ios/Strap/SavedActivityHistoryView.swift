@@ -8,6 +8,7 @@ struct SavedActivityHistoryView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
     @ScaledMetric(relativeTo: .caption) private var historyDateSize: CGFloat = 12
     @ScaledMetric(relativeTo: .subheadline) private var historyDurationSize: CGFloat = 13
@@ -49,19 +50,25 @@ struct SavedActivityHistoryView: View {
                     }
                 } else {
                     Section("Filters") {
-                        Picker("Period", selection: $period) {
-                            ForEach(SavedActivityHistory.Period.allCases) { option in
-                                Text(option.rawValue).tag(option)
-                            }
+                        NavigationLink {
+                            SavedHistoryOptions(title: "PERIOD", filter: "period",
+                                options: SavedActivityHistory.Period.allCases, selection: $period,
+                                optionTitle: { $0.rawValue }, optionKey: Self.periodOptionKey)
+                        } label: {
+                            filterLabel("Period", value: period.rawValue)
                         }
-                        .pickerStyle(.menu)
+                        .accessibilityLabel(Text("Period, " + period.rawValue))
                         .accessibilityIdentifier("running.history.period")
-                        Picker("Activity", selection: $activityType) {
-                            ForEach(types, id: \.self) { option in
-                                Text(SavedActivityHistory.title(for: option, labels: labels)).tag(option)
-                            }
+
+                        NavigationLink {
+                            SavedHistoryOptions(title: "ACTIVITY", filter: "type",
+                                options: types, selection: $activityType,
+                                optionTitle: { SavedActivityHistory.title(for: $0, labels: labels) },
+                                optionKey: Self.typeOptionKey)
+                        } label: {
+                            filterLabel("Activity", value: SavedActivityHistory.title(for: activityType, labels: labels))
                         }
-                        .pickerStyle(.menu)
+                        .accessibilityLabel(Text("Activity, " + SavedActivityHistory.title(for: activityType, labels: labels)))
                         .accessibilityIdentifier("running.history.type")
                     }
                     if weeks.isEmpty {
@@ -96,6 +103,38 @@ struct SavedActivityHistoryView: View {
                     Button("Done", action: onDone)
                 }
             }
+        }
+    }
+
+    /// A filter's selected value remains visible, with long values wrapping
+    /// at accessibility text sizes instead of being confined to a popover.
+    private func filterLabel(_ title: String, value: String) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: StrapDesign.Layout.compactSpacing))
+        return layout {
+            Text(title).foregroundStyle(Color.appFG)
+            if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
+            Text(value)
+                .foregroundStyle(Color.appStrain)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, minHeight: StrapDesign.Layout.minimumTarget, alignment: .leading)
+    }
+
+    private static func periodOptionKey(_ option: SavedActivityHistory.Period) -> String {
+        switch option {
+        case .all: return "all"
+        case .last30Days: return "last30Days"
+        case .last12Months: return "last12Months"
+        }
+    }
+
+    private static func typeOptionKey(_ option: SavedActivityHistory.ActivityType) -> String {
+        switch option {
+        case .all: return "all"
+        case .live: return "live"
+        case .workout(let raw): return "workout." + raw
         }
     }
 
@@ -179,5 +218,63 @@ struct SavedActivityHistoryView: View {
         }
         .frame(minHeight: StrapDesign.Layout.minimumTarget)
         .padding(.vertical, StrapDesign.Layout.compactSpacing)
+    }
+}
+
+/// A full-screen, scrollable choice page inside the history NavigationStack.
+/// Its only mutation is the existing presentation binding on an explicit tap;
+/// the inherited Back action leaves the filter unchanged.
+private struct SavedHistoryOptions<Option: Hashable>: View {
+    let title: String
+    let filter: String
+    let options: [Option]
+    @Binding var selection: Option
+    let optionTitle: (Option) -> String
+    let optionKey: (Option) -> String
+    @Environment(\.dismiss) private var dismiss
+
+    init(title: String, filter: String, options: [Option], selection: Binding<Option>,
+         optionTitle: @escaping (Option) -> String, optionKey: @escaping (Option) -> String) {
+        self.title = title
+        self.filter = filter
+        self.options = options
+        self._selection = selection
+        self.optionTitle = optionTitle
+        self.optionKey = optionKey
+    }
+
+    var body: some View {
+        List {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    selection = option
+                    dismiss()
+                } label: {
+                    HStack(spacing: StrapDesign.Layout.itemSpacing) {
+                        Text(optionTitle(option))
+                            .foregroundStyle(Color.appFG)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        if selection == option {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(Color.appStrain)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: StrapDesign.Layout.minimumTarget, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(optionTitle(option)))
+                .accessibilityAddTraits(selection == option ? .isSelected : [])
+                .accessibilityIdentifier("running.history.option." + filter + "." + optionKey(option))
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.appBG)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("running.history.options." + filter)
     }
 }
