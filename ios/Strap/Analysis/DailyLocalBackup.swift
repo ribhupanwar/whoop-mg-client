@@ -406,7 +406,7 @@ actor DailyLocalBackup {
         else {throw ChunkedBackupRepository.DatedCopyFailure.invalidContext}
         if cancellation.isCancelled {throw CancellationError()}
         if progress?.isCancelled==true {cancellation.cancel();throw CancellationError()}
-        guard DatedArchiveHandoff.pendingStatus(support:support,defaults:defaults)==.none
+        guard DatedArchiveHandoff.pendingStatus(support:support,defaults:defaults) == .none
         else {throw DatedArchiveHandoff.Failure.held}
         let repository=try Self.priorEvidenceRepository(support:support,receipt:expectedReceipt,keyStore:keyStore)
         let result=try repository.prepareDatedPriorArchive(expectedReceipt,support:support,cancellation:cancellation,
