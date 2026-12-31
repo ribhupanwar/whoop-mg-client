@@ -285,6 +285,8 @@ private struct BackupRestoreSettingsView: View {
     @ObservedObject private var coordinator = PortableBackupCoordinator.shared
     @State private var busy = false
     @State private var exported: URL?
+    @State private var exportedIsMultipart = false
+    @State private var exportedPartCount = 1
     @State private var message: String?
     @State private var portableStatus: PortableChunkedBackup.PendingStatus = .none
     @State private var confirmDiscardPortable = false
@@ -346,7 +348,8 @@ private struct BackupRestoreSettingsView: View {
                 }
                 .disabled(isBackupBusy)
                 if let exported {
-                    ShareLink("Share backup ZIP", item: exported).disabled(isBackupBusy)
+                    ShareLink(exportedIsMultipart ? "Share backup folder (\(exportedPartCount) parts)" : "Share backup ZIP", item: exported)
+                        .disabled(isBackupBusy)
                 }
             }
             Section("Large history backup") {
@@ -494,9 +497,11 @@ private struct BackupRestoreSettingsView: View {
                 if try ExternalBackupTransport.record(receipt) {
                     lastHandoff = ExternalBackupTransport.lastReceipt()
                 }
-                message = "System Files handoff completed; destination bytes and cloud upload are not verified. Check the saved ZIP in your selected provider before relying on it."
+                let label = request.isMultipart ? "multipart backup folder" : "ZIP"
+                message = "System Files handoff completed; destination bytes and cloud upload are not verified. Check the saved \(label) in your selected provider before relying on it."
             } catch {
-                message = "Files handoff could not be tied to the verified local ZIP. Check the provider copy; no handoff receipt was recorded. " + error.localizedDescription
+                let label = request.isMultipart ? "multipart backup" : "ZIP"
+                message = "Files handoff could not be tied to the verified local \(label). Check the provider copy; no handoff receipt was recorded. " + error.localizedDescription
             }
         }
     }
@@ -506,6 +511,8 @@ private struct BackupRestoreSettingsView: View {
                                         useFilesExport: Bool = false) async {
         guard !isBackupBusy else { return }
         exported = nil
+        exportedIsMultipart = false
+        exportedPartCount = 1
         message = nil
         openFilesAfterBackup = false
         let backupProof: BackupCaptureVerification?
@@ -524,7 +531,7 @@ private struct BackupRestoreSettingsView: View {
             return
         }
         let started = coordinator.start { progress, reportPhase in
-            let (archive, identity, snapshotDate) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, ExternalBackupTransport.Identity?, Date) in
+            let (archive, identity, snapshotDate, isMultipart, partCount) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, ExternalBackupTransport.Identity?, Date, Bool, Int) in
                 switch mode {
                 case .portableFresh:
                     guard let backupProof else { throw CocoaError(.fileReadUnknown) }
@@ -535,7 +542,7 @@ private struct BackupRestoreSettingsView: View {
                                 reportPhase(.archiving, advisory, 0)
                             }
                         })
-                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt)
+                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt, result.isMultipart, result.partCount)
                 case .portableResume:
                     guard let expectedPortable else {
                         throw PersistenceDiagnostics.Failure(message: "Select the saved backup snapshot before resuming.")
@@ -543,7 +550,7 @@ private struct BackupRestoreSettingsView: View {
                     await reportPhase(.archiving, "Resuming saved backup snapshot…", 0)
                     let result = try PortableChunkedBackup.resume(support: support,
                         expected: expectedPortable, cancellation: progress)
-                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt)
+                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt, result.isMultipart, result.partCount)
                 case .legacy:
                     await reportPhase(.archiving, "Creating backup ZIP…", 0)
                     let archive = try PersistenceDiagnostics.write(
@@ -557,11 +564,13 @@ private struct BackupRestoreSettingsView: View {
                     if let before, try ExternalBackupTransport.identity(of: archive, cancellation: progress) != before {
                         throw ExternalBackupTransport.Failure(message: "Local ZIP changed during validation.")
                     }
-                    return (archive, before, inspected.manifest.createdAt)
+                    return (archive, before, inspected.manifest.createdAt, false, 1)
                 }
             }.value
             await MainActor.run {
                 exported = archive
+                exportedIsMultipart = isMultipart
+                exportedPartCount = partCount
                 refreshPortableStatus()
             }
             if progress.isCancelled { throw CancellationError() }
@@ -569,7 +578,11 @@ private struct BackupRestoreSettingsView: View {
                 await reportPhase(.exporting, "Preparing Files export…", 0)
                 guard let identity else { throw ExternalBackupTransport.Failure(message: "Missing verified backup identity.") }
                 let request = try await Task.detached(priority: .userInitiated) {
-                    try ExternalBackupTransport.prepare(archive, expected: identity,
+                    if isMultipart {
+                        return try ExternalBackupTransport.prepareMultipart(archive, expected: identity,
+                            snapshotCreatedAt: snapshotDate, cancellation: progress)
+                    }
+                    return try ExternalBackupTransport.prepare(archive, expected: identity,
                         snapshotCreatedAt: snapshotDate, cancellation: progress)
                 }.value
                 if progress.isCancelled { throw CancellationError() }
@@ -580,9 +593,13 @@ private struct BackupRestoreSettingsView: View {
                     return true
                 }
                 guard began else { throw ExternalBackupTransport.Failure(message: "A Files export is already open.") }
-                return "Choose a destination in Files. Local ZIP retained."
+                return isMultipart
+                    ? "Choose a destination in Files. Local multipart backup (\(partCount) parts) retained."
+                    : "Choose a destination in Files. Local ZIP retained."
             }
-            return "Verified backup created. Use Share backup ZIP, or choose Files for the next backup."
+            return isMultipart
+                ? "Verified multipart backup created (\(partCount) parts). Use Share backup folder, or choose Files for the next backup."
+                : "Verified backup created. Use Share backup ZIP, or choose Files for the next backup."
         }
         if !started {
             message = "A backup is already running."

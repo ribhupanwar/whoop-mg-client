@@ -85,11 +85,14 @@ enum PortableChunkedBackup {
         case incomplete(UUID?)
     }
 
-    /// A verified local ZIP and the exact immutable preparation it represents.
-    /// Delayed external completion must not clear a different pending job.
+    /// A verified local backup (single classic ZIP or multipart directory) and
+    /// the exact immutable preparation it represents. Delayed external
+    /// completion must not clear a different pending job.
     struct PreparedExport: Sendable {
         let url: URL
         let snapshotCreatedAt: Date
+        let isMultipart: Bool
+        let partCount: Int
         fileprivate let jobID: UUID
         fileprivate let manifestSHA256: String
         fileprivate let snapshotID: String
@@ -97,9 +100,12 @@ enum PortableChunkedBackup {
         private let archiveSHA256: String
 
         fileprivate init(url: URL, jobID: UUID, manifestSHA256: String, snapshotID: String,
-                         snapshotCreatedAt: Date, archiveRecord: PersistenceDiagnostics.FileRecord) {
+                         snapshotCreatedAt: Date, archiveRecord: PersistenceDiagnostics.FileRecord,
+                         isMultipart: Bool = false, partCount: Int = 1) {
             self.url = url
             self.snapshotCreatedAt = snapshotCreatedAt
+            self.isMultipart = isMultipart
+            self.partCount = partCount
             self.jobID = jobID
             self.manifestSHA256 = manifestSHA256
             self.snapshotID = snapshotID
@@ -623,7 +629,11 @@ enum PortableChunkedBackup {
         return try finish(root: pending(support), cancellation: cancellation, destinationDirectory: destinationDirectory)
     }
 
-    private static func finish(root: URL, cancellation: Progress?, destinationDirectory: URL) throws -> PreparedExport {
+    static func finish(root: URL, cancellation: Progress?, destinationDirectory: URL,
+                       maxSingleZIPBytes: UInt64 = maximumPhysicalZIPBytes,
+                       maxSingleZIPEntries: Int = maximumPhysicalEntries,
+                       maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
+                       maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries) throws -> PreparedExport {
         try check(cancellation)
         var ready = try readReady(root)
         let folder = root.appendingPathComponent("snapshot", isDirectory: true)
@@ -685,11 +695,29 @@ enum PortableChunkedBackup {
         // Retain the verified preparation until the person explicitly discards
         // this private job. A verified Files read-back does not prove upload.
         // A relaunch / failed provider copy can resume the same saved date.
-        let url = try package(layout, repository: repository, cancellation: cancellation,
-                              destinationDirectory: destinationDirectory, alreadyVerified: true)
-        let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "archive", cancellation: cancellation)
-        return PreparedExport(url: url, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
-                              snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt, archiveRecord: record)
+        let output = try packageAuto(layout, repository: repository,
+                                     destinationDirectory: destinationDirectory,
+                                     maxPartBytes: maxPartBytes,
+                                     maxPartEntries: maxPartEntries,
+                                     maxSingleZIPBytes: maxSingleZIPBytes,
+                                     maxSingleZIPEntries: maxSingleZIPEntries,
+                                     cancellation: cancellation,
+                                     alreadyVerified: true)
+        switch output {
+        case .singleZIP(let url):
+            let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "archive", cancellation: cancellation)
+            return PreparedExport(url: url, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
+                                  snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt,
+                                  archiveRecord: record, isMultipart: false, partCount: 1)
+        case .multipart(let directoryURL, let partCount, _):
+            let manifestURL = directoryURL.appendingPathComponent(MultipartBackupArchive.manifestName)
+            let record = try PersistenceDiagnostics.fileRecord(manifestURL,
+                                                               relativePath: MultipartBackupArchive.manifestName,
+                                                               cancellation: cancellation)
+            return PreparedExport(url: directoryURL, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
+                                  snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt,
+                                  archiveRecord: record, isMultipart: true, partCount: partCount)
+        }
     }
 
     /// Stream the existing compressed chunk records as stored ZIP entries, and
@@ -785,11 +813,13 @@ enum PortableChunkedBackup {
         case multipart(directory: URL, partCount: Int, totalLogicalBytes: Int64)
     }
 
-    static func requiresMultipart(entryCount: Int, totalBytes: UInt64, overheadBytes: UInt64) -> Bool {
-        if entryCount > maximumPhysicalEntries || totalBytes > maximumPhysicalZIPBytes {
+    static func requiresMultipart(entryCount: Int, totalBytes: UInt64, overheadBytes: UInt64,
+                                  maxSingleZIPBytes: UInt64 = maximumPhysicalZIPBytes,
+                                  maxSingleZIPEntries: Int = maximumPhysicalEntries) -> Bool {
+        if entryCount > maxSingleZIPEntries || totalBytes > maxSingleZIPBytes {
             return true
         }
-        return overheadBytes > maximumPhysicalZIPBytes - totalBytes
+        return overheadBytes > maxSingleZIPBytes - totalBytes
     }
 
     /// Automatically emits a classic single ZIP when within classic limits,
@@ -801,28 +831,34 @@ enum PortableChunkedBackup {
         destinationDirectory: URL,
         maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
         maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries,
+        maxSingleZIPBytes: UInt64 = maximumPhysicalZIPBytes,
+        maxSingleZIPEntries: Int = maximumPhysicalEntries,
         cancellation: Progress? = nil,
         alreadyVerified: Bool = false
     ) throws -> PackagedOutput {
         let validated = try validateLayout(layout.snapshot)
         let paths = [marker] + validated.names.sorted().map(chunkPath)
         let overhead = UInt64(paths.reduce(22) { $0 + 76 + 2 * $1.utf8.count })
+        let manifestSource = repository.root.appendingPathComponent("snapshots/" + validated.snapshot.id + ".json")
         var estimatedBytes: UInt64 = 0
         for path in paths {
-            let url = repository.root.appendingPathComponent(path)
+            try check(cancellation)
+            let url = path == marker ? manifestSource : repository.root.appendingPathComponent(path)
             if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value {
                 let (sum, overflow) = estimatedBytes.addingReportingOverflow(size)
                 estimatedBytes = overflow ? UInt64.max : sum
             }
         }
-        if requiresMultipart(entryCount: paths.count, totalBytes: estimatedBytes, overheadBytes: overhead) {
+        if requiresMultipart(entryCount: paths.count, totalBytes: estimatedBytes, overheadBytes: overhead,
+                             maxSingleZIPBytes: maxSingleZIPBytes, maxSingleZIPEntries: maxSingleZIPEntries) {
             let result = try packageMultipart(
                 layout: validated,
                 repository: repository,
                 destinationDirectory: destinationDirectory,
                 maxPartBytes: maxPartBytes,
                 maxPartEntries: maxPartEntries,
-                cancellation: cancellation
+                cancellation: cancellation,
+                alreadyVerified: alreadyVerified
             )
             return .multipart(directory: result.directory, partCount: result.manifest.partCount,
                               totalLogicalBytes: result.manifest.totalLogicalBytes)
@@ -842,10 +878,13 @@ enum PortableChunkedBackup {
         destinationDirectory: URL,
         maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
         maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries,
-        cancellation: Progress? = nil
+        cancellation: Progress? = nil,
+        alreadyVerified: Bool = false
     ) throws -> (directory: URL, manifest: MultipartBackupArchive.Manifest) {
         let validated = try validateLayout(layout.snapshot)
-        try repository.verify(validated.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+        if !alreadyVerified {
+            try repository.verify(validated.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+        }
         let fm = FileManager.default
         let source = repository.root.appendingPathComponent("snapshots/" + validated.snapshot.id + ".json")
         let metadata = try readBounded(source, maximum: maximumManifestBytes)
