@@ -243,7 +243,7 @@ struct ExplicitOffEventFence {
 
     private var offRevision: UInt64 = 0
     var currentOffRevision: UInt64? { off == nil ? nil : offRevision }
-    private var anchor: (scope: Scope, unix: UInt32, subsecQ15: UInt16, uptime: TimeInterval, requestedAfterOff: UInt64?)?
+    private var anchor: (scope: Scope, unix: UInt32, subsecQ15: UInt16, uptime: TimeInterval, requestedAfterOff: UInt64?, retryAnchorID: UUID)?
     private var off: (scope: Scope?, tick: UInt64?, uptime: TimeInterval)?
 
     // Called only by the correlated HELLO / GET_CLOCK completion for this peer.
@@ -256,7 +256,21 @@ struct ExplicitOffEventFence {
             off = (nil, nil, prior.uptime)
         }
         // Unknown fractional time remains the conservative whole-second bound.
-        anchor = (scope, unix, subsecQ15 ?? 0, uptime, requestedAfterOff)
+        anchor = (scope, unix, subsecQ15 ?? 0, uptime, requestedAfterOff, UUID())
+    }
+
+    /// Read-only scheduling observation of the existing correlated band clock.
+    /// A new anchor gets a new identity even when the legacy fence epoch does
+    /// not change, so an early retry can never mix clock observations.
+    func retryWakeClockObservation(scope: Scope?, uptime: TimeInterval) -> (anchorID: UUID, tick: UInt64)? {
+        guard let scope, let anchor, anchor.scope == scope, anchor.unix != 0,
+              uptime.isFinite, anchor.uptime.isFinite, anchor.uptime >= 0,
+              uptime >= anchor.uptime else { return nil }
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
+        let ticks = (deviceNow * 32768).rounded(.down)
+        let maximum = Double(UInt64(UInt32.max) * 32768 + 32767)
+        guard ticks.isFinite, ticks > 0, ticks <= maximum else { return nil }
+        return (anchor.retryAnchorID, UInt64(ticks))
     }
 
     func tick(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) -> UInt64? {

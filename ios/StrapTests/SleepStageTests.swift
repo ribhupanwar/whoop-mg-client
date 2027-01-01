@@ -149,8 +149,12 @@ final class SleepStageTests: XCTestCase {
         let first = (0..<45).map { index in
             (t: Double(index), rr: 800.0 + 30 * sin(Double(index) * 1.2))
         }
-        let later = (0..<20).map { index in
-            (t: Double(index + 146), rr: 1100.0 + 20 * sin(Double(index) * 0.9))
+        let later: [(t: Double, rr: Double)] = (0..<20).map { index in
+            let time: Double = Double(index + 146)
+            let phase: Double = Double(index) * 0.9
+            let variation: Double = 20.0 * sin(phase)
+            let rr: Double = 1100.0 + variation
+            return (t: time, rr: rr)
         }
         let expected = try XCTUnwrap(SleepStager.respRegularity(first))
         XCTAssertEqual(try XCTUnwrap(SleepStager.respRegularity(first + later)), expected, accuracy: 1e-12)
@@ -171,8 +175,12 @@ final class SleepStageTests: XCTestCase {
 
     func testRespirationSkipsUnusableFlatFragmentWithoutChangingBeatOrder() throws {
         let flat = (0..<60).map { (t: Double($0), rr: 800.0) }
-        let usable = (0..<45).map { index in
-            (t: Double(index + 161), rr: 900.0 + 30 * sin(Double(index) * 1.2))
+        let usable: [(t: Double, rr: Double)] = (0..<45).map { index in
+            let time: Double = Double(index + 161)
+            let phase: Double = Double(index) * 1.2
+            let variation: Double = 30.0 * sin(phase)
+            let rr: Double = 900.0 + variation
+            return (t: time, rr: rr)
         }
         XCTAssertEqual(try XCTUnwrap(SleepStager.respRegularity(flat + usable)),
                        try XCTUnwrap(SleepStager.respRegularity(usable)), accuracy: 1e-12)

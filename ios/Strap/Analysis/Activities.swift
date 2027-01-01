@@ -55,6 +55,26 @@ enum ActivityDetect {
     static let gaitWalk = 1
     static let gaitRun = 2
 
+    // Keep the canonical archive buffer shared. Eligibility and duplicate
+    // selection store indices, never full V18Sample values. Each awake
+    // segment is a zero-based view into the same immutable evidence.
+    private struct OrderedSamples: RandomAccessCollection {
+        let samples: [V18Sample]
+        let positions: ArraySlice<Int>
+        var startIndex: Int { 0 }
+        var endIndex: Int { positions.count }
+        func index(after i: Int) -> Int { i + 1 }
+        func index(before i: Int) -> Int { i - 1 }
+        subscript(position: Int) -> V18Sample {
+            samples[positions[positions.startIndex + position]]
+        }
+        func segment(_ range: Range<Int>) -> OrderedSamples {
+            let low = positions.startIndex + range.lowerBound
+            let high = positions.startIndex + range.upperBound
+            return OrderedSamples(samples: samples, positions: positions[low..<high])
+        }
+    }
+
     static func detect(
         _ samples: [V18Sample],
         sleepPeriods: [SleepPeriod] = [],
@@ -69,23 +89,41 @@ enum ActivityDetect {
         // Historical offload can replay the same second after reconnect.
         // Choose one record per timestamp before calculating cadence, HR
         // baselines and sustained-activity duration; duplicates are not time.
-        var bySecond: [Int: V18Sample] = [:]
-        for sample in samples where sample.wearing && (35...220).contains(sample.heartRate) {
-            guard !sleepPeriods.contains(where: {
-                $0.startUnix <= sample.unix && sample.unix <= $0.endUnix
-            }) else { continue }
-            if let old = bySecond[sample.unix] {
-                let oldQuality = (old.stepCounter == nil ? 0 : 2)
-                    + (old.dynamicAccelG == nil ? 0 : 1)
-                    + old.rrIntervalsMS.count
-                let newQuality = (sample.stepCounter == nil ? 0 : 2)
-                    + (sample.dynamicAccelG == nil ? 0 : 1)
-                    + sample.rrIntervalsMS.count
-                if newQuality <= oldQuality { continue }
+        var positions: [Int] = []
+        var strictlyIncreasing = true
+        for index in samples.indices {
+            let sample = samples[index]
+            guard sample.wearing && (35...220).contains(sample.heartRate),
+                  !sleepPeriods.contains(where: {
+                      $0.startUnix <= sample.unix && sample.unix <= $0.endUnix
+                  }) else { continue }
+            if let prior = positions.last, samples[prior].unix >= sample.unix {
+                strictlyIncreasing = false
             }
-            bySecond[sample.unix] = sample
+            positions.append(index)
         }
-        let ordered = bySecond.values.sorted { $0.unix < $1.unix }
+        // SQLite normally provides chronological unique eligible seconds.
+        // Replays and out-of-order data still use the exact original winner
+        // rule, including first-arrival tie precedence, then ascending time.
+        if !strictlyIncreasing {
+            var bySecond: [Int: Int] = [:]
+            for index in positions {
+                let sample = samples[index]
+                if let oldIndex = bySecond[sample.unix] {
+                    let old = samples[oldIndex]
+                    let oldQuality = (old.stepCounter == nil ? 0 : 2)
+                        + (old.dynamicAccelG == nil ? 0 : 1)
+                        + old.rrIntervalsMS.count
+                    let newQuality = (sample.stepCounter == nil ? 0 : 2)
+                        + (sample.dynamicAccelG == nil ? 0 : 1)
+                        + sample.rrIntervalsMS.count
+                    if newQuality <= oldQuality { continue }
+                }
+                bySecond[sample.unix] = index
+            }
+            positions = bySecond.values.sorted { samples[$0].unix < samples[$1].unix }
+        }
+        let ordered = OrderedSamples(samples: samples, positions: positions[...])
         guard !ordered.isEmpty else { return [] }
 
         // A confirmed sleep interval is a hard activity boundary, not a
@@ -106,7 +144,7 @@ enum ActivityDetect {
                 }
             }
         }
-        func analyze(_ rows: [V18Sample]) -> [ActivitySession] {
+        func analyze(_ rows: OrderedSamples) -> [ActivitySession] {
             detectAwakeSegment(rows, minimumDurationS: minimumDurationS,
                                restingHR: restingHR, maxHR: maxHR, onDecision: onDecision)
         }
@@ -114,13 +152,13 @@ enum ActivityDetect {
         var sessions: [ActivitySession] = []
         segmentStarts.append(ordered.count)
         for (start, end) in zip(segmentStarts, segmentStarts.dropFirst()) {
-            sessions.append(contentsOf: analyze(Array(ordered[start..<end])))
+            sessions.append(contentsOf: analyze(ordered.segment(start..<end)))
         }
         return suppressDuplicates(sessions)
     }
 
     private static func detectAwakeSegment(
-        _ ordered: [V18Sample],
+        _ ordered: OrderedSamples,
         minimumDurationS: Int,
         restingHR: Double?,
         maxHR: Double?,
@@ -131,10 +169,8 @@ enum ActivityDetect {
         // cannot establish locomotion. Old archives without this metadata
         // still form their own continuous legacy run.
         let sourceStarts = stepCounterSourceStarts(ordered)
-        let rates = ordered.indices.map {
-            stepRate(ordered, at: $0, sourceStart: sourceStarts[$0])
-        }
-        let baselines = baselineHRs(ordered)
+        let rates = canonicalStepRates(ordered, sourceStarts: sourceStarts)
+        let baselines = baselineHRValues(ordered)
 
         var flags: [Bool] = []
         var measuredMotion: [Bool] = []
@@ -244,12 +280,11 @@ enum ActivityDetect {
             let motionIndices = (start..<end).filter { supported[$0] && measuredMotion[$0] }
             let motionEnd = motionIndices.count >= startSustainS
                 ? ((motionIndices.last ?? end) + 1) : end
-            let run = Array(ordered[start..<motionEnd])
+            let run = ordered.segment(start..<motionEnd)
 
-            let walkTicks = run.filter { $0.activityClass == gaitWalk }.count
-            let runTicks = run.filter { $0.activityClass == gaitRun }.count
+            let walkTicks = run.lazy.filter { $0.activityClass == gaitWalk }.count
+            let runTicks = run.lazy.filter { $0.activityClass == gaitRun }.count
             let spm = rates[start..<motionEnd].compactMap { $0 }.filter { $0 > 0 }
-            let steps = StepCounter.total(run) ?? 0
             let hasSteps = run.contains {
                 $0.stepCounter != nil && StepCounter.isQualifiedStepSource($0.auxiliaryDiagnostics?.stepOverrideRaw)
             }
@@ -263,7 +298,7 @@ enum ActivityDetect {
                     proposedKind: detectedKind, observedSeconds: run.count, supportedSeconds: evidenceCount,
                     meanHR: Stats.mean(run.map { Double($0.heartRate) }),
                     cadenceMedian: spm.isEmpty ? nil : Stats.median(spm),
-                    movementSeconds: run.filter(hasMeasuredAcceleration).count, reason: reason))
+                    movementSeconds: run.lazy.filter(hasMeasuredAcceleration).count, reason: reason))
             }
             guard duration >= minimumDurationS, evidenceCount >= startSustainS else {
                 decision("Insufficient duration or confirmed evidence")
@@ -311,12 +346,17 @@ enum ActivityDetect {
                 }
             }
 
+            // The existing total/strain APIs require an array. Materialize
+            // only an accepted session, not the whole history or each awake
+            // segment. Rejected windows never need a full sample copy.
+            let sessionRows = Array(run)
+            let steps = StepCounter.total(sessionRows) ?? 0
             var sessionStrain: Double? = nil
             var strainInputs: ActivitySession.StrainInputs?
             // The detector's activity baseline is not a resting HR measurement.
             // Match CaptureAnalysis's strain gate while retaining the session.
             if let restingHR, let maxHR, maxHR > restingHR,
-               let score = WhoopDerivedStrain.score(run, restingHR: restingHR, maxHR: maxHR) {
+               let score = WhoopDerivedStrain.score(sessionRows, restingHR: restingHR, maxHR: maxHR) {
                 sessionStrain = score
                 strainInputs = .init(version: 1, restingHR: restingHR, maximumHR: maxHR)
             }
@@ -331,7 +371,7 @@ enum ActivityDetect {
                     meanHR: Stats.mean(run.map { Double($0.heartRate) }),
                     walkTicks: walkTicks,
                     runTicks: runTicks,
-                    maxHR: run.map(\.heartRate).max(),
+                    maxHR: run.lazy.map(\.heartRate).max(),
                     strain: sessionStrain, strainInputs: strainInputs
                 )
             )
@@ -415,7 +455,7 @@ enum ActivityDetect {
         return stepRate(samples, at: index, sourceStart: start)
     }
 
-    private static func stepCounterSourceStarts(_ samples: [V18Sample]) -> [Int] {
+    private static func stepCounterSourceStarts(_ samples: OrderedSamples) -> [Int] {
         var start = 0
         var previous: Int?
         return samples.enumerated().map { index, sample in
@@ -426,21 +466,117 @@ enum ActivityDetect {
         }
     }
 
-    private static func stepRate(_ samples: [V18Sample], at index: Int, sourceStart: Int) -> Double? {
+    private static func stepRate<Rows: RandomAccessCollection>(
+        _ samples: Rows, at index: Int, sourceStart: Int
+    ) -> Double? where Rows.Element == V18Sample, Rows.Index == Int {
         // Absent metadata is a legacy archive, not an observed unknown code.
         // The reference serializer emits only 0 / 0x10. Preserve unsupported
         // raw codes, but do not interpret their counter as measured cadence.
         if let source = samples[index].auxiliaryDiagnostics?.stepOverrideRaw,
            source != 0 && source != 0x10 { return nil }
-        if sourceStart <= max(0, index - stepWindowS - 1) {
-            return StepCounter.rate(samples, at: index, windowSeconds: stepWindowS)
-        }
-        let segment = Array(samples[sourceStart...index])
+        // The existing rate implementation only inspects the last
+        // windowSeconds + 2 indexed rows. Preserve that exact suffix and
+        // the original step source boundary, with at most 62 sample values.
+        let lower = max(sourceStart, max(0, index - stepWindowS - 1))
+        let segment = Array(samples[lower...index])
         return StepCounter.rate(segment, at: segment.count - 1, windowSeconds: stepWindowS)
+    }
+
+    /// Equivalent batch rate for the detector's zero-based, strictly increasing unique,
+    /// on-wrist selected rows. The public arbitrary-input stepRate is unchanged.
+    /// Preserve the exact trailing row and clock limits, raw source boundaries,
+    /// first nonnil counter denominator (even an invalid counter), and the
+    /// shared accumulator's admitted deltas. Subtract the first valid row's
+    /// incoming edge because its predecessor may be outside this window.
+    static func canonicalStepRates<Rows: RandomAccessCollection>(
+        _ samples: Rows, sourceStarts: [Int]
+    ) -> [Double?] where Rows.Element == V18Sample, Rows.Index == Int {
+        precondition(samples.startIndex == 0 && sourceStarts.count == samples.count)
+        var result: [Double?] = []
+        result.reserveCapacity(samples.count)
+        var prefix: [Int] = []
+        prefix.reserveCapacity(samples.count)
+        var total = 0
+        var previous: (unix: Int, value: Int)?
+        var left = 0
+        var firstCounter = 0
+        var firstValid = 0
+        for index in samples.indices {
+            let sample = samples[index]
+            if sourceStarts[index] == index {
+                previous = nil
+                left = index
+                firstCounter = index
+                firstValid = index
+            }
+            let source = sample.auxiliaryDiagnostics?.stepOverrideRaw
+            let qualified = StepCounter.isQualifiedStepSource(source)
+            if qualified, let value = sample.stepCounter,
+               (0..<StepCounter.modulus).contains(value) {
+                if let before = previous {
+                    let seconds = sample.unix - before.unix
+                    let change = StepCounter.delta(from: before.value, to: value, seconds: seconds)
+                    if seconds > 0 && seconds <= 10 && change <= StepCounter.maxStepsPerSecond * seconds {
+                        total += change
+                    }
+                }
+                previous = (sample.unix, value)
+            }
+            prefix.append(total)
+            guard qualified, sample.stepCounter != nil else {
+                result.append(nil)
+                continue
+            }
+            left = max(left, max(sourceStarts[index], max(0, index - stepWindowS - 1)))
+            while left < index && sample.unix - samples[left].unix > stepWindowS {
+                left += 1
+            }
+            firstCounter = max(firstCounter, left)
+            while firstCounter <= index && samples[firstCounter].stepCounter == nil {
+                firstCounter += 1
+            }
+            firstValid = max(firstValid, left)
+            while firstValid <= index {
+                if let value = samples[firstValid].stepCounter,
+                   (0..<StepCounter.modulus).contains(value) { break }
+                firstValid += 1
+            }
+            guard firstCounter <= index, firstValid <= index else {
+                result.append(nil)
+                continue
+            }
+            let span = sample.unix - samples[firstCounter].unix
+            guard span > 0 else {
+                result.append(nil)
+                continue
+            }
+            result.append(Double(total - prefix[firstValid]) * 60.0 / Double(span))
+        }
+        return result
     }
 
     /// Median HR of the 5-15 min old window, one value per sample.
     static func baselineHRs(_ samples: [V18Sample]) -> [Double?] {
+        baselineHRValues(samples)
+    }
+
+    private static func baselineHRValues<Rows: RandomAccessCollection>(
+        _ samples: Rows
+    ) -> [Double?] where Rows.Element == V18Sample, Rows.Index == Int {
+        // The detector's selected integer-BPM rows have strict timestamps.
+        // Preserve the original arbitrary-order/out-of-range reference path.
+        var canonical = true
+        var previousUnix: Int?
+        for sample in samples {
+            if !(35...220).contains(sample.heartRate) ||
+                (previousUnix.map { $0 >= sample.unix } ?? false) {
+                canonical = false
+                break
+            }
+            previousUnix = sample.unix
+        }
+        if canonical { return canonicalBaselineHRValues(samples) }
+
         var result: [Double?] = []
         result.reserveCapacity(samples.count)
         var low = 0
@@ -455,6 +591,52 @@ enum ActivityDetect {
             } else {
                 result.append(nil)
             }
+        }
+        return result
+    }
+
+    /// Exact ranks of the old 300...900 second interval. Counts retain every
+    /// admitted integer BPM observation; the even-window midpoint is exact.
+    /// Each timestamp enters and leaves at most once, without per-row sorting.
+    private static func canonicalBaselineHRValues<Rows: RandomAccessCollection>(
+        _ samples: Rows
+    ) -> [Double?] where Rows.Element == V18Sample, Rows.Index == Int {
+        var result: [Double?] = []
+        result.reserveCapacity(samples.count)
+        var counts = [Int](repeating: 0, count: 220 - 35 + 1)
+        var low = 0
+        var high = 0
+        for index in samples.indices {
+            let unix = samples[index].unix
+            // Admit first, then expire. A large clock gap can advance both
+            // pointers past the previous window; never remove an unseen row.
+            while high < index && samples[high].unix <= unix - baselineMinAgeS {
+                counts[samples[high].heartRate - 35] += 1
+                high += 1
+            }
+            while low < high && samples[low].unix < unix - baselineMaxAgeS {
+                counts[samples[low].heartRate - 35] -= 1
+                low += 1
+            }
+            let count = high - low
+            guard count >= baselineMinSamples else {
+                result.append(nil)
+                continue
+            }
+            let lowerRank = (count - 1) / 2
+            let upperRank = count / 2
+            var cumulative = 0
+            var lower: Int?
+            var median: Double?
+            for bucket in counts.indices {
+                cumulative += counts[bucket]
+                if lower == nil && cumulative > lowerRank { lower = bucket + 35 }
+                if cumulative > upperRank, let lower {
+                    median = (Double(lower) + Double(bucket + 35)) / 2
+                    break
+                }
+            }
+            result.append(median)
         }
         return result
     }

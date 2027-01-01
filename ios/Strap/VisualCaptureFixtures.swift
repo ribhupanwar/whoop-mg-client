@@ -82,6 +82,82 @@ enum VisualCaptureFixtures {
     }
 
     #if targetEnvironment(simulator)
+    /// Read-only synthetic history for the real saved-activity sheet.
+    /// The shared UUID intentionally appears in two independent archives.
+    struct SavedHistory: Equatable {
+        let workouts: [WorkoutSession]
+        let live: [LiveActivityRecord]
+        let now: Date
+        let timeZone: TimeZone
+
+        var calendar: Calendar {
+            var value = Calendar(identifier: .gregorian)
+            value.locale = Locale(identifier: "en_US")
+            value.timeZone = timeZone
+            return value
+        }
+    }
+
+    static func savedHistory() -> SavedHistory {
+        let process = ProcessInfo.processInfo
+        let arguments = process.arguments
+        precondition(StrapMotion.capturingFixture
+                     && arguments.contains("--visual-capture")
+                     && arguments.contains("--design-preview")
+                     && arguments.contains("--preview-activity")
+                     && arguments.contains("--activity-history-fixture")
+                     && !arguments.contains("--no-design-preview")
+                     && !arguments.contains("--activity-live-fixture")
+                     && !arguments.contains("--activity-countdown-fixture"),
+                     "Saved history requires an isolated visual-preview simulator")
+        guard let zone = process.environment["TZ"],
+              ["UTC", "Asia/Kolkata"].contains(zone),
+              let timeZone = TimeZone(identifier: zone) else {
+            preconditionFailure("Saved history fixture requires its explicit time zone")
+        }
+        let sameID = UUID(uuidString: Activity.identifier)!
+        func workout(_ id: UUID, _ unix: TimeInterval, _ kind: String, _ label: String) -> WorkoutSession {
+            let start = Date(timeIntervalSince1970: unix)
+            return WorkoutSession(id: id, activityKind: kind, activityLabel: label,
+                                  startedAt: start, endedAt: start.addingTimeInterval(1_800),
+                                  phase: .saved,
+                                  metrics: WorkoutMetrics(elapsedSeconds: 1_500, distanceMeters: 3_000,
+                                                          averageHeartRate: 144, maximumHeartRate: 156))
+        }
+        // Fixed UTC instants: Sunday's 23:30 becomes Monday in Kolkata;
+        // November 30 at 20:00 is December 1 in Kolkata, but not in UTC.
+        let sunday: TimeInterval = 1_796_599_800
+        let sharedLive = LiveActivityRecord(id: sameID, dateKey: "2026-12-06",
+            startedUnix: Int(sunday), endedUnix: Int(sunday) + 900,
+            meanHR: 120, maxHR: 150, beats: 180, hrv: .empty, zoneSeconds: [0, 900, 0, 0, 0])
+        return SavedHistory(workouts: [
+            workout(sameID, sunday, ActivityKind.run.rawValue, Activity.label),
+            workout(UUID(uuidString: "00000000-0000-0000-0000-000000000302")!,
+                    1_796_068_800, ActivityKind.cycling.rawValue, "Boundary ride fixture"),
+            workout(UUID(uuidString: "00000000-0000-0000-0000-000000000303")!,
+                    1_790_856_000, "fixture_legacy_sport", "Legacy saved sport"),
+            workout(UUID(uuidString: "00000000-0000-0000-0000-000000000304")!,
+                    1_733_054_400, ActivityKind.walk.rawValue, "Archived walk fixture")
+        ], live: [sharedLive],
+           now: Date(timeIntervalSince1970: 1_798_632_000), timeZone: timeZone)
+    }
+
+    /// Called only by the lazy StateObject initializer. Never seed ordinary
+    /// defaults, the shared recorder, or an actual user's archive.
+    static func savedHistoryRecorder(_ fixture: SavedHistory) -> WorkoutRecorder {
+        precondition(fixture == savedHistory(), "Unexpected history fixture")
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strap-history-fixture-" + UUID().uuidString, isDirectory: true)
+        let history = WorkoutHistory(defaults: nil, directory: directory)
+        for session in fixture.workouts {
+            let saved = history.save(session)
+            precondition(saved, "Could not seed isolated history")
+        }
+        precondition(history.all() == fixture.workouts, "Isolated history readback failed")
+        return WorkoutRecorder(history: history, now: { fixture.now },
+                               exportRunToHealth: false, notifyStrava: { _, _ in })
+    }
+
     static var liveWorkoutRegion: MKCoordinateRegion {
         MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 37.7696, longitude: -122.4752),
                            latitudinalMeters: 1550, longitudinalMeters: 1550)

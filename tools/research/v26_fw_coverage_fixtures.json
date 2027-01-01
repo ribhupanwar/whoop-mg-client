@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "batch": "V26_MASTER_COVERAGE",
+  "firmware_version": "50.41.1.0",
+  "firmware_sha256": "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80",
+  "binary_size_bytes": 1734960,
+  "code_range_fo": [
+    "0x000000",
+    "0xb0000"
+  ],
+  "base_va": "0x49000",
+  "total_functions_denominator": 2748,
+  "documented_functions_matched": 311,
+  "documented_pct": 11.32,
+  "rodata_strings_ge4": 1419,
+  "subsystem_matrix": {
+    "OTHER_UNLABELED": {
+      "UNEXPLORED": 1643,
+      "total": 1749,
+      "DOCUMENTED": 106
+    },
+    "SENSOR_DRIVER_AFE": {
+      "UNEXPLORED": 15,
+      "total": 20,
+      "DOCUMENTED": 5
+    },
+    "NON_PHYSIOLOGICAL": {
+      "NON_PHYSIOLOGICAL": 71,
+      "total": 85,
+      "DOCUMENTED": 14
+    },
+    "HR_PPG_SIGPROC": {
+      "DOCUMENTED": 8,
+      "total": 11,
+      "UNEXPLORED": 3
+    },
+    "TEMPERATURE": {
+      "UNEXPLORED": 3,
+      "total": 3
+    },
+    "IMU_MOTION_GAIT": {
+      "DOCUMENTED": 6,
+      "total": 7,
+      "UNEXPLORED": 1
+    },
+    "SIGPROC_UNLABELED": {
+      "UNEXPLORED": 183,
+      "total": 324,
+      "DOCUMENTED": 141
+    },
+    "SLEEP_AND_FIT": {
+      "DOCUMENTED": 1,
+      "total": 1
+    },
+    "ECG_BP": {
+      "UNEXPLORED": 1,
+      "total": 1
+    },
+    "KNOWN_LIBRARY_CANDIDATE": {
+      "DOCUMENTED": 30,
+      "total": 547,
+      "KNOWN_LIBRARY": 517
+    }
+  },
+  "new_v26_discoveries_clean_room": {
+    "model_a_hr_nn": {
+      "loader_va": "0x0bb348",
+      "dequant_va": "0x0bb314",
+      "gatherer_va": "0x0bbae8",
+      "fp16_params_total": 42757,
+      "layer_shapes": [
+        "170->93",
+        "93->32",
+        "52-unit 4-gate LSTM (4x52x98 + 6x52)",
+        "52->42",
+        "42->21 (+21)"
+      ],
+      "gatherer_dst_slots": 170,
+      "gatherer_r0_distinct_slots": 136,
+      "gatherer_r0_buckets": {
+        "0..99": 70,
+        "100..199": 57,
+        "200..299": 9,
+        "300..396": 0
+      },
+      "gatherer_r1_distinct_slots": 10
+    },
+    "model_b_secondary_nn": {
+      "loader_va": "0x0bb348",
+      "fp16_params_total": 330,
+      "layer_shapes": [
+        "5->7",
+        "7->8 (3 bias)",
+        "3->8",
+        "8->16 (3 bias)"
+      ]
+    },
+    "rolling_context_windows_s": [
+      10,
+      30,
+      60,
+      300,
+      1200,
+      30,
+      240
+    ],
+    "optical_agc_scheduler_va": "0x0a4a1c",
+    "optical_agc_scheduler_bytes": 6844,
+    "harmonic_selector_vas": [
+      "0x0b35b4",
+      "0x0b2e50"
+    ],
+    "runtime_feature_flags_va": "0x001affc0",
+    "runtime_feature_flags": [
+      "sigproc_wear_detect",
+      "enable_rfid",
+      "max_collection_backlog",
+      "cont_collection_mode",
+      "whoop_live_hr_in_adv_ind_pkt",
+      "whoop_live_2_hrm_devices",
+      "enable_raw_data_w_ecg",
+      "dorset_detection_period_min"
+    ]
+  },
+  "proprietary_weights_committed": false,
+  "binary_equivalence_with_50_44_assumed": false
+}

@@ -3,6 +3,77 @@ import Foundation
 /// One foreground request per activation. Only an actual drain consumes it:
 /// connecting, waiting for clock preflight or saving another pass leaves it queued.
 struct ForegroundHistoryIntent {
+    /// Exact volatile identity of a clean, current-link completion. This never
+    /// inherits the persisted last-history timestamp across another peer or link.
+    struct ReceiptIdentity: Equatable {
+        let peer: UUID
+        let connectionGeneration: UInt64
+        let historyGeneration: Int
+        let clockRevision: Int
+    }
+
+    struct CleanReceipt: Equatable {
+        let identity: ReceiptIdentity
+        let completedUptime: TimeInterval
+    }
+
+    /// Volatile identity of an actual canonical input admitted after a clean
+    /// transfer. A live lease alone cannot prove that its inputs are current.
+    struct CanonicalInputScope: Equatable {
+        let receipt: CleanReceipt
+        let completedAt: Date
+        let request: Int
+        let retainedRevision: Int
+        let retainedFirstUnix: Int
+        let retainedLastUnix: Int
+        let sleepGeneration: Int
+        let correctionRevision: Int
+        let wakeRevision: Int
+
+        /// Diagnostic-only lifetime of a previously admitted, background-
+        /// cancelled canonical input. This is not a clean-drain eligibility
+        /// proof and never extends the original transfer receipt deadline.
+        func canObserveBackgroundCancellation(currentRequest: Int, refreshPending: Bool,
+                                              nowUptime: TimeInterval) -> Bool {
+            guard request == currentRequest, refreshPending,
+                  receipt.completedUptime.isFinite, receipt.completedUptime >= 0,
+                  nowUptime.isFinite, nowUptime >= receipt.completedUptime else { return false }
+            let deadline = receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+            return deadline.isFinite && nowUptime < deadline
+        }
+    }
+
+    /// The receipt fixes the deadline; repeated activations cannot extend it.
+    /// Callers must independently establish current authentication, clean
+    /// durability and no urgent, recovery or known-backlog obligation.
+    func deferralDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                          currentIdentity: ReceiptIdentity?, clean: Bool,
+                          canonicalWorkPending: Bool) -> TimeInterval? {
+        fixedReceiptDeadline(nowUptime: nowUptime, receipt: receipt,
+            currentIdentity: currentIdentity, clean: clean, eligible: canonicalWorkPending)
+    }
+
+    /// Ordinary settled reopen does not create new work before the same fixed
+    /// deadline. Only proven steady saved/current work can use this lane.
+    func ordinaryDeferralDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                                  currentIdentity: ReceiptIdentity?, clean: Bool,
+                                  savedCurrent: Bool, canonicalWorkCurrent: Bool) -> TimeInterval? {
+        fixedReceiptDeadline(nowUptime: nowUptime, receipt: receipt,
+            currentIdentity: currentIdentity, clean: clean,
+            eligible: savedCurrent || canonicalWorkCurrent)
+    }
+
+    private func fixedReceiptDeadline(nowUptime: TimeInterval, receipt: CleanReceipt?,
+                                      currentIdentity: ReceiptIdentity?, clean: Bool,
+                                      eligible: Bool) -> TimeInterval? {
+        guard isActive, pendingAt != nil, clean, eligible,
+              let receipt, let currentIdentity, receipt.identity == currentIdentity,
+              receipt.completedUptime.isFinite, receipt.completedUptime >= 0,
+              nowUptime.isFinite, nowUptime >= receipt.completedUptime else { return nil }
+        let deadline = receipt.completedUptime + HistorySyncPolicy.foregroundSeconds
+        return deadline.isFinite && nowUptime < deadline ? deadline : nil
+    }
+
     private(set) var isActive = false
     private var sceneIsActive = false
     private(set) var pendingAt: Date?
@@ -32,17 +103,74 @@ struct ForegroundHistoryIntent {
     }
 }
 
+/// Memory ownership, not a presentation flag. A cancelled/superseded
+/// worker owns its captured rows until both its body and any earlier enqueued
+/// result callback have returned. The main queue exclusively owns the token.
+struct CanonicalHistoryWorkerLease {
+    private(set) var owner: Int?
+    var isActive: Bool { owner != nil }
+
+    @discardableResult
+    mutating func acquire(request: Int) -> Bool {
+        guard owner == nil else { return false }
+        owner = request
+        return true
+    }
+
+    @discardableResult
+    mutating func release(request: Int) -> Bool {
+        guard owner == request else { return false }
+        owner = nil
+        return true
+    }
+
+    /// Called in the worker's defer on its serial queue, AFTER enqueueing a
+    /// submitted result on the serial callback queue. The fence cannot execute
+    /// until the worker closure returns; FIFO callback ordering also puts
+    /// release behind the result callback, including every rejected result.
+    static func enqueueReleaseFence(on workerQueue: DispatchQueue,
+                                    callbackQueue: DispatchQueue = .main,
+                                    completion: @escaping () -> Void) {
+        workerQueue.async {
+            callbackQueue.async { completion() }
+        }
+    }
+}
+
 enum HistorySyncPresentation: Equatable {
-    case idle, preparing, receiving, validating, saving, analyzing, complete, failed
+    case idle, preparing, receiving, validating, saving, analyzing, awaitingSleepEvidence, complete, failed
+
+    /// Volatile proof of a successful canonical snapshot save for a specific
+    /// completed transfer. This does NOT certify sleep evidence or the durable
+    /// upgrade build stamp, and is never restored from saved preferences.
+    struct SleepEvidenceWaitReceipt: Equatable {
+        let request: Int
+        let canonicalGeneration: Int
+        let settlementToken: Int
+        let transfer: ForegroundHistoryIntent.ReceiptIdentity
+        let completedAt: Date
+
+        func canDisplay(current: Self?, publishedAt: Date?, acceptedRevision: Int,
+                        canonicalCurrent: Bool, upgradePending: Bool, boundaryPending: Bool,
+                        operationalWorkPending: Bool, cleanArchive: Bool) -> Bool {
+            self == current && canonicalGeneration > 0 && acceptedRevision == canonicalGeneration
+                && publishedAt == completedAt && canonicalCurrent && upgradePending && boundaryPending
+                && !operationalWorkPending && cleanArchive
+        }
+    }
 
     init(preparing: Bool, receiving: Bool, validating: Bool, saving: Bool,
          analyzing: Bool, failed: Bool, incomplete: Bool, hasDurableCompletion: Bool,
-         metricsPending: Bool = false) {
+         metricsPending: Bool = false, awaitingSleepEvidence: Bool = false) {
         if validating { self = .validating }
         else if receiving { self = .receiving }
         else if preparing { self = .preparing }
         else if saving { self = .saving }
-        else if analyzing || (metricsPending && !failed && !incomplete) { self = .analyzing }
+        else if analyzing { self = .analyzing }
+        else if awaitingSleepEvidence && metricsPending && hasDurableCompletion && !failed && !incomplete {
+            self = .awaitingSleepEvidence
+        }
+        else if metricsPending && !failed && !incomplete { self = .analyzing }
         else if failed { self = .failed }
         else if hasDurableCompletion && !incomplete { self = .complete }
         else { self = .idle }
@@ -51,13 +179,95 @@ enum HistorySyncPresentation: Equatable {
     var isWorking: Bool {
         switch self {
         case .preparing, .receiving, .validating, .saving, .analyzing: return true
-        case .idle, .complete, .failed: return false
+        case .idle, .awaitingSleepEvidence, .complete, .failed: return false
         }
     }
 }
 
 /// Counters describe measured work. Network progress has no invented percentage.
 struct HistoryProgress: Equatable {
+    /// Each label marks entry into real work. These units have no known percentage.
+    enum Preparation: String {
+        case sampleSummary = "Reading the local sample window"
+        case restingHR = "Analyzing resting heart rate"
+        case restingHRV = "Analyzing resting HRV"
+        case sleepPeriods = "Checking sleep periods"
+        case sleepSessions = "Preparing sleep sessions"
+        case awakeStrain = "Analyzing awake strain"
+        case steps = "Summarizing steps"
+        case activities = "Checking activities"
+        case stressWindows = "Checking stress windows"
+        case stressEngine = "Analyzing stress evidence"
+        case respiration = "Checking respiratory evidence"
+        case oxygen = "Checking oxygen evidence"
+        case stressShares = "Summarizing stress evidence"
+        case boundaryEvidence = "Checking sleep boundary evidence"
+        case retainedSessions = "Reconciling retained sleep sessions"
+        case dailyIndex = "Preparing daily metric ranges"
+        case firstDay = "Checking the first day's metrics"
+        case historicalSleepRepair = "Checking older sleep sessions"
+        case canonicalStrainReconciliation = "Reconciling daily strain"
+        case dailyMetricsMerge = "Reconciling daily metrics"
+        case stressCalibration = "Checking stress calibration"
+        case awakeStressShare = "Summarizing awake stress"
+        case outsideWorkoutStressShare = "Summarizing stress outside workouts"
+        case stressSeries = "Preparing stress history"
+        case retainedLiveRR = "Checking retained heart rhythm evidence"
+        case stressV2 = "Analyzing stress history"
+        case stressV3Reference = "Checking stress research reference"
+        case stressV3 = "Analyzing stress research evidence"
+        case incrementalSummary = "Preparing metric checkpoints"
+        case latestSleepReport = "Preparing latest sleep report"
+        case restDiagnostics = "Checking resting signal quality"
+        case dailySleepReports = "Preparing daily sleep reports"
+
+        var isPostNight: Bool {
+            switch self {
+            case .sampleSummary, .restingHR, .restingHRV, .sleepPeriods, .sleepSessions: return false
+            default: return true
+            }
+        }
+    }
+
+    enum PreparationOutcome: String { case started, completed, cancelled }
+
+    /// A synchronous, optional diagnostic span on the existing analysis queue.
+    /// It has no ownership of scheduling, persistence, or metric publication.
+    /// A completed span means this work returned, not that history was saved.
+    struct PreparationTrace {
+        private var active: Preparation?
+        private let observe: ((Preparation, PreparationOutcome) -> Void)?
+
+        init(observe: ((Preparation, PreparationOutcome) -> Void)? = nil) {
+            self.observe = observe
+        }
+
+        mutating func begin(_ phase: Preparation, shouldContinue: () -> Bool,
+                            progress: ((Preparation) -> Void)? = nil) -> Bool {
+            guard active == nil, shouldContinue() else { return false }
+            active = phase
+            observe?(phase, .started)
+            progress?(phase)
+            guard shouldContinue() else {
+                finish(.cancelled)
+                return false
+            }
+            return true
+        }
+
+        mutating func end(shouldContinue: () -> Bool) -> Bool {
+            let continuing = shouldContinue()
+            finish(continuing ? .completed : .cancelled)
+            return continuing
+        }
+
+        mutating func finish(_ outcome: PreparationOutcome) {
+            guard outcome != .started, let phase = active else { return }
+            active = nil
+            observe?(phase, outcome)
+        }
+    }
+
     enum Stage: String {
         case preparing, nights, days, finishing
 
@@ -66,7 +276,7 @@ struct HistoryProgress: Equatable {
             case .preparing: return "Preparing"
             case .nights: return "Analyzing Sleep"
             case .days: return "Updating Daily Metrics"
-            case .finishing: return "Saving Results"
+            case .finishing: return "Finalizing Metrics"
             }
         }
     }
@@ -76,13 +286,15 @@ struct HistoryProgress: Equatable {
     let reused: Int
     let startedAt: Date
     let lastStepAt: Date
+    var preparation: Preparation? = nil
 
     var title: String {
         switch stage {
-        case .preparing: return "Preparing your history"
+        case .preparing:
+            return preparation?.isPostNight == true ? "Analyzing your metrics" : "Preparing your history"
         case .nights: return "Analyzing sleep"
         case .days: return "Updating daily metrics"
-        case .finishing: return "Saving your results"
+        case .finishing: return "Finalizing your metrics"
         }
     }
     var fraction: Double? {
@@ -91,7 +303,11 @@ struct HistoryProgress: Equatable {
     }
     func detail(now: Date) -> String {
         let age = max(0, Int(now.timeIntervalSince(lastStepAt)))
-        if age >= 120 { return "Last progress \(age)s ago. Your saved checkpoints are safe." }
+        if stage == .preparing || (stage == .finishing && preparation != nil) {
+            let action = preparation?.rawValue ?? "Waiting for local analysis to start"
+            return age >= 120 ? "\(action). Last progress \(age)s ago." : action
+        }
+        if age >= 120 { return "Last progress \(age)s ago." }
         guard total > 0 else { return "Your results update here automatically." }
         let unit = stage == .nights ? "nights" : "days"
         var text = "\(completed) of \(total) \(unit) · \(reused) reused"
@@ -501,6 +717,117 @@ struct HistoryOffloadIncident: Codable, Equatable {
     }
 }
 
+/// A finite, link-local retry pause for an explicitly off-body band which
+/// completed an accepted positive-backlog request with durably acknowledged
+/// auxiliary frames but no sensor history. This is NOT a completion or ACK proof.
+struct OffBodyBacklogRetryLease: Equatable {
+    enum Decision: Equatable { case waiting, ready, invalid }
+
+    static let failureReason = "completion arrived without sensor history after a reported backlog"
+    static let failureMessage = "History sync stopped (\(failureReason)). Saved data is safe; retry to fetch the remaining records."
+
+    let identity: ForegroundHistoryIntent.ReceiptIdentity
+    let startedUptime: TimeInterval
+    let deadlineUptime: TimeInterval
+
+    /// Scheduling-only Q15 observation within one exact correlated device
+    /// clock anchor. A different or missing anchor is never early-wake proof.
+    struct WakeTick: Equatable {
+        let anchorID: UUID
+        let tick: UInt64
+    }
+
+    struct WakeAuthority: Equatable {
+        private(set) var floor: WakeTick?
+        private(set) var observedOn: WakeTick?
+
+        init(floor: WakeTick?) { self.floor = floor }
+
+        mutating func noteVerifiedOn(measured: WakeTick, current: WakeTick?) -> Bool {
+            guard observedOn == nil, let floor, let current,
+                  floor.tick > 0, floor.anchorID == measured.anchorID,
+                  current.anchorID == measured.anchorID,
+                  measured.tick > floor.tick, measured.tick <= current.tick else { return false }
+            observedOn = measured
+            return true
+        }
+
+        // Only advance an already-qualified floor in the same anchor.
+        // Unavailable, replaced or backwards clock evidence makes this
+        // episode deadline-only. An accepted OFF always revokes early release.
+        mutating func noteExplicitOff(current: WakeTick?) -> Bool {
+            let previous = self
+            if let floor, let current, floor.anchorID == current.anchorID,
+               current.tick >= floor.tick, current.tick > 0 {
+                self.floor = current
+            } else {
+                floor = nil
+            }
+            observedOn = nil
+            return self != previous
+        }
+
+        func canRelease(current: WakeTick?) -> Bool {
+            guard let floor, let observedOn, let current,
+                  floor.anchorID == observedOn.anchorID, current.anchorID == observedOn.anchorID,
+                  observedOn.tick > floor.tick else { return false }
+            return observedOn.tick <= current.tick
+        }
+    }
+
+    private(set) var wakeAuthority: WakeAuthority
+    var verifiedOn: Bool { wakeAuthority.observedOn != nil }
+
+    static func qualifies(incident: HistoryOffloadIncident, identity: ForegroundHistoryIntent.ReceiptIdentity?,
+                          rangeConfirmed: Bool, explicitlyOffBody: Bool, otherwiseClean: Bool) -> Bool {
+        guard let identity, explicitlyOffBody, rangeConfirmed, otherwiseClean,
+              incident.belongs(to: identity.peer.uuidString),
+              incident.stage == .backlogWithoutRecords,
+              incident.requestWritten, incident.requestAccepted,
+              let pages = incident.reportedPages, pages > 0,
+              incident.historicalFrames == 0,
+              let scoped = incident.confirmedScopedFrameCount, scoped > 0,
+              incident.dataBytesAfterAcceptance > 0,
+              incident.rejectedDataCallbacks == 0,
+              (incident.unverifiedSequenceGaps ?? 0) == 0,
+              let evidence = incident.dataRouteEvidence,
+              evidence.historicalFrames == 0, evidence.nonMetadataFrames > 0,
+              evidence.droppedBytes == 0, evidence.badFrames == 0, evidence.unsupportedHeaders == 0 else { return false }
+        return true
+    }
+
+    init?(identity: ForegroundHistoryIntent.ReceiptIdentity, nowUptime: TimeInterval,
+          silentFailures: Int, wakeAuthority: WakeAuthority = .init(floor: nil)) {
+        let deadline = nowUptime + HistorySyncPolicy.silentHistoryCooldown(consecutiveFailures: silentFailures)
+        guard nowUptime.isFinite, nowUptime >= 0, deadline.isFinite, deadline > nowUptime else { return nil }
+        self.identity = identity
+        startedUptime = nowUptime
+        deadlineUptime = deadline
+        self.wakeAuthority = wakeAuthority
+    }
+
+    /// Only a qualified, causally newer explicit live ON for this link releases.
+    mutating func noteVerifiedOn(identity: ForegroundHistoryIntent.ReceiptIdentity?,
+                                 measured: WakeTick, current: WakeTick?) -> Bool {
+        guard self.identity == identity else { return false }
+        return wakeAuthority.noteVerifiedOn(measured: measured, current: current)
+    }
+
+    mutating func noteExplicitOff(identity: ForegroundHistoryIntent.ReceiptIdentity?,
+                                  current: WakeTick?) -> Bool {
+        guard self.identity == identity else { return false }
+        return wakeAuthority.noteExplicitOff(current: current)
+    }
+
+    func decision(identity: ForegroundHistoryIntent.ReceiptIdentity?, nowUptime: TimeInterval,
+                  currentClock: WakeTick?, stillIncompleteForSameReason: Bool) -> Decision {
+        guard self.identity == identity, stillIncompleteForSameReason,
+              nowUptime.isFinite, nowUptime >= startedUptime else { return .invalid }
+        if wakeAuthority.canRelease(current: currentClock) { return .ready }
+        return nowUptime < deadlineUptime ? .waiting : .ready
+    }
+}
+
 /// A small, successfully closed raw capture from a failed history pass.
 /// Eligibility is independent of archive recovery and never authorizes BLE writes.
 struct FailedHistoryCapture: Equatable {
@@ -522,5 +849,102 @@ struct FailedHistoryCapture: Equatable {
 
     func belongs(to preferredPeerID: String?, pairing: Bool) -> Bool {
         !pairing && peerID == preferredPeerID
+    }
+}
+
+/// Volatile scope for a prior positive, integrity-clean transfer. It is never
+/// restored from preferences and cannot survive a peer, link, clock or
+/// intervening history-generation change.
+struct WarmEmptyDrainScope: Equatable {
+    struct PositiveCompletion: Equatable {
+        let receipt: ForegroundHistoryIntent.CleanReceipt
+        let checkpointSequence: UInt64
+    }
+
+    let prior: PositiveCompletion
+    let current: ForegroundHistoryIntent.ReceiptIdentity
+
+    static func next(prior: PositiveCompletion?, cleanReceipt: ForegroundHistoryIntent.CleanReceipt?,
+                     beforeDrain: ForegroundHistoryIntent.ReceiptIdentity?,
+                     rawClean: Bool, nowUptime: TimeInterval) -> Self? {
+        guard rawClean, let prior, let cleanReceipt, let beforeDrain,
+              prior.receipt == cleanReceipt, cleanReceipt.identity == beforeDrain,
+              beforeDrain.historyGeneration > 0,
+              prior.checkpointSequence > 0, prior.checkpointSequence <= UInt64(Int64.max),
+              nowUptime.isFinite, cleanReceipt.completedUptime.isFinite,
+              cleanReceipt.completedUptime >= 0, nowUptime >= cleanReceipt.completedUptime,
+              nowUptime - cleanReceipt.completedUptime <= HistorySyncPolicy.recentEmptyFrontierMaxAgeSeconds
+        else { return nil }
+        let (generation, overflow) = beforeDrain.historyGeneration.addingReportingOverflow(1)
+        guard !overflow else { return nil }
+        return Self(prior: prior, current: .init(peer: beforeDrain.peer,
+            connectionGeneration: beforeDrain.connectionGeneration, historyGeneration: generation,
+            clockRevision: beforeDrain.clockRevision))
+    }
+
+    func matches(_ identity: ForegroundHistoryIntent.ReceiptIdentity?) -> Bool {
+        identity == current
+    }
+
+    static func explicitZeroRange(confirmed: Bool, pages: Int?, usedRecords: Int?) -> Bool {
+        confirmed && pages == 0 && usedRecords == 0
+    }
+
+    /// A new validated empty checkpoint erased the positive counters. Only
+    /// the exact warm recheck may prove its frontier; a later unrelated
+    /// positive checkpoint must not silently rescue it. Other legacy/direct
+    /// zero-result routes retain their existing verified-frontier read.
+    static func mayQueryFinalFrontier(acknowledgedNewZeroCheckpoint: Bool, hasWarmRecheck: Bool) -> Bool {
+        !acknowledgedNewZeroCheckpoint || hasWarmRecheck
+    }
+}
+
+/// Connection-local sequence of observed positive backlog reports. A zero
+/// range response observes a point in this sequence, not the last cached
+/// status value. A later positive followed by a later zero still invalidates
+/// the earlier range. Overflow fails closed until a new link owns the fence.
+struct EmptyRangeObservationFence {
+    struct Receipt: Equatable {
+        let identity: ForegroundHistoryIntent.ReceiptIdentity
+        let positiveOrdinal: UInt64
+    }
+
+    private(set) var positiveOrdinal: UInt64?
+
+    init(positiveOrdinal: UInt64? = 0) {
+        self.positiveOrdinal = positiveOrdinal
+    }
+
+    mutating func noteStatusPages(_ pages: Int) {
+        guard pages > 0, let ordinal = positiveOrdinal else { return }
+        let (next, overflow) = ordinal.addingReportingOverflow(1)
+        positiveOrdinal = overflow ? nil : next
+    }
+
+    // Capture at the correlated usable response, even before its ATT write
+    // completion; existing confirmation still requires both observations.
+    func observeZeroRange(identity: ForegroundHistoryIntent.ReceiptIdentity?, pages: Int?,
+                          usedRecords: Int?) -> Receipt? {
+        guard let identity, pages == 0, usedRecords == 0, let positiveOrdinal else { return nil }
+        return .init(identity: identity, positiveOrdinal: positiveOrdinal)
+    }
+
+    func accepts(_ receipt: Receipt?, identity: ForegroundHistoryIntent.ReceiptIdentity?) -> Bool {
+        guard let receipt, let positiveOrdinal else { return false }
+        return receipt.identity == identity && receipt.positiveOrdinal == positiveOrdinal
+    }
+}
+
+/// The retained diagnostic incident remains available in Firmware Lab, but
+/// must not describe a different, current, explicitly zero-range transfer.
+enum HistorySyncWarningPresentation {
+    static let unverifiedZeroRange = "The band reported no stored records. Archive freshness could not be verified. Saved records are retained."
+    static let unverifiedChangedZeroRange = "The band reported backlog after an empty range. Archive freshness could not be verified. Saved records are retained."
+
+    static func incidentForCard(_ incident: HistoryOffloadIncident?, incomplete: Bool,
+                                currentError: String?) -> HistoryOffloadIncident? {
+        guard incomplete, currentError != unverifiedZeroRange,
+              currentError != unverifiedChangedZeroRange else { return nil }
+        return incident
     }
 }

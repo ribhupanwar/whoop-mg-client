@@ -49,18 +49,7 @@ struct StrapApp: App {
                     .task {
                         WatchRunLink.shared.onStravaReceiptReceived = { receipt, legacy in
                             Task { @MainActor in
-                                StravaDirectSyncManager.shared.markExternallyUploaded(
-                                    canonicalID: receipt.canonicalID,
-                                    externalID: receipt.externalID,
-                                    activityID: receipt.activityID,
-                                    uploadID: receipt.uploadID,
-                                    source: receipt.source,
-                                    sport: receipt.sport,
-                                    startedAtUnix: receipt.startedAtUnix,
-                                    endedAtUnix: receipt.endedAtUnix,
-                                    distanceMeters: receipt.distanceMeters,
-                                    legacyRunID: legacy
-                                )
+                                StravaDirectSyncManager.shared.receiveExternalReceipt(receipt, legacyRunID: legacy)
                             }
                         }
                         WatchRunLink.shared.activate()

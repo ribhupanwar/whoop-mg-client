@@ -12,17 +12,33 @@ final class BackgroundSyncCompletionGate {
         self.completion = completion
     }
 
+    var isActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !finished
+    }
+
     @discardableResult
-    func finish(_ success: Bool) -> Bool {
+    func finish(_ success: Bool, beforeCompletion: (() -> Void)? = nil) -> Bool {
         lock.lock()
         let shouldFinish = !finished
         finished = true
         lock.unlock()
         if shouldFinish {
+            // Claim terminal ownership before invoking any expiry side effect.
+            // A concurrent completion must not release the session first.
+            beforeCompletion?()
             completion(success)
         }
         return shouldFinish
     }
+}
+
+/// A queued main-thread admission must recheck this exact task, not merely
+/// notice that some background task is active after the original expired.
+struct BackgroundSyncExecutionSession {
+    let id: UUID
+    fileprivate let gate: BackgroundSyncCompletionGate
+    var isActive: Bool { gate.isActive }
 }
 
 /// Budget checks for non-BGProcessingTask history drains. A positive infinite
@@ -53,8 +69,8 @@ final class BackgroundSyncScheduler {
     private var registered = false
     private var registrationAccepted: Bool?
     private let lock = NSLock()
-    private var syncHandler: ((@escaping (Bool) -> Void) -> Void)?
-    private var expirationHook: (() -> Void)?
+    private var syncHandler: ((BackgroundSyncExecutionSession, @escaping (Bool) -> Bool) -> Void)?
+    private var expirationHook: ((UUID) -> Void)?
     private var eligibleProvider: (() -> Bool)?
     private var activeSessionID: UUID?
     private var _lastScheduledAt: Date?
@@ -98,8 +114,8 @@ final class BackgroundSyncScheduler {
 
     func setSyncHandler(
         isEligible: (() -> Bool)? = nil,
-        onExpiration: (() -> Void)? = nil,
-        _ handler: @escaping (@escaping (Bool) -> Void) -> Void
+        onExpiration: ((UUID) -> Void)? = nil,
+        _ handler: @escaping (BackgroundSyncExecutionSession, @escaping (Bool) -> Bool) -> Void
     ) {
         lock.lock()
         syncHandler = handler
@@ -237,28 +253,24 @@ final class BackgroundSyncScheduler {
             setTaskCompleted(success)
         }
 
+        let session = BackgroundSyncExecutionSession(id: sessionID, gate: gate)
         installExpiration { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let ownsSession = (self.activeSessionID == sessionID)
-            if ownsSession {
+            gate.finish(false, beforeCompletion: {
+                self.lock.lock()
                 self._lastExpirationAt = Date()
-            }
-            self.lock.unlock()
-            guard ownsSession else { return }
-            onExpire?()
-            gate.finish(false)
+                self.lock.unlock()
+                onExpire?(sessionID)
+            })
         }
 
-        guard eligible, let handler else {
+        guard eligible, let handler, session.isActive else {
             gate.finish(false)
             return
         }
-        handler { [weak self] success in
-            self?.lock.lock()
-            let ownsSession = (self?.activeSessionID == sessionID)
-            self?.lock.unlock()
-            guard ownsSession else { return }
+        // The handler can dispatch to another queue. Its actual work admission
+        // must also check session.isActive; a stale context cannot borrow a new task.
+        handler(session) { success in
             gate.finish(success)
         }
     }

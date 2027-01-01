@@ -66,6 +66,7 @@ final class HomeHistoryRefreshTests: XCTestCase {
         XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, stage: .saving))
         XCTAssertTrue(HomeHistoryRefresh.isActive(status: .ready, stage: .analyzing))
         XCTAssertFalse(HomeHistoryRefresh.isActive(status: .ready, stage: .complete))
+        XCTAssertFalse(HomeHistoryRefresh.isActive(status: .ready, stage: .awaitingSleepEvidence))
     }
 
     func testFailureStopsLoadingAndAllowsRetryWhenLinkIsReady() {
@@ -79,6 +80,7 @@ final class HomeHistoryRefreshTests: XCTestCase {
         XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .preparing))
         XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .saving))
         XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .analyzing))
+        XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .ready, stage: .awaitingSleepEvidence))
         XCTAssertFalse(HomeHistoryRefresh.canRequest(status: .reconnecting(attempt: 1), stage: .idle))
     }
 
@@ -87,5 +89,61 @@ final class HomeHistoryRefreshTests: XCTestCase {
         XCTAssertLessThan(HomeRefreshConstants.glyphSize, HomeRefreshConstants.diameter)
         XCTAssertGreaterThan(HomeRefreshConstants.arcTrimFraction, 0)
         XCTAssertLessThan(HomeRefreshConstants.arcTrimFraction, 1)
+    }
+}
+
+
+extension HealthChartReadingsTests {
+    func testExplicitPendingSleepDayDoesNotBorrowImportedNightlyValuesOrDebt() {
+        let key = "2026-12-27"
+        let date = Date(timeIntervalSince1970: 1_798_329_600)
+        let pending = DayMetrics(dateKey: key, state: "sleep_pending", restingHR: nil, lnRMSSD: nil,
+            hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: nil, steps: 1200, sleepDurationReliable: false)
+        let imported = WhoopImportedDay(dateKey: key, recovery: 90, strain: 12, sleepHours: 7.5,
+            performance: 93, hrvMS: 60, restingHR: 55, respiratoryRate: 15, onsetUnix: 1_798_303_600,
+            wakeUnix: 1_798_330_600, timeInBedMinutes: 480)
+        let overlay = imported.fillingDisplayGaps(in: pending)
+        XCTAssertEqual(overlay.state, "sleep_pending")
+        XCTAssertNil(overlay.reliableSleepHours); XCTAssertNil(overlay.lnRMSSD); XCTAssertNil(overlay.restingHR)
+        XCTAssertNil(overlay.respiratoryRate); XCTAssertNil(overlay.sleepPerformancePct)
+        XCTAssertEqual(overlay.steps, 1200); XCTAssertEqual(overlay.strain, 12)
+        let point = MetricDay(date: date, key: key, recorded: pending, recovery: nil,
+            zones: nil, calories: nil, strength: nil, imported: imported)
+        for metric in [DetailMetric.recovery, .hrv, .rhr, .respiration, .sleepPerformance] {
+            XCTAssertNil(point.value(metric)); XCTAssertFalse(point.usesWHOOP(metric))
+        }
+        XCTAssertEqual(point.value(.strain), 12)
+        XCTAssertTrue(SleepCoach.recordedNights(days: [pending], sessions: [], imported: [key: imported],
+            baselineHours: 8, corrections: [:]).isEmpty)
+        let ordinary = MetricDay(date: date, key: key, recorded: nil, recovery: nil,
+            zones: nil, calories: nil, strength: nil, imported: imported)
+        XCTAssertEqual(ordinary.value(.recovery), 90)
+        XCTAssertTrue(ordinary.usesWHOOP(.recovery))
+        XCTAssertEqual(SleepCoach.recordedNights(days: [], sessions: [], imported: [key: imported],
+            baselineHours: 8, corrections: [:]).first?.actualHours, 7.5)
+        var newlyQualified = point
+        newlyQualified.latestNight = LatestNightDisplay(dateKey: key, pending: false,
+            recoveryScore: 81, sleepPerformance: 85, day: nil)
+        XCTAssertNil(newlyQualified.value(.recovery), "Same date alone cannot authorize latest override")
+        newlyQualified.qualifiedLatestMatchesPendingArchive = ProvisionalHeldWakeEvaluation.acceptsQualifiedLatestPublication(
+            currentSessionID: "synthetic-exact", presentedSessionID: "synthetic-exact", currentDateKey: key,
+            presentedDateKey: key, currentPending: false, presentedPending: false,
+            sourceAndArchiveMatch: true, generationMatch: true)
+        XCTAssertEqual(newlyQualified.value(.recovery), 81)
+        XCTAssertEqual(newlyQualified.value(.sleepPerformance), 85)
+        XCTAssertFalse(newlyQualified.usesWHOOP(.recovery))
+        for exactID in [false, true] { for exactDate in [false, true] {
+            for currentPending in [false, true] { for presentedPending in [false, true] {
+                for sourceMatch in [false, true] { for generationMatch in [false, true] {
+                    XCTAssertEqual(ProvisionalHeldWakeEvaluation.acceptsQualifiedLatestPublication(
+                        currentSessionID: "A", presentedSessionID: exactID ? "A" : "B",
+                        currentDateKey: key, presentedDateKey: exactDate ? key : "other",
+                        currentPending: currentPending, presentedPending: presentedPending,
+                        sourceAndArchiveMatch: sourceMatch, generationMatch: generationMatch),
+                        exactID && exactDate && !currentPending && !presentedPending && sourceMatch && generationMatch)
+                }}
+            }}
+        }}
     }
 }

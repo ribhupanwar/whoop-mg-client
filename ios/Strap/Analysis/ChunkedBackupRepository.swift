@@ -3,6 +3,15 @@ import Foundation
 import CryptoKit
 #endif
 import zlib
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+@_silgen_name("renameat2")
+private func strapBudgetRenameNoReplace(_ oldDirectory: Int32, _ oldName: UnsafePointer<CChar>,
+                                       _ newDirectory: Int32, _ newName: UnsafePointer<CChar>,
+                                       _ flags: UInt32) -> Int32
+#endif
 
 /// Incremental, content-addressed store for automatic local backups.
 ///
@@ -40,6 +49,30 @@ struct ChunkedBackupRepository {
         let createdAt: Date
         let files: [FileEntry]
     }
+    /// Exact repository manifest identity. By itself this is metadata, not
+    /// proof that chunks currently exist or have verified. The scheduler
+    /// records it only after actual full validation and read-back.
+    struct SnapshotIdentity: Codable, Equatable {
+        let id: String
+        let version: Int
+        let createdAt: Date
+        let manifestBytes: Int64
+        let manifestSHA256: String
+        let keyID: String?
+
+        var valid: Bool {
+            ChunkedBackupRepository.isSafe(id) && !id.contains("/") && id.utf8.count <= 128
+                && !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+                && (version == 1 || version == 2)
+                && createdAt.timeIntervalSince1970.isFinite && manifestBytes > 0
+                && manifestSHA256.utf8.count == 64
+                && manifestSHA256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+                && (version == 1 ? keyID == nil : keyID.map { !$0.isEmpty && $0.utf8.count <= 128 } == true)
+        }
+    }
+
+    enum IdentityStatus: Equatable { case matches, missing, changed }
+
     struct SourceFile {
         let path: String
         /// When present, the bytes read must match or nothing is published.
@@ -148,6 +181,304 @@ struct ChunkedBackupRepository {
         }
     }
 
+    // MARK: - Optional automatic-repository logical-byte budget
+
+    /// Explicitly separate automatic-only opt-in route so existing
+    /// uncapped commit (including trailing cancellation closures) and the
+    /// manual/portable backup callers keep their original API and behavior.
+    @discardableResult
+    func commitCapped(folder: URL, files: [SourceFile], now: Date = Date(),
+                      storageLimitBytes: Int64, cancelled: () -> Bool = { false },
+                      budgetStillSelected: () -> Bool = { true }) throws -> (snapshot: Snapshot, statistics: Statistics) {
+        if keys == nil, FileManager.default.fileExists(atPath: BackupEncryptionManager.envelopeURL(root).path) {
+            throw BackupKeyRequired()
+        }
+        return try commitWithinStorageLimit(folder: folder, files: files, now: now,
+            limit: storageLimitBytes, cancelled: cancelled, budgetStillSelected: budgetStillSelected)
+    }
+
+    enum StorageBudgetFailure: LocalizedError, Equatable {
+        case limitReached(limit: Int64)
+        case unavailable
+        case occupiedUnverified
+        case selectionChanged
+
+        var errorDescription: String? {
+            switch self {
+            case .limitReached(let limit):
+                return "Automatic local backup paused: a new generation cannot safely fit within the selected repository limit (" +
+                    ByteCountFormatter.string(fromByteCount: limit, countStyle: .binary) +
+                    "). Existing backups and history remain. Increase the limit or save a manual external backup."
+            case .unavailable:
+                return "Automatic local backup paused: repository size or new generation could not be safely bounded. Existing backups and history remain."
+            case .occupiedUnverified:
+                return "Automatic local backup paused: an existing unverified chunk or interrupted record would need replacement. The selected limit preserves those files. Create a verified manual external backup or review the local repository."
+            case .selectionChanged:
+                return "Automatic local backup paused: the storage limit changed during this attempt. It will be checked again on a later scheduled attempt."
+            }
+        }
+    }
+
+    /// Logical stored file bytes, not actual APFS allocation or iPhone app
+    /// size. Count every regular member, including unknown files, interrupted
+    /// records, and key/manifest metadata; never remove anything to fit a cap.
+    static func storedLogicalBytes(at root: URL, maximumEntries: Int = 250_000,
+                                  cancelled: () -> Bool = { false }) throws -> Int64 {
+        let fm = FileManager.default
+        do {
+            let attributes = try fm.attributesOfItem(atPath: root.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw StorageBudgetFailure.unavailable }
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+            return 0
+        } catch { throw StorageBudgetFailure.unavailable }
+        let canonical = root.resolvingSymlinksInPath().standardizedFileURL
+        let rootComponents = canonical.pathComponents
+        var failed = false
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let entries = fm.enumerator(at: canonical, includingPropertiesForKeys: Array(keys),
+            errorHandler: { _, _ in failed = true; return false }) else { throw StorageBudgetFailure.unavailable }
+        var count = 0
+        var total: Int64 = 0
+        for item in entries {
+            if cancelled() { throw CancellationError() }
+            guard count < maximumEntries, let url = item as? URL else { throw StorageBudgetFailure.unavailable }
+            count += 1
+            do {
+                let values = try url.resourceValues(forKeys: keys)
+                let path = url.standardizedFileURL.pathComponents
+                guard path.count > rootComponents.count,
+                      Array(path.prefix(rootComponents.count)) == rootComponents,
+                      values.isSymbolicLink != true else { throw StorageBudgetFailure.unavailable }
+                if values.isDirectory == true { continue }
+                guard values.isRegularFile == true, let size = values.fileSize,
+                      let bytes = Int64(exactly: size), bytes >= 0,
+                      bytes <= Int64.max - total else { throw StorageBudgetFailure.unavailable }
+                total += bytes
+            } catch { throw StorageBudgetFailure.unavailable }
+        }
+        guard !failed else { throw StorageBudgetFailure.unavailable }
+        return total
+    }
+
+    /// Early read-only check before taking the large private SQLite/capture
+    /// snapshot. The complete actual admission repeats under the writer lock.
+    func requireStorageHeadroom(limit: Int64, cancelled: () -> Bool = { false }) throws -> Int64 {
+        guard limit > 0 else { throw StorageBudgetFailure.unavailable }
+        let used = try Self.storedLogicalBytes(at: root, cancelled: cancelled)
+        guard used < limit else { throw StorageBudgetFailure.limitReached(limit: limit) }
+        return used
+    }
+
+    private static let maximumBudgetFiles = 100_000
+    private static let maximumBudgetChunkReferences = 250_000
+    private static let maximumBudgetManifestBytes = 64 * 1024 * 1024
+    private static let maximumBudgetPathBytes = 2 * 1024 * 1024
+
+    /// Bounded streaming plan over the private staged source; neither plan
+    /// nor verification opens or changes the live history database.
+    private func scanBudgetSources(folder: URL, files: [SourceFile], expected: [FileEntry]? = nil,
+                                   cancelled: () -> Bool, budgetStillSelected: () -> Bool,
+                                   visit: (Data, String) throws -> Void) throws -> [FileEntry] {
+        guard files.count <= Self.maximumBudgetFiles, expected == nil || expected?.count == files.count else {
+            throw StorageBudgetFailure.unavailable
+        }
+        var paths = Set<String>(), entries: [FileEntry] = []
+        var references = 0, pathBytes = 0
+        for (index, file) in files.enumerated() {
+            if cancelled() { throw CancellationError() }
+            guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+            let pathLength = file.path.utf8.count
+            guard pathLength <= 4096, pathLength <= Self.maximumBudgetPathBytes - pathBytes,
+                  Self.isSafe(file.path), paths.insert(file.path).inserted,
+                  expected == nil || expected?[index].path == file.path else {
+                throw StorageBudgetFailure.unavailable
+            }
+            pathBytes += pathLength
+            let input = try FileHandle(forReadingFrom: folder.appendingPathComponent(file.path))
+            defer { try? input.close() }
+            var whole = SHA256(), bytes: Int64 = 0
+            var chunks: [String] = [], more = true
+            while more {
+                if cancelled() { throw CancellationError() }
+                guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+                try autoreleasepool {
+                    let data = try Self.readChunk(input)
+                    more = data.count == Self.chunkSize
+                    guard !data.isEmpty else { return }
+                    guard references < Self.maximumBudgetChunkReferences,
+                          Int64(data.count) <= Int64.max - bytes else { throw StorageBudgetFailure.unavailable }
+                    let name = keys.map { BackupCrypto.chunkName(data, keys: $0) } ?? Self.hex(SHA256.hash(data: data))
+                    if let expected {
+                        let planned = expected[index]
+                        guard chunks.count < planned.chunks.count, planned.chunks[chunks.count] == name,
+                              Int64(data.count) <= planned.bytes - bytes else { throw StorageBudgetFailure.unavailable }
+                    }
+                    references += 1; bytes += Int64(data.count)
+                    whole.update(data: data); chunks.append(name)
+                    try visit(data, name)
+                }
+            }
+            let digest = Self.hex(whole.finalize())
+            let entry = FileEntry(path: file.path, bytes: bytes, sha256: digest, chunks: chunks)
+            guard file.expectedSHA256 == nil || file.expectedSHA256 == digest,
+                  expected == nil || expected?[index] == entry else { throw StorageBudgetFailure.unavailable }
+            entries.append(entry)
+        }
+        return entries
+    }
+
+    /// Plan all encoded new/repaired chunks and the actual sealed manifest
+    /// before writing any payload. Occupied unverified members fail closed
+    /// rather than being repaired or removed in this opt-in mode. Existing verified
+    /// chunks and repeated identical chunks are credited only after load/name
+    /// verification. The second pass checks the exact planned source again.
+    private func commitWithinStorageLimit(folder: URL, files: [SourceFile], now: Date,
+                                          limit: Int64, cancelled: () -> Bool,
+                                          budgetStillSelected: () -> Bool) throws -> (snapshot: Snapshot, statistics: Statistics) {
+        try locked {
+            if cancelled() { throw CancellationError() }
+            guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+            let used = try requireStorageHeadroom(limit: limit, cancelled: cancelled)
+            let headroom = limit - used
+            var plannedNames = Set<String>(), newSizes: [String: Int64] = [:]
+            var newBytes: Int64 = 0
+            let entries = try scanBudgetSources(folder: folder, files: files, cancelled: cancelled,
+                budgetStillSelected: budgetStillSelected) { data, name in
+                    guard plannedNames.insert(name).inserted else { return }
+                    if (try? load(name, requireEncrypted: keys != nil)) != nil { return }
+                    // Unknown/damaged occupied members cannot be replaced by
+                    // the capped (no-delete/no-overwrite) route.
+                    try Self.requireAbsent(chunkURL(name))
+                    try Self.requireAbsent(chunkURL(name).appendingPathExtension("partial"))
+                    let packed = Int64(Self.pack(data).count)
+                    // AES-GCM record layout is the exact existing codec byte,
+                    // fixed nonce and tag overhead; do not encrypt twice.
+                    let overhead = keys == nil ? 0 : Int64(BackupCrypto.maxEncryptedRecord - (Self.chunkSize + 1))
+                    let (size, overflow) = packed.addingReportingOverflow(overhead)
+                    guard !overflow, size > 0, size <= headroom - newBytes else {
+                        throw StorageBudgetFailure.limitReached(limit: limit)
+                    }
+                    newSizes[name] = size; newBytes += size
+                }
+            guard now.timeIntervalSince1970.isFinite else { throw StorageBudgetFailure.unavailable }
+            let id = String(format: "%013.0f", now.timeIntervalSince1970 * 1000) + "-" + UUID().uuidString
+            let snapshot = Snapshot(version: keys == nil ? 1 : 2, id: id, createdAt: now, files: entries)
+            var encoded = try JSONEncoder().encode(snapshot)
+            if let keys { encoded = try JSONEncoder().encode(BackupCrypto.sealManifest(encoded, id: id, keys: keys)) }
+            guard encoded.count <= Self.maximumBudgetManifestBytes else { throw StorageBudgetFailure.unavailable }
+            let manifestBytes = Int64(encoded.count)
+            try Self.requireAbsent(snapshotURL(id))
+            try Self.requireAbsent(snapshotURL(id).appendingPathExtension("partial"))
+            guard manifestBytes <= headroom - newBytes else { throw StorageBudgetFailure.limitReached(limit: limit) }
+            // Include all existing members again after the planning pass; no
+            // pruning, orphan sweep, or speculative credit to meet a limit.
+            if cancelled() { throw CancellationError() }
+            guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+            let free = try writeBudget()
+            // Capacity probing can take time. The final pre-write census
+            // follows it, not the other way around.
+            let current = try requireStorageHeadroom(limit: limit, cancelled: cancelled)
+            guard newBytes <= limit - current, manifestBytes <= limit - current - newBytes else {
+                throw StorageBudgetFailure.limitReached(limit: limit)
+            }
+            guard newBytes <= free, manifestBytes <= free - newBytes else { throw Self.noSpace }
+            var remaining = min(limit - current, free) - manifestBytes
+            var statistics = Statistics(), seen = Set<String>()
+            _ = try scanBudgetSources(folder: folder, files: files, expected: entries, cancelled: cancelled,
+                budgetStillSelected: budgetStillSelected) { data, name in
+                    if seen.contains(name) || (try? load(name, requireEncrypted: keys != nil)) != nil {
+                        statistics.reusedChunks += 1
+                    } else {
+                        guard let planned = newSizes[name] else { throw StorageBudgetFailure.unavailable }
+                        var record = Self.pack(data)
+                        if let keys { record = try BackupCrypto.sealChunk(record, name: name, keys: keys) }
+                        let written = Int64(record.count)
+                        guard written <= planned, written <= remaining else {
+                            throw StorageBudgetFailure.limitReached(limit: limit)
+                        }
+                        if cancelled() { throw CancellationError() }
+                        guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+                        try publishBudgeted(record, to: chunkURL(name))
+                        remaining -= written; statistics.newChunks += 1; statistics.writtenBytes += written
+                    }
+                    seen.insert(name)
+                }
+            for directory in Set(seen.map { chunkURL($0).deletingLastPathComponent() }) {
+                Self.syncDirectory(directory)
+            }
+            Self.syncDirectory(chunksURL)
+            if cancelled() { throw CancellationError() }
+            guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+            let finalBytes = try Self.storedLogicalBytes(at: root, cancelled: cancelled)
+            guard finalBytes <= limit, manifestBytes <= limit - finalBytes else {
+                throw StorageBudgetFailure.limitReached(limit: limit)
+            }
+            if cancelled() { throw CancellationError() }
+            guard budgetStillSelected() else { throw StorageBudgetFailure.selectionChanged }
+            try publishBudgeted(encoded, to: snapshotURL(id))
+            return (snapshot, statistics)
+        }
+    }
+
+    private static func requireAbsent(_ url: URL) throws {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            throw StorageBudgetFailure.occupiedUnverified
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+            return
+        } catch let failure as StorageBudgetFailure { throw failure }
+        catch { throw StorageBudgetFailure.unavailable }
+    }
+
+    /// No old-partial sweep, overwrite, or fallback replacing rename. The
+    /// existing uncapped repair route is unchanged. An occupied invalid
+    /// chunk/partial or unsupported exclusive rename stops this attempt.
+    private func publishBudgeted(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let parent = url.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let partial = url.appendingPathExtension("partial")
+        try Self.requireAbsent(url)
+        let directory = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard directory >= 0 else { throw StorageBudgetFailure.unavailable }
+        defer { close(directory) }
+        // Exclusive descriptor-relative creation and publication use the
+        // same opened parent. No path-based second open, old-partial
+        // truncation, or replacement fallback.
+        let descriptor = partial.lastPathComponent.withCString {
+            openat(directory, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        }
+        guard descriptor >= 0 else {
+            if errno == EEXIST { throw StorageBudgetFailure.occupiedUnverified }
+            throw StorageBudgetFailure.unavailable
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        let moved = partial.lastPathComponent.withCString { from in
+            url.lastPathComponent.withCString { to in
+                #if canImport(Darwin)
+                return renameatx_np(directory, from, directory, to, UInt32(RENAME_EXCL))
+                #else
+                // Linux RENAME_NOREPLACE (1); no fallback on unsupported FS.
+                return strapBudgetRenameNoReplace(directory, from, directory, to, 1)
+                #endif
+            }
+        }
+        guard moved == 0 else { throw StorageBudgetFailure.unavailable }
+        // Match the existing best-effort directory sync policy, using the
+        // same descriptor rather than resolving the parent again.
+        _ = fsync(directory)
+    }
+
     // MARK: - Read
 
     /// Newest first. Throws if any manifest is unreadable.
@@ -165,6 +496,97 @@ struct ChunkedBackupRepository {
         ((try? manifestURLs()) ?? []).compactMap(Self.date(of:)).max()
     }
 
+    /// Only for bounded scheduler recovery; unlike the UI's best-effort list,
+    /// an unreadable directory is not treated as having no snapshots.
+    func scheduleCandidatesNewestFirst() throws -> [URL] {
+        try manifestURLs().sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    /// Read the actual decoded date for an unknown recent candidate. Limit
+    /// untrusted recovery metadata to the existing portable manifest ceiling;
+    /// a larger unknown backup is preserved, not certified by its filename.
+    func scheduleIdentity(_ id: String) throws -> SnapshotIdentity {
+        try Self.validateID(id)
+        let url = snapshotURL(id)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.int64Value > 0,
+              size.int64Value <= 32 * 1024 * 1024 else {
+            throw Failure(message: "Cannot verify automatic backup manifest metadata.")
+        }
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var raw = Data()
+        while raw.count <= Int(size.int64Value) {
+            guard let piece = try input.read(upToCount: min(Self.chunkSize, Int(size.int64Value) + 1 - raw.count)),
+                  !piece.isEmpty else { break }
+            raw.append(piece)
+            if raw.count > Int(size.int64Value) { break }
+        }
+        guard raw.count == Int(size.int64Value) else {
+            throw Failure(message: "Automatic backup manifest changed during verification.")
+        }
+        return try identity(decode(raw, at: url), raw: raw)
+    }
+
+    /// Checks only the exact previously verified manifest bytes, not the
+    /// current availability of every chunk. Streaming this small manifest
+    /// avoids a full archive read on every scene activation.
+    func identityStatus(_ identity: SnapshotIdentity) throws -> IdentityStatus {
+        guard identity.valid else { return .changed }
+        try Self.validateID(identity.id)
+        if identity.version == 2 {
+            guard let keys else { throw BackupKeyRequired() }
+            guard keys.keyID == identity.keyID else { return .changed }
+        } else if requireAuthenticatedManifests { return .changed }
+        let url = snapshotURL(identity.id)
+        let attributes: [FileAttributeKey: Any]
+        do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) }
+        catch let error as NSError where Self.isMissing(error) { return .missing }
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber,
+              size.int64Value == identity.manifestBytes else { return .changed }
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var hash = SHA256()
+        var count: Int64 = 0
+        while let piece = try input.read(upToCount: Self.chunkSize), !piece.isEmpty {
+            guard Int64(piece.count) <= identity.manifestBytes - count else { return .changed }
+            hash.update(data: piece)
+            count += Int64(piece.count)
+        }
+        return count == identity.manifestBytes && Self.hex(hash.finalize()) == identity.manifestSHA256
+            ? .matches : .changed
+    }
+
+    private func identity(_ snapshot: Snapshot, raw: Data) throws -> SnapshotIdentity {
+        let result = SnapshotIdentity(id: snapshot.id, version: snapshot.version, createdAt: snapshot.createdAt,
+            manifestBytes: Int64(raw.count), manifestSHA256: Self.hex(SHA256.hash(data: raw)),
+            keyID: snapshot.version == 2 ? keys?.keyID : nil)
+        guard result.valid else { throw Failure(message: "Invalid automatic backup verification identity.") }
+        return result
+    }
+
+    /// Full repository read-back and its exact identity are one locked
+    /// operation. The caller may persist the receipt only after staged
+    /// STRAP validation succeeded. Never mint an identity from a filename.
+    func verifyAndIdentify(_ id: String, cancelled: () -> Bool = { false }) throws -> SnapshotIdentity {
+        try Self.validateID(id)
+        return try locked {
+            let url = snapshotURL(id)
+            // This is a freshly committed private manifest; retain the
+            // repository's existing supported manifest sizes.
+            let raw = try Data(contentsOf: url)
+            let snapshot = try decode(raw, at: url)
+            let result = try identity(snapshot, raw: raw)
+            try verifyContents(snapshot, cancelled: cancelled)
+            guard try identityStatus(result) == .matches else {
+                throw Failure(message: "Automatic backup manifest changed during verification.")
+            }
+            return result
+        }
+    }
+
     /// Discards a snapshot that failed post-publication verification.
     func remove(_ id: String) throws {
         try Self.validateID(id)
@@ -172,17 +594,22 @@ struct ChunkedBackupRepository {
     }
 
     /// Streams every chunk of a snapshot and checks chunk and file digests.
-    func verify(_ id: String) throws {
+    func verify(_ id: String, cancelled: () -> Bool = { false }) throws {
         try Self.validateID(id)
         try locked {
             let snapshot = try decode(snapshotURL(id))
-            for file in snapshot.files { try assemble(file, requireEncrypted: snapshot.version == 2) { _ in } }
+            try verifyContents(snapshot, cancelled: cancelled)
         }
+    }
+
+    private func verifyContents(_ snapshot: Snapshot, cancelled: () -> Bool) throws {
+        for file in snapshot.files { try assemble(file, requireEncrypted: snapshot.version == 2, cancelled: cancelled) { _ in } }
+        if cancelled() { throw CancellationError() }
     }
 
     /// Rebuilds the snapshot's file tree. `destination` must not exist; it
     /// appears only after every file has verified.
-    func materialize(_ id: String, to destination: URL) throws {
+    func materialize(_ id: String, to destination: URL, cancelled: () -> Bool = { false }) throws {
         try Self.validateID(id)
         try locked {
             let fm = FileManager.default
@@ -205,6 +632,7 @@ struct ChunkedBackupRepository {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             do {
                 for file in snapshot.files {
+                    if cancelled() { throw CancellationError() }
                     let target = staging.appendingPathComponent(file.path)
                     try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     guard fm.createFile(atPath: target.path, contents: nil) else {
@@ -212,9 +640,10 @@ struct ChunkedBackupRepository {
                     }
                     let output = try FileHandle(forWritingTo: target)
                     defer { try? output.close() }
-                    try assemble(file, requireEncrypted: snapshot.version == 2) { try output.write(contentsOf: $0) }
+                    try assemble(file, requireEncrypted: snapshot.version == 2, cancelled: cancelled) { try output.write(contentsOf: $0) }
                     try output.synchronize()
                 }
+                if cancelled() { throw CancellationError() }
                 try fm.moveItem(at: staging, to: destination)
             } catch {
                 try? fm.removeItem(at: staging)
@@ -345,8 +774,19 @@ struct ChunkedBackupRepository {
 
     private func snapshotURL(_ id: String) -> URL { snapshotsURL.appendingPathComponent(id + ".json") }
 
+    private static func isMissing(_ error: NSError) -> Bool {
+        error.domain == NSCocoaErrorDomain
+            && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)
+    }
+
     private func manifestURLs() throws -> [URL] {
-        guard FileManager.default.fileExists(atPath: snapshotsURL.path) else { return [] }
+        // Unknown/denied is not an empty live set, especially for cleanup.
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: snapshotsURL.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw Failure(message: "Cannot read backup snapshot directory.")
+            }
+        } catch let error as NSError where Self.isMissing(error) { return [] }
         return try FileManager.default.contentsOfDirectory(at: snapshotsURL, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
     }
@@ -358,7 +798,10 @@ struct ChunkedBackupRepository {
     }
 
     private func decode(_ url: URL) throws -> Snapshot {
-        let raw = try Data(contentsOf: url)
+        try decode(Data(contentsOf: url), at: url)
+    }
+
+    private func decode(_ raw: Data, at url: URL) throws -> Snapshot {
         let snapshot: Snapshot
         let version = try JSONDecoder().decode(Header.self, from: raw).version
         switch version {
@@ -447,6 +890,19 @@ struct ChunkedBackupRepository {
         }
     }
 
+    /// Verifies a plaintext chunk record (codec 0 raw or 1 zlib) in memory
+    /// against its SHA-256 content-addressed name without touching disk.
+    static func verifyPlainChunkRecord(_ record: Data, expectedName: String) throws {
+        let damaged = Failure(message: "Backup data is missing or damaged.")
+        guard isChunkName(expectedName),
+              record.count > 1, record.count <= chunkSize + 1,
+              record[record.startIndex] == 0 || record[record.startIndex] == 1 else {
+            throw damaged
+        }
+        let data = try unpack(record)
+        guard hex(SHA256.hash(data: data)) == expectedName else { throw damaged }
+    }
+
     /// Compresses, then (when keys are set) encrypts with a fresh random nonce.
     private func store(_ data: Data, name: String, budget: Int64) throws -> Int64 {
         var record = Self.pack(data)
@@ -484,12 +940,16 @@ struct ChunkedBackupRepository {
         }
     }
 
-    private func assemble(_ file: FileEntry, requireEncrypted: Bool, write: (Data) throws -> Void) throws {
+    private func assemble(_ file: FileEntry, requireEncrypted: Bool, cancelled: () -> Bool, write: (Data) throws -> Void) throws {
         var hash = SHA256()
         var bytes: Int64 = 0
         for name in file.chunks {
+            if cancelled() { throw CancellationError() }
             try autoreleasepool {
                 let data = try load(name, requireEncrypted: requireEncrypted)
+                guard bytes <= file.bytes, Int64(data.count) <= file.bytes - bytes else {
+                    throw Failure(message: "Backup exceeds declared logical file size.")
+                }
                 hash.update(data: data)
                 bytes += Int64(data.count)
                 try write(data)

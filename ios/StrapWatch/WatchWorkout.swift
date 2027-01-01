@@ -91,18 +91,12 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         )
         super.init()
         WatchRunLink.shared.onStravaReceiptReceived = { [weak self] receipt, legacy in
-            try? self?.stravaQueue.markExternallyUploaded(
-                canonicalID: receipt.canonicalID,
-                externalID: receipt.externalID,
-                activityID: receipt.activityID,
-                uploadID: receipt.uploadID,
-                source: receipt.source,
-                sport: receipt.sport,
-                startedAtUnix: receipt.startedAtUnix,
-                endedAtUnix: receipt.endedAtUnix,
-                distanceMeters: receipt.distanceMeters,
-                legacyRunID: legacy
-            )
+            guard let self else { return }
+            do {
+                if try !self.stravaQueue.receiveExternalReceipt(receipt, legacyRunID: legacy) {
+                    self.status = "An unverified account upload receipt was retained separately."
+                }
+            } catch { self.status = "Could not reconcile an external upload receipt. Local workout preserved." }
         }
         location.delegate = self
         location.activityType = .fitness
@@ -169,10 +163,39 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         WatchReadinessTier(rawValue: readinessRaw) ?? .unspecified
     }
 
+    private var stravaAuthorizationGeneration = UUID()
+
+    @MainActor private func flushStravaCurrentAuthorization() async {
+        let generation = stravaAuthorizationGeneration
+        let result = await stravaQueue.flush(credentials: stravaQueue.authorizedCredentials())
+        guard stravaAuthorizationGeneration == generation else { return }
+        stravaState = result
+    }
+
+    @MainActor func replaceStravaAuthorization(_ credentials: WatchStravaCredentials) {
+        stravaAuthorizationGeneration = UUID()
+        do {
+            try stravaQueue.replaceAuthorization(credentials)
+            retryStravaUpload()
+        } catch {
+            status = stravaQueue.requiresExplicitAuthorization()
+                ? "Strava authorization held. Sign in with a verified athlete account."
+                : "Could not save Strava authorization."
+        }
+    }
+
+    func authorizedStravaCredentials() -> WatchStravaCredentials? { stravaQueue.authorizedCredentials() }
+
+    @MainActor func revokeStravaAuthorization() {
+        stravaAuthorizationGeneration = UUID()
+        let outcome = stravaQueue.revokeLocalAuthorization()
+        stravaState = outcome == .verifiedCleared ? .notConfigured : .failed(outcome.message)
+    }
+
     func retryStravaUpload() {
         Task { @MainActor in
             stravaState = .uploading
-            stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+            await flushStravaCurrentAuthorization()
         }
     }
 
@@ -279,8 +302,8 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         recover()
         Task { @MainActor in
             if !stravaQueue.pendingRuns().isEmpty {
-                stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
-            } else if WatchStravaKeychain.load()?.isConfigured != true {
+                await flushStravaCurrentAuthorization()
+            } else if stravaQueue.authorizedCredentials()?.isConfigured != true {
                 stravaState = .notConfigured
             }
         }
@@ -489,7 +512,16 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         do {
             try files.write(run, to: files.root.appendingPathComponent(run.id.uuidString + ".json"))
             try files.write(run, to: files.outbox.appendingPathComponent(run.id.uuidString + ".json"))
-            try stravaQueue.enqueue(run)
+            let stravaQueued: Bool
+            do {
+                try stravaQueue.enqueue(run)
+                stravaQueued = true
+            } catch {
+                // The local run and phone outbox were already saved. A Strava
+                // admission failure must not turn their durable save into a retry.
+                stravaState = .failed("Could not prepare Strava upload. Run saved locally.")
+                stravaQueued = false
+            }
             let activeSec = run.accumulated
             let broken = personalRecords.update(distanceMeters: run.distance, activeSeconds: activeSec)
             if !broken.isEmpty {
@@ -520,9 +552,11 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
             self.run = nil
             WatchRunLink.shared.flush()
             if status.isEmpty { status = run.healthSaved ? "Run saved" : "Run saved on Watch" }
-            Task { @MainActor in
-                stravaState = .uploading
-                stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+            if stravaQueued {
+                Task { @MainActor in
+                    stravaState = .uploading
+                    await flushStravaCurrentAuthorization()
+                }
             }
         } catch {
             status = "Storage unavailable. Retry saving."

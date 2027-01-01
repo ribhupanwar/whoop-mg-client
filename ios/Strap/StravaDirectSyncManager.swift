@@ -31,12 +31,17 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     @Published private(set) var isAuthorizing = false
     @Published private(set) var lastAuthMessage: String?
 
+    /// Revoking stored credentials is allowed even when upload readiness fails.
+    /// Legacy scope metadata must never be inferred merely to expose this action.
+    var canRevokeAuthorization: Bool { credentials != nil }
+
     private let files: WatchRunFiles
     private let credentialStore: WatchStravaCredentialStore
     private let transport: any StravaHTTPTransport
     private let queue: WatchStravaUploadQueue
     private let externalHealthOverlapProvider: ((StravaCanonicalWorkout) async -> Bool)?
     private let watchReceiptSender: ((StravaUploadedReceipt, String?) -> Void)?
+    private var authorizationGeneration = UUID()
 
     init(
         storageRoot: URL? = nil,
@@ -98,12 +103,13 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         }
         credsCallback = { [weak self] updated in
             Task { @MainActor [weak self] in
-                self?.credentials = updated
+                guard let self, self.queue.authorizedCredentials() == updated else { return }
+                self.credentials = updated
             }
         }
 
         if loadCredentials {
-            self.credentials = credentialStore.load()
+            self.credentials = queue.authorizedCredentials()
         }
         refreshCounters()
         refreshStateSummary()
@@ -111,11 +117,9 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
 
     // MARK: - Authorization, Consent & Revocation (No Embedded Client Secret)
 
-    func updateCredentials(_ credentials: WatchStravaCredentials) throws {
-        if let aid = credentials.athleteID {
-            try queue.switchAccount(to: aid)
-        }
-        try credentialStore.save(credentials)
+    func updateCredentials(_ credentials: WatchStravaCredentials, explicitNewAuthorization: Bool = true) throws {
+        authorizationGeneration = UUID()
+        try queue.replaceAuthorization(credentials, explicitNewAuthorization: explicitNewAuthorization)
         self.credentials = credentials
         self.lastAuthMessage = credentials.isConfigured ? "Strava authorized." : "Strava authorization incomplete."
         refreshStateSummary()
@@ -127,12 +131,12 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         autoBandWorkouts: Bool? = nil,
         suppressHealthKitOverlaps: Bool? = nil
     ) throws {
-        guard var current = credentials else { return }
+        guard var current = queue.authorizedCredentials() else { return }
         if let v = autoPhoneWorkouts { current.autoUploadPhoneWorkouts = v }
         if let v = autoWatchRuns { current.autoUploadWatchRuns = v }
         if let v = autoBandWorkouts { current.autoUploadBandWorkouts = v }
         if let v = suppressHealthKitOverlaps { current.allowHealthKitOverlapSuppression = v }
-        try updateCredentials(current)
+        try updateCredentials(current, explicitNewAuthorization: false)
     }
 
     func handleOAuthCallback(
@@ -143,7 +147,8 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         clientSecret: String? = nil,
         redirectURI: String = StravaOAuthProtocol.defaultRedirectURI,
         tokenURL: URL = StravaOAuthProtocol.tokenEndpoint,
-        tokenEndpointOverride: String? = nil
+        tokenEndpointOverride: String? = nil,
+        requestGeneration: UUID? = nil
     ) async throws -> WatchStravaCredentials {
         let resolvedTokenURL: URL
         let normalizedOverride: String?
@@ -155,6 +160,12 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             normalizedOverride = StravaOAuthProtocol.isDirectStravaHost(tokenURL) ? nil : tokenURL.absoluteString
         }
         let auth = try StravaOAuthProtocol.parseCallback(url: callbackURL, expectedState: expectedState)
+        let generation = requestGeneration ?? UUID()
+        if let requestGeneration, authorizationGeneration != requestGeneration { throw StravaOAuthError.stateMismatch }
+        guard queue.hasConsistentAuthorizationStorage() else {
+            throw StravaOAuthError.tokenExchangeFailed(-1, "Previous account transition is unresolved; local data retained.")
+        }
+        authorizationGeneration = generation
         let req = try StravaOAuthProtocol.tokenExchangeRequest(
             clientId: clientId,
             clientSecret: clientSecret,
@@ -163,7 +174,15 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             redirectURI: redirectURI,
             tokenURL: resolvedTokenURL
         )
-        let (data, response) = try await transport.data(for: req)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await transport.data(for: req)
+        } catch {
+            guard authorizationGeneration == generation else { throw StravaOAuthError.stateMismatch }
+            throw error
+        }
+        guard authorizationGeneration == generation, queue.hasConsistentAuthorizationStorage() else { throw StravaOAuthError.stateMismatch }
         guard let http = response as? HTTPURLResponse else {
             throw StravaOAuthError.tokenExchangeFailed(-1, "Invalid network response")
         }
@@ -192,7 +211,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             .filter { !$0.isEmpty }
             .joined(separator: " ")
 
-        let prior = credentials ?? credentialStore.load()
+        let prior = queue.authorizedCredentials()
         let saved = WatchStravaCredentials(
             clientId: clientId.trimmingCharacters(in: .whitespacesAndNewlines),
             clientSecret: clientSecret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -210,10 +229,8 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             allowHealthKitOverlapSuppression: prior?.allowHealthKitOverlapSuppression ?? true,
             tokenEndpointURL: normalizedOverride
         )
-        if let newAthleteID = saved.athleteID {
-            try queue.switchAccount(to: newAthleteID)
-        }
-        try credentialStore.save(saved)
+        guard authorizationGeneration == generation else { throw StravaOAuthError.stateMismatch }
+        try queue.replaceAuthorization(saved)
         self.credentials = saved
         self.lastAuthMessage = athleteFullName.isEmpty
             ? "Connected to Strava."
@@ -223,16 +240,26 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     }
 
     func revokeAuthorization(deauthorizeURL: URL = StravaOAuthProtocol.deauthorizeEndpoint) async {
-        let token = credentials?.accessToken ?? credentialStore.load()?.accessToken
-        if let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let req = StravaOAuthProtocol.deauthorizeRequest(accessToken: token, deauthorizeURL: deauthorizeURL)
-            _ = try? await transport.data(for: req)
-        }
-        credentialStore.clear()
-        queue.clearTransientAuthState()
+        let token = queue.authorizedCredentials()?.accessToken
+        let canContactOriginal = queue.hasConsistentAuthorizationStorage()
+        let generation = UUID()
+        authorizationGeneration = generation
+        // Persist local revocation authority before any external await.
+        let outcome = queue.revokeLocalAuthorization()
         credentials = nil
-        lastAuthMessage = "Strava authorization revoked and Keychain cleared."
+        lastAuthMessage = outcome.message
         refreshStateSummary()
+        if !canContactOriginal {
+            lastAuthMessage = outcome.message + " External revocation not attempted because previous account storage is unresolved."
+        } else if let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let req = StravaOAuthProtocol.deauthorizeRequest(accessToken: token, deauthorizeURL: deauthorizeURL)
+            let response = try? await transport.data(for: req)
+            guard authorizationGeneration == generation else { return }
+            let accepted = (response?.1 as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } == true
+            lastAuthMessage = outcome.message + (accepted
+                ? " Strava accepted external revocation."
+                : " External revocation could not be confirmed.")
+        }
     }
 
     #if canImport(AuthenticationServices) && canImport(UIKit)
@@ -242,6 +269,11 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         tokenEndpointOverride: String? = nil,
         redirectURI: String = StravaOAuthProtocol.defaultRedirectURI
     ) async {
+        guard !isAuthorizing else { return }
+        guard queue.hasConsistentAuthorizationStorage() else {
+            lastAuthMessage = "Previous account transition is unresolved; local data retained."
+            return
+        }
         let pkce = StravaPKCE.generate()
         let authURL: URL
         let resolvedTokenURL: URL
@@ -262,6 +294,8 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             return
         }
         isAuthorizing = true
+        let interactiveGeneration = UUID()
+        authorizationGeneration = interactiveGeneration
         defer { isAuthorizing = false }
         let scheme = URL(string: redirectURI)?.scheme ?? StravaOAuthProtocol.defaultRedirectScheme
         do {
@@ -281,6 +315,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
                     continuation.resume(throwing: StravaOAuthError.invalidCallbackURL)
                 }
             }
+            guard authorizationGeneration == interactiveGeneration else { return }
             _ = try await handleOAuthCallback(
                 callbackURL,
                 expectedState: pkce.state,
@@ -289,11 +324,14 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
                 clientSecret: clientSecret,
                 redirectURI: redirectURI,
                 tokenURL: resolvedTokenURL,
-                tokenEndpointOverride: tokenEndpointOverride
+                tokenEndpointOverride: tokenEndpointOverride,
+                requestGeneration: interactiveGeneration
             )
             await flushIfAuthorized()
         } catch {
-            lastAuthMessage = error.localizedDescription
+            // Do not let an abandoned authorization session overwrite the
+            // state/message of a newer explicit sign-in or revocation.
+            if authorizationGeneration == interactiveGeneration { lastAuthMessage = error.localizedDescription }
         }
     }
     #endif
@@ -570,7 +608,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     func enqueueIfPermitted(workoutSession: WorkoutSession, savedToHealthKit: Bool = false) async -> Bool {
         guard let creds = credentials, creds.isConfigured, creds.autoUploadPhoneWorkouts else { return false }
         guard let workout = Self.canonicalWorkout(from: workoutSession, savedToHealthKit: savedToHealthKit) else { return false }
-        return await enqueueAndFlush(workout, format: .fit)
+        return await enqueueAndFlush(workout, format: .fit, authorizedBy: creds)
     }
 
     @discardableResult
@@ -579,7 +617,7 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         let isWatch = gpsRun.watchMetrics != nil
         guard isWatch ? creds.autoUploadWatchRuns : creds.autoUploadPhoneWorkouts else { return false }
         let workout = Self.canonicalWorkout(from: gpsRun, bandHeartRates: bandHeartRates)
-        return await enqueueAndFlush(workout, format: .fit)
+        return await enqueueAndFlush(workout, format: .fit, authorizedBy: creds)
     }
 
     @discardableResult
@@ -588,9 +626,11 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
         heartRates: [(unix: Int, bpm: Int)],
         gymSets: [GymExerciseIntelligence.ExerciseSetSegment] = [],
         continuousCandidates: [ContinuousActivityIntelligence.ContinuousSession] = [],
-        now: Date = Date()
+        now: Date = Date(),
+        admissionStillValid: @MainActor () -> Bool = { true }
     ) async -> Bool {
-        guard let creds = credentials, creds.isConfigured, creds.autoUploadBandWorkouts else { return false }
+        guard let creds = credentials, creds.isConfigured, creds.autoUploadBandWorkouts,
+              admissionStillValid() else { return false }
         // Only auto-upload settled sessions (>= 5 min past endUnix) so an ongoing activity is not split.
         guard now.timeIntervalSince1970 - Double(bandSession.endUnix) >= 300 else { return false }
         guard let workout = Self.canonicalWorkout(
@@ -599,20 +639,25 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             gymSets: gymSets,
             continuousCandidates: continuousCandidates
         ) else { return false }
-        return await enqueueAndFlush(workout, format: .fit)
+        return await enqueueAndFlush(workout, format: .fit, authorizedBy: creds,
+                                     admissionStillValid: admissionStillValid)
     }
 
     @discardableResult
     func enqueueManually(_ workout: StravaCanonicalWorkout, format: StravaUploadFormat = .fit) throws -> Bool {
-        let added = try queue.enqueue(workout, format: format)
+        let added = try queue.enqueue(workout, format: format, automaticallyQueued: false)
         refreshCounters()
         refreshStateSummary()
         return added
     }
 
-    private func enqueueAndFlush(_ workout: StravaCanonicalWorkout, format: StravaUploadFormat) async -> Bool {
+    private func enqueueAndFlush(_ workout: StravaCanonicalWorkout, format: StravaUploadFormat,
+                                 authorizedBy creds: WatchStravaCredentials,
+                                 admissionStillValid: @MainActor () -> Bool = { true }) async -> Bool {
+        let generation = authorizationGeneration
+        guard credentials == creds, queue.authorizedCredentials() == creds, admissionStillValid() else { return false }
         do {
-            if let creds = credentials, creds.allowHealthKitOverlapSuppression {
+            if creds.allowHealthKitOverlapSuppression {
                 if workout.source == .phoneWorkout && workout.savedToHealthKit {
                     return false
                 }
@@ -620,7 +665,14 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
                     return false
                 }
             }
-            let added = try queue.enqueue(workout, format: format)
+            // The HealthKit overlap check may suspend while authorization, account
+            // or upload preferences change. Never bind that old intent to the new athlete.
+            // The local activity may have been deleted or superseded during
+            // the same asynchronous overlap query. Check its current authority
+            // again before creating an automatic outbox job.
+            guard authorizationGeneration == generation, credentials == creds,
+                  queue.authorizedCredentials() == creds, admissionStillValid() else { return false }
+            let added = try queue.enqueue(workout, format: format, ownerAthleteID: creds.athleteID, automaticallyQueued: true)
             refreshCounters()
             if added {
                 await flushIfAuthorized()
@@ -632,6 +684,17 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
             state = .failed(error.localizedDescription)
             return false
         }
+    }
+
+    func receiveExternalReceipt(_ receipt: StravaUploadedReceipt, legacyRunID: String?) {
+        do {
+            let verified = try queue.receiveExternalReceipt(receipt, legacyRunID: legacyRunID)
+            if !verified { lastAuthMessage = "An unverified account upload receipt was retained separately. Local workout preserved." }
+        } catch {
+            lastAuthMessage = "Could not reconcile an external upload receipt. Local workout preserved."
+        }
+        refreshCounters()
+        refreshStateSummary()
     }
 
     func markExternallyUploaded(
@@ -663,16 +726,21 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
     }
 
     func flushIfAuthorized() async {
-        let activeCreds = credentials ?? credentialStore.load()
-        if let activeCreds { credentials = activeCreds }
+        let generation = authorizationGeneration
+        let activeCreds = queue.authorizedCredentials()
+        credentials = activeCreds
         state = .uploading
-        state = await queue.flush(credentials: activeCreds)
+        let result = await queue.flush(credentials: activeCreds)
+        guard authorizationGeneration == generation else { return }
+        credentials = queue.authorizedCredentials()
+        state = result
         refreshCounters()
     }
 
     func handleAppBecameActive() async {
-        credentials = credentialStore.load()
+        credentials = queue.authorizedCredentials()
         refreshCounters()
+        guard credentials?.isConfigured == true else { refreshStateSummary(); return }
         if pendingCount > 0 || queue.hasUnreconciledUploads() {
             await flushIfAuthorized()
         } else {
@@ -751,6 +819,10 @@ final class StravaDirectSyncManager: NSObject, ObservableObject {
 
     private func refreshStateSummary() {
         refreshCounters()
+        if queue.requiresExplicitAuthorization() {
+            state = .failed("Strava authorization held locally. Explicit sign-in required; queued workouts retained.")
+            return
+        }
         guard let creds = credentials, creds.isConfigured else {
             state = pendingCount > 0 ? .queued(pendingCount: pendingCount) : .notConfigured
             return
