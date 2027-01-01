@@ -1078,6 +1078,8 @@ final class BandLink: NSObject, ObservableObject {
     private var batteryEvidence = BandBatteryEvidence()
     private var lastBatteryConflictAt: Date?
     @Published private(set) var firmwareChangeNotice: String?
+    private let firmwareProvenanceStore = FirmwareProvenanceStore()
+    private var firmwareProvenanceSessionID = UUID().uuidString
     @Published private(set) var liveHeartRate: Int?
     @Published private(set) var recentLiveHR: [LiveSample] = []
     @Published private(set) var liveDayStrain: Double?
@@ -1485,7 +1487,8 @@ final class BandLink: NSObject, ObservableObject {
             availableAppMemoryBytes: PersistenceDiagnostics.availableMemoryBytes(),
             latestTransferPeakSampledFootprintBytes: historySyncGeneration > 0 ? performanceMetrics.peakSampledProcessBytes : nil)
         return .init(firmwareVersion: firmwareRevision, sync: sync, transfer: transfer,
-                     pipeline: pipelineEvidence, stress: stress, memory: memory)
+                     pipeline: pipelineEvidence, stress: stress, memory: memory,
+                     firmwareProvenance: firmwareProvenanceStore.ledger.summary())
     }
 
     /// The transfer and canonical snapshot can be saved while the latest
@@ -1770,6 +1773,7 @@ final class BandLink: NSObject, ObservableObject {
         static let retainedHistoryCount = "strap.history.retained.count.v1"
         static let bondRecoveryPausePrefix = "strap.band.bondRecoveryPause.v1."
         static let cachedFirmware = "strap.band.cached_firmware_revision"
+        static let firmwareDeviceScopeMap = "strap.band.firmware_device_scope_map_v1"
         static let cachedHardware = "strap.band.cached_hardware_revision"
         static let cachedSerial = "strap.band.cached_serial_number"
         static let cachedModel = "strap.band.cached_model_number"
@@ -8162,6 +8166,7 @@ final class BandLink: NSObject, ObservableObject {
             UserDefaults.standard.set(serialNumber, forKey: Keys.cachedSerial)
             UserDefaults.standard.set(modelNumber, forKey: Keys.cachedModel)
             if previousPreferred != preferredBandID {
+                firmwareProvenanceSessionID = UUID().uuidString
                 UserDefaults.standard.removeObject(forKey: HomeSleepPresentation.ManualWakeActionReceipt.defaultsKey)
                 clearHistoryOffloadIncident()
                 historyRepairAttempts = 0
@@ -8178,6 +8183,15 @@ final class BandLink: NSObject, ObservableObject {
             gen5HelloInfo = hello
             if !hello.serial.isEmpty { serialNumber = hello.serial }
             firmwareRevision = hello.firmwareVersion
+            let scope = firmwareProvenanceDeviceScope(for: peripheral.identifier)
+            firmwareProvenanceStore.observe(
+                deviceScope: scope,
+                sessionID: firmwareProvenanceSessionID,
+                observedUnix: Date().timeIntervalSince1970,
+                firmwareVersion: hello.firmwareVersion,
+                sigprocVersion: hello.sigprocVersion.isEmpty ? nil : hello.sigprocVersion,
+                source: .clientHello
+            )
             if hello.isMaverick {
                 currentBandModel = "WHOOP MG"
             } else if hello.isWhoop5 {
@@ -13095,10 +13109,29 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
+    private func firmwareProvenanceDeviceScope(for peer: UUID) -> String {
+        let key = peer.uuidString
+        var map = (UserDefaults.standard.dictionary(forKey: Keys.firmwareDeviceScopeMap) as? [String: String]) ?? [:]
+        if let existing = map[key], !existing.isEmpty {
+            return existing
+        }
+        let token = "band-\(UUID().uuidString.prefix(12).lowercased())"
+        map[key] = token
+        UserDefaults.standard.set(map, forKey: Keys.firmwareDeviceScopeMap)
+        return token
+    }
+
     private func observeFirmwareChange(_ version: String, peer: UUID) {
         guard peer.uuidString == preferredBandID, pendingPairID == nil,
               let previous = UserDefaults.standard.string(forKey: Keys.cachedFirmware),
               previous != version else { return }
+        let scope = firmwareProvenanceDeviceScope(for: peer)
+        // Mark uncertain transition continuity before recording the new version.
+        firmwareProvenanceStore.markUnknownGap(
+            deviceScope: scope,
+            sessionID: firmwareProvenanceSessionID,
+            observedUnix: Date().timeIntervalSince1970
+        )
         let notice = "Band firmware version changed (\(previous) → \(version)); verify decoder compatibility."
         if firmwareChangeNotice != notice {
             firmwareChangeNotice = notice
@@ -14032,6 +14065,14 @@ extension BandLink: CBCentralManagerDelegate {
         if drainStartedAt == nil, !pendingRevisionEntries.isEmpty {
             flushLivePendingRevisionsNow()
         }
+        if preferredBandID == peripheral.identifier.uuidString {
+            firmwareProvenanceStore.markUnknownGap(
+                deviceScope: firmwareProvenanceDeviceScope(for: peripheral.identifier),
+                sessionID: firmwareProvenanceSessionID,
+                observedUnix: Date().timeIntervalSince1970
+            )
+            firmwareProvenanceSessionID = UUID().uuidString
+        }
         resetLink()
         isLiveSession = false
         sessionStartedUnix = nil
@@ -14355,7 +14396,16 @@ extension BandLink: CBPeripheralDelegate {
                 firmwareIdentityReads[BandUUID.firmwareRevision] = (version, Date())
                 observeFirmwareChange(version, peer: peripheral.identifier)
                 firmwareRevision = version
-                if pendingPairID == nil { UserDefaults.standard.set(version, forKey: Keys.cachedFirmware) }
+                if pendingPairID == nil {
+                    UserDefaults.standard.set(version, forKey: Keys.cachedFirmware)
+                    firmwareProvenanceStore.observe(
+                        deviceScope: firmwareProvenanceDeviceScope(for: peripheral.identifier),
+                        sessionID: firmwareProvenanceSessionID,
+                        observedUnix: Date().timeIntervalSince1970,
+                        firmwareVersion: version,
+                        source: .disFirmwareRead
+                    )
+                }
                 pendingPipelineDiagnostics.updateDeviceMetadata(
                     firmwareRevision: version,
                     hardwareRevision: hardwareRevision,
