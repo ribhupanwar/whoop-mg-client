@@ -12,6 +12,12 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     @Published private(set) var run: WatchRun?
     @Published private(set) var route: WatchRoute?
     @Published private(set) var fix: WatchFix?
+    // Signal readiness is independent of accepting movement into a route.
+    @Published private(set) var signalFix: WatchFix?
+    @Published private(set) var preparingGPS = false
+    @Published private(set) var gpsIssue: String?
+    @Published private(set) var lastHeartRateSampleAt: Date?
+    @Published private(set) var lastCadenceSampleAt: Date?
     @Published private(set) var smoothedPace: Double?
     @Published private(set) var routeProgress: WatchRoute.RouteProgress?
     @Published private(set) var upcomingTurn: (direction: WatchRoute.Turn.Direction, distanceMeters: Double)?
@@ -22,6 +28,8 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     @Published private(set) var batteryPolicy = WatchBatteryPolicy.evaluate(batteryLevel: nil,
                                                                            lowPowerMode: false,
                                                                            isLuminanceReduced: false)
+    private(set) var isDisplayLuminanceReduced = false
+    private let checkpointQueue = DispatchQueue(label: "com.ribhupanwar.strap.watch.checkpoint", qos: .utility)
     @Published private(set) var personalRecords = WatchPersonalRecords()
     @Published private(set) var lastSummary: WatchPostRunSummary?
     @Published private(set) var stravaState: WatchStravaUploadState = .idle
@@ -52,6 +60,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private let health = HKHealthStore()
     private let location = CLLocationManager()
     private let pedometer = CMPedometer()
+    private var pedometerGeneration: UInt64 = 0
     private let speech = AVSpeechSynthesizer()
     private var session: HKWorkoutSession?
     private var builder: HKLiveWorkoutBuilder?
@@ -71,8 +80,24 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     var canResume: Bool { session != nil && !busy }
 
     private override init() {
-        self.stravaQueue = WatchStravaUploadQueue(files: files)
+        self.stravaQueue = WatchStravaUploadQueue(
+            files: files,
+            onUploadedReceipt: { receipt in
+                let legacy = receipt.canonicalID.hasPrefix("run-")
+                    ? String(receipt.canonicalID.dropFirst(4)).uppercased()
+                    : nil
+                WatchRunLink.shared.sendStravaReceipt(receipt, legacyRunID: legacy)
+            }
+        )
         super.init()
+        WatchRunLink.shared.onStravaReceiptReceived = { [weak self] receipt, legacy in
+            guard let self else { return }
+            do {
+                if try !self.stravaQueue.receiveExternalReceipt(receipt, legacyRunID: legacy) {
+                    self.status = "An unverified account upload receipt was retained separately."
+                }
+            } catch { self.status = "Could not reconcile an external upload receipt. Local workout preserved." }
+        }
         location.delegate = self
         location.activityType = .fitness
         location.desiredAccuracy = kCLLocationAccuracyBest
@@ -88,7 +113,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
             }
         }
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
-        refreshBatteryPolicy(isLuminanceReduced: false)
+        refreshBatteryPolicy(isLuminanceReduced: isDisplayLuminanceReduced)
         refreshAudioRouting()
         audioObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
@@ -138,19 +163,51 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         WatchReadinessTier(rawValue: readinessRaw) ?? .unspecified
     }
 
-    func retryStravaUpload() {
-        Task { @MainActor in
-            stravaState = .uploading
-            stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+    private var stravaAuthorizationGeneration = UUID()
+
+    @MainActor private func flushStravaCurrentAuthorization() async {
+        let generation = stravaAuthorizationGeneration
+        let result = await stravaQueue.flush(credentials: stravaQueue.authorizedCredentials())
+        guard stravaAuthorizationGeneration == generation else { return }
+        stravaState = result
+    }
+
+    @MainActor func replaceStravaAuthorization(_ credentials: WatchStravaCredentials) {
+        stravaAuthorizationGeneration = UUID()
+        do {
+            try stravaQueue.replaceAuthorization(credentials)
+            retryStravaUpload()
+        } catch {
+            status = stravaQueue.requiresExplicitAuthorization()
+                ? "Strava authorization held. Sign in with a verified athlete account."
+                : "Could not save Strava authorization."
         }
     }
 
-    func refreshBatteryPolicy(isLuminanceReduced: Bool) {
+    func authorizedStravaCredentials() -> WatchStravaCredentials? { stravaQueue.authorizedCredentials() }
+
+    @MainActor func revokeStravaAuthorization() {
+        stravaAuthorizationGeneration = UUID()
+        let outcome = stravaQueue.revokeLocalAuthorization()
+        stravaState = outcome == .verifiedCleared ? .notConfigured : .failed(outcome.message)
+    }
+
+    func retryStravaUpload() {
+        Task { @MainActor in
+            stravaState = .uploading
+            await flushStravaCurrentAuthorization()
+        }
+    }
+
+    func refreshBatteryPolicy(isLuminanceReduced: Bool? = nil) {
+        if let isLuminanceReduced {
+            isDisplayLuminanceReduced = isLuminanceReduced
+        }
         let device = WKInterfaceDevice.current()
         let policy = WatchBatteryPolicy.evaluate(
             batteryLevel: device.batteryLevel >= 0 ? device.batteryLevel : nil,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled || forceBatterySaver,
-            isLuminanceReduced: isLuminanceReduced
+            isLuminanceReduced: isDisplayLuminanceReduced
         )
         if policy != batteryPolicy {
             batteryPolicy = policy
@@ -159,22 +216,76 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     }
 
     private func startPedometer(from date: Date) {
+        stopPedometer()
+        let generation = pedometerGeneration
         guard CMPedometer.isCadenceAvailable() else {
             provenance.cadenceSource = "Unavailable"
             return
         }
-        provenance.cadenceSource = "Apple Watch Pedometer"
-        pedometer.startUpdates(from: date) { [weak self] data, _ in
-            guard let cadencePerSec = data?.currentCadence?.doubleValue, cadencePerSec.isFinite else { return }
+        provenance.cadenceSource = "Waiting for Apple Watch Pedometer"
+        pedometer.startUpdates(from: date) { [weak self] data, error in
             DispatchQueue.main.async {
-                guard let self, self.run?.phase == .running else { return }
+                guard let self, self.pedometerGeneration == generation,
+                      self.run?.phase == .running else { return }
+                if error != nil {
+                    self.provenance.cadenceSource = "Unavailable — check Motion permission"
+                    self.lastCadenceSampleAt = nil
+                    return
+                }
+                guard let data, let cadencePerSec = data.currentCadence?.doubleValue,
+                      cadencePerSec.isFinite, cadencePerSec >= 0 else { return }
+                self.provenance.cadenceSource = "Apple Watch Pedometer"
+                self.lastCadenceSampleAt = data.endDate
                 self.run?.cadenceSpm = cadencePerSec * 60.0
             }
         }
     }
 
     private func stopPedometer() {
+        pedometerGeneration &+= 1
+        lastCadenceSampleAt = nil
         pedometer.stopUpdates()
+    }
+
+    func liveHeartRate(at now: Date) -> Double? {
+        guard let run, run.phase == .running else { return nil }
+        return WatchSensorFreshness.value(run.heartRate, measuredAt: lastHeartRateSampleAt,
+                                          activeSince: run.activeSince, now: now, range: 35...230)
+    }
+
+    func liveCadence(at now: Date) -> Double? {
+        guard let run, run.phase == .running else { return nil }
+        return WatchSensorFreshness.value(run.cadenceSpm, measuredAt: lastCadenceSampleAt,
+                                          activeSince: run.activeSince, now: now, range: 0...300)
+    }
+
+    /// User-initiated one-shot preflight; never appends idle fixes to a run.
+    func prepareGPS() {
+        guard run == nil, !busy, !preparingGPS else { return }
+        gpsIssue = nil
+        preparingGPS = true
+        requestPreflightLocation()
+    }
+
+    private func requestPreflightLocation() {
+        guard preparingGPS, run == nil else { return }
+        switch location.authorizationStatus {
+        case .notDetermined:
+            location.requestWhenInUseAuthorization()
+        case .authorizedAlways, .authorizedWhenInUse:
+            location.requestLocation()
+        case .restricted, .denied:
+            preparingGPS = false
+            gpsIssue = "Allow Location in Watch Settings"
+        @unknown default:
+            preparingGPS = false
+            gpsIssue = "Location unavailable"
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard preparingGPS, manager.authorizationStatus != .notDetermined else { return }
+        requestPreflightLocation()
     }
 
     func reloadRoute() {
@@ -191,8 +302,8 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         recover()
         Task { @MainActor in
             if !stravaQueue.pendingRuns().isEmpty {
-                stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
-            } else if WatchStravaKeychain.load()?.isConfigured != true {
+                await flushStravaCurrentAuthorization()
+            } else if stravaQueue.authorizedCredentials()?.isConfigured != true {
                 stravaState = .notConfigured
             }
         }
@@ -236,6 +347,10 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         guard !busy, run == nil, !FileManager.default.fileExists(atPath: files.checkpoint.path) else { return }
         busy = true
         status = ""
+        preparingGPS = false
+        gpsIssue = nil
+        lastHeartRateSampleAt = nil
+        lastCadenceSampleAt = nil
         Task { @MainActor in
             defer { busy = false }
             do {
@@ -276,6 +391,7 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 recentElevationDistanceMeters = 0
                 announcedBackToStartArrival = false
                 fix = nil
+                signalFix = nil
                 returnToStart = false
                 newSession.startActivity(with: now)
                 try await builder?.beginCollection(at: now)
@@ -286,6 +402,12 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 session?.end()
                 session = nil
                 builder = nil
+                location.stopUpdatingLocation()
+                stopPedometer()
+                if let failedRun = run {
+                    run?.pause(at: failedRun.startedAt)
+                    checkpoint()
+                }
                 status = error.localizedDescription
             }
         }
@@ -390,7 +512,16 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
         do {
             try files.write(run, to: files.root.appendingPathComponent(run.id.uuidString + ".json"))
             try files.write(run, to: files.outbox.appendingPathComponent(run.id.uuidString + ".json"))
-            try stravaQueue.enqueue(run)
+            let stravaQueued: Bool
+            do {
+                try stravaQueue.enqueue(run)
+                stravaQueued = true
+            } catch {
+                // The local run and phone outbox were already saved. A Strava
+                // admission failure must not turn their durable save into a retry.
+                stravaState = .failed("Could not prepare Strava upload. Run saved locally.")
+                stravaQueued = false
+            }
             let activeSec = run.accumulated
             let broken = personalRecords.update(distanceMeters: run.distance, activeSeconds: activeSec)
             if !broken.isEmpty {
@@ -421,9 +552,11 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
             self.run = nil
             WatchRunLink.shared.flush()
             if status.isEmpty { status = run.healthSaved ? "Run saved" : "Run saved on Watch" }
-            Task { @MainActor in
-                stravaState = .uploading
-                stravaState = await stravaQueue.flush(credentials: WatchStravaKeychain.load())
+            if stravaQueued {
+                Task { @MainActor in
+                    stravaState = .uploading
+                    await flushStravaCurrentAuthorization()
+                }
             }
         } catch {
             status = "Storage unavailable. Retry saving."
@@ -433,27 +566,59 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
     private func checkpoint() {
         guard var snapshot = run else { return }
         snapshot.checkpointedAt = Date()
-        do {
-            try files.write(snapshot, to: files.checkpoint)
-            lastCheckpointWrite = Date()
-        } catch {
+        let runFiles = files
+        let checkpointURL = runFiles.checkpoint
+        // Flush synchronously on the dedicated checkpoint queue so finish/pause
+        // transitions never race against an earlier background write.
+        var writeFailed = false
+        checkpointQueue.sync {
+            do {
+                try runFiles.write(snapshot, to: checkpointURL)
+            } catch {
+                writeFailed = true
+            }
+        }
+        if writeFailed {
             status = "Workout checkpoint could not be saved"
+        } else {
+            lastCheckpointWrite = snapshot.checkpointedAt ?? Date()
         }
     }
 
     private func checkpointIfDue(at now: Date) {
-        if now.timeIntervalSince(lastCheckpointWrite) >= 5 { checkpoint() }
+        let interval: TimeInterval = batteryPolicy.mode == .normal ? 5 : 10
+        guard now.timeIntervalSince(lastCheckpointWrite) >= interval, var snapshot = run else { return }
+        snapshot.checkpointedAt = now
+        lastCheckpointWrite = now
+        let runFiles = files
+        let checkpointURL = runFiles.checkpoint
+        checkpointQueue.async { [weak self] in
+            do {
+                try runFiles.write(snapshot, to: checkpointURL)
+            } catch {
+                DispatchQueue.main.async {
+                    self?.status = "Workout checkpoint could not be saved"
+                }
+            }
+        }
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         let now = Date()
-        refreshBatteryPolicy(isLuminanceReduced: false)
+        refreshBatteryPolicy()
         for point in locations {
             let validElevation = (point.verticalAccuracy >= 0 && point.verticalAccuracy <= 25 && point.altitude.isFinite)
                 ? point.altitude : nil
             let sample = WatchFix(latitude: point.coordinate.latitude, longitude: point.coordinate.longitude,
                                   date: point.timestamp, accuracy: point.horizontalAccuracy,
                                   elevationMeters: validElevation)
+            let readiness = WatchGPSReadiness.evaluate(fix: sample, now: now)
+            if (readiness == .locked || readiness == .fair),
+               signalFix.map({ $0.date <= sample.date }) ?? true {
+                signalFix = sample
+                gpsIssue = nil
+            }
+            // Stationary accurate fixes qualify the signal, not movement.
             guard run?.accept(sample, now: now) == true else { continue }
             fix = sample
             smoothedPace = paceSmoother.push(sample)
@@ -549,24 +714,45 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 }
             }
         }
-        checkpointIfDue(at: now)
+        if preparingGPS && run == nil {
+            preparingGPS = false
+            let readiness = WatchGPSReadiness.evaluate(fix: signalFix, now: now)
+            if readiness == .searching || readiness == .stale {
+                gpsIssue = "GPS not ready — try outdoors"
+            }
+        }
+        if run?.phase == .running { checkpointIfDue(at: now) }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        if (error as? CLError)?.code == .denied { status = "Location permission is required for GPS." }
+        if preparingGPS {
+            preparingGPS = false
+            gpsIssue = (error as? CLError)?.code == .denied
+                ? "Allow Location in Watch Settings" : "GPS unavailable — try outdoors"
+        }
+        if (error as? CLError)?.code == .denied {
+            signalFix = nil
+            status = "Location permission is required for GPS."
+        }
     }
 
     func workoutSession(_ workoutSession: HKWorkoutSession, didChangeTo toState: HKWorkoutSessionState,
                         from fromState: HKWorkoutSessionState, date: Date) {
         DispatchQueue.main.async {
             guard self.session === workoutSession else { return }
-            if toState == .paused {
+            if toState == .paused, self.run?.phase == .running {
                 self.run?.pause(at: date)
+                self.paceSmoother.reset()
+                self.smoothedPace = nil
                 self.location.stopUpdatingLocation()
+                self.stopPedometer()
                 self.stopSpeaking()
             } else if toState == .running, self.run?.phase == .paused {
                 self.run?.resume(at: date)
+                self.paceSmoother.reset()
+                self.smoothedPace = nil
                 self.location.startUpdatingLocation()
+                self.startPedometer(from: date)
             }
             self.checkpoint()
         }
@@ -593,9 +779,17 @@ final class WatchWorkout: NSObject, ObservableObject, HKWorkoutSessionDelegate,
                 case HKQuantityTypeIdentifier.heartRate.rawValue:
                     let bpm = stats?.mostRecentQuantity()?.doubleValue(for: .count().unitDivided(by: .minute()))
                     self.run?.heartRate = bpm
+                    self.lastHeartRateSampleAt = stats?.mostRecentQuantityDateInterval()?.end
                     if let bpm, let currentRun = self.run, currentRun.phase == .running {
                         let elapsed = currentRun.elapsed(at: Date())
                         self.hrHistory.append((elapsed: elapsed, bpm: bpm))
+                        let hrCount = self.hrHistory.count
+                        self.run?.heartRateSampleCount = hrCount
+                        self.run?.meanHeartRate = self.hrHistory.reduce(0.0) { $0 + $1.bpm } / Double(hrCount)
+                        if let firstElapsed = self.hrHistory.first?.elapsed,
+                           let lastElapsed = self.hrHistory.last?.elapsed {
+                            self.run?.heartRateCoverageSeconds = max(0, lastElapsed - firstElapsed)
+                        }
                         if self.restingHR > 0, self.maximumHR > self.restingHR + 20 {
                             self.effort.record(bpm: bpm, at: Date(),
                                                restingHR: Double(self.restingHR),

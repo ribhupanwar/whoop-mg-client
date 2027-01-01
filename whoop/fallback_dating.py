@@ -53,6 +53,8 @@ class DataRangeFallbackDater:
     def _is_data_range_valid(cls, data_range: Optional[DataRangeResponse]) -> bool:
         if data_range is None:
             return False
+        if not data_range.has_valid_ring_geometry or not data_range.has_backlog:
+            return False
         if data_range.oldest_unix is None or data_range.newest_unix is None:
             return False
         if not (MIN_PLAUSIBLE_UNIX <= data_range.oldest_unix <= MAX_PLAUSIBLE_UNIX):

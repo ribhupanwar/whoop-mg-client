@@ -1,15 +1,116 @@
 import Foundation
+import CoreFoundation
 
 /// Opportunistic local backups: never promise precise background scheduling.
-/// Existing WAL-safe snapshot/manifest and verified restore pipeline are reused.
+/// Existing WAL-safe snapshot and manifest are reused; storage is incremental.
 actor DailyLocalBackup {
     static let shared = DailyLocalBackup()
     static let enabledKey = "strap.backup.daily.enabled"
     static let intervalKey = "strap.backup.intervalSeconds"
     static let retentionKey = "strap.backup.retentionDays"
+    static let repositoryLimitKey = "strap.backup.daily.repositoryLimitGiB.v1"
+    static let repositoryBudgetPauseKey = "strap.backup.daily.repositoryBudgetPause.v1"
+    static let repositoryLimitChoices = [0, 1, 2, 4, 8, 16]
     static let lastSuccessKey = "strap.backup.daily.lastSuccess"
     static let lastErrorKey = "strap.backup.daily.lastError"
+    static let verifiedReceiptKey = "strap.backup.daily.verifiedReceipt.v1"
+    static let verificationStateKey = "strap.backup.daily.verificationState.v1"
+    private static let failureRetryDelay: TimeInterval = 300
     private var running = false
+    private var lastAttemptUptime: TimeInterval?
+
+    /// A fully validated backup binds the actual inner capture time as well
+    /// as the exact outer repository manifest. Neither a renamed/rewritten
+    /// outer date nor the time of re-verification can make old content fresh.
+    struct VerifiedSnapshot: Equatable {
+        let identity: ChunkedBackupRepository.SnapshotIdentity
+        let innerCreatedAt: Date
+
+        var capturedAt: Date { min(identity.createdAt, innerCreatedAt) }
+        var valid: Bool { identity.valid && innerCreatedAt.timeIntervalSince1970.isFinite }
+    }
+
+    struct VerifiedReceipt: Codable, Equatable {
+        let version: Int
+        let identity: ChunkedBackupRepository.SnapshotIdentity
+        let innerCreatedAt: Date
+        let verifiedAt: Date
+
+        var capturedAt: Date { min(identity.createdAt, innerCreatedAt) }
+        var valid: Bool {
+            version == 1 && identity.valid && innerCreatedAt.timeIntervalSince1970.isFinite
+                && verifiedAt.timeIntervalSince1970.isFinite
+                && identity.createdAt <= verifiedAt && innerCreatedAt <= verifiedAt
+        }
+    }
+
+    enum VerificationState: String {
+        case manifestMatched, noReceipt, invalidReceipt, snapshotMissing, snapshotChanged, unavailable, verificationFailed
+
+        var explanation: String {
+            switch self {
+            case .manifestMatched:
+                return "The previously verified snapshot manifest matched at the last check. Restore still rechecks all contents."
+            case .noReceipt, .invalidReceipt:
+                return "No valid automatic backup verification receipt. Existing backups may still be recoverable."
+            case .snapshotMissing, .snapshotChanged:
+                return "The previously verified snapshot is missing or changed. Its current availability is not confirmed."
+            case .unavailable, .verificationFailed:
+                return "Current backup availability could not be verified. Existing backups were retained."
+            }
+        }
+    }
+
+    struct ScheduleEvidence {
+        let anchor: Date?
+        let state: VerificationState
+        var preserveOlder: Bool { state != .manifestMatched }
+    }
+
+    static func recordedReceipt(_ defaults: UserDefaults = .standard) -> VerifiedReceipt? {
+        guard let bytes = defaults.data(forKey: verifiedReceiptKey), bytes.count <= 8192,
+              let receipt = try? JSONDecoder().decode(VerifiedReceipt.self, from: bytes),
+              receipt.valid else { return nil }
+        return receipt
+    }
+
+    static func scheduleEvidence(repository: ChunkedBackupRepository, defaults: UserDefaults,
+                                 now: Date) -> ScheduleEvidence {
+        guard let receipt = recordedReceipt(defaults) else {
+            return .init(anchor: nil, state: defaults.object(forKey: verifiedReceiptKey) == nil ? .noReceipt : .invalidReceipt)
+        }
+        do {
+            switch try repository.identityStatus(receipt.identity) {
+            case .missing: return .init(anchor: nil, state: .snapshotMissing)
+            case .changed: return .init(anchor: nil, state: .snapshotChanged)
+            case .matches:
+                // A future clock/foreign manifest cannot defer a current backup.
+                guard receipt.capturedAt <= now else { return .init(anchor: nil, state: .snapshotChanged) }
+                return .init(anchor: receipt.capturedAt, state: .manifestMatched)
+            }
+        } catch {
+            return .init(anchor: nil, state: .unavailable)
+        }
+    }
+
+    /// Called only after actual staged validation plus repository read-back, or
+    /// bounded recovery materialized and validated the exact same manifest.
+    static func recordVerified(_ snapshot: VerifiedSnapshot,
+                               defaults: UserDefaults, verifiedAt: Date = Date()) throws {
+        let receipt = VerifiedReceipt(version: 1, identity: snapshot.identity,
+                                      innerCreatedAt: snapshot.innerCreatedAt, verifiedAt: verifiedAt)
+        guard receipt.valid else {
+            throw ChunkedBackupRepository.Failure(message: "Cannot record automatic backup verification.")
+        }
+        let encoded = try JSONEncoder().encode(receipt)
+        defaults.set(encoded, forKey: verifiedReceiptKey)
+        guard recordedReceipt(defaults) == receipt else {
+            throw ChunkedBackupRepository.Failure(message: "Cannot record automatic backup verification.")
+        }
+        // Legacy date remains a display aid, never schedule authority.
+        defaults.set(receipt.capturedAt, forKey: lastSuccessKey)
+        defaults.set(VerificationState.manifestMatched.rawValue, forKey: verificationStateKey)
+    }
 
     static func interval(_ defaults: UserDefaults = .standard) -> TimeInterval? {
         let seconds = defaults.object(forKey: intervalKey) as? Int ?? 86_400
@@ -17,16 +118,27 @@ actor DailyLocalBackup {
         return seconds == 0 ? nil : TimeInterval(seconds)
     }
 
+    /// Missing/default preference preserves existing behavior. A malformed
+    /// explicit value must not silently turn a selected limit into unlimited.
+    static func repositoryLimitBytes(_ defaults: UserDefaults = .standard) throws -> Int64? {
+        guard let value = defaults.object(forKey: repositoryLimitKey) else { return nil }
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let gib = Int(exactly: number.doubleValue),
+              Self.repositoryLimitChoices.contains(gib) else {
+            throw ChunkedBackupRepository.StorageBudgetFailure.unavailable
+        }
+        return gib == 0 ? nil : Int64(gib) * 1_073_741_824
+    }
+
     static func retentionDays(_ defaults: UserDefaults = .standard) -> Int? {
         let days = defaults.object(forKey: retentionKey) as? Int ?? 30
         return days == 0 ? nil : ([7, 30].contains(days) ? days : 30)
     }
 
-    /// A remembered success cannot defer a new backup when every archive was
-    /// deleted or moved out of the app's backup directory.
-    static func effectiveLastSuccess(newestArchive: Date?, recordedSuccess: Date?) -> Date? {
-        guard let newestArchive else { return nil }
-        return max(newestArchive, recordedSuccess ?? newestArchive)
+    static func canAttemptAfterFailure(lastUptime: TimeInterval?, nowUptime: TimeInterval) -> Bool {
+        guard let lastUptime else { return true }
+        return nowUptime - lastUptime >= failureRetryDelay
     }
 
     static func isDue(now: Date, lastSuccess: Date?, interval: TimeInterval?) -> Bool {
@@ -35,48 +147,347 @@ actor DailyLocalBackup {
         return now.timeIntervalSince(lastSuccess) >= interval
     }
 
+    /// Checks exact receipt identity before opening preferences or preparing
+    /// a new snapshot. All work runs on the existing utility actor caller,
+    /// not the main-thread status presentation.
+    @discardableResult
+    func runIfDueDeferred(now: Date = Date(), defaults: UserDefaults = .standard,
+                          supportDirectory: URL? = nil, documentsDirectory: URL? = nil) -> Bool {
+        // Explicit directories also let native tests exercise the real actor
+        // and writer without using the installed app's private archive.
+        runIfDue(preferenceSource: { .defaults(defaults) }, now: now, defaults: defaults,
+                 supportDirectory: supportDirectory, documentsDirectory: documentsDirectory)
+    }
+
     func runIfDue(preferences: [String: Any], now: Date = Date()) {
-        guard !running, UserDefaults.standard.bool(forKey: Self.enabledKey),
-              let cadence = Self.interval() else { return }
+        _ = runIfDue(preferenceSource: { .dictionary(preferences) }, now: now, defaults: .standard,
+                     supportDirectory: nil, documentsDirectory: nil)
+    }
+
+    struct RecoveryResult {
+        let verified: VerifiedSnapshot?
+        let hadReadIssue: Bool
+    }
+
+    /// At most five candidate metadata reads and ONE recent unknown full
+    /// reconstruction. Never adopt old/stale dates or repeat a huge scan on
+    /// every foreground. A failed/unknown candidate is preserved.
+    static func recoverRecentSnapshot(repository: ChunkedBackupRepository, directory: URL,
+                                      now: Date, cadence: TimeInterval,
+                                      cancelled: @escaping () -> Bool = { Task<Never, Never>.isCancelled }) -> RecoveryResult {
+        guard !cancelled() else { return .init(verified: nil, hadReadIssue: true) }
+        let candidates: [URL]
+        do { candidates = try repository.scheduleCandidatesNewestFirst() }
+        catch { return .init(verified: nil, hadReadIssue: true) }
+        var hadIssue = false
+        for url in candidates.prefix(5) {
+            guard !cancelled() else { return .init(verified: nil, hadReadIssue: true) }
+            let identity: ChunkedBackupRepository.SnapshotIdentity
+            do { identity = try repository.scheduleIdentity(url.deletingPathExtension().lastPathComponent) }
+            catch { hadIssue = true; continue }
+            guard identity.createdAt <= now,
+                  !isDue(now: now, lastSuccess: identity.createdAt, interval: cadence) else { continue }
+            let temporary = directory.appendingPathComponent(".pending-verify-" + UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            do {
+                try repository.materialize(identity.id, to: temporary, cancelled: cancelled)
+                guard !cancelled() else { throw CancellationError() }
+                let manifest = try StrapBackup.validate(temporary).manifest
+                let inner = manifest.createdAt
+                let verified = VerifiedSnapshot(identity: identity, innerCreatedAt: inner)
+                // The outer date was merely an inexpensive candidate filter.
+                // An old or future inner capture never mints a fresh receipt.
+                guard verified.valid, inner <= now,
+                      !isDue(now: now, lastSuccess: verified.capturedAt, interval: cadence) else {
+                    return .init(verified: nil, hadReadIssue: true)
+                }
+                // A checksum-valid historical archive can faithfully contain
+                // a damaged SQLite page. Only this bounded unknown-receipt
+                // materialization needs a structural check; new creation is
+                // already checked and a current receipt is a past observation.
+                if manifest.files.contains(where: { $0.path == "history.sqlite" }) {
+                    try BackupSQLiteIntegrity.requireVerifiedPrivateCopy(
+                        temporary.appendingPathComponent("history.sqlite"), shouldCancel: cancelled)
+                } else if manifest.database != nil {
+                    // Preserve genuine legacy plist-only backups, not a
+                    // contradictory database summary with no copied database.
+                    throw BackupSQLiteIntegrity.Failure.unverifiable
+                }
+                guard !cancelled() else { throw CancellationError() }
+                guard try repository.identityStatus(identity) == .matches else {
+                    throw ChunkedBackupRepository.Failure(message: "Automatic backup changed during verification.")
+                }
+                guard !cancelled() else { throw CancellationError() }
+                return .init(verified: verified, hadReadIssue: hadIssue)
+            } catch {
+                // One bounded full attempt. A corrupt latest snapshot must not
+                // remove an older known-good backup or cause endless scans.
+                return .init(verified: nil, hadReadIssue: true)
+            }
+        }
+        return .init(verified: nil, hadReadIssue: hadIssue)
+    }
+
+    @discardableResult
+    private func runIfDue(preferenceSource: () throws -> PersistenceDiagnostics.PreferenceSource,
+                          now: Date, defaults: UserDefaults, supportDirectory: URL?, documentsDirectory: URL?) -> Bool {
+        guard !running, defaults.bool(forKey: Self.enabledKey),
+              let cadence = Self.interval(defaults) else { return false }
         running = true
         defer { running = false }
         let fm = FileManager.default
-        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-              let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        guard let support = supportDirectory ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let documents = documentsDirectory ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return false }
         let directory = support.appendingPathComponent("daily-backups", isDirectory: true)
+        let repository = Self.repository(in: directory)
         do {
+            // Never fall back to plaintext when encryption's key is unavailable.
+            if BackupEncryptionManager(store: StrapBackup.defaultKeyStore).isEnabled(repositoryRoot: repository.root),
+               repository.keys == nil {
+                defaults.set(VerificationState.unavailable.rawValue, forKey: Self.verificationStateKey)
+                defaults.set(BackupKeyRequired().localizedDescription, forKey: Self.lastErrorKey)
+                return false
+            }
+            let evidence = Self.scheduleEvidence(repository: repository, defaults: defaults, now: now)
+            defaults.set(evidence.state.rawValue, forKey: Self.verificationStateKey)
+            guard Self.isDue(now: now, lastSuccess: evidence.anchor, interval: cadence) else { return false }
+            let uptime = ProcessInfo.processInfo.systemUptime
+            guard Self.canAttemptAfterFailure(lastUptime: lastAttemptUptime, nowUptime: uptime) else { return false }
+            lastAttemptUptime = uptime
+            let repositoryLimit = try Self.repositoryLimitBytes(defaults)
+            let budgetStillSelected = {
+                do { return try Self.repositoryLimitBytes(defaults) == repositoryLimit }
+                catch { return false }
+            }
+            defaults.removeObject(forKey: Self.repositoryBudgetPauseKey)
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            // The opted-in cap never removes old interrupted artifacts or
+            // prunes existing backups to make room.
+            if repositoryLimit == nil, budgetStillSelected() { Self.removeInterruptedStaging(in: directory) }
+            // If a previous commit reached manifest publication but not its
+            // receipt, prove an actually recent saved snapshot before skipping.
+            let recovered = Self.recoverRecentSnapshot(repository: repository, directory: directory,
+                                                        now: now, cadence: cadence)
+            // A cancelled recovery is not a reason to record success or
+            // proceed to a fresh expensive backup in the cancelled task.
+            guard !Task<Never, Never>.isCancelled else { return false }
+            if let verified = recovered.verified {
+                try Self.recordVerified(verified, defaults: defaults)
+                lastAttemptUptime = nil
+                if !recovered.hadReadIssue { defaults.removeObject(forKey: Self.lastErrorKey) }
+                return true
+            }
+            guard budgetStillSelected() else { throw ChunkedBackupRepository.StorageBudgetFailure.selectionChanged }
+            // A previously published generation may need only its verified
+            // receipt, even at/over the cap. Apply the headroom gate to NEW
+            // generation creation, after bounded read-only adoption above.
+            if let repositoryLimit {
+                _ = try repository.requireStorageHeadroom(limit: repositoryLimit,
+                    cancelled: { Task<Never, Never>.isCancelled })
+            }
+            let preserveOlder = repositoryLimit != nil || evidence.preserveOlder || recovered.hadReadIssue
             let archives = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])
                 .filter { $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-") }
-            let newest = archives.compactMap { try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate }.max()
-            let recorded = UserDefaults.standard.object(forKey: Self.lastSuccessKey) as? Date
-            let lastSuccess = Self.effectiveLastSuccess(newestArchive: newest, recordedSuccess: recorded)
-            guard Self.isDue(now: now, lastSuccess: lastSuccess, interval: cadence) else { return }
-            let output = try PersistenceDiagnostics.write(
-                support: support, documents: documents, preferences: preferences,
-                destinationDirectory: directory, fullBackup: true)
-            let preview = try StrapBackup.inspect(output)
-            try? fm.removeItem(at: preview.folder)
-            let all = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])
-                .filter { $0.pathExtension.lowercased() == "zip" && $0.lastPathComponent.hasPrefix("STRAP-backup-") }
-                .sorted {
-                    let a = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-                    let b = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-                    return a > b
-                }
-            // Never delete the newest verified backup, even when retention has expired.
-            if let days = Self.retentionDays() {
-                let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
-                for old in all.dropFirst() {
-                    let created = (try? old.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantFuture
-                    if created < cutoff { try? fm.removeItem(at: old) }
+            try Self.requireStagingSpace(support: support, documents: documents)
+            let staging = directory.appendingPathComponent(".pending-" + UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: staging) }
+            var verified: VerifiedSnapshot?
+            _ = try PersistenceDiagnostics.write(
+                support: support, documents: documents, preferenceSource: preferenceSource,
+                destinationDirectory: staging, fullBackup: true, defaults: defaults,
+                packager: { folder, manifest in
+                    guard budgetStillSelected() else { throw ChunkedBackupRepository.StorageBudgetFailure.selectionChanged }
+                    let snapshot = try Self.publishVerifiedSnapshot(folder: folder, manifest: manifest,
+                        repository: repository, now: now, storageLimitBytes: repositoryLimit,
+                        budgetStillSelected: budgetStillSelected)
+                    verified = snapshot
+                    return repository.root.appendingPathComponent("snapshots/" + snapshot.identity.id + ".json")
+                })
+            guard let verified, try repository.identityStatus(verified.identity) == .matches else {
+                throw ChunkedBackupRepository.Failure(message: "Missing automatic backup verification receipt.")
+            }
+            try Self.recordVerified(verified, defaults: defaults)
+            let identity = verified.identity
+            // Only failed attempts are throttled; deletion of a successfully
+            // verified recent snapshot immediately reopens ordinary eligibility.
+            lastAttemptUptime = nil
+
+            // Never prune on evidence uncertainty, even after creating a new
+            // good snapshot. Also ensure the exact verified ID is the newest
+            // before using the existing newest-preserving retention policy.
+            var retentionError: Error?
+            if !preserveOlder,
+               repository.manifestFilesNewestFirst().first?.deletingPathExtension().lastPathComponent == identity.id,
+               budgetStillSelected() {
+                // A cap selected while an uncapped generation was already
+                // being committed forbids starting its old retention pass.
+                // Malformed/new settings conservatively preserve old copies.
+                if let days = Self.retentionDays(defaults) {
+                    let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
+                    do {
+                        if budgetStillSelected() { try repository.prune(olderThan: cutoff) }
+                        for old in archives {
+                            guard budgetStillSelected() else { break }
+                            let created = (try? old.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantFuture
+                            if created < cutoff, budgetStillSelected() { try? fm.removeItem(at: old) }
+                        }
+                    } catch { retentionError = error }
+                } else {
+                    if budgetStillSelected() {
+                        do { try repository.cleanup() } catch { retentionError = error }
+                    }
                 }
             }
-            UserDefaults.standard.set(now, forKey: Self.lastSuccessKey)
-            UserDefaults.standard.removeObject(forKey: Self.lastErrorKey)
+            if let retentionError {
+                defaults.set(retentionError.localizedDescription, forKey: Self.lastErrorKey)
+            } else { defaults.removeObject(forKey: Self.lastErrorKey) }
+            return true
+        } catch is CancellationError {
+            return false
+        } catch let error as ChunkedBackupRepository.StorageBudgetFailure {
+            defaults.set(error.localizedDescription, forKey: Self.repositoryBudgetPauseKey)
+            // This is scheduling admission, not lost or newly verified data.
+            // Keep the last actual receipt and initial availability evidence.
+            return true
         } catch {
-            // A failed backup must not delete or modify existing archives.
-            UserDefaults.standard.set(error.localizedDescription, forKey: Self.lastErrorKey)
+            defaults.set(VerificationState.verificationFailed.rawValue, forKey: Self.verificationStateKey)
+            defaults.set(error.localizedDescription, forKey: Self.lastErrorKey)
+            return true
         }
     }
+
+    /// Attaches the repository key when encryption is enabled and the Keychain
+    /// (or a just-supplied recovery key) provides it.
+    static func repository(in directory: URL, keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore) -> ChunkedBackupRepository {
+        var repository = ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
+        repository.keys = try? BackupEncryptionManager(store: keyStore).keys(repositoryRoot: repository.root)
+        return repository
+    }
+
+    /// Removes `.pending-*` staging trees left by a backup that was interrupted.
+    /// Runs only while no backup is active in this process.
+    static func removeInterruptedStaging(in directory: URL) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(".pending-") {
+            try? fm.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    struct StagingEstimate {
+        let databaseBytes: UInt64?
+        let captureBytes: UInt64?
+
+        var knownFloor: UInt64? {
+            guard let databaseBytes else { return nil }
+            let (floor, overflow) = databaseBytes.addingReportingOverflow(UInt64(ChunkedBackupRepository.defaultReserveBytes))
+            return overflow ? nil : floor
+        }
+    }
+
+    /// Estimate logical capture bytes with a streaming, checked inventory, not
+    /// a raw-row scan or an array of the whole directory. File copies may clone
+    /// or deduplicate on APFS; logical auxiliary sizes are advisory, not a
+    /// guaranteed physical allocation floor.
+    static func stagingEstimate(support: URL, documents: URL) -> StagingEstimate {
+        let fm = FileManager.default
+        let database = PersistenceDiagnostics.estimatedSQLiteSnapshotBytes(
+            support.appendingPathComponent("strap-history-v18.sqlite"))
+        var captures: UInt64 = 0
+        var complete = true
+        let roots = [(documents.appendingPathComponent("captures"), true),
+                     (support.appendingPathComponent("sleep-recovery"), false)]
+        for (folder, captureOnly) in roots {
+            do {
+                let attributes = try fm.attributesOfItem(atPath: folder.path)
+                guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                    complete = false; continue
+                }
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain
+                && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+                continue
+            } catch { complete = false; continue }
+            let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+            guard let entries = fm.enumerator(at: folder, includingPropertiesForKeys: Array(keys),
+                errorHandler: { _, _ in complete = false; return false }) else { complete = false; continue }
+            for case let url as URL in entries {
+                do {
+                    let values = try url.resourceValues(forKeys: keys)
+                    guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                    if captureOnly && !["bin", "json", "raw", "jsonl", CaptureRecord.fileExtension].contains(url.pathExtension.lowercased()) {
+                        continue
+                    }
+                    guard let size = values.fileSize, let bytes = UInt64(exactly: size) else { complete = false; continue }
+                    let (next, overflow) = captures.addingReportingOverflow(bytes)
+                    guard !overflow else { complete = false; break }
+                    captures = next
+                } catch { complete = false }
+            }
+        }
+        return .init(databaseBytes: database, captureBytes: complete ? captures : nil)
+    }
+
+    @discardableResult
+    static func requireStagingSpace(support: URL, documents: URL,
+                                    availableBytes: (URL) -> Int64? = ChunkedBackupRepository.freeBytes) throws -> StagingEstimate {
+        let estimate = stagingEstimate(support: support, documents: documents)
+        // Committed SQLite page growth is included without counting obsolete
+        // WAL frames twice. Unknown capacity is not a preflight denial; actual
+        // snapshot writes and repository budget guards still fail closed.
+        if let floor = estimate.knownFloor, let free = availableBytes(support).flatMap({ UInt64(exactly: $0) }), free < floor {
+            let more = String(format: "%.2f", Double(floor - free) / Double(1024 * 1024 * 1024))
+            throw ChunkedBackupRepository.Failure(message: "Free at least about " + more
+                + " GiB more for the committed SQLite snapshot and reserve; other files may require more. Existing backups are unchanged.")
+        }
+        return estimate
+    }
+
+    /// Publishes exactly the files the staged manifest validates. Unexpected
+    /// files, including transaction sidecars, are never removed to make an
+    /// invalid staging tree appear complete.
+    static func publishSnapshot(folder: URL, manifest: PersistenceDiagnostics.Manifest,
+                                repository: ChunkedBackupRepository, now: Date) throws -> URL {
+        let verified = try publishVerifiedSnapshot(folder: folder, manifest: manifest, repository: repository, now: now)
+        return repository.root.appendingPathComponent("snapshots/" + verified.identity.id + ".json")
+    }
+
+    static func publishVerifiedSnapshot(folder: URL, manifest: PersistenceDiagnostics.Manifest,
+                                        repository: ChunkedBackupRepository, now: Date,
+                                        storageLimitBytes: Int64? = nil,
+                                        budgetStillSelected: () -> Bool = { true }) throws -> VerifiedSnapshot {
+        let manifestURL = folder.appendingPathComponent("manifest.json")
+        let manifestRecord = try PersistenceDiagnostics.fileRecord(manifestURL, relativePath: "manifest.json")
+        let validated = try StrapBackup.validate(folder).manifest
+        let afterValidation = try PersistenceDiagnostics.fileRecord(manifestURL, relativePath: "manifest.json")
+        guard afterValidation.bytes == manifestRecord.bytes, afterValidation.sha256 == manifestRecord.sha256,
+              manifest.formatVersion == validated.formatVersion, manifest.purpose == validated.purpose,
+              manifest.files.count == validated.files.count,
+              zip(manifest.files, validated.files).allSatisfy({
+                  $0.0.path == $0.1.path && $0.0.bytes == $0.1.bytes && $0.0.sha256 == $0.1.sha256
+              }) else {
+            throw ChunkedBackupRepository.Failure(message: "Automatic backup manifest changed during validation.")
+        }
+        // The validated on-disk manifest is authoritative, not an unchecked
+        // caller value. Bind its exact bytes into the repository commit.
+        let listed = validated.files.filter { !$0.path.hasPrefix("source-inventory/") }
+        let files = listed.map { ChunkedBackupRepository.SourceFile(path: $0.path, expectedSHA256: $0.sha256) }
+            + [ChunkedBackupRepository.SourceFile(path: "manifest.json", expectedSHA256: manifestRecord.sha256)]
+        let id: String
+        if let storageLimitBytes {
+            id = try repository.commitCapped(folder: folder, files: files, now: now,
+                storageLimitBytes: storageLimitBytes, cancelled: { Task<Never, Never>.isCancelled },
+                budgetStillSelected: budgetStillSelected).snapshot.id
+        } else {
+            id = try repository.commit(folder: folder, files: files, now: now).snapshot.id
+        }
+        // If read-back fails, retain the unknown newly published manifest and
+        // all older backups; it is not a success receipt and may be recoverable.
+        let identity = try repository.verifyAndIdentify(id)
+        let verified = VerifiedSnapshot(identity: identity, innerCreatedAt: validated.createdAt)
+        guard verified.valid else {
+            throw ChunkedBackupRepository.Failure(message: "Automatic backup capture time was not verified.")
+        }
+        return verified
+    }
+
 }

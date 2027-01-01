@@ -49,6 +49,8 @@ from .constants import (
 from .data_range import DataRangeResponse, decode_data_range_response
 from .framing import GEN5_PROFILE, FrameReassembler, build_frame, pad_inner, parse_frame
 from .gatt import BATTERY_SERVICE, DEVICE_INFO_SERVICE, GEN5, HEART_RATE_SERVICE
+from .r22_reference_policy import interpret_reference_r22_policy
+from .packets import decode_puffin_event
 from .records import (
     MAX_RR_MS,
     MIN_RR_MS,
@@ -63,6 +65,8 @@ from .records import (
     V21_AXIS_STRIDE_BYTES,
     V21_GYRO_DPS_PER_LSB,
     V21_GYRO_OFFSET,
+    decode_r16,
+    decode_r17,
     decode_v18,
     decode_v20,
     decode_v21,
@@ -81,6 +85,56 @@ CMD_START_RAW_DATA = int(getattr(Command, "START_RAW_DATA", 0x51))  # 0x51 (81)
 CMD_STOP_RAW_DATA = int(getattr(Command, "STOP_RAW_DATA", 0x52))  # 0x52 (82)
 CMD_TOGGLE_IMU_MODE = int(getattr(Command, "TOGGLE_IMU_MODE", 0x6A))  # 0x6A (106)
 CMD_HELLO_GEN5 = int(Command.HELLO_GEN5)  # 0x91 (145)
+
+# Reference-derived, opt-in GET only. NOOP PROTOCOL_CONFIGURATION.md
+# describes the 50.42.1.0 named-key interface. Actual support on other
+# firmware is reported by readback, never presumed from this table.
+CMD_GET_FEATURE_FLAG = 0x80
+R22_READBACK_KEYS = (
+    "enable_r22_packets",
+    "enable_r22_v2_packets",
+    "enable_r22_v3_packets",
+    "enable_r22_v4_packets",
+    "enable_r22_v5_packets",
+    "enable_r22_v6_packets",
+    "enable_r22_v8_packets",
+    "enable_r22_v9_packets",
+    "disable_pip_r26_packets",
+)
+
+
+def build_r22_readback_body(key: str) -> bytes:
+    if key not in R22_READBACK_KEYS:
+        raise ValueError("unapproved readback key")
+    return b"\x01" + key.encode("ascii").ljust(32, b"\x00")
+
+
+def decode_r22_readback(ack: CommandAck | None, key: str, seq: int) -> dict:
+    """Report a named GET result, never an assertion of effective sensing."""
+    if key not in R22_READBACK_KEYS:
+        raise ValueError("unapproved readback key")
+    if ack is None:
+        return {"status": "timeout", "stored_policy": None}
+    if ack.opcode != CMD_GET_FEATURE_FLAG or ack.origin_seq != (seq & 0xFF):
+        return {"status": "uncorrelated", "stored_policy": None}
+    if not ack.is_success:
+        return {"status": "firmware_refused", "stored_policy": None, "result": ack.result}
+    # Payload excludes the five-byte command response header. The named GET
+    # reply is 65 bytes; format-1 word alignment permits two trailing zeros.
+    body = ack.payload
+    if len(body) not in (65, 67) or any(body[65:]) or body[0] != 1:
+        return {"status": "unqualified_shape", "stored_policy": None}
+    expected_key = key.encode("ascii").ljust(32, b"\x00")
+    if body[1:33] != expected_key:
+        return {"status": "key_mismatch", "stored_policy": None}
+    value = body[33:65]
+    if value[:1] not in (b"0", b"1", b"2") or any(value[1:]):
+        return {"status": "unqualified_value", "stored_policy": None}
+    return {
+        "status": "readback",
+        "stored_policy": int(value[:1]),
+        "zero_may_be_storage_fallback": value[:1] == b"0",
+    }
 
 VERIFIED_BRIDGE_COMMANDS = frozenset(
     {
@@ -102,6 +156,25 @@ VERIFIED_CLIENT_HELLO_FRAME = bytes.fromhex("aa0108000001e67123019101363e5c8d")
 
 HR_MEASUREMENT_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
 BATTERY_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+
+# ATT bearer starts at 23 bytes before any MTU exchange. The negotiated MTU is
+# read from the live client (client.mtu_size) and is never hardcoded, so
+# diagnostics always reflect what the link actually agreed.
+ATT_DEFAULT_MTU = 23
+
+
+def mtu_report(client):
+    """Report the initial and negotiated ATT MTU separately."""
+    try:
+        negotiated = getattr(client, "mtu_size", None)
+    except AssertionError:
+        # WinRT can clear its GATT session before the diagnostic property read.
+        # MTU is then unknown; never substitute a negotiated value.
+        negotiated = None
+    return {
+        "initial_mtu": ATT_DEFAULT_MTU,
+        "negotiated_mtu": negotiated,
+    }
 
 DIS_CHAR_MAP = {
     "00002a29-0000-1000-8000-00805f9b34fb": "manufacturer",
@@ -193,7 +266,10 @@ def build_verified_command_frame(
     Refuses any opcode outside VERIFIED_BRIDGE_COMMANDS or inside
     DESTRUCTIVE_COMMANDS so no guessed or destructive command can be sent.
     """
-    if opcode in DESTRUCTIVE_COMMANDS or opcode not in VERIFIED_BRIDGE_COMMANDS:
+    if opcode == CMD_GET_FEATURE_FLAG:
+        if body not in tuple(build_r22_readback_body(key) for key in R22_READBACK_KEYS):
+            raise ValueError("refusing non-allowlisted feature read request")
+    elif opcode in DESTRUCTIVE_COMMANDS or opcode not in VERIFIED_BRIDGE_COMMANDS:
         raise ValueError(f"refusing unverified or destructive opcode 0x{opcode:02X}")
     seq_u8 = seq & 0xFF
     inner = build_command(opcode, body=body, seq=seq_u8)
@@ -276,22 +352,54 @@ def parse_standard_hr_measurement(data: bytes) -> dict[str, Any] | None:
 
 
 def decode_type40_inner(inner: bytes) -> dict[str, Any] | None:
-    """Decode Gen5 Type-40 (0x28) REALTIME_DATA inner payload."""
+    """Decode Gen5 Type-40 (0x28) REALTIME_DATA inner payload (revisions 1 and 2)."""
     if len(inner) <= 8 or inner[0] != PacketType.REALTIME_DATA:
         return None
     revision = inner[1]
+    if revision not in (1, 2):
+        return None
     strap_unix = struct.unpack_from("<I", inner, 2)[0] if len(inner) >= 6 else None
     subsec_q15 = struct.unpack_from("<H", inner, 6)[0] if len(inner) >= 8 else None
     hr_bpm = inner[8]
     rr_count = inner[9] if len(inner) > 9 else 0
-    rr_ms: list[int] = []
-    if rr_count <= 4 and len(inner) >= 10 + 2 * rr_count:
-        for i in range(rr_count):
-            ms = struct.unpack_from("<H", inner, 10 + 2 * i)[0]
-            if MIN_RR_MS <= ms <= MAX_RR_MS:
-                rr_ms.append(ms)
-    wearing = (inner[18] != 0) if len(inner) > 18 else None
+    wearing: bool | None
+    if len(inner) > 18:
+        wearing = True if inner[18] == 1 else (False if inner[18] == 0 else None)
+    else:
+        wearing = None
     location_raw = inner[19] if len(inner) > 19 else None
+    rr_ms: list[int] = []
+    rr_slots_raw: list[int] = []
+    rr_with_boundaries: list[int] = []
+    rr_padding_valid = True
+    rr_rejection_reason: str | None = None
+    if wearing is False:
+        rr_rejection_reason = "off_wrist"
+    elif len(inner) > 18 and wearing is None:
+        rr_rejection_reason = "unknown_wearing"
+    elif rr_count > 4:
+        rr_padding_valid = False
+        rr_rejection_reason = "count_too_large"
+    elif len(inner) < 10 + 2 * rr_count:
+        rr_padding_valid = False
+        rr_rejection_reason = "truncated_rr"
+    else:
+        unused_end = min(len(inner), 18)
+        if any(inner[pos] != 0 for pos in range(10 + 2 * rr_count, unused_end)):
+            rr_padding_valid = False
+            rr_rejection_reason = "nonzero_unused_padding"
+        elif rr_count > 0:
+            for i in range(rr_count):
+                ms = struct.unpack_from("<H", inner, 10 + 2 * i)[0]
+                rr_slots_raw.append(ms)
+                if MIN_RR_MS <= ms <= MAX_RR_MS:
+                    rr_ms.append(ms)
+                    rr_with_boundaries.append(ms)
+                else:
+                    rr_with_boundaries.append(0)
+            if not rr_ms:
+                rr_with_boundaries = []
+                rr_rejection_reason = "no_valid_rr"
     return {
         "revision": revision,
         "strap_unix": strap_unix,
@@ -300,6 +408,10 @@ def decode_type40_inner(inner: bytes) -> dict[str, Any] | None:
         "has_valid_hr": 25 <= hr_bpm <= 230,
         "rr_count_declared": rr_count,
         "rr_ms": rr_ms,
+        "rr_slots_raw": rr_slots_raw,
+        "rr_with_boundaries": rr_with_boundaries,
+        "rr_padding_valid": rr_padding_valid,
+        "rr_rejection_reason": rr_rejection_reason,
         "wearing": wearing,
         "location_raw": location_raw,
     }
@@ -405,6 +517,33 @@ def diagnose_type43_rejection(inner: bytes) -> str | None:
     return reason
 
 
+def observe_v21_wire_metadata(inner: bytes) -> dict[str, Any] | None:
+    """Preserve V21 metadata in private capture diagnostics, not score inputs.
+
+    Matches the Swift RawMetadata offsets. The range/flags/bias values are
+    raw observations; they never select a new scale, rate or calibration.
+    Only exact revision 21 on the existing live/historical routes is labeled.
+    """
+    if (len(inner) != 1232 or inner[0] not in (0x2B, 0x2F)
+            or inner[1] != V21 or diagnose_v21_rejection(inner) is not None):
+        return None
+    word = lambda offset: struct.unpack_from("<H", inner, offset)[0]
+    return {
+        "accel_prefix_hex": inner[13:20].hex(),
+        "gyro_prefix_hex": inner[620:632].hex(),
+        "imu_peripheral_raw": inner[13],
+        "accel_odr_raw": word(14),
+        "accel_count_raw": word(16),
+        "accel_range_raw": inner[18],
+        "accel_flags_raw": inner[19],
+        "gyro_odr_raw": word(620),
+        "gyro_count_raw": word(622),
+        "gyro_range_raw": inner[624],
+        "gyro_flags_raw": inner[625],
+        "gyro_bias_raw": list(struct.unpack_from("<hhh", inner, 626)),
+    }
+
+
 def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
     """Verify decoded IMUBuffer values directly against raw <hhh int16 bytes."""
     import math
@@ -424,7 +563,9 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
         if decoded_triple != expected:
             mismatches += 1
 
-    gyro_rail_samples = 0
+    gyro_any_rail_samples = 0
+    gyro_negative_rail_samples = 0
+    gyro_positive_rail_samples = 0
     for idx, decoded_triple in enumerate(imu.gyro_dps):
         raw_axes = [
             struct.unpack_from(
@@ -432,8 +573,12 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
             )[0]
             for axis in range(3)
         ]
-        if any(val == -32768 for val in raw_axes):
-            gyro_rail_samples += 1
+        if any(val in (-32768, 32767) for val in raw_axes):
+            gyro_any_rail_samples += 1
+        if -32768 in raw_axes:
+            gyro_negative_rail_samples += 1
+        if 32767 in raw_axes:
+            gyro_positive_rail_samples += 1
         expected = tuple(round(val * V21_GYRO_DPS_PER_LSB, 2) for val in raw_axes)
         if decoded_triple != expected:
             mismatches += 1
@@ -457,13 +602,19 @@ def verify_v21_raw_bytes(inner: bytes, imu: Any) -> dict[str, Any]:
     )
     return {
         "raw_verify_mismatches": mismatches,
-        "gyro_rail_samples": gyro_rail_samples,
+        # Keep the legacy startup-negative vector counter stable.
+        "gyro_rail_samples": gyro_negative_rail_samples,
+        "gyro_any_rail_samples": gyro_any_rail_samples,
+        "gyro_negative_rail_samples": gyro_negative_rail_samples,
+        "gyro_positive_rail_samples": gyro_positive_rail_samples,
+        "accel_rail_sample_count": imu.accel_rail_sample_count,
         "accel_mag_min_g": min(mags) if mags else None,
         "accel_mag_max_g": max(mags) if mags else None,
         "raw_a0": raw_a0,
         "accel0_g": list(imu.accel_g[0]) if imu.accel_count > 0 else None,
         "raw_g0": raw_g0,
         "gyro0_dps": list(imu.gyro_dps[0]) if imu.gyro_count > 0 else None,
+        "v21_wire_metadata": observe_v21_wire_metadata(inner),
     }
 
 
@@ -552,9 +703,10 @@ class PendingAckTracker:
                 remaining.append((op, seq, fut))
         self._waiters = remaining
 
-        # Some firmware builds echo origin_seq=0 for certain commands; only use as
-        # fallback when exactly one waiter is registered for that opcode.
-        if not matched:
+        # Preserve the documented origin_seq=0 compatibility fallback only
+        # for one same-op waiter. An unmatched nonzero origin is a different
+        # command occurrence, never confirmation of the current request.
+        if not matched and ack.origin_seq == 0:
             same_op = [w for w in self._waiters if not w[2].done() and w[0] == ack.opcode]
             if len(same_op) == 1:
                 _, _, fut = same_op[0]
@@ -608,6 +760,9 @@ class BridgeState:
     reassembled_frames_by_char: Counter[str] = field(default_factory=Counter)
     reassembly_dropped_bytes_by_char: Counter[str] = field(default_factory=Counter)
     reassembly_bad_frames_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_quarantined_format2_frames_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_quarantined_format2_bytes_by_char: Counter[str] = field(default_factory=Counter)
+    reassembly_format2_partial_timeouts_by_char: Counter[str] = field(default_factory=Counter)
     parsed_packet_types: Counter[str] = field(default_factory=Counter)
     parsed_historical_versions: Counter[int] = field(default_factory=Counter)
     parsed_payload_lengths: Counter[int] = field(default_factory=Counter)
@@ -629,6 +784,14 @@ class BridgeState:
     hr_2a37_valid_bpm_packets: int = 0
     hr_2a37_rr_beats: int = 0
 
+    # ECG shares Type 43 with IMU, but has a distinct revision and wire shape.
+    ecg_live_frames_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_samples_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_status_only_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_variability_unavailable_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_rejected_by_revision: Counter[int] = field(default_factory=Counter)
+    ecg_live_r16_lead_pairs: int = 0
+
     imu_type43_raw_frames: int = 0
     imu_type43_frames: int = 0
     imu_type43_rejected_frames: int = 0
@@ -636,7 +799,9 @@ class BridgeState:
     imu_type43_legacy_partial_frames: int = 0
     imu_type43_samples: int = 0
     imu_type43_gyro_samples: int = 0
-    imu_type43_gyro_rail_samples: int = 0
+    imu_type43_gyro_rail_samples: int = 0  # legacy negative-rail count
+    imu_type43_gyro_any_rail_samples: int = 0
+    imu_type43_gyro_positive_rail_samples: int = 0
     imu_type43_raw_verify_mismatches: int = 0
     imu_type43_accel_mag_min_g: float | None = None
     imu_type43_accel_mag_max_g: float | None = None
@@ -663,7 +828,10 @@ class BridgeState:
 
     on_hr_reading: Callable[[dict[str, Any]], None] | None = None
     on_imu_reading: Callable[[dict[str, Any]], None] | None = None
+    # Live event observations only. Archived copies have an independent
+    # diagnostic callback and remain in the raw/decoded capture.
     on_event_reading: Callable[[dict[str, Any]], None] | None = None
+    on_archived_event_reading: Callable[[dict[str, Any]], None] | None = None
 
     def elapsed(self) -> float:
         return round(time.monotonic() - self.t0, 4)
@@ -741,7 +909,13 @@ class BridgeState:
         reasm = self.reassemblers.setdefault(uuid_lower, FrameReassembler(GEN5_PROFILE))
         before_drop = reasm.dropped_bytes
         before_bad = reasm.bad_frames
-        frames = reasm.feed(data)
+        before_quarantine = reasm.quarantined_format2_frames
+        before_quarantine_bytes = reasm.quarantined_format2_bytes
+        before_timeout = reasm.format2_partial_timeouts
+        frames = reasm.feed(data, now=t)
+        self.reassembly_quarantined_format2_frames_by_char[char_key] += reasm.quarantined_format2_frames - before_quarantine
+        self.reassembly_quarantined_format2_bytes_by_char[char_key] += reasm.quarantined_format2_bytes - before_quarantine_bytes
+        self.reassembly_format2_partial_timeouts_by_char[char_key] += reasm.format2_partial_timeouts - before_timeout
         self.reassembly_dropped_bytes_by_char[char_key] += reasm.dropped_bytes - before_drop
         self.reassembly_bad_frames_by_char[char_key] += reasm.bad_frames - before_bad
         self.reassembled_frames_by_char[char_key] += len(frames)
@@ -813,6 +987,8 @@ class BridgeState:
                             "current_read_unix": dr.current_read_unix,
                             "newest_unix": dr.newest_unix,
                             "is_empty": dr.is_empty,
+                            "has_valid_ring_geometry": dr.has_valid_ring_geometry,
+                            "has_zero_backlog": dr.has_zero_backlog,
                         }
                         extra_ack["data_range"] = self.data_range_info
                 elif ack.opcode == CMD_GET_CLOCK and ack.is_success and len(ack.payload) >= 4:
@@ -866,15 +1042,63 @@ class BridgeState:
         if pkt_type == PacketType.EVENT:
             evt = decode_hardware_event_inner(inner)
             if evt is not None:
-                if "wrist_on" in evt:
-                    self.wrist_on = evt["wrist_on"]
-                if "charging" in evt:
-                    self.charging = evt["charging"]
-                self._write({"type": "decoded", "kind": "event", "t": t, **evt})
-                if self.on_event_reading is not None:
+                # Only the actual subscribed event characteristic can carry
+                # live state transitions. Stored copies on DATA belong to the
+                # archive; unknown routes stay diagnostic rather than live.
+                live = uuid_lower == GEN5.events.lower()
+                archived = uuid_lower == GEN5.data.lower()
+                if live:
+                    if "wrist_on" in evt:
+                        self.wrist_on = evt["wrist_on"]
+                    if "charging" in evt:
+                        self.charging = evt["charging"]
+                source = "live_event" if live else ("historical_data" if archived else "unknown_route")
+                self._write({"type": "decoded", "kind": "event", "t": t,
+                             "event_source": source, **evt})
+                if live and self.on_event_reading is not None:
                     self.on_event_reading({"t": t, **evt})
+                elif archived and self.on_archived_event_reading is not None:
+                    self.on_archived_event_reading({"t": t, "event_source": source, **evt})
             else:
                 self._record_rejection(char_key, type_hex, len(inner), "event_invalid", t)
+            return
+
+        # Live MG ECG shares 0x2B with IMU. Route the exact observed R16/R17
+        # layouts before the IMU attempt; never reinterpret an ECG sample as motion.
+        if pkt_type == PacketType.REALTIME_RAW_DATA and seq in (16, 17):
+            if seq == 16:
+                ecg = (decode_r16(inner, allow_stored=False)
+                       if len(inner) == 1572 and inner[1571] == 0 else None)
+                lead_pairs = len(ecg.lead_i) if ecg is not None else 0
+            else:
+                ecg = (decode_r17(inner, allow_stored=False)
+                       if len(inner) == 228 and inner[226:228] == b"\x00\x00" else None)
+                lead_pairs = 0
+            if ecg is None:
+                self.ecg_live_rejected_by_revision[seq] += 1
+                self._record_rejection(char_key, type_hex, len(inner),
+                                       f"r{seq}_live_invalid_structure", t)
+                return
+            sample_count = len(ecg.samples)
+            unavailable = ecg.status.variability_raw is None
+            self.ecg_live_frames_by_revision[seq] += 1
+            self.ecg_live_samples_by_revision[seq] += sample_count
+            self.ecg_live_r16_lead_pairs += lead_pairs
+            if sample_count == 0:
+                self.ecg_live_status_only_by_revision[seq] += 1
+            if unavailable:
+                self.ecg_live_variability_unavailable_by_revision[seq] += 1
+            # The raw frame was already retained above. Log only bounded counts;
+            # no HRV interpretation, scale, physiological consumer or new BLE write.
+            self._write({
+                "type": "decoded",
+                "kind": f"type43_r{seq}",
+                "t": t,
+                "sample_count": sample_count,
+                "lead_pairs": lead_pairs,
+                "status_only": sample_count == 0,
+                "variability_unavailable": unavailable,
+            })
             return
 
         # 4. Raw IMU streams: 0x2B (realtime V21), 0x33/0x34 (dedicated raw), 0x2F v21
@@ -892,6 +1116,8 @@ class BridgeState:
                 raw_check = verify_v21_raw_bytes(inner, imu)
                 self.imu_type43_raw_verify_mismatches += raw_check["raw_verify_mismatches"]
                 self.imu_type43_gyro_rail_samples += raw_check["gyro_rail_samples"]
+                self.imu_type43_gyro_any_rail_samples += raw_check["gyro_any_rail_samples"]
+                self.imu_type43_gyro_positive_rail_samples += raw_check["gyro_positive_rail_samples"]
                 mag_min = raw_check["accel_mag_min_g"]
                 mag_max = raw_check["accel_mag_max_g"]
                 if mag_min is not None:
@@ -954,6 +1180,7 @@ class BridgeState:
                             "strap_unix": imu.header.timestamp,
                             "accel_count": imu.accel_count,
                             "gyro_count": imu.gyro_count,
+                            "v21_wire_metadata": observe_v21_wire_metadata(inner),
                         }
                     )
                 else:
@@ -967,6 +1194,37 @@ class BridgeState:
                 self._record_rejection(char_key, type_hex, len(inner), "hist_v22_invalid", t)
             elif ver == V26 and decode_v26(inner) is None:
                 self._record_rejection(char_key, type_hex, len(inner), "hist_v26_invalid", t)
+            return
+
+        # Puffin battery-pack telemetry is a known packet family, not an
+        # unknown sensor revision. Preserve opaque sub-events without assigning
+        # a physiological meaning or changing the strap's battery state.
+        if pkt_type == PacketType.PUFFIN_EVENTS:
+            if len(inner) < 12:
+                self._record_rejection(char_key, type_hex, len(inner), "puffin_event_invalid", t)
+                return
+            body_len = struct.unpack_from("<H", inner, 10)[0]
+            body_end = 12 + body_len
+            if len(inner) != ((body_end + 3) & ~3) or any(inner[body_end:]):
+                self._record_rejection(char_key, type_hex, len(inner), "puffin_event_invalid", t)
+                return
+            event = decode_puffin_event(inner)
+            if event is None:
+                self._record_rejection(char_key, type_hex, len(inner), "puffin_event_invalid", t)
+                return
+            known_battery_layout = (
+                (event.sub_event_id == 2 and body_len == 4)
+                or (event.sub_event_id == 20 and body_len == 32)
+            )
+            self._write({
+                "type": "decoded",
+                "kind": "puffin_event",
+                "t": t,
+                "sub_event_id": event.sub_event_id,
+                "body_length": body_len,
+                "layout": "battery" if known_battery_layout else "opaque",
+                "battery_pct": event.battery_pct if known_battery_layout else None,
+            })
             return
 
         if pkt_type == PacketType.METADATA:
@@ -1056,6 +1314,9 @@ class BridgeState:
             "reassembled_frames_by_char": dict(self.reassembled_frames_by_char),
             "reassembly_dropped_bytes_by_char": dict(self.reassembly_dropped_bytes_by_char),
             "reassembly_bad_frames_by_char": dict(self.reassembly_bad_frames_by_char),
+            "reassembly_quarantined_format2_frames_by_char": dict(self.reassembly_quarantined_format2_frames_by_char),
+            "reassembly_quarantined_format2_bytes_by_char": dict(self.reassembly_quarantined_format2_bytes_by_char),
+            "reassembly_format2_partial_timeouts_by_char": dict(self.reassembly_format2_partial_timeouts_by_char),
             "parsed_packet_types": dict(self.parsed_packet_types),
             "parsed_historical_versions": dict(self.parsed_historical_versions),
             "memfault_chunks": self.memfault_chunks,
@@ -1070,6 +1331,12 @@ class BridgeState:
             "bpm_min": self.bpm_min,
             "bpm_max": self.bpm_max,
             "bpm_mean": round(self.bpm_sum / self.bpm_count, 1) if self.bpm_count else None,
+            "ecg_live_frames_by_revision": dict(self.ecg_live_frames_by_revision),
+            "ecg_live_samples_by_revision": dict(self.ecg_live_samples_by_revision),
+            "ecg_live_status_only_by_revision": dict(self.ecg_live_status_only_by_revision),
+            "ecg_live_variability_unavailable_by_revision": dict(self.ecg_live_variability_unavailable_by_revision),
+            "ecg_live_rejected_by_revision": dict(self.ecg_live_rejected_by_revision),
+            "ecg_live_r16_lead_pairs": self.ecg_live_r16_lead_pairs,
             "imu_type43_raw_frames": self.imu_type43_raw_frames,
             "imu_type43_frames": self.imu_type43_frames,
             "imu_type43_rejected_frames": self.imu_type43_rejected_frames,
@@ -1078,6 +1345,8 @@ class BridgeState:
             "imu_type43_samples": self.imu_type43_samples,
             "imu_type43_gyro_samples": self.imu_type43_gyro_samples,
             "imu_type43_gyro_rail_samples": self.imu_type43_gyro_rail_samples,
+            "imu_type43_gyro_any_rail_samples": self.imu_type43_gyro_any_rail_samples,
+            "imu_type43_gyro_positive_rail_samples": self.imu_type43_gyro_positive_rail_samples,
             "imu_type43_raw_verify_mismatches": self.imu_type43_raw_verify_mismatches,
             "imu_type43_accel_mag_min_g": self.imu_type43_accel_mag_min_g,
             "imu_type43_accel_mag_max_g": self.imu_type43_accel_mag_max_g,
@@ -1197,6 +1466,23 @@ class WhoopWindowsBridgeSession:
 
         return handler
 
+    def _require_initialization_link(self, stage: str) -> None:
+        if not self.client.is_connected:
+            self.state.marker("initialization_link_lost", stage=stage)
+            raise RuntimeError(f"BLE link disconnected at {stage}; reconnect before sending commands")
+
+    async def _read_dis_value(self, uuid: str, key: str) -> bytes:
+        stage = f"device_info:{key}"
+        self._require_initialization_link(stage + ":before")
+        self.state.marker("dis_read_start", field=key)
+        try:
+            raw = await self.client.read_gatt_char(uuid)
+        except Exception as exc:
+            self.state.marker("dis_read_error", field=key, error_type=type(exc).__name__, connected=bool(self.client.is_connected))
+            raise
+        self.state.marker("dis_read_end", field=key, connected=bool(self.client.is_connected))
+        return raw
+
     async def read_device_info(self) -> dict[str, Any]:
         info: dict[str, Any] = {}
         services = getattr(self.client, "services", None)
@@ -1211,22 +1497,24 @@ class WhoopWindowsBridgeSession:
                     props = {str(p).lower() for p in getattr(char, "properties", ())}
                     if key and "read" in props:
                         try:
-                            raw = await self.client.read_gatt_char(char.uuid)
+                            raw = await self._read_dis_value(char.uuid, key)
                             val = sanitize_dis_string(bytes(raw))
                             info[key] = redact_serial(val) if key == "serial" else val
                         except Exception as exc:
                             info[f"{key}_error"] = type(exc).__name__
+                        self._require_initialization_link(f"device_info:{key}:after")
             elif suuid == BATTERY_SERVICE:
                 for char in service.characteristics:
                     cuuid = str(char.uuid).lower()
                     props = {str(p).lower() for p in getattr(char, "properties", ())}
                     if cuuid == BATTERY_LEVEL_UUID and "read" in props:
                         try:
-                            raw = await self.client.read_gatt_char(char.uuid)
+                            raw = await self._read_dis_value(char.uuid, "battery")
                             if raw:
                                 info["battery_pct"] = int(raw[0])
                         except Exception as exc:
                             info["battery_error"] = type(exc).__name__
+                        self._require_initialization_link("device_info:battery:after")
         self.dis_info = info
         return info
 
@@ -1305,23 +1593,33 @@ class WhoopWindowsBridgeSession:
             self.state.ack_tracker.cancel(waiter)
             return None
 
-    async def initialize(self) -> CommandAck | None:
-        """Safe initialization: DIS read, subscribe, CLIENT_HELLO (0x91) + verified ACK."""
-        dis = await self.read_device_info()
+    async def initialize(self, *, hello_first: bool = False) -> CommandAck | None:
+        """Default DIS-first; opt-in diagnostic may defer DIS until successful HELLO."""
+        self._require_initialization_link("before_initialize")
+        dis = {} if hello_first else await self.read_device_info()
+        mtu = mtu_report(self.client)
+        self._require_initialization_link("device_info_mtu")
         self.state.marker(
             "session_start",
+            device_info_deferred=hello_first,
             firmware=dis.get("firmware_revision", "unknown"),
             hardware=dis.get("hardware_revision", "unknown"),
             model=dis.get("model", "unknown"),
-            mtu=getattr(self.client, "mtu_size", None),
+            mtu=mtu["negotiated_mtu"],
+            initial_mtu=mtu["initial_mtu"],
+            negotiated_mtu=mtu["negotiated_mtu"],
         )
-        print("=== Device Info ===")
-        for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
-            if key in dis:
-                print(f"  {key}: {dis[key]}")
+        if hello_first:
+            print("=== Diagnostic: device information deferred until positive CLIENT_HELLO ===")
+        else:
+            print("=== Device Info ===")
+            for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
+                if key in dis:
+                    print(f"  {key}: {dis[key]}")
 
         print("\n=== Step 1: Subscribe fd4b0003/0004/0005/0007 + 2A37 ===")
         subscribed, auth_blocked = await self.subscribe_channels()
+        self._require_initialization_link("initial_subscriptions")
         print(f"  subscribed ({len(subscribed)}): {[short_char_name(u) for u in subscribed]}")
 
         if auth_blocked or GEN5.cmd_from not in self.subscribed_uuids:
@@ -1335,6 +1633,7 @@ class WhoopWindowsBridgeSession:
             )
             await asyncio.sleep(0.8)
             subscribed, auth_blocked = await self.subscribe_channels()
+            self._require_initialization_link("post_bond_subscriptions")
             print(f"  post-bond subscribed ({len(subscribed)}): {[short_char_name(u) for u in subscribed]}")
             if auth_blocked or GEN5.cmd_from not in self.subscribed_uuids:
                 raise AuthRequired("fd4b0003 notify subscription failed; pair strap in Windows Settings and retry")
@@ -1358,8 +1657,40 @@ class WhoopWindowsBridgeSession:
                 f"wrist_on={hi['wrist_on']} charging={hi['charging']} "
                 f"hr_broadcast={hi['hr_broadcast']} batt={hi['battery_pct']}%"
             )
+        if hello_first and ack.is_success:
+            self._require_initialization_link("after_hello")
+            dis = await self.read_device_info()
+            self._require_initialization_link("after_deferred_device_info")
+            self.state.marker("device_info_after_hello", firmware=dis.get("firmware_revision", "unknown"), hardware=dis.get("hardware_revision", "unknown"), model=dis.get("model", "unknown"))
+            print("=== Device Info (after HELLO) ===")
+            for key in ("manufacturer", "model", "firmware_revision", "hardware_revision", "serial", "battery_pct"):
+                if key in dis:
+                    print(f"  {key}: {dis[key]}")
         await self._renew_standard_hr_after_hello()
         return ack
+
+    async def probe_r22_readback(self) -> dict:
+        """Explicitly requested reference-derived readback, no SET or mode changes."""
+        readings = {}
+        for key in R22_READBACK_KEYS:
+            seq = self._next_seq()
+            ack = await self.send_command_and_await_ack(
+                CMD_GET_FEATURE_FLAG, body=build_r22_readback_body(key),
+                seq=seq, await_ack=True,
+            )
+            readings[key] = decode_r22_readback(ack, key, seq)
+            # A timeout or nonmatching response may indicate an unsupported
+            # contract. Stop instead of probing the remaining keys blindly.
+            if readings[key]["status"] not in ("readback", "firmware_refused"):
+                break
+        report = {
+            "reference_firmware": "50.42.1.0",
+            "effective_emission_verified": False,
+            "readings": readings,
+            "reference_policy": interpret_reference_r22_policy(readings),
+        }
+        self.state.marker("r22_readback", **report)
+        return report
 
     async def probe_read_only_modes(self) -> None:
         """Issue verified read-only control-plane queries (GET_CLOCK 0x0B, GET_DATA_RANGE 0x22)."""
@@ -1490,7 +1821,9 @@ class WhoopWindowsBridgeSession:
                     f"rej43={self.state.imu_type43_rejected_frames} "
                     f"accel_only={self.state.imu_type43_accel_only_frames} "
                     f"(accel={self.state.imu_type43_samples}, gyro={self.state.imu_type43_gyro_samples}, "
-                    f"rail={self.state.imu_type43_gyro_rail_samples}, mismatches={self.state.imu_type43_raw_verify_mismatches}) "
+                    f"negative_rail={self.state.imu_type43_gyro_rail_samples}, "
+                    f"any_rail={self.state.imu_type43_gyro_any_rail_samples}, "
+                    f"mismatches={self.state.imu_type43_raw_verify_mismatches}) "
                     f"type51={self.state.imu_type51_frames} type52={self.state.imu_type52_frames} "
                     f"v21_hist={self.state.imu_v21_hist_frames}"
                 )
@@ -1552,6 +1885,8 @@ async def run_windows_bridge(
     out_path: str | Path = "whoop5_bridge_capture.jsonl",
     hello_only: bool = False,
     probe_modes: bool = False,
+    r22_readback_only: bool = False,
+    hello_first: bool = False,
     history_peek_seconds: float = 0.0,
     verbose: bool = False,
     connect_timeout: float = 45.0,
@@ -1561,6 +1896,9 @@ async def run_windows_bridge(
     from bleak import BleakClient
     from bleak.exc import BleakError
 
+    if hello_first and not r22_readback_only:
+        raise ValueError("HELLO-first is restricted to R22 readback-only diagnostics")
+
     resolved_out = resolve_non_clobber_out_path(out_path)
     if resolved_out != Path(out_path):
         print(f"Existing capture preserved; writing live output to {resolved_out}")
@@ -1568,6 +1906,7 @@ async def run_windows_bridge(
     state = BridgeState(writer=writer)
     exit_code = 0
     last_exc: Exception | None = None
+    r22_report: dict | None = None
 
     try:
         for attempt in range(1, max(1, connect_attempts) + 1):
@@ -1588,17 +1927,23 @@ async def run_windows_bridge(
                 ) from last_exc
 
             try:
-                print(f"Connected. MTU={getattr(client, 'mtu_size', '?')}")
+                _mtu = mtu_report(client)
+                print(
+                    f"Connected. MTU initial={_mtu['initial_mtu']} "
+                    f"negotiated={_mtu['negotiated_mtu']}"
+                )
                 session = WhoopWindowsBridgeSession(
                     client, state, ack_timeout=ack_timeout, verbose=verbose
                 )
                 try:
-                    hello_ack = await session.initialize()
+                    hello_ack = await session.initialize(hello_first=hello_first)
                     if hello_ack is None or not hello_ack.is_success:
                         print(
                             "\nAborting capture: CLIENT_HELLO was not positively acknowledged on fd4b0003."
                         )
                         exit_code = 1
+                    elif r22_readback_only:
+                        r22_report = await session.probe_r22_readback()
                     elif not hello_only:
                         if probe_modes:
                             await session.probe_read_only_modes()
@@ -1622,6 +1967,8 @@ async def run_windows_bridge(
     summary = state.summary_dict()
     summary["out_path"] = str(resolved_out)
     summary["exit_code"] = exit_code
+    if r22_report is not None:
+        summary["r22_readback"] = r22_report
     print("\n=== Bridge Summary ===")
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

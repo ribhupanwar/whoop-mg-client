@@ -1,0 +1,63 @@
+{
+  "schema": "strap-re-v3-ipa-parity-v1",
+  "provenance": {
+    "artifact": "WHOOP 5.83.0 Payload/Whoop.app/Whoop (ARM64 Mach-O)",
+    "sha256": "c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e",
+    "swift_module": "V2DetectionCore (com.motra.detection.v2) / V2DetectionCoreML",
+    "verified_addresses": {
+      "ex_9ch_pack": "0x106ac03bc..0x106ac0564",
+      "ex_9ch_prepacked_caller": "0x106ac05d0..0x106ac0638",
+      "ex_9ch_witness_thunk": "0x106ac0ef0 (DATA_CONST 0x10b892ce0)",
+      "ex_centroid_agg": "0x106ac0bc0..0x106ac0cfc",
+      "rep_11ch_norm_pack": "0x106ac2080..0x106ac214c"
+    },
+    "notes": [
+      "NO proprietary CoreML model weights, embeddings, or centroids are extracted or included.",
+      "Clean-room synthetic float32 fixtures verifying exact feature packing and normalization math only.",
+      "Exact semantic binding of v0/v1/v2 (userAcceleration / rotationRate / gravity) remains caller-level unresolved."
+    ]
+  },
+  "ex_9ch_pack_contract": {
+    "input_count_per_stream": 100,
+    "output_float32_count": 900,
+    "row_stride_bytes": 36,
+    "slot_order": [
+      "v0.x", "v0.y", "v0.z",
+      "v2.x", "v2.y", "v2.z",
+      "sqrt(v0.x^2 + v0.y^2 + v0.z^2)",
+      "sqrt(v2.x^2 + v2.y^2 + v2.z^2)",
+      "v0.x*v1.x + v0.y*v1.y + v0.z*v1.z"
+    ],
+    "sample_rows": [
+      {
+        "v0": [0.3, -0.4, 0.0],
+        "v1": [1.0, 2.0, -3.0],
+        "v2": [0.0, 0.6, 0.8],
+        "expected_row_9": [0.3, -0.4, 0.0, 0.0, 0.6, 0.8, 0.5, 1.0, -0.5]
+      },
+      {
+        "v0": [0.0, 0.0, 0.0],
+        "v1": [0.5, -0.5, 1.0],
+        "v2": [0.0, 0.0, 0.0],
+        "expected_row_9": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      },
+      {
+        "v0": [1.0, 2.0, 2.0],
+        "v1": [-1.0, 0.5, 1.0],
+        "v2": [3.0, 0.0, 4.0],
+        "expected_row_9": [1.0, 2.0, 2.0, 3.0, 0.0, 4.0, 3.0, 5.0, 2.0]
+      }
+    ]
+  },
+  "rep_11ch_norm_contract": {
+    "min_channels": 11,
+    "row_stride_bytes": 44,
+    "formula": "(x[c] - mean[c]) / std[c] in Float32 (no epsilon clamp in loop 0x106ac20c0..0x106ac20d4)",
+    "sample_row": {
+      "x": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0],
+      "mean": [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 5.0],
+      "std": [2.0, 2.0, 4.0, 2.0, 2.0, 4.0, 2.0, 2.0, 4.0, 3.0, 2.0],
+      "expected": [0.0, 0.5, 0.5, 1.0, 1.5, 1.0, 2.0, 2.5, 1.5, 2.0, 3.0]
+    }
+  }
+}

@@ -1,0 +1,51 @@
+Test Suite 'All tests' started at 2026-12-07 21:03:34.538
+Test Suite 'strap-recovery-binding-3dc_jxeg.xctest' started at 2026-12-07 21:03:34.540
+Test Suite 'RecoveryNightBindingRegressionTests' started at 2026-12-07 21:03:34.540
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' started at 2026-12-07 21:03:34.540
+Test Case 'RecoveryNightBindingRegressionTests.testExistingSuccessfulNightKeepsItsScore' passed (0.006 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' started at 2026-12-07 21:03:34.546
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedNightStillScoresAfterTravel' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' started at 2026-12-07 21:03:34.548
+Test Case 'RecoveryNightBindingRegressionTests.testLegacyCurrentCalendarRowRemainsAccepted' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' started at 2026-12-07 21:03:34.548
+Test Case 'RecoveryNightBindingRegressionTests.testRecordedRowPreferredWhenLegacyAliasAlsoExists' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' started at 2026-12-07 21:03:34.550
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotUnlockSixDayBaseline' passed (0.003 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' started at 2026-12-07 21:03:34.552
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentNightAliasCannotChangeReadyBaseline' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' started at 2026-12-07 21:03:34.556
+Test Case 'RecoveryNightBindingRegressionTests.testMissingOrInvalidZonePreservesLegacyCalendar' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' started at 2026-12-07 21:03:34.558
+Test Case 'RecoveryNightBindingRegressionTests.testDifferentNightBoundsCannotSupplyCurrentValues' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' started at 2026-12-07 21:03:34.559
+Test Case 'RecoveryNightBindingRegressionTests.testImmediateExactNightUsesSameRecordedCalendar' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' started at 2026-12-07 21:03:34.560
+Test Case 'RecoveryNightBindingRegressionTests.testOldPairedDaysSurviveRoundTripAndRecentMissingRows' passed (0.004 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' started at 2026-12-07 21:03:34.564
+Test Case 'RecoveryNightBindingRegressionTests.testCurrentFutureAndDuplicateDatesDoNotUnlockBaseline' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' started at 2026-12-07 21:03:34.566
+Test Case 'RecoveryNightBindingRegressionTests.testMissingCurrentHRVCannotBeReplacedByHistoricalSuccess' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testExclusiveMidnightWakeUsesTheLastObservedDay' started at 2026-12-07 21:03:34.569
+Test Case 'RecoveryNightBindingRegressionTests.testExclusiveMidnightWakeUsesTheLastObservedDay' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias' started at 2026-12-07 21:03:34.569
+Test Case 'RecoveryNightBindingRegressionTests.testSavedExactRowKeepsPrecedenceOverConflictingImmediateAlias' passed (0.102 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline' started at 2026-12-07 21:03:34.671
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotUnlockSixDayBaseline' passed (0.003 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline' started at 2026-12-07 21:03:34.674
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationCurrentNightAliasCannotChangeReadyBaseline' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory' started at 2026-12-07 21:03:34.675
+Test Case 'RecoveryNightBindingRegressionTests.testDirectEvaluationUnknownCurrentBoundsPreserveLegacyHistory' passed (0.003 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionFirstEligibleDayCountsBeforeBaselineExists' started at 2026-12-07 21:03:34.679
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionFirstEligibleDayCountsBeforeBaselineExists' passed (0.005 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionReadyHistoryReportsMissingCurrentValues' started at 2026-12-07 21:03:34.683
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionReadyHistoryReportsMissingCurrentValues' passed (0.001 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionRetainsOlderPairsBehindRecentMissingRows' started at 2026-12-07 21:03:34.684
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionRetainsOlderPairsBehindRecentMissingRows' passed (0.002 seconds)
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionReadinessExcludesCurrentFutureDuplicateAndUnpairedRows' started at 2026-12-07 21:03:34.686
+Test Case 'RecoveryNightBindingRegressionTests.testNilSessionReadinessExcludesCurrentFutureDuplicateAndUnpairedRows' passed (0.001 seconds)
+Test Suite 'RecoveryNightBindingRegressionTests' passed at 2026-12-07 21:03:34.687
+	 Executed 21 tests, with 0 failures (0 unexpected) in 0.145 (0.145) seconds
+Test Suite 'strap-recovery-binding-3dc_jxeg.xctest' passed at 2026-12-07 21:03:34.687
+	 Executed 21 tests, with 0 failures (0 unexpected) in 0.145 (0.145) seconds
+Test Suite 'All tests' passed at 2026-12-07 21:03:34.687
+	 Executed 21 tests, with 0 failures (0 unexpected) in 0.145 (0.145) seconds

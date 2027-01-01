@@ -237,20 +237,14 @@ final class WorkoutRecorderTests: XCTestCase {
         XCTAssertEqual(recorder.currentSession?.metrics.activityStrain, strain)
     }
 
-    func testHRZoneCalculation() {
-        let zone = HeartRateZone.zone(for: 140, maxHR: 190, restingHR: 60)
-        XCTAssertNotNil(zone)
-        XCTAssertEqual(zone, .aerobic)
-    }
-
-    func testHRZoneRecovery() {
-        let zone = HeartRateZone.zone(for: 100, maxHR: 190, restingHR: 60)
-        XCTAssertEqual(zone, .recovery)
-    }
-
-    func testHRZoneVO2Max() {
-        let zone = HeartRateZone.zone(for: 180, maxHR: 190, restingHR: 60)
-        XCTAssertEqual(zone, .vo2max)
+    func testWorkoutZoneDefinitionsIncludeZoneZero() throws {
+        let zones = try XCTUnwrap(Karvonen.zones(restingHR: 60, maxHR: 190))
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 100, zones: zones), 0)
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 112, zones: zones), 1)
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 140, zones: zones), 2)
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 180, zones: zones), 5)
+        XCTAssertEqual(Karvonen.zoneIndex(heartRate: 190, zones: zones), 5)
+        XCTAssertNil(Karvonen.zoneIndex(heartRate: 191, zones: zones))
     }
 
     // MARK: - Historical GPS Runs (Compatibility)

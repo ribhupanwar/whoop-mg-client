@@ -1,0 +1,31 @@
+ios/Strap/Band/HistoricalCaptureRecovery.swift:91:54: error: cannot find type 'HistoryDatabase' in scope
+ 89 |     /// Cancellation leaves prior commits intact and the file eligible for retry.
+ 90 |     @discardableResult
+ 91 |     static func replayInto(directory: URL, database: HistoryDatabase,
+    |                                                      `- error: cannot find type 'HistoryDatabase' in scope
+ 92 |                            now: Date = Date(), batchSize: Int = 1024,
+ 93 |                            shouldContinue: () -> Bool = { true }) throws -> Bool {
+
+ios/Strap/Band/HistoricalCaptureRecovery.swift:127:33: error: cannot find 'autoreleasepool' in scope
+125 |             }
+126 |             while shouldContinue() {
+127 |                 let block = try autoreleasepool { () throws -> Data in
+    |                                 `- error: cannot find 'autoreleasepool' in scope
+128 |                     try handle.read(upToCount: 64 * 1024) ?? Data()
+129 |                 }
+
+ios/Strap/Band/HistoricalCaptureRecovery.swift:131:21: error: cannot find 'autoreleasepool' in scope
+129 |                 }
+130 |                 if block.isEmpty { break }
+131 |                 try autoreleasepool {
+    |                     `- error: cannot find 'autoreleasepool' in scope
+132 |                     pending.append(block)
+133 |                     var start = pending.startIndex
+
+ios/Strap/Band/HistoricalCaptureRecovery.swift:146:17: error: cannot find 'autoreleasepool' in scope
+144 |             // remain idempotent and raw data is never removed.
+145 |             guard shouldContinue() else { return false }
+146 |             try autoreleasepool {
+    |                 `- error: cannot find 'autoreleasepool' in scope
+147 |                 try accept(samples(in: pending, reassemblers: &reassemblers))
+148 |                 if !batch.isEmpty { _ = try database.commit(batch) }

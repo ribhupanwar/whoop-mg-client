@@ -1,0 +1,137 @@
+{
+  "schema": "strap_re_lab_v2_parity_fixtures_v1",
+  "purpose": "Research-only synthetic cross-project protocol parity and reference firmware contract fixtures. Zero private captures, device identifiers, tokens, or proprietary model weights.",
+  "upstream_refs": {
+    "wearable5.0": "dd60744ef9af",
+    "openstrap_protocol": "49bc6535aa88",
+    "whoop_rs": "5cd06bc28c57",
+    "noop": "2a1de7609843"
+  },
+  "firmware_ref": {
+    "version": "50.41.1.0",
+    "file": "maverick-50.41.1.0.bin",
+    "size_bytes": 1734960,
+    "sha256": "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80"
+  },
+  "fixtures": {
+    "get_body_location_and_status_0x54_whoop5": {
+      "source_mismatch": "whoop-rs responses.rs:295-308 documents WHOOP 5 reply [1, 0, 255, on_body] (boolean 0|1) and requires body[0]==1; STRAP whoop/packets.py:437-439 labels body[3] as location_raw with no body[0]==1 or 0|1 guard.",
+      "cases": [
+        {
+          "name": "on_body_true",
+          "inner_hex": "24015401010100ff01",
+          "whoop_rs_on_body": true,
+          "strap_current_location_raw": 1
+        },
+        {
+          "name": "on_body_false",
+          "inner_hex": "24025402010100ff00",
+          "whoop_rs_on_body": false,
+          "strap_current_location_raw": 0
+        },
+        {
+          "name": "non_boolean_body3",
+          "inner_hex": "24035403010100ff02",
+          "whoop_rs_on_body": null,
+          "strap_current_location_raw": 2
+        },
+        {
+          "name": "unexpected_revision_byte0",
+          "inner_hex": "24045404010200ff01",
+          "whoop_rs_decoded": false,
+          "strap_current_location_raw": 1
+        }
+      ]
+    },
+    "get_data_range_0x22_failure_and_revision": {
+      "source_mismatch": "whoop-rs responses.rs:115-141 rejects body[0]!=1, notes [1]+64*0x00 is timeout/failure, and treats at(7) as derived 15*(adj_D+cap-adj_C); STRAP whoop/data_range.py:51-105 and DataRangeResponse.swift:46-86 accept any body[0] and map at(7) to free_records.",
+      "all_zero_failure_body_len": 65,
+      "all_zero_failure_body_rev": 1,
+      "unexpected_rev_body_rev": 2
+    },
+    "type40_rr_unit_conflict": {
+      "source_mismatch": "whoop-rs live.rs:135-167 interprets WHOOP 5 Type-40 (0x28) RR words at inner[10+2i] (frame 18+2i) as 1/1024 s ticks and skips raw==0; STRAP whoop/packets.py:116-118 and LiveHeartRateState.swift:73-74 treat them as direct milliseconds (200..3000 ms gate implicitly skips raw==0). Unresolved without paired live Type-40 vs 0x2A37/V18 capture.",
+      "inner_hex": "2802d007000000003e0220030000000000000100",
+      "hr_bpm": 62,
+      "raw_rr0": 800,
+      "raw_rr1_placeholder": 0,
+      "strap_rr_ms_direct": [800],
+      "whoop_rs_rr_ms_from_ticks": [781]
+    },
+    "get_battery_pack_info_0x97_offset24": {
+      "source_mismatch": "whoop-rs responses.rs:219-245 decodes charge_raw u16le at body[24..26]; STRAP whoop/packets.py:440-445 skips body[24..26] and decodes pack_type_raw=body[26], status_raw=body[27].",
+      "charge_raw_u16le": 800,
+      "pack_type_raw": 1,
+      "status_raw": 2
+    },
+    "spo2_r18_flag_hold_and_98_fallback": {
+      "firmware_addrs": {
+        "flag_motion_and_hold": "0x60752..0x60812",
+        "hold_counter_ram": "0x100ace2c",
+        "motion_threshold_f32": 0.03,
+        "fallback_98": "0x6085a",
+        "flag_override": "0x60796..0x607bc"
+      },
+      "cases": [
+        {
+          "name": "motion_only_sets_0x08",
+          "other_flags": false,
+          "motion_s17": 0.05,
+          "hold_counter_in": 0,
+          "zero_term": false,
+          "expected_raw_override": 8,
+          "expected_hold_counter_out": 0
+        },
+        {
+          "name": "flag_0x04_clears_0x08_and_resets_hold",
+          "other_flags": true,
+          "motion_s17": 0.05,
+          "hold_counter_in": 1,
+          "zero_term": false,
+          "expected_raw_override": 4,
+          "expected_hold_counter_out": 4
+        },
+        {
+          "name": "hold_counter_decrements_when_clear",
+          "other_flags": false,
+          "motion_s17": 0.01,
+          "hold_counter_in": 3,
+          "zero_term": false,
+          "expected_raw_override": 4,
+          "expected_hold_counter_out": 2
+        },
+        {
+          "name": "zero_term_fallback_98_escapes_when_flags_zero",
+          "other_flags": false,
+          "motion_s17": 0.01,
+          "hold_counter_in": 0,
+          "zero_term": true,
+          "expected_raw_override": 98,
+          "expected_hold_counter_out": 0
+        },
+        {
+          "name": "zero_term_fallback_98_masked_by_flag_0x10",
+          "other_flags": false,
+          "motion_s17": 0.01,
+          "hold_counter_in": 0,
+          "zero_term": true,
+          "extra_flag_mask": 16,
+          "expected_raw_override": 16,
+          "expected_hold_counter_out": 0
+        }
+      ]
+    },
+    "r26_morphology_25pt_detrend_and_mse_gate": {
+      "firmware_addrs": {
+        "assessment": "0x691e4..0x693cc",
+        "motion_threshold_f32": 0.03,
+        "hysteresis_latch_gt": 19,
+        "hysteresis_reset_gt": 39,
+        "mse_helper": "0x69130..0x691e0",
+        "mse_fn": "0x7cd44",
+        "mse_threshold_f32": 0.0005,
+        "nonpositive_sum_zero_return_1": "0x691ba..0x691d6"
+      }
+    }
+  }
+}

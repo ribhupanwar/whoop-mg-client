@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap-reliability/tools/analyze_sleep_export.py", line 203, in <module>
+    main()
+  File "/workspace/scratch/cbff655a086e/strap-reliability/tools/analyze_sleep_export.py", line 185, in main
+    rows, start, end, version, digest = load(args.csv, allow_context=args.allow_context)
+                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/scratch/cbff655a086e/strap-reliability/tools/analyze_sleep_export.py", line 103, in load
+    raise ValueError('CSV rows fall outside the declared half-open window')
+ValueError: CSV rows fall outside the declared half-open window

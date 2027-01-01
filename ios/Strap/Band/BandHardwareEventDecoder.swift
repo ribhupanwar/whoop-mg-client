@@ -16,6 +16,12 @@ struct BandHardwareEventPacket: Equatable {
     let timestamp: UInt32?
     let subsecQ15: UInt16?
     let payload: [UInt8]
+    // The live decoder accepts transport tails; ordering evidence requires an exact frame.
+    let sequenceRaw: UInt8?
+    let hasExactFramedEnvelope: Bool
+    let declaredBodyLength: Int?
+    let envelopeComplete: Bool
+    let isValidLiveMutation: Bool
 
     var isKnown: Bool { event != nil }
 
@@ -29,7 +35,12 @@ struct BandHardwareEventPacket: Equatable {
         event: BandHardwareEvent?,
         timestamp: UInt32?,
         subsecQ15: UInt16? = nil,
-        payload: [UInt8]
+        payload: [UInt8],
+        sequenceRaw: UInt8? = nil,
+        hasExactFramedEnvelope: Bool = false,
+        declaredBodyLength: Int? = nil,
+        envelopeComplete: Bool = true,
+        isValidLiveMutation: Bool? = nil
     ) {
         self.rawOpcode = rawOpcode
         self.rawEventID = rawEventID ?? UInt16(rawOpcode)
@@ -37,6 +48,11 @@ struct BandHardwareEventPacket: Equatable {
         self.timestamp = timestamp
         self.subsecQ15 = subsecQ15
         self.payload = payload
+        self.sequenceRaw = sequenceRaw
+        self.hasExactFramedEnvelope = hasExactFramedEnvelope
+        self.declaredBodyLength = declaredBodyLength
+        self.envelopeComplete = envelopeComplete
+        self.isValidLiveMutation = isValidLiveMutation ?? (envelopeComplete && event != nil)
     }
 
     /// Decode inner payload after CRC-validated Format-1 frame extraction.
@@ -67,14 +83,30 @@ struct BandHardwareEventPacket: Equatable {
                 ? (UInt16(inner[8]) | (UInt16(inner[9]) << 8))
                 : nil
             let payload: [UInt8]
+            let declaredLen: Int?
+            let complete: Bool
             if inner.count >= 12 {
                 let declaredBodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
+                declaredLen = declaredBodyLen
+                complete = inner.count >= 12 + declaredBodyLen
                 let bodyEnd = min(inner.count, 12 + declaredBodyLen)
                 payload = Array(inner[12..<bodyEnd])
             } else if inner.count > 8 {
+                declaredLen = nil
+                complete = false
                 payload = Array(inner.dropFirst(8))
             } else {
+                declaredLen = nil
+                complete = false
                 payload = []
+            }
+            var validEnums = complete && resolvedEvent != nil
+            if complete && (eventID == 110 || eventID == 117) {
+                if eventID == 110 {
+                    validEnums = payload.count == 8 && payload[0] == 1 && payload[2] <= 1
+                } else {
+                    validEnums = payload.count == 4 && payload[0] == 1 && payload[1] <= 3
+                }
             }
             return BandHardwareEventPacket(
                 rawOpcode: opcode,
@@ -82,7 +114,12 @@ struct BandHardwareEventPacket: Equatable {
                 event: resolvedEvent,
                 timestamp: ts,
                 subsecQ15: subsec,
-                payload: payload
+                payload: payload,
+                sequenceRaw: inner[1],
+                hasExactFramedEnvelope: declaredLen.map { inner.count == 12 + $0 } ?? false,
+                declaredBodyLength: declaredLen,
+                envelopeComplete: complete,
+                isValidLiveMutation: validEnums
             )
         } else if inner[0] == 0x36 {
             // Puffin battery-pack event frames use PacketType 0x36 (handled separately).
@@ -91,16 +128,253 @@ struct BandHardwareEventPacket: Equatable {
             // Direct/legacy single-byte event notification fallback
             let opcode = inner[0]
             let payload = inner.count > 1 ? Array(inner.dropFirst(1)) : []
+            let candidate = BandHardwareEvent(rawValue: opcode)
+            // These IDs overlap other packet namespaces. Recognize them only
+            // in the explicit framed 0x30 event envelope, not legacy bytes.
+            let event = candidate?.sensorIntegrityDiagnostic == nil ? candidate : nil
+            let legacyComplete = inner.count == 1
             return BandHardwareEventPacket(
                 rawOpcode: opcode,
                 rawEventID: UInt16(opcode),
-                event: BandHardwareEvent(rawValue: opcode),
+                event: event,
                 timestamp: nil,
                 subsecQ15: nil,
-                payload: payload
+                payload: payload,
+                declaredBodyLength: nil,
+                envelopeComplete: legacyComplete,
+                isValidLiveMutation: legacyComplete && event != nil
             )
         }
     }
+
+    /// Diagnostic-only structured decode for verified framed `0x30` firmware events.
+    /// Does not mutate wear state, sleep staging, or history synchronization state.
+    /// Event 124 (`RAW_SESSION_STATE`) payload remains intentionally opaque.
+    func decodeDetail() -> BandHardwareEventDetail? {
+        guard timestamp != nil else { return nil }
+        func u16(_ i: Int) -> UInt16 { UInt16(payload[i]) | (UInt16(payload[i + 1]) << 8) }
+        func i16(_ i: Int) -> Int16 { Int16(bitPattern: u16(i)) }
+        func u32(_ i: Int) -> UInt32 {
+            UInt32(payload[i]) | (UInt32(payload[i + 1]) << 8)
+                | (UInt32(payload[i + 2]) << 16) | (UInt32(payload[i + 3]) << 24)
+        }
+        func f32(_ i: Int) -> Float { Float(bitPattern: u32(i)) }
+
+        switch rawEventID {
+        case 61 where payload.count == 40 && payload[0] == 2:
+            return .bootDeviceInfo(
+                firmwareVersion: "\(payload[26]).\(payload[27]).\(payload[28]).\(payload[29])",
+                sigprocVersion: "\(payload[33]).\(payload[34]).\(payload[35])"
+            )
+        case 62 where payload.count == 28 && payload[0] == 2:
+            return .bootCounter(bootCount: u32(20))
+        case 63 where payload.count == 12 && payload[0] == 3:
+            return .extendedFuelGauge(
+                currentMA: (Double(i16(1)) * 0.01 * 100).rounded() / 100,
+                averageCurrentMA: (Double(i16(3)) * 0.01 * 100).rounded() / 100,
+                tempAC: (Double(u16(5)) * 0.1 * 10).rounded() / 10,
+                tempBC: (Double(u16(7)) * 0.1 * 10).rounded() / 10,
+                remainingMAH: (Double(u16(9)) * 0.1 * 10).rounded() / 10
+            )
+        case 110 where payload.count == 8 && payload[0] == 1:
+            return .chargerStatusReport(charging: payload[2] != 0, chargerStatus: payload[3])
+        case 112 where payload.count == 20 && payload[0] == 1:
+            return .rebootReason(preRebootReason: u16(12))
+        case 117 where envelopeComplete && payload.count == 4 && payload[0] == 1 && payload[1] <= 3:
+            return .chargerStatusChanged(chargerStatus: payload[1], charging: payload[1] != 0)
+        case 120 where payload.count == 32 && payload[0] == 1:
+            let sec = u16(4)
+            let rawSkin = payload[28]
+            return .wearDetect(BandWearDetectDiagnostic(
+                fromCode: payload[1],
+                toCode: payload[2],
+                reason: payload[3],
+                secondsInState: sec,
+                secondsCapped: sec == UInt16.max,
+                optIRNear: Double(payload[6]) * 0.125,
+                optIRRatio: Double(payload[7]) * 0.25,
+                optAmbient: Double(payload[8]) * 0.0625,
+                sleepFlag: payload[9],
+                recordCount: payload[10],
+                rangeStability: f32(11),
+                orientChanges60: payload[16],
+                accelX: Double(payload[19]) * 0.015625,
+                accelY: Double(payload[20]) * 0.015625,
+                hrWindowCount: payload[22],
+                hrPeak: Double(payload[23]) * 0.5,
+                hrPeakDeviation: Double(payload[24]) * 0.5,
+                harmonicShare: Double(payload[25]) * 0.0078125,
+                skinTempC: rawSkin == 0 ? nil : ((10.0 + Double(rawSkin) * 0.125) * 1000).rounded() / 1000,
+                hrCount: payload[30]
+            ))
+        default:
+            return nil
+        }
+    }
+}
+
+/// Narrow gate for timestamped 09/0A contradictions, not a wear detector.
+struct ExplicitOffEventFence {
+    struct Scope: Equatable {
+        let peer: UUID
+        let generation: UInt64
+        let clockRevision: Int
+    }
+    private(set) var epoch: UInt64 = 0
+    // Independent of clock-qualified chronological ordering. Keep a bounded
+    // receipt window per era; replacing this fence on link reset clears it.
+    private var wristReceiptEpoch: UInt64 = 0
+    private var wristReceipts: [BandHardwareEventPacket] = []
+
+    mutating func admitWristReceipt(_ packet: BandHardwareEventPacket) -> Bool {
+        guard packet.event == .wristOn || packet.event == .wristOff,
+              packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              let timestamp = packet.timestamp, timestamp > 0,
+              packet.subsecQ15 != nil, packet.sequenceRaw != nil else { return true }
+        if wristReceiptEpoch != epoch {
+            wristReceiptEpoch = epoch
+            wristReceipts.removeAll(keepingCapacity: true)
+        }
+        guard !wristReceipts.contains(packet) else { return false }
+        wristReceipts.append(packet)
+        if wristReceipts.count > 32 { wristReceipts.removeFirst() }
+        return true
+    }
+
+    private var offRevision: UInt64 = 0
+    var currentOffRevision: UInt64? { off == nil ? nil : offRevision }
+    private var anchor: (scope: Scope, unix: UInt32, subsecQ15: UInt16, uptime: TimeInterval, requestedAfterOff: UInt64?, retryAnchorID: UUID)?
+    private var off: (scope: Scope?, tick: UInt64?, uptime: TimeInterval)?
+
+    // Called only by the correlated HELLO / GET_CLOCK completion for this peer.
+    mutating func noteClock(scope: Scope?, unix: UInt32, subsecQ15: UInt16? = nil, uptime: TimeInterval, plausible: Bool, requestedAfterOff: UInt64? = nil) {
+        guard let scope, plausible && unix != 0, (subsecQ15.map { $0 < 32768 } ?? true) else { invalidateClock(uptime: uptime); return }
+        if let old = anchor, old.scope != scope || unix < old.unix { epoch &+= 1 }
+        if let prior = off, let tick = prior.tick, scope == prior.scope, UInt64(unix) < tick / 32768 {
+            epoch &+= 1
+            // A correlated clock read has positively demonstrated an era change.
+            off = (nil, nil, prior.uptime)
+        }
+        // Unknown fractional time remains the conservative whole-second bound.
+        anchor = (scope, unix, subsecQ15 ?? 0, uptime, requestedAfterOff, UUID())
+    }
+
+    /// Read-only scheduling observation of the existing correlated band clock.
+    /// A new anchor gets a new identity even when the legacy fence epoch does
+    /// not change, so an early retry can never mix clock observations.
+    func retryWakeClockObservation(scope: Scope?, uptime: TimeInterval) -> (anchorID: UUID, tick: UInt64)? {
+        guard let scope, let anchor, anchor.scope == scope, anchor.unix != 0,
+              uptime.isFinite, anchor.uptime.isFinite, anchor.uptime >= 0,
+              uptime >= anchor.uptime else { return nil }
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
+        let ticks = (deviceNow * 32768).rounded(.down)
+        let maximum = Double(UInt64(UInt32.max) * 32768 + 32767)
+        guard ticks.isFinite, ticks > 0, ticks <= maximum else { return nil }
+        return (anchor.retryAnchorID, UInt64(ticks))
+    }
+
+    func tick(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) -> UInt64? {
+        guard let scope, let anchor, anchor.scope == scope, uptime.isFinite, uptime >= anchor.uptime,
+              packet.hasExactFramedEnvelope, let ts = packet.timestamp, ts != 0,
+              let sub = packet.subsecQ15, sub < 32768 else { return nil }
+        // A correlated device-clock anchor can have a small offset from the phone.
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
+        guard Double(ts) + Double(sub) / 32768 <= deviceNow else { return nil }
+        return UInt64(ts) * 32768 + UInt64(sub)
+    }
+
+    mutating func observeClockMarker(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) {
+        guard packet.event == .rtcLost || packet.event == .setRTC || packet.event == .boot,
+              let t = tick(packet, scope: scope, uptime: uptime), let anchor,
+              t >= UInt64(anchor.unix) * 32768 + UInt64(anchor.subsecQ15) else { return }
+        invalidateClock(uptime: uptime)
+    }
+
+    mutating func recordOff(scope: Scope?, tick: UInt64?, uptime: TimeInterval) {
+        offRevision &+= 1
+        off = (scope, tick, uptime)
+    }
+
+    func allowsOn(scope: Scope?, tick: UInt64?) -> Bool {
+        guard let off else { return true }  // No explicit event OFF to contradict.
+        guard let scope, let tick, let anchor, anchor.scope == scope else { return false }
+        if scope == off.scope, let prior = off.tick { return tick > prior }
+        // No usable OFF tick or a changed clock era. Only evidence generated
+        // strictly after a fresh, post-OFF clock exchange can resolve the order.
+        return anchor.requestedAfterOff == offRevision && anchor.uptime >= off.uptime
+            && tick / 32768 > UInt64(anchor.unix)
+    }
+
+    mutating func invalidateClock(uptime: TimeInterval) {
+        epoch &+= 1
+        anchor = nil
+        if off != nil { recordOff(scope: nil, tick: nil, uptime: uptime) }  // Invalidation cannot clear OFF.
+    }
+
+    mutating func clearOff() { off = nil }
+}
+
+/// Diagnostic-only structured details for verified Gen5/MG `0x30` hardware events.
+/// Provenance: cross-checked against public OpenHoop MG 50.43.2.0 console-matched evidence.
+/// Ambient vs cell temperature labels (Event 63) are owner-supplied only and kept neutral.
+struct BandWearDetectDiagnostic: Equatable {
+    enum StateLabel: String, Equatable {
+        case boot
+        case onWristUnconfirmed
+        case onWrist
+        case offWrist
+        case unknown
+
+        init(code: UInt8) {
+            switch code {
+            case 0: self = .boot
+            case 1: self = .onWristUnconfirmed
+            case 2: self = .onWrist
+            case 3: self = .offWrist
+            default: self = .unknown
+            }
+        }
+    }
+
+    let fromCode: UInt8
+    let toCode: UInt8
+    let reason: UInt8
+    let secondsInState: UInt16
+    let secondsCapped: Bool
+    let optIRNear: Double
+    let optIRRatio: Double
+    let optAmbient: Double
+    let sleepFlag: UInt8
+    let recordCount: UInt8
+    let rangeStability: Float
+    let orientChanges60: UInt8
+    let accelX: Double
+    let accelY: Double
+    let hrWindowCount: UInt8
+    let hrPeak: Double
+    let hrPeakDeviation: Double
+    let harmonicShare: Double
+    let skinTempC: Double?
+    let hrCount: UInt8
+
+    var fromState: StateLabel { StateLabel(code: fromCode) }
+    var toState: StateLabel { StateLabel(code: toCode) }
+}
+
+enum BandHardwareEventDetail: Equatable {
+    case bootDeviceInfo(firmwareVersion: String, sigprocVersion: String)
+    case bootCounter(bootCount: UInt32)
+    case extendedFuelGauge(
+        currentMA: Double,
+        averageCurrentMA: Double,
+        tempAC: Double,
+        tempBC: Double,
+        remainingMAH: Double
+    )
+    case chargerStatusReport(charging: Bool, chargerStatus: UInt8)
+    case rebootReason(preRebootReason: UInt16)
+    case chargerStatusChanged(chargerStatus: UInt8, charging: Bool)
+    case wearDetect(BandWearDetectDiagnostic)
 }
 
 /// Decoded Puffin battery-pack telemetry event (`inner[0] == 0x36 / 54`).
@@ -111,6 +385,7 @@ struct PuffinPackEvent: Equatable {
     let batteryPercent: Double?
     let serial: String?
     let btAddress: String?
+    let envelopeComplete: Bool
 
     static func decode(_ inner: [UInt8]) -> PuffinPackEvent? {
         guard inner.count >= 12, inner[0] == 0x36 else { return nil }
@@ -118,8 +393,19 @@ struct PuffinPackEvent: Equatable {
         let unix = UInt32(inner[4]) | (UInt32(inner[5]) << 8) | (UInt32(inner[6]) << 16) | (UInt32(inner[7]) << 24)
         let subsec = UInt16(inner[8]) | (UInt16(inner[9]) << 8)
         let bodyLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
-        let bodyEnd = min(inner.count, 12 + bodyLen)
-        let body = Array(inner[12..<bodyEnd])
+        let complete = inner.count >= 12 + bodyLen
+        guard complete else {
+            return PuffinPackEvent(
+                subEventID: subEventID,
+                strapUnix: unix,
+                subsecQ15: subsec,
+                batteryPercent: nil,
+                serial: nil,
+                btAddress: nil,
+                envelopeComplete: false
+            )
+        }
+        let body = Array(inner[12..<(12 + bodyLen)])
 
         var pct: Double? = nil
         var serial: String? = nil
@@ -144,7 +430,8 @@ struct PuffinPackEvent: Equatable {
             subsecQ15: subsec,
             batteryPercent: pct,
             serial: serial,
-            btAddress: btAddr
+            btAddress: btAddr,
+            envelopeComplete: true
         )
     }
 }
@@ -166,6 +453,7 @@ struct WhoopStatusPacket: Equatable {
     let contactState: WristContactState
     let conditionPagesBehind: Int?
     let conditionWristStateRaw: UInt8?
+    let envelopeComplete: Bool
 
     init(
         rawBatteryTenths: Int?,
@@ -175,7 +463,8 @@ struct WhoopStatusPacket: Equatable {
         wristStateRaw: UInt16?,
         contactState: WristContactState,
         conditionPagesBehind: Int? = nil,
-        conditionWristStateRaw: UInt8? = nil
+        conditionWristStateRaw: UInt8? = nil,
+        envelopeComplete: Bool = true
     ) {
         self.rawBatteryTenths = rawBatteryTenths
         self.batteryPercent = batteryPercent
@@ -185,11 +474,15 @@ struct WhoopStatusPacket: Equatable {
         self.contactState = contactState
         self.conditionPagesBehind = conditionPagesBehind
         self.conditionWristStateRaw = conditionWristStateRaw
+        self.envelopeComplete = envelopeComplete
     }
 
     static func decode(_ inner: [UInt8]) -> WhoopStatusPacket? {
         guard inner.count >= 12, inner[0] == 0x30 else { return nil }
         let eventID = UInt16(inner[2]) | (UInt16(inner[3]) << 8)
+
+        let declaredLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
+        let complete = inner.count >= 12 + declaredLen
 
         if eventID == 0x0003 {
             guard inner.count >= 17, inner[12] == 0x02 else { return nil }
@@ -211,14 +504,24 @@ struct WhoopStatusPacket: Equatable {
                     mv = Int(rawMV)
                 }
             }
-            let charging: Bool? = inner.count >= 22 ? (inner[21] != 0) : nil
+            let charging: Bool?
+            if inner.count >= 22 {
+                switch inner[21] {
+                case 0: charging = false
+                case 1: charging = true
+                default: charging = nil
+                }
+            } else {
+                charging = nil
+            }
             return WhoopStatusPacket(
                 rawBatteryTenths: tenths,
                 batteryPercent: batteryPct,
                 batteryMV: mv,
                 isCharging: charging,
                 wristStateRaw: nil,
-                contactState: .unknown
+                contactState: .unknown,
+                envelopeComplete: complete
             )
         } else if eventID == 0x001D, inner.count >= 20 {
             let pagesBehind = Int(
@@ -230,7 +533,16 @@ struct WhoopStatusPacket: Equatable {
             let socRaw = Int(inner[18]) | (Int(inner[19]) << 8)
             let tenths = socRaw <= 1000 ? socRaw : nil
             let batteryPct = tenths.map { Double($0) / 10.0 }
-            let charging: Bool? = inner.count >= 22 ? (inner[21] != 0) : nil
+            let charging: Bool?
+            if inner.count >= 22 {
+                switch inner[21] {
+                case 0: charging = false
+                case 1: charging = true
+                default: charging = nil
+                }
+            } else {
+                charging = nil
+            }
             let wristCondRaw: UInt8? = inner.count >= 23 ? inner[22] : nil
             return WhoopStatusPacket(
                 rawBatteryTenths: tenths,
@@ -240,7 +552,8 @@ struct WhoopStatusPacket: Equatable {
                 wristStateRaw: nil,
                 contactState: .unknown,
                 conditionPagesBehind: pagesBehind,
-                conditionWristStateRaw: wristCondRaw
+                conditionWristStateRaw: wristCondRaw,
+                envelopeComplete: complete
             )
         }
         return nil
@@ -248,8 +561,89 @@ struct WhoopStatusPacket: Equatable {
 }
 
 
+/// Source-order telemetry only. The shared byte sequence cannot prove packet
+/// loss or event order, and history-clock availability is not RTC calibration.
+/// No decision from this type is applied to wearing, scoring, or history.
+struct ContactEventShadow: Equatable {
+    enum Verdict: String, Equatable {
+        case first, newer, incomparable
+        case sourceTimeRegression = "source_time_regression"
+        case contradictorySourceRegression = "contradictory_source_regression"
+        case sameTickConflict = "same_tick_conflict"
+        case repeatCompatible = "repeat_compatible"
+        case sameTickCompatible = "same_tick_compatible"
+    }
+
+    struct Observation: Equatable {
+        let eventID: UInt16
+        let sequenceRaw: UInt8?
+        let unix: UInt32?
+        let subsecQ15: UInt16?
+        let receivedAt: Date
+        let generation: UInt64?
+        let clockRevision: Int?
+
+        var tick: UInt64? {
+            guard let unix, unix > 0, let subsecQ15, subsecQ15 < 32768 else { return nil }
+            return UInt64(unix) * 32768 + UInt64(subsecQ15)
+        }
+    }
+
+    // Keep the peer only as a private comparison scope. Never export its ID.
+    private struct Scope: Equatable {
+        let peer: UUID
+        let generation: UInt64
+        let revision: Int
+    }
+
+    private var scope: Scope?
+    private var frontier: Observation?
+    private(set) var last: Observation?
+
+    @discardableResult
+    mutating func observe(_ packet: BandHardwareEventPacket, at receivedAt: Date,
+                          peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                          clockAvailable: Bool) -> Verdict? {
+        let row = Observation(eventID: packet.rawEventID, sequenceRaw: packet.sequenceRaw,
+                              unix: packet.timestamp, subsecQ15: packet.subsecQ15,
+                              receivedAt: receivedAt, generation: generation, clockRevision: clockRevision)
+        last = row
+        let nextScope: Scope?
+        if let peer, let generation, let clockRevision {
+            nextScope = Scope(peer: peer, generation: generation, revision: clockRevision)
+        } else {
+            nextScope = nil
+        }
+        let qualifiedClockEvent = packet.hasExactFramedEnvelope && [13, 15, 16].contains(Int(row.eventID))
+        if nextScope != scope || !clockAvailable || qualifiedClockEvent {
+            scope = nextScope
+            frontier = nil
+        }
+        guard row.eventID == 9 || row.eventID == 10 else { return nil }
+        // The reference emits an empty contact body. Retain other forms as
+        // observations, without guessing their chronology or semantics.
+        guard nextScope != nil, clockAvailable, packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              row.sequenceRaw != nil, let tick = row.tick else { return .incomparable }
+        guard let previous = frontier, let previousTick = previous.tick else {
+            frontier = row
+            return .first
+        }
+        if tick < previousTick {
+            return row.eventID == previous.eventID ? .sourceTimeRegression : .contradictorySourceRegression
+        }
+        if tick == previousTick {
+            if row.eventID != previous.eventID { return .sameTickConflict }
+            return row.sequenceRaw == previous.sequenceRaw ? .repeatCompatible : .sameTickCompatible
+        }
+        frontier = row
+        return .newer
+    }
+}
+
+
 /// Bounded, connection-local transport diagnostics. Counts are observations,
-/// not unique sensor records. No raw ECG, crash payload, or identifying data.
+/// not unique sensor records. No raw ECG or crash payload. Peer identity in
+/// contact shadow is a private comparison scope, not an exported observation.
 struct RemainingNativeRoutes: Equatable {
     private(set) var memfaultChunks = 0
     private(set) var memfaultBytes = 0
@@ -262,6 +656,7 @@ struct RemainingNativeRoutes: Equatable {
     private(set) var hardwareEvents = 0
     private(set) var lastEventOpcode: UInt8?
     private(set) var lastEventReceivedAt: Date?
+    private(set) var contactShadow = ContactEventShadow()
     private(set) var unknownHardwareEvents = 0
     private(set) var advertised08 = false
     private(set) var advertised09 = false
@@ -284,6 +679,13 @@ struct RemainingNativeRoutes: Equatable {
         ecgPackets += 1
         lastECGSampleCount = packet.samples.count
         lastECGReceivedAt = date
+    }
+
+    mutating func observeFramedEvent(_ packet: BandHardwareEventPacket, at date: Date,
+                                      peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                                      clockAvailable: Bool) -> ContactEventShadow.Verdict? {
+        contactShadow.observe(packet, at: date, peer: peer, generation: generation,
+                              clockRevision: clockRevision, clockAvailable: clockAvailable)
     }
 
     mutating func recordEvent(_ packet: BandHardwareEventPacket, at date: Date) {

@@ -27,23 +27,107 @@ struct Gen5V20Record: Equatable {
         let driveB: UInt16
         let detectorA: Detector
         let detectorB: Detector
-        let reserved: UInt8
+        /// Leading channel flags, not the next channel's first byte.
+        let flags: UInt8
+
+        /// Zero emitter drive; preserve raw ambient/dark samples.
+        var isDarkBlock: Bool { driveA == 0 && driveB == 0 }
     }
 
     static let version = 20
     static let innerLength = 2128
     static let numBlocks = 5
     static let blockLength = 422
-    static let bodyStart = 18
+    // Leading channel flags; sample count follows at +1.
+    static let bodyStart = 17
 
     let header: BandRecordHeader
     let rawBody: [UInt8]
     let sampleRateHz: UInt16?
     let blocks: [Block]
+    let afePeripheral: UInt8
+    let collectionConfiguration: UInt8
+    let padding: UInt8
+
+    /// Legacy accessor for bit 0 of the fourth block's leading flags.
+    /// This is NOT the reference writer's header routing flag. Preserve
+    /// the raw block-local observation separately for compatibility.
+    var fourthBlockFallbackMarkerRaw: Bool? {
+        guard blocks.count == Self.numBlocks else { return nil }
+        return blocks[3].flags & 0x01 != 0
+    }
+
+    /// Pinned R20 writer uses inner header bit 0 to select fourth-block
+    /// sample routing. Block-local leading flags are independent metadata.
+    /// This is a numeric route observation, not physical wavelength identity.
+    func referenceWriterFallbackRouteRaw(blockIndex: Int) -> Bool? {
+        guard blockIndex == 3, blocks.count == Self.numBlocks else { return nil }
+        return header.flags & 1 != 0
+    }
+
+    /// Writer 0x4f67a/0x4f686 marks an alternate fourth-block source.
+    /// Preserve this independently of per-block flags; no wavelength claim.
+    var writerFallbackRouteRaw: Bool { (header.flags & 1) != 0 }
+
+    /// Zero configured emitter drive is a dark/ambient candidate, not
+    /// independent evidence of an illuminated PPG channel. Keep those raw
+    /// samples and their quality counters; require a driven clean slot for
+    /// the feature provider's clean 25 Hz channel claim.
+    struct Clean25HzCoverage: Equatable {
+        var drivenSlots = 0
+        var drivenBlocks = 0
+        var darkSlots = 0
+        // Counts clean driven configurations, not physical wavelengths.
+        var drivenEmitterConfigurations = 0
+    }
+
+    /// Structural signal-quality evidence only, not an assertion of
+    /// wavelength identity, independent physiological agreement, or SpO2.
+    var clean25HzCoverage: Clean25HzCoverage {
+        var coverage = Clean25HzCoverage()
+        guard sampleRateHz == 25 else { return coverage }
+        var drivenConfigurations = Set<String>()
+        for block in blocks {
+            let count = [block.detectorA, block.detectorB].filter { detector in
+                detector.samples.count == 25 && detector.samples.allSatisfy { $0 != nil }
+                    && detector.saturatedSampleCount == 0 && !detector.isFlatline
+            }.count
+            if block.isDarkBlock {
+                coverage.darkSlots += count
+            } else {
+                coverage.drivenSlots += count
+                if count > 0 {
+                    coverage.drivenBlocks += 1
+                    // Disabled emitters cannot distinguish two illuminated
+                    // configurations solely by their unused source selectors.
+                    let sourceA = block.driveA == 0 ? UInt8(0) : block.sourceA
+                    let sourceB = block.driveB == 0 ? UInt8(0) : block.sourceB
+                    drivenConfigurations.insert("\(sourceA):\(block.driveA):\(sourceB):\(block.driveB)")
+                }
+            }
+        }
+        coverage.drivenEmitterConfigurations = drivenConfigurations.count
+        return coverage
+    }
+
+    var hasCleanDriven25HzChannel: Bool {
+        clean25HzCoverage.drivenSlots > 0
+    }
 
     static func decode(_ bytes: [UInt8]) -> Gen5V20Record? {
-        guard bytes.count == innerLength, bytes[0] == 0x2F, bytes[1] == version,
-              let header = V18Decoder.header(of: bytes) else { return nil }
+        decodeBody(bytes, packetType: 0x2F)
+    }
+
+    /// Reference-derived Type-43/R20 route, for independently CRC-verified
+    /// data notifications only. Explicit entry point: never admit live data
+    /// to the existing historical decoder, archive, or nightly consumers.
+    static func decodeLive(_ bytes: [UInt8]) -> Gen5V20Record? {
+        decodeBody(bytes, packetType: 0x2B)
+    }
+
+    private static func decodeBody(_ bytes: [UInt8], packetType: UInt8) -> Gen5V20Record? {
+        guard bytes.count == innerLength, bytes[0] == packetType,
+              bytes[1] == version else { return nil }
         func u16(_ index: Int) -> UInt16 {
             UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8
         }
@@ -51,10 +135,12 @@ struct Gen5V20Record: Equatable {
             UInt32(u16(index)) | UInt32(u16(index + 2)) << 16
         }
 
+        let header = BandRecordHeader(version: Int(bytes[1]), flags: Int(bytes[2]),
+            recordIndex: u32(3), unix: u32(7), subsecQ15: Int(u16(11)))
         var blocks: [Block] = []
         for index in 0..<numBlocks {
             let start = bodyStart + index * blockLength
-            let count = Int(bytes[start])
+            let count = Int(bytes[start + 1])
             guard count <= 50 else { return nil }
             func detector(metadata: Int, data: Int) -> Detector {
                 let samples: [Int32?] = (0..<count).map { index in
@@ -64,20 +150,22 @@ struct Gen5V20Record: Equatable {
                 return Detector(selector: bytes[metadata], range: u32(metadata + 1),
                                 offset: Int16(bitPattern: u16(metadata + 5)), samples: samples)
             }
-            blocks.append(Block(sourceA: bytes[start + 1], driveA: u16(start + 2),
-                                sourceB: bytes[start + 4], driveB: u16(start + 5),
-                                detectorA: detector(metadata: start + 7, data: start + 21),
-                                detectorB: detector(metadata: start + 14, data: start + 221),
-                                reserved: bytes[start + 421]))
+            blocks.append(Block(sourceA: bytes[start + 2], driveA: u16(start + 3),
+                                sourceB: bytes[start + 5], driveB: u16(start + 6),
+                                detectorA: detector(metadata: start + 8, data: start + 22),
+                                detectorB: detector(metadata: start + 15, data: start + 222),
+                                flags: bytes[start]))
         }
         let rate = u16(15)
         return Gen5V20Record(header: header, rawBody: Array(bytes[13...]),
-                             sampleRateHz: rate == 0 ? nil : rate, blocks: blocks)
+                             sampleRateHz: rate == 0 ? nil : rate, blocks: blocks,
+                             afePeripheral: bytes[13], collectionConfiguration: bytes[14],
+                             padding: bytes[2127])
     }
 }
 
 /// Counts frame observations within a drain, including any repeated records.
-struct Gen5V20DrainQuality: Equatable {
+struct Gen5V20DrainQuality: Equatable, Codable {
     private(set) var frames = 0
     private(set) var declaredSamples = 0
     private(set) var validSamples = 0
@@ -85,6 +173,7 @@ struct Gen5V20DrainQuality: Equatable {
     private(set) var invalidSamples = 0
     private(set) var saturatedSamples = 0
     private(set) var flatlineSlots = 0
+    private(set) var darkActiveBlocks = 0
 
     /// Quality coverage uses declared detector samples, not fixed 50-sample
     /// capacity: padding is not a valid optical observation.
@@ -96,6 +185,9 @@ struct Gen5V20DrainQuality: Equatable {
     mutating func record(_ frame: Gen5V20Record) {
         frames += 1
         for block in frame.blocks {
+            if block.isDarkBlock && (!block.detectorA.samples.isEmpty || !block.detectorB.samples.isEmpty) {
+                darkActiveBlocks += 1
+            }
             for slot in [block.detectorA, block.detectorB] {
                 declaredSamples += slot.samples.count
                 validSamples += slot.samples.filter { $0 != nil }.count
@@ -117,13 +209,19 @@ struct Gen5V20DrainQuality: Equatable {
 struct V20MultiChannelPulseEvidence: Equatable {
     static let seconds = 12
     static let rate = 25
-    struct Candidate: Equatable {
+    struct Candidate: Equatable, Codable {
         let endUnix: UInt32
         let bpm: Double
         let agreeingBlocks: Int
         let agreeingSlots: Int
     }
     private struct Configuration: Equatable {
+        // AFE identity, collection settings and channel flags can change
+        // without changing the numeric emitter or detector selectors.
+        let afePeripheral: UInt8
+        let collectionConfiguration: UInt8
+        let blockFlagsRaw: UInt8
+        let writerFallbackRouteRaw: Bool?
         let sourceA: UInt8
         let driveA: UInt16
         let sourceB: UInt8
@@ -148,6 +246,14 @@ struct V20MultiChannelPulseEvidence: Equatable {
         secondsInWindow = 0
     }
 
+    /// Used only by the live route on malformed input or transport interruption.
+    /// Keep aggregate totals, but never retain the old candidate or waveform.
+    mutating func interruptLiveStream() {
+        resetWindow()
+        lastHeader = nil
+        lastAccepted = nil
+    }
+
     mutating func ingest(_ record: Gen5V20Record) {
         let header = record.header
         if let previous = lastHeader {
@@ -167,7 +273,17 @@ struct V20MultiChannelPulseEvidence: Equatable {
         for (index, block) in record.blocks.enumerated() {
             for (detectorIndex, detector) in [block.detectorA, block.detectorB].enumerated() {
                 let slotIndex = index * 2 + detectorIndex
-                let configuration = Configuration(sourceA: block.sourceA, driveA: block.driveA,
+                // An ambient/dark detector can be nonflat and periodic, but
+                // must not supply a second illuminated-block pulse vote.
+                // Once a slot loses eligibility, do not restart it mid-window.
+                guard !block.isDarkBlock else {
+                    slots[slotIndex] = nil
+                    continue
+                }
+                let configuration = Configuration(afePeripheral: record.afePeripheral,
+                    collectionConfiguration: record.collectionConfiguration, blockFlagsRaw: block.flags,
+                    writerFallbackRouteRaw: record.referenceWriterFallbackRouteRaw(blockIndex: index),
+                    sourceA: block.sourceA, driveA: block.driveA,
                     sourceB: block.sourceB, driveB: block.driveB, selector: detector.selector,
                     range: detector.range, offset: detector.offset)
                 let samples = detector.samples.compactMap { $0 }
@@ -245,5 +361,265 @@ struct V20MultiChannelPulseEvidence: Equatable {
                value >= correlations[i + 1] { return bpm }
         }
         return nil
+    }
+}
+
+/// Explicit reset-reason diagnostics for optical respiratory modulation burst formation.
+struct OpticalBurstResetCounters: Codable, Equatable {
+    var nonMonotonicTimestampDrops = 0
+    var timestampGapResets = 0
+    var recordIndexDiscontinuityResets = 0
+    var subsecondMismatchResets = 0
+    var sampleRateResets = 0
+    var channelOrConfigChangeResets = 0
+    var qualityGateResets = 0
+
+    var totalResets: Int {
+        timestampGapResets
+            + recordIndexDiscontinuityResets
+            + subsecondMismatchResets
+            + sampleRateResets
+            + channelOrConfigChangeResets
+            + qualityGateResets
+    }
+}
+
+/// Bounded multi-block 25 Hz optical respiratory modulation (RIIV baseline & RIAV amplitude)
+/// across clean consecutive V20 frames. Uses strictly validated `sampleRateHz == 25` slots with
+/// nonzero emitter drive, zero ADC-rail saturation, zero flatlines, and stable
+/// emitter configuration over 40s bursts.
+/// Remains an evidence candidate; never replaces protected `Respiration.estimate` formulas.
+struct V20OpticalRespiratoryEvidence: Equatable {
+    static let seconds = 40
+    static let rate = 25
+
+    struct Candidate: Codable, Equatable {
+        let endUnix: UInt32
+        let breathsPerMinute: Double
+        let agreeingSlots: Int
+        let agreeingBlocks: Int
+        let intensityConcentration: Double
+        let amplitudeConcentration: Double
+    }
+
+    private struct Configuration: Equatable {
+        // AFE identity, collection settings and channel flags can change
+        // without changing the numeric emitter or detector selectors.
+        let afePeripheral: UInt8
+        let collectionConfiguration: UInt8
+        let blockFlagsRaw: UInt8
+        let writerFallbackRouteRaw: Bool?
+        let sourceA: UInt8
+        let driveA: UInt16
+        let sourceB: UInt8
+        let driveB: UInt16
+        let selector: UInt8
+        let range: UInt32
+        let offset: Int16
+    }
+
+    private struct SlotSeries: Equatable {
+        let configuration: Configuration
+        var intensityPerSecond: [Double] = []
+        var amplitudePerSecond: [Double] = []
+    }
+
+    private var slots: [SlotSeries?] = Array(repeating: nil, count: 10)
+    private var lastHeader: BandRecordHeader?
+    private var secondsInWindow = 0
+    private(set) var attemptedWindows = 0
+    private(set) var acceptedWindows = 0
+    private(set) var rejectedNon25HzFrames = 0
+    private(set) var resetCounters = OpticalBurstResetCounters()
+    private(set) var lastAccepted: Candidate?
+    private(set) var acceptedBursts: [Candidate] = []
+
+    private mutating func resetWindow() {
+        slots = Array(repeating: nil, count: 10)
+        secondsInWindow = 0
+    }
+
+    mutating func ingest(_ record: Gen5V20Record) {
+        let header = record.header
+        if let previous = lastHeader {
+            guard header.unix > previous.unix else {
+                resetCounters.nonMonotonicTimestampDrops += 1
+                return
+            }
+            var hadDiscontinuity = false
+            if UInt64(header.unix) != UInt64(previous.unix) + 1 {
+                if secondsInWindow > 0 { resetCounters.timestampGapResets += 1 }
+                hadDiscontinuity = true
+            }
+            if header.recordIndex != (previous.recordIndex &+ 1) {
+                if secondsInWindow > 0 { resetCounters.recordIndexDiscontinuityResets += 1 }
+                hadDiscontinuity = true
+            }
+            if header.subsecQ15 != previous.subsecQ15 {
+                if secondsInWindow > 0 { resetCounters.subsecondMismatchResets += 1 }
+                hadDiscontinuity = true
+            }
+            if hadDiscontinuity {
+                resetWindow()
+            }
+        }
+        lastHeader = header
+        guard record.sampleRateHz == 25 else {
+            rejectedNon25HzFrames += 1
+            if secondsInWindow > 0 { resetCounters.sampleRateResets += 1 }
+            resetWindow()
+            return
+        }
+        guard record.blocks.count == 5 else {
+            if secondsInWindow > 0 { resetCounters.qualityGateResets += 1 }
+            resetWindow()
+            return
+        }
+
+        var hadConfigChange = false
+        var hadSlotQualityFailure = false
+        secondsInWindow += 1
+        for (blockIdx, block) in record.blocks.enumerated() {
+            for (detIdx, detector) in [block.detectorA, block.detectorB].enumerated() {
+                let slotIndex = blockIdx * 2 + detIdx
+                // Zero emitter drive is ambient control evidence, not a
+                // physiological RIIV/RIAV source. Preserve the raw record,
+                // but invalidate this slot for the rest of the burst.
+                guard !block.isDarkBlock else {
+                    if slots[slotIndex] != nil { hadConfigChange = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
+                let configuration = Configuration(
+                    afePeripheral: record.afePeripheral,
+                    collectionConfiguration: record.collectionConfiguration,
+                    blockFlagsRaw: block.flags,
+                    writerFallbackRouteRaw: record.referenceWriterFallbackRouteRaw(blockIndex: blockIdx),
+                    sourceA: block.sourceA,
+                    driveA: block.driveA,
+                    sourceB: block.sourceB,
+                    driveB: block.driveB,
+                    selector: detector.selector,
+                    range: detector.range,
+                    offset: detector.offset
+                )
+                let clean = detector.samples.compactMap { $0 }.map(Double.init)
+                guard clean.count == Self.rate,
+                      detector.samples.count == Self.rate,
+                      detector.saturatedSampleCount == 0,
+                      !detector.isFlatline else {
+                    if slots[slotIndex] != nil { hadSlotQualityFailure = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
+                let dcMean = clean.reduce(0, +) / Double(clean.count)
+                let minVal = clean.min() ?? dcMean
+                let maxVal = clean.max() ?? dcMean
+                let acRange = maxVal - minVal
+                guard acRange.isFinite, acRange > 0 else {
+                    if slots[slotIndex] != nil { hadSlotQualityFailure = true }
+                    slots[slotIndex] = nil
+                    continue
+                }
+                if secondsInWindow == 1 {
+                    slots[slotIndex] = SlotSeries(
+                        configuration: configuration,
+                        intensityPerSecond: [dcMean],
+                        amplitudePerSecond: [acRange]
+                    )
+                } else if var existing = slots[slotIndex] {
+                    if existing.configuration == configuration {
+                        existing.intensityPerSecond.append(dcMean)
+                        existing.amplitudePerSecond.append(acRange)
+                        slots[slotIndex] = existing
+                    } else {
+                        hadConfigChange = true
+                        slots[slotIndex] = nil
+                    }
+                } else {
+                    slots[slotIndex] = nil
+                }
+            }
+        }
+        if hadConfigChange { resetCounters.channelOrConfigChangeResets += 1 }
+        if hadSlotQualityFailure { resetCounters.qualityGateResets += 1 }
+
+        guard secondsInWindow == Self.seconds else { return }
+        defer { resetWindow() }
+        attemptedWindows += 1
+
+        var slotCandidates: [(block: Int, bpm: Double, ic: Double, ac: Double)] = []
+        for (slotIndex, slot) in slots.enumerated() {
+            guard let slot,
+                  slot.intensityPerSecond.count == Self.seconds,
+                  slot.amplitudePerSecond.count == Self.seconds,
+                  let a = Self.spectralPeak(slot.intensityPerSecond),
+                  let b = Self.spectralPeak(slot.amplitudePerSecond),
+                  a.bin == b.bin else { continue }
+            let bpm = Double(a.bin) * 60.0 / Double(Self.seconds)
+            slotCandidates.append((slotIndex / 2, bpm, a.concentration, b.concentration))
+        }
+
+        guard !slotCandidates.isEmpty else { return }
+        let distinctBlocks = Set(slotCandidates.map(\.block))
+        let rates = slotCandidates.map(\.bpm)
+        guard let low = rates.min(), let high = rates.max(), high - low <= 1.5 else { return }
+
+        let medianRPM = Stats.median(rates)
+        let icMedian = Stats.median(slotCandidates.map(\.ic))
+        let acMedian = Stats.median(slotCandidates.map(\.ac))
+        let candidate = Candidate(
+            endUnix: header.unix,
+            breathsPerMinute: medianRPM,
+            agreeingSlots: slotCandidates.count,
+            agreeingBlocks: distinctBlocks.count,
+            intensityConcentration: icMedian,
+            amplitudeConcentration: acMedian
+        )
+        acceptedWindows += 1
+        lastAccepted = candidate
+        if acceptedBursts.last.map({ candidate.endUnix > $0.endUnix }) ?? true {
+            acceptedBursts.append(candidate)
+            if acceptedBursts.count > 128 { acceptedBursts.removeFirst() }
+        }
+    }
+
+    private static func spectralPeak(_ values: [Double]) -> (bin: Int, concentration: Double)? {
+        guard values.count == seconds else { return nil }
+        let mean = values.reduce(0, +) / Double(seconds)
+        let midpoint = Double(seconds - 1) / 2.0
+        var cov = 0.0
+        var energy = 0.0
+        for j in values.indices {
+            let t = Double(j) - midpoint
+            cov += t * (values[j] - mean)
+            energy += t * t
+        }
+        guard energy > 0 else { return nil }
+        let slope = cov / energy
+        var signal: [Double] = []
+        signal.reserveCapacity(seconds)
+        for j in values.indices {
+            let detrended = values[j] - mean - slope * (Double(j) - midpoint)
+            let taper = 0.5 - 0.5 * cos(2 * Double.pi * Double(j) / Double(seconds - 1))
+            signal.append(detrended * taper)
+        }
+        var power = [Double](repeating: 0, count: 21)
+        for k in 1...20 {
+            var re = 0.0, im = 0.0
+            for j in signal.indices {
+                let phase = 2 * Double.pi * Double(k * j) / Double(seconds)
+                re += signal[j] * cos(phase)
+                im += signal[j] * sin(phase)
+            }
+            power[k] = re * re + im * im
+        }
+        let total = power.dropFirst().reduce(0, +)
+        guard total.isFinite, total > 1e-9,
+              let bin = (6...16).max(by: { power[$0] < power[$1] }),
+              power[bin] > power[bin - 1], power[bin] >= power[bin + 1] else { return nil }
+        let concentration = (power[bin - 1] + power[bin] + power[bin + 1]) / total
+        guard concentration >= 0.65 else { return nil }
+        return (bin, concentration)
     }
 }

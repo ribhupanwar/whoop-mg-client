@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Sequence
 
+from ..firmware_telemetry import analyze_window, _canonical_by_unix
 from ..records import V18Sample
 
 
@@ -48,6 +49,25 @@ class QualityReport:
     hr_zero_count: int  # Off-skin / absent readings
     status: DiagnosticStatus
     issues: list[str] = field(default_factory=list)
+    optical_quality_median: float | None = None
+    optical_saturated_count: int = 0
+    valid_psnr_a_count: int = 0
+    valid_psnr_b_count: int = 0
+    spectral_peak_cpm_median: float | None = None
+    sw_step_override_count: int = 0
+    stationary_flat_ratio_pct: float | None = None
+    orientation_change_5s_count: int = 0
+    # Shadow-only physiological quality evidence (never clinical or score-gating).
+    respiratory_eligible_seconds: int = 0
+    spo2_candidate_readings: int = 0
+    spo2_saturated_count: int = 0
+    spo2_diagnostic_count: int = 0
+    motion_contaminated_optical_seconds: int = 0
+    reliable_optical_seconds: int = 0
+    optical_assessed_seconds: int = 0
+    optical_non_saturated_seconds: int = 0
+    optical_saturation_unknown_seconds: int = 0
+    optical_unqualified_seconds: int = 0
 
 
 class SensorQualityMonitor:
@@ -166,6 +186,43 @@ class SensorQualityMonitor:
         # Off-skin / HR zero detection
         hr_zeros = sum(1 for s in sorted_samples if s.heart_rate == 0)
 
+        telemetry = analyze_window(sorted_samples)
+        resp_eligible_s = sum(
+            1 for s in sorted_samples
+            if s.wearing and 35 <= s.heart_rate <= 120
+            and s.dynamic_accel_g is not None and math.isfinite(s.dynamic_accel_g)
+            and 0.0 <= s.dynamic_accel_g <= 0.06
+        )
+        spo2_readings = sum(1 for s in sorted_samples if s.spo2_candidate_status == "pct")
+        spo2_sat = sum(1 for s in sorted_samples if s.spo2_candidate_status == "saturated")
+        spo2_diag = sum(1 for s in sorted_samples if s.spo2_candidate_status == "diagnostic")
+        # Diagnostic-only populations over the same canonical seconds as
+        # firmware telemetry. Absence of a saturation flag alone is not
+        # positive signal-quality evidence. Do not use these for physiology.
+        optical_rows = _canonical_by_unix(sorted_samples)
+        motion_contam_opt = reliable_opt = non_saturated = saturation_unknown = 0
+        for row in optical_rows:
+            saturation = row.optical_saturated
+            motion = row.dynamic_accel_g
+            quality = row.optical_quality_raw
+            psnr = row.available_psnr_a
+            non_saturated += int(saturation is False)
+            saturation_unknown += int(saturation is None)
+            measured_motion = motion is not None and math.isfinite(motion) and motion >= 0
+            contaminated = measured_motion and motion > 0.10 and (
+                (quality is not None and quality < 120)
+                or (psnr is not None and psnr <= 5)
+                or saturation is True
+            )
+            if contaminated:
+                motion_contam_opt += 1
+            elif (row.wearing and measured_motion and saturation is False
+                  and quality is not None and 120 <= quality <= 255
+                  and psnr is not None and 5 < psnr <= 127):
+                # Positive agreement of existing diagnostic indicators only.
+                # No new thresholds, calibration, or scoring admission.
+                reliable_opt += 1
+
         # Diagnostic state determination
         if total_samples < 60:
             status = DiagnosticStatus.INSUFFICIENT_DATA
@@ -190,6 +247,16 @@ class SensorQualityMonitor:
 
         if gaps_gt_5s > 0:
             issues.append(f"Detected {gaps_gt_5s} data gaps exceeding 5 seconds (max gap: {max_gap:.1f}s).")
+        if telemetry.optical.saturated_seconds > 0:
+            issues.append(f"Optical saturation detected across {telemetry.optical.saturated_seconds} seconds.")
+        if motion_contam_opt > 0:
+            issues.append(f"Motion-contaminated optical PPG detected in {motion_contam_opt} seconds.")
+
+        flat_pct = (
+            round(telemetry.orientation.stationary_flat_fraction * 100.0, 2)
+            if telemetry.orientation.stationary_flat_fraction is not None
+            else None
+        )
 
         return QualityReport(
             total_samples=total_samples,
@@ -207,4 +274,26 @@ class SensorQualityMonitor:
             hr_zero_count=hr_zeros,
             status=status,
             issues=issues,
+            optical_quality_median=telemetry.optical.median_optical_quality_raw,
+            optical_saturated_count=telemetry.optical.saturated_seconds,
+            valid_psnr_a_count=telemetry.optical.valid_psnr_a_seconds,
+            valid_psnr_b_count=telemetry.optical.valid_psnr_b_seconds,
+            spectral_peak_cpm_median=(
+                round(telemetry.optical.median_spectral_peak_cpm, 2)
+                if telemetry.optical.median_spectral_peak_cpm is not None
+                else None
+            ),
+            sw_step_override_count=telemetry.steps.software_mlp_override_seconds,
+            stationary_flat_ratio_pct=flat_pct,
+            orientation_change_5s_count=telemetry.orientation.orientation_change_5s_count,
+            respiratory_eligible_seconds=resp_eligible_s,
+            spo2_candidate_readings=spo2_readings,
+            spo2_saturated_count=spo2_sat,
+            spo2_diagnostic_count=spo2_diag,
+            motion_contaminated_optical_seconds=motion_contam_opt,
+            reliable_optical_seconds=reliable_opt,
+            optical_assessed_seconds=len(optical_rows),
+            optical_non_saturated_seconds=non_saturated,
+            optical_saturation_unknown_seconds=saturation_unknown,
+            optical_unqualified_seconds=len(optical_rows) - reliable_opt - motion_contam_opt,
         )

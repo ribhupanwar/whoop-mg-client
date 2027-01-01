@@ -125,7 +125,7 @@ enum ReferenceAccuracy {
         switch reference.metric {
         case .hrv: value = day.hrvWindowSeconds > 0 ? day.lnRMSSD.map { exp($0) } : nil
         case .rhr: value = (day.restingHRWindowSeconds ?? 0) > 0 ? day.restingHR : nil
-        case .respiration: value = (day.respiratoryWindows ?? 0) > 0 ? day.respiratoryRate : nil
+        case .respiration: value = day.qualifiedRespiratoryRate
         case .sleep: value = day.reliableSleepHours.map { $0 * 60 }
         case .performance:
             value = day.reliableSleepHours != nil ? day.sleepPerformancePct : nil

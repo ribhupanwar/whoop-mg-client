@@ -1,0 +1,14 @@
+# V45 — retained workout reference coverage preflight
+
+Fresh scoped bridge inventory confirms owner export ZIP has four CSVs, workouts.csv 8308 bytes, and the selected STRAP diagnostic ZIP has 7538 members, 1985 nonempty captures, and history.sqlite 1265692672 bytes. The bridge only exposes inventory for this CSV/database, not arbitrary health rows. The previously documented 59 workouts and 11 with >=120 seconds of plausible V18 HR are not newly measured in this pass. No raw private data accessed or committed.
+
+New tools/research/wad_reference_coverage_v45.cjs: owner-local Node >=22.13 tool using node:sqlite in read-only mode on an extracted snapshot. Parses quoted CSV, validates strict offset timezone, UTC half-open boundaries, rejects overlapping/duplicate reference rows rather than inventing ownership, rejects unknown schema. Default columns follow the documented export convention but actual header has not been inspected; explicitly specify the three header names if different. HR count uses existing 35..220 plausibility range and is unscoped. Source keys from revision_evidence remain separate, anonymous ordinal summaries; never equate them with the WHOOP export device without independent attribution.
+
+Checks persisted R21 packet types 43/47, revision/length, exact key/header agreement, fixed reference-profile fields, 100/100 counts, no int16 rails, valid subsecond, full block within interval, modulo record-index continuity and exact one-second tick continuity. Deduplicates equivalent bodies across qualified transport types; rejects ambiguous seconds and keys with recorded conflicts. Requires conflict table; older snapshots without it fail closed rather than silently claiming conflict-safe coverage. No raw waveform or exact private timestamps emitted. Stored inner bodies cannot independently establish envelope CRC or capture provenance. Coverage-only positive vendor intervals are not annotations of rest and do not measure classification accuracy. Use V44 paired evaluation only with independent frozen predictions and qualified coverage.
+
+14 synthetic fixture groups passed by executing the exact proposed JavaScript core. Node SQLite integration fixture included but not yet executed here; actual CSV/SQLite schema, local CLI run and full CI pending. No production changes. No band connection.
+
+From repo root after extracting only the private workouts.csv and a consistent history.sqlite snapshot locally:
+    node tools/research/wad_reference_coverage_v45.cjs --self-test
+    node tools/research/wad_reference_coverage_v45.cjs PRIVATE_WORKOUTS.csv PRIVATE_HISTORY.sqlite
+Share only aggregate JSON. Use explicit start/end/timezone column names if the default schema differs. Do not treat any archive source ordinal as a verified device mapping. No fitted classifier or original WHOOP parity established.

@@ -187,6 +187,43 @@ enum Recovery {
             guard sample.wearing, let pct = sample.spo2CandidatePct else { return false }
             return (V18Decoder.spo2CandidateMin...V18Decoder.spo2CandidateMax).contains(pct)
         }
+        // Canonical archive reads already have one row per second. Verify
+        // that invariant rather than constructing a full-window dictionary.
+        // Integer candidates in 70...100 yield the same exact sum and
+        // one-decimal mean regardless of iteration order.
+        func summarize<S: Sequence>(_ unique: S) -> Spo2Summary where S.Element == V18Sample {
+            var sum = 0.0
+            var readings = 0
+            var saturated = 0
+            var diagnostic = 0
+            for sample in unique {
+                if isEligible(sample), let pct = sample.spo2CandidatePct {
+                    sum += Double(pct)
+                    readings += 1
+                }
+                if sample.spo2CandidateKind == .saturated { saturated += 1 }
+                if sample.spo2CandidateKind == .diagnostic { diagnostic += 1 }
+            }
+            guard readings > 0 else {
+                return Spo2Summary(
+                    pct: nil,
+                    readings: 0,
+                    saturated: saturated,
+                    diagnostic: diagnostic,
+                    reason: "the strap produced no eligible in-band (70-100) candidate — no SpO2 % is produced"
+                )
+            }
+            return Spo2Summary(
+                pct: Stats.rounded(sum / Double(readings), 1),
+                readings: readings,
+                saturated: saturated,
+                diagnostic: diagnostic,
+                reason: nil
+            )
+        }
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            return summarize(samples)
+        }
         var bySecond: [Int: V18Sample] = [:]
         for sample in samples {
             let eligible = isEligible(sample)
@@ -196,31 +233,7 @@ enum Recovery {
             }
             bySecond[sample.unix] = sample
         }
-        let unique = bySecond.values
-        let inBand = unique.compactMap { sample -> Double? in
-            guard sample.wearing, let pct = sample.spo2CandidatePct,
-                  pct >= V18Decoder.spo2CandidateMin && pct <= V18Decoder.spo2CandidateMax
-            else { return nil }
-            return Double(pct)
-        }
-        let saturated = unique.filter { $0.spo2CandidateKind == .saturated }.count
-        let diagnostic = unique.filter { $0.spo2CandidateKind == .diagnostic }.count
-        guard !inBand.isEmpty else {
-            return Spo2Summary(
-                pct: nil,
-                readings: 0,
-                saturated: saturated,
-                diagnostic: diagnostic,
-                reason: "the strap produced no eligible in-band (70-100) candidate — no SpO2 % is produced"
-            )
-        }
-        return Spo2Summary(
-            pct: Stats.rounded(Stats.mean(inBand), 1),
-            readings: inBand.count,
-            saturated: saturated,
-            diagnostic: diagnostic,
-            reason: nil
-        )
+        return summarize(bySecond.values)
     }
 
     static func logistic(_ z: Double) -> Double {
@@ -252,7 +265,14 @@ struct OxygenWindowEvidence: Equatable {
     let acceptedSeconds: Int
 
     static func calculate(_ samples: [V18Sample]) -> Self {
-        let rows = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        // Reuse the already ordered unique archive buffer. Duplicate or
+        // out-of-order callers keep the exact existing winner and sort path.
+        let rows: [V18Sample]
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            rows = samples
+        } else {
+            rows = HistoricalCaptureRecovery.merged(samples).values.sorted { $0.unix < $1.unix }
+        }
         var current: [Double] = []
         var last: Int?
         var medians: [Double] = []
@@ -292,9 +312,22 @@ struct OxygenWindowEvidence: Equatable {
 /// Missing motion/PSNR and conflicting replays are NOT quality evidence.
 /// No fallback to an unfiltered mean and no clinical SpO2 promotion.
 struct OxygenHighSignalEvidence: Equatable, Encodable {
+    // V2 publishes the median of quality-gated burst medians. The V1
+    // per-second mean remains available for diagnostics, never as a fallback.
+    static let recipeV2 = "v18-byte74-low-motion-psnr-a-burst-median-v2"
+    static let recipeV3 = "v18-byte74-low-motion-psnr-a-burst-median-status-v3"
+    // Candidate V3 is evaluated on this draft; retained V2 provenance remains valid.
+    static let recipe = recipeV3
+    /// All historically qualified recipes accepted for display/migration.
+    /// Original provenance on persisted rows is always preserved intact.
+    static let qualifiedRecipes: Set<String> = [recipeV2, recipeV3]
     let candidateMean: Double?
+    let candidateMedian: Double?
     let acceptedSeconds: Int
     let eligibleSeconds: Int
+    let observedWindows: Int
+    let acceptedWindows: Int
+    let acceptedWindowSeconds: Int
 
     static func calculate(_ samples: [V18Sample]) -> Self {
         var observations: [Int: V18Sample] = [:]
@@ -305,6 +338,7 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
                     old.spo2CandidatePct != row.spo2CandidatePct ||
                     old.spo2CandidateKind != row.spo2CandidateKind ||
                     old.psnrA != row.psnrA || old.dynamicAccelG != row.dynamicAccelG ||
+                    old.opticalSaturated != row.opticalSaturated ||
                     old.wearing != row.wearing {
                     conflicts.insert(row.unix)
                 }
@@ -312,17 +346,49 @@ struct OxygenHighSignalEvidence: Equatable, Encodable {
         }
         var accepted: [Double] = []
         var eligible = 0
-        for (unix, row) in observations {
-            guard !conflicts.contains(unix), row.wearing, row.spo2CandidateKind == .pct,
+        var current: [Double] = []
+        var last: Int?
+        var medians: [Double] = []
+        var observed = 0
+        var windowSeconds = 0
+        func finishWindow() {
+            guard last != nil else { return }
+            observed += 1
+            if current.count >= 5 {
+                medians.append(Stats.median(current))
+                windowSeconds += current.count
+            }
+            current.removeAll()
+            last = nil
+        }
+        // Nonzero wire bytes (including rejected diagnostic/saturation values)
+        // establish burst boundaries, not the distribution of accepted values.
+        // Never merge separate scheduled measurements just to reach five seconds.
+        for unix in observations.keys.sorted() {
+            guard !conflicts.contains(unix), let row = observations[unix] else { continue }
+            guard row.wearing else { finishWindow(); continue }
+            guard let raw = row.spo2CandidateRaw, raw != 0 else { continue }
+            if let previous = last, unix - previous > 2 { finishWindow() }
+            last = unix
+            guard row.spo2CandidateKind == .pct,
                   let value = row.spo2CandidatePct, (70...100).contains(value),
-                  row.spo2CandidateRaw == value else { continue }
+                  raw == value else { continue }
             eligible += 1
-            guard let psnr = row.psnrA, psnr >= 35,
+            // A positive reference-derived saturation flag disqualifies this
+            // research candidate. Missing legacy status is not labelled clean
+            // and retains the pre-existing PSNR/motion qualification policy.
+            guard row.opticalSaturated != true,
+                  let psnr = row.psnrA, psnr >= 35,
                   let motion = row.dynamicAccelG, motion.isFinite, (0...0.02).contains(motion)
             else { continue }
             accepted.append(Double(value))
+            current.append(Double(value))
         }
+        finishWindow()
         return Self(candidateMean: accepted.count >= 5 ? Stats.rounded(Stats.mean(accepted), 1) : nil,
-                    acceptedSeconds: accepted.count, eligibleSeconds: eligible)
+                    candidateMedian: medians.isEmpty ? nil : Stats.rounded(Stats.median(medians), 1),
+                    acceptedSeconds: accepted.count, eligibleSeconds: eligible,
+                    observedWindows: observed, acceptedWindows: medians.count,
+                    acceptedWindowSeconds: windowSeconds)
     }
 }

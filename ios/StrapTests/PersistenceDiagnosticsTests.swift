@@ -4,6 +4,135 @@ import ZIPFoundation
 @testable import Strap
 
 final class PersistenceDiagnosticsTests: XCTestCase {
+    func testOversizedInventoryDefersMetadataWithoutAlteringOriginalBytes() {
+        let data = Data(repeating: 0x20, count: PersistenceDiagnostics.maximumInventoryJSONBytes + 1)
+        let key = "strap.capture.summary.v1"
+        let values: [String: Any] = [key: data]
+        let inventory = PersistenceDiagnostics.inventory(values)
+        XCTAssertEqual(inventory.count, 1)
+        XCTAssertEqual(inventory.first?.key, key)
+        XCTAssertTrue(inventory.first?.decoding.contains("deferred") == true)
+        XCTAssertEqual(values[key] as? Data, data)
+    }
+
+    func testInventoryPreservesTimeBoundsAndUniqueVersions() {
+        let values: [String: Any] = [
+            "rows": [["startUnix": 100, "endUnix": 300], ["startUnix": 50, "endUnix": 200]],
+            "summary": ["sleepSessions": [["version": 18], ["version": 17], ["version": 18]]]
+        ]
+        let inventory = PersistenceDiagnostics.inventory(values)
+        let rows = inventory.first { $0.key == "rows" }
+        let summary = inventory.first { $0.key == "summary" }
+        XCTAssertEqual(rows?.oldestUnix, 50)
+        XCTAssertEqual(rows?.latestUnix, 300)
+        XCTAssertEqual(rows?.counts["records"], 2)
+        XCTAssertEqual(summary?.sleepAlgorithmVersions, [17, 18])
+    }
+
+    func testScopedPreferencesExcludeUnrelatedValuesButRetainIdentityInput() throws {
+        let suite = "PersistenceDiagnosticsTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("[]".utf8), forKey: "strap.days.v1")
+        defaults.set("private", forKey: "strap.auth.token")
+        defaults.set("test-band", forKey: DeviceIdentityEvidence.preferredBandIDKey)
+        let captured = try PersistenceDiagnostics.capturePreferences(defaults)
+        XCTAssertEqual(captured["strap.days.v1"] as? Data, Data("[]".utf8))
+        XCTAssertNil(captured["strap.auth.token"])
+        XCTAssertEqual(captured[DeviceIdentityEvidence.preferredBandIDKey] as? String, "test-band")
+        XCTAssertFalse(PersistenceDiagnostics.permittedKey(DeviceIdentityEvidence.preferredBandIDKey))
+    }
+
+    func testMemoryHeadroomRejectsUnsafeExportBudget() throws {
+        let reserve = PersistenceDiagnostics.minimumExportHeadroom
+        XCTAssertThrowsError(try PersistenceDiagnostics.requireMemoryHeadroom(0))
+        XCTAssertThrowsError(try PersistenceDiagnostics.requireMemoryHeadroom(reserve - 1))
+        XCTAssertNoThrow(try PersistenceDiagnostics.requireMemoryHeadroom(reserve))
+        XCTAssertNoThrow(try PersistenceDiagnostics.requireMemoryHeadroom(nil))
+    }
+
+    func testNestedExportFailsWithoutTouchingSource() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var nestedRejected = false
+        var nestedPreferencesLoaded = false
+        let output = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
+            destinationDirectory: root) { stage in
+                if stage == .collectingFiles {
+                    do {
+                        _ = try PersistenceDiagnostics.write(support: root, documents: root,
+                            preferencesProvider: {
+                                nestedPreferencesLoaded = true
+                                return [:]
+                            }, destinationDirectory: root)
+                        XCTFail("Nested export unexpectedly succeeded")
+                    } catch {
+                        nestedRejected = error.localizedDescription.contains("Another diagnostics")
+                    }
+                }
+            }
+        XCTAssertTrue(nestedRejected)
+        XCTAssertFalse(nestedPreferencesLoaded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    func testOperationReportRetainsPriorInterruptedMarkerAndCompletesNextExport() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = PersistenceDiagnostics.ExportCheckpoint(operation: "diagnostics", build: "test",
+            startedAt: Date(), updatedAt: Date(), stage: "packaging", outcome: "running",
+            sampledFootprintBytes: 100, peakSampledFootprintBytes: 200, processedFiles: 8)
+        try JSONEncoder().encode(marker).write(to: root.appendingPathComponent("last-export-operation.json"))
+        _ = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
+                                             destinationDirectory: root)
+        let report = try PersistenceDiagnostics.exportOperationReport(support: root, destinationDirectory: root)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let records = try decoder.decode([String: PersistenceDiagnostics.ExportCheckpoint].self,
+                                         from: Data(contentsOf: report))
+        XCTAssertEqual(records["latest"]?.outcome, "completed")
+        XCTAssertEqual(records["previousInterrupted"]?.outcome, "running")
+        XCTAssertEqual(records["previousInterrupted"]?.stage, "packaging")
+        XCTAssertEqual(records["previousInterrupted"]?.peakSampledFootprintBytes, 200)
+        XCTAssertLessThan(try Data(contentsOf: report).count, 4096)
+    }
+
+    func testStreamingDigestMatchesExistingManifestDigest() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = Data(repeating: 0xA5, count: 600_013)
+        try data.write(to: url)
+        let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "sample.raw")
+        XCTAssertEqual(record.bytes, data.count)
+        XCTAssertEqual(record.sha256, PersistenceDiagnostics.digest(data))
+    }
+
+    func testCancelledExportLeavesSourceAndNoPartialArchive() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("strap-history-v18.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE history_sample(unix INTEGER PRIMARY KEY, payload BLOB); INSERT INTO history_sample VALUES(100,x'00');", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let original = try Data(contentsOf: source)
+        let cancellation = Progress(totalUnitCount: 0)
+        XCTAssertThrowsError(try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:],
+            destinationDirectory: root, cancellation: cancellation) { stage in
+                if case let .database(copied, _) = stage, copied > 0 { cancellation.cancel() }
+            }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try Data(contentsOf: source), original)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)),
+                       Set([source.lastPathComponent, "last-export-operation.json"]))
+        let checkpoint = try JSONDecoder().decode(PersistenceDiagnostics.ExportCheckpoint.self,
+            from: Data(contentsOf: root.appendingPathComponent("last-export-operation.json")))
+        XCTAssertEqual(checkpoint.outcome, "cancelled")
+        XCTAssertEqual(checkpoint.stage, "database")
+    }
+
     func testReadOnlySnapshotIncludesCommittedWALAndNeverMigratesSource() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -77,5 +206,117 @@ extension PersistenceDiagnosticsTests {
         let backup = try PersistenceDiagnostics.write(support: root, documents: root, preferences: [:], destinationDirectory: root, fullBackup: true)
         XCTAssertNotNil(try Archive(url: diagnostic, accessMode: .read)[path])
         XCTAssertNil(try Archive(url: backup, accessMode: .read)[path])
+    }
+
+    func testBandMetricsSQLiteAndSkipCountersIncludedInDiagnosticsWithoutBreakingBackup() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("DiagMetrics-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Missing strap-band-metrics-v1.sqlite must be explicitly recorded in manifest.missing.
+        let emptySkip = PersistenceDiagnostics.SkipAndAvailabilitySummary(
+            generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            anonymized: true,
+            bandMetricsDatabasePresent: false,
+            incompleteHistory: true,
+            incompleteHistoryReason: "BLE drain interrupted offline",
+            missingRawIMUStage: "no_start_requested",
+            totalDataNotifications: 42,
+            totalDataReassemblyDrops: 3,
+            rejectedByReason: ["type40_invalid": 2],
+            unavailableReasons: ["respiration": "Too few windows", "bleLink": "offline"]
+        )
+        let noMetricsZip = try PersistenceDiagnostics.write(
+            support: root,
+            documents: root,
+            preferenceSource: { .defaults(excluding: PersistenceDiagnostics.anonymizedExclusions) },
+            fullBackup: false,
+            skipSummary: emptySkip
+        )
+        defer { try? fm.removeItem(at: noMetricsZip) }
+        let noMetricsArchive = try Archive(url: noMetricsZip, accessMode: .read)
+        let noMetricsManifestData = try extractEntryData(noMetricsArchive["manifest.json"], archive: noMetricsArchive)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let noMetricsManifest = try decoder.decode(PersistenceDiagnostics.Manifest.self, from: noMetricsManifestData)
+        XCTAssertTrue(noMetricsManifest.missing.contains(BandMetricsStorage.filename))
+        XCTAssertNil(noMetricsArchive["band-metrics.sqlite"])
+        let ctxData = try extractEntryData(noMetricsArchive["diagnostics-context.json"], archive: noMetricsArchive)
+        let ctx = try decoder.decode(PersistenceDiagnostics.SkipAndAvailabilitySummary.self, from: ctxData)
+        XCTAssertFalse(ctx.bandMetricsDatabasePresent)
+        XCTAssertTrue(ctx.incompleteHistory)
+        XCTAssertEqual(ctx.rejectedByReason["type40_invalid"], 2)
+        XCTAssertEqual(ctx.totalDataReassemblyDrops, 3)
+
+        // 2. Write a valid persisted snapshot through the app's storage API.
+        try BandMetricsStorage.save(
+            SavedBandMetrics(days: [], summary: nil, sleepAnalysis: nil, estimatedSleepPerformance: nil),
+            support: root, removeLegacy: false
+        )
+        let suite = "DiagPrivacy-" + UUID().uuidString
+        let testDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { testDefaults.removePersistentDomain(forName: suite) }
+        testDefaults.set("SECRET-BAND-UUID", forKey: DeviceIdentityEvidence.preferredBandIDKey)
+        testDefaults.set("Owner Secret Strap", forKey: "strap.band.preferred.name.v1")
+        testDefaults.set("SN-999999", forKey: "strap.band.cached_serial_number")
+        let withMetricsZip = try PersistenceDiagnostics.write(
+            support: root,
+            documents: root,
+            preferenceSource: { .defaults(testDefaults, excluding: PersistenceDiagnostics.anonymizedExclusions) },
+            fullBackup: false,
+            defaults: testDefaults,
+            skipSummary: emptySkip
+        )
+        defer { try? fm.removeItem(at: withMetricsZip) }
+        let withMetricsArchive = try Archive(url: withMetricsZip, accessMode: .read)
+        XCTAssertNil(withMetricsArchive["band-metrics.sqlite"])
+        XCTAssertNotNil(withMetricsArchive["diagnostics-context.json"])
+        let withMetricsManifest = try decoder.decode(
+            PersistenceDiagnostics.Manifest.self,
+            from: try extractEntryData(withMetricsArchive["manifest.json"], archive: withMetricsArchive)
+        )
+        XCTAssertNil(withMetricsManifest.deviceIdentity)
+
+        let plistData = try extractEntryData(withMetricsArchive["persisted-records.plist"], archive: withMetricsArchive)
+        let plistText = String(decoding: plistData, as: UTF8.self)
+        XCTAssertFalse(plistText.contains("SECRET-BAND-UUID"))
+        XCTAssertFalse(plistText.contains("Owner Secret Strap"))
+        XCTAssertFalse(plistText.contains("SN-999999"))
+        XCTAssertTrue(PersistenceDiagnostics.anonymizedExclusions.contains("strap.band.preferred.name.v1"))
+        let anonymizedContext = try decoder.decode(
+            PersistenceDiagnostics.SkipAndAvailabilitySummary.self,
+            from: try extractEntryData(withMetricsArchive["diagnostics-context.json"], archive: withMetricsArchive)
+        )
+        XCTAssertTrue(anonymizedContext.anonymized)
+        XCTAssertTrue(anonymizedContext.bandMetricsDatabasePresent)
+
+        // The raw SQLite snapshot remains available for a diagnostics export
+        // without anonymization, but is never added to the full backup format.
+        let rawZip = try PersistenceDiagnostics.write(
+            support: root, documents: root, preferences: [:], destinationDirectory: root
+        )
+        defer { try? fm.removeItem(at: rawZip) }
+        XCTAssertNotNil(try Archive(url: rawZip, accessMode: .read)["band-metrics.sqlite"])
+
+        let backupZip = try PersistenceDiagnostics.write(
+            support: root,
+            documents: root,
+            preferences: [BandMetricsStorage.daysKey: Data("[]".utf8)],
+            fullBackup: true
+        )
+        defer { try? fm.removeItem(at: backupZip) }
+        let backupArchive = try Archive(url: backupZip, accessMode: .read)
+        XCTAssertNil(backupArchive["band-metrics.sqlite"])
+        XCTAssertNil(backupArchive["diagnostics-context.json"])
+        let preview = try StrapBackup.inspect(backupZip)
+        StrapBackup.discard(preview)
+    }
+
+    private func extractEntryData(_ entry: Entry?, archive: Archive) throws -> Data {
+        let entry = try XCTUnwrap(entry)
+        var data = Data()
+        _ = try archive.extract(entry) { data.append($0) }
+        return data
     }
 }

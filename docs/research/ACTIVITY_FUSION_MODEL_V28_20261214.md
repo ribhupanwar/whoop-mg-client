@@ -1,0 +1,14 @@
+# Activity Intelligence V28 — domain-safe sensor-to-model connection
+
+Research only, 2026-12-14. Reuses V21/V22 motion features and V27 exact-clock context; no change to native BLE, V24–V26 gym logic, calorie, sleep, recovery, strain, HRV or persistence.
+
+Three explicit MG descriptor routes: legacy hybrid 32; hybrid+spectral 48; fully paired spectral+HR+gait 58. The joint route requires ten same-source/same-clock quality-qualified HR observations and valid gait codes under the V27 contract. Missing paired evidence yields no vector; no silent model fallback. Separate DSADS 32-feature domain is supported for offline model comparisons, never MG replay.
+
+The research trainer fits scaling and class exemplar pools on training participants only, selects k=1/3/5 using calibration macro correct acceptance, and requires explicit calibration non-targets. A class gate must accept at least three correct calibration windows from at least two participants and zero wrong calibration labels. Minimum three training participants per modeled class; test participants must be distinct from train and calibration. Distances and margins are not probabilities; this gate does not establish real-world accuracy. No trained model bundled. Capture replay invokes an explicitly supplied matching model only on disjoint strict V30-qualified windows from the existing AA01 CRC/mirror reassembler. Aggregate output only; no writes. Caller must independently establish source, clock, placement and label provenance.
+
+## Actual local validation
+Seven exact V27 unittest methods and six new V28 unittest methods passed in Python 3.13.5 (13/13). Exact V27 source/test Git blobs d5252bffe8d7a4aa4d84cc4f077655fa5664de96 and 54454b2ca057d5501a267436d995eeb7442926dd matched locally; existing full family/directional/hybrid files also matched their pinned Git blobs. The isolated harness used the relevant existing reassembly, strict segment and synthetic frame fixture functions extracted from their larger source modules, not the full repository or native build. V28 source/test blobs must match the tested hashes 6a8520f12e80eaf209b0cb63b3da1a624f19696b and 061bd07ffb3776c7566557a82a76cd5522c58ac6. The synthetic CRC-to-model path actually ran, including explicit no-model, mismatched-domain, missing-context and discontinuity cases. All test training examples were synthetic; no public dataset or real paired MG model training/accuracy is claimed. No full CI or physical validation yet.
+
+Run from repo root: python -m unittest tests.test_activity_sensor_fusion_v27 tests.test_activity_fusion_model_v28 -v.
+
+Existing V19 naming replay produced no improvement; leave fallback unpromoted. V25/V26 incremental rep and set wiring remains intact. Actual V27/V28 paired capture and gym annotation replay, energy-expenditure reference validation and native integration remain pending. Keep PR #640 draft.

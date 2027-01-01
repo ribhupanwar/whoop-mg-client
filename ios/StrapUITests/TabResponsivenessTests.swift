@@ -26,6 +26,12 @@ final class TabResponsivenessTests: XCTestCase {
             XCTFail("Home tab button unavailable; inspect attached hierarchy and screenshot")
             return
         }
+        for identifier in ["tab.home", "tab.health", "tab.humans", "tab.more", "nav.aiCoach"] {
+            let button = app.buttons[identifier]
+            XCTAssertTrue(button.isHittable, identifier)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44, identifier)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44, identifier)
+        }
         var durations: [Double] = []
         for _ in 0..<3 {
             for tab in ["health", "humans", "more", "home"] {

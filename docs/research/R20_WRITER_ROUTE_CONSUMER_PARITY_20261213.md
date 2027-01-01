@@ -1,0 +1,19 @@
+# R20 reference writer routing in all optical consumers
+
+Pinned expanded 50.41.1.0 SHA-256 74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80. File offsets, not a verified runtime mapping.
+
+## Writer and metadata evidence
+
+The serializer 0x4f56c reads the source byte at +0x695. A zero value takes 0x4f67a, ORs 1 into the header flags and returns to 0x4f5ae (inner byte 2). Both fourth-block detector sample arrays use the alternate source at 0x4f686..0x4f692 instead of the normal loads 0x4f650..0x4f65c. The fourth count uses the alternate source+0x9bd at 0x4f680. All five block-leading flags are initially cleared at 0x4f5ce..0x4f5dc; these are not the header flag. The AFE=4 metadata helper 0x2a10 obtains internal configuration identifiers 1,2,4,5,6 via 0x77510/0x77250 (six-entry identifier-to-index lookup), with fourth-block metadata fallback from identifier 5 to 3 when the selected internal configuration byte+0xc is zero. The helper copies numeric emitter selectors, detector selectors and range words and rounds emitter drives by unsigned (input+5)/10. Signed offset helper 0x1824 rounds by (input+/-5)/10 before narrowing to Int16. These are producer encodings, not recovered current units, optical gain, or red/IR wavelength identity. No new scaling applied. AFE configuration rate code 0->50,1->25 confirmed by 0x77210.
+
+## Independent bounded physical replay
+
+Read 256000 bytes (16 contiguous 16000-byte reads beginning at offset 400000) of the existing live-optical-r20_20261211_232605.log. Original FD4B0005 notifications only, complete JSONL lines, checked inbound Format-1 direction, header CRC16 and payload CRC32. 26 distinct exact 2128-byte Type43/R20 payloads, zero CRC failures, discarded bytes, trailing wire bytes, index/time/subsecond discontinuities or ADC artifacts. All 26: header bit0=1, all five leading block flags zero, AFE=4 collection=0 rate=25. Stable topology: first block source1/4 drives2200/4400 detector3/4 range32 offset800; blocks 2/3 empty; fourth block dark source2/4 drives0/0 detector3/4 range32 offset0; fifth block source2/4 drives200/0 detector3/1 range32 offset0. 104 clean driven slot observations. No active fourth-block transition observed; no calibrated optical measurement or physical wavelength identity claimed.
+
+## Consumer correction
+
+The structural acquisition readiness tracker already carried a separate fourth-block header flag. The pulse and respiratory window builders did not; their existing configuration equality included block-local flags but not the independent header routing flag. Share one reference-writer helper among all three. Only fourth-block slots lose continuity when the header bit changes, without discarding otherwise unaffected blocks or altering pulse/respiratory arithmetic. Preserve the old raw block flag accessor but correct its documentation. Bump derived optical respiratory cache recipe from 5 to 6 so existing archive hydration invalidates stale derived candidates and rebuilds from retained revision evidence. Existing raw archive, physiological algorithms and firmware security unchanged.
+
+Three isolated Swift XCTest methods passed using the exact modified complete pulse and respiratory engine declarations and route helper, with reduced surrounding record and Stats declarations. Test covers all 256 flag values and block indices, route transitions, independent blocks and subsequent fresh windows. Exact helper/engine/test Git blobs checked. Initial test fixture type-check timed out; simplified expression compiled and suite passed. Native cache-upgrade regression now explicitly seeds recipe 5 and asserts recipe 6 metadata with preserved raw data; full iOS/SQLite validation pending.
+
+R18 byte97 producer inquiry: upstream 0x64668 decompilation now returned, but it does not by itself establish the exact source+0xa4 write or physiological unit. Exact byte97 producer and IPA consumer remain unresolved.

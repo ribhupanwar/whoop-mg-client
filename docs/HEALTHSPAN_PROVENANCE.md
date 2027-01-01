@@ -23,13 +23,11 @@ In WHOOP iOS 5.80.2 ARM64 binaries (`Payload/Whoop.app/Whoop`), forensic inspect
   - The client only deserializes `HealthspanWidgetBFFResponse` and binds the response fields to SwiftUI charts and pillar views.
 
 ### 2.2 Proprietary Cloud Pipeline
-WHOOP's server-side computation incorporates proprietary longitudinal multi-modal models including:
-- Multi-month resting heart rate and HRV trends
-- Circadian consistency metrics
-- Proprietary sleep staging and recovery efficiency
-- User demographic and survey data
-
-Because the algorithm runs entirely in WHOOP's cloud infrastructure, any claim that an offline client reproduces "WHOOP's exact Healthspan formula" is false.
+The inspected client data transfer shows a server-supplied result for that
+view. It does not verify additional backend inputs, coefficients, private
+calibration or the exact production score. Do not infer an HRV weighting,
+sleep-stage weighting or use of survey data from client DTOs. The public
+inputs are listed below.
 
 ---
 

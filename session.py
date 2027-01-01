@@ -1,11 +1,15 @@
-"""Gen5 (WHOOP 5.0 / MG) session driver: bond, handshake, drain flash history.
+"""Legacy Gen5 (WHOOP 5.0 / MG) session driver: handshake and live capture.
+
+History draining is disabled: this tool has no durable exact-burst receipt.
+Use windows_bridge.py for a bounded non-trimming history peek, or the
+native STRAP history pipeline for verified offload.
 
 Link sequence, from protocol facts observed on real hardware:
   1. Write CLIENT_HELLO (0x91, payload [0x01]) WITH RESPONSE to fd4b0002.
      This triggers the just-works bond.
   2. Subscribe to the notify characteristics once the link is authenticated.
-  3. GET_DATA_RANGE (0x22) then SEND_HISTORICAL_DATA (0x16), both with EMPTY
-     payloads on gen5 (gen4 sends a single 0x00).
+  3. Optionally collect the live heart-rate stream; do not request or trim
+     flash history with this legacy session.
 
 Commands go one at a time, ~120ms apart. Every received frame is logged so
 decoders can be developed offline without the band attached.
@@ -108,17 +112,18 @@ async def connect_band(address: str, attempts: int = 3, timeout: float = 45.0):
 
 
 class Session:
-    def __init__(self, client: BleakClient, log_path: Path) -> None:
+    def __init__(self, client: BleakClient, log_path: Path, *, raw_capture: bool = False) -> None:
         self.client = client
         self.log_path = log_path
+        self.raw_capture = raw_capture
         self.reassemblers = {
             uuid: FrameReassembler(GEN5_PROFILE) for uuid in GEN5.notifiable
         }
         self.frames: list[dict] = []
         self.seq = 1
-        self.acks_sent = 0
+        self.acks_sent = 0  # compatibility; this driver never authorizes trim
+        self.history_end_markers_observed = 0
         self.live_hr: list[dict] = []
-        self._ack_queue: asyncio.Queue[bytes] = asyncio.Queue()
         self._t0 = time.monotonic()
         self._log = log_path.open("w", encoding="utf-8")
 
@@ -126,10 +131,27 @@ class Session:
         def handler(_char, data: bytearray) -> None:
             chunk = bytes(data)
             elapsed = round(time.monotonic() - self._t0, 4)
-            self._log.write(
-                json.dumps({"t": elapsed, "uuid": uuid, "chunk": chunk.hex()}) + "\n"
-            )
-            self._log.flush()
+            if self.raw_capture:
+                # Opt-in: preserve original bytes before reassembly/decoding.
+                self._log.write(
+                    json.dumps(
+                        {
+                            "type": "notification",
+                            "t": elapsed,
+                            "wall": time.time(),
+                            "uuid": uuid,
+                            "len": len(chunk),
+                            "hex": chunk.hex(),
+                        }
+                    )
+                    + "\n"
+                )
+                self._log.flush()
+            else:
+                self._log.write(
+                    json.dumps({"t": elapsed, "uuid": uuid, "chunk": chunk.hex()}) + "\n"
+                )
+                self._log.flush()
             for inner in self.reassemblers[uuid].feed(chunk):
                 record = {
                     "t": elapsed,
@@ -160,28 +182,17 @@ class Session:
                     and len(inner) >= 21
                     and inner[2] == 2  # HISTORY_END
                 ):
-                    token = inner[13:21]
-                    expected = int.from_bytes(inner[9:13], "little")
-                    self._ack_queue.put_nowait(token)
-                    print(
-                        f"     HISTORY_END expected={expected} token={token.hex()} -> ACK queued"
-                    )
+                    # Preserve the observation in the existing raw/decoded
+                    # log. No marker is proof of a complete, durable burst.
+                    self.history_end_markers_observed += 1
+                    print("     HISTORY_END observed; trim ACK withheld (no durable receipt)")
         return handler
 
-    async def ack_worker(self) -> None:
-        """Echo each HISTORY_END token back so the offload advances."""
-        while True:
-            token = await self._ack_queue.get()
-            try:
-                await self.send(Command.HISTORICAL_DATA_RESULT, b"\x01" + token)
-                self.acks_sent += 1
-                print(f"     ACK sent ({self.acks_sent} total)")
-            except Exception as exc:
-                print(f"     ACK failed: {type(exc).__name__}: {exc}")
-            finally:
-                self._ack_queue.task_done()
-
     async def send(self, opcode: int, body: bytes = b"", *, response: bool = True) -> None:
+        # There is no trusted durable burst receipt or correlated abort
+        # lifecycle here. Fail closed even for callers bypassing CLI parsing.
+        if opcode in (Command.SEND_HISTORICAL_DATA, Command.HISTORICAL_DATA_RESULT):
+            raise ValueError("Legacy history offload disabled: use the verified native pipeline or non-trimming bridge peek")
         inner = build_command(opcode, body, seq=self.seq)
         self.seq = (self.seq + 1) & 0xFF
         frame = build_frame(inner, GEN5_PROFILE)
@@ -242,7 +253,7 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--address")
     parser.add_argument("--scan-timeout", type=float, default=15.0)
-    parser.add_argument("--seconds", type=float, default=30.0, help="history drain window")
+    parser.add_argument("--seconds", type=float, default=30.0, help="live capture window")
     parser.add_argument("--out", default="session_capture.jsonl")
     parser.add_argument(
         "--hello-only",
@@ -254,15 +265,21 @@ async def main() -> int:
         action="store_true",
         help="enable the live HR stream (0x0E + 0x03 + 2A37) and collect live beats; no history drain",
     )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="opt-in: log every raw notification chunk (original bytes) before decoding",
+    )
     args = parser.parse_args()
+    if not (args.hello_only or args.realtime):
+        parser.error("Legacy history drain disabled: no durable exact-burst receipt. Use windows_bridge.py --history-peek-seconds for a non-trimming peek, or native STRAP for history sync.")
 
     address = await find_band(args.scan_timeout, args.address)
     print(f"\nConnecting to {address} ...")
 
     async with connect_band(address) as client:
         print(f"Connected. MTU={client.mtu_size}\n")
-        session = Session(client, Path(args.out))
-        ack_task: asyncio.Task | None = None
+        session = Session(client, Path(args.out), raw_capture=args.raw)
         try:
             print("=== Step 1: subscribe before any command ===")
             print("The strap replies to CLIENT_HELLO immediately; subscribing after")
@@ -308,13 +325,6 @@ async def main() -> int:
                     print("  NO live HR packets received.")
                 return 0
 
-            print("\n=== Step 3: request data range, then drain history ===")
-            ack_task = asyncio.create_task(session.ack_worker())
-            await session.send(Command.GET_DATA_RANGE, b"")
-            await session.send(Command.SEND_HISTORICAL_DATA, b"")
-
-            print(f"\nCollecting for {args.seconds:.0f}s ...")
-            await asyncio.sleep(args.seconds)
         except AuthRequired as exc:
             print(f"\nBLOCKED - link is not authenticated: {exc}")
             print("\nThe proprietary fd4b service requires a bonded link.")
@@ -322,18 +332,12 @@ async def main() -> int:
             print("Add device > Bluetooth > WHOOP MG, then re-run this script.")
             return 2
         finally:
-            if ack_task is not None:
-                ack_task.cancel()
-                try:
-                    await ack_task
-                except asyncio.CancelledError:
-                    pass
             await session.unsubscribe_all()
             session.close()
 
     print(f"\n=== Summary ===")
     print(f"  complete frames decoded: {len(session.frames)}")
-    print(f"  HISTORY_END ACKs sent:   {session.acks_sent}")
+    print(f"  HISTORY_END markers observed (not acknowledged): {session.history_end_markers_observed}")
     counts: dict[str, int] = {}
     for frame in session.frames:
         try:

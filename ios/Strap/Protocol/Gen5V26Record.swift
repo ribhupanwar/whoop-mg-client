@@ -35,10 +35,25 @@ struct Gen5V26Record: Equatable {
         self.alignedTailByte = alignedTailByte
     }
 
+    /// Raw acquisition identity only. The burst word is not a per-record
+    /// sequence or wavelength. A changed word (including wrap) or changed
+    /// channel state must not be stitched into the same optical window.
+    func sharesOpticalAcquisition(with previous: Self) -> Bool {
+        pipStateCounter == previous.pipStateCounter &&
+            channelStateWord == previous.channelStateWord
+    }
+
     struct Reconstruction: Equatable {
         let codes: [Int64]
         let firstAmbiguousIndex: Int?
         let outOfRangeCount: Int
+
+        var railCodeCount: Int { codes.filter { $0 == -524288 || $0 == 524287 }.count }
+        var isFlatline: Bool { codes.first.map { first in codes.allSatisfy { $0 == first } } ?? false }
+        var unambiguousPrefixCount: Int { firstAmbiguousIndex ?? codes.count }
+        var hasCompleteNonRailCodes: Bool {
+            codes.count == 25 && firstAmbiguousIndex == nil && outOfRangeCount == 0 && railCodeCount == 0
+        }
     }
 
     /// Transmitted approximation only. A rail delta can hide clipping; every
@@ -55,6 +70,18 @@ struct Gen5V26Record: Equatable {
         return Reconstruction(codes: codes, firstAmbiguousIndex: ambiguous,
                               outOfRangeCount: codes.filter { !(-524_288...524_287).contains($0) }.count)
     }
+
+    /// Coverage qualification, not a clinical quality or wavelength claim.
+    /// Match the established waveform gates; a flatline is not optical evidence.
+    var isClean25HzWaveform: Bool {
+        let decoded = reconstruction
+        return header.ppgSampleRateHz == 25 && morphologyByte == 1
+            && decoded.hasCompleteNonRailCodes && !decoded.isFlatline
+    }
+
+    /// The producer copies one state field (R18's primary two-bit group),
+    /// rather than the whole R18 packed state byte. Retain unexpected bits.
+    var writerStateFieldCompatible: Bool { primaryFlagsByte <= 3 }
 
     static func decode(_ bytes: [UInt8]) -> Gen5V26Record? {
         guard bytes.count == 76, bytes[0] == 0x2F, bytes[1] == 26,
@@ -114,16 +141,15 @@ struct V26PulseEvidence: Equatable {
         let r = record.reconstruction
         // 25 declared samples at 25 Hz can fill one second. The 50 Hz
         // configuration cannot be stitched on a one-second time grid.
-        guard record.header.ppgSampleRateHz == 25, r.codes.count == 25,
-              r.firstAmbiguousIndex == nil, r.outOfRangeCount == 0,
-              record.morphologyByte == 1,
-              !r.codes.contains(where: { $0 == -524288 || $0 == 524287 }) else {
+        guard record.header.ppgSampleRateHz == 25, r.hasCompleteNonRailCodes,
+              record.morphologyByte == 1 else {
             previous = nil; waveform.removeAll(); candidate = nil; return
         }
         if let last = previous {
             if UInt64(record.header.unix) != UInt64(last.header.unix) + 1 ||
                 record.header.recordIndex != (last.header.recordIndex &+ 1) ||
-                record.header.subsecQ15 != last.header.subsecQ15 {
+                record.header.subsecQ15 != last.header.subsecQ15 ||
+                !record.sharesOpticalAcquisition(with: last) {
                 waveform.removeAll(); candidate = nil
             }
         }
@@ -184,7 +210,7 @@ struct V26PulseEvidence: Equatable {
 /// frequency. One-second modulation features, not beat intervals. No clinical
 /// interpretation, nightly aggregation, or replacement of the RR estimator.
 struct V26RespiratoryEvidence: Equatable {
-    struct Candidate: Equatable {
+    struct Candidate: Codable, Equatable {
         let endUnix: UInt32
         let breathsPerMinute: Double
         let intensityConcentration: Double
@@ -198,6 +224,7 @@ struct V26RespiratoryEvidence: Equatable {
     private(set) var observedSeconds: Set<UInt32> = []
     private(set) var usableSeconds: Set<UInt32> = []
     private(set) var coverageTruncated = false
+    private(set) var resetCounters = OpticalBurstResetCounters()
     private(set) var candidate: Candidate?
     private(set) var lastAccepted: Candidate?
     private(set) var acceptedBursts: [Candidate] = []
@@ -217,21 +244,42 @@ struct V26RespiratoryEvidence: Equatable {
     mutating func ingest(_ record: Gen5V26Record) {
         if observedSeconds.count < 86400 { observedSeconds.insert(record.header.unix) }
         else if !observedSeconds.contains(record.header.unix) { coverageTruncated = true }
-        if let last, record.header.unix <= last.header.unix { return }
+        if let last, record.header.unix <= last.header.unix {
+            resetCounters.nonMonotonicTimestampDrops += 1
+            return
+        }
+        let activeBuffer = !intensity.isEmpty
+        if record.header.ppgSampleRateHz != 25 {
+            if activeBuffer { resetCounters.sampleRateResets += 1 }
+            reset(); return
+        }
         let reconstruction = record.reconstruction
-        guard record.header.ppgSampleRateHz == 25, reconstruction.codes.count == 25,
-              reconstruction.firstAmbiguousIndex == nil, reconstruction.outOfRangeCount == 0,
+        guard reconstruction.hasCompleteNonRailCodes,
               record.morphologyByte == 1,
               let motion = record.accelDeltaG, motion.isFinite,
-              motion >= 0, motion <= Hrv.restingQuietAccelG,
-              !reconstruction.codes.contains(where: { $0 == -524288 || $0 == 524287 }) else {
+              motion >= 0, motion <= Hrv.restingQuietAccelG else {
+            if activeBuffer { resetCounters.qualityGateResets += 1 }
             reset(); return
         }
         if let previous = last {
-            if UInt64(record.header.unix) != UInt64(previous.header.unix) + 1 ||
-                record.header.recordIndex != (previous.header.recordIndex &+ 1) ||
-                record.header.subsecQ15 != previous.header.subsecQ15 ||
-                record.channelStateWord != previous.channelStateWord {
+            var hadDiscontinuity = false
+            if UInt64(record.header.unix) != UInt64(previous.header.unix) + 1 {
+                if activeBuffer { resetCounters.timestampGapResets += 1 }
+                hadDiscontinuity = true
+            }
+            if record.header.recordIndex != (previous.header.recordIndex &+ 1) {
+                if activeBuffer { resetCounters.recordIndexDiscontinuityResets += 1 }
+                hadDiscontinuity = true
+            }
+            if record.header.subsecQ15 != previous.header.subsecQ15 {
+                if activeBuffer { resetCounters.subsecondMismatchResets += 1 }
+                hadDiscontinuity = true
+            }
+            if !record.sharesOpticalAcquisition(with: previous) {
+                if activeBuffer { resetCounters.channelOrConfigChangeResets += 1 }
+                hadDiscontinuity = true
+            }
+            if hadDiscontinuity {
                 reset()
             }
         }
@@ -243,7 +291,10 @@ struct V26RespiratoryEvidence: Equatable {
             let delta = code - mean
             variance += delta * delta
         }
-        guard variance > 0 else { reset(); return }
+        guard variance > 0 else {
+            if !intensity.isEmpty { resetCounters.qualityGateResets += 1 }
+            reset(); return
+        }
         if usableSeconds.count < 86400 { usableSeconds.insert(record.header.unix) }
         else if !usableSeconds.contains(record.header.unix) { coverageTruncated = true }
         intensity.append(mean)

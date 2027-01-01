@@ -1,0 +1,103 @@
+{
+  "baseline" : {
+    "prior_nights" : 0,
+    "respiratory_value" : 15,
+    "status" : "BUILDING BASELINE"
+  },
+  "flat_reason_contradiction_reproduced" : true,
+  "matched_saved_row_precedence" : {
+    "immediate_rpm" : 15,
+    "projected_rpm" : null,
+    "saved_rpm" : null
+  },
+  "oxygen" : {
+    "candidate_readings" : 10,
+    "monitor_candidate" : 96,
+    "monitor_measured_value" : null,
+    "monitor_status" : "UNVALIDATED CANDIDATE",
+    "raw_candidate_mean" : 96
+  },
+  "respiration" : [
+    {
+      "accepted_windows" : 3,
+      "eligible_beats" : 900,
+      "longest_segment_seconds" : 900,
+      "name" : "clean_synthetic_15rpm",
+      "raw_rows" : 900,
+      "raw_rr_count" : 900,
+      "reason" : null,
+      "rpm" : 15
+    },
+    {
+      "accepted_windows" : 0,
+      "eligible_beats" : 900,
+      "longest_segment_seconds" : 900,
+      "name" : "flat_900_seconds",
+      "raw_rows" : 900,
+      "raw_rr_count" : 900,
+      "reason" : "no usable RSA peak train — longest unbroken stretch 900 s, short of 150 s (needs a continuous still or sleep R-R window)",
+      "rpm" : null
+    },
+    {
+      "accepted_windows" : 0,
+      "eligible_beats" : 100,
+      "longest_segment_seconds" : 100,
+      "name" : "short_100_seconds",
+      "raw_rows" : 100,
+      "raw_rr_count" : 100,
+      "reason" : "no usable RSA peak train — longest unbroken stretch 100 s, short of 150 s (needs a continuous still or sleep R-R window)",
+      "rpm" : null
+    },
+    {
+      "accepted_windows" : 0,
+      "eligible_beats" : 0,
+      "longest_segment_seconds" : 0,
+      "name" : "missing_motion_900_seconds",
+      "raw_rows" : 900,
+      "raw_rr_count" : 900,
+      "reason" : "needs at least 30 R-R beats from a still or sleep window",
+      "rpm" : null
+    },
+    {
+      "accepted_windows" : 0,
+      "eligible_beats" : 885,
+      "longest_segment_seconds" : 59,
+      "name" : "empty_rr_each_minute",
+      "raw_rows" : 900,
+      "raw_rr_count" : 885,
+      "reason" : "no usable RSA peak train — longest unbroken stretch 59 s, short of 150 s (needs a continuous still or sleep R-R window)",
+      "rpm" : null
+    },
+    {
+      "accepted_windows" : 0,
+      "eligible_beats" : 0,
+      "longest_segment_seconds" : 0,
+      "name" : "duplicate_missing_motion_first",
+      "raw_rows" : 1800,
+      "raw_rr_count" : 1800,
+      "reason" : "needs at least 30 R-R beats from a still or sleep window",
+      "rpm" : null
+    },
+    {
+      "accepted_windows" : 3,
+      "eligible_beats" : 900,
+      "longest_segment_seconds" : 900,
+      "name" : "duplicate_valid_motion_first",
+      "raw_rows" : 1800,
+      "raw_rr_count" : 1800,
+      "reason" : null,
+      "rpm" : 15
+    }
+  ],
+  "synthetic_only" : true,
+  "timezone" : {
+    "explicit_recorded_calendar_rpm" : 15,
+    "recorded_zone" : "Asia\/Kolkata",
+    "recorded_zone_rpm" : 15,
+    "recovery_day_default_travel_match" : false,
+    "recovery_day_recorded_calendar_match" : true,
+    "saved_date_key" : "2026-12-07",
+    "travel_fallback_rpm" : null,
+    "travel_zone" : "America\/Los_Angeles"
+  }
+}

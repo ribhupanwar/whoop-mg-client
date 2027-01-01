@@ -147,4 +147,107 @@ final class BandLinkReconnectTests: XCTestCase {
         )
         XCTAssertTrue(replacesEdited, "A new user edit must be allowed to replace previous bounds")
     }
+
+    func testForgetPreferredBandClearsPersistedRecoveryPause() {
+        let defaults = UserDefaults.standard
+        let bandIDKey = "strap.band.preferred.id.v1"
+        let pauseKey = "strap.band.bondRecoveryPause.v1.\(testUUID)"
+
+        defaults.set(testUUID, forKey: bandIDKey)
+        defaults.set(Date(timeIntervalSince1970: 1_790_000_000), forKey: pauseKey)
+        defer {
+            defaults.removeObject(forKey: bandIDKey)
+            defaults.removeObject(forKey: pauseKey)
+        }
+
+        let link = BandLink()
+        link.forgetPreferredBand()
+
+        XCTAssertNil(link.preferredBandID)
+        XCTAssertNil(defaults.object(forKey: pauseKey), "Forgetting a band must clear its persisted recovery pause timestamp")
+    }
+
+    func testUnauthenticatedLiveHRReportsTruthfulLiveHeartRateOnlyDiagnostic() {
+        let unauthenticatedWithLiveHR = BandConnectionUIStateContract(
+            transportLifecycle: .authenticating,
+            status: .connected(testBandName),
+            setupPhase: .authenticating,
+            isPaired: true,
+            handshakeConfirmed: false,
+            drainActive: false,
+            validatingBurst: false,
+            isSavingHistory: false,
+            isAnalyzingHistory: false,
+            isReconcilingSleepUpgrade: false,
+            hasIncompleteHistory: false,
+            incompleteReason: nil,
+            historySyncError: nil,
+            lastHistorySyncAt: nil,
+            receivedRecords: 0,
+            durableRecords: 0,
+            dataFreshnessUnix: nil,
+            throughputBytesPerSecond: 0,
+            throughputRecordsPerSecond: 0,
+            missingPacketCount: 0,
+            sequenceGapCount: 0,
+            duplicatePacketCount: 0,
+            richerRetransmissionCount: 0,
+            livePacketCount: 3
+        )
+        XCTAssertEqual(unauthenticatedWithLiveHR.deviceHealth, .liveHeartRateOnly)
+        XCTAssertEqual(unauthenticatedWithLiveHR.transportReadiness, .authenticating)
+
+        let unauthenticatedWithoutLiveHR = BandConnectionUIStateContract(
+            transportLifecycle: .authenticating,
+            status: .connected(testBandName),
+            setupPhase: .authenticating,
+            isPaired: true,
+            handshakeConfirmed: false,
+            drainActive: false,
+            validatingBurst: false,
+            isSavingHistory: false,
+            isAnalyzingHistory: false,
+            isReconcilingSleepUpgrade: false,
+            hasIncompleteHistory: false,
+            incompleteReason: nil,
+            historySyncError: nil,
+            lastHistorySyncAt: nil,
+            receivedRecords: 0,
+            durableRecords: 0,
+            dataFreshnessUnix: nil,
+            throughputBytesPerSecond: 0,
+            throughputRecordsPerSecond: 0,
+            missingPacketCount: 0,
+            sequenceGapCount: 0,
+            duplicatePacketCount: 0,
+            richerRetransmissionCount: 0,
+            livePacketCount: 0
+        )
+        XCTAssertEqual(unauthenticatedWithoutLiveHR.deviceHealth, .connectedProtocolNotReady)
+    }
+
+    func testAutoConnectPreservesExpiredPauseWhenBluetoothUnavailable() {
+        let defaults = UserDefaults.standard
+        let bandIDKey = "strap.band.preferred.id.v1"
+        let pauseKey = "strap.band.bondRecoveryPause.v1.\(testUUID)"
+        let expiredPause = Date(timeIntervalSinceNow: -900)
+
+        defaults.set(testUUID, forKey: bandIDKey)
+        defaults.set(expiredPause, forKey: pauseKey)
+        defer {
+            defaults.removeObject(forKey: bandIDKey)
+            defaults.removeObject(forKey: pauseKey)
+        }
+
+        let link = BandLink()
+        link.autoConnectIfNeeded()
+
+        // In unit tests central is not poweredOn; an expired pause must not be
+        // burned by resetting the cooldown before a probe can actually run.
+        let persisted = defaults.object(forKey: pauseKey) as? Date
+        XCTAssertNotNil(persisted)
+        if let persisted {
+            XCTAssertEqual(persisted.timeIntervalSince1970, expiredPause.timeIntervalSince1970, accuracy: 1.0)
+        }
+    }
 }

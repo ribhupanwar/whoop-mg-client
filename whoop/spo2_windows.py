@@ -169,3 +169,115 @@ def nightly_spo2_candidate(
         total_valid,
         None,
     )
+
+
+@dataclass
+class HighSignalSpo2Candidate:
+    """Parity mirror of Swift ``OxygenHighSignalEvidence`` (shadow/diagnostic only).
+
+    IMPORTANT: Lab V3 untouched holdout evaluation (HO7) showed restricting to
+    ``psnr_a >= 35, motion <= 0.02 g`` increased MAE vs ``nightly_spo2_candidate``
+    (2.75 pp vs 1.60 pp, +2.43 pp bias). Retained strictly for cross-language
+    diagnostic parity — never promote over ``nightly_spo2_candidate`` or treat
+    as clinical SpO2.
+    """
+
+    candidate_mean: float | None
+    candidate_median: float | None
+    accepted_seconds: int
+    eligible_seconds: int
+    observed_windows: int
+    accepted_windows: int
+    accepted_window_seconds: int
+
+
+def high_signal_spo2_candidate(
+    samples: list[V18Sample],
+    *,
+    min_psnr_a: int = 35,
+    max_motion_g: float = 0.02,
+    min_window_seconds: int = DEFAULT_MIN_VALID_SECONDS,
+    burst_gap_s: int = 2,
+) -> HighSignalSpo2Candidate:
+    """Exact Python parity mirror of Swift ``OxygenHighSignalEvidence.calculate``."""
+    observations: dict[int, V18Sample] = {}
+    conflicts: set[int] = set()
+    for row in samples:
+        old = observations.get(row.unix)
+        if old is not None:
+            if (
+                old.spo2_candidate_raw != row.spo2_candidate_raw
+                or old.spo2_candidate_pct != row.spo2_candidate_pct
+                or old.spo2_candidate_status != row.spo2_candidate_status
+                or old.psnr_a != row.psnr_a
+                or old.dynamic_accel_g != row.dynamic_accel_g
+                or old.optical_saturated != row.optical_saturated
+                or old.wearing != row.wearing
+            ):
+                conflicts.add(row.unix)
+        else:
+            observations[row.unix] = row
+
+    accepted: list[float] = []
+    eligible = 0
+    current: list[float] = []
+    last: int | None = None
+    medians: list[float] = []
+    observed = 0
+    window_seconds = 0
+
+    def _finish() -> None:
+        nonlocal last, observed, window_seconds
+        if last is None:
+            return
+        observed += 1
+        if len(current) >= min_window_seconds:
+            medians.append(statistics.median(current))
+            window_seconds += len(current)
+        current.clear()
+        last = None
+
+    for unix in sorted(observations):
+        if unix in conflicts:
+            continue
+        row = observations[unix]
+        if not row.wearing:
+            _finish()
+            continue
+        raw = row.spo2_candidate_raw
+        if not raw:
+            continue
+        if last is not None and unix - last > burst_gap_s:
+            _finish()
+        last = unix
+        if (
+            row.spo2_candidate_status != "pct"
+            or row.spo2_candidate_pct is None
+            or not (SPO2_CANDIDATE_MIN <= row.spo2_candidate_pct <= SPO2_CANDIDATE_MAX)
+            or raw != row.spo2_candidate_pct
+        ):
+            continue
+        eligible += 1
+        motion = row.dynamic_accel_g
+        if (
+            row.optical_saturated is True
+            or row.psnr_a is None
+            or row.psnr_a < min_psnr_a
+            or motion is None
+            or not (0.0 <= motion <= max_motion_g)
+        ):
+            continue
+        val = float(row.spo2_candidate_pct)
+        accepted.append(val)
+        current.append(val)
+
+    _finish()
+    return HighSignalSpo2Candidate(
+        candidate_mean=round(statistics.mean(accepted), 1) if len(accepted) >= min_window_seconds else None,
+        candidate_median=round(statistics.median(medians), 1) if medians else None,
+        accepted_seconds=len(accepted),
+        eligible_seconds=eligible,
+        observed_windows=observed,
+        accepted_windows=len(medians),
+        accepted_window_seconds=window_seconds,
+    )

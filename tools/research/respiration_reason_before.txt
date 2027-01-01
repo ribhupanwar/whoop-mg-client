@@ -1,0 +1,58 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/20] Compiling Strap AnalysisTypes.swift
+[5/20] Compiling Strap BandChecksums.swift
+[6/22] Emitting module Strap
+[7/22] Compiling Strap SupportingTypes.swift
+[8/22] Compiling Strap V18Record.swift
+[9/22] Compiling Strap Gen5Frame.swift
+[10/22] Compiling Strap Hrv.swift
+[11/22] Compiling Strap Respiration.swift
+[12/22] Compiling Strap SleepDetect.swift
+[13/25] Wrapping AST for Strap for debugging
+[15/25] Compiling StrapTests RespirationUnavailableReasonTests.swift
+[16/25] Emitting module StrapTests
+[17/26] /tmp/strap-reliability-native-v7gqxfth/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[18/26] Write sources
+[19/26] Wrapping AST for StrapTests for debugging
+[21/29] Compiling StrapReliabilityNativePackageDiscoveredTests all-discovered-tests.swift
+[22/29] Emitting module StrapReliabilityNativePackageDiscoveredTests
+[23/29] Compiling StrapReliabilityNativePackageDiscoveredTests StrapTests.swift
+[24/30] /tmp/strap-reliability-native-v7gqxfth/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageTests.derived/runner.swift
+[25/30] Write sources
+[26/30] Wrapping AST for StrapReliabilityNativePackageDiscoveredTests for debugging
+[28/32] Emitting module StrapReliabilityNativePackageTests
+[29/32] Compiling StrapReliabilityNativePackageTests runner.swift
+[30/33] Wrapping AST for StrapReliabilityNativePackageTests for debugging
+[31/33] Write Objects.LinkFileList
+[32/33] Linking StrapReliabilityNativePackageTests.xctest
+Build complete! (25.41s)
+Test Suite 'All tests' started at 2026-12-07 20:00:58.492
+Test Suite 'debug.xctest' started at 2026-12-07 20:00:58.494
+Test Suite 'RespirationUnavailableReasonTests' started at 2026-12-07 20:00:58.494
+Test Case 'RespirationUnavailableReasonTests.testActuallyShortRRWindowRetainsDurationExplanation' started at 2026-12-07 20:00:58.494
+Test Case 'RespirationUnavailableReasonTests.testActuallyShortRRWindowRetainsDurationExplanation' passed (0.002 seconds)
+Test Case 'RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort' started at 2026-12-07 20:00:58.497
+/tmp/strap-reliability-native-v7gqxfth/Tests/StrapTests/RespirationUnavailableReasonTests.swift:22: error: RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort : XCTAssertTrue failed - Sufficient continuous constant RR has no peak; it is not a short capture: Optional("no usable RSA peak train — longest unbroken stretch 300 s, short of 150 s (needs a continuous still or sleep R-R window)")
+/tmp/strap-reliability-native-v7gqxfth/Tests/StrapTests/RespirationUnavailableReasonTests.swift:24: error: RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort : XCTAssertFalse failed - 
+/tmp/strap-reliability-native-v7gqxfth/Tests/StrapTests/RespirationUnavailableReasonTests.swift:22: error: RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort : XCTAssertTrue failed - Sufficient continuous constant RR has no peak; it is not a short capture: Optional("no usable RSA peak train — longest unbroken stretch 1800 s, short of 150 s (needs a continuous still or sleep R-R window)")
+/tmp/strap-reliability-native-v7gqxfth/Tests/StrapTests/RespirationUnavailableReasonTests.swift:24: error: RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort : XCTAssertFalse failed - 
+Test Case 'RespirationUnavailableReasonTests.testConstantRRAfterEnoughTimeDoesNotClaimTheWindowIsTooShort' failed (0.054 seconds)
+Test Case 'RespirationUnavailableReasonTests.testKnownModulationStillReturnsExistingRateAndWindowCount' started at 2026-12-07 20:00:58.551
+Test Case 'RespirationUnavailableReasonTests.testKnownModulationStillReturnsExistingRateAndWindowCount' passed (0.02 seconds)
+Test Case 'RespirationUnavailableReasonTests.testMissingRRRetainsBeatRequirementExplanation' started at 2026-12-07 20:00:58.571
+Test Case 'RespirationUnavailableReasonTests.testMissingRRRetainsBeatRequirementExplanation' passed (0.008 seconds)
+Test Case 'RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort' started at 2026-12-07 20:00:58.578
+/tmp/strap-reliability-native-v7gqxfth/Tests/StrapTests/RespirationUnavailableReasonTests.swift:49: error: RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort : XCTAssertEqual failed: ("Optional("no usable RSA peak train — longest unbroken stretch 150 s, short of 150 s (needs a continuous still or sleep R-R window)")") is not equal to ("Optional("no usable RSA peak train — no continuous R-R segment met the 150 s analysis window requirements")") - 
+Test Case 'RespirationUnavailableReasonTests.testWallClockSpanWithoutEnoughBeatDurationIsNotCalledTooShort' failed (0.002 seconds)
+Test Suite 'RespirationUnavailableReasonTests' failed at 2026-12-07 20:00:58.580
+	 Executed 5 tests, with 5 failures (0 unexpected) in 0.086 (0.086) seconds
+Test Suite 'debug.xctest' failed at 2026-12-07 20:00:58.580
+	 Executed 5 tests, with 5 failures (0 unexpected) in 0.086 (0.086) seconds
+Test Suite 'All tests' failed at 2026-12-07 20:00:58.580
+	 Executed 5 tests, with 5 failures (0 unexpected) in 0.086 (0.086) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

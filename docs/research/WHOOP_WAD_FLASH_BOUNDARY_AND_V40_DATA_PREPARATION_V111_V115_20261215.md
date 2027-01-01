@@ -1,0 +1,32 @@
+# V111–V115 — flash transport boundary and independent V40 dataset preparation
+
+2026-12-15 IST. Fresh local hashes of the actual expanded firmware and main IPA executable match respectively 74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80 and c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e. New bounded Thumb LLVM disassembly of flash functions, direct branch census and literal cross-reference verification; no new IPA disassembly, live band operation or vendor service call. All firmware addresses are file offsets.
+
+## V111 — flash envelope is not sensor revision decoding
+
+0x300ec copies first eight bytes into local storage. 0x300fa..0x30144 checks AA start byte; 0x30146..0x30190 accepts envelope version 1 or 2. 0x30190..0x3019e calls 0x126f0 over six bytes and compares to stored header CRC at byte 6. 0x301e6..0x301f0 compares the declared u16 length to 0xfb8. Literal words 0x3023c, 0x30248, 0x30250, 0x30258 resolve the respective Flash log messages for invalid frame start, frame rev, header CRC and payload length. The frame revision here is outer byte 1, NOT sensor inner revision. A separate bounded path at 0x30260 checks AA/version/length, calls CRC32 helper 0x12694 at 0x30378 and compares the result to the copied trailer at 0x303ba..0x303c0. This is static verification of the observed control path, not a complete independent implementation of safe handling of all malformed lengths. No claim to accept or emit R24/R28.
+
+## V112 — historical sequence and timestamp extraction
+
+0x30e40 and 0x31154 independently load static object literal 0x1006e32c from pools at 0x30f34 and 0x31224. In the inspected stored-frame view the frame header begins at object+0x40. 0x30e48 checks AA01 little-endian 0x01aa and 0x30e50 checks type 0x2f at +0x48. 0x30e58 reads sequence u32 at +0x4b (inner+3) and returns success. AA02 path at 0x30ea6..0x30eba checks types 0x41/0x42 then reads a different sequence position +0x51. The literal 0x30f3c resolves "Flash: Unknown packet type %u when decoding sequence".
+
+0x31158..0x3117c reads AA01 type 0x2f timestamp u32 at +0x4f (inner+7), u16 fraction at +0x53 (inner+11). 0x3117e handles stored 0x30/0x36 via distinct offsets +0x43/+0x47; these are exactly observed static offsets, not a new interpretation of event fields. AA02 path 0x311d4..0x311e4 reads +0x4b/+0x4f. 0x31240 first checks cached +0x30/+0x34 timestamp before using format-specific fallback. Do not use the alternate format offsets for Format-1 sensor packets.
+
+Aligned direct call census found 2 candidates to sequence extraction 0x30e40, 6 to timestamp helper 0x31154, 3 to cached timestamp helper 0x31240; these are encoded direct-call candidates, not full runtime call coverage. 0x31a20..0x31a38 reads stored header, length and packet type at +8 then calls 0x300ec. 0x31a48..0x31a5a switches on AA01 packet type minus 0x2f. The eight raw TBB entries map types 0x2f..0x36 to 0x31b20,0x31a66,0x31b82,0x31b54,0x31b82,0x31b82,0x31b82,0x31a66 respectively; 0x31b20..0x31b52 converges on 0x31d20, which advances a stored offset by length+8. These are packet-type branches, not sport IDs or revision-specific bodies. This verifies why inspecting flash metadata alone cannot resolve R24/R28 serializer or original classifier. No new R24/R28 body, runtime emission or original prediction producer established.
+
+## V113–V114 — reproducible independent classifier data preparation
+
+Inspected exact pinned V40 source at 020b4e2b078a15a8eafad1ed2cb3f5eaade60cce. Source is public uLift-dataset tree fd2ba9eedadae5566a1c657309fe4216dc022ee2. Independently reconstructed the existing pilot.entries/selectFresh and repetition manifest selection from the five actual source files. 35 total subject metadata entries, 20 approved whole recordings (10 original, 5 calibration, 5 development), 71,182,401 bytes in whole files; 15 annotated development segments (CSV plus info), 30 annotation files; 50 unique paths; 15 final subjects excluded. This is a manifest census, not actual sample access, hash validation of all 50 payloads, or a new accuracy result.
+
+Added tools/prepare_activity_gym_v40_data.cjs with --plan, --verify and opt-in --fetch modes. Uses existing manifest validation, verifies independent expected cohort selection and annotation-to-recording prefix, accepts only IDs 1..20, requires 15 unique dev label pairs, rejects malformed paths/hashes, verifies Git blob SHA1 and known file length before accepting bytes. Existing valid files reused; corrupt files fail rather than being overwritten. Fetches missing public blobs only by pinned hash via GitHub documented raw media type, with bounded response size, request timeout, redirect rejection and exclusive file creation. No credentials or vendor service requests needed. No final cohort download. Tests mock fetch; live download unverified because direct raw.githubusercontent.com DNS resolution failed locally. GitHub public API rate limits may require retries in a later invocation; existing verified files are reused.
+
+## V115 — tests and remaining gate
+
+Executed exact new helper and Node test in isolated Node v22.16.0 with repository-like directory structure. Six tests passed, zero failed: selection counts and cohort isolation, held-out rejection, mismatched/missing annotation rejection, blob/hash/length verification, mock fetch/cache/corruption, missing input/HTTP error/wrong hash/oversize failure without writes. Verified pushed Git blobs equal locally tested files:
+- helper 2498c86e2bf04caf75d9c35e0bc740ff27582a85 (commit 4f2016e756a2312af49c8cf5c2844c2d5354bc5f)
+- tests da51b7727b860325adcf9411cabd85865e16c52e (commit 243a25459687c5b13ebc7115cc19f36c4bc248a0)
+The helper's full CLI import path and actual network retrieval have not run end-to-end in the local container. No full calibration, final evaluation, physical MG validation or native CI claim. Reproduction from clean checkout on a network-enabled environment:
+    node tools/prepare_activity_gym_v40_data.cjs DATA_ROOT --plan
+    node tools/prepare_activity_gym_v40_data.cjs DATA_ROOT --fetch
+    node tools/benchmark_activity_gym_variable_cycle_v40.cjs DATA_ROOT --develop
+Do not lock/promote a model until existing development criteria and independently held-out validation pass. Original WHOOP classifier and R24/R28 remain unresolved. Production BLE, physiological and activity algorithms unchanged; no raw user data or private binaries committed. Keep #640 draft.

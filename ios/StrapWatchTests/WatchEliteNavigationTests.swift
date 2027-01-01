@@ -2,7 +2,7 @@ import XCTest
 @testable import StrapWatch
 
 final class WatchEliteNavigationTests: XCTestCase {
-    private let start = Date(timeIntervalSince1970: 1_000)
+    private let start = Date(timeIntervalSince1970: 1_798_000_000)
 
     private func fix(_ lat: Double, _ lon: Double = 0, at seconds: Double = 0,
                      accuracy: Double = 4, ele: Double? = nil) -> StrapWatch.WatchFix {
@@ -16,6 +16,27 @@ final class WatchEliteNavigationTests: XCTestCase {
         XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, accuracy: 18), now: start), .fair)
         XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, accuracy: 25), now: start), .searching)
         XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, accuracy: 5), now: start.addingTimeInterval(20)), .stale)
+        XCTAssertEqual(WatchGPSReadiness.evaluate(fix: fix(0, at: 10), now: start), .searching)
+    }
+
+    func testLiveSensorLabelsRejectMissingStaleFutureAndPreviousSegmentValues() {
+        func value(_ bpm: Double?, _ offset: Double?, now: Double = 30) -> Double? {
+            WatchSensorFreshness.value(bpm, measuredAt: offset.map { start.addingTimeInterval($0) },
+                                       activeSince: start.addingTimeInterval(10),
+                                       now: start.addingTimeInterval(now), range: 35...230)
+        }
+        XCTAssertEqual(value(148, 25), 148)
+        XCTAssertNil(value(148, nil))
+        XCTAssertNil(value(148, 5))
+        XCTAssertNil(value(148, 10, now: 31))
+        XCTAssertNil(value(148, 33))
+        XCTAssertNil(value(.nan, 25))
+        XCTAssertNil(value(0, 25))
+    }
+
+    func testWatchBundleContainsAndResolvesLicensedFaces() {
+        XCTAssertEqual(WatchTypography.activeFaces, WatchTypography.requiredFaces)
+        XCTAssertNotNil(Bundle.main.object(forInfoDictionaryKey: "NSMotionUsageDescription") as? String)
     }
 
     func testPaceSmootherRejectsSpikesAndResetsAcrossGap() {
@@ -223,7 +244,7 @@ final class WatchEliteNavigationTests: XCTestCase {
         try Data("not-json".utf8).write(to: ledger)
         let creds = WatchStravaCredentials(clientId: "test", clientSecret: "",
                                            accessToken: "test", refreshToken: "",
-                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600)
+                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write")
         let state = await queue.flush(credentials: creds)
         guard case .failed = state else { return XCTFail("Unreadable ledger must fail closed") }
         XCTAssertEqual(queue.pendingRuns().count, 1)
@@ -242,10 +263,53 @@ final class WatchEliteNavigationTests: XCTestCase {
         try files.write([run.id.uuidString: -1], to: dir.appendingPathComponent("strava_accepted.json"))
         let creds = WatchStravaCredentials(clientId: "test", clientSecret: "",
                                            accessToken: "test", refreshToken: "",
-                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600)
+                                           expiresAtUnix: Date().timeIntervalSince1970 + 3600, grantedScope: "activity:write")
         let state = await queue.flush(credentials: creds)
         guard case .failed = state else { return XCTFail("Invalid upload ID must fail closed") }
         XCTAssertEqual(queue.pendingRuns().count, 1)
         XCTAssertTrue(queue.uploadedIDs().isEmpty)
+    }
+
+    func testStravaIndoorWatchRunCanonicalIdentityAndPhoneReceiptDedup() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = StrapWatch.WatchRunFiles(root: dir)
+        let queue = WatchStravaUploadQueue(files: files)
+
+        let fitStart = Date(timeIntervalSince1970: 1_700_000_000)
+        var indoorRun = StrapWatch.WatchRun(at: fitStart)
+        indoorRun.distance = 2500
+        indoorRun.meanHeartRate = 151
+        indoorRun.heartRateSampleCount = 600
+        indoorRun.finish(at: fitStart.addingTimeInterval(900))
+
+        let canonical = WatchStravaGPXEncoder.canonicalWorkout(from: indoorRun)
+        XCTAssertTrue(canonical.isIndoor)
+        XCTAssertEqual(canonical.canonicalID, StravaCanonicalWorkout.canonicalRunID(for: indoorRun.id))
+        let fit = try StravaActivityFileEncoder.encodeFIT(canonical)
+        XCTAssertEqual(fit[0], 14)
+        XCTAssertEqual(String(data: fit[8..<12], encoding: .ascii), ".FIT")
+
+        try queue.enqueue(indoorRun)
+        XCTAssertEqual(queue.pendingRuns().count, 1)
+
+        // Simulate iPhone sending back an upload receipt for this same Watch run ID
+        try queue.markExternallyUploaded(
+            canonicalID: canonical.canonicalID,
+            activityID: 444555,
+            source: .phoneGPSRun,
+            sport: .indoorRun,
+            startedAtUnix: canonical.startedAtUnix,
+            endedAtUnix: canonical.endedAtUnix,
+            distanceMeters: canonical.distanceMeters,
+            legacyRunID: indoorRun.id.uuidString
+        )
+        let legacyFile = dir.appendingPathComponent("strava_queue", isDirectory: true)
+            .appendingPathComponent(indoorRun.id.uuidString + ".json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path))
+        XCTAssertTrue(queue.pendingRuns().isEmpty)
+        XCTAssertTrue(queue.uploadedIDs().contains(canonical.canonicalID))
+        XCTAssertTrue(queue.uploadedIDs().contains(indoorRun.id.uuidString))
     }
 }

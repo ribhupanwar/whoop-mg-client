@@ -1,23 +1,10 @@
-"""Deterministic cross-decoder comparison harness for the WHOOP 5 v26 optical
-waveform (research-only).
+"""Canonical R26 wire/inner parity and synthetic waveform diagnostics.
 
-Purpose
--------
-Resolve the documented "24-versus-25 sample" disagreement with *identical* raw
-frames instead of prose. The two decoders in this repository read two different
-wire layouts and are NOT interchangeable:
-
-  * STRAP 76-byte *inner* record  (``whoop.records.decode_v26``):
-        one 20-bit absolute anchor + 24 int16 deltas  ->  25 samples.
-  * NOOP 88-byte *wire* frame     (``whoop.research_noop_v26.parse_noop_v26_frame``):
-        24 int16 samples at frame offset 27, no anchor -> 24 samples.
-
-This harness encodes the *same* 24 deltas into both layouts and proves the only
-difference is the STRAP anchor (25 = anchor + 24). It also exercises waveform
-continuity, a peak-interval estimate and a shuffled-record negative control.
-
-It never produces calibrated HR/SpO2 and never feeds either layout into the
-other decoder. Requires caller-verified frames only.
+The inner and complete wire are the same record, not competing 24/25-sample
+layouts. Require actual CRC validation and identical payload bytes. Compare
+two readers' reconstructed prefix and metadata. This proves reader parity,
+not independent physiological accuracy. Synthetic signal tests remain
+separate from physical validation.
 """
 
 from __future__ import annotations
@@ -40,18 +27,9 @@ from whoop.records import (
     V26_SAMPLE_COUNT,
     decode_v26,
 )
-from whoop.research_noop_v26 import parse_noop_v26_frame
+from whoop.research_noop_v26 import parse_v26_wire
 
-# NOOP 88-byte wire layout (Samirad-code/noop-whoop, long-corpus correction).
-NOOP_WIRE_LEN = 88
-NOOP_FRAME_TYPE = 0xAA
-NOOP_TYPE_BYTE = 47  # frame[8]
-NOOP_VERSION_BYTE = 26  # frame[9]
-NOOP_CHANNEL_OFFSET = 21
-NOOP_UNIX_OFFSET = 15
-NOOP_SAMPLES_OFFSET = 27
-NOOP_COUNTER_OFFSET = 11
-
+# Canonical wire parser uses literal full-frame offsets independently.
 _PPG_RATE_HZ = 25
 _ANCHOR_MIN = -(1 << (ANCHOR_BITS - 1))
 _ANCHOR_MAX = (1 << (ANCHOR_BITS - 1)) - 1
@@ -60,12 +38,12 @@ _ANCHOR_MAX = (1 << (ANCHOR_BITS - 1)) - 1
 @dataclass(frozen=True)
 class CrossDecodeResult:
     strap_sample_count: int
-    noop_sample_count: int
+    wire_sample_count: int
     anchor: int
-    strap_deltas: tuple[int, ...]
-    noop_samples: tuple[int, ...]
-    deltas_match: bool
-    reconstruction_matches_noop_plus_anchor: bool
+    raw_deltas_match: bool
+    reconstruction_matches: bool
+    metadata_matches: bool
+    ambiguity_matches: bool
 
 
 def _encode_anchor(value: int) -> bytes:
@@ -111,62 +89,31 @@ def build_inner_v26(
     return bytes(inner)
 
 
-def build_noop_wire(
-    deltas: list[int],
-    *,
-    unix: int,
-    channel: int,
-    counter: int,
-) -> bytes:
-    """Encode the same 24 deltas into an 88-byte NOOP wire frame.
-
-    The NOOP layout stores the 24 samples verbatim (no anchor), so the caller
-    passes the delta block that the STRAP inner record carries.
-    """
-    if len(deltas) != V26_DELTA_COUNT:
-        raise ValueError(f"expected {V26_DELTA_COUNT} deltas, got {len(deltas)}")
-    frame = bytearray(NOOP_WIRE_LEN)
-    frame[0] = NOOP_FRAME_TYPE
-    frame[8] = NOOP_TYPE_BYTE
-    frame[9] = NOOP_VERSION_BYTE
-    frame[NOOP_COUNTER_OFFSET] = counter & 0xFF
-    struct.pack_into("<I", frame, NOOP_UNIX_OFFSET, unix & 0xFFFFFFFF)
-    frame[NOOP_CHANNEL_OFFSET] = channel & 0xFF
-    struct.pack_into("<24h", frame, NOOP_SAMPLES_OFFSET, *deltas)
-    return bytes(frame)
-
-
 def cross_decode(inner: bytes, wire: bytes) -> CrossDecodeResult | None:
-    """Decode identical content from both layouts and compare.
-
-    Returns ``None`` if either layout rejects its frame. ``deltas_match`` is the
-    core equivalence: the STRAP delta block equals the NOOP sample block. The
-    25th STRAP sample is the anchor, which NOOP does not carry.
-    """
-    strap = decode_v26(inner)
-    noop = parse_noop_v26_frame(wire, crc_validated=True)
-    if strap is None or noop is None:
+    """Compare the same CRC-verified record using inner and wire readers."""
+    parsed = parse_v26_wire(wire)
+    if parsed is None or parsed.inner != inner:
         return None
-    strap_deltas = tuple(
-        strap.samples[i + 1] - strap.samples[i] for i in range(len(strap.samples) - 1)
-    )
-    deltas_match = strap_deltas == tuple(noop.samples_raw)
-    # Full reconstruction equivalence: anchor + cumulative(noop) == strap samples.
-    acc = strap.samples[0]
-    recon_ok = True
-    for i, d in enumerate(noop.samples_raw):
-        acc += d
-        if acc != strap.samples[i + 1]:
-            recon_ok = False
-            break
+    strap = decode_v26(inner)
+    if strap is None:
+        return None
     return CrossDecodeResult(
         strap_sample_count=len(strap.samples),
-        noop_sample_count=len(noop.samples_raw),
-        anchor=strap.samples[0],
-        strap_deltas=strap_deltas,
-        noop_samples=tuple(noop.samples_raw),
-        deltas_match=deltas_match,
-        reconstruction_matches_noop_plus_anchor=recon_ok,
+        wire_sample_count=len(parsed.samples),
+        anchor=parsed.anchor,
+        raw_deltas_match=parsed.deltas == struct.unpack_from("<24h", inner, 19),
+        reconstruction_matches=tuple(strap.samples) == parsed.samples,
+        metadata_matches=(
+            strap.header.record_index == parsed.record_index
+            and strap.header.unix == parsed.unix
+            and strap.header.subsec_q15 == parsed.subsecond_raw
+            and strap.burst_seq == parsed.burst_counter
+            and strap.channel_state == parsed.optical_status_raw
+            and strap.primary_flags_byte == parsed.band_state_raw
+            and strap.morphology_pass == parsed.morphology_raw
+            and strap.aligned_tail_byte == parsed.padding_raw
+        ),
+        ambiguity_matches=strap.saturated == (parsed.first_ambiguous_index is not None),
     )
 
 

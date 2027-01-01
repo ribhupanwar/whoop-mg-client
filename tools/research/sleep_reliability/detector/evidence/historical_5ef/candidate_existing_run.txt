@@ -1,0 +1,81 @@
+patching file /tmp/tmp.IhU5IzVilB/SleepDetect.swift
+Included SleepBathroomBreakMergingTests: 14 unchanged test bodies
+Included SleepDetectInvalidMotionTests: 5 unchanged test bodies
+Included SleepEarlyEveningAndWakeGapRegressionTests: 8 unchanged test bodies
+Test Suite 'All tests' started at 2026-12-07 14:27:44.009
+Test Suite 'tmp.IhU5IzVilB.xctest' started at 2026-12-07 14:27:44.012
+Test Suite 'SleepDetectFragmentEntryReproducer' started at 2026-12-07 14:27:44.012
+Test Case 'SleepDetectFragmentEntryReproducer.testFiftyMinuteMotionDelimitedFirstFragmentReachesNocturnalMerge' started at 2026-12-07 14:27:44.012
+FRAGMENT_ENTRY_RESULT expectedStart=1796491800 actualStart=1796491800 preSplitRejected=false periods=1
+Test Case 'SleepDetectFragmentEntryReproducer.testFiftyMinuteMotionDelimitedFirstFragmentReachesNocturnalMerge' passed (0.213 seconds)
+Test Case 'SleepDetectFragmentEntryReproducer.testIsolatedFiftyMinuteNocturnalFragmentRemainsRejected' started at 2026-12-07 14:27:44.225
+Test Case 'SleepDetectFragmentEntryReproducer.testIsolatedFiftyMinuteNocturnalFragmentRemainsRejected' passed (0.033 seconds)
+Test Suite 'SleepDetectFragmentEntryReproducer' passed at 2026-12-07 14:27:44.258
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.247 (0.247) seconds
+Test Suite 'SleepBathroomBreakMergingTests' started at 2026-12-07 14:27:44.258
+Test Case 'SleepBathroomBreakMergingTests.testHRSurgeCannotSplitCorroboratedQuietSleep' started at 2026-12-07 14:27:44.258
+Test Case 'SleepBathroomBreakMergingTests.testHRSurgeCannotSplitCorroboratedQuietSleep' passed (0.028 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testLongCorroboratedHRRiseDoesNotEraseQualifyingSleep' started at 2026-12-07 14:27:44.286
+Test Case 'SleepBathroomBreakMergingTests.testLongCorroboratedHRRiseDoesNotEraseQualifyingSleep' passed (0.219 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testNocturnalBathroomBreakMergesIntoSingleSleepSession' started at 2026-12-07 14:27:44.506
+Test Case 'SleepBathroomBreakMergingTests.testNocturnalBathroomBreakMergesIntoSingleSleepSession' passed (0.434 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testInterruptedArchiveDoesNotMergeTwoSleepPeriods' started at 2026-12-07 14:27:44.939
+Test Case 'SleepBathroomBreakMergingTests.testInterruptedArchiveDoesNotMergeTwoSleepPeriods' passed (0.253 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testExtendedQuietNocturnalResumptionRequiresPositiveEvidence' started at 2026-12-07 14:27:45.192
+Test Case 'SleepBathroomBreakMergingTests.testExtendedQuietNocturnalResumptionRequiresPositiveEvidence' passed (0.034 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testDetectorRejoinsConfirmedQuietThirtyTwoMinuteInterruption' started at 2026-12-07 14:27:45.226
+Test Case 'SleepBathroomBreakMergingTests.testDetectorRejoinsConfirmedQuietThirtyTwoMinuteInterruption' passed (0.116 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testLongAwakeningDoesNotMergeIntoSingleSession' started at 2026-12-07 14:27:45.343
+Test Case 'SleepBathroomBreakMergingTests.testLongAwakeningDoesNotMergeIntoSingleSession' passed (0.265 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testOffWristGapDoesNotMergeAsBathroomBreak' started at 2026-12-07 14:27:45.609
+Test Case 'SleepBathroomBreakMergingTests.testOffWristGapDoesNotMergeAsBathroomBreak' passed (0.226 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testGapWithMostlyOffWristSamplesDoesNotMerge' started at 2026-12-07 14:27:45.834
+Test Case 'SleepBathroomBreakMergingTests.testGapWithMostlyOffWristSamplesDoesNotMerge' passed (0.222 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testGenuineSleepExceedingTwelveHoursIsPreserved' started at 2026-12-07 14:27:46.057
+Test Case 'SleepBathroomBreakMergingTests.testGenuineSleepExceedingTwelveHoursIsPreserved' passed (0.812 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testLeadingAwakeUpIsTrimmedFromOvernightOnset' started at 2026-12-07 14:27:46.869
+Test Case 'SleepBathroomBreakMergingTests.testLeadingAwakeUpIsTrimmedFromOvernightOnset' passed (0.305 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min' started at 2026-12-07 14:27:47.174
+Test Case 'SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min' passed (0.009 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testMorningLieInExclusionAfter0600' started at 2026-12-07 14:27:47.183
+Test Case 'SleepBathroomBreakMergingTests.testMorningLieInExclusionAfter0600' passed (0.001 seconds)
+Test Case 'SleepBathroomBreakMergingTests.testTelemetryDiscontinuitySplitsNight' started at 2026-12-07 14:27:47.184
+Test Case 'SleepBathroomBreakMergingTests.testTelemetryDiscontinuitySplitsNight' passed (0.0 seconds)
+Test Suite 'SleepBathroomBreakMergingTests' passed at 2026-12-07 14:27:47.184
+	 Executed 14 tests, with 0 failures (0 unexpected) in 2.924 (2.924) seconds
+Test Suite 'SleepDetectInvalidMotionTests' started at 2026-12-07 14:27:47.184
+Test Case 'SleepDetectInvalidMotionTests.testDeepStillnessWithoutHeartRateDropIsNotSleep' started at 2026-12-07 14:27:47.184
+Test Case 'SleepDetectInvalidMotionTests.testDeepStillnessWithoutHeartRateDropIsNotSleep' passed (0.027 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testTwoHourDaytimeRestNeedsPositiveBandSleepEvidence' started at 2026-12-07 14:27:47.211
+Test Case 'SleepDetectInvalidMotionTests.testTwoHourDaytimeRestNeedsPositiveBandSleepEvidence' passed (0.143 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testMissingMotionDoesNotSupplyActiveReference' started at 2026-12-07 14:27:47.354
+Test Case 'SleepDetectInvalidMotionTests.testMissingMotionDoesNotSupplyActiveReference' passed (0.028 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testSleepReplayAndMissingMotionDoNotInventDisturbances' started at 2026-12-07 14:27:47.382
+Test Case 'SleepDetectInvalidMotionTests.testSleepReplayAndMissingMotionDoNotInventDisturbances' passed (0.294 seconds)
+Test Case 'SleepDetectInvalidMotionTests.testInvalidAccelerationCannotBecomeQuietSleepEvidence' started at 2026-12-07 14:27:47.676
+Test Case 'SleepDetectInvalidMotionTests.testInvalidAccelerationCannotBecomeQuietSleepEvidence' passed (0.015 seconds)
+Test Suite 'SleepDetectInvalidMotionTests' passed at 2026-12-07 14:27:47.691
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.507 (0.507) seconds
+Test Suite 'SleepEarlyEveningAndWakeGapRegressionTests' started at 2026-12-07 14:27:47.691
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testEarlyEveningFragmentedOnsetWithLatchedStateThreeSurvivesAndExcludesAwakeInBed' started at 2026-12-07 14:27:47.691
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testEarlyEveningFragmentedOnsetWithLatchedStateThreeSurvivesAndExcludesAwakeInBed' passed (0.257 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testEarlyEveningAwakeInBedWithoutStateTwoRemainsRejected' started at 2026-12-07 14:27:47.949
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testEarlyEveningAwakeInBedWithoutStateTwoRemainsRejected' passed (0.017 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testEarlyEveningDisjointQuietAndMovingStateTwoDoesNotBypassNinetyMinuteGate' started at 2026-12-07 14:27:47.966
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testEarlyEveningDisjointQuietAndMovingStateTwoDoesNotBypassNinetyMinuteGate' passed (0.02 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testQuietAwakeInBedStateThreeWithoutPriorSleepIsTrimmed' started at 2026-12-07 14:27:47.986
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testQuietAwakeInBedStateThreeWithoutPriorSleepIsTrimmed' passed (0.083 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testQuietStateThreeFollowedByStateOneWithoutStateTwoIsTrimmedAndRejected' started at 2026-12-07 14:27:48.069
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testQuietStateThreeFollowedByStateOneWithoutStateTwoIsTrimmedAndRejected' passed (0.028 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testStandaloneSplitEveningFragmentUnderSixtyMinutesAfterBacktrackIsPruned' started at 2026-12-07 14:27:48.097
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testStandaloneSplitEveningFragmentUnderSixtyMinutesAfterBacktrackIsPruned' passed (0.04 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testAfternoonSixtyFiveMinuteRestWithFiveMinuteStateTwoIsRejected' started at 2026-12-07 14:27:48.138
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testAfternoonSixtyFiveMinuteRestWithFiveMinuteStateTwoIsRejected' passed (0.018 seconds)
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testExtendedWasoMergesCorroboratedSubSixtyMinuteReturnAndRejectsUncorroborated' started at 2026-12-07 14:27:48.156
+Test Case 'SleepEarlyEveningAndWakeGapRegressionTests.testExtendedWasoMergesCorroboratedSubSixtyMinuteReturnAndRejectsUncorroborated' passed (0.01 seconds)
+Test Suite 'SleepEarlyEveningAndWakeGapRegressionTests' passed at 2026-12-07 14:27:48.166
+	 Executed 8 tests, with 0 failures (0 unexpected) in 0.474 (0.474) seconds
+Test Suite 'tmp.IhU5IzVilB.xctest' passed at 2026-12-07 14:27:48.166
+	 Executed 29 tests, with 0 failures (0 unexpected) in 4.152 (4.152) seconds
+Test Suite 'All tests' passed at 2026-12-07 14:27:48.166
+	 Executed 29 tests, with 0 failures (0 unexpected) in 4.152 (4.152) seconds

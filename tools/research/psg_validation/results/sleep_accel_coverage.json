@@ -1,0 +1,936 @@
+{
+  "evidence": "Observed public Apple Watch data; no WHOOP/STRAP hardware or classification validation",
+  "dataset": "sleep-accel/1.0.0",
+  "published_checksums_verified": true,
+  "source_url": "https://physionet.org/files/sleep-accel/1.0.0/",
+  "method": "floor each native HR timestamp to seconds; no interpolation; inclusive 35..220 BPM; compare actual observed seconds with Swift 50% coverage rule",
+  "participant_count": 31,
+  "nights_with_below_35_hr": 0,
+  "nights_with_at_least_one_hr_valid_epoch": 0,
+  "nights_passing_50_percent_second_coverage": 0,
+  "total_label_epochs": 27211,
+  "total_hr_valid_epochs": 0,
+  "participants": [
+    {
+      "subject_id": "1066528",
+      "source_sha256": {
+        "heart_rate/1066528_heartrate.txt": "31533209b9a515c331eb41800f676885e652ebda9077794d44ccbfb90342c3e7",
+        "labels/1066528_labeled_sleep.txt": "528f424f7c02ba9a72aa7043e92ad070a72fc8ca5dd1bdaf3d7de79d3e181b43"
+      },
+      "raw_hr_file_samples": 16617,
+      "hr_samples_within_label_span": 14892,
+      "hr_valid_35_220_samples_within_label_span": 14892,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 4964,
+      "label_span_seconds": 28560,
+      "per_second_hr_coverage": 0.1738095238095238,
+      "label_epochs": 952,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 2,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 858.5007800999992,
+      "label_counts": {
+        "0": 185,
+        "1": 97,
+        "2": 299,
+        "3": 62,
+        "5": 309
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "1360686",
+      "source_sha256": {
+        "heart_rate/1360686_heartrate.txt": "ca7dea5968f0d2776e47144d8ef6b1b7925026fede03df352db02dacb90a2436",
+        "labels/1360686_labeled_sleep.txt": "345c6e658cea863b427da52d5ce39a4ebd168d3b465b9a32afaafc524c2d19d6"
+      },
+      "raw_hr_file_samples": 6967,
+      "hr_samples_within_label_span": 5579,
+      "hr_valid_35_220_samples_within_label_span": 5579,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5579,
+      "label_span_seconds": 29040,
+      "per_second_hr_coverage": 0.19211432506887052,
+      "label_epochs": 968,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 19.00228000000061,
+      "label_counts": {
+        "-1": 20,
+        "0": 117,
+        "1": 33,
+        "2": 427,
+        "3": 163,
+        "5": 208
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "1449548",
+      "source_sha256": {
+        "heart_rate/1449548_heartrate.txt": "64bcca6fad58fb3af07deb7c83c75ed203ffeb4c56739a818df38b1fa1736c4f",
+        "labels/1449548_labeled_sleep.txt": "4ebf9e4506841e936a09e3e532e211697385f847d73f3bf779a37833866bc7d0"
+      },
+      "raw_hr_file_samples": 12878,
+      "hr_samples_within_label_span": 5555,
+      "hr_valid_35_220_samples_within_label_span": 5555,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5555,
+      "label_span_seconds": 28950,
+      "per_second_hr_coverage": 0.1918825561312608,
+      "label_epochs": 965,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 11.219479999999749,
+      "label_counts": {
+        "-1": 12,
+        "0": 105,
+        "1": 35,
+        "2": 517,
+        "3": 72,
+        "5": 224
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "1455390",
+      "source_sha256": {
+        "heart_rate/1455390_heartrate.txt": "745b88c668443eec40e3a072b619c899619a07ee524e4e1461f8d82170dcae58",
+        "labels/1455390_labeled_sleep.txt": "e9876130a8e60c7c7922c3cd075998fbe7487110b58717783e2040f1309db453"
+      },
+      "raw_hr_file_samples": 6930,
+      "hr_samples_within_label_span": 5722,
+      "hr_valid_35_220_samples_within_label_span": 5722,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5722,
+      "label_span_seconds": 29700,
+      "per_second_hr_coverage": 0.19265993265993267,
+      "label_epochs": 990,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 30.999970000000758,
+      "label_counts": {
+        "-1": 35,
+        "0": 84,
+        "1": 57,
+        "2": 634,
+        "5": 180
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "1818471",
+      "source_sha256": {
+        "heart_rate/1818471_heartrate.txt": "38a6dff7ab41572123565c2d383e37eda1253b49d859944bfaf25f936d7d672d",
+        "labels/1818471_labeled_sleep.txt": "fa55e6b7adf687238cc30b6159fe72e18c60fd08d9bf6c3b1c23be9f259dac3a"
+      },
+      "raw_hr_file_samples": 7189,
+      "hr_samples_within_label_span": 5706,
+      "hr_valid_35_220_samples_within_label_span": 5706,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5706,
+      "label_span_seconds": 29640,
+      "per_second_hr_coverage": 0.19251012145748989,
+      "label_epochs": 988,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 15.0,
+      "label_counts": {
+        "-1": 30,
+        "0": 10,
+        "1": 51,
+        "2": 535,
+        "3": 142,
+        "5": 220
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "2598705",
+      "source_sha256": {
+        "heart_rate/2598705_heartrate.txt": "8296752e1e35254089361d4e8061be97c96274f2f39b628eff2771b4f9c31a1e",
+        "labels/2598705_labeled_sleep.txt": "57c01fb968a11efe9f6cf856de589bfcc700e8638d656e5746131ce26aee0f2d"
+      },
+      "raw_hr_file_samples": 6916,
+      "hr_samples_within_label_span": 5340,
+      "hr_valid_35_220_samples_within_label_span": 5340,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5340,
+      "label_span_seconds": 29490,
+      "per_second_hr_coverage": 0.18107833163784334,
+      "label_epochs": 983,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 154.0,
+      "label_counts": {
+        "-1": 29,
+        "0": 20,
+        "1": 49,
+        "2": 482,
+        "3": 152,
+        "5": 251
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "2638030",
+      "source_sha256": {
+        "heart_rate/2638030_heartrate.txt": "b060cfd9e2762e0e8cb9c516de7e22886dd636fcf8143b6d423a3694b8715d96",
+        "labels/2638030_labeled_sleep.txt": "d7ac001ab6596d98bf077648603c1c3f02b04520df62d8040f4c69a1d4c9b0cd"
+      },
+      "raw_hr_file_samples": 7012,
+      "hr_samples_within_label_span": 5543,
+      "hr_valid_35_220_samples_within_label_span": 5543,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5543,
+      "label_span_seconds": 29070,
+      "per_second_hr_coverage": 0.19067767457860338,
+      "label_epochs": 969,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.000029799997719,
+      "in_label_span_hr_timestamp_max_interval_s": 15.999960200002533,
+      "label_counts": {
+        "-1": 21,
+        "0": 123,
+        "1": 42,
+        "2": 491,
+        "3": 126,
+        "5": 166
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "3509524",
+      "source_sha256": {
+        "heart_rate/3509524_heartrate.txt": "e13e97da0d41bfe765b0fe10d73257a03a8b64fdb13d42d277892e3cd29c7f04",
+        "labels/3509524_labeled_sleep.txt": "5355e9ac8f812ef38826fc37332798edba4583e8549516244fa1db1da2d13abd"
+      },
+      "raw_hr_file_samples": 3829,
+      "hr_samples_within_label_span": 2501,
+      "hr_valid_35_220_samples_within_label_span": 2501,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 2501,
+      "label_span_seconds": 12510,
+      "per_second_hr_coverage": 0.19992006394884093,
+      "label_epochs": 417,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 9.000030100000004,
+      "label_counts": {
+        "0": 53,
+        "1": 23,
+        "2": 248,
+        "3": 45,
+        "5": 48
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "3997827",
+      "source_sha256": {
+        "heart_rate/3997827_heartrate.txt": "2f936506b0df3addc2b55f7475db9fbe6f7113c0a89cc16fdc325e6c6be116c2",
+        "labels/3997827_labeled_sleep.txt": "cbc17a9fac7d3f45fe80c337b8f028421b4ca0d6d702457fd3ec2ae3b15b1aab"
+      },
+      "raw_hr_file_samples": 8139,
+      "hr_samples_within_label_span": 5680,
+      "hr_valid_35_220_samples_within_label_span": 5680,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5680,
+      "label_span_seconds": 29310,
+      "per_second_hr_coverage": 0.19379051518253157,
+      "label_epochs": 977,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 11.0,
+      "label_counts": {
+        "-1": 19,
+        "0": 25,
+        "1": 35,
+        "2": 518,
+        "3": 87,
+        "5": 293
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "4018081",
+      "source_sha256": {
+        "heart_rate/4018081_heartrate.txt": "be430ff7b9253c2c25ba4a1adb627964533c2339f46676b8a4da3c0331ac7987",
+        "labels/4018081_labeled_sleep.txt": "4021b20889f7ff56bfd24395616214144fd8794a26d7d2e214a00725729241bf"
+      },
+      "raw_hr_file_samples": 5178,
+      "hr_samples_within_label_span": 3060,
+      "hr_valid_35_220_samples_within_label_span": 3060,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 3060,
+      "label_span_seconds": 15300,
+      "per_second_hr_coverage": 0.2,
+      "label_epochs": 510,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 9.000030100000004,
+      "label_counts": {
+        "0": 91,
+        "1": 14,
+        "2": 193,
+        "3": 177,
+        "5": 35
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "4314139",
+      "source_sha256": {
+        "heart_rate/4314139_heartrate.txt": "7c97fc39acdde127ab2a53b792b59da193ac0b9a8c512cfe94716671418d8c27",
+        "labels/4314139_labeled_sleep.txt": "34c4a7d562bdbe0cfb307dd375597066720c928dfa3238e60fb878c677230db2"
+      },
+      "raw_hr_file_samples": 10936,
+      "hr_samples_within_label_span": 5581,
+      "hr_valid_35_220_samples_within_label_span": 5581,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5581,
+      "label_span_seconds": 29100,
+      "per_second_hr_coverage": 0.19178694158075602,
+      "label_epochs": 970,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 11.0,
+      "label_counts": {
+        "-1": 9,
+        "0": 104,
+        "1": 74,
+        "2": 524,
+        "3": 96,
+        "5": 163
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "4426783",
+      "source_sha256": {
+        "heart_rate/4426783_heartrate.txt": "a9d16fd4a08b8ea221e1cb5e9fb09a4482ff0c918690d92e6154744a2e9f9d5a",
+        "labels/4426783_labeled_sleep.txt": "f12cd05a74a91014cbf9df327a54e32aa32ff7fe0c4959be610a32cea1af647d"
+      },
+      "raw_hr_file_samples": 16327,
+      "hr_samples_within_label_span": 5642,
+      "hr_valid_35_220_samples_within_label_span": 5642,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5642,
+      "label_span_seconds": 29400,
+      "per_second_hr_coverage": 0.1919047619047619,
+      "label_epochs": 980,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 11.0,
+      "label_counts": {
+        "0": 70,
+        "1": 61,
+        "2": 491,
+        "3": 55,
+        "5": 303
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "46343",
+      "source_sha256": {
+        "heart_rate/46343_heartrate.txt": "d4a5607f38f2826bee7bfbfcf547e20f78552500a4dca92d234980b8bb2d2e35",
+        "labels/46343_labeled_sleep.txt": "dcc450e4d04d4ddf39f3d6ed414142328503014ff20c31752a83cb3cb14b8c45"
+      },
+      "raw_hr_file_samples": 4878,
+      "hr_samples_within_label_span": 3302,
+      "hr_valid_35_220_samples_within_label_span": 3302,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 3302,
+      "label_span_seconds": 17010,
+      "per_second_hr_coverage": 0.19412110523221635,
+      "label_epochs": 567,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 14.0,
+      "label_counts": {
+        "-1": 13,
+        "0": 85,
+        "1": 29,
+        "2": 170,
+        "3": 156,
+        "5": 114
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "5132496",
+      "source_sha256": {
+        "heart_rate/5132496_heartrate.txt": "ecc21fe3c2b69b4b2f219ca3d2ffa87b4d080e83616777965c74366df2f2fdde",
+        "labels/5132496_labeled_sleep.txt": "dcd97ad2dfb659f1ba135f8499ba9b721d12278bf5c480d145cd23d053d934ef"
+      },
+      "raw_hr_file_samples": 4289,
+      "hr_samples_within_label_span": 2790,
+      "hr_valid_35_220_samples_within_label_span": 2790,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 2790,
+      "label_span_seconds": 13950,
+      "per_second_hr_coverage": 0.2,
+      "label_epochs": 465,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 9.000030100000004,
+      "label_counts": {
+        "0": 33,
+        "1": 59,
+        "2": 221,
+        "3": 152
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "5383425",
+      "source_sha256": {
+        "heart_rate/5383425_heartrate.txt": "9b6af9046a4c516f948f307e8e130a823b244056ae705e2bb8abd89bb3e76eb8",
+        "labels/5383425_labeled_sleep.txt": "10af34ea9a31f2284dafa034827e3050c0ea584b71107133e694715c5990df1b"
+      },
+      "raw_hr_file_samples": 5774,
+      "hr_samples_within_label_span": 5616,
+      "hr_valid_35_220_samples_within_label_span": 5616,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5616,
+      "label_span_seconds": 29340,
+      "per_second_hr_coverage": 0.19141104294478528,
+      "label_epochs": 978,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 17.0,
+      "label_counts": {
+        "-1": 2,
+        "0": 40,
+        "1": 52,
+        "2": 391,
+        "3": 34,
+        "4": 190,
+        "5": 269
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "5498603",
+      "source_sha256": {
+        "heart_rate/5498603_heartrate.txt": "5c761d785824a5260b10bcd3db9003cd2e99c2bd2fcc19b33672bb18bf95545d",
+        "labels/5498603_labeled_sleep.txt": "0bdc0d01ac2317acfb68fc6350e43e52cc4bedbf71884964c0c6d1efc970f404"
+      },
+      "raw_hr_file_samples": 8026,
+      "hr_samples_within_label_span": 4388,
+      "hr_valid_35_220_samples_within_label_span": 4388,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 4388,
+      "label_span_seconds": 22770,
+      "per_second_hr_coverage": 0.19270970575318402,
+      "label_epochs": 759,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 15.0,
+      "label_counts": {
+        "-1": 15,
+        "0": 107,
+        "1": 43,
+        "2": 339,
+        "3": 157,
+        "5": 98
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "5797046",
+      "source_sha256": {
+        "heart_rate/5797046_heartrate.txt": "b604456fa323da8647a1be531970e9cb1bc2ecbe3332fab3956ee2099e5ab295",
+        "labels/5797046_labeled_sleep.txt": "65322b3f4809bf0db23d8c2c308e9e420e8dee3c00362e101bc9ed7cebe5a521"
+      },
+      "raw_hr_file_samples": 12329,
+      "hr_samples_within_label_span": 5588,
+      "hr_valid_35_220_samples_within_label_span": 5588,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5588,
+      "label_span_seconds": 28860,
+      "per_second_hr_coverage": 0.19362439362439363,
+      "label_epochs": 962,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 13.999969950000377,
+      "label_counts": {
+        "-1": 23,
+        "0": 79,
+        "1": 52,
+        "2": 531,
+        "3": 129,
+        "5": 148
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "6220552",
+      "source_sha256": {
+        "heart_rate/6220552_heartrate.txt": "ccd00eb897af251d8f3b318338a5c5f30535666455a38fd7d0d7bb0f43367f97",
+        "labels/6220552_labeled_sleep.txt": "14e849b5a449fc436fdfddd4c72ed4b359482c4e5483e5bcbe2da8ee8f02fdf7"
+      },
+      "raw_hr_file_samples": 7113,
+      "hr_samples_within_label_span": 5696,
+      "hr_valid_35_220_samples_within_label_span": 5696,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5696,
+      "label_span_seconds": 29460,
+      "per_second_hr_coverage": 0.193346911065852,
+      "label_epochs": 982,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 11.0,
+      "label_counts": {
+        "-1": 27,
+        "0": 53,
+        "1": 49,
+        "2": 531,
+        "3": 181,
+        "5": 141
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "759667",
+      "source_sha256": {
+        "heart_rate/759667_heartrate.txt": "11acb925eff586d9d52c13518de7ab8f68666cc781d9652798cc1b70f4091ef9",
+        "labels/759667_labeled_sleep.txt": "e82238ed85367240b601edcd60802d640b820e1d542cbbbb17f3f0ce23d9d419"
+      },
+      "raw_hr_file_samples": 4372,
+      "hr_samples_within_label_span": 2849,
+      "hr_valid_35_220_samples_within_label_span": 2849,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 2849,
+      "label_span_seconds": 14250,
+      "per_second_hr_coverage": 0.1999298245614035,
+      "label_epochs": 475,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 9.000030100000004,
+      "label_counts": {
+        "0": 18,
+        "1": 19,
+        "2": 138,
+        "3": 139,
+        "5": 161
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "7749105",
+      "source_sha256": {
+        "heart_rate/7749105_heartrate.txt": "dc79b8371afdbe00d32e71b7d022a0b5369f5fef3a585c3ab492f2e18912fceb",
+        "labels/7749105_labeled_sleep.txt": "13be3a033e2316561a80f879e8e1a0780154db23346571946ef92b4b715f40cf"
+      },
+      "raw_hr_file_samples": 2379,
+      "hr_samples_within_label_span": 836,
+      "hr_valid_35_220_samples_within_label_span": 836,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 836,
+      "label_span_seconds": 28800,
+      "per_second_hr_coverage": 0.029027777777777777,
+      "label_epochs": 960,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 476.37472010000056,
+      "label_counts": {
+        "-1": 15,
+        "0": 205,
+        "1": 25,
+        "2": 364,
+        "3": 133,
+        "5": 218
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "781756",
+      "source_sha256": {
+        "heart_rate/781756_heartrate.txt": "bff3c34446b48bb0f7b3641385036c84197ca1d10b634d8eb6f3654ef89a03b1",
+        "labels/781756_labeled_sleep.txt": "afafe3b32980def187f34d8c09dbe88aaf7aae31e6908d9b95ad06d33f4a61c2"
+      },
+      "raw_hr_file_samples": 18015,
+      "hr_samples_within_label_span": 16971,
+      "hr_valid_35_220_samples_within_label_span": 16971,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5657,
+      "label_span_seconds": 29430,
+      "per_second_hr_coverage": 0.19221882432891607,
+      "label_epochs": 981,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 2,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 32.0,
+      "label_counts": {
+        "0": 83,
+        "1": 179,
+        "2": 461,
+        "3": 23,
+        "5": 235
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "8000685",
+      "source_sha256": {
+        "heart_rate/8000685_heartrate.txt": "e55de33f616651c28dde4ab6e39cdcfce09aea71134e6637fab5cfde4470d024",
+        "labels/8000685_labeled_sleep.txt": "dd7a8d14dbf35c7e56e8391b7de15e30a05fc067427552a7eeb37ec922a90a71"
+      },
+      "raw_hr_file_samples": 7037,
+      "hr_samples_within_label_span": 5586,
+      "hr_valid_35_220_samples_within_label_span": 5586,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5586,
+      "label_span_seconds": 28950,
+      "per_second_hr_coverage": 0.19295336787564768,
+      "label_epochs": 965,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 23.0,
+      "label_counts": {
+        "-1": 8,
+        "0": 33,
+        "1": 70,
+        "2": 531,
+        "3": 66,
+        "5": 257
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "8173033",
+      "source_sha256": {
+        "heart_rate/8173033_heartrate.txt": "cf506dd0d701680ecff05f23e56c6ab155b294b5a8d1ff4f68e9e28ca0a36b3c",
+        "labels/8173033_labeled_sleep.txt": "f2d3fe32311a35161978d6d3bc85c65535e42081eda60948ee6b8cb6c25f1af7"
+      },
+      "raw_hr_file_samples": 6022,
+      "hr_samples_within_label_span": 5657,
+      "hr_valid_35_220_samples_within_label_span": 5657,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5657,
+      "label_span_seconds": 29550,
+      "per_second_hr_coverage": 0.1914382402707276,
+      "label_epochs": 985,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 25.0,
+      "label_counts": {
+        "-1": 30,
+        "0": 29,
+        "1": 86,
+        "2": 441,
+        "3": 193,
+        "5": 206
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "8258170",
+      "source_sha256": {
+        "heart_rate/8258170_heartrate.txt": "9b6916730ed38d5481c0d9bdf139ce9ec6f1a835bd0f090355dc312c76a63729",
+        "labels/8258170_labeled_sleep.txt": "caee858de45cd29b86cc21503a69e5991bfeeecd534052d03f346a3b049d3b44"
+      },
+      "raw_hr_file_samples": 6380,
+      "hr_samples_within_label_span": 5630,
+      "hr_valid_35_220_samples_within_label_span": 5630,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5630,
+      "label_span_seconds": 29160,
+      "per_second_hr_coverage": 0.19307270233196158,
+      "label_epochs": 972,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 31.0,
+      "label_counts": {
+        "0": 95,
+        "1": 48,
+        "2": 400,
+        "3": 49,
+        "4": 83,
+        "5": 297
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "844359",
+      "source_sha256": {
+        "heart_rate/844359_heartrate.txt": "192549983fab7d0c2ef95e752541c2f333f4c841b9e424f278e771533e7c2467",
+        "labels/844359_labeled_sleep.txt": "a54486d4870231a0c68452eeabbd7d57aabd7acc680c264f3802bdb9a6c65e42"
+      },
+      "raw_hr_file_samples": 7156,
+      "hr_samples_within_label_span": 5473,
+      "hr_valid_35_220_samples_within_label_span": 5473,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5473,
+      "label_span_seconds": 28470,
+      "per_second_hr_coverage": 0.19223744292237444,
+      "label_epochs": 949,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 15.0,
+      "label_counts": {
+        "-1": 52,
+        "0": 93,
+        "1": 75,
+        "2": 416,
+        "3": 114,
+        "5": 199
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "8530312",
+      "source_sha256": {
+        "heart_rate/8530312_heartrate.txt": "b0ca407ad0537f72988564bf6666320ccb52564e2d540d6c25b3cbe51242a4e8",
+        "labels/8530312_labeled_sleep.txt": "de1de085634a200f8e30f078035098931d91600cddb3c3e3ffc84f87b4b6b721"
+      },
+      "raw_hr_file_samples": 7129,
+      "hr_samples_within_label_span": 5532,
+      "hr_valid_35_220_samples_within_label_span": 5532,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5532,
+      "label_span_seconds": 28980,
+      "per_second_hr_coverage": 0.19089026915113871,
+      "label_epochs": 966,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 24.0,
+      "label_counts": {
+        "-1": 19,
+        "0": 78,
+        "1": 72,
+        "2": 431,
+        "3": 103,
+        "5": 263
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "8686948",
+      "source_sha256": {
+        "heart_rate/8686948_heartrate.txt": "22d737b6350bed5a70be35530820cd5c62f78847ea50550e131c7255b739f92d",
+        "labels/8686948_labeled_sleep.txt": "0014bd67a50f729da036bcba954c0938e3dbed63804ac903286932d405777d2d"
+      },
+      "raw_hr_file_samples": 6669,
+      "hr_samples_within_label_span": 5623,
+      "hr_valid_35_220_samples_within_label_span": 5623,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5623,
+      "label_span_seconds": 29130,
+      "per_second_hr_coverage": 0.19303123927222796,
+      "label_epochs": 971,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 14.0,
+      "label_counts": {
+        "-1": 16,
+        "0": 49,
+        "1": 68,
+        "2": 508,
+        "3": 171,
+        "5": 159
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "8692923",
+      "source_sha256": {
+        "heart_rate/8692923_heartrate.txt": "f4b857aff674373a6a559c407529ff209bc60f238e26c4d18f661c68327c85bd",
+        "labels/8692923_labeled_sleep.txt": "2572858c6644e660671236579c6d0f31333b285fe339e73f7c0b6ddf0ef7ff0d"
+      },
+      "raw_hr_file_samples": 7569,
+      "hr_samples_within_label_span": 5542,
+      "hr_valid_35_220_samples_within_label_span": 5542,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5542,
+      "label_span_seconds": 28950,
+      "per_second_hr_coverage": 0.191433506044905,
+      "label_epochs": 965,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 17.000000000000057,
+      "label_counts": {
+        "-1": 29,
+        "0": 110,
+        "1": 38,
+        "2": 439,
+        "3": 142,
+        "5": 207
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "9106476",
+      "source_sha256": {
+        "heart_rate/9106476_heartrate.txt": "ee6a39842ff71e24e5dbd2e8ef12b70ce1afdd026d2e4ab4f378c7d819c12516",
+        "labels/9106476_labeled_sleep.txt": "21911940e6b8b314004d39a039fd4582b7d83bd63b6724d16e28a7e99fc6d629"
+      },
+      "raw_hr_file_samples": 8031,
+      "hr_samples_within_label_span": 5624,
+      "hr_valid_35_220_samples_within_label_span": 5624,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5624,
+      "label_span_seconds": 29250,
+      "per_second_hr_coverage": 0.1922735042735043,
+      "label_epochs": 975,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 11.000029800000448,
+      "label_counts": {
+        "-1": 14,
+        "0": 87,
+        "1": 61,
+        "2": 566,
+        "3": 159,
+        "5": 88
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "9618981",
+      "source_sha256": {
+        "heart_rate/9618981_heartrate.txt": "de4da3e112a473d5ae212b302b89b99542580793afc2794388fc49fbd047c731",
+        "labels/9618981_labeled_sleep.txt": "68263f683415e11861005d32ff4f6ca1762e26ce519ef84bec9413b2afdb9187"
+      },
+      "raw_hr_file_samples": 6346,
+      "hr_samples_within_label_span": 5426,
+      "hr_valid_35_220_samples_within_label_span": 5426,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 5426,
+      "label_span_seconds": 28350,
+      "per_second_hr_coverage": 0.19139329805996472,
+      "label_epochs": 945,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 0,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 28.0,
+      "label_counts": {
+        "0": 94,
+        "1": 165,
+        "2": 348,
+        "3": 25,
+        "4": 83,
+        "5": 230
+      },
+      "label_grid_gaps": 0
+    },
+    {
+      "subject_id": "9961348",
+      "source_sha256": {
+        "heart_rate/9961348_heartrate.txt": "9427e712ffb4d2ef3e83e6606f6e2a7fb78b8247de5fb5e16e58453b3708b5c6",
+        "labels/9961348_labeled_sleep.txt": "e40ec17850e67c13e0c8b2e5fff9186777cc31d4d5fed98f144238df75af87ca"
+      },
+      "raw_hr_file_samples": 15993,
+      "hr_samples_within_label_span": 12030,
+      "hr_valid_35_220_samples_within_label_span": 12030,
+      "hr_below_35_samples_within_label_span": 0,
+      "hr_above_220_samples_within_label_span": 0,
+      "valid_unique_hr_seconds_within_label_span": 4010,
+      "label_span_seconds": 21600,
+      "per_second_hr_coverage": 0.18564814814814815,
+      "label_epochs": 720,
+      "epochs_with_at_least_15_observed_hr_seconds": 0,
+      "maximum_observed_hr_seconds_in_label_epoch": 7,
+      "in_label_span_hr_timestamp_nonpositive_differences": 2,
+      "in_label_span_hr_timestamp_median_interval_s": 5.0,
+      "in_label_span_hr_timestamp_max_interval_s": 130.99996996000027,
+      "label_counts": {
+        "0": 71,
+        "1": 60,
+        "2": 369,
+        "3": 26,
+        "5": 194
+      },
+      "label_grid_gaps": 0
+    }
+  ]
+}

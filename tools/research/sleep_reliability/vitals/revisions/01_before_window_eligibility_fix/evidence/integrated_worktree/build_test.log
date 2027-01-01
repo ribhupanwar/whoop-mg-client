@@ -1,0 +1,82 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-7B98D4A3B5AB6CB9.txt
+[4/26] Emitting module Strap
+[5/30] Compiling Strap InputAdapters.swift
+[6/30] Compiling Strap JournalStore.swift
+[7/30] Compiling Strap Recovery.swift
+[8/30] Compiling Strap Respiration.swift
+[9/30] Compiling Strap DailyAnalysis.swift
+[10/30] Compiling Strap Gen5Frame.swift
+[11/30] Compiling Strap HealthMonitor.swift
+[12/30] Compiling Strap Hrv.swift
+[13/30] Compiling Strap SleepHRPoint.swift
+[14/30] Compiling Strap SleepReliabilityV5.swift
+[15/30] Compiling Strap V18Record.swift
+[16/30] Compiling Strap WhoopImportedDay.swift
+[17/30] Compiling Strap AppStore.swift
+[18/30] Compiling Strap BandChecksums.swift
+[19/30] Compiling Strap ContactState.swift
+[20/30] Compiling Strap CoreTypes.swift
+[21/31] Wrapping AST for Strap for debugging
+[23/34] Emitting module StrapTests
+[24/34] Compiling StrapTests HealthMonitorNightBindingRegressionTests.swift
+[25/34] Compiling StrapTests RespirationAvailabilityRegressionTests.swift
+[26/35] /tmp/strap-vitals-e7wmqo9p/.build/x86_64-unknown-linux-gnu/debug/StrapVitalsReviewPackageDiscoveredTests.derived/all-discovered-tests.swift
+[27/35] Write sources
+[28/35] Wrapping AST for StrapTests for debugging
+[30/38] Compiling StrapVitalsReviewPackageDiscoveredTests all-discovered-tests.swift
+[31/38] Emitting module StrapVitalsReviewPackageDiscoveredTests
+[32/38] Compiling StrapVitalsReviewPackageDiscoveredTests StrapTests.swift
+[33/39] /tmp/strap-vitals-e7wmqo9p/.build/x86_64-unknown-linux-gnu/debug/StrapVitalsReviewPackageTests.derived/runner.swift
+[34/39] Write sources
+[35/39] Wrapping AST for StrapVitalsReviewPackageDiscoveredTests for debugging
+[37/41] Compiling StrapVitalsReviewPackageTests runner.swift
+[38/41] Emitting module StrapVitalsReviewPackageTests
+[39/42] Wrapping AST for StrapVitalsReviewPackageTests for debugging
+[40/42] Write Objects.LinkFileList
+[41/42] Linking StrapVitalsReviewPackageTests.xctest
+Build complete! (15.20s)
+Test Suite 'All tests' started at 2026-12-07 20:09:16.693
+Test Suite 'debug.xctest' started at 2026-12-07 20:09:16.695
+Test Suite 'HealthMonitorNightBindingRegressionTests' started at 2026-12-07 20:09:16.695
+Test Case 'HealthMonitorNightBindingRegressionTests.testLegacyCurrentCalendarKeyIsAcceptedOnlyForExactBounds' started at 2026-12-07 20:09:16.695
+Test Case 'HealthMonitorNightBindingRegressionTests.testLegacyCurrentCalendarKeyIsAcceptedOnlyForExactBounds' passed (0.008 seconds)
+Test Case 'HealthMonitorNightBindingRegressionTests.testMissingOrInvalidRecordedZoneUsesProvidedCalendar' started at 2026-12-07 20:09:16.703
+Test Case 'HealthMonitorNightBindingRegressionTests.testMissingOrInvalidRecordedZoneUsesProvidedCalendar' passed (0.006 seconds)
+Test Case 'HealthMonitorNightBindingRegressionTests.testRecordedKeyWinsOverAliasAndAliasCannotEnterItsOwnBaseline' started at 2026-12-07 20:09:16.708
+Test Case 'HealthMonitorNightBindingRegressionTests.testRecordedKeyWinsOverAliasAndAliasCannotEnterItsOwnBaseline' passed (0.003 seconds)
+Test Case 'HealthMonitorNightBindingRegressionTests.testRecordedNightRemainsVisibleAfterTravelChangesCalendarDate' started at 2026-12-07 20:09:16.712
+Test Case 'HealthMonitorNightBindingRegressionTests.testRecordedNightRemainsVisibleAfterTravelChangesCalendarDate' passed (0.116 seconds)
+Test Case 'HealthMonitorNightBindingRegressionTests.testTimezoneFallbackDoesNotRelaxMetricQualification' started at 2026-12-07 20:09:16.833
+Test Case 'HealthMonitorNightBindingRegressionTests.testTimezoneFallbackDoesNotRelaxMetricQualification' passed (0.024 seconds)
+Test Suite 'HealthMonitorNightBindingRegressionTests' passed at 2026-12-07 20:09:16.857
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.156 (0.156) seconds
+Test Suite 'RespirationAvailabilityRegressionTests' started at 2026-12-07 20:09:16.858
+Test Case 'RespirationAvailabilityRegressionTests.testActiveReadingExplainsExactNightFailure' started at 2026-12-07 20:09:16.858
+Test Case 'RespirationAvailabilityRegressionTests.testActiveReadingExplainsExactNightFailure' passed (0.008 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testFailureExplanationWinsOverExistingSevenNightReference' started at 2026-12-07 20:09:16.865
+Test Case 'RespirationAvailabilityRegressionTests.testFailureExplanationWinsOverExistingSevenNightReference' passed (0.003 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testGenuinelyShortSignalRetainsTheDurationExplanation' started at 2026-12-07 20:09:16.868
+Test Case 'RespirationAvailabilityRegressionTests.testGenuinelyShortSignalRetainsTheDurationExplanation' passed (0.002 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testImportedDisplayRateDoesNotInheritLocalFailureReason' started at 2026-12-07 20:09:16.871
+Test Case 'RespirationAvailabilityRegressionTests.testImportedDisplayRateDoesNotInheritLocalFailureReason' passed (0.001 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testLegacyReasonFillRequiresSameKnownBounds' started at 2026-12-07 20:09:16.871
+Test Case 'RespirationAvailabilityRegressionTests.testLegacyReasonFillRequiresSameKnownBounds' passed (0.001 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testLongFlatSignalDoesNotClaimItsRecordingWasTooShort' started at 2026-12-07 20:09:16.873
+Test Case 'RespirationAvailabilityRegressionTests.testLongFlatSignalDoesNotClaimItsRecordingWasTooShort' passed (0.027 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testMessageChangesPreserveSupportedSyntheticOutput' started at 2026-12-07 20:09:16.900
+Test Case 'RespirationAvailabilityRegressionTests.testMessageChangesPreserveSupportedSyntheticOutput' passed (0.029 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne' started at 2026-12-07 20:09:16.929
+Test Case 'RespirationAvailabilityRegressionTests.testOptionalReasonSurvivesEncodingAndLegacyRecordsDecodeWithoutOne' passed (0.001 seconds)
+Test Case 'RespirationAvailabilityRegressionTests.testReasonMovesWithTheAtomicRespiratoryGroup' started at 2026-12-07 20:09:16.930
+Test Case 'RespirationAvailabilityRegressionTests.testReasonMovesWithTheAtomicRespiratoryGroup' passed (0.001 seconds)
+Test Suite 'RespirationAvailabilityRegressionTests' passed at 2026-12-07 20:09:16.931
+	 Executed 9 tests, with 0 failures (0 unexpected) in 0.074 (0.074) seconds
+Test Suite 'debug.xctest' passed at 2026-12-07 20:09:16.931
+	 Executed 14 tests, with 0 failures (0 unexpected) in 0.23 (0.23) seconds
+Test Suite 'All tests' passed at 2026-12-07 20:09:16.931
+	 Executed 14 tests, with 0 failures (0 unexpected) in 0.23 (0.23) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.0.3 (18c42c19cac3faf)
+✔ Test run with 0 tests passed after 0.001 seconds.

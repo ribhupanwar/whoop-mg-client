@@ -1,0 +1,495 @@
+{
+  "baseline_commit": "b691b6aae15f76c8529c53ef4fc2ae1ae2729d79",
+  "changed_swift_file_count": 25,
+  "files": [
+    {
+      "baseline_blob": "2269fb14a071e1839244b58def2bee7c39af201d",
+      "line_count": 84,
+      "path": "ios/Shared/StrapDesign.swift",
+      "working_git_blob": "45fa3c51261684168c6b70f70c23066fab243b5e",
+      "working_sha256": "51f5b85c3f3d50149f5a4af99fc16a5f2f64f541737a5b79e85715fd451b815d"
+    },
+    {
+      "baseline_blob": "b2990ad4fe0d6fa9adf9b0bc1feed95b88480dcf",
+      "line_count": 38,
+      "path": "ios/Strap/ActivityDeleteReveal.swift",
+      "working_git_blob": "10375ee95930237adfb6c48400adb7bd5ca7bdbd",
+      "working_sha256": "b7b7efef54d72cb19d8431f9ecc0edf19d61f83497348215da40085dc807032e"
+    },
+    {
+      "baseline_blob": null,
+      "line_count": 426,
+      "path": "ios/Strap/ActivityDetailView.swift",
+      "working_git_blob": "35da19eb43d9319c68d81e6361809f7edd220d92",
+      "working_sha256": "e49f88c76796470beab3669c30e13ead937d508841de2bb2c3e3b0a828ffde43"
+    },
+    {
+      "baseline_blob": "85ebc1522a18fbe7aa5c1a14ec25780e58c563ab",
+      "line_count": 1046,
+      "path": "ios/Strap/Components.swift",
+      "working_git_blob": "bdcc9feedf4dfaa47dfeea00cf53a6cf5dcc28ef",
+      "working_sha256": "e983042f354f8aa0671eaa4f3c0425151f87e568560c668c7e06b38d20e09d8e"
+    },
+    {
+      "baseline_blob": "ccaa2523b54e82d1cad22731c558c696b61efa3c",
+      "line_count": 650,
+      "path": "ios/Strap/DeviceSettingsView.swift",
+      "working_git_blob": "6aa7447da43bdcb731d09c34a422afc3f7b51bd3",
+      "working_sha256": "8bb2e3384e0065d000ee401ef6e24d3866c849386cbdeec1e2d7d9837df11e1d"
+    },
+    {
+      "baseline_blob": "71a59add750d8096e523566c9b3bd00e350f3746",
+      "line_count": 1278,
+      "path": "ios/Strap/GPSRunView.swift",
+      "working_git_blob": "bdfc6fa7fa649d586458ff2b4fd5db2bfce5cf07",
+      "working_sha256": "ff7441e51dfc10c35b4bbcd574fbe2fb5280ac53b0c2d0e7874d431f890363c9"
+    },
+    {
+      "baseline_blob": "5d16ec994e1bc115e233b5df7763c72ed348967f",
+      "line_count": 1076,
+      "path": "ios/Strap/HealthView.swift",
+      "working_git_blob": "d00ec185fac066045c1cc529c0b91db93cbc20f2",
+      "working_sha256": "e46cddabe1e9527a8d24b4fd8159d81d702bcc2458ae968845c4e7920cca6983"
+    },
+    {
+      "baseline_blob": "289be05de83c6e0c47db455bd5f6149615c1206e",
+      "line_count": 627,
+      "path": "ios/Strap/HealthspanView.swift",
+      "working_git_blob": "3377f5141ae56c04812098490d76e02bdd59bff1",
+      "working_sha256": "203c602bf7a1559a8724e23d9b32dd75cc739798225647ed6f1b6fe5e67b92df"
+    },
+    {
+      "baseline_blob": null,
+      "line_count": 28,
+      "path": "ios/Strap/HomeSleepPresentation.swift",
+      "working_git_blob": "f2909e5bd4bef068546e1be3c4d06efad6963abe",
+      "working_sha256": "02928de2561f4798fa3865d9bd7559422c57a130336773dff39f401faf59185e"
+    },
+    {
+      "baseline_blob": "e9a043fb7458adbf5874f73f00ec17032593fd32",
+      "line_count": 1883,
+      "path": "ios/Strap/HomeView.swift",
+      "working_git_blob": "f03936bf29c8682f6dbf7a97e75164896b8263be",
+      "working_sha256": "5b1ec692ace11a165f1f855968cc05b24bf97db39d54e921055f47d118ff17af"
+    },
+    {
+      "baseline_blob": "5d25ad0dd9be3240040a4a36c94947ac1f8f56b2",
+      "line_count": 509,
+      "path": "ios/Strap/MetricDetailView.swift",
+      "working_git_blob": "9b80ea0183375999603a46a5ec872fd6fc6b5917",
+      "working_sha256": "880fd0ea38123c9654e211f1df2e55fae1ab94f895412b696f934a25566ef745"
+    },
+    {
+      "baseline_blob": "e8d12e2c9c7224a8de1d761926b44f664efa9091",
+      "line_count": 640,
+      "path": "ios/Strap/MetricHistoryView.swift",
+      "working_git_blob": "0079db15a228c4032402d25bab4436e5a8338269",
+      "working_sha256": "e61686beac0a238f51217d6a9795d70f207a16c8d0ad8d4bd0d5ba16200f5baa"
+    },
+    {
+      "baseline_blob": "b2e6004622b47a6066e48212c78a51f4165b41d9",
+      "line_count": 351,
+      "path": "ios/Strap/ProfileView.swift",
+      "working_git_blob": "61ba3044805f9e3492244c7d5996c442db4f49cd",
+      "working_sha256": "4c98751076ac12793e3b475079379453456269612fe7d2f17fa10eec5a658b0d"
+    },
+    {
+      "baseline_blob": "4ad4446708c53efafe1d31eb7960435b7891b096",
+      "line_count": 528,
+      "path": "ios/Strap/RootView.swift",
+      "working_git_blob": "4518d7d6fdeba4c4643942a35e8303768ca05ec3",
+      "working_sha256": "f71a0cb30bf3f9e0c381a465b4c19d469d487b0ce0565134abc147dc340cea1f"
+    },
+    {
+      "baseline_blob": "efdcec5e6136c9bf8cfd21d4b652f566aad00ab0",
+      "line_count": 1574,
+      "path": "ios/Strap/SleepAnalysisView.swift",
+      "working_git_blob": "4124e86b2fce1d3b764efb44e6e4bc59fc33a747",
+      "working_sha256": "a0750e3e96b72b164119adff7e82759f50fd43fdc1eecd64fde7dd0a99d9d147"
+    },
+    {
+      "baseline_blob": "e63c4577131633c8c39804c6dfb91af6d146395a",
+      "line_count": 147,
+      "path": "ios/Strap/SleepHeartRateChart.swift",
+      "working_git_blob": "83d903dd874124637e164f585380e01315a8bf7a",
+      "working_sha256": "b868aaf493e062521bf0ba65da17ee7d3d8e5d5f41565a576e1d8d27aa2958de"
+    },
+    {
+      "baseline_blob": "9d30f9c4dad22d31a63ccc12d509728edba1af1f",
+      "line_count": 243,
+      "path": "ios/Strap/SleepTimelineChart.swift",
+      "working_git_blob": "c52ad5ab3b28d6a18f0f429ef2f7a1172e0afee6",
+      "working_sha256": "aa1bf6c275d52b9427e41b83e6f095b047c6b1b70d3fda8dd0ef8be786b2baae"
+    },
+    {
+      "baseline_blob": "677cbe49b0906a5018ef34e5352918b0e72e80af",
+      "line_count": 30,
+      "path": "ios/Strap/StrapTypography.swift",
+      "working_git_blob": "b2b1fa6538e00bce6d6f985261282ac034ab5305",
+      "working_sha256": "acac94cde5c12670dc09b2a98c1c98bd824ab5af4327477075454ee82f2e77c4"
+    },
+    {
+      "baseline_blob": "774ce902986170aed37ba7a93f09ffb8a681bb3d",
+      "line_count": 488,
+      "path": "ios/Strap/StressView.swift",
+      "working_git_blob": "3a5142faf2296b76a037d957e4f838424f3df1c1",
+      "working_sha256": "b15f0cabb83c0a8f128baf791992100414e4d054b407841ad19255bd0fbf90a7"
+    },
+    {
+      "baseline_blob": "5d5d4c30993266ff7fde3d86caad4d9e415939fd",
+      "line_count": 156,
+      "path": "ios/Strap/Theme.swift",
+      "working_git_blob": "4561a69cddb5be836e2ddf51ac790335b43ad42b",
+      "working_sha256": "2fc0ae969633130d211678f8c32cd8efb25be9682b956998c17f24ffe218d8bc"
+    },
+    {
+      "baseline_blob": null,
+      "line_count": 84,
+      "path": "ios/Strap/VisualCaptureFixtures.swift",
+      "working_git_blob": "cec9f71972cbc84e93bb129f293d8a3e5ad11263",
+      "working_sha256": "ac4f88e6e3c29c8b650fc1cf13121e64f8e19387eb9a96b4c5e8a594eb3810a8"
+    },
+    {
+      "baseline_blob": null,
+      "line_count": 46,
+      "path": "ios/StrapTests/HomeSleepPresentationTests.swift",
+      "working_git_blob": "4bde845ebd0e735643b266a349807b32c6cc8e26",
+      "working_sha256": "f6a1c5bb9b242b0d6648fc14661a9ff748c362e5e7e98bbeba45de97d5e8ac03"
+    },
+    {
+      "baseline_blob": "19706b3d5d28ae69da96dde3ad02ddf64e505753",
+      "line_count": 68,
+      "path": "ios/StrapUITests/ProfileTests.swift",
+      "working_git_blob": "0ee012e8ef851fc1b929d54e8fe959fd801ce46e",
+      "working_sha256": "458106cf4b635500218ce6695451ad1e37a06d5fc9312381928fc2bf79e4050b"
+    },
+    {
+      "baseline_blob": "0c3e5014eb4603ecede03a230bd2707988857d30",
+      "line_count": 409,
+      "path": "ios/StrapUITests/VisualCaptureTests.swift",
+      "working_git_blob": "aa951fe59f216f2ba91732630625ae19cd9ff9ee",
+      "working_sha256": "ea58f91843f23630596c8e9f1d5c1d45b8733d321ad30f76a9a49e677cda033f"
+    },
+    {
+      "baseline_blob": "df65e92eb705159ea8c789101a44b668a28d7ef8",
+      "line_count": 477,
+      "path": "ios/StrapWatchExtension/WatchRunningView.swift",
+      "working_git_blob": "8d8a3b290a9892b935e39e7347631423f9d2193f",
+      "working_sha256": "a9b296d760dfb08e92e80e7c5656a07626001bf8f3b78db7d6e8cb93c9e358ad"
+    }
+  ],
+  "limitations": [
+    "Snapshot only: later edits require refreshed hashes",
+    "New untracked Swift sources and tests are included; null baseline blob means absent at baseline",
+    "No SwiftUI or hardware execution inferred from file presence",
+    "Source references in the state matrix refer to this snapshot; immutable baseline URLs remain baseline evidence",
+    "No source file content or private image bytes included"
+  ],
+  "schema_version": 2,
+  "snapshot_utc": "2026-12-08T01:42:06+00:00",
+  "state_matrix_referenced_source_count": 43,
+  "state_matrix_referenced_sources": [
+    {
+      "baseline_blob": null,
+      "line_count": 426,
+      "path": "ios/Strap/ActivityDetailView.swift",
+      "working_git_blob": "35da19eb43d9319c68d81e6361809f7edd220d92",
+      "working_sha256": "e49f88c76796470beab3669c30e13ead937d508841de2bb2c3e3b0a828ffde43"
+    },
+    {
+      "baseline_blob": "400389424e89940dd6242ca4b6a7ca96d3afa89e",
+      "line_count": 288,
+      "path": "ios/Strap/ActivityLoggerView.swift",
+      "working_git_blob": "400389424e89940dd6242ca4b6a7ca96d3afa89e",
+      "working_sha256": "82792fd30a0b4ab1dc9097ecbada9aa659754d8bff3d9d40a99615af66c0a3ab"
+    },
+    {
+      "baseline_blob": "22723007f086ed427b8ca550dd1cd1da5a492141",
+      "line_count": 202,
+      "path": "ios/Strap/Analysis/HealthMonitor.swift",
+      "working_git_blob": "22723007f086ed427b8ca550dd1cd1da5a492141",
+      "working_sha256": "054304d92aff8bdc1d6bef1ac43911dff68daa23b020339f2c9a81a5b8c85192"
+    },
+    {
+      "baseline_blob": "e13997bccfe4872b0719916087bc9ca5af0629fd",
+      "line_count": 171,
+      "path": "ios/Strap/Band/BandDevicePresentation.swift",
+      "working_git_blob": "e13997bccfe4872b0719916087bc9ca5af0629fd",
+      "working_sha256": "7b87d42158dc453f75633f7283f525b350464008579521d433162c32d51b8611"
+    },
+    {
+      "baseline_blob": "1af25263c013a7e441b1b5565334077d37960aa7",
+      "line_count": 240,
+      "path": "ios/Strap/Band/PairDeviceView.swift",
+      "working_git_blob": "1af25263c013a7e441b1b5565334077d37960aa7",
+      "working_sha256": "954138c86d26322e735bc4ed79431f2516fedbb8bdbb566ed5556d882b181947"
+    },
+    {
+      "baseline_blob": "5ff5b5388652bc9c08ae2dc23a8f1012ea975b8d",
+      "line_count": 103,
+      "path": "ios/Strap/DashboardCustomizeSheet.swift",
+      "working_git_blob": "5ff5b5388652bc9c08ae2dc23a8f1012ea975b8d",
+      "working_sha256": "13f96ac1e8512ffb7415a5e4fa3ecbb63b66b8990b791ec99c33d0f1eefc7446"
+    },
+    {
+      "baseline_blob": "f0424cc96c718e8ac6c3f1287b95174986ea63ef",
+      "line_count": 302,
+      "path": "ios/Strap/DashboardRows.swift",
+      "working_git_blob": "f0424cc96c718e8ac6c3f1287b95174986ea63ef",
+      "working_sha256": "e0aace6a7b07e3cda806a34658f669ff9448514b4f2cabd91b483f650fb6d3f3"
+    },
+    {
+      "baseline_blob": "46d4d683b934cb3cfb7a97fa4bbb756bfe1a2c24",
+      "line_count": 39,
+      "path": "ios/Strap/DataQualityView.swift",
+      "working_git_blob": "46d4d683b934cb3cfb7a97fa4bbb756bfe1a2c24",
+      "working_sha256": "4c0c00ce0145fb8abc30d96c42e55c2dce74788575b8694d99a0e4bf4f021b01"
+    },
+    {
+      "baseline_blob": "b87f00f5aabae34671c2077eeb490d6c5c188ccf",
+      "line_count": 121,
+      "path": "ios/Strap/DayStreakView.swift",
+      "working_git_blob": "b87f00f5aabae34671c2077eeb490d6c5c188ccf",
+      "working_sha256": "91d4f5532dfd5bce26420545963ce6b7125326a49ca3be25ac39a14c5ed9c1ed"
+    },
+    {
+      "baseline_blob": "ccaa2523b54e82d1cad22731c558c696b61efa3c",
+      "line_count": 650,
+      "path": "ios/Strap/DeviceSettingsView.swift",
+      "working_git_blob": "6aa7447da43bdcb731d09c34a422afc3f7b51bd3",
+      "working_sha256": "8bb2e3384e0065d000ee401ef6e24d3866c849386cbdeec1e2d7d9837df11e1d"
+    },
+    {
+      "baseline_blob": "00cd64a593dc9ce5746ee59b714338bac0716b8a",
+      "line_count": 145,
+      "path": "ios/Strap/FirmwareImageLabView.swift",
+      "working_git_blob": "00cd64a593dc9ce5746ee59b714338bac0716b8a",
+      "working_sha256": "a35780752c0e41f4917273ef252fd123b46e46d9ab580dcb5906f16452b716b6"
+    },
+    {
+      "baseline_blob": "71a59add750d8096e523566c9b3bd00e350f3746",
+      "line_count": 1278,
+      "path": "ios/Strap/GPSRunView.swift",
+      "working_git_blob": "bdfc6fa7fa649d586458ff2b4fd5db2bfce5cf07",
+      "working_sha256": "ff7441e51dfc10c35b4bbcd574fbe2fb5280ac53b0c2d0e7874d431f890363c9"
+    },
+    {
+      "baseline_blob": "1c141b3eea5a121b98305efe88a5c060ff364216",
+      "line_count": 262,
+      "path": "ios/Strap/HealthHubView.swift",
+      "working_git_blob": "1c141b3eea5a121b98305efe88a5c060ff364216",
+      "working_sha256": "0d06f98b33d33ff6231ccce361b87920152f26889b28ef34ac5a5fec6cca4b63"
+    },
+    {
+      "baseline_blob": "5d16ec994e1bc115e233b5df7763c72ed348967f",
+      "line_count": 1076,
+      "path": "ios/Strap/HealthView.swift",
+      "working_git_blob": "d00ec185fac066045c1cc529c0b91db93cbc20f2",
+      "working_sha256": "e46cddabe1e9527a8d24b4fd8159d81d702bcc2458ae968845c4e7920cca6983"
+    },
+    {
+      "baseline_blob": "289be05de83c6e0c47db455bd5f6149615c1206e",
+      "line_count": 627,
+      "path": "ios/Strap/HealthspanView.swift",
+      "working_git_blob": "3377f5141ae56c04812098490d76e02bdd59bff1",
+      "working_sha256": "203c602bf7a1559a8724e23d9b32dd75cc739798225647ed6f1b6fe5e67b92df"
+    },
+    {
+      "baseline_blob": "83a0b011947410b59f5ff82a102ea8e39ee0ee26",
+      "line_count": 75,
+      "path": "ios/Strap/HistorySyncCard.swift",
+      "working_git_blob": "83a0b011947410b59f5ff82a102ea8e39ee0ee26",
+      "working_sha256": "74d6f605c5c5f2ea4752ef233e87d85be5065f112a6786058e7c783d106c2a5f"
+    },
+    {
+      "baseline_blob": null,
+      "line_count": 28,
+      "path": "ios/Strap/HomeSleepPresentation.swift",
+      "working_git_blob": "f2909e5bd4bef068546e1be3c4d06efad6963abe",
+      "working_sha256": "02928de2561f4798fa3865d9bd7559422c57a130336773dff39f401faf59185e"
+    },
+    {
+      "baseline_blob": "e9a043fb7458adbf5874f73f00ec17032593fd32",
+      "line_count": 1883,
+      "path": "ios/Strap/HomeView.swift",
+      "working_git_blob": "f03936bf29c8682f6dbf7a97e75164896b8263be",
+      "working_sha256": "5b1ec692ace11a165f1f855968cc05b24bf97db39d54e921055f47d118ff17af"
+    },
+    {
+      "baseline_blob": "678f48bf6528ba976cef6f3481d334ae73c54dc2",
+      "line_count": 373,
+      "path": "ios/Strap/ImportHistoryView.swift",
+      "working_git_blob": "678f48bf6528ba976cef6f3481d334ae73c54dc2",
+      "working_sha256": "9443837dcc53197db6bfa19dcc5cb42e33e447d9cf08daac95132999f897146a"
+    },
+    {
+      "baseline_blob": "042d299c9f8a63736c0966ed66d23c89d7ff4725",
+      "line_count": 268,
+      "path": "ios/Strap/JournalView.swift",
+      "working_git_blob": "042d299c9f8a63736c0966ed66d23c89d7ff4725",
+      "working_sha256": "021a84e8bd8e2c0704b1ab227f7fd7c1187a9b495abdb971774932215a0336b9"
+    },
+    {
+      "baseline_blob": "f7fd74fc2aa81f293f6d4e5781c54fd040e9d251",
+      "line_count": 66,
+      "path": "ios/Strap/ManualActivityHistoryView.swift",
+      "working_git_blob": "f7fd74fc2aa81f293f6d4e5781c54fd040e9d251",
+      "working_sha256": "e582bf9b90cddfb4d9e11ee0145727f763390712e919e5af63e4d48e31b8dfe4"
+    },
+    {
+      "baseline_blob": "5b8a3fd37997dac3c94e44d99278a96c0cb67232",
+      "line_count": 77,
+      "path": "ios/Strap/ManualActivityRevisionsView.swift",
+      "working_git_blob": "5b8a3fd37997dac3c94e44d99278a96c0cb67232",
+      "working_sha256": "9288a3cb4a8ea9ea4201ce0992e5e171b0faf0a806f04be87fc9349c11e838a7"
+    },
+    {
+      "baseline_blob": "5d25ad0dd9be3240040a4a36c94947ac1f8f56b2",
+      "line_count": 509,
+      "path": "ios/Strap/MetricDetailView.swift",
+      "working_git_blob": "9b80ea0183375999603a46a5ec872fd6fc6b5917",
+      "working_sha256": "880fd0ea38123c9654e211f1df2e55fae1ab94f895412b696f934a25566ef745"
+    },
+    {
+      "baseline_blob": "e8d12e2c9c7224a8de1d761926b44f664efa9091",
+      "line_count": 640,
+      "path": "ios/Strap/MetricHistoryView.swift",
+      "working_git_blob": "0079db15a228c4032402d25bab4436e5a8338269",
+      "working_sha256": "e61686beac0a238f51217d6a9795d70f207a16c8d0ad8d4bd0d5ba16200f5baa"
+    },
+    {
+      "baseline_blob": "590408248d70bad09f43027fe4336d8d56f27d55",
+      "line_count": 1432,
+      "path": "ios/Strap/MoreDetailViews.swift",
+      "working_git_blob": "590408248d70bad09f43027fe4336d8d56f27d55",
+      "working_sha256": "02b5836aa9ba5a4f9340038ab45e0004b439f8abe892970d3fd9fb3842c2dca4"
+    },
+    {
+      "baseline_blob": "4b4392ae090e1dbe0a261bdacf4a607d9e1d2b57",
+      "line_count": 516,
+      "path": "ios/Strap/MoreView.swift",
+      "working_git_blob": "4b4392ae090e1dbe0a261bdacf4a607d9e1d2b57",
+      "working_sha256": "19c786e7e32f93af572f62b85ec12b504cbe81e5f8bfc3b1af3074f299ebe915"
+    },
+    {
+      "baseline_blob": "7821d7a603c6500d41c7c45d6051c559c9159fd6",
+      "line_count": 129,
+      "path": "ios/Strap/PersonalAICoreView.swift",
+      "working_git_blob": "7821d7a603c6500d41c7c45d6051c559c9159fd6",
+      "working_sha256": "7f4e484a075a5a3cb0404b6fb362c4c7a819a186618e7c51c4b2d94a6f14a9cc"
+    },
+    {
+      "baseline_blob": "4adab43cb9c0f9ca530860bc9fc5a1555f1198e4",
+      "line_count": 119,
+      "path": "ios/Strap/PlanView.swift",
+      "working_git_blob": "4adab43cb9c0f9ca530860bc9fc5a1555f1198e4",
+      "working_sha256": "94c0034256882bf2072c83aa2754a05121eac0fbf81fba43949b37d396ef04e9"
+    },
+    {
+      "baseline_blob": "b2e6004622b47a6066e48212c78a51f4165b41d9",
+      "line_count": 351,
+      "path": "ios/Strap/ProfileView.swift",
+      "working_git_blob": "61ba3044805f9e3492244c7d5996c442db4f49cd",
+      "working_sha256": "4c98751076ac12793e3b475079379453456269612fe7d2f17fa10eec5a658b0d"
+    },
+    {
+      "baseline_blob": "4ad4446708c53efafe1d31eb7960435b7891b096",
+      "line_count": 528,
+      "path": "ios/Strap/RootView.swift",
+      "working_git_blob": "4518d7d6fdeba4c4643942a35e8303768ca05ec3",
+      "working_sha256": "f71a0cb30bf3f9e0c381a465b4c19d469d487b0ce0565134abc147dc340cea1f"
+    },
+    {
+      "baseline_blob": "38276d27497984b6b13581d3a3f229041a8f1294",
+      "line_count": 766,
+      "path": "ios/Strap/SettingsView.swift",
+      "working_git_blob": "38276d27497984b6b13581d3a3f229041a8f1294",
+      "working_sha256": "4dd6fcfd0b7031e218ded2229ac726b3b28bce93165382816eab2e610f06b529"
+    },
+    {
+      "baseline_blob": "efdcec5e6136c9bf8cfd21d4b652f566aad00ab0",
+      "line_count": 1574,
+      "path": "ios/Strap/SleepAnalysisView.swift",
+      "working_git_blob": "4124e86b2fce1d3b764efb44e6e4bc59fc33a747",
+      "working_sha256": "a0750e3e96b72b164119adff7e82759f50fd43fdc1eecd64fde7dd0a99d9d147"
+    },
+    {
+      "baseline_blob": "599ea9f9f27ac023a44b0df503159a1ad3b0520a",
+      "line_count": 176,
+      "path": "ios/Strap/SleepCoachView.swift",
+      "working_git_blob": "599ea9f9f27ac023a44b0df503159a1ad3b0520a",
+      "working_sha256": "4aafc04a5ed3d80369351db7e895e43d9eef7e40fe951bf2b8ac2b7eaf1f17cb"
+    },
+    {
+      "baseline_blob": "e63c4577131633c8c39804c6dfb91af6d146395a",
+      "line_count": 147,
+      "path": "ios/Strap/SleepHeartRateChart.swift",
+      "working_git_blob": "83d903dd874124637e164f585380e01315a8bf7a",
+      "working_sha256": "b868aaf493e062521bf0ba65da17ee7d3d8e5d5f41565a576e1d8d27aa2958de"
+    },
+    {
+      "baseline_blob": "5c5079bfd0e2c9ed1ba84c69246eef09e4e4b58c",
+      "line_count": 48,
+      "path": "ios/Strap/SleepRecoveryView.swift",
+      "working_git_blob": "5c5079bfd0e2c9ed1ba84c69246eef09e4e4b58c",
+      "working_sha256": "740f6d67be500ad6e63b58cff338f2fee97db927c422f918fcf8ba0e02bd25a3"
+    },
+    {
+      "baseline_blob": "8d2c669e1c94485460edcf2e882b60968426ab2b",
+      "line_count": 534,
+      "path": "ios/Strap/StrapAICoachView.swift",
+      "working_git_blob": "8d2c669e1c94485460edcf2e882b60968426ab2b",
+      "working_sha256": "fd4d91dd0285d5be75026d211c15667d417aaf2cd0135903177b06e0dbfa1add"
+    },
+    {
+      "baseline_blob": "774ce902986170aed37ba7a93f09ffb8a681bb3d",
+      "line_count": 488,
+      "path": "ios/Strap/StressView.swift",
+      "working_git_blob": "3a5142faf2296b76a037d957e4f838424f3df1c1",
+      "working_sha256": "b15f0cabb83c0a8f128baf791992100414e4d054b407841ad19255bd0fbf90a7"
+    },
+    {
+      "baseline_blob": "046606e346e5c5a4c89a8ed8a5da4a8bc11a1e01",
+      "line_count": 183,
+      "path": "ios/Strap/TrainView.swift",
+      "working_git_blob": "046606e346e5c5a4c89a8ed8a5da4a8bc11a1e01",
+      "working_sha256": "dfc29974f8cd95ac1c25e7a6623be83e9120372a4f1d0bcc90bdef22c94541c3"
+    },
+    {
+      "baseline_blob": "4956142eebfacc1771d169fbe54b74a0c0fbe558",
+      "line_count": 31,
+      "path": "ios/Strap/WatchRouteImportView.swift",
+      "working_git_blob": "4956142eebfacc1771d169fbe54b74a0c0fbe558",
+      "working_sha256": "cc90e88f656791a1c6634c4fe6efb99df6ce84585ca6a5f12343731ca958d16d"
+    },
+    {
+      "baseline_blob": null,
+      "line_count": 46,
+      "path": "ios/StrapTests/HomeSleepPresentationTests.swift",
+      "working_git_blob": "4bde845ebd0e735643b266a349807b32c6cc8e26",
+      "working_sha256": "f6a1c5bb9b242b0d6648fc14661a9ff748c362e5e7e98bbeba45de97d5e8ac03"
+    },
+    {
+      "baseline_blob": "18b8bcdd16e63ede581edf515d38485502b1183f",
+      "line_count": 701,
+      "path": "ios/StrapWatch/StrapWatchApp.swift",
+      "working_git_blob": "18b8bcdd16e63ede581edf515d38485502b1183f",
+      "working_sha256": "20278270eedc1a33b0f88d051efa04c2a60ea8c8ab853f8bed9111634c1bca99"
+    },
+    {
+      "baseline_blob": "28c56531151bc5c2e9f759efcd716d55eb5d0f45",
+      "line_count": 23,
+      "path": "ios/StrapWatch/WatchRootView.swift",
+      "working_git_blob": "28c56531151bc5c2e9f759efcd716d55eb5d0f45",
+      "working_sha256": "06d1db321847df18dfc3ad5ae3a0fd130ae841b3c9f11fab005fb823c89f0421"
+    },
+    {
+      "baseline_blob": "fde7dd209507b980c9e9183440d41aba531c13df",
+      "line_count": 277,
+      "path": "ios/project.yml",
+      "working_git_blob": "fde7dd209507b980c9e9183440d41aba531c13df",
+      "working_sha256": "6195d12e69888cbfe9aec71d280d0627c8f7889d3e3734743680dd9a8611caaa"
+    }
+  ],
+  "status": "IMPLEMENTED; uncommitted working presentation source, not a native runtime pass"
+}

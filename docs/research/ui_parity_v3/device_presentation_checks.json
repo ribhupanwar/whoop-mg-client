@@ -1,0 +1,212 @@
+{
+  "battery_cases": [
+    {
+      "accessibility": "Battery 70 percent",
+      "case": "fresh",
+      "is_current": true,
+      "is_low": false,
+      "label": "70%"
+    },
+    {
+      "accessibility": "Battery 19 percent",
+      "case": "freshLow",
+      "is_current": true,
+      "is_low": true,
+      "label": "19%"
+    },
+    {
+      "accessibility": "Battery 20 percent",
+      "case": "lowBoundary",
+      "is_current": true,
+      "is_low": false,
+      "label": "20%"
+    },
+    {
+      "accessibility": "Battery 0 percent",
+      "case": "observedZero",
+      "is_current": true,
+      "is_low": true,
+      "label": "0%"
+    },
+    {
+      "accessibility": "Battery 70 percent",
+      "case": "lastCurrentSecond",
+      "is_current": true,
+      "is_low": false,
+      "label": "70%"
+    },
+    {
+      "accessibility": "Last battery reading 19 percent",
+      "case": "expiryBoundary",
+      "is_current": false,
+      "is_low": false,
+      "label": "19% last"
+    },
+    {
+      "accessibility": "Last battery reading 19 percent",
+      "case": "stale",
+      "is_current": false,
+      "is_low": false,
+      "label": "19% last"
+    },
+    {
+      "accessibility": "Last battery reading 70 percent",
+      "case": "disconnected",
+      "is_current": false,
+      "is_low": false,
+      "label": "70% last"
+    },
+    {
+      "accessibility": "Last battery reading 70 percent",
+      "case": "noObservation",
+      "is_current": false,
+      "is_low": false,
+      "label": "70% last"
+    },
+    {
+      "accessibility": "Last battery reading 70 percent",
+      "case": "cachedOnly",
+      "is_current": false,
+      "is_low": false,
+      "label": "70% last"
+    },
+    {
+      "accessibility": "Battery level unavailable",
+      "case": "missing",
+      "is_current": false,
+      "is_low": false,
+      "label": "—"
+    },
+    {
+      "accessibility": "Last battery reading 70 percent",
+      "case": "futureObservation",
+      "is_current": false,
+      "is_low": false,
+      "label": "70% last"
+    }
+  ],
+  "checks_passed": 31,
+  "connection_cases": [
+    {
+      "case": "unpaired",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "No saved band"
+    },
+    {
+      "case": "disconnected",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "Disconnected"
+    },
+    {
+      "case": "scanning",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Searching nearby"
+    },
+    {
+      "case": "connecting",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Connecting"
+    },
+    {
+      "case": "discoveringServices",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Discovering services"
+    },
+    {
+      "case": "preparingNotifications",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Preparing band connection"
+    },
+    {
+      "case": "authenticating",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Authenticating"
+    },
+    {
+      "case": "awaitingSystemPairing",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Waiting for Bluetooth pairing"
+    },
+    {
+      "case": "ready",
+      "in_progress": false,
+      "is_ready": true,
+      "title": "Connected"
+    },
+    {
+      "case": "synchronizing",
+      "in_progress": true,
+      "is_ready": true,
+      "title": "Synchronizing"
+    },
+    {
+      "case": "reconnecting",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Reconnecting"
+    },
+    {
+      "case": "bluetoothOff",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "Bluetooth is off"
+    },
+    {
+      "case": "permissionDenied",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "Bluetooth permission denied"
+    },
+    {
+      "case": "unavailable",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "Bluetooth unavailable"
+    },
+    {
+      "case": "bluetoothStarting",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Waiting for Bluetooth"
+    },
+    {
+      "case": "failed",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "Connection failed"
+    },
+    {
+      "case": "readyStatusWithoutTransport",
+      "in_progress": false,
+      "is_ready": false,
+      "title": "Disconnected"
+    },
+    {
+      "case": "transportWithoutAcknowledgement",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Preparing band connection"
+    },
+    {
+      "case": "foundIsNotConnected",
+      "in_progress": true,
+      "is_ready": false,
+      "title": "Searching nearby"
+    }
+  ],
+  "scope": "Synthetic presentation inputs; no BLE, SwiftUI rendering or hardware verification",
+  "source_sha256": {
+    "ios/Strap/Band/BandLink.swift": "a511648db013e9538396a3ca3c0d47ed14b52735f43b23f475751de7662ba580",
+    "ios/Strap/Band/BandDevicePresentation.swift": "7b87d42158dc453f75633f7283f525b350464008579521d433162c32d51b8611"
+  },
+  "generated_source_sha256": "11224aafa11523f24b1da0b05c5194c9a4009e5fa90a4535be2ddc8170f4fcd3",
+  "compiler": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu"
+}

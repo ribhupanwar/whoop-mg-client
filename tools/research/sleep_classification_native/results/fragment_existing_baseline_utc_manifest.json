@@ -1,0 +1,20 @@
+{
+  "compiler": "Swift version 6.2.1 (swift-6.2.1-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "source_ref": "7fc6ddee",
+  "source_sha256": {
+    "ios/Strap/Protocol/V18Record.swift": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad",
+    "ios/Strap/Protocol/Gen5Frame.swift": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+    "ios/Strap/Protocol/BandChecksums.swift": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+    "ios/Strap/Analysis/Hrv.swift": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d",
+    "ios/Strap/Analysis/SleepDetect.swift": "f8cdc5ddf30820e69946999d1380e12446b692aafc791bf79240edbc43629dae",
+    "ios/Strap/Analysis/SleepStager.swift": "55ca1f96b1181e839d8515d7f44a5fde6ad6dd611379f3e179eaa71f9d431899",
+    "ios/Strap/Analysis/AnalysisTypes.swift": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+    "ios/Shared/ActivityKind.swift": "2dff7cbbf7586feeb243003454f6e03e5f6cc7e3646fabf9acda0f8a9b1d809d",
+    "ios/Strap/Band/BandLink.swift": "ad3fa95eaac086a22f780dbeb92a7197a1978f614779ddb99cc46a610caca6e0",
+    "ios/Strap/Band/BandHardwareEventDecoder.swift": "17f758f0f0882241d067ab22d3f8e492153c58ee98c44c88e0ffc91d69548fbd",
+    "ios/Strap/Band/HistoricalCaptureRecovery.swift": "3758ba234fe5df82bbad5915ff0deaa4b1d8048890bd57245e74a141483f17e2",
+    "ios/Strap/Analysis/Respiration.swift": "2741269b513d295572d9f3da94f0b0bfc60481d55537f3e148ea2e73a3fdc859"
+  },
+  "test_file": "ios/StrapTests/SleepBathroomBreakMergingTests.swift",
+  "test_sha256": "48ac13c9f408f80c9c6763a52cf39ae877340525f6898dc99a9bca16661b82d4"
+}

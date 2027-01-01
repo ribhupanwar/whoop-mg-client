@@ -1,57 +1,127 @@
 import SwiftUI
 
-/// Sync and analysis are separate stages: a radio transfer is not a finished score.
+/// Transfer, durable storage and analysis have separate completion signals.
 struct HistorySyncCard: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var band: BandLink { store.band }
-    private var visible: Bool {
-        !store.isPreview && (band.status == .authenticating || band.status == .draining || band.isSavingHistory
-                            || band.isAnalyzingHistory || band.historySyncError != nil)
+
+    private var stage: HistorySyncPresentation { band.historySyncPresentation }
+
+    private var unresolvedIncident: HistoryOffloadIncident? {
+        HistorySyncWarningPresentation.incidentForCard(band.lastHistoryOffloadIncident,
+            incomplete: band.hasIncompleteHistoryForContract, currentError: band.historySyncError)
     }
+
+    private var failed: Bool { stage == .failed }
+
+    private var visible: Bool {
+        !store.isPreview && (stage.isWorking || failed || stage == .awaitingSleepEvidence)
+    }
+
     var body: some View {
         if visible {
-            TimelineView(.periodic(from: .now, by: 1)) { clock in
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top, spacing: 10) {
-                        if band.historySyncError != nil {
-                            Image(systemName: "exclamationmark.arrow.triangle.2.circlepath").foregroundStyle(.orange)
-                        } else { ProgressView().tint(Color.appSleep) }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(title).font(StrapTypography.body(14, weight: .bold))
-                            Text(detail(now: clock.date))
-                                .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
+            BandDevicePanel {
+                Label(title, systemImage: failed ? "exclamationmark.circle"
+                    : (stage == .awaitingSleepEvidence ? "clock" : "arrow.trianglehead.clockwise"))
+                    .font(StrapTypography.body(14, weight: .semibold))
+                    .foregroundStyle(failed ? Color.appWarn : Color.appFG)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("historySync.title")
+
+                Group {
+                    if stage == .analyzing, let progress = band.historyProgress {
+                        TimelineView(.periodic(from: progress.lastStepAt, by: 15)) { tick in
+                            Text(progress.detail(now: tick.date))
                         }
-                        Spacer(minLength: 0)
-                    }
-                    if let fraction = band.historyProgress?.fraction, band.historySyncError == nil {
-                        ProgressView(value: fraction).tint(Color.appSleep)
-                    }
-                    if band.historySyncError != nil {
-                        Button("Retry sync") { band.retryHistorySync() }
-                            .font(StrapTypography.body(13, weight: .bold)).foregroundStyle(Color.appAccent)
+                    } else {
+                        Text(detail)
                     }
                 }
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: AppLayout.cardRadius).fill(Color.appRaised))
-                .padding(.bottom, AppLayout.cardSpacing)
-                .accessibilityElement(children: .contain)
+                    .font(StrapTypography.body(13))
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if failed, let incident = unresolvedIncident {
+                    Text(incident.diagnosis)
+                        .font(StrapTypography.body(12, weight: .semibold))
+                        .foregroundStyle(Color.appWarn)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(incident.evidence)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Last observed failure. This does not establish a firmware defect. Firmware Lab retains the incident for comparison.")
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if stage.isWorking {
+                    if stage == .analyzing,
+                       let progress = band.historyProgress, let fraction = progress.fraction {
+                        ProgressView(value: fraction) {
+                            Text(progress.title)
+                        } currentValueLabel: {
+                            Text("\(progress.completed) of \(progress.total)")
+                        }
+                        .labelsHidden()
+                        .tint(Color.appAccent)
+                        .accessibilityLabel(progress.title)
+                        .accessibilityValue("\(progress.completed) of \(progress.total)")
+                    } else if !reduceMotion {
+                        ProgressView().tint(Color.appAccent)
+                    }
+                } else if failed && band.connectionPresentation == .ready {
+                    Button("Retry sync") {
+                        guard band.canRetryHistoryRecovery else { return }
+                        band.retryHistorySync()
+                    }
+                        .disabled(!band.canRetryHistoryRecovery)
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .accessibilityIdentifier("historySync.retry")
+                }
             }
+            .accessibilityElement(children: .contain)
         }
     }
+
     private var title: String {
-        if band.historySyncError != nil { return "History needs attention" }
-        if band.status == .authenticating { return "Waiting for WHOOP handshake" }
-        if let progress = band.historyProgress { return progress.title }
-        return band.isSavingHistory ? "Saving band history" : "Syncing band history"
-    }
-    private func detail(now: Date) -> String {
-        if let error = band.historySyncError { return error }
-        if band.status == .authenticating { return "Bluetooth connected; waiting for band acknowledgement before requesting history." }
-        if let progress = band.historyProgress { return progress.detail(now: now) }
-        if band.status == .draining {
-            let speed = String(format: "%.1f KB/s", band.historyTransferBytesPerSecond / 1024)
-            return "\(band.drainStats.frames) frames · \(band.drainStats.samples) records · \(band.drainStats.acks) ACKs\n\(band.historyDurableRecords) durably saved · \(speed) history RX"
+        switch stage {
+        case .failed: return band.awaitingOffBodyBacklogRetry
+            ? "Waiting to retry band history" : "History sync needs attention"
+        case .preparing: return "Preparing band sync"
+        case .receiving: return "Syncing band history"
+        case .validating: return "Validating band history"
+        case .saving: return "Saving band history"
+        case .analyzing: return band.historyProgress?.title ?? "Analyzing band history"
+        case .awaitingSleepEvidence: return "Latest history saved"
+        case .idle, .complete: return ""
         }
-        return "Your results update here automatically."
+    }
+
+    private var detail: String {
+        if failed {
+            if band.awaitingOffBodyBacklogRetry {
+                return "The band reported stored pages but sent no sensor history during an off-wrist transfer. Saved records are retained. STRAP will retry after a short pause or confirmed wear, when the normal sync checks allow it."
+            }
+            return band.historySyncError ?? "History is incomplete. The previous failure was retained locally."
+        }
+        if stage == .receiving || stage == .validating {
+            return "\(band.historyDurableRecords) records saved so far"
+        }
+        if stage == .preparing {
+            return "Checking the band clock before requesting history."
+        }
+        if stage == .saving {
+            return "STRAP is saving the transferred data to this iPhone."
+        }
+        if stage == .awaitingSleepEvidence {
+            return band.summary?.latestHeldWakeEvaluationPending == true
+                ? "Waiting for qualifying evidence for the current sleep evaluation. Sleep and Recovery remain pending."
+                : "Waiting for qualifying sleep boundary evidence. Sleep and Recovery remain pending."
+        }
+        return "Your metrics will update as processing finishes."
     }
 }

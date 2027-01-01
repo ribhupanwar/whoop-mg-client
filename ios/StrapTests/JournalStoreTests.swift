@@ -243,4 +243,108 @@ final class JournalStoreTests: XCTestCase {
         XCTAssertTrue(store.sleepLifecycle.journalPresented)
     }
 
+    func testJournalBehaviorComparisonUsesRolling90DayNextDayRecoveryWithoutWeakeningCohorts() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let asOf = try XCTUnwrap(utc.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 12)))
+
+        // Build seven baseline days (-21..-15) plus 15 outcome nights (-14..0) ending on asOf.
+        var days: [DayMetrics] = []
+        var entries: [JournalEntry] = []
+        for offset in stride(from: 21, through: 0, by: -1) {
+            let d = utc.date(byAdding: .day, value: -offset, to: asOf)!
+            let key = JournalStore.dayKey(for: d, calendar: utc)
+            let isYesOutcome = offset < 5
+            let rhr = isYesOutcome ? 64.0 : 54.0
+            let hrv = isYesOutcome ? 35.0 : 75.0
+            let sleepH = isYesOutcome ? 6.0 : 8.5
+            days.append(DayMetrics(
+                dateKey: key, state: "sleep", restingHR: rhr, lnRMSSD: log(hrv),
+                hrvWindowSeconds: 300, sleepHours: sleepH, sleepStartUnix: nil, sleepEndUnix: nil,
+                strain: nil, steps: 7000, sleepDurationReliable: true,
+                sleepPerformancePct: isYesOutcome ? 75 : 95,
+                restingHRWindowSeconds: 300
+            ))
+        }
+
+        // Day -15..-6: 10 "No" journal answers whose next-day outcomes (-14..-5) have higher Recovery.
+        // Day -5..-1: 5 "Yes" journal answers whose next-day outcomes (-4..0) have lower Recovery.
+        // Day 0 ("asOf"): future outcome (Day +1) must be excluded cleanly.
+        for offset in 1...15 {
+            let d = utc.date(byAdding: .day, value: -offset, to: asOf)!
+            let key = JournalStore.dayKey(for: d, calendar: utc)
+            var entry = JournalEntry(dateKey: key)
+            entry.setAnswer(.alcohol, offset <= 5)
+            entries.append(entry)
+        }
+        var unanswered = JournalEntry(dateKey: JournalStore.dayKey(for: utc.date(byAdding: .day, value: -16, to: asOf)!, calendar: utc))
+        unanswered.notes = "Not answered"
+        entries.append(unanswered)
+        var staleOld = JournalEntry(dateKey: JournalStore.dayKey(for: utc.date(byAdding: .day, value: -95, to: asOf)!, calendar: utc))
+        staleOld.setAnswer(.alcohol, true)
+        entries.append(staleOld)
+        var sameDayAsOf = JournalEntry(dateKey: JournalStore.dayKey(for: asOf, calendar: utc))
+        sameDayAsOf.setAnswer(.alcohol, true)
+        entries.append(sameDayAsOf)
+
+        let recovery = try XCTUnwrap(JournalBehaviorComparison.make(
+            question: .alcohol, entries: entries, days: days, metric: .recovery,
+            sleepNeedHours: 8.0, windowDays: 90, asOf: asOf, calendar: utc
+        ))
+        XCTAssertEqual(recovery.yesCount, 5)
+        XCTAssertEqual(recovery.noCount, 10) // offsets 6..15 -> next day is 5..14 (all valid)
+        XCTAssertEqual(recovery.excludedMissingOutcomeCount, 0)
+        XCTAssertLessThan(recovery.yesMean, recovery.noMean)
+        XCTAssertLessThan(recovery.delta, 0)
+
+        // The earliest outcome must have seven preceding paired baseline days.
+        // Removing the first warmup day leaves only six before that outcome:
+        // exclude it rather than fabricate a recovery, while 5+9 remains eligible.
+        let firstBaselineKey = JournalStore.dayKey(for: utc.date(byAdding: .day, value: -21, to: asOf)!, calendar: utc)
+        let sixBaseline = try XCTUnwrap(JournalBehaviorComparison.make(
+            question: .alcohol, entries: entries,
+            days: days.filter { $0.dateKey != firstBaselineKey }, metric: .recovery,
+            sleepNeedHours: 8.0, windowDays: 90, asOf: asOf, calendar: utc
+        ))
+        XCTAssertEqual(sixBaseline.yesCount, 5)
+        XCTAssertEqual(sixBaseline.noCount, 9)
+        XCTAssertEqual(sixBaseline.excludedMissingOutcomeCount, 1)
+
+        // Cohort guard: removing one Yes day drops yesCount to 4 -> must return nil.
+        let pruned = entries.filter { $0.dateKey != JournalStore.dayKey(for: utc.date(byAdding: .day, value: -1, to: asOf)!, calendar: utc) }
+        XCTAssertNil(JournalBehaviorComparison.make(
+            question: .alcohol, entries: pruned, days: days, metric: .recovery,
+            sleepNeedHours: 8.0, windowDays: 90, asOf: asOf, calendar: utc
+        ))
+
+        // Missing/unreliable next-day outcome on a NO day is excluded without imputing 0 and increments count.
+        let missingNoOutcomeDay = JournalStore.dayKey(for: utc.date(byAdding: .day, value: -10, to: asOf)!, calendar: utc)
+        let partialBrokenDays = days.map { d -> DayMetrics in
+            guard d.dateKey == missingNoOutcomeDay else { return d }
+            var copy = d
+            copy.sleepDurationReliable = false
+            return copy
+        }
+        let withExcluded = try XCTUnwrap(JournalBehaviorComparison.make(
+            question: .alcohol, entries: entries, days: partialBrokenDays, metric: .recovery,
+            sleepNeedHours: 8.0, windowDays: 90, asOf: asOf, calendar: utc
+        ))
+        XCTAssertEqual(withExcluded.yesCount, 5)
+        XCTAssertEqual(withExcluded.noCount, 9)
+        XCTAssertEqual(withExcluded.excludedMissingOutcomeCount, 1)
+
+        // Unqualified next-day outcome on one of 5 Yes days drops cohort below 5 -> returns nil.
+        let dropDay = JournalStore.dayKey(for: asOf, calendar: utc)
+        let brokenDays = days.map { d -> DayMetrics in
+            guard d.dateKey == dropDay else { return d }
+            var copy = d
+            copy.sleepDurationReliable = false
+            return copy
+        }
+        XCTAssertNil(JournalBehaviorComparison.make(
+            question: .alcohol, entries: entries, days: brokenDays, metric: .recovery,
+            sleepNeedHours: 8.0, windowDays: 90, asOf: asOf, calendar: utc
+        ))
+    }
+
 }

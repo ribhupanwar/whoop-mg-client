@@ -4,11 +4,22 @@ import WatchConnectivity
 final class WatchRunLink: NSObject, WCSessionDelegate {
     static let shared = WatchRunLink()
     private let files = WatchRunFiles()
+    var onStravaReceiptReceived: ((StravaUploadedReceipt, String?) -> Void)?
 
     func activate() {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self
         WCSession.default.activate()
+    }
+
+    func sendStravaReceipt(_ receipt: StravaUploadedReceipt, legacyRunID: String? = nil) {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        guard let data = try? JSONEncoder().encode(receipt) else { return }
+        var info: [String: Any] = ["strava_receipt": data]
+        if let legacyRunID { info["legacy_run_id"] = legacyRunID }
+        session.transferUserInfo(info)
     }
 
     func flush() {
@@ -37,17 +48,42 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
                     session.transferUserInfo(["receipt": id])
                     return
                 }
-                let record = GPSRunRecord(id: run.id, startedAt: run.startedAt, endedAt: end,
-                                          movingSeconds: Int(run.accumulated), distanceMeters: run.distance,
-                                          splitSeconds: run.splits, route: run.segments.flatMap { segment in
-                    segment.map {
-                        GPSRunPoint(latitude: $0.latitude, longitude: $0.longitude,
-                                    unix: $0.date.timeIntervalSince1970, accuracyMeters: $0.accuracy)
+                let mappedSegments: [[GPSRunPoint]] = run.segments.compactMap { segment in
+                    let points = segment.compactMap { fix -> GPSRunPoint? in
+                        let unix = fix.date.timeIntervalSince1970
+                        guard fix.latitude.isFinite, (-90...90).contains(fix.latitude),
+                              fix.longitude.isFinite, (-180...180).contains(fix.longitude),
+                              unix.isFinite else { return nil }
+                        return GPSRunPoint(
+                            latitude: fix.latitude,
+                            longitude: fix.longitude,
+                            unix: unix,
+                            accuracyMeters: fix.accuracy,
+                            altitudeMeters: fix.elevationMeters
+                        )
                     }
-                }, watchMetrics: .init(lastHeartRate: run.heartRate, activeEnergyKcal: run.calories,
-                                       savedToAppleHealth: run.healthSaved,
-                                       cadenceSpm: run.cadenceSpm,
-                                       qualifiedStrain: run.qualifiedStrain))
+                    return points.isEmpty ? nil : points
+                }
+                let record = GPSRunRecord(
+                    id: run.id,
+                    startedAt: run.startedAt,
+                    endedAt: end,
+                    movingSeconds: Int(run.accumulated),
+                    distanceMeters: run.distance,
+                    splitSeconds: run.splits,
+                    route: mappedSegments.flatMap { $0 },
+                    watchMetrics: .init(
+                        lastHeartRate: run.heartRate,
+                        activeEnergyKcal: run.calories,
+                        savedToAppleHealth: run.healthSaved,
+                        cadenceSpm: run.cadenceSpm,
+                        qualifiedStrain: run.qualifiedStrain,
+                        meanHeartRate: run.meanHeartRate,
+                        heartRateSampleCount: run.heartRateSampleCount,
+                        heartRateCoverageSeconds: run.heartRateCoverageSeconds
+                    ),
+                    routeSegments: mappedSegments.isEmpty ? nil : mappedSegments
+                )
                 guard GPSRunRecorder.shared.acceptWatchRun(record) else { return }
                 try self.files.write(true, to: receipt)
                 session.transferUserInfo(["receipt": id])
@@ -70,6 +106,19 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
     }
 
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        if let data = userInfo["strava_receipt"] as? Data,
+           let receipt = try? JSONDecoder().decode(StravaUploadedReceipt.self, from: data) {
+            let legacy = userInfo["legacy_run_id"] as? String
+            DispatchQueue.main.async {
+                self.onStravaReceiptReceived?(receipt, legacy)
+                NotificationCenter.default.post(
+                    name: .watchStravaReceiptReceived,
+                    object: nil,
+                    userInfo: ["receipt": receipt, "legacy_run_id": legacy as Any]
+                )
+            }
+            return
+        }
         guard let id = userInfo["receipt"] as? String, UUID(uuidString: id) != nil else { return }
         DispatchQueue.main.async {
             self.files.acknowledge(id)
@@ -91,4 +140,5 @@ final class WatchRunLink: NSObject, WCSessionDelegate {
 
 extension Notification.Name {
     static let watchRouteReceived = Notification.Name("strap.watch.route.received")
+    static let watchStravaReceiptReceived = Notification.Name("strap.watch.strava.receipt")
 }

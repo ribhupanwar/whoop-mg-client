@@ -59,4 +59,60 @@ final class HealthspanInsightsTests: XCTestCase {
         XCTAssertNil(insights.sleep[1].value)
         XCTAssertNil(insights.fitness.last?.value)
     }
+
+    func testLongitudinalComparisonSeparatesObservedZeroMissingAndOutOfWindowData() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 1)))
+        let now = try XCTUnwrap(calendar.date(byAdding: .hour, value: 22, to: anchor))
+        let ranges = try XCTUnwrap(HealthspanInsights.comparisonRanges(endingOn: anchor, calendar: calendar))
+        func point(_ date: Date, zones: [Double]?, strength: Double? = nil) -> MetricDay {
+            MetricDay(date: date, key: JournalStore.dayKey(for: date, calendar: calendar),
+                recorded: nil, recovery: nil, zones: zones, calories: nil, strength: strength)
+        }
+        func offset(_ day: Int, from date: Date = anchor) throws -> Date {
+            try XCTUnwrap(calendar.date(byAdding: .day, value: day, to: date))
+        }
+        let days = [
+            point(try offset(-1, from: ranges.reference.lowerBound), zones: [6000, 0, 0, 0, 0]),
+            point(ranges.reference.lowerBound, zones: [120, 0, 0, 0, 0], strength: 20),
+            point(try offset(-30), zones: [180, 0, 0, 0, 0]),
+            point(try offset(-29), zones: [0, 0, 0, 0, 0]),
+            point(try offset(-1), zones: nil),
+            point(anchor, zones: [240, 0, 0, 0, 0]),
+            point(ranges.reference.upperBound, zones: [6000, 0, 0, 0, 0]),
+        ]
+        let comparison = try XCTUnwrap(HealthspanInsights.comparison(days: days, endingOn: anchor,
+             now: now, leanMass: nil, runningVO2Observations: [], calendar: calendar))
+        XCTAssertEqual(comparison.referenceDays, 184)
+        XCTAssertEqual(comparison.insights.sleep.count + comparison.insights.activity.count + comparison.insights.fitness.count, 9)
+        let low = comparison.insights.activity[0]
+        XCTAssertEqual(low.value, 2)
+        XCTAssertEqual(low.prior, 2.25)
+        XCTAssertEqual(low.observed, 2)
+        XCTAssertEqual(low.referenceObserved, 4)
+        XCTAssertEqual(low.unit, "min / observed day")
+        XCTAssertNil(comparison.insights.activity[2].value)
+        XCTAssertEqual(comparison.insights.activity[2].prior, 20)
+        XCTAssertNil(HealthspanInsights.comparison(days: days + [days[5]], endingOn: anchor,
+             now: now, leanMass: nil, runningVO2Observations: [], calendar: calendar))
+    }
+
+    func testLongitudinalLeanMassIsOneDatedReadingNotTwoWindowAverages() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 21)))
+        let now = anchor.addingTimeInterval(3600)
+        func compare(_ sample: ProfileBodyMeasurement?) throws -> HealthspanInsights.Reading {
+            try XCTUnwrap(HealthspanInsights.comparison(days: [], endingOn: anchor, now: now,
+                leanMass: sample, runningVO2Observations: [], calendar: calendar)?.insights.fitness.last)
+        }
+        let recent = ProfileBodyMeasurement(kilograms: 50, date: anchor, source: "Test")
+        let future = ProfileBodyMeasurement(kilograms: 51, date: now.addingTimeInterval(60), source: "Test")
+        XCTAssertEqual(try compare(recent).value, 50)
+        XCTAssertEqual(try compare(recent).observed, 1)
+        XCTAssertNil(try compare(recent).prior)
+        XCTAssertNil(try compare(future).value)
+        XCTAssertNil(try compare(ProfileBodyMeasurement(kilograms: .infinity, date: anchor, source: "Test")).value)
+    }
 }

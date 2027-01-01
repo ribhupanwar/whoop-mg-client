@@ -1,0 +1,20 @@
+test_detect_sleep_splits_gt12h_sedentary_plus_sleep_envelope (test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_detect_sleep_splits_gt12h_sedentary_plus_sleep_envelope)
+Regression for real hardware 2026-11-18 miss: an 18h continuous quiet ... ok
+test_goertzel_spectral_window_rates_matches_textbook_dft (test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_goertzel_spectral_window_rates_matches_textbook_dft)
+Goertzel in _spectral_window_rates must agree identically with textbook sin/cos DFT. ... ok
+test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance (test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance)
+End-to-end 4h night staging produces 0 unclassified epochs and resists duplicates/ectopy. ... FAIL
+
+======================================================================
+FAIL: test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance (test_sleep_morning_championship.SleepMorningChampionshipPythonTests.test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance)
+End-to-end 4h night staging produces 0 unclassified epochs and resists duplicates/ectopy.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_morning_championship.py", line 107, in test_stage_sleep_and_hrv_rhr_ectopic_and_duplicate_invariance
+    self.assertEqual(st.epochs, total_s // 30)
+AssertionError: 481 != 480
+
+----------------------------------------------------------------------
+Ran 3 tests in 2.680s
+
+FAILED (failures=1)

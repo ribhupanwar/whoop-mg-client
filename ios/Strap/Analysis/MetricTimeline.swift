@@ -6,26 +6,75 @@ enum DetailMetric: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Presentation of the canonical latest night, independent of a lagging
+/// daily archive row. Never feeds scoring, baseline selection or persistence.
+struct LatestNightDisplay {
+    let dateKey: String
+    let pending: Bool
+    let recoveryScore: Double?
+    let sleepPerformance: Double?
+    let day: DayMetrics?
+
+    static func governs(_ metric: DetailMetric) -> Bool {
+        switch metric {
+        case .recovery, .sleepPerformance, .hrv, .rhr, .respiration: return true
+        default: return false
+        }
+    }
+
+    func value(_ metric: DetailMetric) -> Double? {
+        guard !pending else { return nil }
+        let raw: Double?
+        switch metric {
+        case .recovery: raw = recoveryScore
+        case .sleepPerformance: raw = sleepPerformance
+        case .hrv: raw = day.flatMap(DailyMetricPresentation.qualifiedHRV)
+        case .rhr: raw = day.flatMap(DailyMetricPresentation.qualifiedRHR)
+        case .respiration: raw = day?.qualifiedRespiratoryRate
+        default: return nil
+        }
+        guard let raw, raw.isFinite, raw >= 0 else { return nil }
+        if metric == .recovery || metric == .sleepPerformance {
+            return raw <= 100 ? raw : nil
+        }
+        return raw > 0 ? raw : nil
+    }
+}
+
 struct MetricDay: Identifiable {
     let date: Date
     let key: String
     let recorded: DayMetrics?
-    let recovery: Double?
+    var recovery: Double?
     let zones: [Double]?
     let calories: Double?
     let strength: Double?
     var vo2: Double? = nil
     var imported: WhoopImportedDay? = nil
-    var allowsImportedSleep: Bool { recorded?.sleepStartUnix == nil }
+    var latestNight: LatestNightDisplay? = nil
+    var dailyVitals: DailyMetricPresentation? = nil
+    // Presentation only; never changes the recorded daily archive.
+    var currentLocalStrain: Double? = nil
+    // Set only by AppStore after checking the current accepted session,
+    // source/archive identity and existing sleep publication generation.
+    var qualifiedLatestMatchesPendingArchive = false
+    /// Deduplicated Apple Health daily step backfill used when band steps are nil
+    /// or confirmed partial (`resolvedStepProvenance == "apple_health_replaces_partial_band"`).
+    var stepBackfill: Int? = nil
+    var resolvedStepProvenance: String? = nil
+    var allowsImportedSleep: Bool { recorded?.state != "sleep_pending" && recorded?.sleepStartUnix == nil }
     func usesWHOOP(_ metric: DetailMetric) -> Bool {
+        if recorded?.state == "sleep_pending" && LatestNightDisplay.governs(metric) { return false }
+        if dailyVitals != nil && (metric == .hrv || metric == .rhr || metric == .respiration) { return false }
+        if latestNight != nil && LatestNightDisplay.governs(metric) { return false }
         guard imported != nil else { return false }
         switch metric {
         case .recovery: return recovery == nil && imported?.recovery != nil
-        case .strain: return recorded?.strain == nil && imported?.strain != nil
+        case .strain: return currentLocalStrain == nil && recorded?.strain == nil && imported?.strain != nil
         case .sleepPerformance: return allowsImportedSleep && recorded?.sleepPerformancePct == nil && imported?.performance != nil
         case .hrv: return recorded?.lnRMSSD == nil && imported?.hrvMS != nil
         case .rhr: return recorded?.restingHR == nil && imported?.restingHR != nil
-        case .respiration: return recorded?.respiratoryRate == nil && imported?.respiratoryRate != nil
+        case .respiration: return recorded?.qualifiedRespiratoryRate == nil && imported?.respiratoryRate != nil
         case .calories: return calories == nil && imported?.energyKcal != nil
         default: return false
         }
@@ -33,15 +82,33 @@ struct MetricDay: Identifiable {
     var id: String { key }
 
     func value(_ metric: DetailMetric) -> Double? {
+        if recorded?.state == "sleep_pending" && LatestNightDisplay.governs(metric) {
+            guard qualifiedLatestMatchesPendingArchive, let latestNight,
+                  latestNight.dateKey == key, !latestNight.pending else { return nil }
+            return latestNight.value(metric)
+        }
+        if let dailyVitals {
+            if metric == .hrv { return dailyVitals.hrv }
+            if metric == .rhr { return dailyVitals.rhr }
+            if metric == .respiration { return dailyVitals.respiration }
+        }
+        if let latestNight, LatestNightDisplay.governs(metric) {
+            return latestNight.value(metric)
+        }
         let result: Double?
         switch metric {
-        case .strain: result = recorded?.strain ?? imported?.strain
+        case .strain: result = currentLocalStrain ?? recorded?.strain ?? imported?.strain
         case .recovery: result = recovery ?? imported?.recovery
         case .hrv: result = recorded?.lnRMSSD.map { exp($0) } ?? imported?.hrvMS
         case .rhr: result = recorded?.restingHR ?? imported?.restingHR
-        case .respiration: result = recorded?.respiratoryRate ?? imported?.respiratoryRate
+        case .respiration: result = recorded?.qualifiedRespiratoryRate ?? imported?.respiratoryRate
         case .sleepPerformance: result = recorded?.sleepPerformancePct ?? (allowsImportedSleep ? imported?.performance : nil)
-        case .steps: result = recorded?.steps.map(Double.init)
+        case .steps:
+            if resolvedStepProvenance == "apple_health_replaces_partial_band", let backfilled = stepBackfill {
+                result = Double(backfilled)
+            } else {
+                result = recorded?.steps.map(Double.init) ?? stepBackfill.map(Double.init)
+            }
         case .calories: result = calories ?? imported?.energyKcal
         case .strength: result = strength
         case .vo2: result = vo2
@@ -59,21 +126,61 @@ struct MetricDay: Identifiable {
 /// Calendar days keep their slots, including DST and absent data. A baseline
 /// only sees earlier observations; missing measurements are never zeros.
 enum MetricTimeline {
+    /// One display value from date-scoped live and archived local strain.
+    /// Zero is a real observation; nil and invalid values remain missing.
+    static func localStrain(recorded: Double?, live: Double?, liveDateKey: String,
+                            dateKey: String) -> Double? {
+        let candidates = [recorded, liveDateKey == dateKey ? live : nil]
+        return candidates.compactMap { $0 }.filter { $0.isFinite && (0...21).contains($0) }.max()
+    }
+
+    /// Apply outside the timeline memoizer so the current day updates as live
+    /// readings arrive. Prior days and source records are left untouched.
+    static func applyingCurrentStrain(_ points: [MetricDay], todayKey: String,
+                                      localStrain: Double?) -> [MetricDay] {
+        let value = localStrain.flatMap { $0.isFinite && (0...21).contains($0) ? $0 : nil }
+        return points.map { point in
+            var point = point
+            if point.key == todayKey { point.currentLocalStrain = value }
+            return point
+        }
+    }
+
+    /// Overlay only the latest night's date. Preserve archived rows, historical
+    /// baselines, activity coverage and imported reference data as stored.
+    static func applyingLatestNight(_ points: [MetricDay],
+                                    latestNight: LatestNightDisplay?) -> [MetricDay] {
+        guard let latestNight else { return points }
+        return points.map { point in
+            guard point.key == latestNight.dateKey else { return point }
+            return MetricDay(date: point.date, key: point.key, recorded: point.recorded,
+                             recovery: latestNight.value(.recovery), zones: point.zones,
+                             calories: point.calories, strength: point.strength,
+                             vo2: point.vo2, imported: point.imported, latestNight: latestNight)
+        }
+    }
+
     static func make(days: [DayMetrics], live: [LiveActivityRecord], manual: [ManualActivity],
                      caloriesByDay: [String: Double], ending: Date, count: Int = 37,
                      sleepNeedHours: Double, maxHR: Double? = nil,
-                     imported: [String: WhoopImportedDay] = [:], calendar: Calendar = .current) -> [MetricDay] {
+                     imported: [String: WhoopImportedDay] = [:],
+                     runningVO2Observations: [RunningVO2Observation] = [],
+                     backfilledStepsByDay: [String: Int] = [:],
+                     calendar: Calendar = .current, includeRecovery: Bool = true) -> [MetricDay] {
         let byKey = Dictionary(days.map { ($0.dateKey, $0) }, uniquingKeysWith: { _, last in last })
         let liveByDay = Dictionary(grouping: live, by: \.dateKey)
         let manualByDay = Dictionary(grouping: manual, by: \.dateKey)
+        let runningVO2ByDay = Dictionary(grouping: runningVO2Observations) { obs in
+            JournalStore.dayKey(for: Date(timeIntervalSince1970: TimeInterval(obs.unix)), calendar: calendar)
+        }
         let end = calendar.startOfDay(for: ending)
         guard count > 0 else { return [] }
         return (0..<count).compactMap { offset in
             guard let date = calendar.date(byAdding: .day, value: offset - count + 1, to: end) else { return nil }
             let key = JournalStore.dayKey(for: date, calendar: calendar)
             let day = byKey[key]
-            let recovery = DatedRecovery.evaluate(day: day, priorDays: days, date: date,
-                sleepNeedHours: sleepNeedHours, calendar: calendar).result.score
+            let recovery = includeRecovery ? DatedRecovery.evaluate(day: day, priorDays: days, date: date,
+                sleepNeedHours: sleepNeedHours, calendar: calendar).result.score : nil
             let sessions = liveByDay[key] ?? []
             var zones: [Double]?
             if let raw = day?.zoneSeconds, raw.count == 5, raw.allSatisfy({ $0 >= 0 }) {
@@ -101,11 +208,29 @@ enum MetricTimeline {
             let hasDay = day != nil || !sessions.isEmpty || !logs.isEmpty
             let strength: Double? = hasDay && !strengthLogs.isEmpty && strengthLogs.allSatisfy({ $0.minutes > 0 })
                 ? strengthLogs.reduce(0.0) { $0 + Double($1.minutes) } : nil
-            let vo2: Double? = day?.state == "sleep" ? maxHR.flatMap { maximum in
-                day?.restingHR.flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
-            } : nil
+            let runningVO2Values = (runningVO2ByDay[key] ?? []).map(\.value).filter(\.isFinite)
+            let vo2: Double?
+            if !runningVO2Values.isEmpty {
+                vo2 = Stats.mean(runningVO2Values)
+            } else {
+                vo2 = day?.state == "sleep" ? maxHR.flatMap { maximum in
+                    day.flatMap(DailyMetricPresentation.qualifiedRHR).flatMap { resting in Hrv.vo2Max(maxHR: maximum, restingHR: resting) }
+                } : nil
+            }
+            // Use evidence-backed step-sensor coverage (actual valid on-wrist
+            // non-conflicting counter seconds + max internal gap), NEVER HR endpoint span.
+            let resolvedSteps = AppleHealthStepHistory.resolveEffectiveSteps(
+                bandSteps: day?.steps,
+                bandCoverage: day?.stepCoverageClassification ?? .unknown,
+                appleHealthBackfill: backfilledStepsByDay[key]
+            )
+            let effectiveBackfill = resolvedSteps.provenance.hasPrefix("apple_health")
+                ? resolvedSteps.steps
+                : nil
             return MetricDay(date: date, key: key, recorded: day, recovery: recovery,
-                             zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key])
+                             zones: zones, calories: caloriesByDay[key], strength: strength, vo2: vo2, imported: imported[key],
+                             stepBackfill: effectiveBackfill,
+                             resolvedStepProvenance: resolvedSteps.provenance)
         }
     }
 

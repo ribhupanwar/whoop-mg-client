@@ -9,6 +9,15 @@ enum Respiration {
     static let detrendWindowS = 8.0
     static let minPeakDistanceS = 2.5
     static let windowS = 300.0
+    static let wallClockWindowS = 120
+    static let wallClockQuantile = 0.30
+    static let wallClockMinHRBPM = 35
+    static let wallClockMaxHRBPM = 120
+    static let wallClockMaxQuietMotionG = 0.06
+    static let wallClockMaxEmptySecondsHighHR = 10
+    static let wallClockHighHRThreshold = 65
+    static let wallClockMinBeats = 72
+    static let wallClockMaxOutlierFraction = 0.05
     static let gapToleranceS = 3.0
     static let minBreathIntervalS = 2.5   // 24 breaths/min
     static let maxBreathIntervalS = 10.0  // 6 breaths/min
@@ -18,9 +27,11 @@ enum Respiration {
     static let minBeats = 30
     static let minimumBeatCoverage = 0.80
     static let rateAgreementRPM = 2.0
+    static let lowHREmptyBridgeMaxBPM = 60
 
     static func estimate(_ samples: [V18Sample]) -> RespRate {
-        let segments = beatSegments(samples)
+        let ordered = orderedRRQualitySamples(samples)
+        let segments = beatSegments(ordered: ordered)
         let totalBeats = segments.reduce(0) { $0 + $1.count }
         guard totalBeats >= minBeats else {
             return RespRate(
@@ -31,98 +42,296 @@ enum Respiration {
             )
         }
 
-        var rates: [Double] = []
+
+        // Group strictly consecutive wearing, quiet, HR-valid seconds into unbroken stretches,
+        // then evaluate non-overlapping 120-second wall-clock windows inside each stretch.
+        // Preserving wall-clock timing eliminates the ~1.0 rpm positive time-compression bias
+        // caused by cumulative-RR axes over intermittent empty seconds.
+        // The ordered rows are immutable. Retain slice bounds rather than
+        // copying every V18Sample into separate continuous-stretch arrays.
+        var stretches: [ArraySlice<V18Sample>] = []
+        var stretchStart: Int?
+        for index in ordered.indices {
+            let sample = ordered[index]
+            let validRR = sample.rrIntervalsMS.allSatisfy { $0 >= 320 && $0 <= 1800 }
+                && sample.rrIntervalsMS.count <= 4
+            let quietMotion = sample.dynamicAccelG.map { $0.isFinite && (0...wallClockMaxQuietMotionG).contains($0) } ?? false
+            let validHR = (wallClockMinHRBPM...wallClockMaxHRBPM).contains(sample.heartRate)
+            if sample.wearing && quietMotion && validHR && validRR {
+                if let start = stretchStart {
+                    if sample.unix != ordered[index - 1].unix + 1 {
+                        stretches.append(ordered[start..<index])
+                        stretchStart = index
+                    }
+                } else {
+                    stretchStart = index
+                }
+            } else if let start = stretchStart {
+                stretches.append(ordered[start..<index])
+                stretchStart = nil
+            }
+        }
+        if let start = stretchStart { stretches.append(ordered[start...]) }
+
         var spectralRates: [Double] = []
-        var overcountedSegments = 0
-        var undercoveredSegments = 0
+        var timeDomainCorroborationRates: [Double] = []
         var attemptedWindows = 0
-        for segment in segments {
-            guard segment.count >= minBeats,
-                  let first = segment.first, let last = segment.last else { continue }
-            let span = Double(last.unix - first.unix + 1)
-            let beatSeconds = segment.reduce(0.0) { $0 + Double($1.rr) } / 1000
-            // Duplicated/interleaved beats stretch the synthetic RSA time axis.
-            // Use the same upper bound as nightly HRV, not a new physiological threshold.
-            guard beatSeconds <= span * 1.05 else {
-                overcountedSegments += 1
-                continue
+        var overcountedWindows = 0
+        var undercoveredWindows = 0
+
+        // A short analysis window must never bridge a sustained loss of R-R
+        // observations. Retain naturally empty seconds, but split at runs
+        // longer than the established local gap tolerance.
+        var beatContinuousStretches: [ArraySlice<V18Sample>] = []
+        for stretch in stretches {
+            var start = stretch.startIndex
+            var i = start
+            while i < stretch.endIndex {
+                guard stretch[i].rrIntervalsMS.isEmpty else { i += 1; continue }
+                let gapStart = i
+                while i < stretch.endIndex && stretch[i].rrIntervalsMS.isEmpty { i += 1 }
+                if Double(i - gapStart) > gapToleranceS {
+                    if gapStart > start { beatContinuousStretches.append(stretch[start..<gapStart]) }
+                    start = i
+                }
             }
-            // Cumulative RR reconstructs time only when the observed beat duration
-            // substantially covers the wall clock. Otherwise it compresses gaps.
-            guard beatSeconds >= span * minimumBeatCoverage else {
-                undercoveredSegments += 1
-                continue
-            }
-            var times: [Double] = []
-            var elapsed = 0.0
-            for beat in segment {
-                elapsed += Double(beat.rr) / 1000.0
-                times.append(elapsed)
-            }
-            guard let last = times.last, last >= windowS / 2.0 else { continue }
-            let grid = resampleBeatTimes(times, values: segment.map { $0.rr })
-            guard grid.count >= 8 else { continue }
-            let detrended = detrend(grid)
-            // Count all eligible windows, including those with no accepted peak.
-            // Otherwise a tiny selected subset can masquerade as nightly consensus.
-            let windowSamples = Int((windowS * resampleHz).rounded())
-            let minSamples = Int((windowS * resampleHz / 2.0).rounded())
-            attemptedWindows += detrended.count / windowSamples
-            if detrended.count % windowSamples >= minSamples { attemptedWindows += 1 }
-            guard Stats.populationStdev(detrended) > 1e-9 else { continue }
-            let medianRRSec = Stats.median(segment.map { Double($0.rr) / 1000.0 })
-            spectralRates.append(contentsOf: spectralWindowRates(detrended, medianRRSeconds: medianRRSec))
-            rates.append(contentsOf: windowRates(detrended))
+            if start < stretch.endIndex { beatContinuousStretches.append(stretch[start...]) }
         }
 
-        // A plausible time-domain peak train alone can be a harmonic or noise.
-        // Use the spectral candidate, and corroborate thin spectral evidence.
-        let activeRates = spectralRates
-        if !activeRates.isEmpty {
-            let center = Stats.median(activeRates)
-            let agreeing = activeRates.filter { abs($0 - center) <= rateAgreementRPM }.count
-            let corroborated = !rates.isEmpty && abs(Stats.median(rates) - center) <= rateAgreementRPM
-            guard agreeing * 2 >= attemptedWindows,
-                  activeRates.count >= 3 || corroborated else {
-                return RespRate(breathsPerMinute: nil, reason: "Insufficient RSA consensus: \(agreeing)/\(attemptedWindows) eligible windows agree; or thin evidence lacks peak-train corroboration",
-                                beats: totalBeats, windows: activeRates.count)
+        for stretch in beatContinuousStretches {
+            // Preserve the legacy minimum continuous evidence requirement even
+            // though spectral windows now use a shorter wall-clock grid.
+            let minimumEvidenceS = windowS / 2.0
+            let beatDurationS = stretch.reduce(0.0) { sum, row in
+                sum + Double(row.rrIntervalsMS.reduce(0, +)) / 1000.0
+            }
+            guard Double(stretch.count) >= minimumEvidenceS,
+                  beatDurationS + 1e-9 >= minimumEvidenceS else { continue }
+            var offset = stretch.startIndex
+            while offset + wallClockWindowS <= stretch.endIndex {
+                let winSlice = stretch[offset..<(offset + wallClockWindowS)]
+                offset += wallClockWindowS
+                let startUnix = winSlice.first!.unix
+
+                var times: [Double] = []
+                var rrs: [Double] = []
+                var hrs: [Int] = []
+                var emptySeconds = 0
+                for row in winSlice {
+                    hrs.append(row.heartRate)
+                    let vals = row.rrIntervalsMS
+                    if vals.isEmpty {
+                        emptySeconds += 1
+                    } else {
+                        for (idx, val) in vals.enumerated() {
+                            times.append(Double(row.unix - startUnix) + (Double(idx) + 0.5) / Double(vals.count))
+                            rrs.append(Double(val))
+                        }
+                    }
+                }
+                guard rrs.count >= wallClockMinBeats else { continue }
+                let beatTime = rrs.reduce(0.0, +) / 1000.0
+                if beatTime > Double(wallClockWindowS) * 1.05 {
+                    overcountedWindows += 1
+                    continue
+                }
+                if beatTime < Double(wallClockWindowS) * minimumBeatCoverage {
+                    undercoveredWindows += 1
+                    continue
+                }
+                let medianWindowHR = Stats.median(hrs.map(Double.init))
+                if emptySeconds > wallClockMaxEmptySecondsHighHR && medianWindowHR > Double(wallClockHighHRThreshold) {
+                    continue
+                }
+                var outliers = 0
+                for i in rrs.indices {
+                    let local = Array(rrs[max(0, i - 5)..<min(rrs.count, i + 6)])
+                    let med = Stats.median(local)
+                    if abs(rrs[i] - med) > 0.22 * med { outliers += 1 }
+                }
+                guard Double(outliers) / Double(rrs.count) <= wallClockMaxOutlierFraction else { continue }
+
+                attemptedWindows += 1
+
+                guard let firstT = times.first, let lastT = times.last, lastT > firstT else { continue }
+                let dt = 1.0 / resampleHz
+                var grid: [Double] = []
+                var segIdx = 0
+                var t = firstT
+                while t <= lastT + 1e-9 {
+                    while segIdx + 1 < times.count - 1 && times[segIdx + 1] < t { segIdx += 1 }
+                    let denomT = times[segIdx + 1] - times[segIdx]
+                    let frac = denomT > 0 ? min(1.0, max(0.0, (t - times[segIdx]) / denomT)) : 0.0
+                    grid.append(rrs[segIdx] + frac * (rrs[segIdx + 1] - rrs[segIdx]))
+                    t += dt
+                }
+                let n = grid.count
+                guard n >= 384, Stats.populationStdev(grid) >= 1.0 else { continue }
+
+                // Linear detrend avoids high-pass positive frequency skew from short 8s moving averages.
+                let meanGrid = Stats.mean(grid)
+                let mid = Double(n - 1) / 2.0
+                var sumXX = 0.0
+                var sumXY = 0.0
+                for i in 0..<n {
+                    let dx = Double(i) - mid
+                    sumXY += dx * (grid[i] - meanGrid)
+                    sumXX += dx * dx
+                }
+                let slope = sumXX > 0 ? sumXY / sumXX : 0.0
+                var linearDetrended = [Double](repeating: 0, count: n)
+                var tapered = [Double](repeating: 0, count: n)
+                let hannDenom = Double(max(1, n - 1))
+                for i in 0..<n {
+                    let val = grid[i] - (meanGrid + slope * (Double(i) - mid))
+                    linearDetrended[i] = val
+                    tapered[i] = val * (0.5 - 0.5 * cos(2.0 * .pi * Double(i) / hannDenom))
+                }
+
+                let medianRRMS = Stats.median(rrs)
+                let upperHz = min(0.44, 450.0 / medianRRMS)
+                var powers: [(hz: Double, power: Double)] = []
+                var freq = 0.165
+                while freq <= upperHz + 1e-9 {
+                    let omega = 2.0 * .pi * freq / resampleHz
+                    let cosW = cos(omega)
+                    let sinW = sin(omega)
+                    let coeff = 2.0 * cosW
+                    var s1 = 0.0
+                    var s2 = 0.0
+                    for v in tapered {
+                        let s0 = v + coeff * s1 - s2
+                        s2 = s1
+                        s1 = s0
+                    }
+                    let re = s1 - s2 * cosW
+                    let im = s2 * sinW
+                    powers.append((freq, re * re + im * im))
+                    freq += 0.005
+                }
+                guard powers.count >= 10, let peak = powers.max(by: { $0.power < $1.power }) else { continue }
+                let totalPower = powers.reduce(0.0) { $0 + $1.power }
+                let noiseFloor = Stats.median(powers.map(\.power))
+                guard totalPower.isFinite, totalPower > 0, peak.power >= 3.0 * max(noiseFloor, 1e-12) else { continue }
+                var maxOutOfBandPower = 0.0
+                var oobFreq = 0.05
+                while oobFreq <= 0.160 + 1e-9 {
+                    let omega = 2.0 * .pi * oobFreq / resampleHz
+                    let cosW = cos(omega)
+                    let sinW = sin(omega)
+                    let coeff = 2.0 * cosW
+                    var s1 = 0.0
+                    var s2 = 0.0
+                    for v in tapered {
+                        let s0 = v + coeff * s1 - s2
+                        s2 = s1
+                        s1 = s0
+                    }
+                    let re = s1 - s2 * cosW
+                    let im = s2 * sinW
+                    let p = re * re + im * im
+                    if p > maxOutOfBandPower { maxOutOfBandPower = p }
+                    oobFreq += 0.005
+                }
+                guard maxOutOfBandPower <= 100.0 * peak.power else { continue }
+
+                var selected = peak
+                if peak.hz > 0.32,
+                   let fundamental = powers.filter({ abs($0.hz - peak.hz / 2.0) <= 0.02 }).max(by: { $0.power < $1.power }),
+                   fundamental.power >= 0.70 * peak.power {
+                    selected = fundamental
+                }
+                let concentration = powers.filter { abs($0.hz - selected.hz) <= 0.022 }.reduce(0.0) { $0 + $1.power } / totalPower
+                let rpm = selected.hz * 60.0
+                if concentration >= 0.25, (plausibleMinBPM...plausibleMaxBPM).contains(rpm) {
+                    spectralRates.append(rpm)
+                    timeDomainCorroborationRates.append(contentsOf: timeDomainRatesForLinearSignal(linearDetrended))
+                }
             }
         }
-        guard !activeRates.isEmpty else {
-            let longestUnbrokenS = segments.map { seg -> Int in
-                guard let f = seg.first, let l = seg.last else { return 0 }
-                return l.unix - f.unix + 1
-            }.max() ?? 0
-            let minRequiredS = Int(windowS / 2.0)
+
+        if !spectralRates.isEmpty {
+            let sorted = spectralRates.sorted()
+            let center = Stats.median(sorted)
+            let agreeing = sorted.filter { abs($0 - center) <= rateAgreementRPM }.count
+            let corroborated = !timeDomainCorroborationRates.isEmpty
+                && abs(Stats.median(timeDomainCorroborationRates) - center) <= rateAgreementRPM
+            let majorityConsensus = agreeing * 2 >= attemptedWindows
+                && (sorted.count >= 3 || corroborated)
+            let corroboratedMultiWindow = agreeing >= 36
+                && agreeing * 5 >= attemptedWindows * 2
+                && agreeing * 2 >= sorted.count
+            guard majorityConsensus || corroboratedMultiWindow else {
+                return RespRate(
+                    breathsPerMinute: nil,
+                    reason: "Insufficient RSA consensus: \(agreeing)/\(attemptedWindows) eligible windows agree; or thin evidence lacks peak-train corroboration",
+                    beats: totalBeats,
+                    windows: sorted.count
+                )
+            }
+            // Use the 0.30 steady-NREM quantile (eliminates REM/arousal upward breathing skew).
+            let qIndex = min(sorted.count - 1, max(0, Int(floor(wallClockQuantile * Double(sorted.count - 1)))))
+            let candidate = sorted[qIndex]
+            guard candidate >= plausibleMinBPM && candidate <= plausibleMaxBPM else {
+                return RespRate(
+                    breathsPerMinute: nil,
+                    reason: String(
+                        format: "RSA estimate %.1f/min fell outside the plausible %.0f-%.0f band",
+                        candidate, plausibleMinBPM, plausibleMaxBPM
+                    ),
+                    beats: totalBeats,
+                    windows: sorted.count
+                )
+            }
             return RespRate(
-                breathsPerMinute: nil,
-                reason: overcountedSegments > 0
-                    ? "no usable RSA peak train — RR beat duration exceeded elapsed recording time"
-                    : (undercoveredSegments > 0
-                        ? "no usable RSA peak train — insufficient RR beat-time coverage"
-                        : "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"),
+                breathsPerMinute: Stats.rounded(candidate, 1),
+                reason: nil,
                 beats: totalBeats,
-                windows: 0
+                windows: sorted.count
             )
         }
-        let median = Stats.median(activeRates)
-        guard median >= plausibleMinBPM && median <= plausibleMaxBPM else {
-            return RespRate(
-                breathsPerMinute: nil,
-                reason: String(
-                    format: "RSA estimate %.1f/min fell outside the plausible %.0f-%.0f band",
-                    median, plausibleMinBPM, plausibleMaxBPM
-                ),
-                beats: totalBeats,
-                windows: activeRates.count
-            )
+
+        var legacyOvercounted = overcountedWindows
+        var legacyUndercovered = undercoveredWindows
+        var longestUnbrokenS = 0
+        for segment in segments {
+            guard let f = segment.first, let l = segment.last else { continue }
+            let span = l.unix - f.unix + 1
+            if span > longestUnbrokenS { longestUnbrokenS = span }
+            let beatSeconds = segment.reduce(0.0) { $0 + Double($1.rr) } / 1000.0
+            if beatSeconds > Double(span) * 1.05 { legacyOvercounted += 1 }
+            else if beatSeconds < Double(span) * minimumBeatCoverage { legacyUndercovered += 1 }
         }
+        let minRequiredS = Int(windowS / 2.0)
         return RespRate(
-            breathsPerMinute: Stats.rounded(median, 1),
-            reason: nil,
+            breathsPerMinute: nil,
+            reason: legacyOvercounted > 0
+                ? "no usable RSA peak train — RR beat duration exceeded elapsed recording time"
+                : (legacyUndercovered > 0
+                    ? "no usable RSA peak train — insufficient RR beat-time coverage"
+                    : (attemptedWindows > 0
+                        ? "no usable RSA peak train — no qualifying respiratory modulation in the eligible R-R windows"
+                        : (longestUnbrokenS < minRequiredS
+                            ? "no usable RSA peak train — longest unbroken stretch \(longestUnbrokenS) s, short of \(minRequiredS) s (needs a continuous still or sleep R-R window)"
+                            : "no usable RSA peak train — no continuous R-R segment met the \(minRequiredS) s analysis window requirements"))),
             beats: totalBeats,
-            windows: activeRates.count
+            windows: 0
         )
+    }
+
+    private static func timeDomainRatesForLinearSignal(_ signal: [Double]) -> [Double] {
+        let minDistance = max(2, Int((minPeakDistanceS * resampleHz).rounded()))
+        let dt = 1.0 / resampleHz
+        let peaks = findPeaks(signal, minDistance: minDistance)
+        guard peaks.count >= 3 else { return [] }
+        let intervals = (1..<peaks.count).map { Double(peaks[$0] - peaks[$0 - 1]) * dt }
+            .filter { $0 >= minBreathIntervalS && $0 <= maxBreathIntervalS }
+        guard intervals.count >= 2 else { return [] }
+        let median = Stats.median(intervals)
+        guard median > 0 else { return [] }
+        let anchored = intervals.filter { abs($0 - median) <= intervalBand * median }
+        let meanInterval = anchored.isEmpty ? median : Stats.mean(anchored)
+        return meanInterval > 0 ? [60.0 / meanInterval] : []
     }
 
     // MARK: - Experimental 60-second spectral respiration (research only)
@@ -211,6 +420,16 @@ enum Respiration {
         // Offload/reconnect may replay a timestamp. Keep the most complete
         // second rather than letting duplicates break an otherwise valid
         // continuous breathing window or double-count R-R beats.
+        return beatSegments(ordered: orderedRRQualitySamples(samples))
+    }
+
+    /// Canonical archive rows are commonly strictly ordered and unique.
+    /// Verify that rather than copying them. All other callers retain the
+    /// exact RR-quality winner and clock-order fallback used previously.
+    private static func orderedRRQualitySamples(_ samples: [V18Sample]) -> [V18Sample] {
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            return samples
+        }
         var uniqueBySecond: [Int: V18Sample] = [:]
         for sample in samples {
             if let previous = uniqueBySecond[sample.unix],
@@ -219,39 +438,66 @@ enum Respiration {
             }
             uniqueBySecond[sample.unix] = sample
         }
-        let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
+        return uniqueBySecond.values.sorted { $0.unix < $1.unix }
+    }
+
+    private static func beatSegments(ordered: [V18Sample]) -> [[(unix: Int, rr: Int)]] {
         var segments: [[(unix: Int, rr: Int)]] = []
         var current: [(unix: Int, rr: Int)] = []
-        var lastUnix: Int?
-        var lastSpanS = 0.0
+        // Last-valid-beat anchor: the second and valid-beat span of the most
+        // recent record that contributed at least one valid beat. Records with
+        // no valid beat NEVER advance it, so a run of present-but-empty (or
+        // absent) seconds keeps widening the gap to the next real beat instead
+        // of being laundered into a fresh "last seen" time.
+        var anchorUnix: Int?
+        var anchorSpanS = 0.0
+        func closeSegment() {
+            if !current.isEmpty { segments.append(current) }
+            current = []
+            anchorUnix = nil
+            anchorSpanS = 0
+        }
         for sample in ordered {
+            // Hard boundaries. `wearing` already requires a valid HR (the decoder
+            // maps HR outside 25...230 to 0) and rejects tabletop artefacts.
             guard sample.wearing,
                   let motion = sample.dynamicAccelG,
                   motion.isFinite, (0...0.10).contains(motion) else {
-                if !current.isEmpty { segments.append(current); current = [] }
-                lastUnix = nil
-                lastSpanS = 0
+                closeSegment()
                 continue
             }
             let rr = sample.rrIntervalsMS.filter {
                 $0 >= V18Decoder.minRRMS && $0 <= V18Decoder.maxRRMS
             }
-            // A missing RR second must break the train: otherwise a dropout
-            // can be mistaken for an uninterrupted breathing modulation.
             guard !rr.isEmpty else {
-                if !current.isEmpty { segments.append(current); current = [] }
-                lastUnix = nil
-                lastSpanS = 0
+                // Empty `rrIntervalsMS` with a valid heart rate (`<= 60 bpm`, where beat
+                // period >= 1000 ms) happens normally when a single slow beat spans two
+                // integer-second boundaries; keep the segment open and let `localGapS`
+                // enforce the 3 s bound at the next real beat. Above 60 bpm (`32.7%` of
+                // quiet worn records in Dec 10 history), empty seconds represent firmware
+                // RR omission gaps whose bridging bloats `attemptedWindows` and destroys
+                // spectral consensus (`6/26 -> 0/26` on physical replay). Records carrying
+                // R-R words with zero valid intervals also remain hard boundaries.
+                if !sample.rrIntervalsMS.isEmpty || sample.heartRate > lowHREmptyBridgeMaxBPM {
+                    closeSegment()
+                }
                 continue
             }
-            if let lastUnix, (sample.unix <= lastUnix ||
-                Double(sample.unix - lastUnix) - lastSpanS > gapToleranceS) {
-                if !current.isEmpty { segments.append(current) }
-                current = []
+            // Local gap: wall-clock advance since the last valid-beat record minus
+            // that record's beat time. No cumulative surplus is carried, so earlier
+            // beat time cannot mask a later dropout. Beat times are reconstructed
+            // from R-R sums downstream; `unix` is integer seconds (sub-second
+            // evidence lives in header.timestamp and is intentionally not used
+            // here without recorded-data validation).
+            if let anchorUnix {
+                let localGapS = Double(sample.unix - anchorUnix) - anchorSpanS
+                if sample.unix <= anchorUnix || localGapS > gapToleranceS {
+                    closeSegment()
+                }
             }
             for value in rr { current.append((unix: sample.unix, rr: value)) }
-            lastUnix = sample.unix
-            lastSpanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
+            anchorUnix = sample.unix
+            anchorSpanS = rr.reduce(0.0) { $0 + Double($1) } / 1000.0
         }
         if !current.isEmpty { segments.append(current) }
         return segments
@@ -543,11 +789,9 @@ enum RespirationV4Evidence {
         var quietAttempts = 0
         var attempted = 0
         for begin in stride(from: start, to: end, by: 120) where begin + 120 <= end {
-            attempted += 1
             var times: [Double] = [], rr: [Double] = [], windowHR: [Double] = []
             let nremSeconds = stageMask[(begin - start)..<(begin - start + 120)].filter { $0 == 1 || $0 == 2 }.count
             let nremEligible = nremSeconds >= 108
-            if nremEligible { quietAttempts += 1 }
             var validSeconds = 0
             var invalid = false
             for u in begin..<(begin + 120) {
@@ -566,7 +810,13 @@ enum RespirationV4Evidence {
                     rr.append(Double(value))
                 }
             }
-            guard !invalid, validSeconds >= 114, rr.count >= 72,
+            // Count only physically wearable, still, conflict-free candidate blocks
+            // as respiratory attempts; moving/unworn blocks must not inflate the
+            // denominator (fixes 8.3% -> 75.0% coverage on 12-night diag_nov28).
+            guard !invalid else { continue }
+            attempted += 1
+            if nremEligible { quietAttempts += 1 }
+            guard validSeconds >= 114, rr.count >= 72,
                   let first = times.first, let last = times.last, last - first >= 98.4,
                   zip(times.dropFirst(), times).allSatisfy({ $0.0 - $0.1 <= 4.5 })
             else { continue }
@@ -680,5 +930,217 @@ enum RespirationV4Evidence {
             return diff * diff
         }
         return sqrt(Stats.mean(squared)) * 1000
+    }
+}
+
+/// Phase 4 multisource respiratory assessment comparing frozen V18 RR RSA output,
+/// V26 25 Hz PIP optical modulation, and V20 25 Hz multi-block optical modulation
+/// under V21/V22 motion-artifact and wear-state quality gates.
+/// Does NOT replace `Respiration.estimate(...)` or modify protected DayMetrics scores.
+struct RespiratoryEvidenceSummary: Equatable, Codable {
+    enum SourceAgreement: String, Codable, Equatable {
+        case corroborated
+        case singleSourceV18
+        case singleSourceOptical
+        case discordant
+        case unavailable
+    }
+
+    let deviceID: String
+    let archiveRevision: Int
+    let sleepSessionID: String
+    let v18ProductionRPM: Double?
+    let v18ValidWindows: Int
+    let v26OpticalRPM: Double?
+    let v26ValidBursts: Int
+    let v20OpticalRPM: Double?
+    let v20ValidBursts: Int
+    let rejectedNon25HzFrames: Int
+    let motionArtifactRejectedWindows: Int
+    let coverageFraction: Double
+    let agreement: SourceAgreement
+    let confidence: FeatureConfidence
+    let safeFallbackReason: String?
+
+    func belongsTo(deviceID: String?, archiveRevision: Int?, sleepSessionID: String?) -> Bool {
+        guard let sleepSessionID, self.sleepSessionID == sleepSessionID else { return false }
+        if let deviceID, !deviceID.isEmpty, self.deviceID != deviceID { return false }
+        if let archiveRevision, self.archiveRevision != archiveRevision { return false }
+        return true
+    }
+
+    static func evaluate(
+        provider: PhysiologicalFeatureProvider.Snapshot,
+        deviceID: String,
+        samples: [V18Sample],
+        session: SleepSession,
+        minArchiveRevision: Int = 0
+    ) -> RespiratoryEvidenceSummary? {
+        let sessionQuery = provider.querySleepSession(
+            expectedDeviceID: deviceID,
+            session: session,
+            minArchiveRevision: minArchiveRevision
+        )
+        guard !sessionQuery.staleOrMismatched else { return nil }
+        guard provider.clockReliable else {
+            return RespiratoryEvidenceSummary(
+                deviceID: deviceID,
+                archiveRevision: provider.archiveRevision,
+                sleepSessionID: session.lifecycleID,
+                v18ProductionRPM: nil,
+                v18ValidWindows: 0,
+                v26OpticalRPM: nil,
+                v26ValidBursts: 0,
+                v20OpticalRPM: nil,
+                v20ValidBursts: 0,
+                rejectedNon25HzFrames: 0,
+                motionArtifactRejectedWindows: 0,
+                coverageFraction: 0,
+                agreement: .unavailable,
+                confidence: .unavailable,
+                safeFallbackReason: "Band clock unreliable during capture; respiratory evidence excluded"
+            )
+        }
+
+        let segment = samples.filter { session.startUnix <= $0.unix && $0.unix < session.endUnix }
+        let rrResult = Respiration.estimate(segment)
+        let rrRPM = rrResult.breathsPerMinute
+
+        // Require complete 40s burst boundaries inside the sleep session, >=80% clean
+        // 25 Hz optical coverage, and >=80% positive wear + measured stillness (never
+        // treating missing motion or missing wear as motion-free).
+        func validBurst(_ endUnix: UInt32, isV26: Bool) -> Bool {
+            let end = Int(endUnix)
+            let start = end - 39
+            guard start >= session.startUnix, end < session.endUnix else { return false }
+            let window = start...end
+
+            var opticalClean = 0
+            var wearConfirmed = 0
+            var measuredStill = 0
+
+            for unix in window {
+                if isV26 {
+                    guard let v26 = provider.v26ByUnix[unix], v26.isClean25Hz else { return false }
+                    opticalClean += 1
+                } else {
+                    guard let v20 = provider.v20ByUnix[unix], v20.sampleRateHz == 25,
+                          !v20.hasConflictingFrames, v20.saturatedSamples == 0, v20.flatlineSlots == 0 else { return false }
+                    if v20.isConflictFreeClean25Hz { opticalClean += 1 }
+                }
+
+                // Missing positive wear cannot erase measured motion from another
+                // stream. Reject known motion anywhere in the optical burst first.
+                let v18 = provider.v18ByUnix[unix]
+                let imuG = provider.imuByUnix[unix]?.qualifiedCenteredAccelerationRMSG
+                let v22G = provider.v22ByUnix[unix]?.accelCenteredRMSG
+                let v18G = v18?.dynamicAccelG
+                let measuredMotion = [imuG, v22G, v18G].compactMap { $0 }
+                if measuredMotion.contains(where: { !$0.isFinite || !(0...0.08).contains($0) }) {
+                    return false
+                }
+                guard v18?.wearing == true else { continue }
+                wearConfirmed += 1
+                if !measuredMotion.isEmpty {
+                    measuredStill += 1
+                }
+            }
+            return opticalClean >= 32 && wearConfirmed >= 32 && measuredStill >= 32
+        }
+
+        let cleanV26 = sessionQuery.v26RespiratoryBursts.filter { validBurst($0.endUnix, isV26: true) }
+        let cleanV20 = sessionQuery.v20RespiratoryBursts.filter { validBurst($0.endUnix, isV26: false) }
+        let rejectedMotion = (sessionQuery.v26RespiratoryBursts.count - cleanV26.count)
+            + (sessionQuery.v20RespiratoryBursts.count - cleanV20.count)
+
+        let rejectedNon25Hz = (session.startUnix..<session.endUnix).filter { unix in
+            if let v26 = provider.v26ByUnix[unix], v26.sampleRateHz != 25 { return true }
+            if let v20 = provider.v20ByUnix[unix], v20.sampleRateHz != 25 { return true }
+            return false
+        }.count
+
+        let v26RPM = cleanV26.isEmpty ? nil : Stats.median(cleanV26.map(\.breathsPerMinute))
+        let v20RPM = cleanV20.isEmpty ? nil : Stats.median(cleanV20.map(\.breathsPerMinute))
+        let opticalValues = [v26RPM, v20RPM].compactMap { $0 }
+
+        let agreement: SourceAgreement = {
+            if let rrRPM, !opticalValues.isEmpty {
+                let agrees = opticalValues.allSatisfy { abs($0 - rrRPM) <= 1.5 }
+                return agrees ? .corroborated : .discordant
+            }
+            if rrRPM != nil { return .singleSourceV18 }
+            // Without RSA, disagreement between optical streams is still
+            // disagreement, not a coherent single-source candidate.
+            if let v26RPM, let v20RPM, abs(v26RPM - v20RPM) > 1.5 {
+                return .discordant
+            }
+            if !opticalValues.isEmpty { return .singleSourceOptical }
+            return .unavailable
+        }()
+
+        // Count nonoverlapping 40-second intervals, not streams. V20 and
+        // V26 can observe the same optical interval; that is not two
+        // independent pieces of temporal support.
+        var independentOpticalWindows = 0
+        var previousEnd: Int?
+        let opticalEnds = cleanV26.map(\.endUnix) + cleanV20.map(\.endUnix)
+        for end in opticalEnds.map(Int.init).sorted() {
+            if let previousEnd, end - previousEnd < 40 { continue }
+            independentOpticalWindows += 1
+            previousEnd = end
+        }
+
+        let confidence: FeatureConfidence = {
+            switch agreement {
+            case .corroborated:
+                return rrResult.windows >= 5 ? .high : .moderate
+            case .singleSourceV18:
+                return rrResult.windows >= 5 ? .moderate : .low
+            case .singleSourceOptical:
+                return independentOpticalWindows >= 3 ? .moderate : .low
+            case .discordant:
+                return .low
+            case .unavailable:
+                return .unavailable
+            }
+        }()
+
+        let fallbackReason: String? = {
+            switch agreement {
+            case .corroborated:
+                return nil
+            case .singleSourceV18:
+                return rejectedNon25Hz > 0
+                    ? "Optical modulation unavailable (non-25 Hz frames excluded); using V18 RR"
+                    : "Using validated V18 RR RSA windows"
+            case .singleSourceOptical:
+                return rrResult.reason ?? "V18 RR sparse; optical modulation available as candidate only"
+            case .discordant:
+                return rrRPM != nil
+                    ? "Optical and V18 RR estimates differ >1.5 rpm; retaining V18 RR conservatively"
+                    : "V20 and V26 optical estimates differ >1.5 rpm; no corroborated respiratory estimate"
+            case .unavailable:
+                return rrResult.reason ?? "Insufficient motion-free wearing windows"
+            }
+        }()
+
+        return RespiratoryEvidenceSummary(
+            deviceID: deviceID,
+            archiveRevision: provider.archiveRevision,
+            sleepSessionID: session.lifecycleID,
+            v18ProductionRPM: rrRPM,
+            v18ValidWindows: rrResult.windows,
+            v26OpticalRPM: v26RPM,
+            v26ValidBursts: cleanV26.count,
+            v20OpticalRPM: v20RPM,
+            v20ValidBursts: cleanV20.count,
+            rejectedNon25HzFrames: rejectedNon25Hz,
+            motionArtifactRejectedWindows: rejectedMotion,
+            coverageFraction: max(sessionQuery.v18CoverageFraction,
+                                  max(sessionQuery.v20CoverageFraction, sessionQuery.v26Valid25HzCoverageFraction)),
+            agreement: agreement,
+            confidence: confidence,
+            safeFallbackReason: fallbackReason
+        )
     }
 }

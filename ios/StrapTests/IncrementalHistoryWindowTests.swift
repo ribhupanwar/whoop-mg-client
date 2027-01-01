@@ -34,10 +34,11 @@ final class IncrementalHistoryWindowTests: XCTestCase {
 
     private func rows(_ range: Range<Int>) -> [V18Sample] { range.map { fixture(base + $0) } }
 
-    private func hydrate(_ rows: [V18Sample], _ writer: HistoricalArchiveWriter) throws -> [V18Sample] {
+    private func hydrate(_ rows: [V18Sample], _ writer: HistoricalArchiveWriter,
+                         incremental: Bool = true) throws -> [V18Sample] {
         let done = expectation(description: "hydrate")
         var outcome: Result<(samples: [V18Sample], progress: HistoryDatabase.CommitProgress), Error>?
-        writer.mergeReportingProgress(rows) { outcome = $0; done.fulfill() }
+        writer.mergeReportingProgress(rows, incremental: incremental) { outcome = $0; done.fulfill() }
         wait(for: [done], timeout: 30)
         return try XCTUnwrap(outcome).get().samples
     }
@@ -135,7 +136,9 @@ final class IncrementalHistoryWindowTests: XCTestCase {
         _ = try hydrate([richer], writer)
         XCTAssertEqual(try checkpoint([fixture(base)], writer).changed, 0)
         XCTAssertEqual(try hydrate([], writer), [richer])
-        XCTAssertEqual(writer.incrementalHydrationCount, 1)
+        // Main's zero-change cache reuse avoids re-decoding when nothing changed.
+        XCTAssertEqual(writer.fullHydrationCount, 1)
+        XCTAssertEqual(writer.incrementalHydrationCount, 0)
     }
 
     func testSecondsOlderThanTheWindowLeaveIncrementally() throws {

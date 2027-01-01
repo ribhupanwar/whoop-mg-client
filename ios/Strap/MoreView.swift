@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 /// One metadata source for the production menu labels, icons and UI test identifiers.
 enum MoreMenuItem: String, CaseIterable {
@@ -37,27 +38,22 @@ enum MoreMenuItem: String, CaseIterable {
         case .appPreferences: return ("App Preferences", "gearshape", "PREFERENCES")
         case .homeWidgets: return ("Home Screen Widgets", "square.grid.2x2", "WIDGETS & LIVE ACTIVITIES")
         case .appInformation: return ("App Information", "info.circle", "ABOUT")
-        case .diagnosticsSupport: return ("Diagnostics & Support", "wrench.and.screwdriver", "ABOUT")
+        case .diagnosticsSupport: return ("Diagnostics & Support", "wrench.and.screwdriver", "ADVANCED TOOLS")
         }
     }
 
     var accessibilityID: String { "more." + rawValue }
 }
 
-/// WHOOP/NOOP-inspired clean More tab hierarchy.
-/// Consolidates all settings, integrations, device controls, diagnostics,
-/// and local data management into four functional sections without repetitive
-/// rows, placeholder alerts, or redundant shortcuts.
+/// Entry point for device controls, settings, local data and advanced tools.
 struct MoreView: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage(ProfileView.nameKey) private var displayName = ""
-    @AppStorage(DailyLocalBackup.enabledKey) private var dailyBackupEnabled = false
-    @AppStorage(DailyLocalBackup.intervalKey) private var backupIntervalSeconds = 86_400
-    @AppStorage(DailyLocalBackup.retentionKey) private var backupRetentionDays = 30
+    var openCoach: () -> Void = {}
 
     var body: some View {
         Screen {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: AppLayout.cardSpacing) {
                 profileHeaderCard
 
                 // SECTION 1: DEVICE
@@ -71,9 +67,10 @@ struct MoreView: View {
                     Divider().overlay(Color.appLine)
 
                     NavigationLink { ConnectionSyncView() } label: {
-                        moreRow(.connectionSync, subtitle: store.band.status.title)
+                        moreRow(.connectionSync, subtitle: store.band.connectionPresentation.title)
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.connectionSync.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -81,6 +78,7 @@ struct MoreView: View {
                         moreRow(.bandAlarms, subtitle: bandAlarmsSubtitle)
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.bandAlarms.accessibilityID)
                 }
 
                 MoreSettingsCard("HEALTH & ACTIVITY") {
@@ -88,6 +86,7 @@ struct MoreView: View {
                         moreRow(.sleepPlanner, subtitle: "Sleep need, bedtime & wake schedule")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.sleepPlanner.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -95,6 +94,7 @@ struct MoreView: View {
                         moreRow(.journal, subtitle: "Daily behaviors and notes")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.journal.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -102,6 +102,7 @@ struct MoreView: View {
                         moreRow(.trainingPlan, subtitle: "Daily goals and schedule")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.trainingPlan.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -109,6 +110,7 @@ struct MoreView: View {
                         moreRow(.guidedBreathing, subtitle: "Optional paced breathing session")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.guidedBreathing.accessibilityID)
                 }
 
                 MoreSettingsCard("DATA & INTEGRATIONS") {
@@ -116,12 +118,13 @@ struct MoreView: View {
                         moreRow(.healthIntegrations, subtitle: "Apple Health, WorkoutPort & Strava")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.healthIntegrations.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
                     NavigationLink { WatchRouteImportView() } label: {
-                        Label("Apple Watch Routes", systemImage: "applewatch")
-                            .padding()
+                        MoreSettingsDetailRow(title: "Apple Watch Routes", icon: "applewatch",
+                                              subtitle: "Import or review saved routes", accessory: .navigation)
                     }
                     .buttonStyle(MoreSettingsPressStyle())
 
@@ -131,6 +134,7 @@ struct MoreView: View {
                         moreRow(.dataImportExport, subtitle: "Backup, restore, WHOOP archive & captures")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.dataImportExport.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -138,12 +142,14 @@ struct MoreView: View {
                         moreRow(.backupRestore, subtitle: "Schedule, retention, export & restore")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.backupRestore.accessibilityID)
                     Divider().overlay(Color.appLine)
 
                     NavigationLink { SettingsView() } label: {
                         moreRow(.healthActivitySettings, subtitle: "Profile, heart rate zones & sleep need")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.healthActivitySettings.accessibilityID)
                 }
 
                 // SECTION 3: PREFERENCES
@@ -152,6 +158,7 @@ struct MoreView: View {
                         moreRow(.notifications, subtitle: "Wake alarm & schedule alerts")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.notifications.accessibilityID)
 
                     Divider().overlay(Color.appLine)
 
@@ -159,6 +166,7 @@ struct MoreView: View {
                         moreRow(.appPreferences, subtitle: "Appearance, widget privacy & research")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.appPreferences.accessibilityID)
                 }
 
                 MoreSettingsCard("WIDGETS & LIVE ACTIVITIES") {
@@ -166,6 +174,33 @@ struct MoreView: View {
                         moreRow(.homeWidgets, subtitle: "Health, steps, workouts & Dynamic Island")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.homeWidgets.accessibilityID)
+                }
+
+                MoreSettingsCard("ADVANCED TOOLS") {
+                    Button(action: openCoach) {
+                        MoreSettingsDetailRow(title: "STRAP AI Coach", icon: "bubble.left.and.text.bubble.right",
+                                              subtitle: "Coaching chat and provider settings", accessory: .navigation)
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier("more.aiCoach")
+
+                    Divider().overlay(Color.appLine)
+
+                    NavigationLink { PersonalAICoreView() } label: {
+                        MoreSettingsDetailRow(title: "STRAP AI Core", icon: "cpu",
+                                              subtitle: "Personal learning and accuracy tools", accessory: .navigation)
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier("more.aiCore")
+
+                    Divider().overlay(Color.appLine)
+
+                    NavigationLink { DiagnosticsSupportView() } label: {
+                        moreRow(.diagnosticsSupport, subtitle: "System diagnostics and documentation")
+                    }
+                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.diagnosticsSupport.accessibilityID)
                 }
 
                 // SECTION 4: ABOUT
@@ -174,28 +209,8 @@ struct MoreView: View {
                         moreRow(.appInformation, subtitle: "Version 1.0 (Build \(BuildInfo.revision))")
                     }
                     .buttonStyle(MoreSettingsPressStyle())
-
-                    Divider().overlay(Color.appLine)
-
-                    NavigationLink { DiagnosticsSupportView() } label: {
-                        moreRow(.diagnosticsSupport, subtitle: "System diagnostics & documentation")
-                    }
-                    .buttonStyle(MoreSettingsPressStyle())
+                    .accessibilityIdentifier(MoreMenuItem.appInformation.accessibilityID)
                 }
-
-                // FOOTER
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("APP VERSION: 1.0 (BUILD \(BuildInfo.revision))")
-                        .font(StrapTypography.body(11, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Color.appMuted)
-                    Text(StrapTypography.missingBundledFaces.isEmpty
-                        ? "FONTS: PROXIMA NOVA · DIN PRO"
-                        : "Font assets unavailable: " + StrapTypography.missingBundledFaces.joined(separator: ", "))
-                        .font(StrapTypography.body(10))
-                        .foregroundStyle(Color.appMuted.opacity(0.8))
-                }
-                .padding(.vertical, 14)
             }
         }
         .strapTabTypography("More")
@@ -203,25 +218,20 @@ struct MoreView: View {
 
     private var deviceSettingsSubtitle: String {
         let name = store.band.bandName ?? store.band.preferredBandName ?? "STRAP Band"
-        let connection = store.band.isConnected ? "Connected" : (store.band.preferredBandID == nil ? "Not Paired" : "Disconnected")
-        let status = store.band.isConnected && store.band.batteryPercent != nil
-            ? "\(connection) · \(store.band.batteryPercent.map { String($0) } ?? "")%"
-            : connection
-        if let serial = store.band.serialNumber, !serial.isEmpty {
-            return "\(name) (SN: \(serial)) · \(status)"
-        } else if let model = store.band.modelNumber, !model.isEmpty {
-            return "\(name) (\(model)) · \(status)"
-        } else {
-            return "\(name) · \(status)"
+        let status = store.band.connectionPresentation.title
+        let battery = store.band.batteryPresentation
+        if battery.percent != nil {
+            return "\(name) · \(status) · \(battery.compactText)"
         }
+        return "\(name) · \(status)"
     }
 
     private var bandAlarmsSubtitle: String {
         guard WakeAlarm.isEnabled else { return "Alarm off" }
         guard let next = WakeAlarm.nextWakeDate() else { return "Alarm off" }
         let timeStr = DateFormatter.localizedString(from: next, dateStyle: .none, timeStyle: .short)
-        if WakeAlarm.isBandConfirmed(for: next) {
-            return "Armed on band · \(timeStr)"
+        if store.band.isCurrentBandAlarmAcknowledged(for: next) {
+            return "Band acknowledged · \(timeStr)"
         } else {
             return "Pending sync · \(timeStr)"
         }
@@ -245,54 +255,47 @@ struct MoreView: View {
                     .font(StrapTypography.body(15, weight: .bold))
                     .foregroundStyle(Color.appMuted)
             }
-            .padding(16)
-            .background(RoundedRectangle(cornerRadius: 12).fill(LinearGradient.appCard))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.appLine, lineWidth: 1))
+            .padding(AppLayout.cardInset)
+            .background(LinearGradient.appCard, in: RoundedRectangle(cornerRadius: AppLayout.cardRadius))
             .contentShape(Rectangle())
         }
         .buttonStyle(MoreSettingsPressStyle())
         .accessibilityIdentifier("more.profile")
     }
 
-    private func moreRow(_ item: MoreMenuItem, subtitle: String? = nil) -> some View {
-        HStack(spacing: 11) {
-            MoreSettingsIcon(symbol: item.metadata.icon)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.metadata.title)
-                    .font(StrapTypography.body(13.5, weight: .semibold))
-                    .foregroundStyle(Color.appFG)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(StrapTypography.body(11.5))
-                        .foregroundStyle(Color.appMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color.appMuted)
-                .accessibilityHidden(true)
-        }
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-        .contentShape(Rectangle())
-        .accessibilityIdentifier(item.accessibilityID)
+    private func moreRow(_ item: MoreMenuItem, subtitle: String) -> some View {
+        MoreSettingsDetailRow(title: item.metadata.title, icon: item.metadata.icon,
+                              subtitle: subtitle, accessory: .navigation)
     }
 }
 
  
 /// Explicit backup controls, with no claim of guaranteed background execution.
 private struct BackupRestoreSettingsView: View {
+    @EnvironmentObject private var store: AppStore
     @AppStorage(DailyLocalBackup.enabledKey) private var enabled = false
     @AppStorage(DailyLocalBackup.intervalKey) private var cadence = 86_400
     @AppStorage(DailyLocalBackup.retentionKey) private var retention = 30
-    @State private var selectedFolder: URL?
-    @State private var choosingFolder = false
+    @AppStorage(DailyLocalBackup.repositoryLimitKey) private var repositoryLimit = 0
+    @AppStorage(DailyLocalBackup.repositoryBudgetPauseKey) private var repositoryBudgetPause = ""
+    @State private var openFilesAfterBackup = false
+    @State private var lastHandoff: ExternalBackupTransport.Receipt?
+    @State private var filesGate = ExternalBackupTransport.Gate()
+    @State private var presentedFilesRequest: ExternalBackupTransport.Request?
     @State private var busy = false
     @State private var exported: URL?
     @State private var message: String?
-    private let bookmarkKey = "strap.backup.destinationBookmark"
+    @State private var portableStatus: PortableChunkedBackup.PendingStatus = .none
+    @State private var portableProgress: Progress?
+    @State private var confirmDiscardPortable = false
+    @State private var expectedDiscardPortable: PortableChunkedBackup.PendingStatus?
+    private enum BackupMode: Equatable, Sendable { case legacy, portableFresh, portableResume }
+    private struct PendingFilesConsent {
+        let mode: BackupMode
+        let expectedPortable: PortableChunkedBackup.PendingStatus?
+    }
+    @State private var pendingFilesConsent: PendingFilesConsent?
+    @State private var confirmingFilesConsent = false
 
     var body: some View {
         Form {
@@ -306,29 +309,76 @@ private struct BackupRestoreSettingsView: View {
                     Text("Weekly").tag(604_800)
                     Text("Manual only").tag(0)
                 }
+                Picker("Automatic backup store limit", selection: $repositoryLimit) {
+                    ForEach(DailyLocalBackup.repositoryLimitChoices, id: \.self) { gib in
+                        Text(gib == 0 ? "No limit" : "\(gib) GiB").tag(gib)
+                    }
+                }
+                Text("Limits logical stored bytes in the private automatic chunk repository only, not total app storage. With a limit selected, existing copies are preserved and new local backups pause when a generation cannot safely fit; no automatic pruning. Changes govern future generations; a backup already writing may finish. Preparing a snapshot can still need additional free space. Manual external backup and restore are unaffected.")
+                    .font(.footnote)
                 Picker("Keep Backups For", selection: $retention) {
                     Text("7 days").tag(7)
                     Text("30 days").tag(30)
                     Text("Until I delete them").tag(0)
                 }
-                Text("Scheduled backups are kept inside STRAP and run when the app is active. iOS does not guarantee exact background timing. The newest archive is protected.")
+                .disabled(repositoryLimit != 0)
+                Text("Scheduled backups preserve committed records and retained evidence inside STRAP when the app is active. They do not verify the live capture fence. Create a manual backup after sync finishes for that verification. iOS does not guarantee exact background timing. The newest archive is protected.")
                     .font(.footnote)
             }
-            Section("Files / iCloud Drive") {
-                Button("Choose export folder") { choosingFolder = true }
-                Text(selectedFolder?.lastPathComponent ?? "No external folder selected")
+            Section("Optional Files / cloud handoff") {
+                Toggle("Open Save to Files after the next manual backup", isOn: $openFilesAfterBackup)
+                    .disabled(busy)
+                Text("Off by default. Choose the destination each time in the system Files picker; previously saved export folders are not reused automatically. Select Google Drive, Dropbox or iCloud Drive if available. ZIPs contain private health data and are not app-encrypted. STRAP does not verify destination bytes or cloud upload.")
                     .font(.footnote)
-                Text("Choosing a folder does not move or delete STRAP's existing automatic backups.")
+                if let lastHandoff {
+                    LabeledContent("Last Files handoff", value: lastHandoff.handedOffAt.formatted())
+                    LabeledContent("Saved snapshot", value: lastHandoff.snapshotCreatedAt.formatted())
+                    Text("Historical system handoff only. Check that the ZIP is available in your chosen provider. Use the existing Restore preview to validate it before relying on it.")
+                        .font(.footnote)
+                }
+                Text("Local automatic backups remain unchanged. An exported ZIP is a temporary local file that iOS may reclaim; save it to a trusted destination. Files providers may also cache copies on this iPhone. There is no automatic or background cloud backup.")
                     .font(.footnote)
             }
             Section("Backup now") {
-                Button(busy ? "Creating backup…" : "Create & export backup") {
-                    Task { await createBackup() }
+                Button(busy ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
+                    requestBackup()
                 }
                 .disabled(busy)
                 if let exported {
-                    ShareLink("Share backup ZIP", item: exported)
+                    ShareLink("Share backup ZIP", item: exported).disabled(busy)
                 }
+            }
+            Section("Large history backup") {
+                Text("For history larger than the standard ZIP limit. Creates a verified chunked ZIP using a consistent saved snapshot. The ZIP is private health data, not app-encrypted; choose a trusted destination.")
+                    .font(.footnote)
+                switch portableStatus {
+                case .none:
+                    Button(openFilesAfterBackup ? "Create large backup & open Files" : "Create large backup ZIP") { requestBackup(mode: .portableFresh) }
+                        .disabled(busy)
+                case .ready(let date, let jobID):
+                    Text("Saved backup snapshot: " + date.formatted() + ". Resume reuses verified chunks from this date; it does not include later changes.")
+                        .font(.footnote)
+                    Button(openFilesAfterBackup ? "Resume saved backup & open Files" : "Resume / export saved backup ZIP") {
+                        let expected = PortableChunkedBackup.PendingStatus.ready(date, jobID)
+                        requestBackup(mode: .portableResume, expectedPortable: expected)
+                    }
+                        .disabled(busy)
+                case .incomplete:
+                    Text("Backup preparation was interrupted before a verified snapshot was saved. Discard the temporary preparation and start again.")
+                        .font(.footnote)
+                }
+                if portableStatus != .none {
+                    Button("Discard temporary backup preparation", role: .destructive) {
+                        expectedDiscardPortable = portableStatus
+                        confirmDiscardPortable = true
+                    }
+                        .disabled(busy)
+                }
+                if let portableProgress, busy {
+                    Button("Pause large backup (after current step)") { portableProgress.cancel() }
+                }
+                Text("Confirm that the ZIP is saved in your chosen provider before explicitly discarding temporary preparation. STRAP never removes it after the Files handoff. An interrupted ZIP may need to be rebuilt from the same saved snapshot.")
+                    .font(.footnote)
             }
             Section("Restore") {
                 NavigationLink("View and restore backups") { DataManagementView() }
@@ -336,10 +386,22 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
             }
             Section("Status") {
-                if let date = UserDefaults.standard.object(forKey: DailyLocalBackup.lastSuccessKey) as? Date {
-                    LabeledContent("Last automatic backup", value: date.formatted())
+                if let receipt = DailyLocalBackup.recordedReceipt() {
+                    LabeledContent("Last verified automatic snapshot", value: receipt.capturedAt.formatted())
+                    Text("Verified at " + receipt.verifiedAt.formatted() + ". Current restore availability is checked separately.")
+                        .font(.footnote)
+                } else if let date = UserDefaults.standard.object(forKey: DailyLocalBackup.lastSuccessKey) as? Date {
+                    LabeledContent("Previous recorded backup (unverified)", value: date.formatted())
                 } else {
-                    Text("No automatic backup recorded yet")
+                    Text("No verified automatic backup recorded yet")
+                }
+                if let raw = UserDefaults.standard.string(forKey: DailyLocalBackup.verificationStateKey),
+                   let status = DailyLocalBackup.VerificationState(rawValue: raw) {
+                    Text(status.explanation).font(.footnote)
+                }
+                if !repositoryBudgetPause.isEmpty {
+                    Text("Last scheduled attempt: " + repositoryBudgetPause).font(.footnote)
+                        .foregroundStyle(.orange)
                 }
                 if let error = UserDefaults.standard.string(forKey: DailyLocalBackup.lastErrorKey) {
                     Text(error).foregroundStyle(.red)
@@ -348,86 +410,222 @@ private struct BackupRestoreSettingsView: View {
             }
         }
         .navigationTitle("Backup & Restore")
-        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
-            switch result {
-            case .success(let url):
-                do {
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-                    UserDefaults.standard.set(bookmark, forKey: bookmarkKey)
-                    selectedFolder = url
-                    message = "Export folder selected. Existing backups remain inside STRAP."
-                } catch { message = error.localizedDescription }
-            case .failure(let error): message = error.localizedDescription
+        .onAppear { lastHandoff = ExternalBackupTransport.lastReceipt(); refreshPortableStatus() }
+        // Privacy consent always needs an explicit, accessible Cancel action;
+        // an adaptive action sheet may omit that control.
+        .alert("Export a private backup using Files?", isPresented: $confirmingFilesConsent) {
+            Button("Create backup & open Files") {
+                guard let consent = pendingFilesConsent else { return }
+                pendingFilesConsent = nil
+                Task { await createBackup(mode: consent.mode, expectedPortable: consent.expectedPortable,
+                                          useFilesExport: true) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingFilesConsent = nil
+                openFilesAfterBackup = false
+            }
+        } message: {
+            Text("You choose the destination in the system picker. The provider may upload this unencrypted health-data ZIP. STRAP will retain your local backup and cannot confirm remote upload.")
+        }
+        .sheet(item: $presentedFilesRequest) { request in
+            BackupFilesExportPicker(request: request) { completion in
+                finishFilesHandoff(completion)
             }
         }
-        .onAppear { restoreFolder() }
-    }
-
-    private func restoreFolder() {
-        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return }
-        var stale = false
-        if let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale), !stale {
-            selectedFolder = url
-        } else {
-            selectedFolder = nil
-            message = "Folder permission expired. Please choose the folder again."
+        .confirmationDialog("Discard only the temporary large backup preparation?", isPresented: $confirmDiscardPortable, titleVisibility: .visible) {
+            Button("Discard preparation", role: .destructive) {
+                guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+                      let expected = expectedDiscardPortable else { return }
+                expectedDiscardPortable = nil
+                busy = true
+                Task {
+                    defer { busy = false; refreshPortableStatus() }
+                    do {
+                        let discarded = try await Task.detached(priority: .userInitiated) {
+                            try PortableChunkedBackup.discardPending(support: support, expected: expected)
+                        }.value
+                        if !discarded { message = "Backup preparation changed; nothing was discarded." }
+                    } catch { message = error.localizedDescription }
+                }
+            }
+        } message: {
+            Text("Live history, earlier backups and any already exported ZIP are unchanged.")
         }
     }
 
-    @MainActor private func createBackup() async {
+    private func refreshPortableStatus() {
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        portableStatus = PortableChunkedBackup.pendingStatus(support: support)
+    }
+
+    @MainActor private func requestBackup(mode: BackupMode = .legacy,
+                                          expectedPortable: PortableChunkedBackup.PendingStatus? = nil) {
+        guard !busy else { return }
+        if openFilesAfterBackup {
+            pendingFilesConsent = PendingFilesConsent(mode: mode, expectedPortable: expectedPortable)
+            confirmingFilesConsent = true
+        } else {
+            Task { await createBackup(mode: mode, expectedPortable: expectedPortable) }
+        }
+    }
+
+    @MainActor private func finishFilesHandoff(_ completion: ExternalBackupTransport.Completion) {
+        guard let request = filesGate.take(completion.requestID) else { return }
+        if presentedFilesRequest?.id == completion.requestID { presentedFilesRequest = nil }
+        if completion.outcome == .cancelled {
+            message = "Files export cancelled. STRAP did not remove your local backup or saved preparation; temporary ZIPs may be reclaimed by iOS."
+            busy = false
+            return
+        }
+        Task {
+            defer { busy = false }
+            do {
+                guard let receipt = try await Task.detached(priority: .userInitiated, operation: {
+                    try ExternalBackupTransport.receipt(for: request, outcome: completion.outcome,
+                        callbackAt: completion.callbackAt)
+                }).value else { return }
+                if try ExternalBackupTransport.record(receipt) {
+                    lastHandoff = ExternalBackupTransport.lastReceipt()
+                }
+                message = "System Files handoff completed; destination bytes and cloud upload are not verified. Check the saved ZIP in your selected provider before relying on it."
+            } catch {
+                message = "Files handoff could not be tied to the verified local ZIP. Check the provider copy; no handoff receipt was recorded. " + error.localizedDescription
+            }
+        }
+    }
+
+    @MainActor private func createBackup(mode: BackupMode = .legacy,
+                                        expectedPortable: PortableChunkedBackup.PendingStatus? = nil,
+                                        useFilesExport: Bool = false) async {
+        guard !busy else { return }
         busy = true
-        defer { busy = false }
+        exported = nil
+        message = nil
+        let progress = mode == .legacy && !useFilesExport ? nil : Progress(totalUnitCount: 0)
+        portableProgress = progress
+        defer {
+            if filesGate.active == nil { busy = false }
+            portableProgress = nil
+            openFilesAfterBackup = false
+            refreshPortableStatus()
+        }
         do {
+            // Fresh backups use the same strict asynchronous writer fence as
+            // Data Management. Resume explicitly exports the older saved snapshot.
+            let backupProof = mode == .portableResume ? nil : try await store.band.flushPersistedCaches()
             let fm = FileManager.default
             guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
                   let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
                 throw CocoaError(.fileNoSuchFile)
             }
-            let preferences = UserDefaults.standard.dictionaryRepresentation()
-            let archive = try await Task.detached(priority: .userInitiated) {
-                let archive = try PersistenceDiagnostics.write(
-                    support: support, documents: documents,
-                    preferences: preferences, fullBackup: true)
-                let inspected = try StrapBackup.inspect(archive)
-                try? FileManager.default.removeItem(at: inspected.folder)
-                return archive
+            let (archive, identity, snapshotDate) = try await Task.detached(priority: .userInitiated) { () throws -> (URL, ExternalBackupTransport.Identity?, Date) in
+                switch mode {
+                case .portableFresh:
+                    guard let backupProof else { throw CocoaError(.fileReadUnknown) }
+                    let result = try PortableChunkedBackup.start(support: support, documents: documents,
+                        backupProof: backupProof, cancellation: progress, reportStorage: { advisory in
+                            guard let progress else { return }
+                            DispatchQueue.main.async {
+                                if portableProgress === progress { message = advisory }
+                            }
+                        })
+                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt)
+                case .portableResume:
+                    guard let expectedPortable else {
+                        throw PersistenceDiagnostics.Failure(message: "Select the saved backup snapshot before resuming.")
+                    }
+                    let result = try PortableChunkedBackup.resume(support: support,
+                        expected: expectedPortable, cancellation: progress)
+                    return (result.url, result.verifiedArchiveIdentity, result.snapshotCreatedAt)
+                case .legacy:
+                    let archive = try PersistenceDiagnostics.write(
+                        support: support, documents: documents,
+                        preferenceSource: { .defaults() }, fullBackup: true,
+                        cancellation: progress, backupCaptureVerification: backupProof)
+                    let before = useFilesExport ? try ExternalBackupTransport.identity(of: archive, cancellation: progress) : nil
+                    let inspected = try StrapBackup.inspect(archive)
+                    defer { StrapBackup.discard(inspected) }
+                    if let before, try ExternalBackupTransport.identity(of: archive, cancellation: progress) != before {
+                        throw ExternalBackupTransport.Failure(message: "Local ZIP changed during validation.")
+                    }
+                    return (archive, before, inspected.manifest.createdAt)
+                }
             }.value
             exported = archive
-            if let folder = selectedFolder {
-                let access = folder.startAccessingSecurityScopedResource()
-                defer { if access { folder.stopAccessingSecurityScopedResource() } }
-                guard access else {
-                    message = "Backup created. Folder access unavailable; use Share backup ZIP."
-                    return
-                }
-                let stamp = DateFormatter()
-                stamp.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-                let filename = "STRAP-backup-" + stamp.string(from: Date()) + ".zip"
-                let target = folder.appendingPathComponent(filename)
-                if fm.fileExists(atPath: target.path) {
-                    message = "Backup created. A backup with this timestamp already exists; use Share backup ZIP or retry in a second."
-                    return
-                }
-                try fm.copyItem(at: archive, to: target)
-                // Validate the external copy itself, not only the sandbox source.
-                // A failed Files-provider copy must never be reported as a usable backup.
-                do {
-                    let inspectedCopy = try StrapBackup.inspect(target)
-                    try? fm.removeItem(at: inspectedCopy.folder)
-                } catch {
-                    try? fm.removeItem(at: target)
-                    throw error
-                }
-                message = "Verified backup exported to " + folder.lastPathComponent
+            if progress?.isCancelled == true { throw CancellationError() }
+            if useFilesExport {
+                guard let identity else { throw ExternalBackupTransport.Failure(message: "Missing verified backup identity.") }
+                let request = try await Task.detached(priority: .userInitiated) {
+                    try ExternalBackupTransport.prepare(archive, expected: identity,
+                        snapshotCreatedAt: snapshotDate, cancellation: progress)
+                }.value
+                if progress?.isCancelled == true { throw CancellationError() }
+                guard filesGate.begin(request) else { throw ExternalBackupTransport.Failure(message: "A Files export is already open.") }
+                message = "Choose a destination in Files. Local ZIP retained."
+                presentedFilesRequest = request
             } else {
-                message = "Verified backup created. Use Share backup ZIP to save it to Files."
+                message = "Verified backup created. Use Share backup ZIP, or choose Files for the next backup."
             }
-        } catch { message = "Backup failed: " + error.localizedDescription }
+        } catch {
+            if progress?.isCancelled == true {
+                message = "Backup paused. Resume the saved snapshot if available."
+            } else if exported != nil {
+                message = "Local backup retained; no Files handoff was verified. Use Share or retry. " + error.localizedDescription
+            } else {
+                message = "Backup failed: " + error.localizedDescription
+            }
+        }
     }
 }
 
+
+/// System-owned export destination chooser. Copy, never move, the private ZIP.
+private struct BackupFilesExportPicker: UIViewControllerRepresentable {
+    let request: ExternalBackupTransport.Request
+    let completion: (ExternalBackupTransport.Completion) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(requestID: request.id, completion: completion)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [request.localZIP], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: UIDocumentPickerViewController, coordinator: Coordinator) {
+        // Interactive dismissal without a delegate callback is cancellation
+        // for THIS picker, never whichever request happens to be active later.
+        DispatchQueue.main.async { coordinator.dismissed() }
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let completion: (ExternalBackupTransport.Completion) -> Void
+        private var lifecycle: ExternalBackupTransport.PickerLifecycle
+        init(requestID: UUID, completion: @escaping (ExternalBackupTransport.Completion) -> Void) {
+            self.lifecycle = ExternalBackupTransport.PickerLifecycle(requestID: requestID)
+            self.completion = completion
+        }
+
+        func dismissed() { finish(.cancelled) }
+
+        private func finish(_ outcome: ExternalBackupTransport.Outcome) {
+            guard let result = lifecycle.finish(outcome) else { return }
+            completion(result)
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            // The selected URLs are not proof of upload or permission to
+            // inspect the provider copy. Do not store or dereference them.
+            finish(urls.count == 1 ? .handedOff : .cancelled)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(.cancelled) }
+    }
+}
 
 /// Discoverability for already shipped WidgetKit / ActivityKit features.
 /// No unsupported widget or refresh behavior is promised.

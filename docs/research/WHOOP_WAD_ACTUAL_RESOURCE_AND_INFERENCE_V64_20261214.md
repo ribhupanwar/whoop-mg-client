@@ -1,0 +1,29 @@
+# V64 — actual V62 resource and alternate inference results
+
+Read both complete owner-run reports over contiguous scoped PC bridge reads, checked byte counts and ASCII UTF-16LE representation, parsed JSON. Resource report 3268 bytes; alternate inference report 34226 bytes. Both report main executable SHA256 c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e; this is the reported pinned digest, not a fresh independent rehash of the private executable on the assistant side.
+
+## Actual resource schema
+
+sports.json, 3194 bytes, SHA256 5c97f6746905163e47c645b04f81fb0f4e50be72a09659f7214a7fb355a56512. Root list contains eight dictionaries, each of nine fields: category, created_at, has_gps, has_survey, icon_url, id, is_current, name, updated_at. Across those records, 8 integers, 24 booleans, 40 strings. No classifier-named fields under the scanner's explicit regex. Syntactic matching found public IDs 0 (Running) and 17 (Basketball). The heuristic counter candidate_id_name_pairs=16 is NOT sixteen sport records: reverse-map guessing can also emit non-name candidates from object keys. Do not promote the heuristic count to a verified taxonomy size, and do not treat unmatched records as evidence of invalid IDs. This shape is consistent with a sports catalog subset, not an established classifier label-index map. Actual contents of the other six name/ID pairs and runtime consumer were not exported or verified by this report.
+
+workout-rawhr.csv, 111112 bytes, SHA256 09476c1058c2df6cc5a28059e3227c99a3d487b8a44b019e4fb9d87a071dcb5f. Two-column header x,y; exactly 3036 rows including header, 3035 finite numeric cells per column after header, all cells nonempty. No named sport/label/IMU field. No actual row values, units, training provenance, timestamp semantics or runtime consumer established. No evidence this is a labelled multisport training dataset.
+
+Actual owner execution of resource audit evidenced by JSON; no independently captured self-test output. No new Python CLI test count claimed.
+
+## Actual alternate inference scan
+
+671160 function starts; 794560 bytes __objc_methname, 121952 bytes __objc_selrefs, 279136 bytes __objc_stubs. 871926 chained slots visited, two selected rebases resolved, no unsupported segments or skipped multi-pages. 5209 classic stubs examined, zero unresolved. Known selector positive control recovered at 0x109725380 (slot 0x10bc7c360, indirect tail candidate). Of 16 exact requested selector names, two had one exact string/slot/thunk each; remaining fourteen zero. No selected inline pair candidates or caps. This scope is not an exhaustive all-method or runtime dispatch census.
+
+- predictionFromFeatures:error: has two direct BLs, both already qualified: 0x106ac08c0 (owner 0x106ac0640 exercise embedding/centroid), 0x106ac23ac (owner 0x106ac1f2c repetition model). Zero new direct owners of this selector.
+- Swift MLModel compile import 0x1096faf40, two direct B sites from 0x106abf3b4 and 0x106ac16cc. Swift MLModel load import 0x1096faf4c, four B sites from 0x106abf3b4, 0x106abf600, 0x106ac16cc and 0x106ac187c. They fall near the known motion model implementation; exact file arguments and dynamic callers not established by this census alone.
+- New selector candidate initWithContentsOfURL:error: 0x109716780, one direct BL at 0x109466608, owner 0x1094665b8..0x1094666cc. Generic URL initializer name does not establish CoreML receiver. Direct Ghidra function read at 0x1094665b8 returned tool execution error. Do not call this a new model or predictor.
+- Nine matrix-math imports kept distinct from named ML API. cblas_dgemm/dgemv/sgemm/sgemv, vDSP_dotprD/mtrans/mtransD references are single-instruction B veneers in this census; upstream callers not established. vDSP_mmul one BL in the known exercise model. vDSP_dotpr four BLs among three actual owners 0x106a56808, 0x106a7bd20, 0x106a85c60 plus one veneer. A dot product is not proof of a classifier. No new input-to-sport output path.
+- No new direct prediction candidate with verified sport semantics. No inference execution, all-framework coverage or absence proof.
+
+## Firmware-side progress from parallel V63
+
+Read WHOOP_WAD_R21_NEURAL_INPUT_PIPELINE_V63_20261214.md at branch commit 8c12f85cc503aedbef8d23ea7a9a3a3d74e7e9b3. It records the exact reference firmware 50.41.1.0 static bridge from R21 source context+0x155a/+0x1622/+0x16ea to 100-position float X/Y/Z RAM arrays 0x1009c2a0/0x1009c430/0x1009c5c0 and magnitude 0x1009c750. Reference conversion 1/4096; repeated final sample for short positive declared counts is model padding, not new physical data. Existing downstream 51-slot step-counter selector and 45-input HR-associated scalar model share this raw acceleration layout. The 45 numerical features are NOT 45 sport outputs; neither recovered path assigns legacy sport IDs. Reported 21 static arithmetic assertions, not fresh actual hardware or native test by this turn. Current installed 50.44.1.0 equivalence and runtime context identity remain unverified.
+
+## Disposition
+
+Both targeted V62 leads yielded actual results but neither recovers the original general classifier. The alternate scan's positive control makes the selected-direct-selector result meaningful, not exhaustive. Existing public 45-sport taxonomy is separately mapped. Keep sport labels and hardware gait namespaces distinct, no guessed model columns, no invented thresholds. No further duplicate scan or device operation needed for these completed reports. A meaningful next exact-mechanism step requires distinct executable producer/model evidence or authorized corresponding original classifier outputs and sensor inputs. No new proprietary assets, raw samples, BLE actions, firmware modifications, production classifier/physiology changes, native CI or owner command requested. PR #640 remains draft.

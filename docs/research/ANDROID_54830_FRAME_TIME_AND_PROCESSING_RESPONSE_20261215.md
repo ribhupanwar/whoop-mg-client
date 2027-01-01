@@ -1,0 +1,31 @@
+# Android 5.483.0 — frame provenance, packet time and processing response
+
+2026-12-15. Continuation of ANDROID_54830_SENSOR_UPLOAD_BODY_PROVENANCE_20261215.md. Fresh offline read of the owner-provided 101,826,972-byte APKM; SHA-256 7c2bc7d118d8735058344c6ef15958df833bb5d8fcfdd6139d00b948b6e311e0. Parsed DEX class data, method code offsets, instruction widths, register operands and member tables. No vendor execution, network calls, private records, or device operations. Addresses below are DEX file offsets.
+
+## 1. Separate decoded and framed buffers
+
+In classes.dex Lim0/b;.k (0x299bb2, 0x299bba) obtains Lov0/b;.c (payload buffer) and Lov0/b;.f (full frame buffer), respectively. At 0x299c02 it passes the two buffers, in that order, to Lim0/b;.c. The Rev1 constructor calls at 0x299390 and 0x2993ca pass the same two parameters to Lnv0/b;.init. That constructor forwards the first to Lnv0/c; (0x2ace98), retaining the second as Lnv0/b;.c (0x2ace9e). Lnv0/c; stores its supplied buffer at 0x2ad18c. Its default byte-order helper explicitly uses LITTLE_ENDIAN (0x2ad5e4). The two buffers therefore serve different purposes; header fields are read from the decoded buffer, while the full framed buffer is available independently. The app's frame is not yet matched byte-for-byte to a physical BLE capture.
+
+## 2. Actual packet-time arithmetic
+
+The Rev1 static private final base index g has no encoded initial value and no assignment in the inspected class initializer. At 0x2ace24 the initializer derives field offsets g+1, +2, +3, +7, +11 and the minimum timestamp-readable length g+13. Accordingly Lnv0/b;.X reads the unsigned byte at decoded offset 1; U reads the byte at offset 2; Y uses getInt at 0x2acfd0 and unsigned mask 0xffffffff; Z uses getShort at 0x2ad028 and unsigned mask 0xffff. The latter two offsets are 7 and 11, not offsets in the full frame. The constructor Lgs2/a; stores both long inputs (classes2.dex 0x24e0ba/0x24e0be), and its diagnostic names are wholeSeconds and subseconds. Lgs2/a;.j (0x24e30c–0x24e336) performs double multiplication by 1000.0, divides the fractional term by 32768.0, adds and invokes Math.round. Thus for the observed route, milliseconds = Java Math.round(1000.0 * seconds + (1000.0 * subseconds) / 32768.0). No new epoch or calibrated clock-drift claim. The Rev2 time getter Lyl0/e;.a0 reads unsigned seconds at offset 3 and fractional ticks at offset 7 of its own buffer (classes.dex 0x57ad08/0x57ad22). Do not apply Rev1 offsets to that format.
+
+Raw DTO construction (classes2.dex 0x43b3ce, 0x43b41e, 0x43b426) takes Lpv0/h;.h0 for timestamp and g0 for frame buffer, followed by RawDataDao.insertList at 0x43b448. The h0 getter uses Lnv0/b;.a0 then Lgs2/a;.j (classes.dex 0x4e4110/0x4e411c); the invalid/no-timestamp fallback is zero. This is packet-time provenance, not phone receipt time or evidence that zero is valid.
+
+## 3. Processed collector to Room — full framed buffer
+
+Classes9.dex Lop2/g;.d (0x434aa8–0x434ae8) selects a Rev1 path, obtains b0().j() and passes it as the first long to Lpp2/f;.a. The Rev2 path (0x434afa–0x434b24) obtains a0().j() and passes the corresponding timestamp. For the Rev1 route a revision-specific W() byte is tested for nonzero before passing a Boolean; the Rev2 route supplies true. Do not infer complete validity or CRC policy from these branches.
+
+Lpp2/f; constructs a HashMap at 0x459e30–0x459e3a. At 0x459edc it branches on the Boolean; on the insertion route it boxes the first long timestamp as key and creates a pair of Lov0/b;.f full-frame buffer and revision object (0x459ef0–0x459f06). Its flush passes the map and metadata to Lpp2/d;.d (0x434930/0x434948). The observed Leh2/a implementation reads key and pair, filters by the explicit set in Lpp2/e;, copies the logical buffer when needed and constructs MetricsDataDto before inserting (classes2.dex 0x24062a–0x2407aa). The whitelist initializer's actual short-array payload (classes9.dex 0x459b54) contains 9,12,18,24, plus separately constructed Rev2 PROCESSED_RESULTS at 0x459b38. This is a processed storage whitelist, not an inference input list. It does not exclude other revision streams from the app.
+
+Important preservation observation: the inspected per-collector map key is the rounded timestamp alone; HashMap.put replaces an existing value at that key. Same-timestamp collisions within that particular map are therefore possible by construction. No assertion that a collision occurred in real device traffic or that other pathways cannot preserve both records. STRAP should not adopt a timestamp-only deduplication policy or change its durable raw-capture/SQLite acknowledgement rules.
+
+## 4. Upload response is a processing-watermark model, not sport classification
+
+The processed request boundary is SensorDataApi.uploadMetricsData (classes2.dex 0x22a96c). Its mapped success path casts the returned object to MetricsProcessedTime and constructs a result with the upload metadata (0x22a390–0x22a394). Generated serializer initialization (0x1ba73e–0x1ba768) specifies one element named millis and JsonNames alias latestMetricsProcessed. Decode branches invoke decodeLongElement (0x1ba7e4/0x1ba80c) and construct the typed result (0x1ba832). This is the static response contract of this mapped processed-upload route, not a captured server response, not a sportId field, and not proof that a particular activity has been classified. The separate general activity/result retrieval and local Strength Builder paths remain distinct.
+
+## Reproduction and disposition
+
+Run python tools/research/verify_android_54830_frame_time.py <pinned local APKM>. Actual local execution verified all 42 selected instruction/data windows byte-for-byte and the new digest-only verifier matched. Three new host unittest methods passed (ordered location/byte fingerprint, mutation rejection, invalid bounds and inventory). The verifier pins the archive and hashes window locations/bytes; it does not redistribute the executable or establish complete call-graph coverage. New files are research-only. No production code, decoder, BLE, persistence, physiology or activity thresholds changed.
+
+Remaining: runtime BLE-to-app frame equivalence, exact server-side feature selection and original general activity-ID producer; no claim of vendor classifier equivalence. Keep #641 draft.

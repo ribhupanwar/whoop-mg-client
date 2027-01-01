@@ -2,6 +2,133 @@ import XCTest
 @testable import Strap
 
 final class NativeBandUtilizationTests: XCTestCase {
+
+    func testBatteryOnlyStatusDoesNotReplaceContactOrRefreshItsAge() throws {
+        let measured = Date(timeIntervalSince1970: 1_700_000_000)
+        let offAt = measured.addingTimeInterval(2)
+        let statusAt = measured.addingTimeInterval(4)
+        let now = measured.addingTimeInterval(6)
+        let sample = V18Sample(
+            header: BandRecordHeader(version: 18, flags: 128, recordIndex: 1,
+                unix: UInt32(measured.timeIntervalSince1970), subsecQ15: 0),
+            heartRate: 100, stepCadence: 90)
+        var battery = [UInt8](repeating: 0, count: 20)
+        battery[0] = 2
+        battery[1] = 238; battery[2] = 2 // 750 tenths, little-endian 32-bit
+        battery[5] = 192; battery[6] = 14 // 3776 mV
+        var condition = [UInt8](repeating: 0, count: 12)
+        condition[6] = 238; condition[7] = 2
+        condition[10] = 1 // retained raw condition value, not authoritative wear
+        let packets: [(UInt8, [UInt8])] = [(3, battery), (29, condition)]
+        for (eid, body) in packets {
+            let bytes: [UInt8] = [0x30, 1, eid, 0, 0, 0, 0, 0, 0, 0, UInt8(body.count), 0] + body
+            let status = try XCTUnwrap(WhoopStatusPacket.decode(bytes))
+            XCTAssertEqual(status.contactState, .unknown)
+            XCTAssertNil(status.wristStateRaw)
+            if eid == 29 { XCTAssertEqual(status.conditionWristStateRaw, 1) }
+            let snapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(snapshot.wristContact, .offWrist)
+            XCTAssertEqual(snapshot.contactObservedAt, offAt)
+            XCTAssertEqual(snapshot.sampleObservedAt, measured)
+            XCTAssertEqual(snapshot.observedAt, statusAt)
+            XCTAssertNil(snapshot.recentStepCadence(at: now, connected: true))
+            XCTAssertEqual(snapshot.wristStateRaw, nil)
+            let laterStatus = offAt.addingTimeInterval(700)
+            let later = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: laterStatus,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(later.contactObservedAt, offAt)
+            XCTAssertFalse(later.isContactFresh(at: laterStatus))
+            XCTAssertTrue(later.isFresh(at: laterStatus))
+            let statusOnly = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: nil, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .unknown, fallbackWristObservedAt: nil))
+            XCTAssertEqual(statusOnly.wristContact, .unknown)
+            XCTAssertNil(statusOnly.contactObservedAt)
+            XCTAssertFalse(statusOnly.isContactFresh(at: now))
+        }
+    }
+
+    func testContactEventShadowPreservesRawSequenceAndScopesOrderEvidence() throws {
+        typealias Verdict = ContactEventShadow.Verdict
+        let peerA = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+        let peerB = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002"))
+        let received = Date(timeIntervalSince1970: 1_800_000_001)
+        func event(_ seq: UInt8, _ id: UInt8, sub: UInt16 = 0,
+                   unix: UInt32 = 1_800_000_000, body: [UInt8] = [], declared: UInt8? = nil) throws -> BandHardwareEventPacket {
+            let u = (0..<4).map { UInt8(truncatingIfNeeded: unix >> (8 * $0)) }
+            var inner: [UInt8] = [0x30, seq, id, 0]
+            inner.append(contentsOf: u)
+            inner.append(contentsOf: [UInt8(truncatingIfNeeded: sub), UInt8(truncatingIfNeeded: sub >> 8),
+                                      declared ?? UInt8(body.count), 0])
+            return try XCTUnwrap(BandHardwareEventPacket.decode(inner + body))
+        }
+        let off = try event(254, 10, sub: 4)
+        let battery = try event(255, 3, sub: 5, body: Array(repeating: 0, count: 20))
+        let on = try event(0, 9, sub: 6)
+        XCTAssertEqual(off.sequenceRaw, 254)
+        XCTAssertTrue(off.hasExactFramedEnvelope)
+        XCTAssertEqual(on.sequenceRaw, 0)
+        let differentSequence = try event(1, 9, sub: 6)
+        XCTAssertNotEqual(on, differentSequence)
+        let malformed = try event(5, 9, sub: 7, declared: 4)
+        XCTAssertFalse(malformed.hasExactFramedEnvelope)
+        XCTAssertEqual(malformed.sequenceRaw, 5)
+        XCTAssertNil(BandHardwareEventPacket.decode([9])?.sequenceRaw)
+        var shadow = ContactEventShadow()
+        func observe(_ event: BandHardwareEventPacket, at time: Date? = nil, peer: UUID? = nil,
+                     generation: UInt64 = 1, revision: Int = 0, available: Bool = true,
+                     usePeer: Bool = true) -> Verdict? {
+            shadow.observe(event, at: time ?? received, peer: usePeer ? peer ?? peerA : nil,
+                           generation: generation, clockRevision: revision, clockAvailable: available)
+        }
+        XCTAssertEqual(observe(off), .first)
+        XCTAssertNil(observe(battery))
+        // Main's live envelope accepts trailing bytes; research evidence does not.
+        let padded = try event(8, 9, sub: 6, body: [1], declared: 0)
+        XCTAssertTrue(padded.envelopeComplete)
+        XCTAssertTrue(padded.isValidLiveMutation)
+        XCTAssertFalse(padded.hasExactFramedEnvelope)
+        XCTAssertFalse(malformed.envelopeComplete)
+        XCTAssertFalse(malformed.isValidLiveMutation)
+        XCTAssertEqual(observe(padded), .incomparable)
+        for id in [UInt8(13), 15, 16] {
+            XCTAssertNil(try observe(event(7, id, declared: 4)))
+            XCTAssertNil(try observe(event(7, id, body: [1], declared: 0)))
+            XCTAssertEqual(try observe(event(8, 9, sub: 3)), .contradictorySourceRegression)
+        }
+        XCTAssertEqual(observe(on), .newer)
+        XCTAssertEqual(observe(off, at: received.addingTimeInterval(1)), .contradictorySourceRegression)
+        XCTAssertEqual(observe(on), .repeatCompatible)
+        XCTAssertEqual(try observe(event(1, 10, sub: 6)), .sameTickConflict)
+        XCTAssertEqual(observe(differentSequence), .sameTickCompatible)
+        XCTAssertEqual(try observe(event(3, 9, sub: 32768)), .incomparable)
+        XCTAssertEqual(try observe(event(4, 9, unix: 0)), .incomparable)
+        XCTAssertEqual(observe(malformed), .incomparable)
+        XCTAssertEqual(try observe(event(6, 10, sub: 7, body: [1])), .incomparable)
+        XCTAssertEqual(try observe(event(7, 9, sub: 3)), .sourceTimeRegression)
+        XCTAssertEqual(observe(off, peer: peerB), .first)
+        XCTAssertEqual(observe(off, peer: peerB, generation: 2), .first)
+        XCTAssertEqual(observe(on, peer: peerB, generation: 2, available: false), .incomparable)
+        XCTAssertEqual(observe(off, peer: peerB, generation: 2), .first)
+        XCTAssertNil(try observe(event(9, 16), peer: peerB, generation: 2))
+        XCTAssertEqual(observe(on, peer: peerB, generation: 2), .first)
+        XCTAssertEqual(observe(on, peer: peerB, generation: 2, revision: 1), .first)
+        XCTAssertEqual(observe(on, usePeer: false), .incomparable)
+        XCTAssertEqual(shadow.last?.sequenceRaw, 0)
+        XCTAssertEqual(shadow.last?.receivedAt, received)
+
+        // Shadow regression evidence does not suppress a real explicit OFF.
+        let link = BandLink(restoreIdentifier: nil)
+        link.handleHardwareEventPacket(on, innerType: 0x30, now: received)
+        XCTAssertEqual(link.wristState, .onWrist)
+        link.handleHardwareEventPacket(off, innerType: 0x30, now: received.addingTimeInterval(1))
+        XCTAssertEqual(link.wristState, .offWrist)
+        XCTAssertFalse(link.acceptsUnconfirmedWearHR)
+    }
+
     func testBandCommandResultDecodesSuccessAndFailure() {
         let ackBytes: [UInt8] = [0x24, 0x05, 0x16, 0x04, 0x01]
         let ack = BandCommandResult.decode(ackBytes)
@@ -71,7 +198,8 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNotNil(snapshot)
         XCTAssertNil(snapshot?.psnrB, "-128 pSNR sentinel must be unavailable, not low quality")
         XCTAssertEqual(snapshot?.psnrA, 14)
-        XCTAssertEqual(snapshot?.stepCadenceSPM, 112)
+        XCTAssertEqual(snapshot?.stepCadenceSPM, 107)
+        XCTAssertEqual(snapshot?.stepCadenceRaw, 112)
         XCTAssertEqual(snapshot?.capacitiveTouch, true)
         XCTAssertEqual(snapshot?.opticalReflectance, true)
         XCTAssertEqual(snapshot?.onBodyPlacement, true)
@@ -116,7 +244,7 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertTrue(snapshot.isContactFresh(at: now))
         XCTAssertFalse(snapshot.isSampleFresh(at: now))
         XCTAssertNil(snapshot.recentStepCadence(at: now, connected: true))
-        XCTAssertEqual(snapshot.recentStepCadence(at: measured.addingTimeInterval(15), connected: true), 176)
+        XCTAssertEqual(snapshot.recentStepCadence(at: measured.addingTimeInterval(15), connected: true), 68)
         XCTAssertNil(snapshot.recentStepCadence(at: measured.addingTimeInterval(16), connected: true))
         XCTAssertNil(snapshot.recentStepCadence(at: measured.addingTimeInterval(-1), connected: true))
         XCTAssertNil(snapshot.recentStepCadence(at: measured, connected: false))
@@ -131,6 +259,43 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(NativeSensorSnapshot.sanitizedCadence(180), 180)
         XCTAssertNil(NativeSensorSnapshot.sanitizedCadence(-1))
         XCTAssertNil(NativeSensorSnapshot.sanitizedCadence(255))
+    }
+
+    func testNativeCadenceConvertsQuarterSamplePeriodToSPM() throws {
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 100), 120)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 150), 80)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 67), 179)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 112), 107)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 176), 68)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 250), 48)
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 0))
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 40))
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: -1))
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 255))
+
+        // Zero raw period preserves diagnostic raw byte while yielding nil SPM.
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let zeroSample = V18Sample(
+            header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: 2,
+                                     unix: UInt32(now.timeIntervalSince1970), subsecQ15: 0),
+            heartRate: 62, stepCadence: 0)
+        let zeroSnapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+            latestSample: zeroSample, statusPacket: nil, statusObservedAt: nil,
+            fallbackWristState: .onWrist, fallbackWristObservedAt: now))
+        XCTAssertNil(zeroSnapshot.stepCadenceSPM)
+        XCTAssertEqual(zeroSnapshot.stepCadenceRaw, 0)
+        XCTAssertNil(zeroSnapshot.recentStepCadence(at: now, connected: true))
+
+        // Codable round-trip preserves stepCadenceRaw and decodes legacy JSON without it.
+        let encoded = try JSONEncoder().encode(zeroSnapshot)
+        let roundTripped = try JSONDecoder().decode(NativeSensorSnapshot.self, from: encoded)
+        XCTAssertEqual(roundTripped, zeroSnapshot)
+        var legacyDict = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacyDict.removeValue(forKey: "stepCadenceRaw")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyDict)
+        let legacyDecoded = try JSONDecoder().decode(NativeSensorSnapshot.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.stepCadenceRaw)
+        XCTAssertNil(legacyDecoded.stepCadenceSPM)
     }
 
     func testV18DecoderRejectsMinus5000SkinTemperatureSentinel() {
@@ -209,6 +374,87 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertFalse(deep.ingest(Array(imu.dropLast())))
         XCTAssertEqual(deep.imuFrames, 2)
         XCTAssertEqual(deep.v26Frames, 1)
+    }
+
+    func testFirmwareR22FieldsReachNativeDrainDiagnostics() throws {
+        func frame(_ tag: UInt8, _ unix: UInt8, _ index: UInt8 = 0) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: 176)
+            bytes[0] = 0x2F
+            bytes[1] = 22
+            bytes[3] = index
+            bytes[7] = unix
+            bytes[13] = tag
+            return bytes
+        }
+        var deep = NativeDeepTelemetry()
+        var accel = frame(6, 100, 2)
+        accel[15] = 0xEF
+        accel[16] = 0xBE
+        accel[17] = 0xA2
+        accel.replaceSubrange(168..<176, with: [4, 9, 21, 0xAB, 0xFE, 0, 0xA5, 0x5A])
+        XCTAssertTrue(deep.ingest(accel))
+        let observed = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(observed.unix, 100)
+        XCTAssertEqual(observed.fields.prefixHalfwordRaw, 0xBEEF)
+        XCTAssertEqual(observed.fields.axisActivityCountersRaw, [4, 9, 21])
+        XCTAssertEqual(observed.fields.opaqueTail, [0xA5, 0x5A])
+
+        // Replay or an older record counts as an observation, not the newest metadata.
+        var older = accel
+        older[7] = 99
+        older[173] = 0xAB
+        older[168] = 99
+        XCTAssertTrue(deep.ingest(older))
+        older[7] = 100
+        older[3] = 1
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 3)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Equal-key contradictory replay is not a newer observation.
+        older[3] = 2
+        XCTAssertTrue(deep.ingest(older))
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, observed)
+
+        // Band fractional time wins over a lower record index in the same second.
+        var later = accel
+        later[11] = 1
+        later[3] = 1
+        later[168] = 42
+        XCTAssertTrue(deep.ingest(later))
+        let latest = try XCTUnwrap(deep.v22WriterCoverage.latestTag6)
+        XCTAssertEqual(latest.subsecQ15, 1)
+        XCTAssertEqual(latest.fields.axisActivityCountersRaw, [42, 9, 21])
+
+        // A newer optical tag must not erase the independent tag-6 observation.
+        var optical = frame(3, 101)
+        optical[65] = 0xFF
+        optical[66] = 0x7F
+        optical[117] = 0x01
+        XCTAssertTrue(deep.ingest(optical))
+        XCTAssertEqual(deep.tagged?.tag, 3)
+        XCTAssertEqual(deep.v22WriterCoverage.latestTag6, latest)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3WriterCandidateSamples, 48)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenNonzeroWords, 2)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3UnwrittenRailWords, 1)
+        // The primary writer-prefix view excludes the unwritten word;
+        // the historical interpretation remains available as raw evidence.
+        let decoded = try XCTUnwrap(Gen5V22Record.decode(optical))
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.deltas.count }, [23, 23])
+        XCTAssertEqual(decoded.taggedFields?.windows.map { $0.unassignedTrailingWordRaw }, [0x7FFF, 0x0001])
+        XCTAssertEqual(decoded.legacyTag3Windows?.map { $0.deltas.count }, [24, 24])
+        XCTAssertEqual(decoded.legacyTag3Windows?.first?.deltas.last, Int16.max)
+        optical[14] = 1
+        XCTAssertTrue(deep.ingest(optical))
+        XCTAssertEqual(deep.unknownV22Frames, 1)
+        XCTAssertEqual(deep.v22WriterCoverage.tag3Frames, 1)
+        XCTAssertFalse(deep.ingest(Array(accel.dropLast())))
+        XCTAssertEqual(deep.v22Frames, 7)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6Frames, 5)
+        XCTAssertEqual(deep.v22WriterCoverage.tag6SuffixHighByteNonzeroFrames, 3)
+        XCTAssertNil(V18Decoder.decode(accel))
     }
 
     func testDeepWaveformAndMotionFeatures() throws {
@@ -295,7 +541,8 @@ final class NativeBandUtilizationTests: XCTestCase {
         bytes[19] = 0xFF; bytes[20] = 0x7F
         let dual = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
         XCTAssertEqual(dual.windows.map(\.firstADC), [10, 20])
-        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [25, 25])
+        XCTAssertEqual(dual.windows.map { $0.approximateCodes.count }, [24, 24])
+        XCTAssertEqual(dual.windows.map(\.unassignedTrailingWordRaw), [0, 0])
         XCTAssertEqual(dual.windows[0].firstAmbiguousIndex, 1)
         bytes[13] = 5; bytes[15] = 42; bytes[23] = 8; bytes[81] = 1; bytes[143] = 99
         let pip = try XCTUnwrap(Gen5V22Record.decode(bytes)?.taggedFields)
@@ -322,7 +569,8 @@ final class NativeBandUtilizationTests: XCTestCase {
             }
             let zero = Array(repeating: 0.0, count: 100)
             return Gen5IMUBuffer(version: 21, recordIndex: second, unix: second, rawSubsecond: 0,
-                                 accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                                 accelerationG: [x, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                                 rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0], gyroPrefix: []))
         }
         var rhythm = IMURhythmWindow()
         for second in 0..<5 { rhythm.ingest(block(UInt32(second))) }
@@ -340,7 +588,8 @@ final class NativeBandUtilizationTests: XCTestCase {
     }
 
     func testV26ShadowPulseRequiresContinuousClean25HzBlocks() throws {
-        func record(_ second: UInt32, flags: Int = 0x80, clipped: Bool = false) -> Gen5V26Record {
+        func record(_ second: UInt32, flags: Int = 0x80, clipped: Bool = false,
+                    burst: UInt16 = 0, state: UInt16 = 0) -> Gen5V26Record {
             let codes = (0..<25).map { i -> Int32 in
                 let time = Double(second) + Double(i) / 25
                 return Int32((1000 * sin(2 * Double.pi * 1.25 * time)).rounded())
@@ -349,9 +598,9 @@ final class NativeBandUtilizationTests: XCTestCase {
             for i in 1..<codes.count { deltas.append(Int16(codes[i] - codes[i - 1])) }
             if clipped { deltas[0] = Int16.max }
             return Gen5V26Record(header: BandRecordHeader(version: 26, flags: flags,
-                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: 0,
+                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: burst,
                 firstSampleADC: codes[0], opticalDeltas: deltas,
-                channelStateWord: 0, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
+                channelStateWord: state, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
         }
         var evidence = V26PulseEvidence()
         for i in 0..<7 { evidence.ingest(record(UInt32(i))) }
@@ -364,10 +613,30 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNil(evidence.candidate)
         for i in 9...16 { evidence.ingest(record(UInt32(i), flags: 0)) }
         XCTAssertNil(evidence.candidate)
+
+        // A continuous synthetic waveform must not bridge acquisition identity.
+        var wrapped = V26PulseEvidence()
+        var changedState = V26PulseEvidence()
+        for i in UInt32(0)..<8 {
+            wrapped.ingest(record(i, burst: UInt16.max))
+            changedState.ingest(record(i, state: 1))
+        }
+        XCTAssertNotNil(wrapped.candidate)
+        XCTAssertNotNil(changedState.candidate)
+        for i in UInt32(8)..<15 {
+            wrapped.ingest(record(i, burst: 0))
+            changedState.ingest(record(i, state: 2))
+            XCTAssertNil(wrapped.candidate)
+            XCTAssertNil(changedState.candidate)
+        }
+        wrapped.ingest(record(15, burst: 0))
+        changedState.ingest(record(15, state: 2))
+        XCTAssertEqual(try XCTUnwrap(wrapped.candidate).bpm, 75, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(changedState.candidate).bpm, 75, accuracy: 2)
     }
 
     func testV26RespiratoryEvidenceRequiresCleanFullBurst() throws {
-        func block(_ second: UInt32, moving: Bool = false) -> Gen5V26Record {
+        func block(_ second: UInt32, moving: Bool = false, burst: UInt16 = 0) -> Gen5V26Record {
             let modulation = sin(2 * Double.pi * Double(second) / 4)
             let baseline = 5000 + 200 * modulation
             let amplitude = 1000 + 300 * modulation
@@ -378,7 +647,7 @@ final class NativeBandUtilizationTests: XCTestCase {
             var deltas: [Int16] = []
             for j in 1..<codes.count { deltas.append(Int16(codes[j] - codes[j - 1])) }
             return Gen5V26Record(header: BandRecordHeader(version: 26, flags: 0x80,
-                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: 0,
+                recordIndex: second, unix: second, subsecQ15: 0), pipStateCounter: burst,
                 firstSampleADC: codes[0], opticalDeltas: deltas, accelDeltaG: moving ? 1 : 0.01,
                 channelStateWord: 0, primaryFlagsByte: 0, morphologyByte: 1, alignedTailByte: 0)
         }
@@ -393,6 +662,16 @@ final class NativeBandUtilizationTests: XCTestCase {
         for i in 41..<79 { evidence.ingest(block(UInt32(i))) }
         evidence.ingest(block(80))
         XCTAssertNil(evidence.candidate)
+
+        var acquisition = V26RespiratoryEvidence()
+        for i in UInt32(0)..<20 { acquisition.ingest(block(i, burst: 7)) }
+        for i in UInt32(20)..<59 { acquisition.ingest(block(i, burst: 8)) }
+        XCTAssertEqual(acquisition.attemptedBursts, 0)
+        XCTAssertNil(acquisition.candidate)
+        XCTAssertEqual(acquisition.resetCounters.channelOrConfigChangeResets, 1)
+        acquisition.ingest(block(59, burst: 8))
+        XCTAssertEqual(acquisition.attemptedBursts, 1)
+        XCTAssertEqual(try XCTUnwrap(acquisition.candidate).breathsPerMinute, 15, accuracy: 0.01)
     }
 
     func testDedicatedIMUCountsDoNotReadPaddingOrTrailer() throws {
@@ -508,7 +787,9 @@ final class NativeBandUtilizationTests: XCTestCase {
         let one = Array(repeating: 1.0, count: 100)
         func block(_ unix: UInt32, index: UInt32? = nil) -> Gen5IMUBuffer {
             Gen5IMUBuffer(version: 21, recordIndex: index ?? unix, unix: unix, rawSubsecond: 0,
-                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero])
+                          accelerationG: [one, zero, zero], angularVelocityDPS: [zero, zero, zero],
+                          rawMetadata: .init(accelPrefix: [4, 100, 0, 100, 0, 3, 0],
+                                             gyroPrefix: [100, 0, 100, 0, 5, 2, 0, 0, 0, 0, 0, 0]))
         }
         let samples = (100..<400).map { sec in
             V18Sample(header: BandRecordHeader(version: 18, flags: 128, recordIndex: UInt32(sec),
@@ -706,5 +987,543 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(request.identifier, BackgroundSyncScheduler.taskIdentifier)
         XCTAssertFalse(request.requiresNetworkConnectivity)
         XCTAssertFalse(request.requiresExternalPower)
+    }
+
+    // Reconciled from #526: use the existing injected submitter, not real BGTask scheduling.
+    func testBackgroundSyncSchedulerSubmissionErrorObservabilityAndRecovery() {
+        let scheduler = BackgroundSyncScheduler.shared
+        let failedAt = Date(timeIntervalSince1970: 1_765_000_000)
+        let simulatedError = NSError(domain: "BGTaskSchedulerErrorDomain", code: 1,
+                                     userInfo: [NSLocalizedDescriptionKey: "Background refresh unavailable"])
+        var unpairedCalls = 0
+        scheduler.scheduleIfPermitted(isPaired: false, now: failedAt) { _ in
+            unpairedCalls += 1
+        }
+        XCTAssertEqual(unpairedCalls, 0)
+
+        let priorScheduledAt = scheduler.lastScheduledAt
+        scheduler.scheduleIfPermitted(isPaired: true, now: failedAt) { _ in
+            throw simulatedError
+        }
+        XCTAssertEqual(scheduler.lastScheduledAt, priorScheduledAt)
+        XCTAssertEqual(scheduler.lastSubmitFailedAt, failedAt)
+        XCTAssertTrue(scheduler.lastSubmitErrorDescription?.contains("BGTaskSchedulerErrorDomain:1") == true)
+
+        let scheduledAt = failedAt.addingTimeInterval(60)
+        var successfulCalls = 0
+        scheduler.scheduleIfPermitted(isPaired: true, now: scheduledAt) { request in
+            successfulCalls += 1
+            XCTAssertEqual(request.identifier, BackgroundSyncScheduler.taskIdentifier)
+        }
+        XCTAssertEqual(successfulCalls, 1)
+        XCTAssertEqual(scheduler.lastScheduledAt, scheduledAt)
+        XCTAssertNil(scheduler.lastSubmitErrorDescription)
+        // The historical failure timestamp remains visible even after recovery.
+        XCTAssertEqual(scheduler.lastSubmitFailedAt, failedAt)
+    }
+
+    func testHistoryDatabaseCommitsAndHydratesBatchedRevisionEvidenceAcross256FrameBoundary() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rev-evidence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = try HistoryDatabase(url: dir.appendingPathComponent("history.sqlite"))
+
+        func makeV20Frame(seq: UInt32, unix: UInt32) -> [UInt8] {
+            var f = [UInt8](repeating: 0, count: 2128)
+            f[0] = 0x2F
+            f[1] = 20
+            f[3] = UInt8(seq & 0xFF); f[4] = UInt8((seq >> 8) & 0xFF)
+            f[5] = UInt8((seq >> 16) & 0xFF); f[6] = UInt8((seq >> 24) & 0xFF)
+            f[7] = UInt8(unix & 0xFF); f[8] = UInt8((unix >> 8) & 0xFF)
+            f[9] = UInt8((unix >> 16) & 0xFF); f[10] = UInt8((unix >> 24) & 0xFF)
+            return f
+        }
+
+        // 280 frames crosses the 256-frame SQLite single-batch cap cleanly.
+        let frames = (0..<280).map { i in makeV20Frame(seq: UInt32(i + 1), unix: UInt32(1_760_000_000 + i)) }
+        let inserted = try db.commitRevisionEvidenceBatched(source: "WHOOP-5-TEST", frames: frames)
+        XCTAssertEqual(inserted, 280)
+
+        let counts = try db.revisionEvidenceCounts(source: "WHOOP-5-TEST")
+        XCTAssertEqual(counts[20], 280)
+
+        let tail = try db.latestRevisionFrames(source: "WHOOP-5-TEST", revisions: [20], limitPerRevision: 16)
+        XCTAssertEqual(tail.count, 16)
+        // Sorted oldest-to-newest within the bounded latest tail.
+        let firstTailUnix = UInt32(tail.first![7]) | (UInt32(tail.first![8]) << 8)
+            | (UInt32(tail.first![9]) << 16) | (UInt32(tail.first![10]) << 24)
+        let lastTailUnix = UInt32(tail.last![7]) | (UInt32(tail.last![8]) << 8)
+            | (UInt32(tail.last![9]) << 16) | (UInt32(tail.last![10]) << 24)
+        XCTAssertEqual(firstTailUnix, 1_760_000_264)
+        XCTAssertEqual(lastTailUnix, 1_760_000_279)
+    }
+
+    func testBandLinkPreservesHistoricalR17ECGAndHardwareStatusAndPuffinPackState() {
+        let band = BandLink(restoreIdentifier: nil)
+        band.beginAuthenticatedHistoricalDrainForTesting()
+
+        // Historical R17 (0x2F, rev=17) 228-byte verified frame updates passiveECG + remainingNativeRoutes.
+        var r17 = [UInt8](repeating: 0, count: 228)
+        r17[0] = 0x2F
+        r17[1] = 17
+        r17[7] = 0x00; r17[8] = 0x10; r17[9] = 0xEA; r17[10] = 0x68 // unix
+        r17[24] = 8 // 8 ECG samples
+        r17[26] = 0x2A; r17[27] = 0x00
+        band.feedHistoricalInnerForTesting(r17)
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+        XCTAssertEqual(band.remainingNativeRoutes.ecgPackets, 1)
+
+        // Feed a valid V20 optical frame and verify deep telemetry survives an empty second drain.
+        var v20 = [UInt8](repeating: 0, count: 2128)
+        v20[0] = 0x2F; v20[1] = 20
+        v20[7] = 0x01; v20[8] = 0x10; v20[9] = 0xEA; v20[10] = 0x68
+        band.feedHistoricalInnerForTesting(v20)
+        band.simulateDrainStartForTesting(reason: "finish_check")
+        XCTAssertTrue(BandLink.isPersistableRevisionFrame(r17))
+        XCTAssertTrue(BandLink.isPersistableRevisionFrame(v20))
+        // Emptying a subsequent incremental drain start must NOT wipe retained deep/ECG telemetry.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+
+        // Hardware BATTERY_LEVEL (eid=3) publishes millivolt voltage.
+        let hexBattery = "300303005c39fb6a856b14000251010000c00e00000000100505000801000000"
+        let batteryBytes = stride(from: 0, to: hexBattery.count, by: 2).map {
+            UInt8(hexBattery[hexBattery.index(hexBattery.startIndex, offsetBy: $0)..<hexBattery.index(hexBattery.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        band.simulatePuffinEventInnerForTesting(batteryBytes)
+        XCTAssertEqual(band.batteryVoltageMV, 3776)
+        XCTAssertEqual(band.nativeSensorSnapshot?.batteryVoltageMV, 3776)
+
+        // Hardware STRAP_CONDITION_REPORT (eid=29) publishes backlog page count.
+        let hexCond = "30021d005b39fb6ab85e0c0007000000000054010b000100"
+        let condBytes = stride(from: 0, to: hexCond.count, by: 2).map {
+            UInt8(hexCond[hexCond.index(hexCond.startIndex, offsetBy: $0)..<hexCond.index(hexCond.startIndex, offsetBy: $0 + 2)], radix: 16)!
+        }
+        band.simulatePuffinEventInnerForTesting(condBytes)
+        XCTAssertEqual(band.conditionPagesBehind, 7)
+        XCTAssertEqual(band.conditionWristStateRaw, 1)
+
+        // PuffinPackEvent (0x36, sub=0x0014) reactively publishes pack SoC, serial & attachment.
+        var puffin = [UInt8](repeating: 0, count: 44)
+        puffin[0] = 0x36
+        puffin[2] = 0x14; puffin[3] = 0x00 // subEventID = 0x0014
+        puffin[10] = 32; puffin[11] = 0 // bodyLen = 32
+        let serialASCII = Array("PUFFIN123".utf8)
+        for (idx, b) in serialASCII.enumerated() { puffin[14 + idx] = b }
+        // body[30..31] = 850 (85.0%) -> inner[42..43]
+        puffin[42] = 0x52; puffin[43] = 0x03
+        band.simulatePuffinEventInnerForTesting(puffin)
+        XCTAssertEqual(band.batteryPackAttached, true)
+        XCTAssertEqual(band.batteryPackPercent, 85.0)
+        XCTAssertEqual(band.batteryPackSerial, "PUFFIN123")
+    }
+
+    private func makeHistoricalFrame(version: UInt8, length: Int, unix: UInt32, index: UInt32 = 1) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: length)
+        bytes[0] = 0x2F
+        bytes[1] = version
+        bytes[3] = UInt8(index & 0xFF)
+        bytes[4] = UInt8((index >> 8) & 0xFF)
+        bytes[5] = UInt8((index >> 16) & 0xFF)
+        bytes[6] = UInt8((index >> 24) & 0xFF)
+        bytes[7] = UInt8(unix & 0xFF)
+        bytes[8] = UInt8((unix >> 8) & 0xFF)
+        bytes[9] = UInt8((unix >> 16) & 0xFF)
+        bytes[10] = UInt8((unix >> 24) & 0xFF)
+        return bytes
+    }
+
+    private func makeR17HistoricalFrame(unix: UInt32, index: UInt32 = 1) -> [UInt8] {
+        var r17 = makeHistoricalFrame(version: 17, length: 228, unix: unix, index: index)
+        r17[24] = 8
+        r17[26] = 0x2A
+        r17[27] = 0x00
+        return r17
+    }
+
+    private func makeV26HistoricalFrame(unix: UInt32, index: UInt32 = 2) -> [UInt8] {
+        var v26 = makeHistoricalFrame(version: 26, length: 76, unix: unix, index: index)
+        v26[15] = 100
+        return v26
+    }
+
+    private func makeHistoryStartInner() -> [UInt8] {
+        [BandPacket.metadata, 0, BandPacket.historyStart, 0]
+    }
+
+    private func makeHistoryEndInner(expected: UInt32, tokenByte: UInt8 = 0xB0) -> [UInt8] {
+        var end = [UInt8](repeating: 0, count: 21)
+        end[0] = BandPacket.metadata
+        end[1] = 0x01
+        end[2] = BandPacket.historyEnd
+        let ts: UInt32 = 1_768_000_050
+        end[3] = UInt8(ts & 0xFF)
+        end[4] = UInt8((ts >> 8) & 0xFF)
+        end[5] = UInt8((ts >> 16) & 0xFF)
+        end[6] = UInt8((ts >> 24) & 0xFF)
+        end[9] = UInt8(expected & 0xFF)
+        end[10] = UInt8((expected >> 8) & 0xFF)
+        end[11] = UInt8((expected >> 16) & 0xFF)
+        end[12] = UInt8((expected >> 24) & 0xFF)
+        for i in 0..<8 { end[13 + i] = tokenByte &+ UInt8(i) }
+        return end
+    }
+
+    private func makeHistoryCompletionInner() -> [UInt8] {
+        [BandPacket.metadata, 0x02, 0x03]
+    }
+
+    private func waitUntil(timeout: TimeInterval = 5.0, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return condition()
+    }
+
+    func testAuxiliaryTrafficCountsAsConfirmedOnlyAfterDurableScopedBurstAndAck() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("HistoryAux-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        band.setPreferredBandIDForTesting("SYNTHETIC-AUX")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        func log(_ index: UInt8) -> [UInt8] { [BandPacket.consoleLog, index, 0, 0, 0, 0] }
+        band.feedHistoricalInnerForTesting(log(10)) // Unscoped: retained on the wire, not proof.
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 0)
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        band.feedHistoricalInnerForTesting(log(11))
+        band.feedHistoricalInnerForTesting(log(12))
+        let end = makeHistoryEndInner(expected: 2, tokenByte: 0x31)
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertTrue(waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        })
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        XCTAssertEqual(try db.latestSyncCheckpoint()?.lastToken, "3132333435363738")
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 0, "SQLite commit alone is not ACK confirmation")
+        band.completeQueuedCommandsForTesting() // Simulate the terminal ACK callback, not a physical band.
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 2)
+        band.feedHistoricalInnerForTesting(end) // duplicate token
+        band.completeQueuedCommandsForTesting()
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 2)
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        band.feedHistoricalInnerForTesting(log(13))
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 3, tokenByte: 0x51))
+        XCTAssertTrue(waitUntil { !band.historyChunkPersistencePendingForTesting })
+        XCTAssertEqual(band.confirmedScopedFrameCountForTesting, 2, "Incomplete burst adds no proof")
+        XCTAssertEqual(band.historyRequestStateForTesting.records, 0)
+    }
+
+    func testMixed53PacketHistoryBurstPersistsAll45RecordsBeforeAck() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MixedHistory-\(UUID().uuidString)")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        band.setPreferredBandIDForTesting("SYNTHETIC-MIXED-HISTORY")
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        let start: UInt32 = 1_768_000_000
+        for i in 0..<45 {
+            var frame = makeHistoricalFrame(version: 18, length: 112,
+                                             unix: start + UInt32(i), index: UInt32(i + 1))
+            frame[14] = 65
+            XCTAssertNotNil(V18Decoder.decode(frame))
+            band.feedHistoricalInnerForTesting(frame)
+        }
+        // Eight opaque log packets are received on the historical data route.
+        // They must be durably archived but must never become fake V18 samples.
+        for i in 0..<8 {
+            var frame = [UInt8](repeating: 0, count: 64)
+            frame[0] = BandPacket.consoleLog
+            frame[1] = UInt8(i)
+            band.feedHistoricalInnerForTesting(frame)
+        }
+        let end = makeHistoryEndInner(expected: 53, tokenByte: 0x61)
+        band.feedHistoricalInnerForTesting(end)
+        band.feedHistoricalInnerForTesting(end)
+        XCTAssertTrue(waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        })
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        XCTAssertEqual(try db.samples(from: Int(start), through: Int(start) + 44).count, 45)
+        XCTAssertEqual(try db.latestSyncCheckpoint()?.lastToken, "6162636465666768")
+        XCTAssertEqual(band.commandEmissionLogForTesting.filter { $0.opcode == BandCommand.historicalDataResult.rawValue }.count, 1)
+        XCTAssertEqual(band.missingPacketCount, 0)
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.completeQueuedCommandsForTesting()
+    }
+
+    #if DEBUG
+    func testNonemptyHistoryArchiveCompletionDoesNotPublishAfterLinkReset() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkStaleTail-\(UUID())")
+        let captures = dir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletion = defaults.object(forKey: completionKey)
+        let previousIncomplete = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletion, forKey: completionKey)
+            defaults.set(previousIncomplete, forKey: incompleteKey)
+        }
+
+        let archive = dir.appendingPathComponent("history.json")
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: captures, archiveURL: archive)
+        let initialSync = band.lastHistorySyncAt
+        band.setPreferredBandIDForTesting("SYNTHETIC-STALE-TAIL")
+        var outcomes = [Bool]()
+        var didResetAfterQueue = false
+        band.setBackgroundSyncCompletionForTesting { outcomes.append($0) }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.historyTailArchiveEnqueuedForTesting = { [weak band] in
+            didResetAfterQueue = true
+            band?.disconnect()
+            // Represent newer incomplete evidence, not failure to persist the old rows.
+            defaults.set(true, forKey: incompleteKey)
+        }
+
+        let unix: UInt32 = 1_768_000_000
+        var frame = makeHistoricalFrame(version: 18, length: 112, unix: unix)
+        frame[14] = 65
+        XCTAssertNotNil(V18Decoder.decode(frame))
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+        band.feedHistoricalInnerForTesting(frame)
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 1, tokenByte: 0x71))
+        XCTAssertTrue(waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        })
+        let db = try HistoryDatabase(url: archive.deletingPathExtension().appendingPathExtension("sqlite"))
+        // Production ACK was enqueued only after the exact sample was durable.
+        XCTAssertEqual(try db.samples(from: Int(unix), through: Int(unix)).count, 1)
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.completeQueuedCommandsForTesting()
+        XCTAssertTrue(waitUntil { !outcomes.isEmpty })
+        XCTAssertTrue(didResetAfterQueue, "Exercise the delayed nonempty tail callback, not reset during decode")
+        XCTAssertEqual(outcomes, [false])
+        XCTAssertEqual(band.lastHistorySyncAt, initialSync)
+        XCTAssertTrue(defaults.bool(forKey: incompleteKey))
+        // A late callback is not permission to discard stored data.
+        XCTAssertEqual(try db.samples(from: Int(unix), through: Int(unix)).count, 1)
+    }
+    #endif
+
+    func testBandLinkSub64FrameRevisionBurstCommitsAtomicallyBeforeAckAndHydratesOnRelaunch() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevAtomic-\(UUID().uuidString)")
+        let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let archiveURL = tempDir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-SUB64-A")
+        var bgOutcome: Bool?
+        band.setBackgroundSyncCompletionForTesting { bgOutcome = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+
+        // Sub-64-frame non-V18 burst (3 frames only, zero V18 records).
+        let r17 = makeR17HistoricalFrame(unix: 1_768_000_001, index: 1)
+        let v20 = makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_002, index: 2)
+        let v26 = makeV26HistoricalFrame(unix: 1_768_000_003, index: 3)
+        band.feedHistoricalInnerForTesting(r17)
+        band.feedHistoricalInnerForTesting(v20)
+        band.feedHistoricalInnerForTesting(v26)
+
+        XCTAssertTrue(band.hasPendingRevisionEntriesForTesting, "Sub-64-frame burst should wait for atomic chunk commit instead of eager 64-frame flushing")
+        XCTAssertNil(bgOutcome)
+
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 3, tokenByte: 0x31))
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        let ackEnqueued = waitUntil {
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue }
+        }
+        XCTAssertTrue(ackEnqueued, "Validated 3-frame revision burst should emit 0x17 ACK after durable SQLite commit")
+
+        // The 0x17 ACK must only have been emitted AFTER revision_evidence hit SQLite.
+        let dbAtAck = try HistoryDatabase(url: sqliteURL)
+        let countsAtAck = try dbAtAck.revisionEvidenceCounts(source: "BAND-SUB64-A")
+        XCTAssertEqual(countsAtAck[17], 1)
+        XCTAssertEqual(countsAtAck[20], 1)
+        XCTAssertEqual(countsAtAck[26], 1)
+        XCTAssertEqual(try dbAtAck.latestSyncCheckpoint()?.lastToken, "3132333435363738")
+
+        // Simulate ATT write completion for 0x17 ACK so finishDrain & bgSuccess settle cleanly.
+        band.completeQueuedCommandsForTesting()
+        let bgSettled = waitUntil { bgOutcome != nil && !band.hasPendingRevisionEntriesForTesting }
+        XCTAssertTrue(bgSettled)
+        XCTAssertEqual(bgOutcome, true)
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts == [17: 1, 20: 1, 26: 1] })
+
+        // Verify relaunch hydration against the same SQLite store and device ID.
+        let relaunched = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        relaunched.setPreferredBandIDForTesting("BAND-SUB64-A")
+        relaunched.historyForegroundDidBecomeActive()
+        XCTAssertTrue(waitUntil { relaunched.durableRevisionFrameCounts == [17: 1, 20: 1, 26: 1] })
+        XCTAssertEqual(relaunched.passiveECG?.samples.count, 8)
+        XCTAssertTrue(relaunched.nativeDeepTelemetry.hasAnyRecords)
+    }
+
+    func testBandLinkEmptyCompletionWaitsForRawFlushAndNeverTrimsHistory() throws {
+        let defaults = UserDefaults.standard
+        let completionKey = "strap.history.lastComplete.v1"
+        let incompleteKey = "strap.history.incomplete.v1"
+        let previousCompletionValue = defaults.object(forKey: completionKey)
+        let previousIncompleteValue = defaults.object(forKey: incompleteKey)
+        defer {
+            defaults.set(previousCompletionValue, forKey: completionKey)
+            defaults.set(previousIncompleteValue, forKey: incompleteKey)
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BandLinkEmpty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: directory,
+                            archiveURL: directory.appendingPathComponent("history.json"))
+        let previousCompletion = band.lastHistorySyncAt
+        var backgroundResult: Bool?
+        var completionCount = 0
+        band.setBackgroundSyncCompletionForTesting {
+            completionCount += 1
+            backgroundResult = $0
+        }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        XCTAssertNil(backgroundResult)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertEqual(band.historySyncPresentation, .validating)
+        XCTAssertTrue(waitUntil { backgroundResult != nil })
+        // Without connected hardware, correlated zero-backlog range evidence,
+        // and a recent durable archive frontier, empty completion must NOT
+        // confirm the archive as up to date.
+        XCTAssertEqual(backgroundResult, false)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(band.lastHistorySyncAt, previousCompletion)
+        XCTAssertFalse(band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue })
+    }
+
+    func testBandLinkRevisionPersistenceFailureWithholdsAckRetainsFramesAcrossNewDrainAndCommitsOnRetry() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkRevFail-\(UUID().uuidString)")
+        let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let archiveURL = tempDir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+        // Block SQLite opening by placing a directory at the SQLite file path.
+        try FileManager.default.createDirectory(at: sqliteURL, withIntermediateDirectories: true)
+
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-FAIL-A")
+        var bgOutcome: Bool?
+        band.setBackgroundSyncCompletionForTesting { bgOutcome = $0 }
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        band.feedHistoricalInnerForTesting(makeHistoryStartInner())
+
+        band.feedHistoricalInnerForTesting(makeR17HistoricalFrame(unix: 1_768_000_010, index: 1))
+        band.feedHistoricalInnerForTesting(makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_011, index: 2))
+        band.feedHistoricalInnerForTesting(makeHistoryEndInner(expected: 2, tokenByte: 0x41))
+        band.feedHistoricalInnerForTesting(makeHistoryCompletionInner())
+
+        let failedSettled = waitUntil { bgOutcome != nil || !band.historySyncError.isNilOrEmpty }
+        XCTAssertTrue(failedSettled)
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Failed SQLite revision commit must NEVER emit destructive 0x17 hardware ACK"
+        )
+        XCTAssertNotEqual(bgOutcome, true)
+        XCTAssertTrue(band.hasPendingRevisionEntriesForTesting, "Uncommitted revision frames must remain retained after SQLite failure")
+
+        // Starting a fresh drain / capture file must NOT wipe retained uncommitted revision entries.
+        band.beginAuthenticatedHistoricalDrainForTesting()
+        XCTAssertTrue(band.hasPendingRevisionEntriesForTesting, "startCaptureFile must preserve uncommitted source-tagged revision entries")
+
+        // Unblock SQLite and retry archive persistence.
+        try FileManager.default.removeItem(at: sqliteURL)
+        var retryDone = false
+        var retryCompletions = 0
+        band.retryArchivePersistenceForTesting {
+            retryCompletions += 1
+            retryDone = true
+        }
+        XCTAssertTrue(waitUntil { retryDone && !band.hasPendingRevisionEntriesForTesting })
+        XCTAssertEqual(retryCompletions, 1)
+        XCTAssertFalse(
+            band.commandEmissionLogForTesting.contains { $0.opcode == BandCommand.historicalDataResult.rawValue },
+            "Local retry after a new drain must not authorize trim of the failed burst"
+        )
+
+        let db = try HistoryDatabase(url: sqliteURL)
+        let counts = try db.revisionEvidenceCounts(source: "BAND-FAIL-A")
+        XCTAssertEqual(counts[17], 1)
+        XCTAssertEqual(counts[20], 1)
+    }
+
+    func testBandLinkDeviceIsolationResetsTelemetryRejectsStaleHydrationAndRetriesAfterFailure() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BandLinkDeviceIso-\(UUID().uuidString)")
+        let capturesDir = tempDir.appendingPathComponent("captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let archiveURL = tempDir.appendingPathComponent("history.json")
+        let sqliteURL = archiveURL.deletingPathExtension().appendingPathExtension("sqlite")
+
+        // Part 1: Failure during initial hydration must NOT permanently suppress subsequent retries.
+        try FileManager.default.createDirectory(at: sqliteURL, withIntermediateDirectories: true)
+        let band = BandLink(restoreIdentifier: nil, captureDirectory: capturesDir, archiveURL: archiveURL)
+        band.setPreferredBandIDForTesting("BAND-ISO-A")
+        band.hydrateRevisionEvidenceIfNeeded()
+        // Wait briefly for the async failed snapshot to return on main.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        try FileManager.default.removeItem(at: sqliteURL)
+        let db = try HistoryDatabase(url: sqliteURL)
+        let legacyV20 = makeHistoricalFrame(version: 20, length: 2128, unix: 1_768_000_100, index: 1)
+        let deviceAR17 = makeR17HistoricalFrame(unix: 1_768_000_200, index: 2)
+        let deviceBV22 = makeHistoricalFrame(version: 22, length: 176, unix: 1_768_000_300, index: 3)
+        try db.commitRevisionEvidence(source: "legacy-unattributed", frames: [legacyV20])
+        try db.commitRevisionEvidence(source: "BAND-ISO-A", frames: [deviceAR17])
+        try db.commitRevisionEvidence(source: "BAND-ISO-B", frames: [deviceBV22])
+
+        // Calling hydrateRevisionEvidenceIfNeeded() again must retry and isolate strictly to BAND-ISO-A.
+        band.hydrateRevisionEvidenceIfNeeded()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts == [17: 1] })
+        XCTAssertEqual(band.passiveECG?.samples.count, 8)
+        XCTAssertNil(band.durableRevisionFrameCounts[20], "Unattributed legacy V20 must never leak into BAND-ISO-A")
+        XCTAssertNil(band.durableRevisionFrameCounts[22], "BAND-ISO-B V22 must never leak into BAND-ISO-A")
+
+        // Part 2: Start async hydration for BAND-ISO-A and switch device to BAND-ISO-B before A returns.
+        band.setPreferredBandIDForTesting("BAND-ISO-A")
+        band.hydrateRevisionEvidenceIfNeeded()
+        band.setPreferredBandIDForTesting("BAND-ISO-B")
+        XCTAssertTrue(band.durableRevisionFrameCounts.isEmpty, "Switching preferred band must reset previous device counts")
+        XCTAssertNil(band.passiveECG, "Switching preferred band must clear previous device passive ECG")
+        XCTAssertTrue(band.completedOpticalBursts.isEmpty)
+        XCTAssertFalse(band.nativeDeepTelemetry.hasAnyRecords)
+
+        band.hydrateRevisionEvidenceIfNeeded()
+        XCTAssertTrue(waitUntil { band.durableRevisionFrameCounts == [22: 1] })
+        // Pump runloop once more to confirm any late BAND-ISO-A callback was rejected cleanly.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(band.durableRevisionFrameCounts, [22: 1])
+        XCTAssertNil(band.passiveECG)
+    }
+}
+
+private extension Optional where Wrapped == String {
+    var isNilOrEmpty: Bool {
+        switch self {
+        case .some(let value): return value.isEmpty
+        case .none: return true
+        }
     }
 }

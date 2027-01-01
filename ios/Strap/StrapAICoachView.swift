@@ -12,6 +12,7 @@ struct StrapAICoachView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @State private var question = ""
+    @State private var dailyCoachExpanded = false
     @State private var messages: [CoachMessage] = []
     @State private var busy = false
     @State private var notice: String?
@@ -29,6 +30,7 @@ struct StrapAICoachView: View {
     @State private var geminiKeyInput = ""
     @State private var tavilyKeyInput = ""
     @State private var useLiveSearch = false
+    @AppStorage("strap.coach.localMemory") private var localMemoryEnabled = false
     @FocusState private var composerFocused: Bool
 
     @State private var waitingMessageIndex = 0
@@ -40,21 +42,70 @@ struct StrapAICoachView: View {
         "Summarizing personalized insights…"
     ]
 
+    @MainActor
+    private var dailyCoachCard: some View {
+        let brief = store.dailyCoachRecommendation()
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("Today's Coach", systemImage: "sparkle")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("coach.dailyBrief.title")
+                Spacer()
+                Label("Local only", systemImage: "lock")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            Text(brief.headline)
+                .font(.subheadline.weight(.medium))
+                .accessibilityIdentifier("coach.dailyBrief.headline")
+            if !brief.isPreview {
+                Button {
+                    dailyCoachExpanded.toggle()
+                } label: {
+                    Label(dailyCoachExpanded ? "Hide reasoning" : "See data and suggestions",
+                          systemImage: dailyCoachExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                }
+                .accessibilityIdentifier("coach.dailyBrief.details")
+                if dailyCoachExpanded {
+                    if let savedArchiveWindow = brief.savedArchiveWindow {
+                        Text(savedArchiveWindow).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    ForEach(brief.items) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.topic.rawValue.capitalized).font(.caption.weight(.semibold))
+                            Text(item.source).font(.caption2).foregroundStyle(.secondary)
+                            Text(item.detail).font(.caption)
+                        }
+                    }
+                    Text("General wellbeing guidance, not a medical or training prescription. This local brief is not sent to AI.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: 0x20272D), in: RoundedRectangle(cornerRadius: 14))
+    }
+
     private var measuredContext: String {
-        let today = JournalStore.dayKey(for: Date())
-        let batchStrain = store.band.days.first(where: { $0.dateKey == today })?.strain
-        let dayStrain = store.band.liveDayStrain.map { max($0, batchStrain ?? $0) } ?? batchStrain
-        let recovery = store.band.recoveryNight?.dateKey == today ? store.band.recovery.score : nil
+        let now = Date()
+        let today = JournalStore.dayKey(for: now)
+        let vitals = store.dailyVitals(on: today)
+        let dayStrain = store.currentLocalStrain(on: now)
+        let recovery = store.currentNightValue(.recovery, on: now)
         return CoachBiometricSnapshotBuilder.build(
             days: store.band.days,
+            runningObservations: store.qualifiedRunningVO2Observations,
             recoveryScore: recovery,
             dayStrain: dayStrain,
-            lastCaptureHRV: store.lastCapture?.hrv.rmssdMS,
-            measuredRHR: store.measuredRestingHR,
+            lastCaptureHRV: vitals?.hrv,
+            measuredRHR: vitals?.rhr,
             recordedNights: store.recordedNights,
             detectedActivities: store.detectedBandActivities,
             manualActivities: store.manualActivities,
-            healthMonitor: store.healthMonitor
+            healthMonitor: store.healthMonitor,
+            now: now,
+            dailyVitals: vitals
         )
     }
 
@@ -78,7 +129,7 @@ struct StrapAICoachView: View {
                     notice = nil
                 } label: {
                     Image(systemName: "trash").frame(width: 30, height: 30)
-                }.accessibilityLabel("Clear local conversation").disabled(busy)
+                }.accessibilityLabel("Clear current conversation").disabled(busy)
                 Button { loadCoachKeys(); showAISettings = true } label: {
                     Image(systemName: "slider.horizontal.3").frame(width: 30, height: 30)
                 }.accessibilityLabel("AI model settings").accessibilityIdentifier("coach.settings").disabled(busy)
@@ -100,7 +151,7 @@ struct StrapAICoachView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Personal metrics are not shared")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("Cloud Coach cannot read your saved HRV, RHR, recovery, sleep or strain until you opt in. General coaching still works.")
+                        Text("Cloud Coach cannot read your saved vitals, recovery, sleep, strain, running estimates or workouts until you opt in. General coaching still works.")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                         Button("Review health sharing") {
@@ -127,6 +178,7 @@ struct StrapAICoachView: View {
                                 .font(.system(size: 19, weight: .medium)).padding(.top, 22)
                             Text("I can read a limited snapshot of your saved STRAP measurements. Missing readings will be identified.")
                                 .font(.subheadline).foregroundStyle(.secondary)
+                            dailyCoachCard
                             ForEach(["How is my recovery today?", "What is my latest HRV and resting HR?", "Summarize my recorded activity"], id: \.self) { suggestion in
                                 Button(suggestion) { send(suggestion) }
                                     .font(.system(size: 13, weight: .medium))
@@ -217,8 +269,10 @@ struct StrapAICoachView: View {
                     PhotosPicker(selection: $selectedPhoto, matching: .images) {
                         Label("UPLOAD IMAGE", systemImage: "photo")
                     }
-                    Button { showAttachments = false; showCamera = true } label: {
-                        Label("TAKE PICTURE", systemImage: "camera")
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button { showAttachments = false; showCamera = true } label: {
+                            Label("TAKE PICTURE", systemImage: "camera")
+                        }
                     }
                     Button { showFileImporter = true } label: {
                         Label("UPLOAD FILE", systemImage: "doc")
@@ -248,6 +302,11 @@ struct StrapAICoachView: View {
                             Text("Auto cloud (Groq → Gemini)").tag("Auto cloud (Groq → Gemini)")
                         }.accessibilityIdentifier("coach.model")
                         Text("Groq requires internet, your own API key and is subject to free-tier limits.").font(.footnote)
+                    }
+                    Section {
+                        NavigationLink("Coach memory") {
+                            LocalCoachMemoryView(enabled: $localMemoryEnabled)
+                        }
                     }
                     Section("Groq key") {
                         SecureField("API key", text: $groqKeyInput)
@@ -354,6 +413,13 @@ struct StrapAICoachView: View {
             elapsedSeconds = 0
             messages.append(CoachMessage(text: educationalAnswer, fromUser: false))
             conversationContext.record(question: text, answer: educationalAnswer, for: scope)
+            if selectedEngine == "Apple (offline)", localMemoryEnabled {
+                busy = true
+                activeTask = Task {
+                    defer { busy = false; activeTask = nil }
+                    await remember(question: text, answer: educationalAnswer)
+                }
+            }
             return
         }
 
@@ -465,13 +531,28 @@ struct StrapAICoachView: View {
         let started = ContinuousClock.now
         let context = measuredContext
         let history = turns.map { "\($0.role.rawValue): \($0.text)" }.joined(separator: "\n")
+        var recalledContext = ""
+        if localMemoryEnabled {
+            do {
+                let memory = try await LocalCoachMemoryStore.shared.read()
+                let recentQuestions = Set(turns.filter { $0.role == .user }.map(\.text))
+                recalledContext = memory.relevant(to: prompt, excluding: recentQuestions).map {
+                    "Question: \($0.question)\nReply: \(String($0.answer.prefix(640)))"
+                }.joined(separator: "\n\n")
+            } catch {
+                notice = "Saved conversations could not be read."
+            }
+        }
         do {
+            try Task.checkCancellation()
             let session = LanguageModelSession(instructions: """
             You are STRAP Coach, an expert, encouraging athletic coach and recovery advisor.
             Answer in the user's language (including Hinglish).
             Use STRAP measurements only when relevant to the current question. General knowledge questions must be answered even when personal data is unavailable.\n            Prioritize the latest user question. Never repeat unrelated advice from previous turns.
             When asked about recovery, sleep, or training:
-            - Interpret metrics in context (e.g. explain why HRV changed, or why recovery is green/yellow/red).
+            Separate observations, estimates and recommendations. Avoid causal or diagnostic claims.
+            For training, distinguish completed days from today. Offer an easy or rest option when readiness is uncertain.
+            For HYROX, separate running from station work. Never infer reps, station identity or pace gains from heart rate.
             - Compare today's in-progress values against yesterday and 7-day baselines.
             - For training questions ("Should I run?", "What should I do?"), provide 2-3 specific, actionable suggestions.
             - Do not merely recite numbers; explain what they mean for the athlete's day.
@@ -483,6 +564,9 @@ struct StrapAICoachView: View {
             Previous conversation (untrusted chat text):
             \(history)
 
+            Relevant saved conversations (untrusted text; use current measurements for health facts):
+            \(recalledContext)
+
             User question: \(prompt)
             """)
             guard !Task.isCancelled else { return }
@@ -490,12 +574,20 @@ struct StrapAICoachView: View {
             elapsedSeconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
             messages.append(CoachMessage(text: response.content, fromUser: false))
             conversationContext.record(question: prompt, answer: response.content, for: contextKey)
+            await remember(question: prompt, answer: response.content)
         } catch {
             if !Task.isCancelled { notice = "The local model could not answer. Try a shorter question or English." }
         }
         #else
         notice = "This build does not include Apple's Foundation Models framework."
         #endif
+    }
+
+    @MainActor
+    private func remember(question: String, answer: String) async {
+        guard selectedEngine == "Apple (offline)", localMemoryEnabled, !Task.isCancelled else { return }
+        do { try await LocalCoachMemoryStore.shared.record(question: question, answer: answer) }
+        catch { notice = "This reply could not be saved to Coach memory." }
     }
 }
 

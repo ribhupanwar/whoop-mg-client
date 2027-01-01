@@ -1,0 +1,21 @@
+{
+  "base": "b691b6aae15f76c8529c53ef4fc2ae1ae2729d79",
+  "swift": "6.0.3 Linux frontend parse; not Apple SDK typecheck",
+  "swift_files": 25,
+  "swift_exit": 0,
+  "protocol": {
+    "command": "python -m unittest discover -s tests -t . -v",
+    "tests": 856,
+    "skipped": 2,
+    "expected_failures": 7,
+    "exit": 0,
+    "log_sha256": "702309af9265e03efc9c14a177aa853cfc10697d3fcbe659759c8b839631663f"
+  },
+  "comparator": {
+    "tests": 7,
+    "exit": 0,
+    "dependencies": "tools/visual_regression/requirements.txt in isolated /tmp target",
+    "log_sha256": "964150b351c00acaf191a304293c05629527694ee2a1ce94fff46dd43d4329d8"
+  },
+  "native": "pending exact-head CI"
+}

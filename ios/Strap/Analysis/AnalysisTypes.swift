@@ -39,6 +39,14 @@ enum Stats {
         return (squares / Double(values.count)).squareRoot()
     }
 
+    /// Population variance (dividing by n), matching statistics.pvariance.
+    static func variance(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return .nan }
+        let average = mean(values)
+        let squares = values.reduce(0.0) { $0 + ($1 - average) * ($1 - average) }
+        return squares / Double(values.count)
+    }
+
     static func rounded(_ value: Double, _ digits: Int) -> Double {
         let scale = pow(10.0, Double(digits))
         return (value * scale).rounded() / scale
@@ -241,10 +249,24 @@ struct ActivitySession: Codable, Equatable, Identifiable {
     let runTicks: Int
     var maxHR: Int? = nil
     var strain: Double? = nil
+    var provenanceRank: Int? = nil
+    var confidence: Double? = nil
+    var correctionID: String? = nil
+
+    // Optional for backward decoding. The observed session peak (maxHR)
+    // and configured maximum used for estimating strain are different.
+    struct StrainInputs: Codable, Equatable {
+        let version: Int
+        let restingHR: Double
+        let maximumHR: Double
+    }
+    var strainInputs: StrainInputs? = nil
 
     var id: Int { startUnix }
     var durationS: Int { endUnix - startUnix + 1 }
     var minutes: Double { Double(durationS) / 60.0 }
+    var effectiveProvenanceRank: Int { provenanceRank ?? 1 }
+    var effectiveCorrectionKey: String { correctionID ?? "band-\(startUnix)-\(endUnix)" }
 }
 
 // MARK: - Baselines and scores
@@ -259,13 +281,17 @@ struct Baseline: Codable, Equatable {
     let days: Int
 
     static func fromDaily(lnRMSSD: [Double], rhr: [Double]) -> Baseline? {
-        guard lnRMSSD.count >= 2, rhr.count >= 2,
-              let hrvSD = Stats.sampleStdev(lnRMSSD),
-              let rhrSD = Stats.sampleStdev(rhr) else { return nil }
+        guard lnRMSSD.count >= 2, rhr.count >= 2 else { return nil }
+        var hrvMoments = RunningMoments()
+        var rhrMoments = RunningMoments()
+        for value in lnRMSSD { hrvMoments.add(value) }
+        for value in rhr { rhrMoments.add(value) }
+        guard let hMean = hrvMoments.mean, let hrvSD = hrvMoments.sampleSD,
+              let rMean = rhrMoments.mean, let rhrSD = rhrMoments.sampleSD else { return nil }
         return Baseline(
-            lnRMSSDMean: Stats.mean(lnRMSSD),
+            lnRMSSDMean: hMean,
             lnRMSSDSD: hrvSD,
-            rhrMean: Stats.mean(rhr),
+            rhrMean: rMean,
             rhrSD: rhrSD,
             days: min(lnRMSSD.count, rhr.count)
         )
@@ -404,14 +430,137 @@ struct DayMetrics: Identifiable, Equatable, Codable {
     var awakeRestingHR: Double? = nil
     var restingHRWindowSeconds: Int? = nil
     var respiratoryWindows: Int? = nil
+    /// Exact-night estimator explanation when respiratory rate is unavailable.
+    /// Optional for legacy snapshots.
+    var respiratoryReason: String? = nil
+    /// Unique seconds within the canonical night carrying a valid R-R payload.
+    /// Optional on legacy persisted snapshots (`nil` = unmeasured); distinct from row completeness.
+    var rrCoverageSeconds: Int? = nil
+
+    var qualifiedRespiratoryRate: Double? {
+        guard respiratoryReason == nil, (respiratoryWindows ?? 0) > 0,
+              let respiratoryRate, respiratoryRate.isFinite,
+              (Respiration.plausibleMinBPM...Respiration.plausibleMaxBPM).contains(respiratoryRate) else { return nil }
+        return respiratoryRate
+    }
+
+    /// True when valid R-R payload coverage spans the canonical night.
+    /// Separate from row-level archive completeness.
+    var rrCoverageComplete: Bool {
+        guard let start = sleepStartUnix, let end = sleepEndUnix, end >= start,
+              let rrCoverageSeconds else { return false }
+        // DayMetrics stores the final second inclusively.
+        return rrCoverageSeconds == end - start + 1
+    }
     var skinTemperatureC: Double? = nil
     var skinTemperatureSeconds: Int? = nil
     var skinTemperatureSource: String? = nil
     var oxygenCandidatePct: Double? = nil
+    var oxygenCandidateRecipe: String? = nil
     var zoneCoverageStartUnix: Int? = nil
     var zoneCoverageEndUnix: Int? = nil
+    /// Evidence-backed step-sensor coverage seconds (actual valid on-wrist
+    /// non-conflicting counter seconds, largest internal gap, and provenance).
+    /// Optional on legacy persisted snapshots (`nil` = unmeasured -> `.unknown`).
+    var stepValidSeconds: Int? = nil
+    var stepMaxGapSeconds: Int? = nil
+    var stepCoverageSource: String? = nil
+
+    /// Classifies step completeness strictly from dense counter observations and
+    /// internal gaps — never from awake HR endpoint timestamps.
+    var stepCoverageClassification: AppleHealthStepHistory.DayStepCoverage {
+        guard steps != nil, let valid = stepValidSeconds, let maxGap = stepMaxGapSeconds,
+              valid >= 0, maxGap >= 0 else {
+            return .unknown
+        }
+        if valid >= 14 * 3600 && maxGap <= 2 * 3600 {
+            return .complete
+        }
+        if valid < 6 * 3600 {
+            return .partial
+        }
+        return .unknown
+    }
 
     var id: String { dateKey }
+
+    /// The active projection has no qualified night. Preserve actual daytime
+    /// fields while refusing sleep calculations; zero is a storage placeholder,
+    /// NOT a verified awake day. The old qualified day is kept separately.
+    func awaitingHeldWakeEvaluation() -> DayMetrics {
+        DayMetrics(dateKey: dateKey, state: "sleep_pending", restingHR: nil, lnRMSSD: nil,
+            hrvWindowSeconds: 0, sleepHours: 0, sleepStartUnix: nil, sleepEndUnix: nil,
+            strain: strain, steps: steps, sleepDurationReliable: false,
+            zoneSeconds: zoneSeconds, awakeLnRMSSD: awakeLnRMSSD, awakeRestingHR: awakeRestingHR,
+            zoneCoverageStartUnix: zoneCoverageStartUnix, zoneCoverageEndUnix: zoneCoverageEndUnix,
+            stepValidSeconds: stepValidSeconds, stepMaxGapSeconds: stepMaxGapSeconds,
+            stepCoverageSource: stepCoverageSource)
+    }
+
+    func withStrain(
+        _ newStrain: Double?,
+        zoneCoverageStartUnix newCoverageStart: Int? = nil,
+        zoneCoverageEndUnix newCoverageEnd: Int? = nil
+    ) -> DayMetrics {
+        DayMetrics(
+            dateKey: dateKey,
+            state: state,
+            restingHR: restingHR,
+            lnRMSSD: lnRMSSD,
+            hrvWindowSeconds: hrvWindowSeconds,
+            sleepHours: sleepHours,
+            sleepStartUnix: sleepStartUnix,
+            sleepEndUnix: sleepEndUnix,
+            strain: newStrain,
+            steps: steps,
+            sleepDurationReliable: sleepDurationReliable,
+            respiratoryRate: respiratoryRate,
+            sleepPerformancePct: sleepPerformancePct,
+            zoneSeconds: zoneSeconds,
+            awakeLnRMSSD: awakeLnRMSSD,
+            awakeRestingHR: awakeRestingHR,
+            restingHRWindowSeconds: restingHRWindowSeconds,
+            respiratoryWindows: respiratoryWindows,
+            respiratoryReason: respiratoryReason,
+            rrCoverageSeconds: rrCoverageSeconds,
+            skinTemperatureC: skinTemperatureC,
+            skinTemperatureSeconds: skinTemperatureSeconds,
+            skinTemperatureSource: skinTemperatureSource,
+            oxygenCandidatePct: oxygenCandidatePct,
+            oxygenCandidateRecipe: oxygenCandidateRecipe,
+            zoneCoverageStartUnix: newCoverageStart ?? zoneCoverageStartUnix,
+            zoneCoverageEndUnix: newCoverageEnd ?? zoneCoverageEndUnix,
+            stepValidSeconds: stepValidSeconds,
+            stepMaxGapSeconds: stepMaxGapSeconds,
+            stepCoverageSource: stepCoverageSource
+        )
+    }
+
+    /// The existing Health Monitor temperature gate, shared with same-night
+    /// persistence so a legacy zero/insufficient coverage count cannot block
+    /// a newly available reading. The nightly estimator is unchanged.
+    var qualifiedSkinTemperature: Double? {
+        guard sleepDurationReliable == true, (skinTemperatureSeconds ?? 0) >= 300,
+              skinTemperatureSource == NightTemperature.source,
+              let value = skinTemperatureC, value.isFinite,
+              (20...43).contains(value) else { return nil }
+        return value
+    }
+
+    var qualifiedOxygenCandidate: Double? {
+        guard let recipe = oxygenCandidateRecipe,
+              OxygenHighSignalEvidence.qualifiedRecipes.contains(recipe),
+              let start = sleepStartUnix, let end = sleepEndUnix, start <= end,
+              let value = oxygenCandidatePct, (70...100).contains(value) else { return nil }
+        return value
+    }
+
+    mutating func removeStaleOxygenCandidate() {
+        if qualifiedOxygenCandidate == nil {
+            oxygenCandidatePct = nil
+            oxygenCandidateRecipe = nil
+        }
+    }
 
     var reliableSleepHours: Double? {
         guard sleepDurationReliable == true, sleepHours.isFinite, sleepHours >= 0 else { return nil }

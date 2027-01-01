@@ -1,11 +1,24 @@
 import Foundation
 
+/// Wire signal shape only, not clinical readability or rhythm assessment.
+/// An empty block, one sample, or constant ADC codes must not count as a
+/// varying waveform. Raw samples remain available for forensic replay.
+enum ECGWireSignalShape: String, Equatable {
+    case empty, flatline, varying
+
+    static func classify<T: Equatable>(_ codes: [T]) -> Self {
+        guard let first = codes.first else { return .empty }
+        return codes.contains { $0 != first } ? .varying : .flatline
+    }
+}
+
 /// Passive filtered R17 observations. Layout documented in NOOP PROTOCOL_ECG.md
 /// at 2a1de7609843b095505274ad6fc811757210be80. Values retain native units.
 struct MGEcgPacket: Equatable {
     let samples: [Int16]
     /// Preserve the exact wire words without changing existing waveform interpretation.
     var rawSampleWords: [UInt16] { samples.map { UInt16(bitPattern: $0) } }
+    var wireSignalShape: ECGWireSignalShape { .classify(samples) }
     let status: NativeECGStatus?
     let packetType: UInt8
     let headerSecondary: UInt8
@@ -91,8 +104,17 @@ struct NativeECGStatus: Equatable {
     let additionalHRRaw: UInt8
     let hrvRelatedRaw: UInt16
     let reserved: UInt8
-    /// WHOOP 5.81.0 HeartKey field, native byte only. Units and unavailable
-    /// values are unverified; never substitute this for continuous Stress.
+    // Independent state bits; names describe the reference protocol, not a
+    // clinical rhythm verdict. Preserve unexpected high bits.
+    var enteredStateOneBitRaw: Bool { (stateBits & 0x01) != 0 }
+    var stateOneBitRaw: Bool { (stateBits & 0x02) != 0 }
+    var oneToTwoTransitionBitRaw: Bool { (stateBits & 0x04) != 0 }
+    var presenceBitRaw: Bool { (stateBits & 0x08) != 0 }
+    var stateReservedBitsRaw: UInt8 { stateBits & 0xF0 }
+
+    /// Legacy alias only. Current reference firmware emits a zero placeholder
+    /// here (inner 23); all 44 paired R16/R17 observations on 50.44.1.0 did
+    /// likewise. Preserve nonzero codes without interpreting them as stress.
     var heartKeyStressRaw: UInt8 { reserved }
     var heartKeyHRVRaw: UInt16 { hrvRelatedRaw }
     /// OpenStrap Labrador R17 reserves 0xFFFF for unavailable variability.
@@ -121,9 +143,20 @@ struct MGRawECGPacket: Equatable {
     struct Sample: Equatable {
         let code: Int32
         let flagsAndReserved: UInt8
+
+        // The raw sample flag and slower lead-state flag are independent.
+        // Neither establishes electrical contact or clinical signal quality.
+        var sampleFlag6Raw: Bool { (flagsAndReserved & 0x40) != 0 }
+        var leadStateFlag7Raw: Bool { (flagsAndReserved & 0x80) != 0 }
+        var reservedBitsRaw: UInt8 { flagsAndReserved & 0x3C }
     }
     let status: NativeECGStatus
     let samples: [Sample]
+    var wireSignalShape: ECGWireSignalShape {
+        guard let first = samples.first else { return .empty }
+        // Flags alone can change while every native ADC code stays constant.
+        return samples.contains { $0.code != first.code } ? .varying : .flatline
+    }
     let leadI: [Int16]
     let leadQ: [Int16]
     let packetType: UInt8

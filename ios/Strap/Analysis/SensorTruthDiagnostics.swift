@@ -131,9 +131,9 @@ enum SensorTruthDiagnostics {
             }
 
             if let prevIdx = previousRecordIndex {
-                if idx > prevIdx + 1 {
+                if UInt64(idx) > UInt64(prevIdx) + 1 {
                     missingRecordIndexGaps += 1
-                    missingRecordIndexCount += Int(idx - prevIdx - 1)
+                    missingRecordIndexCount += Int(UInt64(idx) - UInt64(prevIdx) - 1)
                 }
             }
 
@@ -143,7 +143,7 @@ enum SensorTruthDiagnostics {
                     // Check if this is an RTC rollover anomaly:
                     // If recordIndex is strictly sequential but unix jumped by 2 seconds with subsecQ15 rolling over,
                     // it is an internal clock step.
-                    if let prevIdx = previousRecordIndex, idx == prevIdx + 1,
+                    if let prevIdx = previousRecordIndex, UInt64(idx) == UInt64(prevIdx) + 1,
                        let prevSub = previousSubsecQ15, prevSub > 25000 && sub < 5000 {
                         rtcDiscontinuities += 1
                     }
@@ -256,9 +256,14 @@ enum SensorTruthDiagnostics {
         // 4. Quality Rates
         let totalReceived = max(1, rawPacketsCount > 0 ? rawPacketsCount : sortedSamples.count)
         let decodeSuccessRate = Double(sortedSamples.count) / Double(totalReceived)
-        let expectedRecords = (previousRecordIndex != nil && sortedSamples.first != nil)
-            ? max(1, Int(previousRecordIndex! - sortedSamples.first!.header.recordIndex + 1))
-            : max(1, sortedSamples.count)
+        let expectedRecords: Int
+        if let previousRecordIndex,
+           let firstRecordIndex = sortedSamples.first?.header.recordIndex,
+           previousRecordIndex >= firstRecordIndex {
+            expectedRecords = max(1, Int(UInt64(previousRecordIndex) - UInt64(firstRecordIndex) + 1))
+        } else {
+            expectedRecords = max(1, sortedSamples.count)
+        }
         let recordContiguityRate = Double(sortedSamples.count) / Double(expectedRecords)
         let rrAcceptanceRate = declaredRRBeats > 0 ? Double(validRRBeats) / Double(declaredRRBeats) : 1.0
         let wearingQualityRate = sortedSamples.count > 0 ? Double(wearingSamples.count) / Double(sortedSamples.count) : 0.0

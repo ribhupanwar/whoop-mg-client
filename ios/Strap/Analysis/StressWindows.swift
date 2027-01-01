@@ -68,6 +68,158 @@ enum StressWindows {
         return (buckets, coveredSeconds)
     }
 
+    /// Strictly ascending unique archive rows can be reduced one wall-clock
+    /// bucket at a time. Never use this path for duplicates or shuffled input:
+    /// canonical selection must precede quiet/contact and RR gates there.
+    private static func forEachQualifiedBucket(
+        samples: [V18Sample], excluded: [(start: Int, end: Int)],
+        chronological: Bool = false,
+        _ accept: (Int, [V18Sample], Int?) -> Void
+    ) {
+        var previous: Int?
+        var sortedUnique = true
+        for row in samples {
+            if let previous, row.unix <= previous {
+                sortedUnique = false
+                break
+            }
+            previous = row.unix
+        }
+        if !sortedUnique {
+            // Preserve the original canonical and RR-winner rules exactly.
+            let (buckets, covered) = bucketedRR(samples: samples, excluded: excluded)
+            if chronological {
+                for key in buckets.keys.sorted() { accept(key, buckets[key]!, covered[key]) }
+            } else {
+                for (key, rows) in buckets { accept(key, rows, covered[key]) }
+            }
+            return
+        }
+
+        // The source storage is read-only and remains shared. At most
+        // windowSeconds distinct samples are owned by this working bucket.
+        var currentKey: Int?
+        var records: [V18Sample] = []
+        records.reserveCapacity(windowSeconds)
+        func flush() {
+            guard let key = currentKey, let first = records.first, let last = records.last else { return }
+            let elapsed = max(1, last.unix - first.unix + 1)
+            let totalRRS = records.flatMap(\.rrIntervalsMS).filter { (300...2000).contains($0) }
+                .reduce(0.0) { $0 + Double($1) } / 1000.0
+            guard records.count >= minimumCoveredSeconds,
+                  totalRRS >= minimumRRDurationSeconds,
+                  totalRRS <= Double(elapsed) * 1.05 else { return }
+            accept(key, records, records.count)
+        }
+        for sample in samples {
+            guard sample.wearing, !sample.rrIntervalsMS.isEmpty else { continue }
+            guard let accel = sample.dynamicAccelG, accel.isFinite,
+                  (0...maxRestingAccelG).contains(accel) else { continue }
+            if excluded.contains(where: { $0.start <= sample.unix && sample.unix <= $0.end }) {
+                continue
+            }
+            let rr = sample.rrIntervalsMS.map(Double.init).filter { (300...2000).contains($0) }
+            guard !rr.isEmpty else { continue }
+            let key = sample.unix / windowSeconds
+            if currentKey != key {
+                flush()
+                records.removeAll(keepingCapacity: true)
+                currentKey = key
+            }
+            records.append(sample)
+        }
+        flush()
+    }
+
+    /// A calibration-only values view. The original numerical loop consumes
+    /// the actual V18Sample rows; unlike scalar precomputation, its evaluation
+    /// order remains the bucket dictionary's own unordered values order.
+    private struct CalibrationBucketView {
+        let values: AnySequence<[V18Sample]>
+    }
+
+    private static func calibrationBucketView(
+        samples: [V18Sample], from: Int, until: Int,
+        excluded: [(start: Int, end: Int)]
+    ) -> CalibrationBucketView {
+        var previous: Int?
+        for row in samples {
+            if let previous, row.unix <= previous {
+                // Preserve the complete original fallback for duplicates or
+                // out-of-order rows, including its own canonical winner.
+                let eligible = samples.filter { $0.unix >= from && $0.unix < until }
+                let (buckets, _) = bucketedRR(samples: eligible, excluded: excluded)
+                return CalibrationBucketView(values: AnySequence(buckets.values))
+            }
+            previous = row.unix
+        }
+
+        // Empty arrays are internal key-order markers only; no marker is ever
+        // exposed as a physiological sample. Use the SAME dictionary value
+        // type, ascending insertion and deferred rejection as bucketedRR.
+        var keys: [Int: [V18Sample]] = [:]
+        var coveredSeconds: [Int: Int] = [:]
+        var firstUnixByBucket: [Int: Int] = [:]
+        var lastUnixByBucket: [Int: Int] = [:]
+        var ranges: [Int: Range<Int>] = [:]
+        func eligibleForBucket(_ sample: V18Sample) -> Bool {
+            guard sample.wearing, !sample.rrIntervalsMS.isEmpty else { return false }
+            guard let accel = sample.dynamicAccelG, accel.isFinite,
+                  (0...maxRestingAccelG).contains(accel) else { return false }
+            if excluded.contains(where: { $0.start <= sample.unix && sample.unix <= $0.end }) {
+                return false
+            }
+            let rr = sample.rrIntervalsMS.map(Double.init).filter { (300...2000).contains($0) }
+            return !rr.isEmpty
+        }
+        // Do not materialize the complete eligible archive. Bounds are
+        // chronological and every integer second is present at most once.
+        for index in samples.indices {
+            let sample = samples[index]
+            let unix = sample.unix
+            if unix < from { continue }
+            if unix >= until { break }
+            guard eligibleForBucket(sample) else { continue }
+            let bucket = unix / windowSeconds
+            coveredSeconds[bucket, default: 0] += 1
+            if firstUnixByBucket[bucket] == nil { firstUnixByBucket[bucket] = unix }
+            lastUnixByBucket[bucket] = unix
+            if let range = ranges[bucket] {
+                ranges[bucket] = range.lowerBound..<(index + 1)
+            } else {
+                // Match the original first insertion of every candidate key.
+                keys[bucket] = []
+                ranges[bucket] = index..<(index + 1)
+            }
+        }
+
+        // Each index range spans at most one 300-second bucket. Recreate
+        // exactly its selected, chronologically ordered V18Sample rows.
+        func bucketRows(_ bucket: Int) -> [V18Sample] {
+            samples[ranges[bucket]!].filter(eligibleForBucket)
+        }
+        // Retain original rejection arithmetic and dictionary removal order,
+        // including candidate keys which later fail the coverage gates.
+        for (bucket, _) in keys {
+            let records = bucketRows(bucket)
+            if let first = firstUnixByBucket[bucket], let last = lastUnixByBucket[bucket] {
+                let elapsed = max(1, last - first + 1)
+                let totalRRS = records.flatMap(\.rrIntervalsMS).filter { (300...2000).contains($0) }.reduce(0.0) { $0 + Double($1) } / 1000.0
+                if records.count < minimumCoveredSeconds || totalRRS < minimumRRDurationSeconds || totalRRS > Double(elapsed) * 1.05 {
+                    keys.removeValue(forKey: bucket)
+                    coveredSeconds.removeValue(forKey: bucket)
+                }
+            }
+        }
+        // Capture the immutable ranges and source array (shared COW storage).
+        // Dictionary.Keys and Values enumerate the same key/value pairs in the
+        // same order. Materialize only one actual qualified bucket per next().
+        let finalRanges = ranges
+        return CalibrationBucketView(values: AnySequence(keys.keys.lazy.map { bucket in
+            samples[finalRanges[bucket]!].filter(eligibleForBucket)
+        }))
+    }
+
     /// Stress-only fallback calibration. Use the same validated RR/motion
     /// windows as the stress series, rather than requiring a separate
     /// uninterrupted 300-second daily RHR/HRV window. One vote per prior day.
@@ -80,8 +232,7 @@ enum StressWindows {
         guard let start = calendar.date(byAdding: .day, value: -14, to: today) else { return nil }
         let from = Int(start.timeIntervalSince1970)
         let until = Int(today.timeIntervalSince1970)
-        let eligible = samples.filter { $0.unix >= from && $0.unix < until }
-        let (buckets, _) = bucketedRR(samples: eligible, excluded: excluded)
+        let buckets = calibrationBucketView(samples: samples, from: from, until: until, excluded: excluded)
         var byDay: [Date: [(Double, Double)]] = [:]
         for rows in buckets.values {
             guard let first = rows.first, let last = rows.last,
@@ -119,20 +270,18 @@ enum StressWindows {
                 reason: "needs at least \(Recovery.minBaselineDays) awake-baseline days"
             )
         }
-        let (buckets, coveredSecondsByBucket) = bucketedRR(samples: samples, excluded: excluded)
-
         var high = 0
         var medium = 0
         var low = 0
         var scored = 0
         var completeCoverage = true
-        for (bucket, rr) in buckets {
+        forEachQualifiedBucket(samples: samples, excluded: excluded) { _, rr, coveredSeconds in
             let result = Recovery.stressIndex(
                 lnRMSSD: Hrv.fromSamples(rr, rrRange: 300...2000).lnRMSSD, baseline: baseline
             )
-            guard let index = result.index else { continue }
+            guard let index = result.index else { return }
             scored += 1
-            if coveredSecondsByBucket[bucket] != windowSeconds { completeCoverage = false }
+            if coveredSeconds != windowSeconds { completeCoverage = false }
             if index >= Recovery.stressHighSD {
                 high += 1
             } else if index >= Recovery.stressElevatedSD {
@@ -172,17 +321,15 @@ enum StressWindows {
         excluded: [(start: Int, end: Int)] = []
     ) -> [StressPoint] {
         guard let baseline, baseline.days >= Recovery.minBaselineDays else { return [] }
-        let (buckets, _) = bucketedRR(samples: samples, excluded: excluded)
         var points: [StressPoint] = []
-        for bucket in buckets.keys.sorted() {
-            let rr = buckets[bucket]!
+        forEachQualifiedBucket(samples: samples, excluded: excluded, chronological: true) { _, rr, _ in
             let result = Recovery.stressIndex(
                 lnRMSSD: Hrv.fromSamples(rr, rrRange: 300...2000).lnRMSSD, baseline: baseline
             )
-            guard let index = result.index else { continue }
+            guard let index = result.index else { return }
             // Timestamp the last accepted RR observation, not the bucket's opening boundary.
             // The live freshness guard must not age a just-completed window by up to five minutes.
-            guard let measuredAt = rr.map(\.unix).max() else { continue }
+            guard let measuredAt = rr.map(\.unix).max() else { return }
             points.append(StressPoint(unix: measuredAt, index: index,
                                       unclampedScore: result.diagnostics?.unclampedScore))
         }

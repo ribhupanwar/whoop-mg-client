@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "scope": "Native watchOS screenshots of shared production presentation with isolated sample inputs",
+  "not_covered": ["HealthKit authorization or recording", "physical GPS", "save and delivery operations", "tap navigation", "Effort, Route, Pacing and Coach screens", "approved pixel baseline"],
+  "fixtures": [
+    {"name": "prestart", "component": "WatchStartPage", "expected_values": {"primary_action": "Start Run", "route": "No GPX route loaded"}},
+    {"name": "recording", "component": "WatchMetricsPage", "expected_values": {"pace": "5:51", "gps": "GPS Locked", "heart_rate": "148 bpm", "scroll_target": "top"}},
+    {"name": "recording-sensors", "component": "WatchMetricsPage", "expected_values": {"pace": "5:51", "gps": "GPS Locked", "heart_rate": "148 bpm", "scroll_target": "watch.metrics.sensors"}},
+    {"name": "stale-gps", "component": "WatchMetricsPage", "expected_values": {"pace": "—", "gps": "GPS Stale", "scroll_target": "top"}},
+    {"name": "stale-gps-sensors", "component": "WatchMetricsPage", "expected_values": {"pace": "—", "gps": "GPS Stale", "scroll_target": "watch.metrics.sensors"}},
+    {"name": "missing-heart-rate", "component": "WatchMetricsPage", "expected_values": {"heart_rate": "Unavailable", "gps": "GPS Locked", "scroll_target": "watch.metrics.sensors"}},
+    {"name": "paused-controls", "component": "WatchControlsPage", "expected_values": {"phase": "paused", "resume_available": true}},
+    {"name": "last-summary", "component": "WatchStartPage / WatchSummaryCard", "expected_values": {"distance": "5.00 km", "duration": "29:15", "scroll_target": "watch.start.summary"}},
+    {"name": "save-retry", "component": "WatchStartPage", "expected_values": {"primary_action": "Retry Save", "status": "Save pending. Retry when ready."}}
+  ]
+}

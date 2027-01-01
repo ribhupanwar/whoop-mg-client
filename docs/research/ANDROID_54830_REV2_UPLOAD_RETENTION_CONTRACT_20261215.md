@@ -1,0 +1,25 @@
+# Android 5.483.0 — Rev2 raw and settings framed upload and retention contract
+
+2026-12-15. Fresh offline analysis of the actual owner-provided APKM (SHA256 7c2bc7d118d8735058344c6ef15958df833bb5d8fcfdd6139d00b948b6e311e0), following DEX class definitions, method bodies, operand registers, and selected direct calls. No vendor code execution, live service request, credentials, firmware configuration change, model-weight access or physical capture. Addresses are file offsets in named DEX files.
+
+## 1. Actual collector and frame provenance
+
+In classes9.dex, Lop2/b;.d first checks the settings wrapper header predicate at 0x4342c0. The accepted route calls Lyl0/e;.a0 then Lgs2/a;.j at 0x43430a/0x434312, reads Lyl0/e;.Z at 0x43431a, obtains subtype via Lyl0/h;.b0 at 0x43433a, and calls Lnv0/k;.a then Lov0/b;.f at 0x434342/0x43434a. The buffer goes into Liw0/a at 0x43435a, then the list. The separate raw collector Lop2/k;.g reads the same timestamp and sequence accessors at 0x4356c0/0x4356c8/0x4356d0 and uses Lov0/b;.f at 0x4356f8 before constructing Liw0/c at 0x435708. The previously qualified f accessor supplies a full app-frame buffer. No conclusion of exact BLE-frame equivalence on this format without physical comparison. Settings payload contents and subtype taxonomy are not yet decoded.
+
+## 2. Database schema and retention implications
+
+The generated database createAllTables method in classes3.dex at 0x339eb2/0x339ebc and 0x339ec6/0x339ed0 defines two separate tables, table_rev2_raw_data and table_rev2_data_settings. Both have autoincrement integer primary key id, packet_time_stamp integer, sequence_no integer, metadata text, and received_packet_raw BLOB. Settings additionally has subtype integer. Each table has a unique index on (packet_time_stamp, sequence_no); neither metadata nor subtype nor payload is part of that key. Actual DAO insert adapters use INSERT OR IGNORE at classes5.dex 0x36b074 and 0x36b648. In-memory SQLite reproduction using the exact recovered schema and synthetic bytes shows that a second distinct payload at the same key is ignored on both tables, even with different metadata/subtype. This is a demonstrated schema property, NOT evidence of real WHOOP data loss. Keep STRAP's raw capture and durable acknowledgement safeguards unchanged.
+
+The selection statements at 0x36b3b8 and 0x36b95c order by id ASC with LIMIT, rather than timestamp order. The cursor adapters retrieve BLOBs via getBlob and ByteBuffer.wrap at 0x36b4a0/0x36b4a8 and 0x36ba3e/0x36ba46. Metadata uses separate typed conversion (0x36b486 and 0x36ba36). The raw and settings DTO metadata types each contain strap ID, hardware version, firmware version, DSP version, binary version and binary flags; inspect classes5.dex equality and toString bodies 0x2abaa8/0x2abc3c and 0x2ab484/0x2ab618.
+
+## 3. Metadata grouping, gzip body and deletion gate
+
+Classes6.dex Luz0/e;.a and Luz0/b;.a read a limited list from their repositories at 0x5f2ce6/0x5f211e, compare each candidate metadata to the first entry via the equality call at 0x5f2d62/0x5f219a and add matching rows. This filters the selected list; it is not necessarily a contiguous run. The inner upload functions collect DTO buffer getters at 0x5f27f8/0x5f1c30 and pass their list to the previously qualified shared Ltz0/a;.a gzip octet-stream body builder at 0x5f2812/0x5f1c4a. Metadata map builders Luz0/f;.b and Luz0/c;.b provide Content-Encoding gzip and corresponding six metadata headers. Separate coroutine callbacks invoke uploadRev2RawData at 0x5f24be and uploadDataSettings at 0x5f18f6.
+
+The inner routines iterate body batches, return false on the inspected error-wrapper branch (0x5f2884–0x5f2894 and corresponding settings path), and true after loop completion. Outer guards 0x5f2dc0 and 0x5f21f8 return early on false and only take the deletion call on true (0x5f2df4/0x5f222c). Concrete repositories Lzv0/b;.a and Lzv0/a;.a forward the chosen list to DAO calls at classes3.dex 0x6339c2/0x633696. The generated deletion statements are by row id, not timestamp cutoff (classes5.dex 0x36b728/0x36b168). This verifies selected client control-flow semantics only, not server durability, crash atomicity, all error types or actual deletion in a runtime session. Do not replace STRAP's durable archive/SQLite before history acknowledgement rules.
+
+## 4. Verification
+
+Run python tools/research/verify_android_54830_rev2_upload.py <pinned APKM>. Local execution passed 39 named DEX/SQL references plus two branch guards (41 total). Three synthetic unittest methods passed, demonstrating distinct-payload collision behavior in both tables, separate sequence retention and row-ID ordering/deletion, and invalid table rejection. The APK itself is not committed. Selected references and branch windows do not establish exhaustive dynamic call coverage. No production changes.
+
+Remaining original general sport classification producer, exact server feature selection, settings body semantics and actual Format-2 physical frame correspondence remain unresolved. Keep #641 research-only and draft.

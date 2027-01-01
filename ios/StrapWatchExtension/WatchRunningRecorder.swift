@@ -55,6 +55,8 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     private let hardwareEnabled: Bool
     private var startupTask: Task<Void, Never>?
     private var startupGeneration = 0
+    // Invalidates asynchronous route-save callbacks from previous workouts.
+    private var routeSaveGeneration: UInt64 = 0
     // Test hook exercises delayed HealthKit startup without using a real HealthKit session.
     var startupGateForTesting: (() async throws -> Void)?
     
@@ -96,6 +98,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     func start(activity: String = "Running") {
         guard phase == .idle || phase == .discarded || phase == .saved else { return }
         
+        routeSaveGeneration &+= 1
         phase = .preparing
         metrics = WatchRunningMetrics()
         route = []
@@ -167,7 +170,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             } catch {
                 guard startupGeneration == generation else { return }
                 phase = .idle
-                status = "HealthKit error: \\(error.localizedDescription)"
+                status = "HealthKit error: \(error.localizedDescription)"
             }
             return
         }
@@ -224,7 +227,7 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
             locationManager.stopUpdatingLocation()
             activeSince = nil
             phase = .idle
-            status = "HealthKit error: \\(error.localizedDescription)"
+            status = "HealthKit error: \(error.localizedDescription)"
         }
     }
 
@@ -245,6 +248,12 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
     
     func resume() {
         guard phase == .paused else { return }
+        // Crash-state metadata alone does not restore an active HealthKit session.
+        // Never report a live workout or accumulate GPS data without its session.
+        guard !hardwareEnabled || workoutSession != nil else {
+            status = "Recovery only · HealthKit session unavailable"
+            return
+        }
         phase = .recording
         breakEnergyInterval()
         activeSince = Date()
@@ -299,6 +308,12 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
                 status = "Saved · Test mode"
             }
         } else {
+            // Discard must stop the live HealthKit session as well as the UI.
+            // Otherwise sensors can continue running after the user exits.
+            workoutSession?.end()
+            workoutSession = nil
+            workoutBuilder = nil
+            routeBuilder = nil
             clearCrashState()
             phase = .discarded
             status = "Discarded"
@@ -309,27 +324,52 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         do {
             workoutSession?.end()
             try await workoutBuilder?.endCollection(at: Date())
-            let workout = try await workoutBuilder?.finishWorkout()
-            // HealthKit route locations are saved through the route builder,
-            // never through HKLiveWorkoutBuilder (which has no route API).
-            if let workout {
-                routeBuilder?.finishRoute(with: workout, metadata: nil) { _, error in
-                    if let error {
-                        NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
-                    }
-                }
+            guard let builder = workoutBuilder else {
+                throw NSError(domain: "STRAP.WatchRunningRecorder", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "HealthKit workout builder unavailable"])
             }
+            let workout = try await builder.finishWorkout()
+            guard let workout else {
+                throw NSError(domain: "STRAP.WatchRunningRecorder", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "HealthKit did not return a saved workout"])
+            }
+            // Route persistence is a separate asynchronous HealthKit operation.
+            // Publish its actual completion, never infer success from workout save.
+            let pendingRouteBuilder = routeBuilder
+            workoutSession = nil
+            workoutBuilder = nil
             routeBuilder = nil
             clearCrashState()
             phase = .saved
-            if let workout {
-                let distance = workout.totalDistance?.doubleValue(for: .meter()) ?? metrics.distanceMeters
-                let duration = workout.duration
-                status = String(format: "Saved · %.2f km · %d:%02d", distance / 1000, Int(duration) / 60, Int(duration) % 60)
+            let distance = workout.totalDistance?.doubleValue(for: .meter()) ?? metrics.distanceMeters
+            let duration = workout.duration
+            let routeLabel = pendingRouteBuilder == nil ? "no GPS route" : "route pending"
+            status = String(format: "Workout saved · %@ · %.2f km · %d:%02d",
+                            routeLabel, distance / 1000, Int(duration) / 60, Int(duration) % 60)
+            if let pendingRouteBuilder {
+                let saveGeneration = routeSaveGeneration
+                pendingRouteBuilder.finishRoute(with: workout, metadata: nil) { [weak self] savedRoute, error in
+                    if let error {
+                        NSLog("STRAP watch: route save failed: %@", error.localizedDescription)
+                    }
+                    DispatchQueue.main.async {
+                        guard let self, self.routeSaveGeneration == saveGeneration,
+                              self.phase == .saved,
+                              self.status.contains("route pending") else { return }
+                        let outcome = error != nil ? "route save failed" :
+                            (savedRoute == nil ? "route not returned" : "route saved")
+                        self.status = self.status.replacingOccurrences(of: "route pending", with: outcome)
+                    }
+                }
             }
         } catch {
-            status = "Save failed: \(error.localizedDescription)"
-            phase = .recording
+            // The HealthKit session has already been ended. A failed save must
+            // never transition back to live recording or resume GPS/HR sampling.
+            // Keep the crash snapshot so the interrupted workout is not silently lost.
+            workoutSession = nil
+            activeSince = nil
+            phase = .paused
+            status = "Save failed · Recovery only: \(error.localizedDescription)"
         }
     }
     
@@ -558,10 +598,11 @@ final class WatchRunningRecorder: NSObject, ObservableObject, CLLocationManagerD
         accumulated = state.accumulated
         
         if phase == .recording || phase == .paused {
-            status = "Restored from crash"
-            if phase == .recording {
-                locationManager.startUpdatingLocation()
-            }
+            // A process restart restores stored metrics, not HKWorkoutSession.
+            // Keep the run non-recording until a real HealthKit recovery exists.
+            phase = .paused
+            activeSince = nil
+            status = "Recovered data · HealthKit session unavailable"
         }
     }
     

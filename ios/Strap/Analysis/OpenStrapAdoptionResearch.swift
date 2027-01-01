@@ -33,30 +33,20 @@ enum OpenStrapAdoptionResearch {
               let first = times.first, let last = times.last, last - first >= 235 else { return nil }
         let n = Double(times.count)
         let mean = rrMS.reduce(0, +) / n
-        let y = rrMS.map { $0 - mean }
-        let total = y.reduce(0) { $0 + $1 * $1 }
-        guard total > n else { return nil }
+        let sumSq = rrMS.reduce(0.0) { let d = $1 - mean; return $0 + d * d }
+        guard sumSq > n else { return nil }
         let nyquist = min(0.5, 500.0 / Stats.median(rrMS))
         guard nyquist >= 0.4 else { return nil }
         let t = times.map { $0 - first }
         let step = 1.0 / 300.0
         let upper = Int(floor((nyquist - 0.15) / step))
         guard upper >= 6 else { return nil }
-        var powers: [(hz: Double, power: Double)] = []
-        for k in 0...upper {
-            let hz = 0.15 + Double(k) * step
-            let omega = 2 * Double.pi * hz
-            var s = 0.0, c = 0.0, ss = 0.0, cc = 0.0, sc = 0.0, sy = 0.0, cy = 0.0
-            for i in t.indices {
-                let a = sin(omega * t[i]), b = cos(omega * t[i])
-                s += a; c += b; ss += a*a; cc += b*b; sc += a*b
-                sy += a*y[i]; cy += b*y[i]
-            }
-            ss -= s*s/n; cc -= c*c/n; sc -= s*c/n
-            let determinant = ss*cc-sc*sc
-            guard determinant > 1e-9 else { continue }
-            let explained = (cc*sy*sy - 2*sc*sy*cy + ss*cy*cy) / determinant / total
-            if explained.isFinite { powers.append((hz, max(0, min(1, explained)))) }
+        let grid = (0...upper).map { 0.15 + Double($0) * step }
+        guard let spectrum = IncrementalLombScargle.evaluate(times: t, values: rrMS, freqsHz: grid) else {
+            return nil
+        }
+        let powers: [(hz: Double, power: Double)] = spectrum.compactMap { pt in
+            pt.explainedVariance.isFinite ? (pt.hz, pt.explainedVariance) : nil
         }
         guard let best = powers.max(by: { $0.power < $1.power }),
               best.power >= 0.15, best.hz >= 0.15 + 2*step,

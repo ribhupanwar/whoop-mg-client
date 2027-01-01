@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-// Use the same cool cyan accent as the Healthspan orb and Health Monitor.
-private let healthspanMint = Color(hex: 0x54D7E9)
+// Shared palette keeps the existing Healthspan accent legible in both themes.
+private let healthspanMint = Color.appHealthspanAccent
 
 struct HealthspanPoint: Identifiable, Sendable {
     let date: Date
@@ -11,8 +11,8 @@ struct HealthspanPoint: Identifiable, Sendable {
     var id: Date { date }
 }
 
-/// Aura's published body-age presentation is the visual reference. The
-/// calculation is Strap's independent, explicitly labelled fitness-age model.
+/// WHOOP’s public Healthspan presentation is the visual reference.
+/// The estimate uses STRAP’s independently labelled Fitness Age model.
 struct HealthspanView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
@@ -21,55 +21,124 @@ struct HealthspanView: View {
     @State private var weekOffset = 0
     @State private var insights: HealthspanInsights?
     @State private var showsMethod = false
+    @State private var showsHistoryComparison = false
+    @State private var historyComparison: HealthspanInsights.WindowComparison?
     private var selectedEnd: Date {
         Calendar.current.date(byAdding: .day, value: weekOffset * 7, to: day) ?? day
     }
     private var selectedStart: Date {
         Calendar.current.date(byAdding: .day, value: -6, to: selectedEnd) ?? selectedEnd
     }
-    @State private var snapshot: FitnessAgeSnapshot?
+    private struct EligibilityInputs: Equatable {
+        let date: Date
+        let isCurrent: Bool
+        let timeZone: TimeZone
+        let isPreview: Bool
+        let age: Int
+        let confirmed: Bool
+        let sex: Sex
+        let birthDate: ProfileBirthDate?
+        let days: [DayMetrics]
+        let detected: [ActivitySession]
+        let live: [LiveActivityRecord]
+    }
+
+    private struct EvaluatedWindow {
+        let inputs: EligibilityInputs
+        let evaluation: FitnessAgeModel.Evaluation
+        let breakdown: FitnessAgeModel.CoverageBreakdown
+    }
+
     @State private var day = Calendar.current.startOfDay(for: Date())
-    @State private var baselineCoverage = (restingNights: 0, stepDays: 0)
-    private func makeSnapshot() -> FitnessAgeSnapshot? {
-        guard !store.isPreview else {
+    @State private var evaluatedWindow: EvaluatedWindow?
+    private var eligibilityInputs: EligibilityInputs {
+        #if DEBUG
+        if let fixture = Self.eligibilityFixture { return fixture }
+        #endif
+        return EligibilityInputs(date: selectedEnd, isCurrent: weekOffset == 0, timeZone: .current,
+            isPreview: store.isPreview,
+            age: store.settings.age, confirmed: store.settings.ageConfirmed,
+            sex: store.settings.sex, birthDate: store.settings.birthDate, days: store.band.days,
+            detected: store.detectedBandActivities, live: store.liveActivities)
+    }
+    #if DEBUG
+    // Test-only inputs. Never mutate the store or persist these observations.
+    private static let eligibilityFixture: EligibilityInputs? = {
+        let arguments = ProcessInfo.processInfo.arguments
+        let ready = arguments.contains("--healthspan-test-ready")
+        guard ready || arguments.contains("--healthspan-test-no-workout") else { return nil }
+        let calendar = Calendar.current
+        let end = calendar.date(from: DateComponents(year: 2026, month: 11, day: 11))!
+        let days = (0..<4).map { offset in
+            let date = calendar.date(byAdding: .day, value: -offset, to: end)!
+            return DayMetrics(dateKey: JournalStore.dayKey(for: date), state: "sleep",
+                restingHR: 54, lnRMSSD: nil, hrvWindowSeconds: 0, sleepHours: 7.5,
+                sleepStartUnix: nil, sleepEndUnix: nil, strain: nil, steps: 9000,
+                restingHRWindowSeconds: 300,
+                stepValidSeconds: 16 * 3600,
+                stepMaxGapSeconds: 600,
+                stepCoverageSource: StepCounter.sourceIdentifier)
+        }
+        let start = Int(end.timeIntervalSince1970) - 86_400
+        let detected = ready ? [ActivitySession(startUnix: start, endUnix: start + 599,
+            kind: "run", steps: 1000, meanHR: 140, walkTicks: 0, runTicks: 600)] : []
+        return EligibilityInputs(date: end, isCurrent: false, timeZone: .current, isPreview: false,
+            age: 35, confirmed: true, sex: .male, birthDate: nil, days: days, detected: detected, live: [])
+    }()
+    #endif
+
+    private var currentWindow: EvaluatedWindow? {
+        guard let evaluatedWindow, evaluatedWindow.inputs == eligibilityInputs else { return nil }
+        return evaluatedWindow
+    }
+    private var evaluation: FitnessAgeModel.Evaluation? { currentWindow?.evaluation }
+    private var snapshot: FitnessAgeSnapshot? {
+        if eligibilityInputs.isPreview {
             return FitnessAgeSnapshot(years: 25, chronologicalYears: 30, restingHeartRate: 54,
                 physicalActivityIndex: 7.5, restingNights: 6, capturedDays: 7,
                 exerciseDays: 4, confidenceNote: "Design preview sample")
         }
-        return weekOffset == 0 ? store.fitnessSnapshot : nil
+        return evaluation?.snapshot
     }
     private struct Inputs: Equatable {
+        let timeZone: TimeZone
         let date: Date
         let count: Int
+        let includeHistoryComparison: Bool
         let days: [DayMetrics]
         let detected: [ActivitySession]
         let live: [LiveActivityRecord]
         let manual: [ManualActivity]
+        let runningVO2: [RunningVO2Observation]
         let settings: AppSettings
-        let currentSnapshot: FitnessAgeSnapshot?
     }
 
     private var inputs: Inputs {
-        Inputs(date: selectedEnd, count: window, days: store.band.days, detected: store.detectedBandActivities,
-               live: store.liveActivities, manual: store.manualActivities, settings: store.settings,
-               currentSnapshot: store.fitnessSnapshot)
+        Inputs(timeZone: .current, date: selectedEnd, count: window, includeHistoryComparison: showsHistoryComparison, days: store.band.days, detected: store.detectedBandActivities,
+               live: store.liveActivities, manual: store.manualActivities,
+               runningVO2: store.qualifiedRunningVO2Observations, settings: store.settings)
     }
     var body: some View {
         Screen {
             VStack(alignment: .leading, spacing: 0) {
                 weekPicker
                 HealthspanOrb(years: snapshot?.years, chronologicalYears: snapshot?.comparisonAge)
-                    .frame(height: 300)
-                    .padding(.vertical, 10)
-                ageCard
-                readiness
+                    .aspectRatio(1, contentMode: .fit)
+                    .frame(maxWidth: CGFloat(HealthspanOrbArt.detailMaxDiameter))
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("healthspan.orb")
+                statusCard
                 paceCard
                 if let insights {
                     contributionSection("Sleep", readings: insights.sleep)
                     contributionSection("Activity", readings: insights.activity)
                     contributionSection("Fitness", readings: insights.fitness)
                 }
+                if !store.isPreview { historyComparisonCard }
                 trendCard
+                paceTrendUnavailable
+                ageCard
+                readiness
                 milestones
                 improvementPlan
             }
@@ -88,7 +157,12 @@ struct HealthspanView: View {
         } message: {
             Text("Fitness Age compares measured resting heart rate and recent exercise using STRAP’s HUNT-inspired model. Historical values are reconstructed from saved observations and the current confirmed profile. The display band is illustrative.")
         }
-        .task(id: inputs) { await rebuildTrend(inputs) }
+        .task(id: eligibilityInputs) { [request = eligibilityInputs] in
+            await rebuildEligibility(request)
+        }
+        .task(id: inputs) { [request = inputs] in
+            await rebuildTrend(request)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             day = Calendar.current.startOfDay(for: Date())
         }
@@ -99,6 +173,15 @@ struct HealthspanView: View {
 
     private var weekPicker: some View {
         VStack(spacing: 6) {
+            if weekOffset == 0, let next = Calendar.current.date(byAdding: .day, value: 1, to: day) {
+                HStack(spacing: 4) {
+                    Text("Next window in")
+                    Text(next, style: .relative)
+                        .accessibilityIdentifier("healthspan.countdown")
+                }
+                .font(StrapTypography.body(12))
+                .foregroundStyle(Color.appMuted)
+            }
             HStack {
                 Button { weekOffset -= 1 } label: {
                     Image(systemName: "chevron.left").frame(width: 44, height: 44)
@@ -108,7 +191,12 @@ struct HealthspanView: View {
                 Spacer()
                 Text(selectedStart.formatted(.dateTime.month(.abbreviated).day()) + " – "
                      + selectedEnd.formatted(.dateTime.month(.abbreviated).day()))
-                    .font(StrapTypography.body(17, weight: .bold))
+                    .font(StrapTypography.body(13, weight: .bold))
+                    .tracking(1.1)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                    .accessibilityIdentifier("healthspan.weekRange")
                 Spacer()
                 Button { weekOffset += 1 } label: {
                     Image(systemName: "chevron.right").frame(width: 44, height: 44)
@@ -117,14 +205,7 @@ struct HealthspanView: View {
                 .disabled(weekOffset == 0)
             }
             .buttonStyle(.plain)
-            if weekOffset == 0, let next = Calendar.current.date(byAdding: .day, value: 1, to: day) {
-                HStack(spacing: 4) {
-                    Text("Next window in")
-                    Text(next, style: .relative)
-                }
-                .font(StrapTypography.body(12))
-                .foregroundStyle(Color.appMuted)
-            }
+
         }
     }
 
@@ -134,6 +215,8 @@ struct HealthspanView: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(snapshot.map { String(format: "%.1f", $0.years) } ?? "—")
                     .font(StrapTypography.metric(48, weight: .light))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                 Text("years").font(StrapTypography.body(13)).foregroundStyle(Color.appMuted)
             }
             if let snapshot {
@@ -152,16 +235,18 @@ struct HealthspanView: View {
     }
     private var trendCard: some View {
         Panel {
-            HStack {
-                Text("YOUR AGE TREND").font(StrapTypography.body(11, weight: .bold)).tracking(0.8)
-                Spacer()
-                Picker("Trend period", selection: $window) {
-                    Text("1M").tag(30)
-                    Text("3M").tag(90)
-                    Text("6M").tag(180)
-                }.pickerStyle(.segmented).frame(width: 156)
-                    .accessibilityIdentifier("healthspan.trendPeriod")
-            }.padding(.bottom, 16)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    trendTitle.fixedSize()
+                    Spacer(minLength: 0)
+                    trendPeriodPicker.frame(width: 156)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    trendTitle
+                    trendPeriodPicker
+                }
+            }
+            .padding(.bottom, 16)
             HStack(spacing: 14) {
                 legend("Fitness age", color: healthspanMint)
                 legend("Your age", color: .appMuted)
@@ -179,6 +264,23 @@ struct HealthspanView: View {
             }
         }
     }
+
+    private var trendTitle: some View {
+        Text("YOUR AGE TREND")
+            .font(StrapTypography.body(11, weight: .bold))
+            .tracking(0.8)
+    }
+
+    private var trendPeriodPicker: some View {
+        Picker("Trend period", selection: $window) {
+            Text("1M").tag(30)
+            Text("3M").tag(90)
+            Text("6M").tag(180)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("healthspan.trendPeriod")
+    }
+
     private func legend(_ title: String, color: Color) -> some View {
         HStack(spacing: 6) {
             Capsule().fill(color).frame(width: 12, height: 3)
@@ -187,8 +289,88 @@ struct HealthspanView: View {
     }
     private var paceCard: some View {
         Panel {
-            CardHead(title: "Pace of Aging", trailing: "Pending validation")
+            CardHead(title: "Pace of Aging", trailing: "Unavailable")
+            HStack {
+                Text("Slow")
+                Spacer()
+                Text("Fast")
+            }
+            .font(StrapTypography.body(11, weight: .medium))
+            .foregroundStyle(Color.appMuted)
+            Canvas { context, size in
+                var ticks = Path()
+                for index in 0..<64 {
+                    let x = (Double(index) + 0.5) * size.width / 64
+                    ticks.move(to: CGPoint(x: x, y: 3))
+                    ticks.addLine(to: CGPoint(x: x, y: size.height - 3))
+                }
+                context.stroke(ticks, with: .color(Color.appMuted.opacity(0.25)), lineWidth: 1)
+            }
+            .frame(height: 26)
+            .accessibilityHidden(true)
+            // No marker or number until STRAP has a validated pace model.
             Hint(HealthspanInsights.paceExplanation)
+        }
+    }
+
+    private var statusCard: some View {
+        Panel {
+            CardHead(title: snapshot != nil ? "Fitness Age estimate available" :
+                     evaluation == nil ? "Checking Fitness Age" : "Fitness Age not available")
+            if let snapshot {
+                Hint("Based on \(snapshot.restingNights) recorded resting-heart-rate nights and \(snapshot.exerciseDays) exercise days in this window.")
+            } else {
+                Hint(fitnessAgeStatus)
+                    .accessibilityIdentifier("healthspan.fitnessAgeStatus")
+            }
+        }
+    }
+
+    private var fitnessAgeStatus: String {
+        guard case let .blocked(reason)? = evaluation else {
+            return "Checking measured data for the selected seven days."
+        }
+        return reason.detail
+    }
+
+    private var paceTrendUnavailable: some View {
+        Panel {
+            CardHead(title: "Pace of Aging trend", trailing: "Unavailable")
+            Hint("STRAP does not have a validated aging-rate model, so there is no Pace history to plot.")
+        }
+        .accessibilityIdentifier("healthspan.paceTrend")
+    }
+
+    private var historyComparisonCard: some View {
+        Panel {
+            DisclosureGroup("30 days vs. six months", isExpanded: $showsHistoryComparison) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Observed STRAP history. The windows overlap. Missing days are not zero, and this does not calculate an aging rate.")
+                        .font(StrapTypography.body(12)).foregroundStyle(Color.appMuted)
+                    if let comparison = historyComparison {
+                        let readings = comparison.insights
+                        ForEach(readings.sleep + readings.activity + readings.fitness) { reading in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(reading.id).font(StrapTypography.body(14, weight: .semibold))
+                                if reading.id == "Lean body mass" {
+                                    Text(display(reading.value, unit: reading.unit))
+                                    Text(reading.source).foregroundStyle(Color.appMuted)
+                                } else {
+                                    Text("30 days: \(display(reading.value, unit: reading.unit)) · \(reading.observed)/30 days")
+                                    Text("6 months: \(display(reading.prior, unit: reading.unit)) · \(reading.referenceObserved)/\(comparison.referenceDays) days")
+                                        .foregroundStyle(Color.appMuted)
+                                }
+                            }
+                            .font(StrapTypography.body(12))
+                        }
+                    } else {
+                        Text(insights == nil ? "Building comparison…" : "History comparison unavailable.")
+                            .font(StrapTypography.body(12))
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .accessibilityIdentifier("healthspan.historyComparison")
         }
     }
 
@@ -211,12 +393,7 @@ struct HealthspanView: View {
                     .foregroundStyle(Color.appMuted)
                     .padding(.vertical, 6)
                 } label: {
-                    HStack {
-                        Text(reading.id)
-                        Spacer()
-                        Text(display(reading.value, unit: reading.unit))
-                            .font(StrapTypography.metric(17, weight: .medium))
-                    }
+                    contributionLabel(reading)
                 }
                 .padding(.vertical, 7)
                 if let value = reading.value, let range = reading.observedReference,
@@ -234,9 +411,27 @@ struct HealthspanView: View {
         }
     }
 
+    private func contributionLabel(_ reading: HealthspanInsights.Reading) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(reading.id).fixedSize()
+                Spacer(minLength: 0)
+                Text(display(reading.value, unit: reading.unit))
+                    .font(StrapTypography.metric(17, weight: .medium))
+                    .fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(reading.id).fixedSize(horizontal: false, vertical: true)
+                Text(display(reading.value, unit: reading.unit))
+                    .font(StrapTypography.metric(17, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     private func display(_ value: Double?, unit: String) -> String {
         guard let value else { return "Unavailable" }
-        let precision = unit == "h" || unit == "ml/kg/min" ? 1 : 0
+        let precision = unit == "h" || unit == "ml/kg/min" || unit == "min / observed day" ? 1 : 0
         let number = value.formatted(.number.precision(.fractionLength(precision)))
         return unit == "%" ? number + unit : number + " " + unit
     }
@@ -279,18 +474,45 @@ struct HealthspanView: View {
             CardHead(title: "Fitness Age coverage", trailing: snapshot == nil ? "Collecting data" : "Estimate available")
             Text("Rolling seven-day window")
                 .font(StrapTypography.body(13, weight: .semibold))
-            baselineRow("Resting heart rate nights", observed: baselineCoverage.restingNights,
-                        required: FitnessAgeModel.minRestingNights)
-            baselineRow("Days with steps", observed: baselineCoverage.stepDays,
-                        required: FitnessAgeModel.minCapturedDays)
-            if let estimate = snapshot, let impact = estimate.impact {
-                Text(String(format: "Measured median %.1f bpm · Activity index %.2f",
-                            estimate.restingHeartRate, estimate.physicalActivityIndex))
-                Text("Model reference · 65 bpm and activity index 5")
-                Text(String(format: "RHR %+.1f years · Exercise %+.1f years", impact.restingHeartRate, impact.activity))
-                if abs(impact.boundaryAdjustment) > 0.01 {
-                    Text(String(format: "Model bounds %+.1f years", impact.boundaryAdjustment))
+            if let breakdown = currentWindow?.breakdown {
+                baselineRow("Resting heart rate nights", observed: breakdown.restingNights,
+                            required: FitnessAgeModel.minRestingNights)
+                if breakdown.unqualifiedRestingNights > 0 || breakdown.legacyWindowRestingNights > 0 {
+                    Text(rhrProvenanceDetail(breakdown))
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
                 }
+                baselineRow("Days with steps", observed: breakdown.stepDays,
+                            required: FitnessAgeModel.minCapturedDays)
+                if breakdown.partialStepDays > 0 || breakdown.legacyUnknownStepDays > 0 || breakdown.unavailableStepDays > 0 {
+                    Text(stepProvenanceDetail(breakdown))
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                }
+            } else if let estimate = snapshot {
+                baselineRow("Resting heart rate nights", observed: estimate.restingNights,
+                            required: FitnessAgeModel.minRestingNights)
+                baselineRow("Days with steps", observed: estimate.capturedDays,
+                            required: FitnessAgeModel.minCapturedDays)
+            }
+            if let estimate = snapshot, let impact = estimate.impact {
+                DisclosureGroup("Model details") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(String(format: "Measured median %.1f bpm · Activity index %.2f",
+                                    estimate.restingHeartRate, estimate.physicalActivityIndex))
+                        Text("Model reference · 65 bpm and activity index 5")
+                        Text(String(format: "RHR %+.1f years · Exercise %+.1f years", impact.restingHeartRate, impact.activity))
+                        if abs(impact.boundaryAdjustment) > 0.01 {
+                            Text(String(format: "Model bounds %+.1f years", impact.boundaryAdjustment))
+                        }
+                    }
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .padding(.vertical, 8)
+                }
+                .font(StrapTypography.body(13, weight: .medium))
+                .tint(Color.appMuted)
+                .padding(.vertical, 8)
             }
             Text("The estimate requires a confirmed age and sex and a workout of at least 10 minutes with recorded heart rate.")
                 .font(StrapTypography.body(13)).foregroundStyle(Color.appMuted)
@@ -303,20 +525,62 @@ struct HealthspanView: View {
     private func baselineRow(_ title: String, observed: Int, required: Int) -> some View {
         ProgressView(value: Double(min(observed, required)), total: Double(required)) {
             Text(title)
+                .fixedSize(horizontal: false, vertical: true)
         } currentValueLabel: {
             Text("\(observed) recorded · \(required) needed")
+                .fixedSize(horizontal: false, vertical: true)
         }
         .font(StrapTypography.body(12))
         .tint(healthspanMint)
         .padding(.vertical, 4)
     }
 
-    @MainActor private func rebuildTrend(_ input: Inputs) async {
-        snapshot = makeSnapshot()
-        insights = nil
+    private func rhrProvenanceDetail(_ b: FitnessAgeModel.CoverageBreakdown) -> String {
+        var parts = ["\(b.dedicatedWindowRestingNights) dedicated (≥300s)"]
+        if b.legacyWindowRestingNights > 0 {
+            parts.append("\(b.legacyWindowRestingNights) legacy overnight")
+        }
+        if b.unqualifiedRestingNights > 0 {
+            parts.append("\(b.unqualifiedRestingNights) excluded (<300s window)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func stepProvenanceDetail(_ b: FitnessAgeModel.CoverageBreakdown) -> String {
+        var parts = ["\(b.completeStepDays) verified full (≥14h)"]
+        if b.legacyUnknownStepDays > 0 {
+            parts.append("\(b.legacyUnknownStepDays) legacy/unknown coverage")
+        }
+        if b.partialStepDays > 0 {
+            parts.append("\(b.partialStepDays) excluded partial (<6h)")
+        }
+        if b.unavailableStepDays > 0 {
+            parts.append("\(b.unavailableStepDays) unavailable")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    @MainActor private func rebuildEligibility(_ input: EligibilityInputs) async {
+        guard !input.isPreview else { return }
         let calendar = Calendar.current
         let now = Date()
-        baselineCoverage = FitnessAgeModel.baselineCoverage(days: input.days, asOf: input.date)
+        let result = await Task.detached(priority: .utility) {
+            let asOf = input.isCurrent && calendar.isDate(now, inSameDayAs: input.date) ? now : input.date
+            return EvaluatedWindow(inputs: input,
+                evaluation: FitnessAgeModel.evaluate(age: input.age, sex: input.sex,
+                    ageConfirmed: input.confirmed, days: input.days, detected: input.detected,
+                    live: input.live, asOf: asOf, birthDate: input.birthDate),
+                breakdown: FitnessAgeModel.coverageBreakdown(days: input.days, asOf: asOf))
+        }.value
+        guard !Task.isCancelled, eligibilityInputs == input else { return }
+        evaluatedWindow = result
+    }
+
+    @MainActor private func rebuildTrend(_ input: Inputs) async {
+        insights = nil
+        historyComparison = nil
+        let calendar = Calendar.current
+        let now = Date()
         let result = await Task.detached(priority: .utility) {
             let series = (0..<input.count).compactMap { index -> HealthspanPoint? in
                 guard let date = calendar.date(byAdding: .day, value: index - input.count + 1, to: input.date) else { return nil }
@@ -326,21 +590,32 @@ struct HealthspanView: View {
                 return HealthspanPoint(date: date, years: value?.years,
                     comparisonAge: input.settings.birthDate?.age(on: date))
             }
+            let historicalCount = input.includeHistoryComparison
+                ? HealthspanInsights.comparisonRanges(endingOn: input.date, calendar: calendar)?.referenceDays
+                : nil
+            let measuredVO2 = input.runningVO2.filter { Date(timeIntervalSince1970: Double($0.unix)) <= now }
+            let stepHistory = AppleHealthStepHistory(defaults: .standard)
+            let backfilledSteps = await stepHistory.syncAndLoad(calendar: calendar)
             let days = MetricTimeline.make(days: input.days, live: input.live, manual: input.manual,
-                caloriesByDay: [:], ending: input.date, count: 14, sleepNeedHours: input.settings.sleepNeedHours,
+                caloriesByDay: [:], ending: input.date, count: historicalCount ?? 14, sleepNeedHours: input.settings.sleepNeedHours,
                 maxHR: input.settings.profileMaxHeartRate(on: input.date),
-                calendar: calendar)
-            let latest = FitnessAgeModel.snapshot(age: input.settings.age, sex: input.settings.sex,
-                ageConfirmed: input.settings.ageConfirmed, days: input.days, detected: input.detected,
-                live: input.live, asOf: input.date, birthDate: input.settings.birthDate)
+                runningVO2Observations: measuredVO2,
+                backfilledStepsByDay: backfilledSteps,
+                calendar: calendar, includeRecovery: false)
             let leanMass = HealthspanInsights.recentLeanMass(input.settings.leanMass,
                                                               endingOn: input.date, now: now, calendar: calendar)
-            return (series, HealthspanInsights(days: days, leanMass: leanMass), latest)
+            let comparison = historicalCount.flatMap { _ in
+                HealthspanInsights.comparison(days: days, endingOn: input.date, now: now,
+                    leanMass: input.settings.leanMass, runningVO2Observations: measuredVO2, calendar: calendar)
+            }
+            return (series, HealthspanInsights(days: days, leanMass: leanMass,
+                                               runningVO2Observations: measuredVO2,
+                                               calendar: calendar), comparison)
         }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, inputs == input else { return }
         points = input.settings.designPreview ? [] : result.0
         insights = input.settings.designPreview ? nil : result.1
-        if weekOffset != 0, !input.settings.designPreview { snapshot = result.2 }
+        historyComparison = input.settings.designPreview ? nil : result.2
     }
 
 }
@@ -348,11 +623,13 @@ struct HealthspanView: View {
 struct HealthspanOrb: View {
     let years: Double?
     var chronologicalYears: Double? = nil
+    var showsComparison = true
 
     private var ageGapText: String {
         guard let years, let chronologicalYears else { return "Building your baseline" }
-        let gap = years - Double(chronologicalYears)
-        return String(format: "%.1f years %@", abs(gap), gap <= 0 ? "younger" : "older")
+        let gap = years - chronologicalYears
+        if abs(gap) < 0.05 { return "Matches your age" }
+        return String(format: "%.1f years %@", abs(gap), gap < 0 ? "younger" : "older")
     }
 
     var body: some View {
@@ -362,26 +639,33 @@ struct HealthspanOrb: View {
                 // The particle canvas owns both the animated membrane and its
                 // clipping path. A second animated clip created conflicting
                 // silhouettes and hid the changing edge.
-                HealthspanParticleField()
+                HealthspanParticleField(ready: years != nil)
                     .accessibilityHidden(true)
                 VStack(spacing: 6) {
                     Text(years.map { String(format: "%.1f", $0) } ?? "—")
                         .font(StrapTypography.metric(47, weight: .bold))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                     Text("FITNESS AGE")
                         .font(StrapTypography.body(12, weight: .bold))
                         .tracking(1.3)
                         .foregroundStyle(.white)
-                    Text(ageGapText)
-                        .font(StrapTypography.body(14, weight: .semibold))
-                        .foregroundStyle(Color(hex: 0x9DE5F0))
-                        .padding(.top, 7)
+                    if showsComparison {
+                        Text(ageGapText)
+                            .font(StrapTypography.body(14, weight: .semibold))
+                            .foregroundStyle(Color.appHealthspanText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 7)
+                    }
                 }
                 .multilineTextAlignment(.center)
+                .frame(maxWidth: diameter * 0.75)
             }
             .frame(width: diameter, height: diameter)
             .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
         }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(years.map { String(format: "Fitness age %.1f years. %@", $0, ageGapText) }
                             ?? "Fitness age needs more data")
     }

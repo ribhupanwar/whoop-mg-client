@@ -22,6 +22,8 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
     private var lastFix: CLLocation?
     private var nextSplitMeters = 1000.0
     private var lastSplitElapsed = 0
+    private var routeSegments: [[GPSRunPoint]] = []
+    private var currentRouteSegment: [GPSRunPoint] = []
 
     override init() {
         super.init()
@@ -51,6 +53,8 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
         elapsedSeconds = 0
         splitSeconds = []
         route = []
+        routeSegments = []
+        currentRouteSegment = []
         lastFix = nil
         accumulated = 0
         nextSplitMeters = 1000
@@ -70,6 +74,10 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
         activeSince = nil
         paused = true
         lastFix = nil
+        if !currentRouteSegment.isEmpty {
+            routeSegments.append(currentRouteSegment)
+            currentRouteSegment = []
+        }
         manager.stopUpdatingLocation()
         status = "Paused"
     }
@@ -93,27 +101,41 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
         lastFix = nil
         manager.stopUpdatingLocation()
         if let startedAt = startTime, distanceMeters >= 100, elapsedSeconds > 0 {
+            if !currentRouteSegment.isEmpty {
+                routeSegments.append(currentRouteSegment)
+                currentRouteSegment = []
+            }
+            let flatRoute = routeSegments.flatMap { $0 }
             let record = GPSRunRecord(
                 id: UUID(), startedAt: startedAt, endedAt: Date(),
                 movingSeconds: elapsedSeconds, distanceMeters: distanceMeters,
                 splitSeconds: splitSeconds,
-                route: route.map {
-                    GPSRunPoint(latitude: $0.coordinate.latitude,
-                                longitude: $0.coordinate.longitude,
-                                unix: $0.timestamp.timeIntervalSince1970,
-                                accuracyMeters: $0.horizontalAccuracy)
-                }
+                route: flatRoute,
+                routeSegments: routeSegments.isEmpty ? nil : routeSegments
             )
             guard history.save(record) else {
                 status = "Run finished, but saving failed. Keep the app open and check device storage."
                 return
             }
             savedRuns = history.all()
+            Task { @MainActor in
+                await StravaDirectSyncManager.shared.enqueueIfPermitted(gpsRun: record)
+            }
         }
         status = String(format: "Finished · %.2f km · %d seconds", distanceMeters / 1000, elapsedSeconds)
     }
 
     func acceptWatchRun(_ record: GPSRunRecord) -> Bool {
+        guard history.save(record) else { return false }
+        savedRuns = history.all()
+        Task { @MainActor in
+            await StravaDirectSyncManager.shared.enqueueIfPermitted(gpsRun: record)
+        }
+        return true
+    }
+
+    @discardableResult
+    func updateRun(_ record: GPSRunRecord) -> Bool {
         guard history.save(record) else { return false }
         savedRuns = history.all()
         return true
@@ -150,6 +172,10 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
                 let delta = fix.distance(from: previous)
                 let seconds = fix.timestamp.timeIntervalSince(previous.timestamp)
                 guard seconds > 0 else { continue }
+                if seconds > 15 && !currentRouteSegment.isEmpty {
+                    routeSegments.append(currentRouteSegment)
+                    currentRouteSegment = []
+                }
                 // Ignore GPS teleportation, rather than inflating pace or distance.
                 guard delta / seconds <= 8.5 else {
                     lastFix = fix
@@ -167,6 +193,18 @@ final class GPSRunRecorder: NSObject, ObservableObject, CLLocationManagerDelegat
             }
             lastFix = fix
             route.append(fix)
+            let validAltitude = (fix.verticalAccuracy >= 0 && fix.verticalAccuracy <= 25 && fix.altitude.isFinite)
+                ? fix.altitude : nil
+            let validVerticalAccuracy = (fix.verticalAccuracy >= 0 && fix.verticalAccuracy.isFinite)
+                ? fix.verticalAccuracy : nil
+            currentRouteSegment.append(GPSRunPoint(
+                latitude: fix.coordinate.latitude,
+                longitude: fix.coordinate.longitude,
+                unix: fix.timestamp.timeIntervalSince1970,
+                accuracyMeters: fix.horizontalAccuracy,
+                altitudeMeters: validAltitude,
+                verticalAccuracyMeters: validVerticalAccuracy
+            ))
         }
     }
 

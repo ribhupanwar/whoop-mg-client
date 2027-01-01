@@ -1,0 +1,173 @@
+{
+  "scope": "working-tree source verification, not hardware or physiological validation",
+  "base": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "modified_swift": [
+    {
+      "path": "ios/Strap/Analysis/SleepDetect.swift",
+      "sha256": "2497b919449393d6ef9a16c302d3e69936a9f91ba1651e954ce16267643889cc"
+    },
+    {
+      "path": "ios/Strap/Analysis/SleepSession.swift",
+      "sha256": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0"
+    },
+    {
+      "path": "ios/Strap/Analysis/HealthMonitor.swift",
+      "sha256": "054304d92aff8bdc1d6bef1ac43911dff68daa23b020339f2c9a81a5b8c85192"
+    },
+    {
+      "path": "ios/Strap/Analysis/CaptureAnalysis.swift",
+      "sha256": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab"
+    },
+    {
+      "path": "ios/Strap/Analysis/Respiration.swift",
+      "sha256": "ebf352910ab5ec67698be7e9c8988e6e57f4434fafe457fb3be235ec45b0e36b"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "sha256": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de"
+    },
+    {
+      "path": "ios/Strap/Band/BandLink.swift",
+      "sha256": "675c599b7565cae8881892d8443c69c7c1737cdc021c74e634c190b1c9ea75ff"
+    },
+    {
+      "path": "ios/Strap/HealthView.swift",
+      "sha256": "e0cfd607e4e60161629476cecec7613fec3fe6112255b93e266f5f6eb48a421a"
+    },
+    {
+      "path": "ios/Strap/Analysis/WhoopImportedHistory.swift",
+      "sha256": "c2bfffe1aecce4b6eac0239a0e3636ae666ed6ea76141042c5159e259df3e71e"
+    }
+  ],
+  "preserved_files": [
+    {
+      "path": "ios/StrapTests/HRVRetransmissionValidityTests.swift",
+      "sha256": "0187d0fa527d532702f274b07700ad03e6ddc900cde1f56bc09d636eec2f65bd",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/HRVWindowEvidenceTests.swift",
+      "sha256": "bb130a2cadfbd6229be259bdbd376905a118d2ac736303e40645ac692e8ef21d",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/HistoricalCaptureRecoveryTests.swift",
+      "sha256": "db3b7da933411e3355cd0f08bda0f85c14ec1679de34e8619c86d5a2b297ee07",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/LiveRRArchiveTests.swift",
+      "sha256": "86ad7ad7c671f6bf730013ca9b92d5c5de0aa4b7cf57192c30cd05e33f6feb40",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/RRDurationCoverageTests.swift",
+      "sha256": "7be70d5cbb5de9ebfa198dbe7bf38e1b6f4c9f5023c58f3c1f02eb7148d723ff",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/StepCounterTests.swift",
+      "sha256": "aa16a7b30a78ee9a95ebffe1e3f97ceab83b19d5563e7bc5e7b0924927f032ef",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/StressWindowsTests.swift",
+      "sha256": "8c55b70cfd48d8abfc6be15db0376602cbb1abf16422b94869c3dcc135b6bd0c",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/SleepLifecycleReconciliationTests.swift",
+      "sha256": "0c7eab6659c81e5226fcd428c928bab112adf13c1e5da91c3aea980ad7158528",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/SleepBathroomBreakMergingTests.swift",
+      "sha256": "48ac13c9f408f80c9c6763a52cf39ae877340525f6898dc99a9bca16661b82d4",
+      "unchanged": true
+    },
+    {
+      "path": "ios/StrapTests/SleepFinalizationShadowTests.swift",
+      "sha256": "cd538c55be793c5c305019cd77c9aac046e2b578560eccf1fe41ea80dacb2198",
+      "unchanged": true
+    },
+    {
+      "path": "tests/test_hrv_research.py",
+      "sha256": "acffa14bd3e6bca9d59288ffa060506ec2f7b119a9b7d137eef4edd9a858d7e3",
+      "unchanged": true
+    },
+    {
+      "path": "tests/test_steps.py",
+      "sha256": "219ffbdebc395df6da7fa42f8f44efb4b15842304514b4fbdfa2036310816769",
+      "unchanged": true
+    },
+    {
+      "path": "tests/test_v18_rr_padding_171.py",
+      "sha256": "29ed39d57b2f3426bd07b000e1a2b6b9d0e5063a30bf39372f6d223b244ac6f5",
+      "unchanged": true
+    },
+    {
+      "path": "tests/test_respiration.py",
+      "sha256": "43ac1570bf74ed7485acdec10fbc42c0b0a0358176eb71b49fa130d41a704b5d",
+      "unchanged": true
+    },
+    {
+      "path": "tests/test_sleep_analysis.py",
+      "sha256": "9af240816cc23e8a2eaf0520a7dd64b4fa6312d93cd0d982c769be539e450cb7",
+      "unchanged": true
+    },
+    {
+      "path": "tests/test_production_stability_hardening.py",
+      "sha256": "dd72bc2577c482096adf9465effc06dbe05219404d6c90e38778a87592625871",
+      "unchanged": true
+    },
+    {
+      "path": "docs/algorithm-freeze.json",
+      "sha256": "9f83414f874bad10828f10de04045caac1067e721305bdeb62f089d6edf9a5b9",
+      "unchanged": true
+    },
+    {
+      "path": "scripts/check_algorithm_freeze.py",
+      "sha256": "974357faa6c851318c5f171b9099643b48978e9e939677f5714a0621bbd5bd72",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/algorithm-freeze.yml",
+      "sha256": "e37dce52264f1d37cae08b9999b5caf23a573b281b26ff03b29f5873e0c0b9c3",
+      "unchanged": true
+    },
+    {
+      "path": "AGENTS.md",
+      "sha256": "2b8389229e949b805959429fb640a84f5cae1c8e8adbb96204f5abba3f5c0df4",
+      "unchanged": true
+    },
+    {
+      "path": "docs/ALGORITHM_FREEZE.md",
+      "sha256": "d199b5e8adc12a57370afd257ffe425e6f4e354d38516b47b54cef7d039ff453",
+      "unchanged": true
+    },
+    {
+      "path": "ios/Strap/Analysis/SleepStager.swift",
+      "sha256": "86e17ec15bb82b6bd0848278b5486802d65a6f541412c0704da12c3269653a96",
+      "unchanged": true
+    }
+  ],
+  "parse_check": {
+    "compiler": "Swift 6.0.3 Linux",
+    "arguments": [
+      "-frontend",
+      "-parse",
+      "ios/Strap/Analysis/SleepDetect.swift",
+      "ios/Strap/Analysis/SleepSession.swift",
+      "ios/Strap/Analysis/HealthMonitor.swift",
+      "ios/Strap/Analysis/CaptureAnalysis.swift",
+      "ios/Strap/Analysis/Respiration.swift",
+      "ios/Strap/Analysis/AnalysisTypes.swift",
+      "ios/Strap/Band/BandLink.swift",
+      "ios/Strap/HealthView.swift",
+      "ios/Strap/Analysis/WhoopImportedHistory.swift"
+    ],
+    "exit_code": 0,
+    "limitation": "syntax parse only; not SDK type-check or native iOS build"
+  },
+  "revision": "final integrated source, including zero-attempt respiration reason"
+}

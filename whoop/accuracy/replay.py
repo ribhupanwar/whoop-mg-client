@@ -178,18 +178,21 @@ class BlePacketReplayEngine:
         self.stats.chunks_fed += 1
         self.stats.raw_bytes_fed += len(chunk)
 
-        # Periodic reconnect simulation check
+        # Periodic reconnect simulation check. A connection never inherits a
+        # partial frame, but replay-level counters must survive that reset.
         if (
             self.impairments.reconnect_every_n_chunks > 0
             and self.stats.chunks_fed % self.impairments.reconnect_every_n_chunks == 0
         ):
             self.stats.reconnect_events += 1
-            # Reconnection purges fragmented in-flight buffers
+            self.stats.dropped_bytes += self.reassembler.pending
             self.reassembler = FrameReassembler(profile=self.profile)
 
+        prior_dropped = self.reassembler.dropped_bytes
+        prior_bad = self.reassembler.bad_frames
         frames = self.reassembler.feed(chunk)
-        self.stats.dropped_bytes = self.reassembler.dropped_bytes
-        self.stats.bad_frames = self.reassembler.bad_frames
+        self.stats.dropped_bytes += self.reassembler.dropped_bytes - prior_dropped
+        self.stats.bad_frames += self.reassembler.bad_frames - prior_bad
 
         events: list[DecodedRecordEvent] = []
         for inner in frames:

@@ -1,0 +1,18 @@
+{
+  "ref": "working_tree",
+  "source_sha256": {
+    "ios/Strap/Protocol/V18Record.swift": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad",
+    "ios/Strap/Protocol/Gen5Frame.swift": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+    "ios/Strap/Protocol/BandChecksums.swift": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+    "ios/Strap/Analysis/Hrv.swift": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d",
+    "ios/Strap/Analysis/SleepStager.swift": "55ca1f96b1181e839d8515d7f44a5fde6ad6dd611379f3e179eaa71f9d431899",
+    "ios/Strap/Analysis/SleepStagerReplay.swift": "4c7fc4cfcc40b71d518247c4ed27be8575f2a9ae90a17b74a9578fcc65d7ff56",
+    "ios/Strap/Analysis/SleepStagerPersonalization.swift": "cd2c0b53e7ea6e7d8ca24c0d9fc8cb3e13c1f5ba68a7bc49981e4086be7591a3",
+    "ios/Strap/Analysis/SleepStagingDiagnosticsExport.swift": "5e4401e6670871dadd936914e9bb67d4a5ef4d57121bfba018e8c4195a1bf23c",
+    "ios/Strap/Analysis/SleepStagingExportCleanup.swift": "1045eb3e0febd90d3b6dc49398d13dd59d7ae54c9952306f8ccc133b6d58f3dc",
+    "ios/Strap/Analysis/AnalysisTypes.swift": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+    "ios/Shared/ActivityKind.swift": "2dff7cbbf7586feeb243003454f6e03e5f6cc7e3646fabf9acda0f8a9b1d809d",
+    "ios/Strap/Band/BandLink.swift": "ad3fa95eaac086a22f780dbeb92a7197a1978f614779ddb99cc46a610caca6e0",
+    "ios/Strap/Band/BandHardwareEventDecoder.swift": "17f758f0f0882241d067ab22d3f8e492153c58ee98c44c88e0ffc91d69548fbd"
+  }
+}

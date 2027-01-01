@@ -1,9 +1,11 @@
 """Tests for automatic run/walk/workout session detection."""
 
 import unittest
+from types import SimpleNamespace
 
 from whoop.activity import (
     COMPARISON_MIN_SESSION_S,
+    _step_rate,
     detect_activities,
     evaluate_candidates,
 )
@@ -108,6 +110,62 @@ class TestDetectActivities(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertAlmostEqual(sessions[0].minutes, 22.0, places=6)
         self.assertEqual(sessions[0].kind, "run")
+
+    def test_unknown_counter_source_is_not_legacy_cadence(self):
+        rows = stream(0, 720, 75, accel=None, spm=180, gait=None)
+        for row in rows:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x11,) + (0,) * 3
+        self.assertIsNone(_step_rate(rows, 719))
+        self.assertEqual(detect_activities(rows), [])
+        self.assertEqual(step_total(rows), 2157)
+        mixed = stream(0, 3, 75, spm=180)
+        mixed[0].auxiliary_diagnostic_bytes = (0,) * 8 + (0x11,) + (0,) * 3
+        self.assertIsNone(_step_rate(mixed, 1))
+        self.assertEqual(_step_rate(mixed, 2), 180)
+
+    def test_counter_source_changes_cannot_manufacture_running_cadence(self):
+        rows = stream(0, 720, 75, accel=None, spm=180, gait=None)
+        for i, row in enumerate(rows):
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x10 if i % 2 else 0,) + (0,) * 3
+        self.assertIsNone(_step_rate(rows, 719))
+        self.assertEqual(detect_activities(rows), [])
+        self.assertEqual(step_total(rows), 2157)
+
+    def test_same_source_run_and_cadence_survive_source_boundary(self):
+        legacy = stream(0, 720, 145, accel=0.05, spm=180, gait=None)
+        stable = stream(0, 720, 145, accel=0.05, spm=180, gait=None)
+        for row in stable:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x10,) + (0,) * 3
+        self.assertEqual(detect_activities(stable), detect_activities(legacy))
+        self.assertEqual(_step_rate(stable, 719), 180)
+        switched = stream(0, 3, 75, spm=180)
+        switched[0].auxiliary_diagnostic_bytes = (0,) * 12
+        for row in switched[1:]:
+            row.auxiliary_diagnostic_bytes = (0,) * 8 + (0x10,) + (0,) * 3
+        self.assertIsNone(_step_rate(switched, 1))
+        self.assertEqual(_step_rate(switched, 2), 180)
+        switched[2].auxiliary_diagnostic_bytes = None
+        self.assertIsNone(_step_rate(switched, 2))
+
+    def test_confirmed_sleep_is_a_hard_activity_boundary_even_for_short_gap(self):
+        first = stream(0, 360, 145, accel=0.4, spm=180)
+        second = stream(420, 360, 145, accel=0.4, spm=180, step0=1080)
+        sleep = SimpleNamespace(start_unix=360, end_unix=419)
+        separate = detect_activities(first) + detect_activities(second)
+        self.assertEqual(len(separate), 2)
+        self.assertEqual(
+            detect_activities(first + second, sleep_periods=[sleep]), separate
+        )
+        self.assertTrue(all(
+            s.end_unix < sleep.start_unix or s.start_unix > sleep.end_unix
+            for s in separate
+        ))
+
+    def test_short_bouts_cannot_borrow_confirmation_across_confirmed_sleep(self):
+        first = stream(0, 210, 145, accel=0.4, spm=180)
+        second = stream(240, 210, 145, accel=0.4, spm=180, step0=630)
+        sleep = SimpleNamespace(start_unix=210, end_unix=239)
+        self.assertEqual(detect_activities(first + second, sleep_periods=[sleep]), [])
 
     def test_resting_cadence_byte_does_not_create_a_session(self):
         rows = stream(0, 1800, 70, accel=0.02, cadence=106)
@@ -235,6 +293,43 @@ class TestDetectActivities(unittest.TestCase):
         casual = rest() + stream(900, 900, 72, accel=0.08, spm=65, gait=1, step0=100) + cool(1800)
         candidates = evaluate_candidates(casual)
         self.assertEqual(candidates, [])
+
+    def test_step_01_unsupported_byte56_excluded_and_cross_source_never_bridges(self):
+        aux_offsets = (24, 26, 27, 30, 31, 32, 53, 54, 56, 97, 98, 99)
+
+        def aux_sample(unix: int, steps: int, source: int | None, gait: int = 2) -> V18Sample:
+            inner = bytearray(112)
+            inner[0] = 0x2F
+            inner[1] = 18
+            if source is not None:
+                inner[56] = source
+            return V18Sample(
+                header=RecordHeader(version=18, flags=0x80, record_index=unix, unix=unix, subsec_q15=0),
+                heart_rate=155,
+                dynamic_accel_g=0.45,
+                step_motion_counter=steps,
+                activity_class=gait,
+                auxiliary_diagnostic_bytes=(
+                    tuple(inner[off] for off in aux_offsets) if source is not None else None
+                ),
+            )
+
+        rows = rest()
+        # 650s source=0 (steps 100 -> 1400, +1300)
+        # 180s unsupported source=2 (steps 2000 -> 2363, +363) -> MUST be excluded!
+        # 400s source=0x10 (steps 20 -> 820, +800) -> MUST NOT bridge across source!
+        for i in range(650):
+            rows.append(aux_sample(900 + i, 100 + i * 2, source=0))
+        for i in range(180):
+            rows.append(aux_sample(1550 + i, 2000 + i * 2, source=2))
+        for i in range(400):
+            rows.append(aux_sample(1730 + i, 20 + i * 2, source=0x10))
+        rows += cool(2130)
+
+        sessions = detect_activities(rows)
+        self.assertEqual(len(sessions), 1)
+        # Exact qualified within-source deltas: 649*2 + 399*2 = 1298 + 798 = 2096 (no +363 from source=2, no bridge).
+        self.assertEqual(sessions[0].steps, 2096)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ import Foundation
 
 /// Official source values are chart overlays, never replacement band records.
 /// Stage totals stay totals: the CSV does not establish epoch-level staging.
-struct WhoopImportedDay {
+struct WhoopImportedDay: Equatable {
     let dateKey: String
     var recovery: Double?
     var strain: Double?
@@ -24,6 +24,11 @@ struct WhoopImportedDay {
 
     func fillingDisplayGaps(in local: DayMetrics?) -> DayMetrics {
         guard let local else { return displayDay }
+        if local.state == "sleep_pending" {
+            // An explicit pending local evaluation is not a missing imported
+            // field. Preserve daytime display fallback, not nightly values.
+            return local.awaitingHeldWakeEvaluation().withStrain(local.strain ?? strain)
+        }
         let protectedSleep = local.sleepStartUnix != nil
         return DayMetrics(dateKey: local.dateKey, state: local.state,
             restingHR: local.restingHR ?? restingHR, lnRMSSD: local.lnRMSSD ?? hrvMS.map(log),
@@ -36,8 +41,11 @@ struct WhoopImportedDay {
             sleepPerformancePct: protectedSleep ? local.sleepPerformancePct : local.sleepPerformancePct ?? performance,
             zoneSeconds: local.zoneSeconds, awakeLnRMSSD: local.awakeLnRMSSD, awakeRestingHR: local.awakeRestingHR,
             restingHRWindowSeconds: local.restingHRWindowSeconds, respiratoryWindows: local.respiratoryWindows,
+            // A chart-only imported rate must not inherit the local estimator's failure reason.
+            respiratoryReason: local.respiratoryRate == nil && respiratoryRate != nil ? nil : local.respiratoryReason,
             skinTemperatureC: local.skinTemperatureC, skinTemperatureSeconds: local.skinTemperatureSeconds,
-            skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.oxygenCandidatePct,
+            skinTemperatureSource: local.skinTemperatureSource, oxygenCandidatePct: local.qualifiedOxygenCandidate,
+            oxygenCandidateRecipe: local.qualifiedOxygenCandidate == nil ? nil : local.oxygenCandidateRecipe,
             zoneCoverageStartUnix: local.zoneCoverageStartUnix, zoneCoverageEndUnix: local.zoneCoverageEndUnix)
     }
 

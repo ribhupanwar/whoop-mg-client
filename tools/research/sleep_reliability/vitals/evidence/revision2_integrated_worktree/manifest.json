@@ -1,0 +1,185 @@
+{
+  "reference_commit": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "compiler": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "script_sha256": "b7b9b00c3bb14e3a2416841757e6ed6aa88c9b340addeb5dad6d3edadef55c1d",
+  "source_mode": "working_tree",
+  "repository": "/workspace/scratch/cbff655a086e/strap-reliability",
+  "repository_head": "8d226f5c7a53ac6d262edb821a5755a4a39b8e09",
+  "source_override_dir": null,
+  "source_sha256": {
+    "ios/Strap/Protocol/V18Record.swift": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad",
+    "ios/Strap/Protocol/Gen5Frame.swift": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+    "ios/Strap/Protocol/BandChecksums.swift": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+    "ios/Strap/Analysis/Respiration.swift": "ebf352910ab5ec67698be7e9c8988e6e57f4434fafe457fb3be235ec45b0e36b",
+    "ios/Strap/Analysis/HealthMonitor.swift": "054304d92aff8bdc1d6bef1ac43911dff68daa23b020339f2c9a81a5b8c85192",
+    "ios/Strap/Analysis/AnalysisTypes.swift": "27f003e1801d53856f6b58736ac37a1d097cbea5dfbd47e565538da6415310de",
+    "ios/Strap/Analysis/SleepSession.swift": "6a1d923557756a53f0cbf599a30ae495270f344123922518756b022fa99921a0",
+    "ios/Strap/Band/BandHardwareEventDecoder.swift": "17f758f0f0882241d067ab22d3f8e492153c58ee98c44c88e0ffc91d69548fbd",
+    "ios/Strap/Analysis/Hrv.swift": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d",
+    "ios/Strap/Analysis/Recovery.swift": "1f55f33660354cf1e0f8537affe9fd9d7cd6bfbbd4ae721bfc67b6bee45ba3d0",
+    "ios/Strap/JournalStore.swift": "bd2b1d1500786b4aec3fd6fb0a1b8218c0a9e09bfc150e19b864de2d5a05b74b",
+    "ios/Strap/Analysis/SleepReliabilityV5.swift": "7eb827f8e2f1eb7b329781d289d603aef01be7a59921178a474038ef1143fdd8",
+    "ios/Strap/Analysis/CaptureAnalysis.swift": "787a0b8280384c6c193b3d1adbf05e27522bc91a5816b6d322433cf4b2aa1eab",
+    "ios/Strap/AppStoreHealthMonitorPipeline.swift": "e4f40c62150e1c501bdbd01b690baf450ce2a85be64c4b1329c58d9e11ee105b",
+    "ios/Strap/Analysis/WhoopImportedHistory.swift": "c2bfffe1aecce4b6eac0239a0e3636ae666ed6ea76141042c5159e259df3e71e",
+    "ios/Strap/Analysis/NightTemperature.swift": "fe79237a9bf34f2866fd93e1f58dbb16471de1cb250b808e4e5faedc5d54863f"
+  },
+  "extracted_declarations": [
+    {
+      "path": "ios/Strap/Analysis/Respiration.swift",
+      "declaration": "enum Respiration {",
+      "first_line": 7,
+      "last_line": 412,
+      "sha256": "259c05887d938cec6b3e76ea9df1a1c8ab6ba5c1c486a4cf0ec3898c090542de"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "enum Stats {",
+      "first_line": 9,
+      "last_line": 46,
+      "sha256": "50e44a69dfa9935138fbf7af8b2b606a806fadede757670186822c45704d3e5e"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "struct NightSpan:",
+      "first_line": 101,
+      "last_line": 104,
+      "sha256": "00b4b792e3cbf77940a23082dd2993a35d04e121f60b2071986551346e1fe61a"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "enum SleepStage:",
+      "first_line": 107,
+      "last_line": 129,
+      "sha256": "e971aa4ec3ab460116474123757fd0fe8913173c0a8ad18088aa48a24d90ff73"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "struct SleepStageSegment:",
+      "first_line": 133,
+      "last_line": 141,
+      "sha256": "e983f2cd59665a15690f56243e926fa39099cf7fbff62c41e9ea4cac37c93932"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "struct SleepStaging:",
+      "first_line": 146,
+      "last_line": 176,
+      "sha256": "d98d62025350b760134133d27f7333645911688bca36fda9665964c90433cac5"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "struct RespRate:",
+      "first_line": 360,
+      "last_line": 367,
+      "sha256": "2fcfbef995df0874636143073bc7b59a96626592388af66ce2fe0e7f83d862b5"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "struct Spo2Summary:",
+      "first_line": 370,
+      "last_line": 378,
+      "sha256": "467403280d092694ea3f7eff2c63e78cead2d9e08a2353dbea8e358408d8773e"
+    },
+    {
+      "path": "ios/Strap/Analysis/AnalysisTypes.swift",
+      "declaration": "struct DayMetrics:",
+      "first_line": 383,
+      "last_line": 428,
+      "sha256": "e60aba4ede42cc52c65db23acebc4285788476dc39cddf7a97f665c5aa5d8097"
+    },
+    {
+      "path": "ios/Strap/Analysis/SleepSession.swift",
+      "declaration": "struct SleepHRPoint:",
+      "first_line": 4,
+      "last_line": 8,
+      "sha256": "d42b9632eb700a0f9a73081bae94803cd9b119c64a70e883360c042f269cb02c"
+    },
+    {
+      "path": "ios/Strap/Band/BandHardwareEventDecoder.swift",
+      "declaration": "enum WristContactState:",
+      "first_line": 4,
+      "last_line": 9,
+      "sha256": "3c64b28c093afd144fda05afce68cd2cac6d549b0b9e5925059673b4e9e82554"
+    },
+    {
+      "path": "ios/Strap/Analysis/Hrv.swift",
+      "declaration": "static func preferRetransmittedRR(",
+      "first_line": 134,
+      "last_line": 147,
+      "sha256": "09cb4c8dd6ca3a3908e72be25e4aed5c7314c3565b200d2fbfed978fcf8744bf"
+    },
+    {
+      "path": "ios/Strap/Analysis/Recovery.swift",
+      "declaration": "static func spo2Summary(",
+      "first_line": 181,
+      "last_line": 224,
+      "sha256": "a4972a29a5a4f2d030574e5943ba7a09fe1f379d7d67eb14f794a1ed49241dc5"
+    },
+    {
+      "path": "ios/Strap/JournalStore.swift",
+      "declaration": "static func dayKey(",
+      "first_line": 15,
+      "last_line": 18,
+      "sha256": "4045c123b20e7028a123e4bec233e188c74fe8986a59cf8c44a60f0e02c37afa"
+    },
+    {
+      "path": "ios/Strap/Analysis/SleepReliabilityV5.swift",
+      "declaration": "static func wakeDayCalendar(",
+      "first_line": 192,
+      "last_line": 198,
+      "sha256": "c0e4fde0203d0dadf61e75376f2b717b05c1698aafd3823c14aa301347275fc9"
+    },
+    {
+      "path": "ios/Strap/Analysis/CaptureAnalysis.swift",
+      "declaration": "static func mergeDay(",
+      "first_line": 553,
+      "last_line": 606,
+      "sha256": "e87d31cb89934ef9cd73dbd03dd166241c38468f8418c1c6cb82bf79c56d5cc1"
+    },
+    {
+      "path": "ios/Strap/Analysis/CaptureAnalysis.swift",
+      "declaration": "static func recoveryDay(",
+      "first_line": 323,
+      "last_line": 335,
+      "sha256": "ea15dbe89f80a15b505e1efc197ec6387ae99954eb078131db8b88185d795fb4"
+    },
+    {
+      "path": "ios/Strap/AppStoreHealthMonitorPipeline.swift",
+      "declaration": "static func healthMonitorSnapshot(",
+      "first_line": 8,
+      "last_line": 27,
+      "sha256": "2371b88485fd0b00736e489ed0e279f3fa84cc29a86f6664d2ae0ac12b378588"
+    },
+    {
+      "path": "ios/Strap/Analysis/WhoopImportedHistory.swift",
+      "declaration": "struct WhoopImportedDay {",
+      "first_line": 5,
+      "last_line": 53,
+      "sha256": "1dcfb34b052813896731cf245ed941279331a7c94800771ee9a9a75ac246acca"
+    }
+  ],
+  "generated_sha256": {
+    "InputAdapters.swift": "dd89e061998ad19b6affb1f82131ae1217b6a1ef6885be516166b31e2de8e123",
+    "WhoopImportedDay.swift": "a0fdd94ea79adaf5af82def6b98e3432fa62e2703acc96157dcf9331e8f0c8a5",
+    "AppStore.swift": "9c1d350fd0a8e934eb8c37992797f2a1a69f53759619a6e0107dc8563c1d3462",
+    "DailyAnalysis.swift": "79dedc1636f46c45a460d861020cbbf5efc8a68a63cb12bd272ccdde2963f163",
+    "SleepReliabilityV5.swift": "be9294bfe0032cebbe46dadaa0db55495205b955993ae2fe662f73cd8771ddd9",
+    "JournalStore.swift": "715636cfd80998ec79daad730574ab7471bf7450d55d4d0b0c5adc81fda13f3d",
+    "Recovery.swift": "0be20a453b4b0eab60dbed0085fdaf6e4047ae010a471058c72be4a4e6f0f51d",
+    "Hrv.swift": "b27865e9f242c7e54300ccbca71c36d5f6eecef40371d465df9709c77e815e50",
+    "ContactState.swift": "35d9eab3af0c10ea07b19738a973e56219aab5bb49d56c58447ac2ad6e7aa1ba",
+    "SleepHRPoint.swift": "7e807bdf0842d35b820f97977ca8d25dca898f61793449af25545fa6fff93001",
+    "CoreTypes.swift": "ca1332bd015ddc3a82173e763b5350b7ea66d9df615e8e818abdb63541719803",
+    "HealthMonitor.swift": "054304d92aff8bdc1d6bef1ac43911dff68daa23b020339f2c9a81a5b8c85192",
+    "Respiration.swift": "b85af01872cad5daf29d1bdb29523b8a8201c772d8742d0f51fdd4d4fe1d90ca",
+    "BandChecksums.swift": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+    "Gen5Frame.swift": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+    "V18Record.swift": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad"
+  },
+  "scope": "Unchanged Swift functions; explicit input-only adapters. No BLE, UI rendering, disk persistence or real health data.",
+  "test_sha256": {
+    "/workspace/scratch/cbff655a086e/strap-reliability/ios/StrapTests/HealthMonitorNightBindingRegressionTests.swift": "3235ae14b718c33c19dc39e68b41cc9b5dd145196634b5db395674028b9c267f",
+    "/workspace/scratch/cbff655a086e/strap-reliability/ios/StrapTests/RespirationAvailabilityRegressionTests.swift": "3de83970d89837cec9134bd8eeac7a83255951ce1034d8aad4d2623dd7910cb7"
+  }
+}

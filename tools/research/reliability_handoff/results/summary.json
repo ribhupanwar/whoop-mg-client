@@ -1,0 +1,91 @@
+{
+  "scope": "Isolated four-file research candidate; no current-checkout changes",
+  "baseline_commit": "87dae547c78f28668c7702e56892540724a6d6bd",
+  "driver_checkout_commit": "87dae547c78f28668c7702e56892540724a6d6bd",
+  "patch_sha256": "dbe4383676231abf90442da9ce4e2bec577358d709dac74f3832f2f05274d665",
+  "candidate_source_sha256": {
+    "ios/Strap/Analysis/SleepDetect.swift": "f29f53e16c74684c33e2ba6111cec7cc1734095ddf60ec06fcfee4794b44398b",
+    "ios/Strap/Analysis/Respiration.swift": "98488b3ac241bb22b939268064e3a3ca7f7dd6268c98ca5b847e0f27bcdd2bc7",
+    "ios/Strap/Analysis/CaptureAnalysis.swift": "f5949ee34f973a0aad7f21f391ded18d2fed67e806d64ec3e320d52a331738d3",
+    "ios/Strap/Analysis/HealthMonitor.swift": "41953871dbe45c3eca7b22dd30b8ef77d475b6f2c587f40a90da8bd9a7e59e80"
+  },
+  "bundled_test_sha256": {
+    "SleepNocturnalFragmentAdmissionTests.swift": "c38855b8cb433f39291377e7795656b11e519124408663c33cd92c80f9f3f323",
+    "RespirationUnavailableReasonTests.swift": "83600fccbe66f209cf5693bc92cae18c83d5983f1e2e4215461fea70fa8e5c43",
+    "HealthMonitorSessionTimezoneTests.swift": "dfe9e51890fd2d1e08f60e0359dba5ab6da1f719374a583270348e0566c0fca2"
+  },
+  "timezone_env": "UTC",
+  "commands": [
+    {
+      "name": "native_regressions",
+      "argv": [
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python",
+        "/workspace/scratch/cbff655a086e/strap/tools/research/sleep_reliability_probe.py",
+        "--source-dir",
+        "/tmp/strap-reliability-candidate-61jwa440",
+        "--test-file",
+        "/tmp/strap-reliability-candidate-61jwa440/ReliabilityCandidateRegressionTests.swift",
+        "--output",
+        "/workspace/scratch/cbff655a086e/strap/tools/research/reliability_handoff/results/native_regression_manifest.json"
+      ],
+      "exit_code": 0,
+      "log": "native_regressions.log"
+    },
+    {
+      "name": "native_probe",
+      "argv": [
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python",
+        "/workspace/scratch/cbff655a086e/strap/tools/research/sleep_reliability_probe.py",
+        "--source-dir",
+        "/tmp/strap-reliability-candidate-61jwa440",
+        "--output",
+        "/workspace/scratch/cbff655a086e/strap/tools/research/reliability_handoff/results/native_probe.json"
+      ],
+      "exit_code": 0,
+      "log": "native_probe.log"
+    },
+    {
+      "name": "timezone_subset",
+      "argv": [
+        "/opt/codex/runtimes/codex-primary-runtime/dependencies/python/bin/python",
+        "/workspace/scratch/cbff655a086e/strap/tools/research/signal_availability/native_timezone_repro.py",
+        "--source-dir",
+        "/tmp/strap-reliability-candidate-61jwa440",
+        "--swiftc",
+        "/workspace/scratch/cbff655a086e/swift-6.2.1-RELEASE-ubuntu24.04/usr/bin/swiftc",
+        "--output",
+        "/workspace/scratch/cbff655a086e/strap/tools/research/reliability_handoff/results/timezone_subset.json"
+      ],
+      "exit_code": 0,
+      "log": "timezone_subset.log"
+    }
+  ],
+  "limitations": [
+    "Synthetic software evidence, not hardware, retained-capture or PSG validation.",
+    "33 native XCTest cases use exact Foundation-compatible source/dependency slices, not an iOS app build.",
+    "13 timezone checks execute exact named source methods with explicit fixture-only dependency types.",
+    "The six bundled HealthMonitorSessionTimezoneTests XCTest cases require independent iOS CI; this runner does not execute them.",
+    "No session/cache version or migration change is included; integration must review invalidation and historical replay."
+  ],
+  "executed_xctest_files_sha256": {
+    "SleepNocturnalFragmentAdmissionTests.swift": "c38855b8cb433f39291377e7795656b11e519124408663c33cd92c80f9f3f323",
+    "RespirationUnavailableReasonTests.swift": "83600fccbe66f209cf5693bc92cae18c83d5983f1e2e4215461fea70fa8e5c43",
+    "SleepBathroomBreakMergingTests.swift": "48ac13c9f408f80c9c6763a52cf39ae877340525f6898dc99a9bca16661b82d4",
+    "SleepDetectInvalidMotionTests.swift": "ead91714f840911fc609a4178d2ae2af747e30c73a3848f95cbd0f6e43862b23"
+  },
+  "combined_test_sha256": "39643646286e4182e902b302240f63252640728d05040a9bb8e867e5f1cc0ac6",
+  "driver_sha256": {
+    "tools/research/sleep_reliability_probe.py": "8304abed2a52abe38d288414fb8f2b258b99aac5fd1a6e4843094c7dfaa5147f",
+    "tools/research/signal_availability/native_timezone_repro.py": "e9496e5a85a877c8e7e82a542b62f70a986e32b8f8b977735bd8559c9e6daf36"
+  },
+  "native_xctest_passed": 33,
+  "native_probe_detector": [
+    {
+      "duration_seconds": 18000,
+      "end_exclusive_unix": 1796509800,
+      "start_unix": 1796491800
+    }
+  ],
+  "timezone_subset_checks_passed": 13,
+  "completed": true
+}

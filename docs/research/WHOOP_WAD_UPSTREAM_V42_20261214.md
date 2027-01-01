@@ -1,0 +1,20 @@
+# V42 — request-side value provenance and verified workout codecs
+
+Both owner-run V41 reports read completely: wad-ipa-request-witness-v41.log (109257 bytes, seven bounded windows) and wad-ipa-witness-v41.log (149884 bytes, ten bounded windows). Both identify the pinned executable SHA256 c2c49c27a2cf53bebeeed9a19b18ef87f7ed5e48500f1c8adf6672bcc691d31e. Five conformance table headers validated, two request patterns stop before any exact adjacent code-start candidates, three sync patterns have bounded prefixes of code-pointer candidates. Table extent not established. Second report identifies 9737 chained imports and both request conformances resolving to shared local protocol descriptor 0x10a96f2e4. Named Swift Codable protocol and requirement imports qualify NewCycleRecordDTO, NewWorkoutDTO, ActivityDetectedModel and PostActivityData encoder/decoder witnesses; no inference producer claim. Branch veneer trace resolves 19 imports, including keyed encoding/decoding and memcpy; NewWorkoutDTO body 0x10038b07c is decoding, 0x10038acfc encoding. Their import identities establish codec roles, not exact key-to-storage offset mapping.
+
+## Fresh direct instruction evidence
+Complete private ARM64 windows independently disassembled using bridge Capstone:
+- 0x107ee9a70 (28 bytes): stores caller x1/x2 at async context x22+0x118/0x120 and x0 at +0x110; materializes continuation 0x107ee9a8c, zeroes x1/x2, tails to resolved swift_task_switch stub.
+- 0x107ee9a8c (192 bytes): loads saved input pointer x22+0x110, copies 80 bytes into async context and duplicates that data within context, calls helper 0x107ee9e1c, loads a relative indirect branch target through x22+0x120's referenced structure, allocates task, materializes continuation 0x107ee9b4c and validated request witness table 0x10bfc4820, passes request data pointer, tails BR x5. Thus preexisting caller-supplied structure is used in request async dispatch. Exact field offsets, ultimate protocol implementation and original sport-ID assignment are not established.
+- 0x106487278 (112 bytes): stores arguments in task context, gets TimeZone metadata, allocates task and switches to 0x1064872e8.
+- 0x1064872e8 (364 bytes): obtains current timezone, prepares/copies existing input values, materializes PostActivityWithIdRequest witness table 0x10bf28c60 and continuation 0x106487454, allocates task and tails BR x7. Request preparation/dispatch, not sensor inference.
+- 0x101c6c158 (312 bytes): publisher erasure and context/reference setup, no classified sensor output demonstrated.
+
+No evidence that these dispatch functions calculate a sport ID from physiological signals. Original multi-sport inference location and precise start/end remain unverified.
+
+## Focused next gate
+tools/research/wad_ipa_upstream_v42.cjs (1f0684adc8b11b4454305b8b8bc0a865b0a66343) follows five exact wrappers/continuations/helpers in at most three predecessor rounds, up to twelve candidate parents each. Uses validated chained local slots and direct ARM64 reference candidates, named import/branch-veneer resolution, and separately records unqualified relative-32 constants in mapped __const sections for possible async-descriptor leads. Relative matches are not call edges; address materializations do not prove dynamic dispatch or dataflow. Reports candidate counts, caps and private bounded instruction windows. Five synthetic fixture groups executed against new function definitions in JavaScript; integrated Node CLI and pinned image run pending. No production code, firmware, BLE or physiological change. Keep private executable windows out of repository. Stop expanding generic request/sync metadata if these focused callers cannot establish upstream value flow; use independent labelled physical session evidence for STRAP instead of asserting manufacturer classifier parity.
+
+Run:
+    node tools/research/wad_ipa_upstream_v42.cjs --self-test
+    node tools/research/wad_ipa_upstream_v42.cjs EXTRACTED_EXECUTABLE > PRIVATE_DIAGNOSTICS/wad-ipa-upstream-v42.log

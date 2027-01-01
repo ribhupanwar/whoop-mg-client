@@ -17,7 +17,14 @@ struct SleepSession: Codable, Equatable {
     // v10: distinguish missing motion from observed stillness during staging.
     // v11: include observed short nocturnal resumptions.
     // v13: corroborate low-motion overnight interruption with consecutive band-sleep evidence.
-    static let algorithmVersion = 14
+    // v15: let eligible short nocturnal fragments reach the existing merge
+    // rules before applying the final minimum sleep duration.
+    // v16: reject wake-dominated earlier fragments and protect corroborated onset on replay.
+    // v17: onset protection is independent of modest wake contractions.
+    // v18: repair unsplit wake-heavy preludes independently of the saved sleep cache.
+    // V4 remains a native-replay candidate until independently qualified.
+    // Do not invalidate a confirmed night for an unqualified staging change.
+    static let algorithmVersion = 18
     let version: Int
     let sourceStartUnix: Int
     let startUnix: Int
@@ -34,8 +41,12 @@ struct SleepSession: Codable, Equatable {
     var resumptionWakeUnix: Int? = nil
 
     enum Classification { case overnight, nap, pendingCandidate }
-    var classification: Classification {
-        var calendar = Calendar.current
+    var classification: Classification { classification(in: .current) }
+
+    /// Classification uses the recorded zone first, with the caller's
+    /// captured calendar as its exact fallback for legacy sessions.
+    func classification(in fallback: Calendar) -> Classification {
+        var calendar = fallback
         if let timezoneIdentifier, let zone = TimeZone(identifier: timezoneIdentifier) { calendar.timeZone = zone }
         let hour = calendar.component(.hour, from: Date(timeIntervalSince1970: Double(startUnix)))
         guard (8..<18).contains(hour) else { return .overnight }
@@ -53,7 +64,8 @@ struct SleepSession: Codable, Equatable {
     var classifiedAsleepHours: Double { staging.asleepMinutes / 60 }
     var classifiedAwakeHours: Double { staging.wakeMinutes / 60 }
     var unclassifiedHours: Double {
-        max(0, timeInBedHours - classifiedAsleepHours - classifiedAwakeHours)
+        guard !isComplete else { return 0 }
+        return max(0, timeInBedHours - classifiedAsleepHours - classifiedAwakeHours)
     }
     var isComplete: Bool {
         guard staging.stageable, timeInBedHours > 0 else { return false }
@@ -85,8 +97,13 @@ struct SleepSession: Codable, Equatable {
         let unknown = total - asleep - awake
         guard staging.stageable, staging.hrCoverage >= 0.95,
               total.isFinite, total > 0, asleep.isFinite, asleep > 0,
-              awake.isFinite, awake >= 0, unknown > 0,
-              unknown <= 120.0 / 3600, unknown / total <= 0.01 else { return nil }
+              awake.isFinite, awake >= 0, unknown > 0 else { return nil }
+        let limit = min(120.0 / 3600, total * 0.01)
+        // Converting classified minutes to hours and subtracting can put an
+        // exact boundary a few ulps above its limit. Allow only arithmetic
+        // roundoff; neither the 120-second nor the 1% policy is relaxed.
+        let roundoff = 4 * (total.ulp + asleep.ulp + awake.ulp + limit.ulp)
+        guard roundoff < 1.0 / 3600, unknown <= limit + roundoff else { return nil }
         return asleep
     }
     var efficiencyPct: Double? {
@@ -113,12 +130,30 @@ struct SleepSession: Codable, Equatable {
     /// A user wake acknowledgement survives refinements, but does not
     /// authorize a later night or physiological sleep beyond the user's tap.
     func matchesManualWake(sessionID: String?, confirmedAtUnix: Int?) -> Bool {
-        guard !isEdited, let sessionID, matchesSameLogicalNight(expectedSessionID: sessionID) else { return false }
+        guard !isEdited, let sessionID, endUnix > startUnix else { return false }
         if lifecycleID == sessionID { return true }
         let parts = sessionID.split(separator: "-")
-        guard parts.count == 2, let previousEnd = Int(parts[1]) else { return false }
+        guard parts.count == 2, let previousStart = Int(parts[0]), let previousEnd = Int(parts[1]),
+              previousStart > 0, previousEnd > previousStart else { return false }
+        // Acknowledging a wake never confirms new sleep after the actual tap.
         // Legacy records without a tap timestamp may contract, never extend.
-        return endUnix <= (confirmedAtUnix ?? previousEnd)
+        guard endUnix <= (confirmedAtUnix ?? previousEnd) else { return false }
+        if matchesSameLogicalNight(expectedSessionID: sessionID) { return true }
+
+        // An explicit wake can be acknowledged against a partial archive.
+        // Late backfill may add an earlier onset by more than the ordinary
+        // 2-hour identity tolerance while retaining the entire exact period
+        // the user saw. This is a stronger, *containment-only* identity
+        // witness, not a same-day/overlap heuristic or an onset correction.
+        // Keep both original receipt and tap bound; do not chain receipts or
+        // authorize later sleep, ambiguous fragments, or a missing tap.
+        guard let confirmedAtUnix, previousEnd <= confirmedAtUnix,
+              startUnix > 0, sourceStartUnix > 0,
+              previousStart >= startUnix, previousStart >= sourceStartUnix,
+              previousEnd <= endUnix,
+              previousEnd - previousStart >= SleepDetect.minSleepS,
+              endUnix - startUnix <= 24 * 3600 else { return false }
+        return true
     }
 
     /// End-only refinements must not invalidate an already observed onset.
@@ -175,11 +210,97 @@ struct SleepSession: Codable, Equatable {
             bandSleepConfirmed: bandSleepConfirmed, timezoneIdentifier: timezoneIdentifier)
     }
 
+    /// Preserve known provenance only for an unambiguous source-window match.
+    static func recordedTimezone(for period: SleepPeriod, previous: [SleepSession],
+                                 fallback: String?) -> String? {
+        let exact = previous.filter { $0.sourceStartUnix == period.startUnix }
+        if exact.count == 1 { return exact[0].timezoneIdentifier }
+        if !exact.isEmpty { return nil }
+        let overlapping = previous.filter { old in
+            let source = old.sourcePeriod
+            let overlap = min(source.endUnix, period.endUnix) - max(source.startUnix, period.startUnix) + 1
+            return SleepCorrectionStore.sourceDistance(source.startUnix, period.startUnix, toleranceS: 2 * 3600) != nil
+                && overlap > 0 && overlap >= min(30 * 60, min(source.durationS, period.durationS) / 2)
+        }
+        if overlapping.count == 1 { return overlapping[0].timezoneIdentifier }
+        return overlapping.isEmpty ? fallback : nil
+    }
+
+    /// Protect a previously complete, independently band-corroborated night
+    /// from a new earlier onset that is contradicted by dense wake telemetry,
+    /// or from sub-3-minute settling-grid jitter across bounded vs multi-day windows.
+    /// Do not freeze automatic boundaries: a genuinely corroborated earlier
+    /// sleep period, missing/unknown telemetry, and explicit edits retain
+    /// the existing behavior. This is shared by full and morning analysis.
+    static func protectingObservedOnset(_ period: SleepPeriod,
+                                       previous: [SleepSession],
+                                       samples: [V18Sample], classificationCalendar: Calendar = .current) -> SleepPeriod {
+        let candidates = previous.filter { old in
+            guard !old.isEdited && old.isComplete && old.bandSleepConfirmed == true
+                    && old.classification(in: classificationCalendar) == .overnight
+                    && period.startUnix != old.startUnix
+                    && period.endUnix >= old.startUnix else {
+                return false
+            }
+            // Detector periods are inclusive; saved sessions are exclusive.
+            // A slightly earlier observed wake must not remove independent
+            // onset evidence. Require substantial retained sleep overlap
+            // (at least half the old window and the normal minimum night).
+            let overlap = min(period.endUnix + 1, old.endUnix) - max(period.startUnix, old.startUnix)
+            guard overlap >= max(SleepDetect.minSleepS, (old.endUnix - old.startUnix) / 2) else {
+                return false
+            }
+            if period.startUnix < old.startUnix,
+               SleepDetect.hasWakeDominatedPrefix(from: period.startUnix,
+                                                  to: old.startUnix, samples: samples) {
+                return true
+            }
+            // Preserve exact confirmed onset across <= 180s settling-stride jitter.
+            // An earlier proposal is rejected by independent firmware sleep (2) or
+            // upright activity (3) before the saved onset; a later proposal only by
+            // upright activity (3), since sleep after the saved onset confirms it.
+            if abs(period.startUnix - old.startUnix) <= 180 {
+                let lo = min(period.startUnix, old.startUnix)
+                let hi = max(period.startUnix, old.startUnix)
+                let earlier = period.startUnix < old.startUnix
+                let hasConflictingState = samples.contains { row in
+                    lo <= row.unix && row.unix < hi
+                        && (row.sleepState == 3 || (earlier && row.sleepState == 2))
+                }
+                let hasQuietSettledAnchor = samples.contains { row in
+                    row.unix == old.startUnix
+                        && row.wearing
+                        && (35...220).contains(row.heartRate)
+                        && row.dynamicAccelG.map { $0.isFinite && (0...0.02).contains($0) } == true
+                }
+                if !hasConflictingState && hasQuietSettledAnchor {
+                    return true
+                }
+            }
+            return false
+        }
+        guard let old = candidates.max(by: { $0.timeInBedHours < $1.timeInBedHours }) else {
+            return period
+        }
+        guard period.endUnix - old.startUnix + 1 >= SleepDetect.minSleepS else {
+            return period
+        }
+        // Rebuild from sensor samples over the corrected automatic window.
+        // Do not carry stages or a fabricated manual correction forward.
+        return SleepPeriod(startUnix: old.startUnix, endUnix: period.endUnix,
+                           quietFraction: 0, meanHR: 0, wakeEvents: 0,
+                           resumptionWakeUnix: period.resumptionWakeUnix.flatMap {
+                               $0 >= old.startUnix ? $0 : nil
+                           })
+    }
+
     /// Resolve each edit once, replacing overlapping detector fragments rather
     /// than summing the same corrected night twice.
     static func makeAll(
         samples: [V18Sample], periods: [SleepPeriod], overrides: [String: [Int]],
-        cache: HistoryAnalysisCache? = nil, progress: ((Int, Int, Bool) -> Void)? = nil
+        cache: HistoryAnalysisCache? = nil, progress: ((Int, Int, Bool) -> Void)? = nil,
+        previous: [SleepSession] = [], calendar: Calendar = .current,
+        classificationCalendar: Calendar = .current
     ) -> [SleepSession] {
         let ordered = periods.sorted { $0.endUnix < $1.endUnix }
         var assigned: [Int: (distance: Int, times: [Int])] = [:]
@@ -215,19 +336,151 @@ struct SleepSession: Codable, Equatable {
         let windows = assigned.values.map(\.times)
         var seen = Set<String>()
         var results: [SleepSession] = []
-        for (index, period) in ordered.enumerated() {
+        for (index, proposedPeriod) in ordered.enumerated() {
             let edit = assigned[index]?.times
             if edit == nil && windows.contains(where: {
-                max(period.startUnix, $0[0]) < min(period.endUnix + 1, $0[1])
+                max(proposedPeriod.startUnix, $0[0]) < min(proposedPeriod.endUnix + 1, $0[1])
             }) { continue }
+            let period = edit == nil
+                ? protectingObservedOnset(proposedPeriod, previous: previous, samples: samples,
+                    classificationCalendar: classificationCalendar)
+                : proposedPeriod
             let start = edit?.first ?? period.startUnix
             let end = edit?.last ?? (period.endUnix + 1)
             guard seen.insert("\(start):\(end)").inserted else { continue }
-            let resolved = cache?.night(samples: samples, period: period, correctedTimes: edit)
-            results.append(resolved?.0 ?? make(samples: samples, period: period, correctedTimes: edit))
+            let zone = recordedTimezone(for: period, previous: previous, fallback: calendar.timeZone.identifier)
+            let resolved = cache?.night(samples: samples, period: period, correctedTimes: edit, timezoneIdentifier: zone)
+            results.append(resolved?.0 ?? make(samples: samples, period: period, correctedTimes: edit, timezoneIdentifier: zone))
             progress?(results.count, ordered.count, resolved?.1 ?? false)
         }
         return results.sorted { $0.endUnix < $1.endUnix }
+    }
+
+    /// Source authority is admitted by BandLink, not inferred from a cached
+    /// confirmed ID. This helper only changes an exact, completely restageable
+    /// same-onset window. No detector threshold, stage recipe or edit is changed.
+    enum ConfirmedWakeRestage {
+        case unchanged
+        case restaged(SleepSession)
+        case provisional(SleepSession)
+        case insufficientCurrentEvidence
+    }
+
+    static func validConfirmedWakeBounds(_ session: SleepSession) -> Bool {
+        guard session.version == algorithmVersion, !session.isEdited,
+              session.sourceStartUnix == session.startUnix,
+              session.sourceEndUnix == session.endUnix,
+              session.startUnix > 0, session.endUnix > session.startUnix,
+              session.endUnix <= Int(UInt32.max) + 1,
+              session.endUnix - session.startUnix <= 24 * 3600,
+              let zone = session.timezoneIdentifier, TimeZone(identifier: zone) != nil else {
+            return false
+        }
+        if let wake = session.resumptionWakeUnix {
+            return session.startUnix < wake && wake < session.endUnix
+        }
+        return true
+    }
+
+    static func sameConfirmedWakeBounds(_ a: SleepSession, _ b: SleepSession) -> Bool {
+        validConfirmedWakeBounds(a) && validConfirmedWakeBounds(b)
+            && a.startUnix == b.startUnix && a.endUnix == b.endUnix
+            && a.sourceStartUnix == b.sourceStartUnix && a.sourceEndUnix == b.sourceEndUnix
+            && a.timezoneIdentifier == b.timezoneIdentifier && a.resumptionWakeUnix == b.resumptionWakeUnix
+    }
+
+    static func restagingConfirmedWake(
+        authority old: SleepSession?, previous: [SleepSession], fresh: [SleepSession],
+        samples: [V18Sample], overrides: [String: [Int]],
+        classificationCalendar: Calendar = .current
+    ) -> ConfirmedWakeRestage {
+        guard let old, validConfirmedWakeBounds(old), old.isComplete,
+              old.classification(in: classificationCalendar) == .overnight,
+              SleepCorrectionStore.times(for: old.sourcePeriod, overrides: overrides) == nil else {
+            return .unchanged
+        }
+        let overlapping = fresh.filter {
+            max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
+        }
+        guard overlapping.count == 1, let proposed = overlapping.first,
+              !proposed.isEdited, proposed.endUnix >= old.endUnix else { return .unchanged }
+        guard validConfirmedWakeBounds(proposed),
+              SleepCorrectionStore.times(for: proposed.sourcePeriod, overrides: overrides) == nil,
+              proposed.startUnix == old.startUnix, proposed.sourceStartUnix == old.sourceStartUnix,
+              proposed.timezoneIdentifier == old.timezoneIdentifier,
+              let first = samples.first?.unix, let last = samples.last?.unix,
+              zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix })
+        else { return .insufficientCurrentEvidence }
+        let cal = SleepReliabilityV5.wakeDayCalendar(for: old, fallback: classificationCalendar)
+        guard cal.isDate(Date(timeIntervalSince1970: Double(old.endUnix - 1)),
+                         inSameDayAs: Date(timeIntervalSince1970: Double(proposed.endUnix - 1))) else {
+            return .insufficientCurrentEvidence
+        }
+        // Exactly the existing canonical positive tail evidence. A new
+        // corroborated resumption near the old wake is not a rejected tail.
+        let tail = samples.filter {
+            $0.unix >= old.endUnix && $0.unix < proposed.endUnix
+                && $0.wearing && $0.sleepState == 2
+                && (35...220).contains($0.heartRate)
+                && ($0.dynamicAccelG.map { $0.isFinite && $0 >= 0 && $0 <= 0.015 } ?? false)
+        }
+        if Hrv.contiguousRuns(tail).contains(where: { $0.count >= 300 }) {
+            return .unchanged
+        }
+        if proposed.startUnix <= old.endUnix - 20 * 60,
+           let wake = proposed.resumptionWakeUnix,
+           SleepCorrectionStore.sourceDistance(wake, old.endUnix, toleranceS: 3 * 60) != nil {
+            return .unchanged
+        }
+        // Do not choose between competing prior nights, source windows or an
+        // unrelated resumption. The legacy lane remains independently gated.
+        let overlappingPrior = previous.filter {
+            max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
+            || max($0.sourceStartUnix, old.startUnix) < min($0.sourceEndUnix ?? $0.endUnix, old.endUnix)
+        }
+        guard proposed.resumptionWakeUnix == old.resumptionWakeUnix,
+              overlappingPrior.count == 1, let prior = overlappingPrior.first,
+              sameConfirmedWakeBounds(prior, old) else {
+            return .insufficientCurrentEvidence
+        }
+        // A genuinely fresh same-bound complete evaluation already took the
+        // ordinary lane; no new hold is needed. Incomplete same-bound inputs
+        // must not masquerade as previously validated stages via retention.
+        if proposed.endUnix == old.endUnix, proposed.isComplete,
+           first <= old.startUnix, last >= old.endUnix - 1 { return .unchanged }
+        var period = old.sourcePeriod
+        period.resumptionWakeUnix = old.resumptionWakeUnix
+        let refreshed = make(samples: samples, period: period, timezoneIdentifier: old.timezoneIdentifier)
+        guard validConfirmedWakeBounds(refreshed),
+              refreshed.lifecycleID == old.lifecycleID,
+              refreshed.startUnix == old.startUnix, refreshed.endUnix == old.endUnix,
+              refreshed.resumptionWakeUnix == old.resumptionWakeUnix else {
+            return .insufficientCurrentEvidence
+        }
+        // Missing current coverage or an unstageable evaluation never returns
+        // stale stages or lets the confirmed wake expand just because its tail
+        // is quiet. Keep the actual fresh value separate and explicitly pending.
+        guard proposed.isComplete, first <= old.startUnix, last >= proposed.endUnix - 1,
+              refreshed.isComplete else { return .provisional(refreshed) }
+        return .restaged(refreshed)
+    }
+
+    /// The accepted worker's current evaluation may be incomplete. Generic
+    /// retention can preserve an old complete result, but the held evaluation
+    /// lane must publish the freshly evaluated value and keep the validated
+    /// stages separately. Ambiguous overlapping sessions remain a rejection.
+    static func retainingHeldEvaluation(_ retained: [SleepSession], held: SleepSession,
+                                        requiresPending: Bool) -> [SleepSession]? {
+        guard validConfirmedWakeBounds(held) else { return nil }
+        let overlaps = retained.indices.filter {
+            max(retained[$0].startUnix, held.startUnix) < min(retained[$0].endUnix, held.endUnix)
+        }
+        guard overlaps.count == 1, let index = overlaps.first else { return nil }
+        if retained[index] == held { return retained }
+        guard requiresPending, sameConfirmedWakeBounds(retained[index], held) else { return nil }
+        var corrected = retained
+        corrected[index] = held
+        return corrected
     }
 
     /// A complete-looking retained tail is not a newly measured full night.
@@ -236,7 +489,9 @@ struct SleepSession: Codable, Equatable {
     static func retainingUncovered(
         previous: [SleepSession], fresh: [SleepSession], coverageStart: Int?, coverageEnd: Int?,
         samples: [V18Sample] = [], overrides: [String: [Int]] = [:],
-        cache: HistoryAnalysisCache? = nil
+        cache: HistoryAnalysisCache? = nil,
+        upgradeReconcile: Bool = false,
+        classificationCalendar: Calendar = .current
     ) -> [SleepSession] {
         // No archive coverage must not erase a previously saved canonical night.
         guard let first = coverageStart, let last = coverageEnd else {
@@ -248,7 +503,7 @@ struct SleepSession: Codable, Equatable {
                       corrected[0] != old.startUnix || corrected[1] != old.endUnix else { return old }
                 // A new manual correction must take effect even if the archive
                 // has no samples. The resulting stages remain explicitly unknown.
-                return make(samples: samples, period: old.sourcePeriod, correctedTimes: corrected)
+                return make(samples: samples, period: old.sourcePeriod, correctedTimes: corrected, timezoneIdentifier: old.timezoneIdentifier)
             }
             for candidate in fresh where !retained.contains(where: {
                 max($0.startUnix, candidate.startUnix) < min($0.endUnix, candidate.endUnix)
@@ -266,6 +521,19 @@ struct SleepSession: Codable, Equatable {
             let sourceEnd = source.endUnix + 1
             let savedEdit = SleepCorrectionStore.times(for: source, overrides: overrides)
             let editedBoundsChanged = savedEdit.map { $0[0] != old.startUnix || $0[1] != old.endUnix } ?? false
+            if upgradeReconcile {
+                if SleepUpgradeReconciliation.shouldReplaceCachedSessionDuringUpgrade(
+                    old: old, savedEdit: savedEdit, fresh: fresh,
+                    coverageStart: first, coverageEnd: last, classificationCalendar: classificationCalendar
+                ) {
+                    continue
+                }
+                if SleepUpgradeReconciliation.shouldDemoteStaleIncompleteSession(
+                    old: old, savedEdit: savedEdit, fresh: fresh, samples: samples
+                ) != nil {
+                    continue
+                }
+            }
             // A manually edited canonical night is authoritative even when
             // a later BLE replay covers the entire old interval. Only an
             // explicit newly saved correction may change its bounds.
@@ -304,8 +572,8 @@ struct SleepSession: Codable, Equatable {
                }) {
                 let window = SleepPeriod(startUnix: candidate.startUnix, endUnix: old.endUnix - 1,
                                          quietFraction: 0, meanHR: 0, wakeEvents: 0)
-                let rebuilt = cache?.night(samples: samples, period: window, correctedTimes: nil).0
-                    ?? make(samples: samples, period: window)
+                let rebuilt = cache?.night(samples: samples, period: window, correctedTimes: nil, timezoneIdentifier: old.timezoneIdentifier).0
+                    ?? make(samples: samples, period: window, timezoneIdentifier: old.timezoneIdentifier)
                 if rebuilt.isComplete {
                     result.removeAll {
                         max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
@@ -317,6 +585,12 @@ struct SleepSession: Codable, Equatable {
             // Archive endpoints do not prove usable data throughout a night.
             // An empty/partial detector result is not evidence that a previously
             // complete recorded session vanished after a recipe upgrade.
+            // Any overlapping, completely staged fresh session is a reliable
+            // replacement, whatever its duration: a correctly recalculated
+            // shorter night (full HR coverage, every epoch classified) must be
+            // able to replace an incorrect longer cached one. Manual
+            // corrections are protected separately below via isEdited and
+            // the saved-correction lookup, never by a duration ratio.
             let missingReliableReplacement = old.isComplete && !fresh.contains {
                 $0.isComplete && max($0.startUnix, old.startUnix) < min($0.endUnix, old.endUnix)
             }
@@ -344,7 +618,7 @@ struct SleepSession: Codable, Equatable {
                     || old == latestPrevious else { continue }
             // A changed edit remains applicable even if its selected window no longer overlaps raw data.
             if editedBoundsChanged, let savedEdit {
-                let updated = make(samples: samples, period: source, correctedTimes: savedEdit)
+                let updated = make(samples: samples, period: source, correctedTimes: savedEdit, timezoneIdentifier: old.timezoneIdentifier)
                 result.removeAll {
                     max($0.startUnix, source.startUnix) < min($0.endUnix, sourceEnd)
                         || max($0.startUnix, updated.startUnix) < min($0.endUnix, updated.endUnix)
@@ -365,8 +639,8 @@ struct SleepSession: Codable, Equatable {
             var retained = old
             if old.isEdited, first <= old.startUnix, last >= old.endUnix - 1 {
                 let times = [old.startUnix, old.endUnix]
-                let refreshed = cache?.night(samples: samples, period: source, correctedTimes: times).0
-                    ?? make(samples: samples, period: source, correctedTimes: times)
+                let refreshed = cache?.night(samples: samples, period: source, correctedTimes: times, timezoneIdentifier: old.timezoneIdentifier).0
+                    ?? make(samples: samples, period: source, correctedTimes: times, timezoneIdentifier: old.timezoneIdentifier)
                 // A partial replay must never erase a previously measured night.
                 if refreshed.isComplete { retained = refreshed }
             }
@@ -380,7 +654,8 @@ struct SleepSession: Codable, Equatable {
     }
 
     static func make(
-        samples: [V18Sample], period: SleepPeriod, correctedTimes: [Int]? = nil
+        samples: [V18Sample], period: SleepPeriod, correctedTimes: [Int]? = nil,
+        timezoneIdentifier: String? = TimeZone.current.identifier
     ) -> SleepSession {
         let times = SleepCorrectionStore.validated(correctedTimes)
         let start = times?.first ?? period.startUnix
@@ -429,7 +704,7 @@ struct SleepSession: Codable, Equatable {
             sourceEndUnix: period.endUnix + 1,
             bandSleepConfirmed: Hrv.contiguousRuns(night.filter {
                 $0.wearing && (35...220).contains($0.heartRate) && $0.sleepState == 2
-            }).contains { $0.count >= 300 }, timezoneIdentifier: TimeZone.current.identifier,
+            }).contains { $0.count >= 300 }, timezoneIdentifier: timezoneIdentifier,
             resumptionWakeUnix: times == nil ? period.resumptionWakeUnix : nil
         )
     }

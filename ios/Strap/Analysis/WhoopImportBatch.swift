@@ -145,7 +145,7 @@ enum StrapFourCSVExport {
              number(day.hrvWindowSeconds > 0 ? day.lnRMSSD.map { exp($0) } : nil),
              number(day.strain), time(day.sleepStartUnix), time(day.sleepEndUnix.map { $0 + 1 }),
              number(day.reliableSleepHours.map { $0 * 60 }), number(day.sleepPerformancePct),
-             number((day.respiratoryWindows ?? 0) > 0 ? day.respiratoryRate : nil), "STRAP"]
+             number(day.qualifiedRespiratoryRate), "STRAP"]
         }
         let sleepHeader = ["Cycle start time", "Cycle timezone", "Sleep onset", "Wake onset",
                            "Asleep duration (min)", "Sleep performance %", "Source"]

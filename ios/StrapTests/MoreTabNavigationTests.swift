@@ -93,9 +93,11 @@ final class MoreTabNavigationTests: XCTestCase {
         let appInfo = AppInfoView()
         XCTAssertNotNil(appInfo)
 
-        // 10. Diagnostics & Support
+        // 10. Diagnostics & Support + Capture Data Quality route
         let diagnostics = DiagnosticsSupportView().environmentObject(store)
         XCTAssertNotNil(diagnostics)
+        let dataQuality = DataQualityView().environmentObject(store)
+        XCTAssertNotNil(dataQuality)
     }
 
     func testMoreTabSectionsAndRowTitlesAreUnique() {
@@ -117,7 +119,8 @@ final class MoreTabNavigationTests: XCTestCase {
             "DATA & INTEGRATIONS": 4,
             "PREFERENCES": 2,
             "WIDGETS & LIVE ACTIVITIES": 1,
-            "ABOUT": 2
+            "ABOUT": 1,
+            "ADVANCED TOOLS": 1
         ])
         XCTAssertEqual(MoreMenuItem.journal.accessibilityID, "more.journal")
         XCTAssertEqual(MoreMenuItem.backupRestore.metadata.section, "DATA & INTEGRATIONS")

@@ -1,0 +1,11 @@
+patching file /tmp/tmp.VsRtsrtoCP/SleepDetect.swift
+Included SleepBathroomBreakMergingTests: 14 unchanged test bodies
+Included SleepDetectInvalidMotionTests: 5 unchanged test bodies
+Included SleepEarlyEveningAndWakeGapRegressionTests: 8 unchanged test bodies
+/tmp/tmp.VsRtsrtoCP/Existing_SleepStagerPersonalizationSource.swift:78:11: error: cannot find type 'SleepStagerReplay' in scope
+76 | }
+77 | 
+78 | extension SleepStagerReplay {
+   |           `- error: cannot find type 'SleepStagerReplay' in scope
+79 |     /// Variants that add a personal baseline to the HR-level term and to the
+80 |     /// combined candidate, for an A/B against the same variants without one.

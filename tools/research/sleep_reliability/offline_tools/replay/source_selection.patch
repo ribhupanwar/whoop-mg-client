@@ -1,0 +1,32 @@
+diff --git a/tools/replay_sleep_export.sh b/tools/replay_sleep_export.sh
+index e8eda020..52dcf823 100755
+--- a/tools/replay_sleep_export.sh
++++ b/tools/replay_sleep_export.sh
+@@ -21,10 +21,25 @@ extract_type() {
+     extract_type 'struct LiveSample: Codable, Equatable, Identifiable' ios/Strap/Band/BandLink.swift
+     extract_type 'enum WristContactState: String, Equatable, Codable, CaseIterable' ios/Strap/Band/BandHardwareEventDecoder.swift
+ } > "$scratch/SupportingTypes.swift"
++# The detector needs the real merged() helper, not archive replay I/O and its
++# app/SQLite dependencies. Preserve this Foundation prefix unchanged and close
++# its enclosing enum, as in the standalone detector regression harness.
++{
++    sed '/^    static func decodeLine/,$d' ios/Strap/Band/HistoricalCaptureRecovery.swift
++    printf '}\n'
++} > "$scratch/HistoricalCaptureRecovery.swift"
++
++# Shadow-capable revisions add these dependencies; main may not contain them.
++staging_sources=(ios/Strap/Analysis/SleepStager.swift)
++for source in ios/Strap/Analysis/SleepStagerPersonalization.swift ios/Strap/Analysis/SleepStagerReplay.swift; do
++    if [[ -f "$source" ]]; then
++        staging_sources+=("$source")
++    fi
++done
+ cp tools/replay_sleep_export.swift "$scratch/main.swift"
+ "${SWIFTC:-swiftc}" -O -module-cache-path "$scratch/modules" \
+     ios/Strap/Protocol/{V18Record,Gen5Frame,BandChecksums}.swift \
+-    ios/Strap/Band/HistoricalCaptureRecovery.swift \
+-    ios/Strap/Analysis/{Hrv,SleepDetect,SleepStager}.swift \
++    ios/Strap/Analysis/{Hrv,SleepDetect}.swift \
++    "${staging_sources[@]}" \
+     "$scratch/"*.swift -o "$scratch/replay"
+ "$scratch/replay" "$capture"

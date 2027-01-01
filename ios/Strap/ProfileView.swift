@@ -24,15 +24,18 @@ struct ProfileAvatarView: View {
     @AppStorage(ProfileAvatar.storageKey) private var avatar: ProfileAvatar = .person
     @AppStorage(ProfileView.nameKey) private var displayName = ""
     let size: CGFloat
+    var avatarOverride: ProfileAvatar? = nil
+    var nameOverride: String? = nil
 
     var body: some View {
-        let initials = displayName.split(whereSeparator: \.isWhitespace).prefix(2)
+        let selectedAvatar = avatarOverride ?? avatar
+        let initials = (nameOverride ?? displayName).split(whereSeparator: \.isWhitespace).prefix(2)
             .compactMap(\.first).map(String.init).joined().uppercased()
         Group {
-            if avatar == .person, !initials.isEmpty {
+            if selectedAvatar == .person, !initials.isEmpty {
                 Text(initials).font(StrapTypography.body(size * 0.40, weight: .bold))
             } else {
-                Image(systemName: avatar.rawValue)
+                Image(systemName: selectedAvatar.rawValue)
                     .font(.system(size: size * 0.45, weight: .semibold))
             }
         }
@@ -65,7 +68,7 @@ private struct ProfileEditor: View {
         Screen {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 12) {
-                    ProfileAvatarView(size: 104)
+                    ProfileAvatarView(size: 104, avatarOverride: draftAvatar, nameOverride: combinedName)
                     Text(combinedName.isEmpty ? "Your profile" : combinedName)
                         .font(StrapTypography.body(27, weight: .bold))
                         .foregroundStyle(Color.appFG)
@@ -76,12 +79,15 @@ private struct ProfileEditor: View {
                             } label: {
                                 Label(option.title, systemImage: option.rawValue)
                             }
+                            .accessibilityIdentifier("profile.avatar.\(option.rawValue)")
                         }
                     } label: {
                         Label("Change avatar", systemImage: "pencil.circle")
                             .font(StrapTypography.body(13, weight: .semibold))
                             .foregroundStyle(Color.appAccent)
                     }
+                    .accessibilityIdentifier("profile.draftAvatar")
+                    .accessibilityValue(draftAvatar.title)
                 }
                 profileField("FIRST NAME", text: $firstName, contentType: .givenName)
                 profileField("LAST NAME", text: $lastName, contentType: .familyName)

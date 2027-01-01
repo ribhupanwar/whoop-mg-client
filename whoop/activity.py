@@ -24,6 +24,7 @@ Provenance:
 import math
 import statistics
 from dataclasses import dataclass
+from itertools import groupby
 
 from .records import V18Sample
 from .steps import MAX_STEPS_PER_SECOND, step_delta, step_rate, step_total
@@ -73,13 +74,52 @@ class ActivityCandidate:
     reason: str
 
 
-def _step_rate(samples: list[V18Sample], i: int) -> float | None:
+def _step_rate(
+    samples: list[V18Sample], i: int, source_start: int | None = None
+) -> float | None:
     """Steps per minute over the trailing minute, via the shared accumulator.
 
     Leaps above the sprint ceiling are dropped rather than smeared across the
     window as a fake minute of walking; see `whoop/steps.py`.
     """
-    return step_rate(samples, i, window_s=STEP_WINDOW_S, continuous_only=True)
+    if not 0 <= i < len(samples):
+        return None
+    source = samples[i].auxiliary_byte(56)
+    # Missing legacy metadata differs from a present unsupported source code.
+    if source is not None and source not in (0, 0x10):
+        return None
+    lower = max(0, i - STEP_WINDOW_S - 1)
+    if source_start is None:
+        source_start = i
+        while source_start > lower and samples[source_start - 1].auxiliary_byte(56) == source:
+            source_start -= 1
+    if source_start <= lower:
+        return step_rate(samples, i, window_s=STEP_WINDOW_S, continuous_only=True)
+    return step_rate(samples[source_start:i + 1], i - source_start,
+                     window_s=STEP_WINDOW_S, continuous_only=True)
+
+
+def _activity_step_total(samples: list[V18Sample]) -> int:
+    """Sum only qualified within-source deltas, never across counter sources."""
+    total = 0
+    for source, group in groupby(samples, key=lambda s: s.auxiliary_byte(56)):
+        if source is not None and source not in (0, 0x10):
+            continue
+        total += step_total(list(group), continuous_only=True) or 0
+    return total
+
+
+def _step_counter_source_starts(samples: list[V18Sample]) -> list[int]:
+    starts = []
+    previous = None
+    start = 0
+    for i, sample in enumerate(samples):
+        source = sample.auxiliary_byte(56)
+        if i and source != previous:
+            start = i
+        previous = source
+        starts.append(start)
+    return starts
 
 
 def _baseline_hrs(samples: list[V18Sample]) -> list[float | None]:
@@ -157,6 +197,9 @@ def detect_activities(
     if minimum_duration_s <= 0:
         return []
 
+    # Materialize once so both filtering and boundary checks see the same
+    # confirmed intervals, even when the caller passes an iterator.
+    sleep_periods = tuple(sleep_periods)
     # Choose one record per timestamp (deduplicate)
     by_second: dict[int, V18Sample] = {}
     for sample in samples:
@@ -184,7 +227,34 @@ def detect_activities(
     if not ordered:
         return []
 
-    rates = [_step_rate(ordered, i) for i in range(len(ordered))]
+    # Confirmed sleep is a hard boundary, not an ordinary workout pause.
+    # Do not share cadence, baseline latching or sustained evidence across it.
+    starts = [0]
+    if sleep_periods:
+        for i in range(1, len(ordered)):
+            previous, current = ordered[i - 1].unix, ordered[i].unix
+            if any(
+                p.start_unix <= p.end_unix
+                and p.start_unix <= current and p.end_unix >= previous
+                for p in sleep_periods
+            ):
+                starts.append(i)
+    if len(starts) == 1:
+        return _detect_awake_segment(ordered, minimum_duration_s)
+    starts.append(len(ordered))
+    sessions = []
+    for start, end in zip(starts, starts[1:]):
+        sessions.extend(_detect_awake_segment(ordered[start:end], minimum_duration_s))
+    return suppress_duplicates(sessions)
+
+
+def _detect_awake_segment(
+    ordered: list[V18Sample], minimum_duration_s: int
+) -> list[ActivitySession]:
+    # Do not compare the selected counter across known source changes or
+    # mixed known/unknown provenance. All-legacy rows retain their behavior.
+    source_starts = _step_counter_source_starts(ordered)
+    rates = [_step_rate(ordered, i, source_starts[i]) for i in range(len(ordered))]
     baselines = _baseline_hrs(ordered)
 
     flags = []
@@ -209,7 +279,8 @@ def detect_activities(
                 delta = step_delta(previous.step_motion_counter, sample.step_motion_counter,
                                    count_after_reset=False)
                 recent_steps = (
-                    0 < elapsed <= 5 and 0 < delta <= MAX_STEPS_PER_SECOND * elapsed
+                    source_starts[i] < i and 0 < elapsed <= 5
+                    and 0 < delta <= MAX_STEPS_PER_SECOND * elapsed
                     and rate >= WALK_SPM
                 )
 
@@ -262,8 +333,11 @@ def detect_activities(
         walk_ticks = sum(1 for s in run if s.activity_class == GAIT_WALK)
         run_ticks = sum(1 for s in run if s.activity_class == GAIT_RUN)
         spm = [r for r in rates[start:motion_end] if r is not None and r > 0]
-        steps = step_total(run, continuous_only=True) or 0
-        has_steps = any(s.step_motion_counter is not None for s in run)
+        steps = _activity_step_total(run)
+        has_steps = any(
+            s.step_motion_counter is not None and s.auxiliary_byte(56) in (None, 0, 0x10)
+            for s in run
+        )
 
         detected_kind = _kind(spm, has_steps)
         baseline = baselines[start]

@@ -1,0 +1,43 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/21] Emitting module Strap
+[5/23] Compiling Strap AnalysisTypes.swift
+[6/23] Compiling Strap BandChecksums.swift
+[7/23] Compiling Strap Gen5Frame.swift
+[8/23] Compiling Strap SupportingTypes.swift
+[9/23] Compiling Strap V18Record.swift
+[10/23] Compiling Strap Hrv.swift
+[11/23] Compiling Strap Respiration.swift
+[12/23] Compiling Strap SleepDetect.swift
+[13/23] Compiling Strap SleepStager.swift
+[14/24] Wrapping AST for Strap for debugging
+[16/26] Emitting module StrapTests
+[17/26] Compiling StrapTests SleepBathroomBreakMergingTests.swift
+[18/27] /tmp/strap-reliability-native-o20qoa8z/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[19/27] Write sources
+[20/27] Wrapping AST for StrapTests for debugging
+[22/30] Compiling StrapReliabilityNativePackageDiscoveredTests all-discovered-tests.swift
+[23/30] Compiling StrapReliabilityNativePackageDiscoveredTests StrapTests.swift
+[24/30] Emitting module StrapReliabilityNativePackageDiscoveredTests
+[25/31] /tmp/strap-reliability-native-o20qoa8z/.build/x86_64-unknown-linux-gnu/debug/StrapReliabilityNativePackageTests.derived/runner.swift
+[26/31] Write sources
+[27/31] Wrapping AST for StrapReliabilityNativePackageDiscoveredTests for debugging
+[29/33] Emitting module StrapReliabilityNativePackageTests
+[30/33] Compiling StrapReliabilityNativePackageTests runner.swift
+[31/34] Wrapping AST for StrapReliabilityNativePackageTests for debugging
+[32/34] Write Objects.LinkFileList
+[33/34] Linking StrapReliabilityNativePackageTests.xctest
+Build complete! (23.93s)
+Test Suite 'Selected tests' started at 2026-12-07 14:34:06.342
+Test Suite 'SleepBathroomBreakMergingTests' started at 2026-12-07 14:34:06.344
+Test Case 'SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min' started at 2026-12-07 14:34:06.344
+Test Case 'SleepBathroomBreakMergingTests.testWasoBackwardMergeUpTo120Min' passed (0.036 seconds)
+Test Suite 'SleepBathroomBreakMergingTests' passed at 2026-12-07 14:34:06.380
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.036 (0.036) seconds
+Test Suite 'Selected tests' passed at 2026-12-07 14:34:06.380
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.036 (0.036) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

@@ -1,0 +1,240 @@
+name: activity-development-replay
+# Research branch only. No production release or final-cohort data access.
+on:
+  push:
+    branches: [fix/activity-confirmed-sleep-boundary-20261214]
+    paths:
+      - '.github/workflows/activity-development-replay.yml'
+      - 'tools/*activity*gym*'
+      - 'tests/*activity*gym*'
+      - 'tools/research_activity_rep_consensus_v240.cjs'
+      - 'tools/research_activity_clock_phase_v241.cjs'
+      - 'tools/research_activity_recofit_joint_v242.cjs'
+      - 'tools/research_activity_orientation_features_v243.cjs'
+      - 'tools/benchmark_activity_geometry_dtw_v158.cjs'
+      - 'tools/research_activity_paired_ablation_v246.cjs'
+      - 'tests/activity_paired_ablation_v246.test.cjs'
+      - 'tools/research_activity_rep_fallback_v252.cjs'
+      - 'tests/activity_rep_fallback_v252.test.cjs'
+      - 'tools/research_activity_variable_cycle_v258.cjs'
+      - 'tests/activity_variable_cycle_v258.test.cjs'
+      - 'tools/research_activity_continuous_v264.cjs'
+      - 'tests/activity_continuous_v264.test.cjs'
+      - 'tools/research_activity_open_set_v270.cjs'
+      - 'tests/activity_open_set_v270.test.cjs'
+      - 'tools/research_activity_events_v276.cjs'
+      - 'tests/activity_events_v276.test.cjs'
+      - 'tools/research_activity_ulift_stream_v276.cjs'
+      - 'tools/research_activity_consolidation_v282.cjs'
+      - 'tools/research_activity_ulift_consolidation_v282.cjs'
+      - 'tests/activity_consolidation_v282.test.cjs'
+      - 'tools/research_activity_joint_continuous_v288.cjs'
+      - 'tests/activity_joint_continuous_v288.test.cjs'
+      - 'tools/research_activity_training_v300.cjs'
+      - 'tests/activity_training_v300.test.cjs'
+      - 'tools/research_activity_native_domain_v300.cjs'
+      - 'tests/activity_native_domain_v300.test.cjs'
+      - 'tests/activity_workout_assembly_v210.test.cjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: activity-development-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  development-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Focused research regressions
+        run: node --test tests/activity_gym_variable_cycle_v37.test.cjs tests/prepare_activity_gym_v40_data.test.cjs tests/audit_activity_gym_v44.test.cjs tests/activity_gym_vector_v48.test.cjs
+      - name: Prepare only pinned development inputs
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/v40-report"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --plan > "$RUNNER_TEMP/v40-report/input-plan.json"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --fetch-raw > "$RUNNER_TEMP/v40-report/input-fetch.json"
+          node tools/prepare_activity_gym_v40_data.cjs "$RUNNER_TEMP/ulift-v40" --verify > "$RUNNER_TEMP/v40-report/input-verification.json"
+      - name: Reproduce V40 development benchmark
+        run: node tools/benchmark_activity_gym_variable_cycle_v40.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v40.json"
+      - name: V41-V44 qualification audit
+        shell: bash
+        run: |
+          status=0
+          node tools/audit_activity_gym_v44.cjs "$RUNNER_TEMP/v40-report/v40.json" "$(git rev-parse HEAD)" > "$RUNNER_TEMP/v40-report/v44.json" || status=$?
+          if [ "$status" -eq 2 ]; then
+            echo "::notice::Research candidate not ready for model-lock review; no promotion."
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          cat "$RUNNER_TEMP/v40-report/v44.json"
+      - name: Compare V48 vector fallback with V31 and V40
+        run: node tools/benchmark_activity_gym_vector_v52.cjs "$RUNNER_TEMP/ulift-v40" --develop > "$RUNNER_TEMP/v40-report/v52.json"
+      - name: Compare frozen and adaptive counters on 15 verified annotated development sets
+        run: node tools/research_activity_rep_consensus_v240.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/rep-consensus.json"
+      - name: Audit sample-clock integrity and complete-phase counter
+        run: node tools/research_activity_clock_phase_v241.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/clock-phase.json"
+      - name: Compare V17, V19, V240 and V241 on the same uLift annotations
+        run: node tools/research_activity_paired_ablation_v246.cjs ulift "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/paired-ulift-v246.json"
+      - name: Independent-source natural continuous accelerometer diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/research_activity_ulift_stream_v276.cjs "$RUNNER_TEMP/ulift-v40" > "$RUNNER_TEMP/v40-report/ulift-stream-v276.json"
+          cat "$RUNNER_TEMP/v40-report/ulift-stream-v276.json"
+      - name: Frozen classifier and calibrated continuous workout consolidation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_consolidation_v282.test.cjs
+          reports="$RUNNER_TEMP/v40-report"
+          node tools/research_activity_ulift_consolidation_v282.cjs "$RUNNER_TEMP/ulift-v40" "$reports/ulift-stream-v276.json" > "$reports/ulift-consolidation-v282.json"
+          cat "$reports/ulift-consolidation-v282.json"
+      - name: All-class set naming and inferred-boundary repetition calibration
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_joint_continuous_v288.test.cjs
+          reports="$RUNNER_TEMP/v40-report"
+          node tools/research_activity_joint_continuous_v288.cjs "$RUNNER_TEMP/ulift-v40" "$reports/ulift-consolidation-v282.json" > "$reports/joint-continuous-v288.json"
+          cat "$reports/joint-continuous-v288.json"
+      - name: Expanded participant training, count qualification and native-domain contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_training_v300.test.cjs tests/activity_native_domain_v300.test.cjs
+          node tools/research/activity_mg_gravity_v134.cjs
+          reports="$RUNNER_TEMP/v40-report"
+          node tools/research_activity_training_v300.cjs "$RUNNER_TEMP/ulift-v40" "$reports/joint-continuous-v288.json" > "$reports/training-v300.json"
+          cat "$reports/training-v300.json"
+      - name: Preserve only research reports, not raw input data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: activity-development-report-${{ github.sha }}
+          path: ${{ runner.temp }}/v40-report/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+  recofit-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Fetch and verify pinned RecoFit converted development source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/recofit-report"
+          base=https://raw.githubusercontent.com/erenalpckroglu/imu-repcognition/e302cc2dd1907fde18c1999d966865b0a56c69dd/data
+          curl --fail --location --retry 3 --max-time 180 "$base/recordings.csv" -o "$RUNNER_TEMP/recofit/recordings.csv"
+          curl --fail --location --retry 3 --max-time 180 "$base/samples.csv" -o "$RUNNER_TEMP/recofit/samples.csv"
+          test "$(git hash-object "$RUNNER_TEMP/recofit/recordings.csv")" = bc7179fcec292eb46aadf4d3988e07eaaa6667f8
+          test "$(git hash-object "$RUNNER_TEMP/recofit/samples.csv")" = 68ef6b4aa2d482b1c8e6d4b3cdd73fed7a5dc8d7
+      - name: Replay geometry and press specialist on development cohort
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/benchmark_activity_geometry_dtw_v158.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/geometry.json"
+          node tools/research_activity_press_pair_v197.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/press.json"
+          node --test tests/activity_workout_assembly_v210.test.cjs
+      - name: Joint exercise naming and varied-repetition benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tools/research_activity_recofit_joint_v242.cjs --selftest
+          node tools/research_activity_recofit_joint_v242.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/joint-v242.json"
+      - name: Separate feature, confidence and counter effects on paired RecoFit sets
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_paired_ablation_v246.test.cjs
+          node tools/research_activity_orientation_features_v243.cjs --selftest
+          node tools/research_activity_orientation_features_v243.cjs "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/orientation-v243.json"
+          node tools/research_activity_paired_ablation_v246.cjs recofit "$RUNNER_TEMP/recofit" > "$RUNNER_TEMP/recofit-report/paired-recofit-v246.json"
+      - name: Check count fallbacks against frozen V246 naming and counting
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_rep_fallback_v252.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_rep_fallback_v252.cjs "$RUNNER_TEMP/recofit" "$reports/paired-recofit-v246.json" > "$reports/rep-fallback-v252.json"
+      - name: Variable-cycle, raw-axis and stitched-segmentation diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_variable_cycle_v258.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_variable_cycle_v258.cjs "$RUNNER_TEMP/recofit" "$reports/rep-fallback-v252.json" > "$reports/variable-cycle-v258.json"
+          cat "$reports/variable-cycle-v258.json"
+      - name: Replay independent wrist walking and seated-motion negatives
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/v1.0.0/DATA
+          for i in $(seq -w 1 10); do
+            mkdir -p "$RUNNER_TEMP/tug/s$i"
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_01_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_01_sw.csv"
+          done
+          node tools/research_activity_wrist_tug_v192.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" > "$RUNNER_TEMP/recofit-report/wrist-negatives.json"
+      - name: Standalone trajectory, calibrated segmentation and continuous negative replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/activity_continuous_v264.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_continuous_v264.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/variable-cycle-v258.json" > "$reports/continuous-v264.json"
+          cat "$reports/continuous-v264.json"
+      - name: Open-set recurrence, bridge calibration and fresh participant negatives
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/673a2cc426707706c8a2578951b6b61b88777d78/DATA
+          for i in $(seq -w 11 23); do
+            mkdir -p "$RUNNER_TEMP/tug/s$i"
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_01_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_01_sw.csv"
+          done
+          node --test tests/activity_open_set_v270.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_open_set_v270.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/continuous-v264.json" > "$reports/open-set-v270.json"
+          cat "$reports/open-set-v270.json"
+      - name: Observed repetition intervals and second-trial continuous negative evaluation
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/673a2cc426707706c8a2578951b6b61b88777d78/DATA
+          for i in $(seq -w 1 23); do
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_02_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_02_sw.csv"
+          done
+          node --test tests/activity_events_v276.test.cjs
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_events_v276.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/open-set-v270.json" > "$reports/events-v276.json"
+          cat "$reports/events-v276.json"
+      - name: Edge estimates, ranker agreement and third-trial negative validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://raw.githubusercontent.com/GeoTecINIT/sp-sw-har-dataset/673a2cc426707706c8a2578951b6b61b88777d78/DATA
+          for i in $(seq -w 1 23); do
+            curl --fail --location --retry 3 --max-time 60 "$base/s$i/s${i}_03_sw.csv" -o "$RUNNER_TEMP/tug/s$i/s${i}_03_sw.csv"
+          done
+          reports="$RUNNER_TEMP/recofit-report"
+          node tools/research_activity_consolidation_v282.cjs "$RUNNER_TEMP/recofit" "$RUNNER_TEMP/tug" "$reports/events-v276.json" > "$reports/consolidation-v282.json"
+          cat "$reports/consolidation-v282.json"
+      - name: Preserve aggregate development reports only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recofit-development-report-${{ github.sha }}
+          path: ${{ runner.temp }}/recofit-report/*.json
+          if-no-files-found: warn
+          retention-days: 14

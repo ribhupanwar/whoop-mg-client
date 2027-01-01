@@ -97,23 +97,93 @@ enum FitnessAgeModel {
         return frequency * intensity * duration
     }
 
+    struct CoverageBreakdown: Equatable {
+        let recordedDaysCount: Int
+        let restingNights: Int
+        let dedicatedWindowRestingNights: Int
+        let legacyWindowRestingNights: Int
+        let unqualifiedRestingNights: Int
+        let stepDays: Int
+        let completeStepDays: Int
+        let legacyUnknownStepDays: Int
+        let partialStepDays: Int
+        let unavailableStepDays: Int
+    }
+
     static func baselineCoverage(days: [DayMetrics], asOf: Date = Date()) -> (restingNights: Int, stepDays: Int) {
-        guard let window = measurementWindow(ending: asOf) else { return (0, 0) }
-        let result = measuredCoverage(days: days, from: window.startKey, through: window.endKey)
-        return (result.resting.count, result.stepDays)
+        let breakdown = coverageBreakdown(days: days, asOf: asOf)
+        return (breakdown.restingNights, breakdown.stepDays)
+    }
+
+    static func coverageBreakdown(days: [DayMetrics], asOf: Date = Date()) -> CoverageBreakdown {
+        guard let window = measurementWindow(ending: asOf) else {
+            return CoverageBreakdown(
+                recordedDaysCount: 0, restingNights: 0,
+                dedicatedWindowRestingNights: 0, legacyWindowRestingNights: 0,
+                unqualifiedRestingNights: 0, stepDays: 0,
+                completeStepDays: 0, legacyUnknownStepDays: 0,
+                partialStepDays: 0, unavailableStepDays: 0
+            )
+        }
+        return measuredCoverage(days: days, from: window.startKey, through: window.endKey).breakdown
     }
 
     private static func measuredCoverage(days: [DayMetrics], from startKey: String, through endKey: String)
-        -> (resting: [Double], stepDays: Int) {
+        -> (resting: [Double], stepDays: Int, breakdown: CoverageBreakdown) {
         let inWindow = days.filter { $0.dateKey >= startKey && $0.dateKey <= endKey }
         let captured = Dictionary(inWindow.map { ($0.dateKey, $0) },
                                   uniquingKeysWith: { _, latest in latest }).values
-        let resting = captured.compactMap { day -> Double? in
-            guard day.state == "sleep", let hr = day.restingHR,
-                  hr.isFinite, (35...110).contains(hr) else { return nil }
-            return hr
+
+        var resting: [Double] = []
+        var dedicatedRHR = 0
+        var legacyRHR = 0
+        var unqualifiedRHR = 0
+
+        var completeSteps = 0
+        var unknownSteps = 0
+        var partialSteps = 0
+        var unavailableSteps = 0
+
+        for day in captured {
+            if let hr = DailyMetricPresentation.qualifiedRHR(day), (35...110).contains(hr) {
+                resting.append(hr)
+                if day.restingHRWindowSeconds != nil {
+                    dedicatedRHR += 1
+                } else {
+                    legacyRHR += 1
+                }
+            } else if day.state == "sleep", let hr = day.restingHR, hr.isFinite, (35...110).contains(hr) {
+                unqualifiedRHR += 1
+            }
+
+            if let steps = day.steps, steps >= 0 {
+                switch day.stepCoverageClassification {
+                case .complete:
+                    completeSteps += 1
+                case .unknown:
+                    unknownSteps += 1
+                case .partial:
+                    partialSteps += 1
+                }
+            } else {
+                unavailableSteps += 1
+            }
         }
-        return (resting, captured.filter { $0.steps.map { $0 >= 0 } == true }.count)
+
+        let admittedStepDays = completeSteps + unknownSteps
+        let breakdown = CoverageBreakdown(
+            recordedDaysCount: captured.count,
+            restingNights: resting.count,
+            dedicatedWindowRestingNights: dedicatedRHR,
+            legacyWindowRestingNights: legacyRHR,
+            unqualifiedRestingNights: unqualifiedRHR,
+            stepDays: admittedStepDays,
+            completeStepDays: completeSteps,
+            legacyUnknownStepDays: unknownSteps,
+            partialStepDays: partialSteps,
+            unavailableStepDays: unavailableSteps
+        )
+        return (resting, admittedStepDays, breakdown)
     }
 
     private static func measurementWindow(ending asOf: Date)
@@ -126,6 +196,22 @@ enum FitnessAgeModel {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         return (firstDay, today, formatter.string(from: firstDay), formatter.string(from: today), formatter)
+    }
+
+    enum Blocker: Equatable {
+        case missingProfile, unsupportedAge, invalidWindow
+        case insufficientCoverage(restingNights: Int, stepDays: Int)
+        case heartRateOutsideModel, missingWorkout, unusableWorkoutData
+    }
+
+    enum Evaluation: Equatable {
+        case ready(FitnessAgeSnapshot)
+        case blocked(Blocker)
+
+        var snapshot: FitnessAgeSnapshot? {
+            if case let .ready(value) = self { return value }
+            return nil
+        }
     }
 
     /// Require a populated 7-day window rather than confusing a failed band
@@ -141,26 +227,44 @@ enum FitnessAgeModel {
         asOf: Date = Date(),
         birthDate: ProfileBirthDate? = nil
     ) -> FitnessAgeSnapshot? {
+        evaluate(age: age, sex: sex, ageConfirmed: ageConfirmed, days: days,
+                 detected: detected, live: live, asOf: asOf, birthDate: birthDate).snapshot
+    }
+
+    static func evaluate(
+        age: Int, sex: Sex, ageConfirmed: Bool, days: [DayMetrics],
+        detected: [ActivitySession], live: [LiveActivityRecord], asOf: Date,
+        birthDate: ProfileBirthDate? = nil
+    ) -> Evaluation {
         let fractionalAge = birthDate?.age(on: asOf)
-        guard (ageConfirmed || fractionalAge != nil), sex != .unspecified else { return nil }
+        guard (ageConfirmed || fractionalAge != nil), sex != .unspecified else { return .blocked(.missingProfile) }
         let comparisonAge = fractionalAge ?? Double(age)
-        guard let window = measurementWindow(ending: asOf) else { return nil }
+        guard comparisonAge.isFinite, (20..<81).contains(comparisonAge) else { return .blocked(.unsupportedAge) }
+        guard let window = measurementWindow(ending: asOf) else { return .blocked(.invalidWindow) }
         let coverage = measuredCoverage(days: days, from: window.startKey, through: window.endKey)
         let resting = coverage.resting
         let capturedSteps = coverage.stepDays
         guard resting.count >= minRestingNights, capturedSteps >= minCapturedDays else {
-            return nil
+            return .blocked(.insufficientCoverage(restingNights: resting.count, stepDays: capturedSteps))
         }
         let medianRHR = Stats.median(resting)
         let predictedMaxHR = 208.0 - 0.7 * comparisonAge
-        guard predictedMaxHR > medianRHR + 30 else { return nil }
+        guard predictedMaxHR > medianRHR + 30 else { return .blocked(.heartRateOutsideModel) }
         let cutoff = Int(window.firstDay.timeIntervalSince1970)
-        let end = Int((Calendar.current.date(byAdding: .day, value: 1, to: window.today)
-                       ?? asOf).timeIntervalSince1970)
+        let end = min(Int(Date().timeIntervalSince1970) + 1,
+                      Int((Calendar.current.date(byAdding: .day, value: 1, to: window.today)
+                           ?? asOf).timeIntervalSince1970))
+        var unusable = false
         var sessions: [(start: Int, minutes: Double, highMinutes: Double)] = []
-        let acceptedDetected = detected.filter {
-            $0.startUnix >= cutoff && $0.startUnix < end
-                && $0.durationS >= 600 && $0.meanHR != nil
+        let acceptedDetected = detected.filter { item in
+            guard item.startUnix >= cutoff, item.startUnix < end,
+                  item.endUnix >= item.startUnix, item.endUnix < end,
+                  item.durationS >= 600, let hr = item.meanHR else { return false }
+            guard (35...220).contains(hr) else {
+                unusable = true
+                return false
+            }
+            return true
         }
         for item in acceptedDetected {
             guard let hr = item.meanHR else { continue }
@@ -169,7 +273,16 @@ enum FitnessAgeModel {
         }
         for item in live {
             guard item.startedUnix >= cutoff, item.startedUnix < end,
+                  item.endedUnix >= item.startedUnix, item.endedUnix < end,
                   item.seconds >= 600, let hr = item.meanHR else { continue }
+            // LiveZones counts the final HR second. Empty buckets mean no zone data.
+            let zones = item.zoneSeconds
+            guard (35...220).contains(hr),
+                  zones.isEmpty || (zones.count == 5 && zones.allSatisfy { $0 >= 0 }
+                    && zones.reduce(0.0) { $0 + Double($1) } <= Double(item.seconds) + 1) else {
+                unusable = true
+                continue
+            }
             // Live recording and stored-band detection can describe the same
             // workout. Never count both in the weekly activity index.
             let duplicated = acceptedDetected.contains { detected in
@@ -188,12 +301,12 @@ enum FitnessAgeModel {
             }
             sessions.append((item.startedUnix, item.minutes, highMinutes))
         }
-        guard !sessions.isEmpty else { return nil }
+        guard !sessions.isEmpty else { return .blocked(unusable ? .unusableWorkoutData : .missingWorkout) }
         let exerciseDays = Set(sessions.map {
             window.formatter.string(from: Date(timeIntervalSince1970: TimeInterval($0.start)))
         }).count
         let totalMinutes = sessions.reduce(0.0) { $0 + $1.minutes }
-        guard totalMinutes > 0 else { return nil }
+        guard totalMinutes > 0 else { return .blocked(.unusableWorkoutData) }
         let highMinutes = sessions.reduce(0.0) { $0 + $1.highMinutes }
         guard let pa = activityIndex(
             activeDays: exerciseDays,
@@ -201,9 +314,9 @@ enum FitnessAgeModel {
             highIntensityFraction: min(1, highMinutes / totalMinutes)
         ), let impact = impact(continuousAge: comparisonAge, sex: sex,
                               restingHR: medianRHR, activityIndex: pa) else {
-            return nil
+            return .blocked(.unusableWorkoutData)
         }
-        return FitnessAgeSnapshot(
+        return .ready(FitnessAgeSnapshot(
             years: comparisonAge + impact.restingHeartRate + impact.activity + impact.boundaryAdjustment,
             chronologicalYears: Int(comparisonAge),
             restingHeartRate: medianRHR,
@@ -214,6 +327,34 @@ enum FitnessAgeModel {
             confidenceNote: "Exploratory fitness comparison · ±5 years is a display band, not a validated confidence interval.",
             impact: impact,
             fractionalChronologicalAge: fractionalAge
-        )
+        ))
+    }
+}
+
+extension FitnessAgeModel.Blocker {
+    var detail: String {
+        switch self {
+        case .missingProfile:
+            return "Confirm your age or date of birth and select your sex in Profile."
+        case .unsupportedAge:
+            return "The STRAP Fitness Age model currently supports ages 20 through 80."
+        case let .insufficientCoverage(nights, steps):
+            var missing: [String] = []
+            if nights < FitnessAgeModel.minRestingNights {
+                missing.append("resting heart rate on \(nights) of \(FitnessAgeModel.minRestingNights) required nights")
+            }
+            if steps < FitnessAgeModel.minCapturedDays {
+                missing.append("steps on \(steps) of \(FitnessAgeModel.minCapturedDays) required days")
+            }
+            return "In the selected seven days, STRAP recorded " + missing.joined(separator: " and ") + "."
+        case .missingWorkout:
+            return "No detected or live workout of at least 10 minutes with recorded heart rate started in the selected seven days."
+        case .heartRateOutsideModel:
+            return "The recorded resting heart rate is outside the model’s usable range for this profile."
+        case .unusableWorkoutData:
+            return "Check workout heart rate and zone durations for the selected seven days."
+        case .invalidWindow:
+            return "STRAP could not read the selected date range."
+        }
     }
 }

@@ -1,0 +1,35 @@
+{
+  "schema": "strap-hrv-late-weighted-parity-v1",
+  "swift_twin": "ios/Strap/Analysis/Hrv.swift (lateWeightedRMSSD, windowedSleepHRV)",
+  "python_twin": "whoop/metrics.py (late_weighted_rmssd, windowed_sleep_hrv)",
+  "cases": [
+    {
+      "name": "two_window_linear_1x_to_2x",
+      "values": [20.0, 60.0],
+      "midpoints": [150.0, 450.0],
+      "bounds": [0, 600],
+      "expected": 43.333333333333336
+    },
+    {
+      "name": "four_window_night_ramp",
+      "values": [35.0, 42.0, 55.0, 68.0],
+      "midpoints": [150.0, 450.0, 750.0, 1050.0],
+      "bounds": [0, 1200],
+      "expected": 52.333333333333336
+    },
+    {
+      "name": "clamped_outside_bounds",
+      "values": [30.0, 50.0],
+      "midpoints": [-100.0, 1000.0],
+      "bounds": [0, 600],
+      "expected": 43.333333333333336
+    },
+    {
+      "name": "single_window_invariant",
+      "values": [48.5],
+      "midpoints": [300.0],
+      "bounds": [0, 600],
+      "expected": 48.5
+    }
+  ]
+}

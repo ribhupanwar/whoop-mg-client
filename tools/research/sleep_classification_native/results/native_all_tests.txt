@@ -1,0 +1,304 @@
+Building for debugging...
+[0/13] Write sources
+[2/13] Write swift-version-6A008258A2099A4B.txt
+[4/23] Emitting module Strap
+[5/25] Compiling Strap SleepStagerReplay.swift
+[6/25] Compiling Strap SleepStagingDiagnosticsExport.swift
+[7/25] Compiling Strap SleepStagingExportCleanup.swift
+[8/25] Compiling Strap AnalysisTypes.swift
+[9/25] Compiling Strap BandChecksums.swift
+[10/25] Compiling Strap Gen5Frame.swift
+[11/25] Compiling Strap SupportingTypes.swift
+[12/25] Compiling Strap V18Record.swift
+[13/25] Compiling Strap Hrv.swift
+[14/25] Compiling Strap SleepStager.swift
+[15/25] Compiling Strap SleepStagerPersonalization.swift
+[16/26] Wrapping AST for Strap for debugging
+[18/33] Compiling StrapTests SleepStagingStreamingExportTests.swift
+[19/33] Compiling StrapTests SleepStagingV2FeatureTests.swift
+[20/34] Compiling StrapTests SleepStagingV2Tests.swift
+[21/34] Emitting module StrapTests
+[22/34] Compiling StrapTests SleepStagingDiagnosticsExportTests.swift
+[23/34] Compiling StrapTests SleepStagingExportCleanupTests.swift
+[24/34] Compiling StrapTests SleepClassificationCorrectnessTests.swift
+[25/34] Compiling StrapTests SleepStageTests.swift
+[26/35] /tmp/strap-sleep-native-ik611mr6/.build/x86_64-unknown-linux-gnu/debug/StrapSleepNativePackageDiscoveredTests.derived/all-discovered-tests.swift
+[27/35] Write sources
+[28/35] Wrapping AST for StrapTests for debugging
+[30/38] Emitting module StrapSleepNativePackageDiscoveredTests
+[31/38] Compiling StrapSleepNativePackageDiscoveredTests StrapTests.swift
+[32/38] Compiling StrapSleepNativePackageDiscoveredTests all-discovered-tests.swift
+[33/39] /tmp/strap-sleep-native-ik611mr6/.build/x86_64-unknown-linux-gnu/debug/StrapSleepNativePackageTests.derived/runner.swift
+[34/39] Write sources
+[35/39] Wrapping AST for StrapSleepNativePackageDiscoveredTests for debugging
+[37/41] Emitting module StrapSleepNativePackageTests
+[38/41] Compiling StrapSleepNativePackageTests runner.swift
+[39/42] Wrapping AST for StrapSleepNativePackageTests for debugging
+[40/42] Write Objects.LinkFileList
+[41/42] Linking StrapSleepNativePackageTests.xctest
+Build complete! (74.71s)
+Test Suite 'All tests' started at 2026-12-07 19:54:24.422
+Test Suite 'debug.xctest' started at 2026-12-07 19:54:24.426
+Test Suite 'SleepClassificationCorrectnessTests' started at 2026-12-07 19:54:24.426
+Test Case 'SleepClassificationCorrectnessTests.testBeatContinuityRejectsInvalidAndNonmonotonicEndpoints' started at 2026-12-07 19:54:24.426
+Test Case 'SleepClassificationCorrectnessTests.testBeatContinuityRejectsInvalidAndNonmonotonicEndpoints' passed (0.002 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testEqualScoreTieUsesExistingStageOrder' started at 2026-12-07 19:54:24.428
+Test Case 'SleepClassificationCorrectnessTests.testEqualScoreTieUsesExistingStageOrder' passed (0.101 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testFinalTraceLabelsAgreeWithPublishedSegmentsAfterOverrides' started at 2026-12-07 19:54:24.530
+Test Case 'SleepClassificationCorrectnessTests.testFinalTraceLabelsAgreeWithPublishedSegmentsAfterOverrides' passed (0.252 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions' started at 2026-12-07 19:54:24.782
+Test Case 'SleepClassificationCorrectnessTests.testFiniteExtremeCoefficientsCannotOverflowEmissions' passed (0.756 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testFlatnessMidrankChangesTiesAndUntiedRanksButNotMissingFallback' started at 2026-12-07 19:54:25.538
+Test Case 'SleepClassificationCorrectnessTests.testFlatnessMidrankChangesTiesAndUntiedRanksButNotMissingFallback' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testInvalidExperimentalNumbersReturnNeutralOptions' started at 2026-12-07 19:54:25.539
+Test Case 'SleepClassificationCorrectnessTests.testInvalidExperimentalNumbersReturnNeutralOptions' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference' started at 2026-12-07 19:54:25.540
+Test Case 'SleepClassificationCorrectnessTests.testInvalidPersonalBaselineCannotAlterRobustHRReference' passed (0.95 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testLocalLightWinnerDoesNotMakeQuietWakeSequenceImpossible' started at 2026-12-07 19:54:26.491
+Test Case 'SleepClassificationCorrectnessTests.testLocalLightWinnerDoesNotMakeQuietWakeSequenceImpossible' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testMidrankCandidateIsSelectableAndDoesNotChangeV1Defaults' started at 2026-12-07 19:54:26.492
+Test Case 'SleepClassificationCorrectnessTests.testMidrankCandidateIsSelectableAndDoesNotChangeV1Defaults' passed (0.233 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testMissingEpochAndPartialBoundariesConserveOnlyLabelledTime' started at 2026-12-07 19:54:26.725
+Test Case 'SleepClassificationCorrectnessTests.testMissingEpochAndPartialBoundariesConserveOnlyLabelledTime' passed (0.765 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testMissingFlatnessPenaltyIsSeparateFromMidrank' started at 2026-12-07 19:54:27.489
+Test Case 'SleepClassificationCorrectnessTests.testMissingFlatnessPenaltyIsSeparateFromMidrank' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testObservedEmptySecondsAloneCannotEstablishBeatContinuity' started at 2026-12-07 19:54:27.490
+Test Case 'SleepClassificationCorrectnessTests.testObservedEmptySecondsAloneCannotEstablishBeatContinuity' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testPairRetentionIsDistinctFromCleanBeatCoverage' started at 2026-12-07 19:54:27.491
+Test Case 'SleepClassificationCorrectnessTests.testPairRetentionIsDistinctFromCleanBeatCoverage' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testPersonalBaselineUsesOnlyEarlierUsableNights' started at 2026-12-07 19:54:27.492
+Test Case 'SleepClassificationCorrectnessTests.testPersonalBaselineUsesOnlyEarlierUsableNights' passed (0.0 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testRRArtifactAndTimestampFailuresNeverJoinNewPairs' started at 2026-12-07 19:54:27.492
+Test Case 'SleepClassificationCorrectnessTests.testRRArtifactAndTimestampFailuresNeverJoinNewPairs' passed (0.001 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps' started at 2026-12-07 19:54:27.493
+Test Case 'SleepClassificationCorrectnessTests.testReplayDoesNotCountStageChangesAcrossUnclassifiedGaps' passed (0.0 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testSanitizationPreservesFailClosedCoverageAndValidExperimentalValues' started at 2026-12-07 19:54:27.494
+Test Case 'SleepClassificationCorrectnessTests.testSanitizationPreservesFailClosedCoverageAndValidExperimentalValues' passed (0.0 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testStrictRRShadowPreservesRejectedSlotsAsPairBoundaries' started at 2026-12-07 19:54:27.494
+Test Case 'SleepClassificationCorrectnessTests.testStrictRRShadowPreservesRejectedSlotsAsPairBoundaries' passed (0.01 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testStrictRespiratoryCandidateDoesNotPoolAcrossRejectedBeat' started at 2026-12-07 19:54:27.504
+Test Case 'SleepClassificationCorrectnessTests.testStrictRespiratoryCandidateDoesNotPoolAcrossRejectedBeat' passed (0.002 seconds)
+Test Case 'SleepClassificationCorrectnessTests.testTransitionRowsStayFiniteNonnegativeAndNormalized' started at 2026-12-07 19:54:27.506
+Test Case 'SleepClassificationCorrectnessTests.testTransitionRowsStayFiniteNonnegativeAndNormalized' passed (0.001 seconds)
+Test Suite 'SleepClassificationCorrectnessTests' passed at 2026-12-07 19:54:27.506
+	 Executed 20 tests, with 0 failures (0 unexpected) in 3.079 (3.079) seconds
+Test Suite 'SleepStageTests' started at 2026-12-07 19:54:27.506
+Test Case 'SleepStageTests.test42PercentNightKeepsObservedStagesWithoutFillingMissingHours' started at 2026-12-07 19:54:27.506
+Test Case 'SleepStageTests.test42PercentNightKeepsObservedStagesWithoutFillingMissingHours' passed (0.348 seconds)
+Test Case 'SleepStageTests.testAnEpochBelowHalfCoverageIsNotLightOrWake' started at 2026-12-07 19:54:27.854
+Test Case 'SleepStageTests.testAnEpochBelowHalfCoverageIsNotLightOrWake' passed (0.002 seconds)
+Test Case 'SleepStageTests.testBandWakeEvidenceUsesAbsoluteEpochBoundaries' started at 2026-12-07 19:54:27.857
+Test Case 'SleepStageTests.testBandWakeEvidenceUsesAbsoluteEpochBoundaries' passed (0.0 seconds)
+Test Case 'SleepStageTests.testCombinedMissingBoundariesAndMiddleHaveExactTotals' started at 2026-12-07 19:54:27.857
+Test Case 'SleepStageTests.testCombinedMissingBoundariesAndMiddleHaveExactTotals' passed (0.004 seconds)
+Test Case 'SleepStageTests.testCoverageGateRemainsAtFiftyPercent' started at 2026-12-07 19:54:27.860
+Test Case 'SleepStageTests.testCoverageGateRemainsAtFiftyPercent' passed (0.002 seconds)
+Test Case 'SleepStageTests.testDuplicateTieBreakIsIndependentOfPacketInputOrder' started at 2026-12-07 19:54:27.862
+Test Case 'SleepStageTests.testDuplicateTieBreakIsIndependentOfPacketInputOrder' passed (0.044 seconds)
+Test Case 'SleepStageTests.testDynamicAccelerationAddsWakeEvidenceWithoutChangingMeasuredCoverage' started at 2026-12-07 19:54:27.906
+Test Case 'SleepStageTests.testDynamicAccelerationAddsWakeEvidenceWithoutChangingMeasuredCoverage' passed (0.979 seconds)
+Test Case 'SleepStageTests.testFifteenMinutesOfQuietBedtimeKeepsRecordedWindowAndModelStages' started at 2026-12-07 19:54:28.885
+Test Case 'SleepStageTests.testFifteenMinutesOfQuietBedtimeKeepsRecordedWindowAndModelStages' passed (0.51 seconds)
+Test Case 'SleepStageTests.testFifteenMinutesOfQuietMorningDoesNotCreateAWakeOffset' started at 2026-12-07 19:54:29.395
+Test Case 'SleepStageTests.testFifteenMinutesOfQuietMorningDoesNotCreateAWakeOffset' passed (0.464 seconds)
+Test Case 'SleepStageTests.testFinalValidRunShorterThanTenEpochsIsNotForceLabelledWake' started at 2026-12-07 19:54:29.859
+Test Case 'SleepStageTests.testFinalValidRunShorterThanTenEpochsIsNotForceLabelledWake' passed (0.326 seconds)
+Test Case 'SleepStageTests.testGapStagingIsDeterministic' started at 2026-12-07 19:54:30.185
+Test Case 'SleepStageTests.testGapStagingIsDeterministic' passed (0.153 seconds)
+Test Case 'SleepStageTests.testGravityDifferencesDoNotBridgeMissingSeconds' started at 2026-12-07 19:54:30.338
+Test Case 'SleepStageTests.testGravityDifferencesDoNotBridgeMissingSeconds' passed (0.008 seconds)
+Test Case 'SleepStageTests.testHMMRestartsAfterMissingEpoch' started at 2026-12-07 19:54:30.345
+Test Case 'SleepStageTests.testHMMRestartsAfterMissingEpoch' passed (0.11 seconds)
+Test Case 'SleepStageTests.testInitialAndFinalPartialEpochsTileOnlyTheWindow' started at 2026-12-07 19:54:30.455
+Test Case 'SleepStageTests.testInitialAndFinalPartialEpochsTileOnlyTheWindow' passed (0.001 seconds)
+Test Case 'SleepStageTests.testInsufficientInitialAndFinalPartialEpochsStayHoles' started at 2026-12-07 19:54:30.456
+Test Case 'SleepStageTests.testInsufficientInitialAndFinalPartialEpochsStayHoles' passed (0.001 seconds)
+Test Case 'SleepStageTests.testLocalHRBaselinePreservesLateNightRemDespiteCircadianHRDrop' started at 2026-12-07 19:54:30.457
+Test Case 'SleepStageTests.testLocalHRBaselinePreservesLateNightRemDespiteCircadianHRDrop' passed (3.437 seconds)
+Test Case 'SleepStageTests.testMissingHRNearFinalAwakeningRemainsUnclassified' started at 2026-12-07 19:54:33.895
+Test Case 'SleepStageTests.testMissingHRNearFinalAwakeningRemainsUnclassified' passed (0.21 seconds)
+Test Case 'SleepStageTests.testMissingHRSpanAcrossSleepOnsetLeavesGapUnclassified' started at 2026-12-07 19:54:34.104
+Test Case 'SleepStageTests.testMissingHRSpanAcrossSleepOnsetLeavesGapUnclassified' passed (0.255 seconds)
+Test Case 'SleepStageTests.testMissingHeartRateRefusesToInventStages' started at 2026-12-07 19:54:34.359
+Test Case 'SleepStageTests.testMissingHeartRateRefusesToInventStages' passed (0.007 seconds)
+Test Case 'SleepStageTests.testMissingMiddleStartAndEndEpochsStayHoles' started at 2026-12-07 19:54:34.367
+Test Case 'SleepStageTests.testMissingMiddleStartAndEndEpochsStayHoles' passed (0.006 seconds)
+Test Case 'SleepStageTests.testMotionBurstsAreStagedAsWake' started at 2026-12-07 19:54:34.373
+Test Case 'SleepStageTests.testMotionBurstsAreStagedAsWake' passed (0.494 seconds)
+Test Case 'SleepStageTests.testMotionEvidenceNeverTreatsMissingOrSparseChannelsAsStillness' started at 2026-12-07 19:54:34.867
+Test Case 'SleepStageTests.testMotionEvidenceNeverTreatsMissingOrSparseChannelsAsStillness' passed (0.0 seconds)
+Test Case 'SleepStageTests.testMultipleRunsUseOnlyReliableOnsetFromFirstRun' started at 2026-12-07 19:54:34.867
+Test Case 'SleepStageTests.testMultipleRunsUseOnlyReliableOnsetFromFirstRun' passed (0.0 seconds)
+Test Case 'SleepStageTests.testNonfiniteGravityIsIgnored' started at 2026-12-07 19:54:34.868
+Test Case 'SleepStageTests.testNonfiniteGravityIsIgnored' passed (0.007 seconds)
+Test Case 'SleepStageTests.testOffWristMotionAndRRAreIgnored' started at 2026-12-07 19:54:34.875
+Test Case 'SleepStageTests.testOffWristMotionAndRRAreIgnored' passed (0.013 seconds)
+Test Case 'SleepStageTests.testOncePerThirtySecondsHRDoesNotPassCoverage' started at 2026-12-07 19:54:34.888
+Test Case 'SleepStageTests.testOncePerThirtySecondsHRDoesNotPassCoverage' passed (0.001 seconds)
+Test Case 'SleepStageTests.testOneHourNapRespectsRemLatencyGuard' started at 2026-12-07 19:54:34.889
+Test Case 'SleepStageTests.testOneHourNapRespectsRemLatencyGuard' passed (0.496 seconds)
+Test Case 'SleepStageTests.testOptimizedSpectralPowerMatchesDirectDFT' started at 2026-12-07 19:54:35.385
+Test Case 'SleepStageTests.testOptimizedSpectralPowerMatchesDirectDFT' passed (0.024 seconds)
+Test Case 'SleepStageTests.testOutOfWindowHighHRAndMotionCannotChangeFeaturesOrStages' started at 2026-12-07 19:54:35.409
+Test Case 'SleepStageTests.testOutOfWindowHighHRAndMotionCannotChangeFeaturesOrStages' passed (0.218 seconds)
+Test Case 'SleepStageTests.testOutOfWindowSamplesCannotFillMissingBoundaryEpochs' started at 2026-12-07 19:54:35.627
+Test Case 'SleepStageTests.testOutOfWindowSamplesCannotFillMissingBoundaryEpochs' passed (0.001 seconds)
+Test Case 'SleepStageTests.testOvernightSleepStagingAccuratelyPartitionsStages' started at 2026-12-07 19:54:35.628
+Test Case 'SleepStageTests.testOvernightSleepStagingAccuratelyPartitionsStages' passed (4.279 seconds)
+Test Case 'SleepStageTests.testPartialEpochsUseTheirActualLengthForTheHalfCoverageGate' started at 2026-12-07 19:54:39.907
+Test Case 'SleepStageTests.testPartialEpochsUseTheirActualLengthForTheHalfCoverageGate' passed (0.001 seconds)
+Test Case 'SleepStageTests.testPhysiologicallyInvalidHRDoesNotCountAsWear' started at 2026-12-07 19:54:39.908
+Test Case 'SleepStageTests.testPhysiologicallyInvalidHRDoesNotCountAsWear' passed (0.001 seconds)
+Test Case 'SleepStageTests.testProlongedMiddleAwakeningDoesNotRestartSessionOnset' started at 2026-12-07 19:54:39.910
+Test Case 'SleepStageTests.testProlongedMiddleAwakeningDoesNotRestartSessionOnset' passed (0.0 seconds)
+Test Case 'SleepStageTests.testQuietBedtimeLabelsCannotCreateAnEarlySessionOnset' started at 2026-12-07 19:54:39.910
+Test Case 'SleepStageTests.testQuietBedtimeLabelsCannotCreateAnEarlySessionOnset' passed (0.0 seconds)
+Test Case 'SleepStageTests.testQuietNightIsMostlyLightWithoutWake' started at 2026-12-07 19:54:39.910
+Test Case 'SleepStageTests.testQuietNightIsMostlyLightWithoutWake' passed (0.722 seconds)
+Test Case 'SleepStageTests.testQuietNightTilesTheWindow' started at 2026-12-07 19:54:40.632
+Test Case 'SleepStageTests.testQuietNightTilesTheWindow' passed (0.494 seconds)
+Test Case 'SleepStageTests.testRRDropoutDoesNotEraseMeasuredSleepEpochs' started at 2026-12-07 19:54:41.125
+Test Case 'SleepStageTests.testRRDropoutDoesNotEraseMeasuredSleepEpochs' passed (0.998 seconds)
+Test Case 'SleepStageTests.testRepeatedPacketsDoNotChangeStagingOrCoverage' started at 2026-12-07 19:54:42.123
+Test Case 'SleepStageTests.testRepeatedPacketsDoNotChangeStagingOrCoverage' passed (0.201 seconds)
+Test Case 'SleepStageTests.testRespirationCannotPoolInsufficientFragmentsAcrossGap' started at 2026-12-07 19:54:42.324
+Test Case 'SleepStageTests.testRespirationCannotPoolInsufficientFragmentsAcrossGap' passed (0.0 seconds)
+Test Case 'SleepStageTests.testRespirationDoesNotInterpolateAcrossMissingRRSeconds' started at 2026-12-07 19:54:42.324
+Test Case 'SleepStageTests.testRespirationDoesNotInterpolateAcrossMissingRRSeconds' passed (0.001 seconds)
+Test Case 'SleepStageTests.testRespirationSkipsUnusableFlatFragmentWithoutChangingBeatOrder' started at 2026-12-07 19:54:42.325
+Test Case 'SleepStageTests.testRespirationSkipsUnusableFlatFragmentWithoutChangingBeatOrder' passed (0.001 seconds)
+Test Case 'SleepStageTests.testSameDurationShiftedWindowsUseTheirOwnObservedSeconds' started at 2026-12-07 19:54:42.326
+Test Case 'SleepStageTests.testSameDurationShiftedWindowsUseTheirOwnObservedSeconds' passed (0.002 seconds)
+Test Case 'SleepStageTests.testSameDurationWindowsAtDifferentGridOffsetsDoNotLoseBoundaries' started at 2026-12-07 19:54:42.328
+Test Case 'SleepStageTests.testSameDurationWindowsAtDifferentGridOffsetsDoNotLoseBoundaries' passed (0.003 seconds)
+Test Case 'SleepStageTests.testSameSecondSelectsRichestValidRRPacketWithoutCombiningRecords' started at 2026-12-07 19:54:42.331
+Test Case 'SleepStageTests.testSameSecondSelectsRichestValidRRPacketWithoutCombiningRecords' passed (0.066 seconds)
+Test Case 'SleepStageTests.testSessionOnsetAndLatencyGuardsDoNotRestartAcrossRuns' started at 2026-12-07 19:54:42.397
+Test Case 'SleepStageTests.testSessionOnsetAndLatencyGuardsDoNotRestartAcrossRuns' passed (0.0 seconds)
+Test Case 'SleepStageTests.testShortNapDoesNotApplyForcedBoundaryRelabelling' started at 2026-12-07 19:54:42.397
+Test Case 'SleepStageTests.testShortNapDoesNotApplyForcedBoundaryRelabelling' passed (0.043 seconds)
+Test Case 'SleepStageTests.testShortWindowWithDataStagesItsActualDuration' started at 2026-12-07 19:54:42.440
+Test Case 'SleepStageTests.testShortWindowWithDataStagesItsActualDuration' passed (0.001 seconds)
+Test Case 'SleepStageTests.testShortWindowWithoutDataRefusesForCoverage' started at 2026-12-07 19:54:42.440
+Test Case 'SleepStageTests.testShortWindowWithoutDataRefusesForCoverage' passed (0.0 seconds)
+Test Case 'SleepStageTests.testSingleMissingEpochAfterTwoHoursStaysUnclassified' started at 2026-12-07 19:54:42.440
+Test Case 'SleepStageTests.testSingleMissingEpochAfterTwoHoursStaysUnclassified' passed (0.273 seconds)
+Test Case 'SleepStageTests.testSleepCyclePriorBoundsRemPropensityInLateNight' started at 2026-12-07 19:54:42.714
+Test Case 'SleepStageTests.testSleepCyclePriorBoundsRemPropensityInLateNight' passed (0.0 seconds)
+Test Case 'SleepStageTests.testSparseHRWindowMomentsMatchesMeasuredSecondScan' started at 2026-12-07 19:54:42.714
+Test Case 'SleepStageTests.testSparseHRWindowMomentsMatchesMeasuredSecondScan' passed (0.032 seconds)
+Test Case 'SleepStageTests.testTenMinuteMidnightWindowGapStaysUnclassified' started at 2026-12-07 19:54:42.745
+Test Case 'SleepStageTests.testTenMinuteMidnightWindowGapStaysUnclassified' passed (0.264 seconds)
+Test Case 'SleepStageTests.testTotalsMatchSegments' started at 2026-12-07 19:54:43.009
+Test Case 'SleepStageTests.testTotalsMatchSegments' passed (0.474 seconds)
+Test Suite 'SleepStageTests' passed at 2026-12-07 19:54:43.483
+	 Executed 54 tests, with 0 failures (0 unexpected) in 15.975 (15.975) seconds
+Test Suite 'SleepStagingDiagnosticsExportTests' started at 2026-12-07 19:54:43.484
+Test Case 'SleepStagingDiagnosticsExportTests.testDiagnosticsBundleContainsSensorTracesAndSummary' started at 2026-12-07 19:54:43.484
+Test Case 'SleepStagingDiagnosticsExportTests.testDiagnosticsBundleContainsSensorTracesAndSummary' passed (2.065 seconds)
+Test Case 'SleepStagingDiagnosticsExportTests.testExportIsDeterministicAndRefusesEmptyWindow' started at 2026-12-07 19:54:45.548
+Test Case 'SleepStagingDiagnosticsExportTests.testExportIsDeterministicAndRefusesEmptyWindow' passed (0.022 seconds)
+Test Case 'SleepStagingDiagnosticsExportTests.testExportToReplayRoundTripPreservesStagerInput' started at 2026-12-07 19:54:45.570
+Test Case 'SleepStagingDiagnosticsExportTests.testExportToReplayRoundTripPreservesStagerInput' passed (0.029 seconds)
+Test Case 'SleepStagingDiagnosticsExportTests.testIdenticalConsecutiveRRIntervalsSurviveExport' started at 2026-12-07 19:54:45.599
+Test Case 'SleepStagingDiagnosticsExportTests.testIdenticalConsecutiveRRIntervalsSurviveExport' passed (0.001 seconds)
+Test Case 'SleepStagingDiagnosticsExportTests.testSensorHeaderIsExactReplaySchema' started at 2026-12-07 19:54:45.601
+Test Case 'SleepStagingDiagnosticsExportTests.testSensorHeaderIsExactReplaySchema' passed (0.025 seconds)
+Test Suite 'SleepStagingDiagnosticsExportTests' passed at 2026-12-07 19:54:45.625
+	 Executed 5 tests, with 0 failures (0 unexpected) in 2.142 (2.142) seconds
+Test Suite 'SleepStagingExportCleanupTests' started at 2026-12-07 19:54:45.625
+Test Case 'SleepStagingExportCleanupTests.testIgnoresNonUUIDEntriesFilesAndSymlinks' started at 2026-12-07 19:54:45.625
+Test Case 'SleepStagingExportCleanupTests.testIgnoresNonUUIDEntriesFilesAndSymlinks' passed (0.003 seconds)
+Test Case 'SleepStagingExportCleanupTests.testKeepsNewestNAndRemovesTheRest' started at 2026-12-07 19:54:45.629
+Test Case 'SleepStagingExportCleanupTests.testKeepsNewestNAndRemovesTheRest' passed (0.002 seconds)
+Test Case 'SleepStagingExportCleanupTests.testMissingRootAndNegativeKeepCountAreNoOps' started at 2026-12-07 19:54:45.630
+Test Case 'SleepStagingExportCleanupTests.testMissingRootAndNegativeKeepCountAreNoOps' passed (0.0 seconds)
+Test Case 'SleepStagingExportCleanupTests.testOrderingIsDeterministicAcrossRuns' started at 2026-12-07 19:54:45.631
+Test Case 'SleepStagingExportCleanupTests.testOrderingIsDeterministicAcrossRuns' passed (0.002 seconds)
+Test Case 'SleepStagingExportCleanupTests.testProtectedFolderSurvivesAndDoesNotCountTowardKeepCount' started at 2026-12-07 19:54:45.633
+Test Case 'SleepStagingExportCleanupTests.testProtectedFolderSurvivesAndDoesNotCountTowardKeepCount' passed (0.002 seconds)
+Test Suite 'SleepStagingExportCleanupTests' passed at 2026-12-07 19:54:45.634
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.009 (0.009) seconds
+Test Suite 'SleepStagingStreamingExportTests' started at 2026-12-07 19:54:45.634
+Test Case 'SleepStagingStreamingExportTests.testNoPartialFilesRemainAfterSuccessfulStreamingWrite' started at 2026-12-07 19:54:45.634
+Test Case 'SleepStagingStreamingExportTests.testNoPartialFilesRemainAfterSuccessfulStreamingWrite' passed (0.939 seconds)
+Test Case 'SleepStagingStreamingExportTests.testStreamedSensorFileMatchesInMemorySensorCSVAcrossChunks' started at 2026-12-07 19:54:46.574
+Test Case 'SleepStagingStreamingExportTests.testStreamedSensorFileMatchesInMemorySensorCSVAcrossChunks' passed (0.718 seconds)
+Test Case 'SleepStagingStreamingExportTests.testStreamingWriterMatchesInMemoryDiagnosticsByteForByte' started at 2026-12-07 19:54:47.292
+Test Case 'SleepStagingStreamingExportTests.testStreamingWriterMatchesInMemoryDiagnosticsByteForByte' passed (4.075 seconds)
+Test Case 'SleepStagingStreamingExportTests.testStreamingWriterRefusesEmptyWindowBeforeWritingAnything' started at 2026-12-07 19:54:51.367
+Test Case 'SleepStagingStreamingExportTests.testStreamingWriterRefusesEmptyWindowBeforeWritingAnything' passed (0.001 seconds)
+Test Suite 'SleepStagingStreamingExportTests' passed at 2026-12-07 19:54:51.368
+	 Executed 4 tests, with 0 failures (0 unexpected) in 5.733 (5.733) seconds
+Test Suite 'SleepStagingV2FeatureTests' started at 2026-12-07 19:54:51.368
+Test Case 'SleepStagingV2FeatureTests.testAblationAggregateCSVIsDeterministicAndCorrect' started at 2026-12-07 19:54:51.368
+Test Case 'SleepStagingV2FeatureTests.testAblationAggregateCSVIsDeterministicAndCorrect' passed (0.001 seconds)
+Test Case 'SleepStagingV2FeatureTests.testAblationListIncludesGatedRMSSDAndDefaultsStillEqualV1' started at 2026-12-07 19:54:51.369
+Test Case 'SleepStagingV2FeatureTests.testAblationListIncludesGatedRMSSDAndDefaultsStillEqualV1' passed (5.22 seconds)
+Test Case 'SleepStagingV2FeatureTests.testGatedRMSSDScoresOnlyQuiescentCoveredEpochsAndUngatedDoesNot' started at 2026-12-07 19:54:56.589
+Test Case 'SleepStagingV2FeatureTests.testGatedRMSSDScoresOnlyQuiescentCoveredEpochsAndUngatedDoesNot' passed (6.518 seconds)
+Test Case 'SleepStagingV2FeatureTests.testLeaveOneOutExcludesTheNightItself' started at 2026-12-07 19:55:03.107
+Test Case 'SleepStagingV2FeatureTests.testLeaveOneOutExcludesTheNightItself' passed (0.001 seconds)
+Test Case 'SleepStagingV2FeatureTests.testNNCoverageAndSDNNKnownValues' started at 2026-12-07 19:55:03.108
+Test Case 'SleepStagingV2FeatureTests.testNNCoverageAndSDNNKnownValues' passed (0.002 seconds)
+Test Case 'SleepStagingV2FeatureTests.testNNCoverageGateWithholdsRMSSDWhenCoverageImpossible' started at 2026-12-07 19:55:03.110
+Test Case 'SleepStagingV2FeatureTests.testNNCoverageGateWithholdsRMSSDWhenCoverageImpossible' passed (3.044 seconds)
+Test Case 'SleepStagingV2FeatureTests.testNightHRSummaryFromTraceAndMinimumEpochs' started at 2026-12-07 19:55:06.154
+Test Case 'SleepStagingV2FeatureTests.testNightHRSummaryFromTraceAndMinimumEpochs' passed (2.316 seconds)
+Test Case 'SleepStagingV2FeatureTests.testPersonalBaselineNeedsFiveUsableNightsAndIsRobust' started at 2026-12-07 19:55:08.470
+Test Case 'SleepStagingV2FeatureTests.testPersonalBaselineNeedsFiveUsableNightsAndIsRobust' passed (0.0 seconds)
+Test Case 'SleepStagingV2FeatureTests.testPersonalizedVariantsRunAndConserveDuration' started at 2026-12-07 19:55:08.470
+Test Case 'SleepStagingV2FeatureTests.testPersonalizedVariantsRunAndConserveDuration' passed (8.754 seconds)
+Test Case 'SleepStagingV2FeatureTests.testPriorNightBaselinesNeverUseTheNightOrLaterNights' started at 2026-12-07 19:55:17.225
+Test Case 'SleepStagingV2FeatureTests.testPriorNightBaselinesNeverUseTheNightOrLaterNights' passed (0.001 seconds)
+Test Case 'SleepStagingV2FeatureTests.testSDNNAndNNCountExcludeArtifactBeats' started at 2026-12-07 19:55:17.226
+Test Case 'SleepStagingV2FeatureTests.testSDNNAndNNCountExcludeArtifactBeats' passed (0.001 seconds)
+Test Case 'SleepStagingV2FeatureTests.testTraceCSVHasNewColumnsAndStableWidth' started at 2026-12-07 19:55:17.226
+Test Case 'SleepStagingV2FeatureTests.testTraceCSVHasNewColumnsAndStableWidth' passed (59.866 seconds)
+Test Case 'SleepStagingV2FeatureTests.testTraceCarriesSDNNAndNNCoverageOnlyWhenV2IsEnabled' started at 2026-12-07 19:56:17.093
+Test Case 'SleepStagingV2FeatureTests.testTraceCarriesSDNNAndNNCoverageOnlyWhenV2IsEnabled' passed (4.644 seconds)
+Test Suite 'SleepStagingV2FeatureTests' passed at 2026-12-07 19:56:21.737
+	 Executed 13 tests, with 0 failures (0 unexpected) in 90.368 (90.368) seconds
+Test Suite 'SleepStagingV2Tests' started at 2026-12-07 19:56:21.737
+Test Case 'SleepStagingV2Tests.testAllDefaultV2OptionsReproduceProductionV1' started at 2026-12-07 19:56:21.737
+Test Case 'SleepStagingV2Tests.testAllDefaultV2OptionsReproduceProductionV1' passed (4.411 seconds)
+Test Case 'SleepStagingV2Tests.testDeepLatencyAblationRemovesOnlyThatPenalty' started at 2026-12-07 19:56:26.147
+Test Case 'SleepStagingV2Tests.testDeepLatencyAblationRemovesOnlyThatPenalty' passed (4.487 seconds)
+Test Case 'SleepStagingV2Tests.testDuplicateAndOutOfOrderRecordsDoNotChangeStaging' started at 2026-12-07 19:56:30.634
+Test Case 'SleepStagingV2Tests.testDuplicateAndOutOfOrderRecordsDoNotChangeStaging' passed (6.131 seconds)
+Test Case 'SleepStagingV2Tests.testDurationConservationAcrossAllVariants' started at 2026-12-07 19:56:36.765
+Test Case 'SleepStagingV2Tests.testDurationConservationAcrossAllVariants' passed (60.61 seconds)
+Test Case 'SleepStagingV2Tests.testExtendedTraceDoesNotChangeLabelsForV1OrV2' started at 2026-12-07 19:57:37.376
+Test Case 'SleepStagingV2Tests.testExtendedTraceDoesNotChangeLabelsForV1OrV2' passed (9.974 seconds)
+Test Case 'SleepStagingV2Tests.testFlatnessGateScaleZeroRemovesGatePenalty' started at 2026-12-07 19:57:47.350
+Test Case 'SleepStagingV2Tests.testFlatnessGateScaleZeroRemovesGatePenalty' passed (5.206 seconds)
+Test Case 'SleepStagingV2Tests.testLatchedQuietState3IsNotForcedAwakeButActiveRunIs' started at 2026-12-07 19:57:52.556
+Test Case 'SleepStagingV2Tests.testLatchedQuietState3IsNotForcedAwakeButActiveRunIs' passed (2.709 seconds)
+Test Case 'SleepStagingV2Tests.testLongTelemetryGapIsUnclassifiedNotAwake' started at 2026-12-07 19:57:55.265
+Test Case 'SleepStagingV2Tests.testLongTelemetryGapIsUnclassifiedNotAwake' passed (2.083 seconds)
+Test Case 'SleepStagingV2Tests.testMissingRRNeverCreatesRMSSDTermAndIsFlagged' started at 2026-12-07 19:57:57.347
+Test Case 'SleepStagingV2Tests.testMissingRRNeverCreatesRMSSDTermAndIsFlagged' passed (0.47 seconds)
+Test Case 'SleepStagingV2Tests.testPersonalBaselineIgnoredBelowFiveNightsAndBoundedAbove' started at 2026-12-07 19:57:57.818
+Test Case 'SleepStagingV2Tests.testPersonalBaselineIgnoredBelowFiveNightsAndBoundedAbove' passed (10.434 seconds)
+Test Case 'SleepStagingV2Tests.testRRQualityKnownValueAndGates' started at 2026-12-07 19:58:08.252
+Test Case 'SleepStagingV2Tests.testRRQualityKnownValueAndGates' passed (0.001 seconds)
+Test Case 'SleepStagingV2Tests.testReferenceErrorsAndAggregateStatistics' started at 2026-12-07 19:58:08.253
+Test Case 'SleepStagingV2Tests.testReferenceErrorsAndAggregateStatistics' passed (0.0 seconds)
+Test Case 'SleepStagingV2Tests.testRelativeHRTermRequiresMeasuredQuiescenceAndIsBounded' started at 2026-12-07 19:58:08.253
+Test Case 'SleepStagingV2Tests.testRelativeHRTermRequiresMeasuredQuiescenceAndIsBounded' passed (2.788 seconds)
+Test Case 'SleepStagingV2Tests.testRepeatedRefreshIsStable' started at 2026-12-07 19:58:11.041
+Test Case 'SleepStagingV2Tests.testRepeatedRefreshIsStable' passed (8.795 seconds)
+Test Case 'SleepStagingV2Tests.testReplayIsDeterministicAndCSVShapeIsStable' started at 2026-12-07 19:58:19.836
+Test Case 'SleepStagingV2Tests.testReplayIsDeterministicAndCSVShapeIsStable' passed (113.241 seconds)
+Test Case 'SleepStagingV2Tests.testTransitionAndPriorAblationsKeepConservation' started at 2026-12-07 20:00:13.077
+Test Case 'SleepStagingV2Tests.testTransitionAndPriorAblationsKeepConservation' passed (22.089 seconds)
+Test Suite 'SleepStagingV2Tests' passed at 2026-12-07 20:00:35.167
+	 Executed 16 tests, with 0 failures (0 unexpected) in 253.429 (253.429) seconds
+Test Suite 'debug.xctest' passed at 2026-12-07 20:00:35.167
+	 Executed 117 tests, with 0 failures (0 unexpected) in 370.735 (370.735) seconds
+Test Suite 'All tests' passed at 2026-12-07 20:00:35.167
+	 Executed 117 tests, with 0 failures (0 unexpected) in 370.735 (370.735) seconds
+◇ Test run started.
+↳ Testing Library Version: 6.2.1 (c9d57c83568b06d)
+↳ Target Platform: x86_64-unknown-linux-gnu
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

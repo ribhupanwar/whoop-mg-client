@@ -14,6 +14,15 @@ final class ProfileTests: XCTestCase {
         XCTAssertTrue(edit.waitForExistence(timeout: 5))
         edit.tap()
 
+        let avatar = app.buttons["profile.draftAvatar"]
+        XCTAssertTrue(avatar.waitForExistence(timeout: 5))
+        avatar.tap()
+        let mountain = app.buttons["profile.avatar.mountain.2.fill"]
+        XCTAssertTrue(mountain.waitForExistence(timeout: 5))
+        mountain.tap()
+        XCTAssertEqual(avatar.value as? String, "Mountain",
+                       "Changing the draft avatar must update feedback before Save")
+
         // ProfileEditor uses separate FIRST NAME and LAST NAME fields.
         // The old profile.displayName identifier no longer exists.
         let firstName = app.textFields["FIRST NAME"]
@@ -39,7 +48,8 @@ final class ProfileTests: XCTestCase {
         let moreTab = app.buttons["tab.more"]
         XCTAssertTrue(moreTab.waitForExistence(timeout: 5))
         moreTab.tap()
-        let selected = NSPredicate(format: "value == %@", "Selected")
+        // RootView exposes the selected accessibility trait, not a string value.
+        let selected = NSPredicate(format: "isSelected == true")
         expectation(for: selected, evaluatedWith: moreTab)
         waitForExpectations(timeout: 10)
         let profile = app.buttons["more.profile"]

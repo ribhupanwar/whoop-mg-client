@@ -132,7 +132,8 @@ extension VitalAccuracyV3Tests {
         }
         let valid = (0..<5).map { sample($0, 94, 0.01, 40) }
         let mixed = valid + valid + [sample(6, 99, nil, 40), sample(7, 99, 0.01, nil),
-            sample(8, 99, 0.05, 40)]
+            sample(8, 99, 0.05, 40), sample(9, 99, 0.01, -128),
+            sample(10, 99, 0.01, 34), sample(11, -1, 0.01, 40)]
         let result = OxygenHighSignalEvidence.calculate(mixed)
         XCTAssertEqual(result.acceptedSeconds, 5)
         XCTAssertEqual(result.candidateMean, 94)

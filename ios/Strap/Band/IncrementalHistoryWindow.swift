@@ -56,7 +56,9 @@ struct IncrementalHistoryWindow {
     }
 
     private mutating func trim(newest: Int) {
-        let drop = lowerBound(newest - windowSeconds)
+        let (start, overflow) = newest.subtractingReportingOverflow(windowSeconds)
+        let lower = overflow ? Int.min : start
+        let drop = lowerBound(lower)
         if drop > 0 { samples.removeFirst(drop) }
     }
 

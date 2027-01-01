@@ -1,0 +1,49 @@
+{
+  "checks": [
+    "long GPS gap splits the drawing",
+    "15-second display boundary is inclusive",
+    "recorded pause prevents line joining",
+    "invalid coordinate breaks route continuity",
+    "nonmonotonic timestamps split route",
+    "outside-session GPS is not drawn",
+    "missing end has no invented route domain",
+    "missing end has no invented HR domain",
+    "HR retains recorded nonuniform timestamps and valid bounds",
+    "deduplication preserves first timestamped HR then route fallback",
+    "HR gaps are not interpolated",
+    "drawing helpers leave the saved source arrays intact",
+    "saved-history Foundation duration formatting available"
+  ],
+  "checks_passed": 13,
+  "scope": "Synthetic saved-session presentation; no metric recalculation, native UI or hardware execution",
+  "source_sha256": {
+    "ios/Strap/WorkoutSession.swift": "4b73897f31f5547e6fdce309a80a9e469814ff7e7e6720a8d973e925f6ec4569",
+    "ios/Strap/ActivityDetailView.swift": "e49f88c76796470beab3669c30e13ead937d508841de2bb2c3e3b0a828ffde43"
+  },
+  "generated_source_sha256": "591f177bc40129c3472294b66f6dc392b52447e9f4fc823ee7a3797f581c92cf",
+  "visual_capture_fixture": {
+    "without_flag": {
+      "without_capture_flag_rejected": true
+    },
+    "explicit_capture": {
+      "active_seconds": 1500,
+      "default_route_points": 0,
+      "explicit_capture": true,
+      "hr_samples": 72,
+      "optional_route_points": 148,
+      "route_segment_lengths": [
+        60,
+        33,
+        55
+      ],
+      "sample_label": "SAMPLE RUN \u00b7 UI FIXTURE",
+      "wall_seconds": 1800
+    },
+    "release": {
+      "release_fixture_excluded": true
+    },
+    "source_sha256": "ac4f88e6e3c29c8b650fc1cf13121e64f8e19387eb9a96b4c5e8a594eb3810a8",
+    "scope": "Exact model/fixture/flag construction; no SwiftUI, storage or hardware"
+  },
+  "compiler": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu"
+}

@@ -31,6 +31,9 @@ enum CoachCloudAI {
         Answer the user's actual question directly in their language, including Hinglish.
         For improvement questions, suggest concrete, cautious actions rather than repeating metrics.
         Do not invent measurements, medical diagnoses, sources or browsing capabilities.
+        Separate observations, estimates and recommendations. Avoid causal or diagnostic claims.
+        For training, distinguish completed days from today. Offer an easy or rest option when readiness is uncertain.
+        For HYROX, separate running from station work. Never infer reps, station identity or pace gains from heart rate.
         If measurements are not supplied, state that you cannot see private STRAP data.
         """
         var messagesPayload: [[String: String]] = [

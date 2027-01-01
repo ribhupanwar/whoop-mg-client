@@ -1,0 +1,79 @@
+"""Wire-level diagnostic quality evidence, not an HR/SpO2 admission gate."""
+import struct
+import unittest
+from dataclasses import replace
+
+from whoop.accuracy.quality import SensorQualityMonitor
+from whoop.records import decode_v18
+
+
+def packet(second, q, psnr, motion, words, *, hr=120, alternate=0, flags=0, index=None):
+    raw = bytearray(112)
+    raw[:3] = bytes((0x2F, 18, 0x80))
+    struct.pack_into("<IIH", raw, 3, second if index is None else index, 1_800_000_000 + second, 0)
+    raw[14], raw[15] = hr, 1
+    struct.pack_into("<H", raw, 16, 500)
+    raw[28], raw[29], raw[32] = flags, alternate, q
+    struct.pack_into("<ffff", raw, 33, motion, 0., -1., 0.)
+    struct.pack_into("<hHHH", raw, 65, 3400, *words)
+    raw[100] = raw[101] = psnr % 256
+    decoded = decode_v18(bytes(raw))
+    assert decoded is not None
+    return decoded
+
+
+class R18DiagnosticQualityTests(unittest.TestCase):
+    def test_mutually_exclusive_quality_and_independent_saturation(self):
+        known = (0x50, 0x51, 0x52)
+        no_sat_qualification = (0x50, 0x0C01, 0x0C06)
+        cases = [
+            ("old contradiction", 40, 3, .20, known, 120, 0, 60, 0, 60, 0, 0),
+            ("pSNR conflict with raw quality", 200, 3, .20, no_sat_qualification, 120, 0, 60, 0, 0, 0, 60),
+            ("clean control", 255, 35, .01, known, 120, 60, 0, 0, 60, 0, 0),
+            ("saturated control", 255, 35, .20, (0x4050, 0x51, 0x52), 120, 0, 60, 0, 0, 60, 0),
+            ("quiet poor quality", 40, 3, .01, known, 120, 0, 0, 60, 60, 0, 0),
+            ("unknown saturation", 255, 35, .01, no_sat_qualification, 120, 0, 0, 60, 0, 0, 60),
+            ("ambiguous signed floor", 255, -128, .01, known, 120, 0, 0, 60, 60, 0, 0),
+            ("off-wrist", 255, 35, .01, known, 0, 0, 0, 60, 60, 0, 0),
+        ]
+        for name, q, p, motion, words, hr, good, contaminated, other, non_sat, sat, unknown_sat in cases:
+            with self.subTest(name=name):
+                rows = [packet(i, q, p, motion, words, hr=hr) for i in range(60)]
+                report = SensorQualityMonitor().assess_samples(rows)
+                self.assertEqual(report.reliable_optical_seconds, good)
+                self.assertEqual(report.motion_contaminated_optical_seconds, contaminated)
+                self.assertEqual(report.optical_unqualified_seconds, other)
+                self.assertEqual(report.optical_non_saturated_seconds, non_sat)
+                self.assertEqual(report.optical_saturated_count, sat)
+                self.assertEqual(report.optical_saturation_unknown_seconds, unknown_sat)
+                self.assertEqual(report.optical_assessed_seconds, 60)
+                self.assertEqual(good + contaminated + other, 60)
+                self.assertEqual(non_sat + sat + unknown_sat, 60)
+
+    def test_replays_and_missing_motion_do_not_manufacture_quality(self):
+        good = packet(0, 255, 35, .01, (0x50, 0x51, 0x52), index=4)
+        stale_bad = packet(0, 40, 3, .20, (0x50, 0x51, 0x52), index=3)
+        missing_motion = replace(packet(1, 255, 35, .01, (0x50, 0x51, 0x52)), dynamic_accel_g=None)
+        for rows in ([good, good, stale_bad, missing_motion], [stale_bad, good, missing_motion, good]):
+            with self.subTest(order=rows[0].header.record_index):
+                result = SensorQualityMonitor().assess_samples(rows)
+                self.assertEqual(result.total_samples, 4)  # unrelated packet coverage unchanged
+                self.assertEqual(result.optical_assessed_seconds, 2)
+                self.assertEqual(result.reliable_optical_seconds, 1)
+                self.assertEqual(result.motion_contaminated_optical_seconds, 0)
+                self.assertEqual(result.optical_unqualified_seconds, 1)
+
+    def test_alternate_hr_is_raw_and_never_fills_primary_hr(self):
+        known = (0x50, 0x51, 0x52)
+        for primary in (0, 75):
+            for flags in (0, 128):
+                row = packet(0, 255, -128, .01, known, hr=primary, alternate=120, flags=flags)
+                self.assertEqual(row.heart_rate_alt, 120)
+                self.assertEqual(row.heart_rate, primary)
+                self.assertEqual(row.wearing, primary != 0)
+                self.assertEqual(row.psnr_a, -128)
+                self.assertIsNone(row.available_psnr_a)
+
+if __name__ == "__main__":
+    unittest.main()
+

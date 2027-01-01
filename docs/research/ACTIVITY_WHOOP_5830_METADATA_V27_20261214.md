@@ -1,0 +1,14 @@
+# V27 — targeted upstream metadata and indirect helper follow-up
+
+The exact pinned WHOOP 5.83.0 Ghidra project remains accessible via STRAP-PC. The common upstream entry 0x106a423f8 and inspected helpers 0x106a478e0, 0x106a48b78, 0x106a48c90, 0x106a45a50, 0x106a452a8, 0x106a4e614, 0x106a4c7c8 and 0x106a9c0a0 are not indexed as functions. Queries for two other helpers encountered intermittent connection failure; this is not evidence that the functions are absent.
+
+New live decompilation at 0x106a452e8 establishes an indirect dispatch via a global pointer and a return of the original argument. Ghidra data references establish 0x10b8908d0 -> 0x10b890870, with the +8 slot 0x10b890878 -> 0x106a52548. Adjacent slots 0x10b890880 -> 0x106a52598 and 0x10b890888 -> 0x106a527c4. The directly readable 0x106a52598 copies object fields and retains Swift bridge objects, consistent with a value-management helper, not evidence of motion-feature computation. The +8 target itself is unindexed. No role is assigned to unknown slots. Do not conflate object management or metadata access with signal preprocessing.
+
+Added tools/research/probe_whoop_motion_metadata_v27.py, depending on the unchanged V25 caller scanner beside it. Exact executable size and SHA-256 are verified before processing. The new local read-only probe attempts Swift protocol descriptor names and requirement kinds at the two V26 protocol addresses, field-identifier census on motion/feature-related nominal types, and direct B/BL, indirect BR/BLR and adjacent ADRP/ADD references to the two witness-table bases within ten selected linker spans. It explicitly reports unsupported or unresolved metadata and bounded results, and never exports raw executable bytes, model weights or personal data. Static metadata and instruction encodings do not prove runtime reachability, named witness-slot assignments, feature channel order or physical units.
+
+Six synthetic unittest methods passed in Linux: signed immediates, direct/indirect branches, ADRP/ADD table address recovery, field records, protocol metadata and bounds, unsupported indirect relative pointers. Source Git blob 4f7bda67a56501d266b143af8fe31f8f3164e477 matches the tested source; V25 dependency remains 504915abaa59b9bb8e8284b9d6e5ed6e156ff86e. Run locally:
+
+    python tools/research/probe_whoop_motion_metadata_v27.py --self-test
+    python tools/research/probe_whoop_motion_metadata_v27.py PRIVATE_WHOOP_5830.ipa
+
+No actual execution of the new probe against the original IPA in this turn: the scoped bridge does not execute arbitrary scripts. Obtain the owner-run report before assigning channel semantics. Exact 9/11 features, resampling, final repetition aggregation and general sport-classifier producer remain unresolved. No new classifier or production code change, BLE writes, physiology changes or proprietary model import. This PR is a research draft.

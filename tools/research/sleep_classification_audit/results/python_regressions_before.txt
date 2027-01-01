@@ -1,0 +1,102 @@
+test_boundary_epochs_are_clipped_and_use_actual_duration (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_boundary_epochs_are_clipped_and_use_actual_duration) ... FAIL
+test_fully_observed_window_duration_remains_exact (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_fully_observed_window_duration_remains_exact) ... ok
+test_gravity_discontinuity_is_not_a_measured_jerk (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_gravity_discontinuity_is_not_a_measured_jerk) ... FAIL
+test_hmm_runs_do_not_cross_an_unclassified_epoch (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_hmm_runs_do_not_cross_an_unclassified_epoch) ... FAIL
+test_long_partial_night_retains_measured_hour_with_reason (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_long_partial_night_retains_measured_hour_with_reason) ... FAIL
+test_missing_boundaries_are_not_extended (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_missing_boundaries_are_not_extended) ... FAIL
+test_missing_middle_is_not_credited_to_either_stage (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_missing_middle_is_not_credited_to_either_stage) ... FAIL
+test_one_hr_per_epoch_is_not_full_coverage (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_one_hr_per_epoch_is_not_full_coverage) ... FAIL
+test_subthreshold_epoch_remains_unclassified_even_if_night_passes (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_subthreshold_epoch_remains_unclassified_even_if_night_passes) ... FAIL
+
+======================================================================
+FAIL: test_boundary_epochs_are_clipped_and_use_actual_duration (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_boundary_epochs_are_clipped_and_use_actual_duration)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 52, in test_boundary_epochs_are_clipped_and_use_actual_duration
+    self.assertEqual([f.start for f in feats], [BASE + 7, BASE + 30, BASE + 60])
+AssertionError: Lists differ: [1800000030, 1800000060] != [1800000007, 1800000030, 1800000060]
+
+First differing element 0:
+1800000030
+1800000007
+
+Second list contains 1 additional elements.
+First extra element 2:
+1800000060
+
+- [1800000030, 1800000060]
++ [1800000007, 1800000030, 1800000060]
+?  ++++++++++++
+
+
+======================================================================
+FAIL: test_gravity_discontinuity_is_not_a_measured_jerk (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_gravity_discontinuity_is_not_a_measured_jerk)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 59, in test_gravity_discontinuity_is_not_a_measured_jerk
+    self.assertEqual(feats[0].jerk_max, 0.0)
+AssertionError: 1.0 != 0.0
+
+======================================================================
+FAIL: test_hmm_runs_do_not_cross_an_unclassified_epoch (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_hmm_runs_do_not_cross_an_unclassified_epoch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 72, in test_hmm_runs_do_not_cross_an_unclassified_epoch
+    self.assertEqual(set(lengths), {8, 11})
+AssertionError: Items in the first set but not the second:
+19
+Items in the second set but not the first:
+8
+11
+
+======================================================================
+FAIL: test_long_partial_night_retains_measured_hour_with_reason (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_long_partial_night_retains_measured_hour_with_reason)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 78, in test_long_partial_night_retains_measured_hour_with_reason
+    self.assertAlmostEqual(result.total_min, 60.0)
+AssertionError: 0.0 != 60.0 within 7 places (60.0 difference)
+
+======================================================================
+FAIL: test_missing_boundaries_are_not_extended (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_missing_boundaries_are_not_extended)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 32, in test_missing_boundaries_are_not_extended
+    self.assertEqual(result.segments[0].start_unix, BASE + 60)
+AssertionError: 1800000000 != 1800000060
+
+======================================================================
+FAIL: test_missing_middle_is_not_credited_to_either_stage (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_missing_middle_is_not_credited_to_either_stage)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 25, in test_missing_middle_is_not_credited_to_either_stage
+    self.assertAlmostEqual(result.total_min, 8.0)
+AssertionError: 10.0 != 8.0 within 7 places (2.0 difference)
+
+======================================================================
+FAIL: test_one_hr_per_epoch_is_not_full_coverage (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_one_hr_per_epoch_is_not_full_coverage)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 38, in test_one_hr_per_epoch_is_not_full_coverage
+    self.assertEqual(result.segments, [])
+AssertionError: Lists differ: [StageSegment(start_unix=1800000000, end_unix=1800000600, stage='light')] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+StageSegment(start_unix=1800000000, end_unix=1800000600, stage='light')
+
+- [StageSegment(start_unix=1800000000, end_unix=1800000600, stage='light')]
++ []
+
+======================================================================
+FAIL: test_subthreshold_epoch_remains_unclassified_even_if_night_passes (test_sleep_classification_correctness.SleepClassificationCorrectnessTests.test_subthreshold_epoch_remains_unclassified_even_if_night_passes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/scratch/cbff655a086e/strap/tests/test_sleep_classification_correctness.py", line 45, in test_subthreshold_epoch_remains_unclassified_even_if_night_passes
+    self.assertEqual(result.segments[0].start_unix, BASE + 30)
+AssertionError: 1800000000 != 1800000030
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.070s
+
+FAILED (failures=8)

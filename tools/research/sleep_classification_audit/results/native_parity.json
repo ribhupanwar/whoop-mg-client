@@ -1,0 +1,3238 @@
+{
+  "evidence": "Direct native Swift versus Python on identical generated input cases; see unresolved differences. Not PSG validation.",
+  "numeric_tolerance": {
+    "absolute": 1e-08,
+    "relative": 1e-06
+  },
+  "native_output_sha256": "367bef0013bb2026e6293cc86cbd57cf9540fa8e578217be04fcfacf2169459e",
+  "cases": [
+    {
+      "name": "constant_hr_gravity",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "partial_boundaries",
+      "python_trace_count": 31,
+      "swift_trace_count": 31,
+      "common_epochs": 31,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.116666666666667,
+          "swift": 15.116666666666667,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 31,
+          "swift": 31,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 31,
+          "compared": 31,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "missing_motion",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "missing_hr_all",
+      "python_trace_count": 0,
+      "swift_trace_count": 0,
+      "common_epochs": 0,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 0,
+          "swift": 0,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {},
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "hr_below_swift_floor",
+      "python_trace_count": 30,
+      "swift_trace_count": 0,
+      "common_epochs": 0,
+      "python_only_epoch_count": 30,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 0,
+          "matches": false
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 0,
+          "matches": false
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 0,
+          "matches": false
+        }
+      },
+      "segments_match": false,
+      "fields": {
+        "clock": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepGatePenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepLatencyPenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "endUnixExclusive": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "finalStage": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hr": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hrFlat11": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hrVar": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "jerkMax": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "lightEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localHRZ": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localWinnerAfterGuard": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "remEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "remLatencyPenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "respReg": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "zMove": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "zVar": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "hr_at_floor",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "hr_above_swift_ceiling",
+      "python_trace_count": 30,
+      "swift_trace_count": 0,
+      "common_epochs": 0,
+      "python_only_epoch_count": 30,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 0,
+          "matches": false
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 0,
+          "matches": false
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 0,
+          "matches": false
+        }
+      },
+      "segments_match": false,
+      "fields": {
+        "clock": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepGatePenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepLatencyPenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "endUnixExclusive": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "finalStage": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hr": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hrFlat11": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hrVar": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "jerkMax": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "lightEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localHRZ": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localWinnerAfterGuard": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "remEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "remLatencyPenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "respReg": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "zMove": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "zVar": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "off_wrist",
+      "python_trace_count": 30,
+      "swift_trace_count": 0,
+      "common_epochs": 0,
+      "python_only_epoch_count": 30,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 0,
+          "matches": false
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 0,
+          "matches": false
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 0,
+          "matches": false
+        }
+      },
+      "segments_match": false,
+      "fields": {
+        "clock": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepGatePenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "deepLatencyPenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "endUnixExclusive": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "finalStage": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hr": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hrFlat11": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "hrVar": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "jerkMax": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "lightEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localHRZ": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localWinnerAfterGuard": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "remEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "remLatencyPenalty": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "respReg": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "zMove": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        },
+        "zVar": {
+          "matched": 0,
+          "compared": 0,
+          "max_abs_difference": null
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "hr_variable",
+      "python_trace_count": 120,
+      "swift_trace_count": 120,
+      "common_epochs": 120,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 59.0,
+          "swift": 59,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 120,
+          "swift": 120,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 3.552713678800501e-15
+        },
+        "deepGatePenalty": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 6.661338147750939e-16
+        },
+        "localWinnerAfterGuard": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 1.7763568394002505e-15
+        },
+        "remLatencyPenalty": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 3.552713678800501e-15
+        },
+        "zMove": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 120,
+          "compared": 120,
+          "max_abs_difference": 3.552713678800501e-15
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "hr_middle_gap",
+      "python_trace_count": 27,
+      "swift_trace_count": 27,
+      "common_epochs": 27,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 13.5,
+          "swift": 13.5,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 27,
+          "swift": 27,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 0.9,
+          "swift": 0.9,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 27,
+          "compared": 27,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "sparse_hr",
+      "python_trace_count": 0,
+      "swift_trace_count": 0,
+      "common_epochs": 0,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 0,
+          "swift": 0,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 0.03333333333333333,
+          "swift": 0.03333333333333333,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {},
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "gap_during_onset",
+      "python_trace_count": 29,
+      "swift_trace_count": 29,
+      "common_epochs": 29,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 14.5,
+          "swift": 14.5,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 29,
+          "swift": 29,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 0.9666666666666667,
+          "swift": 0.9666666666666667,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 29,
+          "compared": 29,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "partial_motion",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "isolated_gravity_spike",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 14.5,
+          "swift": 14.5,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.5,
+          "swift": 0.5,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 8.881784197001252e-16
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 3.552713678800501e-15
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 2.6645352591003757e-15
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "dynamic_accel_only",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 0,
+          "matches": false
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 15,
+          "matches": false
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": false,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 6.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [
+        {
+          "field": "finalStage",
+          "epoch_start": 1800000000,
+          "python": "light",
+          "swift": "wake"
+        },
+        {
+          "field": "localWinnerAfterGuard",
+          "epoch_start": 1800000000,
+          "python": "light",
+          "swift": "wake"
+        },
+        {
+          "field": "localWinnerBeforeGuard",
+          "epoch_start": 1800000000,
+          "python": "light",
+          "swift": "wake"
+        },
+        {
+          "field": "sequenceWinner",
+          "epoch_start": 1800000000,
+          "python": "light",
+          "swift": "wake"
+        },
+        {
+          "field": "wakeEmission",
+          "epoch_start": 1800000000,
+          "python": -2.3025850929940455,
+          "swift": 3.6974149070059545
+        }
+      ],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "rr_one_per_second",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 8.881784197001252e-16
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 4.440892098500626e-16
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "rr_multiple_per_second",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 3.087501505945676
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 24,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 3.087501505945675
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 0.5930898170562815
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [
+        {
+          "field": "deepEmission",
+          "epoch_start": 1800000000,
+          "python": -7.95897079138093,
+          "swift": -6.200195309416321
+        },
+        {
+          "field": "localWinnerBeforeGuard",
+          "epoch_start": 1800000060,
+          "python": "rem",
+          "swift": "light"
+        },
+        {
+          "field": "remEmission",
+          "epoch_start": 1800000000,
+          "python": -4.028640562498362,
+          "swift": -5.787416044462971
+        },
+        {
+          "field": "respReg",
+          "epoch_start": 1800000000,
+          "python": 0.4856639674138264,
+          "swift": 0.48131870019553397
+        }
+      ],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "rr_packet_gaps",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 3.0932082408488597
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 22,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 3.0932082408488606
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 0,
+          "compared": 30,
+          "max_abs_difference": 0.6542653104793308
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [
+        {
+          "field": "deepEmission",
+          "epoch_start": 1800000000,
+          "python": -6.671552321563009,
+          "swift": -7.729205793181542
+        },
+        {
+          "field": "localWinnerBeforeGuard",
+          "epoch_start": 1800000060,
+          "python": "rem",
+          "swift": "light"
+        },
+        {
+          "field": "remEmission",
+          "epoch_start": 1800000000,
+          "python": -5.316059032316284,
+          "swift": -4.25840556069775
+        },
+        {
+          "field": "respReg",
+          "epoch_start": 1800000000,
+          "python": 0.14411542405604488,
+          "swift": 0.4802417956678958
+        }
+      ],
+      "all_common_fields_match": false
+    },
+    {
+      "name": "rr_invalid",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "timestamp_discontinuity",
+      "python_trace_count": 20,
+      "swift_trace_count": 20,
+      "common_epochs": 20,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 10.0,
+          "swift": 10,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 20,
+          "swift": 20,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 0.6666666666666666,
+          "swift": 0.6666666666666666,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "deepGatePenalty": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "hrFlat11": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "hrVar": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "jerkMax": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "localWinnerAfterGuard": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "remLatencyPenalty": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "zMove": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 20,
+          "compared": 20,
+          "max_abs_difference": 0.0
+        }
+      },
+      "first_mismatch_by_field": [],
+      "all_common_fields_match": true
+    },
+    {
+      "name": "duplicate_packets",
+      "python_trace_count": 30,
+      "swift_trace_count": 30,
+      "common_epochs": 30,
+      "python_only_epoch_count": 0,
+      "swift_only_epoch_count": 0,
+      "summary": {
+        "deepMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "lightMinutes": {
+          "python": 15.0,
+          "swift": 15,
+          "matches": true
+        },
+        "remMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "wakeMinutes": {
+          "python": 0.0,
+          "swift": 0,
+          "matches": true
+        },
+        "epochs": {
+          "python": 30,
+          "swift": 30,
+          "matches": true
+        },
+        "hrCoverage": {
+          "python": 1.0,
+          "swift": 1,
+          "matches": true
+        }
+      },
+      "segments_match": true,
+      "fields": {
+        "clock": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 2.842170943040401e-14
+        },
+        "deepGatePenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "deepLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "endUnixExclusive": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0
+        },
+        "finalStage": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "flatPercentile": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "hr": {
+          "matched": 26,
+          "compared": 30,
+          "max_abs_difference": 10.0
+        },
+        "hrFlat11": {
+          "matched": 12,
+          "compared": 30,
+          "max_abs_difference": 4.366509324596474
+        },
+        "hrVar": {
+          "matched": 18,
+          "compared": 30,
+          "max_abs_difference": 4.994327848429226
+        },
+        "jerkMax": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "lightEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "localHRZ": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 1.3322676295501878e-15
+        },
+        "localWinnerAfterGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "localWinnerBeforeGuard": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "moveFrac": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "remEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 1.554312234475219e-14
+        },
+        "remLatencyPenalty": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "respReg": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "sequenceWinner": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": null
+        },
+        "wakeEmission": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 4.440892098500626e-16
+        },
+        "zMove": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 0.0
+        },
+        "zVar": {
+          "matched": 30,
+          "compared": 30,
+          "max_abs_difference": 2.6423307986078726e-14
+        }
+      },
+      "first_mismatch_by_field": [
+        {
+          "field": "hr",
+          "epoch_start": 1800000090,
+          "python": 66.66666666666667,
+          "swift": 73.33333333333333
+        },
+        {
+          "field": "hrFlat11",
+          "epoch_start": 1800000000,
+          "python": 4.366509324596579,
+          "swift": 8.733018649193053
+        },
+        {
+          "field": "hrVar",
+          "epoch_start": 1800000000,
+          "python": 4.969039949999496,
+          "swift": 9.938079899999085
+        }
+      ],
+      "all_common_fields_match": false
+    }
+  ]
+}

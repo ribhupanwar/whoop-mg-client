@@ -1,0 +1,58 @@
+{
+  "started_at_utc": "2026-12-07T14:46:08.389826+00:00",
+  "mode": "after",
+  "source_ref": "5ef3e32d442843d3a469af88110c03565fad90c8",
+  "resolved_commit_or_worktree_head": "5ef3e32d442843d3a469af88110c03565fad90c8",
+  "working_tree_note": null,
+  "swift_version": "Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: x86_64-unknown-linux-gnu",
+  "compiler_binary_sha256": "24514ac55043851281d1e0ca70e5345dd064344d8dbd095ceee7cf4379d40ad6",
+  "script_sha256": "8b76b4ae8d42591f2cdf1498e0d6682e1d840568b7b4a9bceacf3084ce156816",
+  "fixture_sha256": "6428bdc070569361ee6376eabfab2f901616835d54d00ca27458c4196c1605da",
+  "fixture": {
+    "records": 8,
+    "spacing_seconds": 1800,
+    "synthetic": true,
+    "independent_sleep_labels": false,
+    "expected_sleep_windows": 0
+  },
+  "TZ": "UTC",
+  "sources": {
+    "ios/Strap/Analysis/AnalysisTypes.swift": "8f466dd2fd43575563925db7cb6a92bc8ad8226cb58eea09849645a4d50e3c30",
+    "ios/Strap/Analysis/Hrv.swift": "afbbc715d6713ccf3649c404111f3a36b4a50c5c2f52a16ee57390da1a2ac76d",
+    "ios/Strap/Analysis/SleepDetect.swift": "f8cdc5ddf30820e69946999d1380e12446b692aafc791bf79240edbc43629dae",
+    "ios/Strap/Analysis/SleepStager.swift": "ec1d1687fa6a6a541a8546f384108222065cadbedf64129e99dc428954de3e8f",
+    "ios/Strap/Protocol/V18Record.swift": "751c4ebd24b8c4d862266e8250e28fc725bb3b4c1bfd82465fa2329bb8d5afad",
+    "ios/Strap/Protocol/Gen5Frame.swift": "bfbe81994f4c79e8ce603665eb4b8e9ffb8e224adcbb9fdebbcd846f91997131",
+    "ios/Strap/Protocol/BandChecksums.swift": "cc41bf9b70012acfef995cef422beb28dfd79d96b316cd12c2de236dbba69ad2",
+    "ios/Strap/Band/HistoricalCaptureRecovery.swift": "3758ba234fe5df82bbad5915ff0deaa4b1d8048890bd57245e74a141483f17e2",
+    "ios/Shared/ActivityKind.swift": "2dff7cbbf7586feeb243003454f6e03e5f6cc7e3646fabf9acda0f8a9b1d809d",
+    "ios/Strap/Band/BandLink.swift": "ad3fa95eaac086a22f780dbeb92a7197a1978f614779ddb99cc46a610caca6e0",
+    "ios/Strap/Band/BandHardwareEventDecoder.swift": "17f758f0f0882241d067ab22d3f8e492153c58ee98c44c88e0ffc91d69548fbd",
+    "tools/replay_sleep_export.swift": "c80509e581b8dc7fdd14e1d2b778affb63b59613b09fc9cf59c58c4c9e21203f",
+    "ios/Strap/Analysis/SleepStagerPersonalization.swift": "cd2c0b53e7ea6e7d8ca24c0d9fc8cb3e13c1f5ba68a7bc49981e4086be7591a3",
+    "ios/Strap/Analysis/SleepStagerReplay.swift": "8f36169ed76a2f1ce46ce18b5dc7a29d99305f2d724412ff516e023c3d5ea02b"
+  },
+  "optional_shadow_sources": [
+    "ios/Strap/Analysis/SleepStagerPersonalization.swift",
+    "ios/Strap/Analysis/SleepStagerReplay.swift"
+  ],
+  "repository_mutated_by_runner": false,
+  "app_swift_changed_by_fix": false,
+  "full_ios_build": false,
+  "device_or_psg_validation": false,
+  "merged_helper_selection": {
+    "original_path": "ios/Strap/Band/HistoricalCaptureRecovery.swift",
+    "first_line": 1,
+    "last_line": 15,
+    "appended_suffix": "}\n",
+    "compiled_sha256_after_fix": "a0f9a6ee74ee1b2d8342eca42fd9b814a5f097bf1d8e18d51465704f375905f2",
+    "used_by_before_script": false
+  },
+  "exit_code": 0,
+  "finished_at_utc": "2026-12-07T14:47:20.511819+00:00",
+  "stdout_sha256": "c61fd094d7b136597c9144f8afe29f87c0e220da0815c78a9a27b04ddde29155",
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "observed_records": 8,
+  "observed_sleep_windows": 0,
+  "smoke_assertions_passed": true
+}
