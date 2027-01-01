@@ -423,6 +423,26 @@ class V18Sample:
         return None if self.sleep_state_byte is None else (self.sleep_state_byte >> 6) & 3
 
     @property
+    def strap_fit_state_raw(self) -> int | None:
+        """STRAP_FIT_DETECTOR (0x000af1dc) state 0..3 from inner[73] bits 2..3.
+
+        50.41.1.0 trace: 0x58c86 -> 0x58d02 -> 0x4f408. Matches Swift
+        V18Sample.strapFitStateRaw. Diagnostic-only (not score-gating).
+        """
+        if self.sleep_state_byte is None:
+            return None
+        return (self.sleep_state_byte >> 2) & 0x03
+
+    @property
+    def strap_fit_state2_flag(self) -> bool | None:
+        """True when inner[25] bit 3 (0x08) is set; matches fit==2 in 50.41.1.0 (0x58d08)
+        and 217,975/217,975 seconds on live 50.44.1.0 telemetry. Diagnostic-only.
+        """
+        if self.cardiac_flags is None:
+            return None
+        return (self.cardiac_flags & 0x08) != 0
+
+    @property
     def step_source_provenance(self) -> str:
         """Provenance of R18 step_motion_counter from inner[56] & 0x10."""
         override = self.step_override_candidate

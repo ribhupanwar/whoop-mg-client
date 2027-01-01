@@ -68,6 +68,46 @@ class QualityReport:
     optical_non_saturated_seconds: int = 0
     optical_saturation_unknown_seconds: int = 0
     optical_unqualified_seconds: int = 0
+    # Shadow-only R18 inner[105..108] log-variance diagnostic metadata.
+    # Proven in Maverick 50.41.1.0 (0x63d08->logf, 0x589d4, 0x4f336) as
+    # ln(pdaf_filter.variance [Hz^2]); sigma_bpm = 60 * exp(lv / 2).
+    # Validated on 50.44.1.0 telemetry (non-overlapping AUC 0.9026-0.9296;
+    # sleep-2 0.9727-0.9766). Never score-gating.
+    signal_quality_log_variance_median: float | None = None
+    signal_quality_log_variance_assessed_seconds: int = 0
+    signal_quality_log_variance_elevated_seconds: int = 0
+    signal_quality_log_variance_threshold: float = -5.2
+    pdaf_hr_sigma_bpm_median: float | None = None
+
+
+def pdaf_hr_sigma_bpm(log_variance: float | None) -> float | None:
+    """Convert R18 inner[105..108] ln(Var[Hz^2]) to HR tracker 1-sigma in BPM.
+
+    50.41.1.0 firmware trace: 0x63d08 passes pdaf_filter.variance (Hz^2) to
+    natural logf (0xabfb8 -> 0xac374); 0x63d56 scales pdaf_filter.state by 60.
+    Diagnostic-only; returns None for missing, non-finite, or implausible inputs.
+    """
+    if log_variance is None or not math.isfinite(log_variance) or not (-20.0 <= log_variance <= 20.0):
+        return None
+    return round(60.0 * math.exp(log_variance / 2.0), 3)
+
+
+def pdaf_uncertainty_tier(log_variance: float | None) -> str | None:
+    """Classify R18 PDAF log-variance into empirical dispersion tiers (non-gating).
+
+    Tiers align with cross-stream Type-40 BLE live RR validation (n=98,349;
+    separate telemetry stream, NOT clinical ECG/PSG). Returns None for
+    missing, non-finite, or implausible inputs.
+    """
+    if log_variance is None or not math.isfinite(log_variance) or not (-20.0 <= log_variance <= 20.0):
+        return None
+    if log_variance <= -5.2:
+        return "calibrated_band"
+    if log_variance <= -4.5:
+        return "elevated_dispersion"
+    if log_variance <= -3.5:
+        return "high_dispersion"
+    return "multimodal_jump_risk"
 
 
 class SensorQualityMonitor:
@@ -201,7 +241,15 @@ class SensorQualityMonitor:
         # positive signal-quality evidence. Do not use these for physiology.
         optical_rows = _canonical_by_unix(sorted_samples)
         motion_contam_opt = reliable_opt = non_saturated = saturation_unknown = 0
+        log_var_values: list[float] = []
+        log_var_threshold = -5.2
+        log_var_elevated = 0
         for row in optical_rows:
+            lv = row.signal_quality_log_variance
+            if lv is not None and math.isfinite(lv):
+                log_var_values.append(lv)
+                if lv >= log_var_threshold:
+                    log_var_elevated += 1
             saturation = row.optical_saturated
             motion = row.dynamic_accel_g
             quality = row.optical_quality_raw
@@ -296,4 +344,17 @@ class SensorQualityMonitor:
             optical_non_saturated_seconds=non_saturated,
             optical_saturation_unknown_seconds=saturation_unknown,
             optical_unqualified_seconds=len(optical_rows) - reliable_opt - motion_contam_opt,
+            signal_quality_log_variance_median=(
+                round(float(statistics.median(log_var_values)), 4)
+                if log_var_values
+                else None
+            ),
+            signal_quality_log_variance_assessed_seconds=len(log_var_values),
+            signal_quality_log_variance_elevated_seconds=log_var_elevated,
+            signal_quality_log_variance_threshold=log_var_threshold,
+            pdaf_hr_sigma_bpm_median=(
+                pdaf_hr_sigma_bpm(float(statistics.median(log_var_values)))
+                if log_var_values
+                else None
+            ),
         )
