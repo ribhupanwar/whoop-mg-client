@@ -1433,4 +1433,220 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         XCTAssertEqual(decoded.shadowGymSetCount, 0)
         XCTAssertEqual(decoded.shadowGymRepCount, 0)
     }
+
+    func testAutomaticContinuousWalkAdmissionUsesExistingFloorWithoutChangingMotionEvidence() throws {
+        typealias Continuous = ContinuousActivityIntelligence
+        let floor = ActivityDetect.walkWorkoutMinSessionS
+        XCTAssertEqual(floor, 600)
+
+        func candidate(seconds: Int, sport: Continuous.SportKind = .walking,
+                       provenance: FirmwareMotionTelemetry.MotionSourceProvenance) -> Continuous.ContinuousSession {
+            Continuous.ContinuousSession(
+                startUnix: 100_000, endUnix: 100_000 + seconds - 1,
+                sport: sport, confidence: 0.90, provenance: provenance,
+                meanHRBPM: 110, meanDynAccelG: 0.18,
+                pausedSeconds: 0, orientationChanges: 2, spectralConsistencyCPM: nil,
+                stepDelta: 2 * seconds
+            )
+        }
+
+        // Synthetic office-to-parking movement, not a claim about the person's
+        // cadence or sensors. Even good motion evidence is not automatically a workout.
+        for provenance in [FirmwareMotionTelemetry.MotionSourceProvenance.unavailable,
+                           .r22Tag6Fallback, .r21Primary] {
+            for seconds in [120, 420, floor - 1] {
+                let movement = candidate(seconds: seconds, provenance: provenance)
+                let original = movement
+                let projected = try XCTUnwrap(AppStore.userFacingActivitySession(from: movement))
+                XCTAssertEqual(projected.kind, "walk")
+                XCTAssertEqual(projected.durationS, seconds)
+                XCTAssertEqual(projected.steps, movement.stepDelta)
+                XCTAssertTrue(AppStore.automaticContinuousWorkoutsForAdmission(from: [movement]).isEmpty)
+                XCTAssertEqual(movement, original, "Motion analysis evidence must not be rewritten")
+            }
+
+            for seconds in [floor, floor + 1, 900] {
+                let walking = candidate(seconds: seconds, provenance: provenance)
+                let admissions = AppStore.automaticContinuousWorkoutsForAdmission(from: [walking])
+                let admitted = try XCTUnwrap(admissions.first)
+                let projection = try XCTUnwrap(AppStore.userFacingActivitySession(from: walking))
+                XCTAssertEqual(admissions, [projection])
+                XCTAssertEqual(admitted, projection)
+                XCTAssertEqual(admitted.durationS, seconds)
+                XCTAssertEqual(admitted.steps, walking.stepDelta)
+            }
+        }
+
+        // This existing walking rule is not a new floor for any other sport.
+        for sport in Continuous.SportKind.allCases where sport != .walking {
+            let movement = candidate(seconds: 420, sport: sport, provenance: .r21Primary)
+            let projected = AppStore.userFacingActivitySession(from: movement).map { [$0] } ?? []
+            XCTAssertEqual(AppStore.automaticContinuousWorkoutsForAdmission(from: [movement]), projected)
+        }
+    }
+
+    func testAutomaticWalkAdmissionNeverPromotesAnOverlapLoser() throws {
+        typealias Continuous = ContinuousActivityIntelligence
+        func movement(start: Int = 100_000, seconds: Int, sport: Continuous.SportKind = .walking,
+                      provenance: FirmwareMotionTelemetry.MotionSourceProvenance) -> Continuous.ContinuousSession {
+            .init(startUnix: start, endUnix: start + seconds - 1, sport: sport,
+                  confidence: 0.90, provenance: provenance, meanHRBPM: 110,
+                  meanDynAccelG: 0.18, pausedSeconds: 0, orientationChanges: 2,
+                  spectralConsistencyCPM: nil, stepDelta: 2 * seconds)
+        }
+        let shortWinner = movement(seconds: 420, provenance: .r21Primary)
+        let longerLoser = movement(start: 100_030, seconds: 600, provenance: .r22Tag6Fallback)
+        let otherKindLoser = movement(start: 100_030, seconds: 420, sport: .running,
+                                      provenance: .r22Tag6Fallback)
+        let disjoint = movement(start: 102_000, seconds: 420, sport: .running, provenance: .r21Primary)
+        let projectedShort = try XCTUnwrap(AppStore.userFacingActivitySession(from: shortWinner))
+        let projectedDisjoint = try XCTUnwrap(AppStore.userFacingActivitySession(from: disjoint))
+
+        // The old rank/overlap reducer chooses the short walk in either
+        // input order. A duration gate must not let the prior loser through.
+        for loser in [longerLoser, otherKindLoser] {
+            for overlapOrder in [[shortWinner, loser], [loser, shortWinner]] {
+                let original = AppStore.deduplicateContinuousCandidates(
+                    overlapOrder.compactMap(AppStore.userFacingActivitySession(from:)))
+                XCTAssertEqual(original, [projectedShort])
+                XCTAssertTrue(AppStore.automaticContinuousWorkoutsForAdmission(from: overlapOrder).isEmpty)
+
+                let withDisjoint = overlapOrder + [disjoint]
+                let allOriginal = AppStore.deduplicateContinuousCandidates(
+                    withDisjoint.compactMap(AppStore.userFacingActivitySession(from:)))
+                XCTAssertEqual(allOriginal, [projectedShort, projectedDisjoint])
+                XCTAssertEqual(AppStore.automaticContinuousWorkoutsForAdmission(from: withDisjoint), [projectedDisjoint])
+            }
+        }
+
+        // Preserve eligible original winners, even where a short walk was
+        // present: neither rank priority nor nonwalking admission changes.
+        let weakerShort = movement(seconds: 420, provenance: .unavailable)
+        for winner in [longerLoser, otherKindLoser] {
+            let projectedWinner = try XCTUnwrap(AppStore.userFacingActivitySession(from: winner))
+            for ordered in [[weakerShort, winner], [winner, weakerShort]] {
+                let original = AppStore.deduplicateContinuousCandidates(
+                    ordered.compactMap(AppStore.userFacingActivitySession(from:)))
+                XCTAssertEqual(original, [projectedWinner])
+                XCTAssertEqual(AppStore.automaticContinuousWorkoutsForAdmission(from: ordered), original)
+            }
+        }
+    }
+
+    func testAutomaticContinuousAdmissionPreservesRetainedCorrectedAndExplicitActivityArchives() throws {
+        func verifyIsolatedArchive() throws {
+            let suite = "strap.continuous.walk.admission.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = ActivityStore(defaults: defaults)
+            let start = 1_800_000_000
+
+            func movement(_ offset: Int, seconds: Int,
+                          sport: ContinuousActivityIntelligence.SportKind = .walking,
+                          provenance: FirmwareMotionTelemetry.MotionSourceProvenance = .r21Primary) -> ContinuousActivityIntelligence.ContinuousSession {
+                ContinuousActivityIntelligence.ContinuousSession(
+                    startUnix: start + offset, endUnix: start + offset + seconds - 1,
+                    sport: sport, confidence: 0.90, provenance: provenance,
+                    meanHRBPM: 110, meanDynAccelG: 0.18, pausedSeconds: 0,
+                    orientationChanges: 2, spectralConsistencyCPM: nil, stepDelta: 2 * seconds
+                )
+            }
+
+            // A short detection already saved on an older build and explicitly edited.
+            let oldMovement = movement(0, seconds: 420, provenance: .unavailable)
+            var retained = try XCTUnwrap(AppStore.userFacingActivitySession(from: oldMovement))
+            retained.correctionID = "fixture-correction"
+            store.mergeDetected([retained])
+            let correction = AppStore.DetectedActivityCorrection(
+                sessionKey: retained.effectiveCorrectionKey,
+                startUnix: retained.startUnix, endUnix: retained.endUnix,
+                kindRaw: ActivityKind.walk.rawValue, updatedAtUnix: Double(start + 600)
+            )
+            let correctionBytes = try JSONEncoder().encode([correction])
+            let legacyLabels = ["band-\(retained.startUnix)": ActivityKind.walk.rawValue]
+            defaults.set(correctionBytes, forKey: AppStore.detectedLabelCorrectionsV2Key)
+            defaults.set(legacyLabels, forKey: AppStore.detectedLabelOverrideKey)
+
+            let manual = ManualActivity(dateKey: "synthetic", kind: .walk,
+                                        name: "Intentional short walk", minutes: 7)
+            XCTAssertTrue(store.save(manual))
+            let measured = LiveActivityRecord(dateKey: "synthetic", startedUnix: start + 1_000,
+                                              endedUnix: start + 1_420, meanHR: 110, maxHR: 130,
+                                              beats: 20, hrv: .empty, zoneSeconds: [])
+            XCTAssertEqual(store.saveLive(measured), .persisted(measured.id))
+            let imported = WhoopWorkout(id: "fixture-import", sportName: "Walk",
+                                        startUnix: start + 2_000, endUnix: start + 2_420,
+                                        strain: nil, averageHeartRate: nil)
+            store.mergeWhoopWorkouts([imported])
+
+            let sourceKeys = ["strap.activities.v1", "strap.live.sessions.v1",
+                              "strap.whoop.official.workouts.v1"]
+            let originalSourceBytes = try sourceKeys.map { try XCTUnwrap(defaults.data(forKey: $0)) }
+            let retainedBytes = try XCTUnwrap(defaults.data(forKey: "strap.detected.activities.v1"))
+            let highShort = movement(0, seconds: 420)
+            let hiddenLong = movement(30, seconds: 600, provenance: .r22Tag6Fallback)
+            let hiddenRun = movement(30, seconds: 420, sport: .running, provenance: .r22Tag6Fallback)
+            let highProjection = try XCTUnwrap(AppStore.userFacingActivitySession(from: highShort))
+
+            // A short high-rank winner can mask an overlapping lower-rank
+            // candidate; admitting that loser would risk rewriting this
+            // previously retained corrected lower-rank record in mergeDetected.
+            for loser in [hiddenLong, hiddenRun] {
+                let overlapBatch = [highShort, loser]
+                XCTAssertEqual(AppStore.deduplicateContinuousCandidates(
+                    overlapBatch.compactMap(AppStore.userFacingActivitySession(from:))), [highProjection])
+                let admitted = AppStore.automaticContinuousWorkoutsForAdmission(from: overlapBatch)
+                XCTAssertTrue(admitted.isEmpty)
+                store.mergeDetected(admitted)
+                XCTAssertEqual(store.detectedActivities(), [retained])
+                XCTAssertEqual(defaults.data(forKey: "strap.detected.activities.v1"), retainedBytes)
+                XCTAssertEqual(defaults.data(forKey: AppStore.detectedLabelCorrectionsV2Key), correctionBytes)
+                XCTAssertEqual(defaults.dictionary(forKey: AppStore.detectedLabelOverrideKey) as? [String: String],
+                               legacyLabels)
+            }
+
+            let freshShort = movement(3_000, seconds: 420)
+            let freshEligible = movement(5_000, seconds: ActivityDetect.walkWorkoutMinSessionS)
+
+            // Same admission mapping and deduplication used by the production
+            // persisted + fresh continuous-workout sync boundary.
+            let shortOnly = AppStore.automaticContinuousWorkoutsForAdmission(from: [oldMovement, freshShort])
+            XCTAssertTrue(shortOnly.isEmpty)
+            store.mergeDetected(shortOnly)
+            XCTAssertEqual(defaults.data(forKey: "strap.detected.activities.v1"), retainedBytes)
+
+            let combined = AppStore.automaticContinuousWorkoutsForAdmission(
+                from: [oldMovement, freshShort, freshEligible]
+            )
+            let eligible = try XCTUnwrap(AppStore.userFacingActivitySession(from: freshEligible))
+            XCTAssertEqual(combined, [eligible])
+            store.mergeDetected(combined)
+            let relaunched = ActivityStore(defaults: defaults)
+            XCTAssertEqual(relaunched.detectedActivities(), [retained, eligible])
+            XCTAssertEqual(defaults.data(forKey: AppStore.detectedLabelCorrectionsV2Key), correctionBytes)
+            XCTAssertEqual(defaults.dictionary(forKey: AppStore.detectedLabelOverrideKey) as? [String: String],
+                           legacyLabels)
+            XCTAssertEqual(relaunched.manualActivities(), [manual])
+            XCTAssertEqual(relaunched.liveActivities(), [measured])
+            XCTAssertEqual(relaunched.whoopWorkouts(), [imported])
+            XCTAssertEqual(try sourceKeys.map { try XCTUnwrap(defaults.data(forKey: $0)) }, originalSourceBytes)
+
+            // The measured/saved-history presentation has no automatic-duration gate.
+            let recordedStart = Date(timeIntervalSince1970: Double(start + 7_000))
+            var recorded = WorkoutSession(id: UUID(), activityKind: ActivityKind.walk.rawValue,
+                                          activityLabel: "Walk", startedAt: recordedStart)
+            recorded.endedAt = recordedStart.addingTimeInterval(420)
+            recorded.phase = .saved
+            recorded.metrics = WorkoutMetrics(elapsedSeconds: 420, distanceMeters: 500,
+                                              averageHeartRate: 110, maximumHeartRate: 130,
+                                              calories: 40, activityStrain: 1)
+            XCTAssertEqual(SavedActivityHistory.entries(workouts: [recorded], live: [measured]),
+                           [.workout(recorded), .live(measured)])
+        }
+
+        // ActivityStore's existing persistence publishes synchronously on main.
+        // Exercise the real local store without racing its delivery queue.
+        if Thread.isMainThread { try verifyIsolatedArchive() }
+        else { try DispatchQueue.main.sync(execute: verifyIsolatedArchive) }
+    }
 }
