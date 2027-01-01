@@ -620,6 +620,100 @@ final class DailyLocalBackupScheduleTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: source), bytes)
     }
 
+    func testScheduledUnsupportedVaultCannotAdoptRecentReceiptOrRemoveOldEvidence() async throws {
+        let fm = FileManager.default
+        let root = try makeRoot()
+        defer { try? fm.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let documents = root.appendingPathComponent("documents", isDirectory: true)
+        let directory = support.appendingPathComponent("daily-backups", isDirectory: true)
+        let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+        for folder in [vault, documents, directory] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: DailyLocalBackup.enabledKey)
+        defaults.set(3_600, forKey: DailyLocalBackup.intervalKey)
+        let now = Date(timeIntervalSince1970: 1_795_600_000)
+        let repo = repository(directory)
+        let olderDate = now.addingTimeInterval(-7_200)
+        let (olderFolder, olderManifest) = try stage(root, label: "older", createdAt: olderDate)
+        let older = try DailyLocalBackup.publishVerifiedSnapshot(folder: olderFolder, manifest: olderManifest,
+            repository: repo, now: olderDate)
+        try DailyLocalBackup.recordVerified(older, defaults: defaults, verifiedAt: olderDate)
+        let priorReceipt = try XCTUnwrap(DailyLocalBackup.recordedReceipt(defaults))
+        let priorReceiptBytes = defaults.data(forKey: DailyLocalBackup.verifiedReceiptKey)
+        let recentDate = now.addingTimeInterval(-60)
+        let (recentFolder, recentManifest) = try stage(root, label: "recent", createdAt: recentDate)
+        let recent = try DailyLocalBackup.publishVerifiedSnapshot(folder: recentFolder, manifest: recentManifest,
+            repository: repo, now: recentDate)
+        XCTAssertNotEqual(recent.identity.id, older.identity.id)
+        let source = vault.appendingPathComponent("synthetic.json.zlib")
+        let sourceBytes = Data([0x78, 0x9c, 0x03])
+        try sourceBytes.write(to: source)
+        let interrupted = directory.appendingPathComponent(".pending-synthetic", isDirectory: true)
+        try fm.createDirectory(at: interrupted, withIntermediateDirectories: false)
+        let sentinel = interrupted.appendingPathComponent("retained")
+        let sentinelBytes = Data("unknown previous staging".utf8)
+        try sentinelBytes.write(to: sentinel)
+
+        let scheduler = DailyLocalBackup()
+        let attempted = await scheduler.runIfDueDeferred(now: now, defaults: defaults,
+            supportDirectory: support, documentsDirectory: documents)
+        XCTAssertTrue(attempted)
+        XCTAssertEqual(DailyLocalBackup.recordedReceipt(defaults), priorReceipt)
+        XCTAssertEqual(defaults.data(forKey: DailyLocalBackup.verifiedReceiptKey), priorReceiptBytes)
+        XCTAssertEqual(defaults.object(forKey: DailyLocalBackup.lastSuccessKey) as? Date, priorReceipt.capturedAt)
+        XCTAssertEqual(defaults.string(forKey: DailyLocalBackup.verificationStateKey),
+            DailyLocalBackup.VerificationState.verificationFailed.rawValue)
+        XCTAssertTrue(defaults.string(forKey: DailyLocalBackup.lastErrorKey)?.contains("recovery vault") == true)
+        XCTAssertEqual(try repo.identityStatus(older.identity), .matches)
+        XCTAssertEqual(try repo.identityStatus(recent.identity), .matches)
+        XCTAssertEqual(try repo.snapshots().count, 2)
+        XCTAssertEqual(try Data(contentsOf: source), sourceBytes)
+        XCTAssertEqual(try Data(contentsOf: sentinel), sentinelBytes)
+    }
+
+    func testScheduledRecentReceiptRecoveryDoesNotCompactRawVault() async throws {
+        let fm = FileManager.default
+        let root = try makeRoot()
+        defer { try? fm.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let documents = root.appendingPathComponent("documents", isDirectory: true)
+        let directory = support.appendingPathComponent("daily-backups", isDirectory: true)
+        let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+        for folder in [vault, documents, directory] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: DailyLocalBackup.enabledKey)
+        defaults.set(3_600, forKey: DailyLocalBackup.intervalKey)
+        let now = Date(timeIntervalSince1970: 1_795_600_000)
+        let recentDate = now.addingTimeInterval(-60)
+        let repo = repository(directory)
+        let (folder, manifest) = try stage(root, label: "recent", createdAt: recentDate)
+        let recent = try DailyLocalBackup.publishVerifiedSnapshot(folder: folder, manifest: manifest,
+            repository: repo, now: recentDate)
+        let raw = vault.appendingPathComponent("synthetic.json")
+        let rawBytes = Data(repeating: 0x20, count: 2_048)
+        try rawBytes.write(to: raw)
+
+        let scheduler = DailyLocalBackup()
+        let attempted = await scheduler.runIfDueDeferred(now: now, defaults: defaults,
+            supportDirectory: support, documentsDirectory: documents)
+        XCTAssertTrue(attempted)
+        XCTAssertEqual(DailyLocalBackup.recordedReceipt(defaults)?.identity, recent.identity)
+        XCTAssertEqual(DailyLocalBackup.recordedReceipt(defaults)?.capturedAt, recent.capturedAt)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: vault.path), ["synthetic.json"])
+        XCTAssertEqual(try Data(contentsOf: raw), rawBytes)
+        XCTAssertEqual(try repo.snapshots().count, 1)
+        XCTAssertEqual(try repo.identityStatus(recent.identity), .matches)
+    }
+
     func testRetentionDefaultsAndNeverRequestsNegativeDays() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
         XCTAssertEqual(DailyLocalBackup.retentionDays(defaults), 30)
