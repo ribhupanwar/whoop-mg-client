@@ -20,6 +20,7 @@ class V14RRStabilityFixtureTests(unittest.TestCase):
 
         # Across ALL motion bands, b5=1 increases >=5 bpm/s HR jumps by >12x (44.3x while still).
         mb = data["by_motion_b5"]
+        self.assertEqual(sum(v["n"] for v in mb.values()), data["total_matched_rows"])
         self.assertGreater(mb["still_le002|b5=1"]["hr_jump_ge5_pct"], mb["still_le002|b5=0"]["hr_jump_ge5_pct"] * 40.0)
         self.assertGreater(mb["light_002_010|b5=1"]["hr_jump_ge5_pct"], mb["light_002_010|b5=0"]["hr_jump_ge5_pct"] * 12.0)
         self.assertGreater(mb["active_gt010|b5=1"]["hr_jump_ge5_pct"], mb["active_gt010|b5=0"]["hr_jump_ge5_pct"] * 18.0)

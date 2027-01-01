@@ -1,6 +1,6 @@
 # STRAP Firmware Deep Research V14 — Full 2.5M-Row RR Discontinuity & HR Stability Under `inner[25]` Bits 5 & 6
 
-Date: 2027-01-01 · Base: `origin/main` (`7dc91a3073c1dc44353881063eb71338ec3149b2`, **independent PR**) · Archive: `2,502,730` complete R18 seconds (`50.44.1.0` checkpoint; no binary equivalence with `50.41.1.0` assumed).
+Date: 2027-01-01 · Base: `origin/main` (`7dc91a3073c1dc44353881063eb71338ec3149b2`, **independent PR**) · Archive: `2,503,129` complete R18 seconds (`50.44.1.0` checkpoint; no binary equivalence with `50.41.1.0` assumed).
 
 ---
 
@@ -10,7 +10,7 @@ Date: 2027-01-01 · Base: `origin/main` (`7dc91a3073c1dc44353881063eb71338ec3149
 
 ---
 
-## 1. Full-Archive `(sq, b5, b6)` Matrix (`n = 2,502,730`)
+## 1. Full-Archive `(sq, b5, b6)` Matrix (`n = 2,503,129`)
 
 | `sq` band | `b5` | `b6` | `n` | `HR==0` % | RR cov % | HR jump `>=5 bpm/s` | `RR jump >250 ms` % | RR pairs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

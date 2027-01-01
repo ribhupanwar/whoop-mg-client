@@ -3,7 +3,7 @@
   "batch": "V14",
   "archive_checkpoint_version": "50.44.1.0",
   "binary_equivalence_assumed": false,
-  "total_matched_rows": 2502730,
+  "total_matched_rows": 2503129,
   "by_sq_b5_b6": {
     "le_-5.2|b5=0|b6=0": {"n": 808881, "hr0_pct": 0.0, "rr_cov_pct": 96.09, "hr_jump_ge5_pct": 0.0, "rr_jump_gt250ms_pct": 0.05, "rr_pair_n": 159602},
     "le_-5.2|b5=0|b6=1": {"n": 4038, "hr0_pct": 0.0, "rr_cov_pct": 46.38, "hr_jump_ge5_pct": 0.0, "rr_jump_gt250ms_pct": 0.37, "rr_pair_n": 545},
