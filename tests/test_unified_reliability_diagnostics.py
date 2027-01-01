@@ -11,7 +11,7 @@ class V17UnifiedReliabilityTests(unittest.TestCase):
             {"heart_rate": 60, "signal_quality_log_variance": -5.5, "cardiac_flags": 0x00},
             {"heart_rate": 62, "signal_quality_log_variance": -5.5, "cardiac_flags": 0x20},
             {"heart_rate": 65, "signal_quality_log_variance": -4.2, "cardiac_flags": 0x01, "byte24_raw": 0x80, "strap_fit_state_raw": 2},
-            {"heart_rate": 70, "signal_quality_log_variance": -4.2, "cardiac_flags": 0x20},
+            {"heart_rate": 70, "signal_quality_log_variance": -4.2, "cardiac_flags": 0x20, "strap_fit_state_raw": 3},
             {"heart_rate": 0, "signal_quality_log_variance": -2.0, "cardiac_flags": 0x20, "byte24_raw": 0x04, "skin_temp_c": 25.0},
             {"heart_rate": 60, "signal_quality_log_variance": None, "cardiac_flags": None},
         ]
@@ -23,6 +23,7 @@ class V17UnifiedReliabilityTests(unittest.TestCase):
         self.assertEqual(s.poor_sq, 1)
         self.assertEqual(s.ibi_irregular_bit0, 1)
         self.assertEqual(s.direct_ibi_fallback_b24_bit7, 1)
+        self.assertEqual(s.strap_fit_nonzero, 2)
         self.assertEqual(s.strap_fit_state_2, 1)
         self.assertEqual(s.hr_zero_total, 1)
         self.assertEqual(s.hr_zero_poor_sq, 1)

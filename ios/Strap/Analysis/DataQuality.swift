@@ -36,6 +36,7 @@ enum DataQuality {
         // Separate explanatory counters (never double-counted into tiers).
         var ibiIrregularBit0 = 0
         var directIBIFallbackB24Bit7 = 0
+        var strapFitNonzero = 0
         var strapFitState2 = 0
         // Non-exclusive HR == 0 dropout explanations.
         var hrZeroTotal = 0
@@ -61,7 +62,10 @@ enum DataQuality {
 
             if b0 { result.ibiIrregularBit0 += 1 }
             if b24Bit7 { result.directIBIFallbackB24Bit7 += 1 }
-            if row.strapFitStateRaw == 2 { result.strapFitState2 += 1 }
+            if let fit = row.strapFitStateRaw, fit != 0 {
+                result.strapFitNonzero += 1
+                if fit == 2 { result.strapFitState2 += 1 }
+            }
 
             let finiteSQ = row.signalQualityLogVariance.flatMap { $0.isFinite ? $0 : nil }
             if let sq = finiteSQ, let b5 {
@@ -211,12 +215,12 @@ enum DataQuality {
                     reason: "sq x inner[25].b5 tiers: \(ppg.ultraClean) ultra-clean, \(ppg.cleanExpanded) expanded-clean, \(ppg.degradedB5) spectral-degraded (b5), \(ppg.poorSQ) poor sq. Diagnostic only; not a scoring gate."
                 ))
             }
-            if ppg.ibiIrregularBit0 > 0 || ppg.directIBIFallbackB24Bit7 > 0 || ppg.strapFitState2 > 0 {
+            if ppg.ibiIrregularBit0 > 0 || ppg.directIBIFallbackB24Bit7 > 0 || ppg.strapFitNonzero > 0 {
                 items.append(Item(
                     name: "PPG fallback & irregularity flags",
                     available: ppg.ibiIrregularBit0,
                     total: max(fw.telemetry.uniqueSeconds, 1),
-                    reason: "Explanatory only (not combined into sq x b5 score): IBI clamp/spread (b0)=\(ppg.ibiIrregularBit0)s, direct 60/mean_IBI fallback (inner[24].b7)=\(ppg.directIBIFallbackB24Bit7)s, fit-state-2=\(ppg.strapFitState2)s."
+                    reason: "Explanatory only (not combined into sq x b5 score): IBI clamp/spread (b0)=\(ppg.ibiIrregularBit0)s, direct 60/mean_IBI fallback (inner[24].b7)=\(ppg.directIBIFallbackB24Bit7)s, fit-nonzero(1..3)=\(ppg.strapFitNonzero)s (state2=\(ppg.strapFitState2)s)."
                 ))
             }
             if ppg.hrZeroTotal > 0 {

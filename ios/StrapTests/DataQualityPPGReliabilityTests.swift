@@ -38,8 +38,8 @@ final class DataQualityPPGReliabilityTests: XCTestCase {
             sample(unix: 2, hr: 62, sq: -5.5, cf: 0x20),
             // clean_expanded (-5.2 < sq <= -3.5 && !b5), plus separate b0 + b24.b7 + fit==2
             sample(unix: 3, hr: 65, sq: -4.2, cf: 0x01, byte24: 0x80, fitState: 2),
-            // degraded_b5 (-5.2 < sq <= -3.5 && b5)
-            sample(unix: 4, hr: 70, sq: -4.2, cf: 0x20),
+            // degraded_b5 (-5.2 < sq <= -3.5 && b5), plus fitState==3 (proves fit!=0 differs from fit==2)
+            sample(unix: 4, hr: 70, sq: -4.2, cf: 0x20, fitState: 3),
             // poor_sq + HR==0 + b5 + warmup b24.b2 + cold skin
             sample(unix: 5, hr: 0, sq: -2.0, cf: 0x20, byte24: 0x04, skinTempC: 25.0),
             // missing sq / cf (excluded from assessed denominator)
@@ -53,6 +53,7 @@ final class DataQualityPPGReliabilityTests: XCTestCase {
         XCTAssertEqual(s.poorSQ, 1)
         XCTAssertEqual(s.ibiIrregularBit0, 1)
         XCTAssertEqual(s.directIBIFallbackB24Bit7, 1)
+        XCTAssertEqual(s.strapFitNonzero, 2)
         XCTAssertEqual(s.strapFitState2, 1)
         XCTAssertEqual(s.hrZeroTotal, 1)
         XCTAssertEqual(s.hrZeroPoorSQ, 1)

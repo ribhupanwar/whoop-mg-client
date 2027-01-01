@@ -24,6 +24,7 @@ class PPGReliabilitySummary:
     poor_sq: int = 0
     ibi_irregular_bit0: int = 0
     direct_ibi_fallback_b24_bit7: int = 0
+    strap_fit_nonzero: int = 0
     strap_fit_state_2: int = 0
     hr_zero_total: int = 0
     hr_zero_poor_sq: int = 0
@@ -50,8 +51,11 @@ def summarize_ppg_reliability(rows: Iterable[Mapping[str, Any]]) -> PPGReliabili
             res.ibi_irregular_bit0 += 1
         if b24_b7:
             res.direct_ibi_fallback_b24_bit7 += 1
-        if row.get("strap_fit_state_raw") == 2:
-            res.strap_fit_state_2 += 1
+        fit_raw = row.get("strap_fit_state_raw")
+        if fit_raw is not None and not isinstance(fit_raw, bool) and int(fit_raw) != 0:
+            res.strap_fit_nonzero += 1
+            if int(fit_raw) == 2:
+                res.strap_fit_state_2 += 1
 
         sq_raw = row.get("signal_quality_log_variance")
         sq = float(sq_raw) if sq_raw is not None and not isinstance(sq_raw, bool) and math.isfinite(float(sq_raw)) else None
