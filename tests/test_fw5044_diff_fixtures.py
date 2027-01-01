@@ -28,7 +28,27 @@ class Fw5044DeepDiffFixtureTests(unittest.TestCase):
         hr = self.data["hr_model_overhaul"]["hr_rnn_feature_map"]
         self.assertEqual(hr["base_features"] + hr["extra_tbb_features"], hr["total_mapped_features"])
         self.assertEqual(hr["total_mapped_features"], 170)
+        self.assertTrue(hr["total_mapped_features_already_in_50_41"])
+        self.assertTrue(hr["pr786_gbdt_removed_in_50_44"])
+        self.assertEqual(hr["gbdt_base_score_0x3efa1c3f_count_50_44"], 0)
+        self.assertEqual(hr["gbdt_prologue_count_50_44"], 0)
+        self.assertEqual(hr["model_a_mnemonic_sim"], 1.0)
+        self.assertLess(hr["base_features"], hr["base_features_50_41"])
         self.assertLess(self.data["hr_model_overhaul"]["pdaf_to_edmp_delta_bytes"], -200_000)
+
+    def test_confirmed_cohorts_and_utilization_audit(self):
+        c = self.data["confirmed_firmware_cohorts"]
+        self.assertEqual(c["50.41.1.0"]["raw_r18_rows"], 0)
+        self.assertEqual(c["50.43.1.0"]["raw_r18_rows"], 0)
+        c44 = c["50.44.1.0"]
+        self.assertEqual(c44["hr_rr_n_sq_le_m5_2"] + c44["hr_rr_n_sq_gt_m5_2"], c44["hr_rr_pairs"])
+        self.assertLess(c44["hr_rr_mae_sq_le_m5_2_bpm"], c44["hr_rr_mae_sq_gt_m5_2_bpm"])
+        self.assertEqual(c["diag_nov28_provenance"], "UNATTRIBUTED_MIXED_PRE_AND_POST_20261120")
+        u = self.data["pr_utilization_audit_774_809"]
+        self.assertEqual(
+            u["merged"] + u["open_swift_or_swift_python"] + u["open_python_only"] + u["open_docs_fixtures_only"],
+            u["total"],
+        )
 
     def test_phase5_non_overlapping_halves_and_subset_audit(self):
         ov = self.data["phase5_validation"]["overlap_check"]
