@@ -3972,7 +3972,9 @@ final class HistoryDatabase {
                 guard sqlite3_bind_text(ins, 1, source, -1, transient) == SQLITE_OK,
                       sqlite3_bind_int64(ins, 2, Int64(row.startUnix.rounded())) == SQLITE_OK,
                       sqlite3_bind_text(ins, 3, row.exercise.rawValue, -1, transient) == SQLITE_OK,
-                      sqlite3_bind_blob(ins, 4, encoded.bytes, Int32(encoded.count), transient) == SQLITE_OK,
+                      encoded.withUnsafeBytes({ (buffer: UnsafeRawBufferPointer) -> Int32 in
+                          sqlite3_bind_blob(ins, 4, buffer.baseAddress, Int32(encoded.count), transient)
+                      }) == SQLITE_OK,
                       sqlite3_bind_text(ins, 5, sessVal, -1, transient) == SQLITE_OK,
                       sqlite3_bind_text(ins, 6, setVal, -1, transient) == SQLITE_OK,
                       sqlite3_bind_int(ins, 7, Int32(revVal)) == SQLITE_OK,
