@@ -296,6 +296,9 @@ class EventInfo:
     envelope_complete: bool = True
     declared_body_len: int | None = None
     rejection_reason: str | None = None
+    sequence_raw: int | None = None
+    # Live decoding permits padding/compact forms; shadow ordering requires exact extent.
+    has_exact_framed_envelope: bool = False
 
     @property
     def static_binary_label(self) -> BinaryLabel | None:
@@ -338,6 +341,7 @@ def decode_event(inner: bytes) -> EventInfo | None:
             envelope_complete=False,
             declared_body_len=None,
             rejection_reason="incomplete_event_envelope",
+            sequence_raw=inner[1],
         )
     else:
         blen = struct.unpack_from("<H", inner, 10)[0]
@@ -352,6 +356,7 @@ def decode_event(inner: bytes) -> EventInfo | None:
                 envelope_complete=False,
                 declared_body_len=blen,
                 rejection_reason="truncated_declared_body",
+                sequence_raw=inner[1],
             )
         body = bytes(inner[12 : 12 + blen])
 
@@ -476,6 +481,8 @@ def decode_event(inner: bytes) -> EventInfo | None:
         envelope_complete=True,
         declared_body_len=blen,
         rejection_reason=None,
+        sequence_raw=inner[1],
+        has_exact_framed_envelope=len(inner) == 12 + blen,
     )
 
 
