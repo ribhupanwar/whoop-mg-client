@@ -461,6 +461,13 @@ final class StrapBackupTests: XCTestCase {
         let overCap = ChunkedBackupRepository.FileEntry(path: "history.sqlite",
             bytes: Int64(PortableChunkedBackup.maximumLogicalBytes) + 1, sha256: hash, chunks: [])
         XCTAssertThrowsError(try PortableChunkedBackup.validateLayout(snapshot([marker, prefs, overCap])))
+
+        // Verify exact classic ZIP vs multipart routing thresholds
+        XCTAssertFalse(PortableChunkedBackup.requiresMultipart(entryCount: 100, totalBytes: 1_000_000, overheadBytes: 10_000))
+        XCTAssertTrue(PortableChunkedBackup.requiresMultipart(
+            entryCount: PortableChunkedBackup.maximumPhysicalEntries + 1, totalBytes: 100, overheadBytes: 100))
+        XCTAssertTrue(PortableChunkedBackup.requiresMultipart(
+            entryCount: 10, totalBytes: PortableChunkedBackup.maximumPhysicalZIPBytes, overheadBytes: 1_000))
     }
 
     func testPortableChunkArchiveMissingOrUnexpectedMembersFailsClosed() throws {

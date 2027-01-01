@@ -176,4 +176,35 @@ final class IncrementalDailyBackupTests: XCTestCase {
         _ = try StrapBackup.validate(out)
         XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent("captures/one.raw")), payload)
     }
+
+    /// Chunks written with zlib level 6 remain readable by default level-1 readers
+    /// and never increase storage relative to level 1 on compressible JSON history.
+    func testZlibLevelSixIsReadableByDefaultRepository() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("zlib6-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let src = base.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        let line = #"{"activityClass":0,"dynamicAccelG":0.0081,"heartRate":72,"skinTempC":33.41,"sleepState":2}"# + "\n"
+        let payload = Data(String(repeating: line, count: 4_000).utf8)
+        try payload.write(to: src.appendingPathComponent("history.jsonl"))
+
+        var repo1 = ChunkedBackupRepository(root: base.appendingPathComponent("r1"))
+        repo1.reserveBytes = 0
+        repo1.compressionLevel = 1
+        let s1 = try repo1.commit(folder: src, files: [.init(path: "history.jsonl", expectedSHA256: nil)])
+
+        var repo6 = ChunkedBackupRepository(root: base.appendingPathComponent("r6"))
+        repo6.reserveBytes = 0
+        repo6.compressionLevel = 6
+        let s6 = try repo6.commit(folder: src, files: [.init(path: "history.jsonl", expectedSHA256: nil)])
+
+        XCTAssertLessThanOrEqual(s6.statistics.writtenBytes, s1.statistics.writtenBytes)
+
+        var defaultReader = ChunkedBackupRepository(root: base.appendingPathComponent("r6"))
+        defaultReader.reserveBytes = 0
+        try defaultReader.verify(s6.snapshot.id)
+        let out = base.appendingPathComponent("restored")
+        try defaultReader.materialize(s6.snapshot.id, to: out)
+        XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent("history.jsonl")), payload)
+    }
 }

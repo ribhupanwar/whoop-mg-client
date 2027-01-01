@@ -235,7 +235,20 @@ enum StrapBackup {
     }
 
     static func inspect(_ url: URL) throws -> Preview {
-        if url.pathExtension.lowercased() == "json" { return try inspectSnapshot(url) }
+        if url.pathExtension.lowercased() == "json" {
+            if url.lastPathComponent == MultipartBackupArchive.manifestName {
+                let fm = FileManager.default
+                let staging = fm.temporaryDirectory.appendingPathComponent("multipart-stage-" + UUID().uuidString, isDirectory: true)
+                return try PortableChunkedBackup.inspectMultipart(directory: url.deletingLastPathComponent(), staging: staging)
+            }
+            return try inspectSnapshot(url)
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue,
+           FileManager.default.fileExists(atPath: url.appendingPathComponent(MultipartBackupArchive.manifestName).path) {
+            let staging = FileManager.default.temporaryDirectory.appendingPathComponent("multipart-stage-" + UUID().uuidString, isDirectory: true)
+            return try PortableChunkedBackup.inspectMultipart(directory: url, staging: staging)
+        }
         let fm = FileManager.default
         let folder = fm.temporaryDirectory.appendingPathComponent("restore-preview-" + UUID().uuidString)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
