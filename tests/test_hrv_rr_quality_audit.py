@@ -22,6 +22,16 @@ class V18HRVQualityProvenanceTests(unittest.TestCase):
         self.assertAlmostEqual(res.trimmed_le250_rmssd_ms, 20.0, places=3)
         self.assertGreater(res.raw_rmssd_ms, 250.0)
 
+    def test_missing_cardiac_flags_never_counted_as_ultra_clean_b0_clear(self):
+        samples = [
+            {"unix": 100, "rr_intervals_ms": [900], "signal_quality_log_variance": -5.5, "cardiac_flags": None},
+            {"unix": 101, "rr_intervals_ms": [915], "signal_quality_log_variance": -5.5, "cardiac_flags": None},
+            {"unix": 102, "rr_intervals_ms": [925], "signal_quality_log_variance": -5.5, "cardiac_flags": 0x00},
+        ]
+        res = audit_resting_rr_provenance(samples)
+        self.assertEqual(res.total_pairs, 2)
+        self.assertEqual(res.ultra_clean_b0_clear_pairs, 0)
+
     def test_v18_fixture_invariants(self):
         path = Path(__file__).resolve().parents[1] / "tools" / "research" / "v18_hrv_sleep_activity_fixtures.json"
         data = json.loads(path.read_text(encoding="utf-8"))

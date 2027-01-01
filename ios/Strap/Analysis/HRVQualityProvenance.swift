@@ -63,11 +63,12 @@ struct HRVQualityProvenance: Equatable {
                 prevRR = nil
                 continue
             }
+            let cfKnown = row.cardiacFlags != nil
             let cf = (row.cardiacFlags ?? 0) & 0xFF
             let b0 = (cf & 0x01) != 0
             let b5 = (cf & 0x20) != 0
             let sq = row.signalQualityLogVariance.flatMap { $0.isFinite ? $0 : nil }
-            let uc0 = (sq.map { $0 <= sqCalibratedMax } == true) && !b5 && !b0
+            let uc0 = cfKnown && (sq.map { $0 <= sqCalibratedMax } == true) && !b5 && !b0
 
             if let pu = prevUnix, pu == row.unix - 1, let pr = prevRR {
                 record(delta: abs(first - pr), flaggedB0: b0 || prevB0, cleanUC0: uc0 && prevUC0)

@@ -59,12 +59,13 @@ def audit_resting_rr_provenance(samples: Iterable[Mapping[str, Any]]) -> HRVWind
             prev_rr = None
             continue
         cf_raw = row.get("cardiac_flags")
-        cf = (int(cf_raw) & 0xFF) if cf_raw is not None and not isinstance(cf_raw, bool) else 0
+        cf_known = cf_raw is not None and not isinstance(cf_raw, bool)
+        cf = (int(cf_raw) & 0xFF) if cf_known else 0
         b0 = bool(cf & 0x01)
         b5 = bool(cf & 0x20)
         sq_raw = row.get("signal_quality_log_variance")
         sq = float(sq_raw) if sq_raw is not None and not isinstance(sq_raw, bool) and math.isfinite(float(sq_raw)) else None
-        uc0 = (sq is not None and sq <= SQ_CALIBRATED_MAX and not b5 and not b0)
+        uc0 = cf_known and (sq is not None and sq <= SQ_CALIBRATED_MAX and not b5 and not b0)
 
         def record_pair(delta: float, flagged_b0: bool, clean_uc0: bool) -> None:
             nonlocal sq_sum_all, sq_sum_trim, n_trim
