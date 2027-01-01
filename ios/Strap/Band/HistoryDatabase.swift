@@ -3725,14 +3725,36 @@ final class HistoryDatabase {
                 let source = String(cString: sqlite3_column_text(st, 0))
                 let startUnix = sqlite3_column_int64(st, 1)
                 let exercise = String(cString: sqlite3_column_text(st, 2))
+                // SQLite reports a nil pointer for a legitimate empty BLOB.
+                // NULL, a different storage class or an unavailable nonempty
+                // payload must not be treated as an empty legacy record.
+                guard sqlite3_column_type(st, 3) == SQLITE_BLOB else {
+                    throw Failure(message: "Shadow gym set payload is unavailable.")
+                }
                 let blob = sqlite3_column_blob(st, 3)
+                // A later SQLite call can replace the connection error code.
+                guard sqlite3_errcode(db) != SQLITE_NOMEM else {
+                    throw Failure(message: "Shadow gym set payload is unavailable.")
+                }
                 let blobLen = sqlite3_column_bytes(st, 3)
-                let data = Data(bytes: blob, count: Int(blobLen))
+                guard blobLen >= 0, sqlite3_errcode(db) != SQLITE_NOMEM else {
+                    throw Failure(message: "Shadow gym set payload is unavailable.")
+                }
+                let data: Data
+                if blobLen == 0 {
+                    data = Data()
+                } else {
+                    guard let blob else {
+                        throw Failure(message: "Shadow gym set payload is unavailable.")
+                    }
+                    data = Data(bytes: blob, count: Int(blobLen))
+                }
                 if let seg = try? decoder.decode(GymExerciseIntelligence.ExerciseSetSegment.self, from: data) {
-                    let sessVal = seg.sessionID?.trimmingCharacters(in: .whitespaces) ?? ""
-                    let sidVal = seg.setID?.trimmingCharacters(in: .whitespaces) ?? ""
+                    let sessVal = seg.sessionID?.trimmingCharacters(in: CharacterSet.whitespaces) ?? ""
+                    let sidVal = seg.setID?.trimmingCharacters(in: CharacterSet.whitespaces) ?? ""
                     let revVal = seg.revision ?? 0
-                    let provVal = (seg.provenance?.trimmingCharacters(in: .whitespaces).isEmpty == false) ? seg.provenance!.trimmingCharacters(in: .whitespaces) : seg.source
+                    let trimmedProvenance = seg.provenance?.trimmingCharacters(in: CharacterSet.whitespaces) ?? ""
+                    let provVal = trimmedProvenance.isEmpty ? seg.source : trimmedProvenance
                     if !sessVal.isEmpty || !sidVal.isEmpty || revVal != 0 || !provVal.isEmpty {
                         let upd = try prepare("UPDATE shadow_gym_set SET session_id = ?, set_id = ?, revision = ?, provenance = ? WHERE source = ? AND start_unix = ? AND exercise = ?")
                         defer { sqlite3_finalize(upd) }
@@ -3830,6 +3852,11 @@ final class HistoryDatabase {
         return false
     }
 
+    private struct ShadowGymSetIdentityKey: Hashable {
+        let sessionID: String
+        let setID: String
+    }
+
     /// Persists shadow-only gym exercise sets with exercise-aware dedup and authoritative correction support (`O(new)` memory).
     func persistShadowGymSets(
         source: String,
@@ -3839,13 +3866,17 @@ final class HistoryDatabase {
         guard !source.isEmpty, !sets.isEmpty, sqlite3_db_readonly(db, "main") == 0 else { return }
         let minWin = Int64(max(0.0, (sets.map(\.startUnix).min() ?? 0.0) - 60.0))
         let maxWin = Int64((sets.map(\.endUnix).max() ?? 0.0) + 60.0)
-        // Collect identity keys from incoming sets
-        let identityKeys = Array(Set(sets.compactMap { set -> (String, String)? in
+        // Collect identity keys from incoming sets, retaining the exact pair.
+        var identityKeySet = Set<ShadowGymSetIdentityKey>()
+        for set in sets {
             let sid = Self.normalizedIdentityToken(set.setID)
             let sess = Self.normalizedIdentityToken(set.sessionID)
-            guard !sid.isEmpty else { return nil }
-            return (sess, sid)
-        })).sorted { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 < $1.1) }
+            guard !sid.isEmpty else { continue }
+            identityKeySet.insert(ShadowGymSetIdentityKey(sessionID: sess, setID: sid))
+        }
+        let identityKeys = identityKeySet.sorted {
+            $0.sessionID < $1.sessionID || ($0.sessionID == $1.sessionID && $0.setID < $1.setID)
+        }
         try transaction {
             var merged: [GymExerciseIntelligence.ExerciseSetSegment] = try {
                 var seenPKs = Set<String>()
@@ -3869,7 +3900,9 @@ final class HistoryDatabase {
                     }
                 }
                 // Query by identity keys
-                for (sessID, setID) in identityKeys {
+                for key in identityKeys {
+                    let sessID = key.sessionID
+                    let setID = key.setID
                     let idSt = try prepare("SELECT start_unix, exercise, payload FROM shadow_gym_set WHERE source = ? AND session_id = ? AND set_id = ?")
                     defer { sqlite3_finalize(idSt) }
                     guard sqlite3_bind_text(idSt, 1, source, -1, transient) == SQLITE_OK,
