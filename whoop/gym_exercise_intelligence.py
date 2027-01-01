@@ -292,10 +292,20 @@ def classify_exercise_window(
     gz_dps: Sequence[float] | None = None,
     *,
     min_dynamic_g: float = 0.06,
+    allowed_exercises: frozenset[ExerciseKind] | None = None,
+    min_similarity: float = 0.78,
 ) -> tuple[ExerciseKind, float]:
-    """Classify one active gym set window via STRAP unit-norm multi-centroid cosine similarity + unknown rejection."""
+    """Classify one active gym set window via STRAP unit-norm multi-centroid cosine similarity + unknown rejection.
+
+    When ``allowed_exercises`` is provided (opt-in template-restricted auto-detection),
+    both candidate scoring and kinematic tie-breaks are constrained strictly to that set.
+    Passing ``None`` preserves exact unrestricted behavior.
+    """
     n = min(len(ax), len(ay), len(az))
     if n < 20:
+        return ExerciseKind.UNKNOWN, 0.0
+
+    if allowed_exercises is not None and not allowed_exercises:
         return ExerciseKind.UNKNOWN, 0.0
 
     emb, dyn_rms, gnorm, crest = embed_motion_window(ax, ay, az, gx_dps, gy_dps, gz_dps)
@@ -311,8 +321,12 @@ def classify_exercise_window(
     # Score class via max cosine similarity across each exercise's unit-norm sub-centroids
     class_scores: list[tuple[ExerciseKind, float]] = []
     for kind, protos in MULTI_CENTROIDS_14D.items():
+        if allowed_exercises is not None and kind not in allowed_exercises:
+            continue
         best_c = max(sum(a * b for a, b in zip(emb, p)) for p in protos)
         class_scores.append((kind, best_c))
+    if not class_scores:
+        return ExerciseKind.UNKNOWN, 0.0
     class_scores.sort(key=lambda item: item[1], reverse=True)
     best_kind, best_sim = class_scores[0]
 
@@ -321,38 +335,43 @@ def classify_exercise_window(
     if crest >= 0.65 and max_axis_frac < 0.75:
         return ExerciseKind.UNKNOWN, round(max(0.0, best_sim * 0.65), 3)
 
+    def _allow(candidate: ExerciseKind) -> ExerciseKind:
+        if allowed_exercises is None or candidate in allowed_exercises:
+            return candidate
+        return best_kind
+
     # Kinematic confusion-pair disambiguation rules
     if best_kind in (ExerciseKind.SHOULDER_PRESS, ExerciseKind.SQUAT, ExerciseKind.PULL_UP, ExerciseKind.DEADLIFT, ExerciseKind.LUNGE) and vy >= 0.42 * vtot:
         y_p2p = max(ay[:n]) - min(ay[:n])
         if vx / vtot >= 0.16:
-            best_kind = ExerciseKind.LUNGE
+            best_kind = _allow(ExerciseKind.LUNGE)
         elif abs(mx) >= 0.30 and gnorm >= 0.16:
-            best_kind = ExerciseKind.PULL_UP
+            best_kind = _allow(ExerciseKind.PULL_UP)
         elif abs(mz) >= 0.32 and vz / vtot >= 0.18 and y_p2p < 0.85:
-            best_kind = ExerciseKind.DEADLIFT
+            best_kind = _allow(ExerciseKind.DEADLIFT)
         elif y_p2p >= 0.85 or (gnorm >= 0.12 and abs(mx) < 0.25):
-            best_kind = ExerciseKind.SHOULDER_PRESS
+            best_kind = _allow(ExerciseKind.SHOULDER_PRESS)
         else:
-            best_kind = ExerciseKind.SQUAT
+            best_kind = _allow(ExerciseKind.SQUAT)
     elif best_kind in (ExerciseKind.CHEST_PRESS, ExerciseKind.BENCH_PRESS, ExerciseKind.PUSH_UP) and vz >= 0.45 * vtot:
         if abs(mx) >= 0.45 and gnorm <= 0.08:
-            best_kind = ExerciseKind.PUSH_UP
+            best_kind = _allow(ExerciseKind.PUSH_UP)
         elif abs(my) > abs(mz):
-            best_kind = ExerciseKind.CHEST_PRESS
+            best_kind = _allow(ExerciseKind.CHEST_PRESS)
         else:
-            best_kind = ExerciseKind.BENCH_PRESS
+            best_kind = _allow(ExerciseKind.BENCH_PRESS)
     elif best_kind in (ExerciseKind.BICEP_CURL, ExerciseKind.TRICEP_EXTENSION):
         if vy / vtot >= 0.62 and abs(my) > abs(mz):
-            best_kind = ExerciseKind.TRICEP_EXTENSION
+            best_kind = _allow(ExerciseKind.TRICEP_EXTENSION)
         else:
-            best_kind = ExerciseKind.BICEP_CURL
+            best_kind = _allow(ExerciseKind.BICEP_CURL)
     elif best_kind in (ExerciseKind.DUMBBELL_ROW, ExerciseKind.LATERAL_RAISE):
         if abs(mx) >= 0.55 and gnorm >= 0.35:
-            best_kind = ExerciseKind.LATERAL_RAISE
+            best_kind = _allow(ExerciseKind.LATERAL_RAISE)
         else:
-            best_kind = ExerciseKind.DUMBBELL_ROW
+            best_kind = _allow(ExerciseKind.DUMBBELL_ROW)
 
-    if best_sim < 0.78:
+    if best_sim < min_similarity:
         return ExerciseKind.UNKNOWN, round(best_sim, 3)
     return best_kind, round(min(0.99, best_sim), 3)
 
