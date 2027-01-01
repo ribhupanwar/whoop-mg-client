@@ -466,6 +466,16 @@ private struct BackupRestoreSettingsView: View {
     private func refreshPortableStatus() {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
         portableStatus = PortableChunkedBackup.pendingStatus(support: support)
+        if message == nil, let persisted = UserDefaults.standard.string(forKey: Self.lastManualMessageKey), !persisted.isEmpty {
+            message = persisted
+        }
+    }
+
+    private static let lastManualMessageKey = "strap.backup.manual.lastMessage.v1"
+
+    private func recordBackupMessage(_ text: String) {
+        message = text
+        UserDefaults.standard.set(text, forKey: Self.lastManualMessageKey)
     }
 
     @MainActor private func requestBackup(mode: BackupMode = .legacy,
@@ -516,6 +526,34 @@ private struct BackupRestoreSettingsView: View {
         message = nil
         openFilesAfterBackup = false
         let backupProof: BackupCaptureVerification?
+        let progress = mode == .legacy && !useFilesExport ? nil : Progress(totalUnitCount: 0)
+        portableProgress = progress
+        #if canImport(UIKit)
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "STRAPBackup") {
+            progress?.cancel()
+            UserDefaults.standard.set(
+                "Backup paused because iOS ended background execution time. Saved preparation is retained; reopen STRAP to resume.",
+                forKey: Self.lastManualMessageKey
+            )
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
+        #endif
+        defer {
+            #if canImport(UIKit)
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+            #endif
+            if filesGate.active == nil { busy = false }
+            portableProgress = nil
+            openFilesAfterBackup = false
+            refreshPortableStatus()
+        }
         do {
             // Fresh backups use the same strict asynchronous writer fence as
             // Data Management. Resume explicitly exports the older saved snapshot.
@@ -585,7 +623,8 @@ private struct BackupRestoreSettingsView: View {
                     return try ExternalBackupTransport.prepare(archive, expected: identity,
                         snapshotCreatedAt: snapshotDate, cancellation: progress)
                 }.value
-                if progress.isCancelled { throw CancellationError() }
+<<<<<<< HEAD
+                if progress?.isCancelled == true { throw CancellationError() }
                 let began = await MainActor.run { () -> Bool in
                     guard filesGate.begin(request) else { return false }
                     busy = true
@@ -596,6 +635,16 @@ private struct BackupRestoreSettingsView: View {
                 return isMultipart
                     ? "Choose a destination in Files. Local multipart backup (\(partCount) parts) retained."
                     : "Choose a destination in Files. Local ZIP retained."
+            } else {
+                recordBackupMessage("Verified backup created. Use Share backup ZIP, or choose Files for the next backup.")
+            }
+        } catch {
+            if progress?.isCancelled == true {
+                recordBackupMessage("Backup paused. Resume the saved snapshot if available.")
+            } else if exported != nil {
+                recordBackupMessage("Local backup retained; no Files handoff was verified. Use Share or retry. " + error.localizedDescription)
+            } else {
+                recordBackupMessage("Backup failed: " + error.localizedDescription)
             }
             return isMultipart
                 ? "Verified multipart backup created (\(partCount) parts). Use Share backup folder, or choose Files for the next backup."
