@@ -1,0 +1,9 @@
+---
+id: com.ribhupanwar.editmenupro
+name: "EditMenu Pro"
+version: "1.0.0"
+author: "Ribhu Panwar"
+description: "Universal text editor with Select All Copy Cut Paste toolbar, undo/redo, case control, search, translate, clipboard entries."
+section: Utilities
+mode: universal
+---
