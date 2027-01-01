@@ -10,12 +10,37 @@ struct WorkSet: Codable, Equatable, Identifiable {
     var id = UUID()
     var reps: Int
     var loadKG: Double
+    /// Optional RIR-anchored RPE (1...10), where RIR = 10 - RPE.
+    var rpe: Int? = nil
+    /// Optional unilateral flag; when true, total reps and volume count both sides.
+    var perSide: Bool? = nil
+
+    static func repsInReserve(forRPE rpe: Int) -> Int? {
+        guard (1...10).contains(rpe) else { return nil }
+        return 10 - rpe
+    }
+
+    var repsInReserve: Int? {
+        rpe.flatMap(Self.repsInReserve(forRPE:))
+    }
+
+    var hasValidRPE: Bool {
+        guard let rpe else { return true }
+        return (1...10).contains(rpe)
+    }
+
+    var effectiveReps: Int? {
+        guard reps > 0 else { return nil }
+        guard perSide == true else { return reps }
+        let doubled = reps.multipliedReportingOverflow(by: 2)
+        return doubled.overflow ? nil : doubled.partialValue
+    }
 
     /// The set is self-reported. Invalid legacy values remain stored, but
     /// cannot become a measured zero or trap while formatting a summary.
     var volumeKG: Double? {
-        guard reps > 0, loadKG.isFinite, loadKG >= 0 else { return nil }
-        let volume = Double(reps) * loadKG
+        guard hasValidRPE, let totalReps = effectiveReps, loadKG.isFinite, loadKG >= 0 else { return nil }
+        let volume = Double(totalReps) * loadKG
         guard Int(exactly: volume.rounded()) != nil else { return nil }
         return volume
     }
@@ -33,8 +58,8 @@ struct ManualSetTotals: Equatable {
         var reps = 0
         var volume = 0.0
         for set in sets {
-            guard let setVolume = set.volumeKG else { return nil }
-            let sum = reps.addingReportingOverflow(set.reps)
+            guard let setReps = set.effectiveReps, let setVolume = set.volumeKG else { return nil }
+            let sum = reps.addingReportingOverflow(setReps)
             guard !sum.overflow else { return nil }
             reps = sum.partialValue
             volume += setVolume

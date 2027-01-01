@@ -35,5 +35,28 @@
     "3": { "n_active": 200, "n_rest": 200, "active_recall_pct": 100.0, "rest_fp_pct": 1.5 },
     "4": { "n_active": 200, "n_rest": 200, "active_recall_pct": 100.0, "rest_fp_pct": 1.0 },
     "5": { "n_active": 200, "n_rest": 200, "active_recall_pct": 97.5, "rest_fp_pct": 1.0 }
+  },
+  "production_path_audit": {
+    "note": "V39 P0 audit: distinguishes shipped zero-shot classifiers from offline LOSO prototypes above.",
+    "parity_unrestricted_mismatches": 0,
+    "mmfit_n": 381,
+    "recofit_n": 99,
+    "zero_shot_unrestricted_acc_pct": {
+      "mmfit": { "14d": 3.41, "70d": 11.55, "56d": 0.0, "65d": 1.57, "titan_v2_6axis": 76.12 },
+      "recofit": { "14d": 13.13, "70d": 35.35, "56d": 0.0, "65d": 19.19, "titan_v2_6axis": 26.26 }
+    },
+    "fixed_template_70d": {
+      "mmfit": {
+        "push_day": { "n_in": 147, "n_out": 234, "on_acc_pct": 0.68, "res_acc_pct": 6.12, "delta_pp": 5.44, "oot_false_accept_pct": 59.83, "oot_unknown_reject_pct": 40.17 },
+        "pull_day": { "n_in": 139, "n_out": 242, "on_acc_pct": 30.94, "res_acc_pct": 30.94, "delta_pp": 0.0, "oot_false_accept_pct": 89.26, "oot_unknown_reject_pct": 10.74 },
+        "leg_day": { "n_in": 95, "n_out": 286, "on_acc_pct": 0.0, "res_acc_pct": 21.05, "delta_pp": 21.05, "oot_false_accept_pct": 56.64, "oot_unknown_reject_pct": 43.36 },
+        "push_pull_upper": { "n_in": 193, "n_out": 188, "on_acc_pct": 0.52, "res_acc_pct": 32.64, "delta_pp": 32.12, "oot_false_accept_pct": 100.0, "oot_unknown_reject_pct": 0.0 }
+      },
+      "recofit": {
+        "push_day": { "n_in": 64, "n_out": 35, "on_acc_pct": 0.0, "res_acc_pct": 9.38, "delta_pp": 9.38, "oot_false_accept_pct": 94.29, "oot_unknown_reject_pct": 5.71 },
+        "pull_day": { "n_in": 35, "n_out": 64, "on_acc_pct": 100.0, "res_acc_pct": 100.0, "delta_pp": 0.0, "oot_false_accept_pct": 100.0, "oot_unknown_reject_pct": 0.0 },
+        "push_pull_upper": { "n_in": 33, "n_out": 66, "on_acc_pct": 0.0, "res_acc_pct": 0.0, "delta_pp": 0.0, "oot_false_accept_pct": 100.0, "oot_unknown_reject_pct": 0.0 }
+      }
+    }
   }
 }
