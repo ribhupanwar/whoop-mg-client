@@ -1,0 +1,29 @@
+{
+  "schema": "v32_model_b_resolved_unified_arch/v1",
+  "firmware_analyzed": "maverick-50.41.1.0.bin",
+  "binary_equivalence_assumed": false,
+  "proprietary_weights_exported": false,
+  "model_b_resolution": {
+    "is_separate_model": false,
+    "actual_role": "EMBEDDED_CONV1D_ENCODER_OF_MODEL_A",
+    "external_ptr_refs_outside_0x0bb348": 0,
+    "parent_struct_va": "0x100ae8a0",
+    "parent_field_offset": "0x48",
+    "wrapper_va": "0x100e31a4",
+    "conv_block_va": "0x100e2a14",
+    "conv1": { "in_ch": 7, "out_ch": 8, "kernel": 5, "stride": 2, "out_len": 13 },
+    "conv2": { "in_ch": 8, "out_ch": 16, "kernel": 3, "out_len": 13 },
+    "flattened_out_floats": 208,
+    "model_a_total_fp16_params_incl_conv": 43087
+  },
+  "unified_ml_models_count": 6,
+  "models": [
+    { "id": "model_a", "entry_va": "0x0babc8", "kind": "conv1d_lstm_dense_hr", "wire_field": "heartRate (combined)" },
+    { "id": "residual_hr_gbdt", "entry_va": "0x0b9c44", "kind": "gbdt_200tree_depth8_12bit", "wire_field": "heartRate (combined)" },
+    { "id": "model_d", "entry_va": "0x0aea18", "kind": "gbdt_119tree_temporal_hr", "wire_field": "heartRate when inner[32]<=239" },
+    { "id": "model_e", "entry_va": "0x0aeaec", "kind": "trees_29_optical_quality", "wire_field": "R18 inner[32]" },
+    { "id": "model_c", "entry_va": "0x0c6128", "kind": "conv1d_autoencoder_pip", "wire_field": "R26 morphology_pass (MSE<0.0005)" },
+    { "id": "strap_fit_detector", "entry_va": "0x0af1dc", "kind": "tree_wrist_fit_0_to_3", "wire_field": "R18 inner[73] b2..3 & inner[25].b3" }
+  ],
+  "classical_estimators_count": 3
+}
