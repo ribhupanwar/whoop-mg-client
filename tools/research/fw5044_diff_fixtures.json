@@ -97,12 +97,48 @@
     "red_led_issue_va": "0x052a80",
     "wear_detect_v5_skin_temp_refs_in_module": 2,
     "wear_detect_v5_logging_only": true,
+    "wear_detect_v5_minus40_sentinel_va": "0x0adda0",
+    "wear_detect_v5_minus40_fallback": 0.001,
+    "wear_detect_v5_v4_thresholds_preserved": [150.0, 130.0, 35.0, 110.0, 0.075, 0.4, 0.1],
+    "wear_detect_v4_minus40_hits_within_16kb": 0,
+    "spectral_helper_0x0bf29c_new_scale": 3.0,
     "ecg_raw_default_enabled": 1,
     "config_flags": {
       "wear_detect_fast_event": { "id": 46, "default": 0 },
       "spo2_group_add": { "id": 48, "default": 1 },
       "spo2_group_remove": { "id": 50, "default": 1 }
     }
+  },
+  "function_level_coverage_audit": {
+    "total_bl_fns_50_41": 2748,
+    "total_bl_fns_50_44": 3109,
+    "ghidra_canonical_sigproc_50_41_pr804": 345,
+    "bl_sigproc_50_41_count": 341,
+    "bl_sigproc_50_41_bytes": 126738,
+    "classified_counts": {
+      "EXACT_RELOCATED": 284,
+      "NEAR_RELOCATED": 10,
+      "EXACT_TINY_STUB": 1,
+      "CHANGED_BEHAVIOR": 34,
+      "REMOVED_OR_MAJOR_REWRITE": 12
+    },
+    "classified_bytes": {
+      "EXACT_RELOCATED": 77474,
+      "NEAR_RELOCATED": 9614,
+      "EXACT_TINY_STUB": 8,
+      "CHANGED_BEHAVIOR": 17946,
+      "REMOVED_OR_MAJOR_REWRITE": 21696
+    },
+    "removed_or_major_rewrite_classified": 12,
+    "moved_into_50_44_shifted_band": 60,
+    "unmatched_50_44_shifted_band": {
+      "non_physio_rrq_hlp_excluded": 11,
+      "physio_hr_refactor_or_wd_v5": 7,
+      "small_integer_stubs": 5,
+      "total": 23
+    },
+    "rrq_hlp_excluded_from_physio": true,
+    "claims_exhaustive_semantic_understanding": false
   },
   "r17_heartkey_unchanged": {
     "fn_09883a_matched_50_44_va": "0x09e2da",

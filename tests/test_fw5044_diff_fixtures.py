@@ -64,8 +64,32 @@ class Fw5044DeepDiffFixtureTests(unittest.TestCase):
     def test_unchanged_sigproc_and_new_diagnostics(self):
         for entry in self.data["unchanged_sigproc_similarity"].values():
             self.assertGreater(entry["norm_sim"], 0.94)
-        self.assertEqual(self.data["new_50_44_diagnostics"]["vled_min_volts"], 3.5)
-        self.assertTrue(self.data["new_50_44_diagnostics"]["wear_detect_v5_logging_only"])
+        diag = self.data["new_50_44_diagnostics"]
+        self.assertEqual(diag["vled_min_volts"], 3.5)
+        self.assertTrue(diag["wear_detect_v5_logging_only"])
+        self.assertEqual(diag["wear_detect_v4_minus40_hits_within_16kb"], 0)
+        self.assertEqual(diag["wear_detect_v5_minus40_fallback"], 0.001)
+        self.assertEqual(diag["spectral_helper_0x0bf29c_new_scale"], 3.0)
+
+    def test_function_level_coverage_audit_invariants(self):
+        aud = self.data["function_level_coverage_audit"]
+        self.assertEqual(sum(aud["classified_counts"].values()), aud["bl_sigproc_50_41_count"])
+        self.assertEqual(aud["bl_sigproc_50_41_count"], 341)
+        self.assertEqual(sum(aud["classified_bytes"].values()), aud["bl_sigproc_50_41_bytes"])
+        self.assertEqual(aud["bl_sigproc_50_41_bytes"], 126738)
+        self.assertEqual(
+            aud["removed_or_major_rewrite_classified"],
+            aud["classified_counts"]["REMOVED_OR_MAJOR_REWRITE"],
+        )
+        u = aud["unmatched_50_44_shifted_band"]
+        self.assertEqual(
+            u["non_physio_rrq_hlp_excluded"]
+            + u["physio_hr_refactor_or_wd_v5"]
+            + u["small_integer_stubs"],
+            u["total"],
+        )
+        self.assertTrue(aud["rrq_hlp_excluded_from_physio"])
+        self.assertFalse(aud["claims_exhaustive_semantic_understanding"])
 
 
 if __name__ == "__main__":

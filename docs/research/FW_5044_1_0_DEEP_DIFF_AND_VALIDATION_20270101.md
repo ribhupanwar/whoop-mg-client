@@ -56,7 +56,7 @@ Every item carries an explicit deduplication status against `origin/main`, PRs `
 | **D. Optical / SpO₂** | Six-channel optical `AGC` (`0.9659f`, `450000.0f`) | **`ALREADY_KNOWN`** | Both `0x0a4b3a → 0x0ac2fe` and `0x0a5712 → 0x0aced6` exact `20 B` matches (`+30,660 B`). |
 | **E. Activity / Gym** | `WSBLE_CMD_SET_LIVE_STEPS` + timer | **`GENUINELY_NEW`** | `0x0743f8..0x074460` & `0x073848..0x0738a4`: min length `header + 5`, byte `[4] ∈ {0, 1}`, posts internal QP signal `0x21`, arms timeout timer `0x13` (`Live Steps timer expired`), adds deferred packet replacement & disconnect drop logs. **Firmware counterpart to `WHOOP 5.84.0` `LiveStepsSessionGate`.** |
 | **E. Activity / Gym** | `IMU APEX boost` `inhibit` flag | **`CHANGED_IN_50_44`** | `0x098fc4..0x09902a` extends `50.41`'s `IMU boost reasons` (`V70`/`V71`) with explicit `inhibit` byte `[r4+0x8b]` and `pending` byte `[r4+0x8c]`. |
-| **F. Wear / Temp / ECG** | `SIGPROC-WEAR-DETECT V5` debug log (`skin_temp`, `hrc`) | **`CHANGED_IN_50_44`** | Appends `, skin_temp = %f, hrc = %d` (`VA 0x1347a4`, ref `0x0aeb80`). **`#0xaac` (`skin_temp`) appears strictly twice (`0x0aea84`, `0x0aeb04`), both in log formatting — logging-only addition, NOT proved to alter state transitions.** |
+| **F. Wear / Temp / ECG** | `SIGPROC-WEAR-DETECT V5` (`skin_temp`/`hrc` log + **`-40.0f` sentinel guard**) | **`CHANGED_IN_50_44`** | Appends `, skin_temp = %f, hrc = %d` (`VA 0x1347a4`, ref `0x0aeb80`; `#0xaac` `skin_temp` appears twice at `0x0aea84`, `0x0aeb04`, both in log formatting). **Final audit refinement:** V5 retains all V4 literal thresholds (`[150.0, 130.0, 35.0, 110.0, 0.075, 0.4, 0.1]` at `0xae0c4..0xae0dc`) and adds a **new `== -40.0f` equality guard** at `0xadda0..0xadde6` (`vldr s15, [pc, #0x2e0]` (`-40.0f`); `vcmpe.f32 s18, s15; it eq; vldreq s26, [pc, #0x2a8]` (`0.001f`)) — `-40.0f` (`0xc2200000`) is absent within `±16 KB` of V4 `0x0a6548`. Whether `s18` (`[r3+0x20]`) is a temperature or optical-dB sentinel is **not proved** without full struct recovery. |
 | **F. Wear / Temp / ECG** | `wear_detect_fast_event` config flag | **`GENUINELY_NEW`** | Config table entry at file `0x13b1d8` (`id=0x2e (46), default=0`). |
 | **F. Wear / Temp / ECG** | `STRAP_FIT_DETECTOR` | **`ALREADY_KNOWN`** | `27` vs `27` normalized instructions (`sim = 0.9630`); string block byte-identical. |
 | **F. Wear / Temp / ECG** | `ECG` raw-data default | **`GENUINELY_NEW`** | `0x0c878a..0x0c87ee`: when persistent config state is unset (`0`), defaults to `1` (`movs r4, #1` — raw ECG enabled by default). |
@@ -142,3 +142,77 @@ Every item carries an explicit deduplication status against `origin/main`, PRs `
   2. Physical Red/IR LED slot mux identity (`MEAS2_LEDB == MEAS3_LEDB == 0x6a`).
   3. Proprietary HeartKey `R17 inner[21..22]` units/scale.
   4. Clinical ECG/PSG ground truth & independent `50.44.1.0` vs `50.41.1.0` HR accuracy comparison on paired reference data.
+  5. Exact runtime struct field identity of `s18` (`[r3+0x20]`) in `WEAR-DETECT V5`'s `-40.0f` guard and the `3.0f` scale factor in `0x0bf29c`.
+
+---
+
+## 7. Final Function-Level Physiological Coverage Audit (`50.41.1.0` → `50.44.1.0`)
+
+> **Methodology & honesty boundary:** Automated `BL`-target function discovery (`VA = file_off + 0x49000`) across both read-only binaries, followed by normalized Thumb mnemonic similarity matching across the physiological `SIGPROC` band. Security, auth, bootloader bypasses, crypto (`SECG_PRIME_*`, `load cert`), proprietary model weights, and SDK internals are strictly excluded. **This audit does NOT claim 100% semantic understanding of all `3,109` functions in `50.44.1.0`.**
+
+### 7.1 Denominator & Byte-Weighted `SIGPROC` Reconciliation
+
+- Total `BL`-discovered code functions: `50.41.1.0` = **`2,748`** · `50.44.1.0` = **`3,109`** (**`+361`** net new functions, largely non-physiological drivers/security/WLC outside `SIGPROC`).
+- Canonical `50.41.1.0` `SIGPROC` band (`VA 0x0a0000..0x0bf000`): **`341` functions, `126,738` bytes** (PR `#799`/`#804` Ghidra-canonical count is `345` / `126,512 B`; difference of `4` tiny/indirect entries arises from `BL`-only discovery vs Ghidra function boundaries).
+
+| Classification (`50.41.1.0` → `50.44.1.0`) | Count | % Count | Code Bytes | % Bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `EXACT_RELOCATED` (`sim ≥ 0.99`) | `284` | `83.3%` | `77,474` | `61.1%` |
+| `NEAR_RELOCATED` (`0.88 ≤ sim < 0.99`) | `10` | `2.9%` | `9,614` | `7.6%` |
+| `EXACT_TINY_STUB` | `1` | `0.3%` | `8` | `0.0%` |
+| **Subtotal: Unchanged / Relocated** | **`295`** | **`86.5%`** | **`87,096`** | **`68.7%`** |
+| `CHANGED_BEHAVIOR` (`0.50 ≤ sim < 0.88`) | `34` | `10.0%` | `17,946` | `14.2%` |
+| `REMOVED_OR_MAJOR_REWRITE` (`sim < 0.50`) | `12` | `3.5%` | `21,696` | `17.1%` |
+| **Total (`50.41.1.0` `SIGPROC` band)** | **`341`** | **`100.0%`** | **`126,738`** | **`100.0%`** |
+
+### 7.2 Complete `12 / 12` `REMOVED_OR_MAJOR_REWRITE` Classification
+
+| `50.41.1.0` VA | Size (B) | Callers (`50.41`) | Disposition in `50.44.1.0` |
+| --- | ---: | --- | --- |
+| `0x0b768c` | `8,044` | `0xacfb0`, `0xad326` | **Rewritten** → `0x0be59c` (`1,980 B`, `-75.4%`): `397`-float HR extractor pruned to `160` floats. |
+| `0x0a6548` | `7,772` | `0xa2dce` | **Upgraded** → `0x0add0c` (`7,976 B`, `+204 B`): `SIGPROC-WEAR-DETECT V4 → V5` (`skin_temp`/`hrc` log + new `-40.0f → 0.001f` guard; V4 literal thresholds intact). |
+| `0x0b6d0c` | `2,432` | `0xacf34` | **Rewritten** → `0x0bdebc` (`1,760 B`, `-672 B`): HR feature helper shrunk for `160`-float vector. |
+| `0x0bbae8` | `1,340` | `0xacfc6` | **Refactored** → `0x0c0e08` (`212 B`): hardcoded `170`-float `hr_rnn` gatherer replaced by indexed `u16[170]` table + bounds check. |
+| `0x0b979c` | `716` | `0xacf3e` | **Shrunk** → `0x0bee40` (`316 B`, `sim=0.4750`): HR feature helper. |
+| `0x0b61f0` | `388` | `0xb86c8`, `0xb86de`, `0xb8710` | **Modified** (`best44=0x0bd7ec`, `sim=0.3228`): small VFP (`49` ins) HR helper. |
+| `0x0abd94` | `280` | `0xa92ca` | **Modified** (`vfp=0`, `bls=15`): non-FP control/orchestration helper (`0x0b3604` candidate in `50.44`). |
+| `0x0b9c44` | `256` | `0xad36c` | **REMOVED**: PR `#786` 200-tree 12-bit residual HR GBDT (`0x3efa1c3f` and prologue `1 → 0`). |
+| `0x0b9a9c` | `240` | `0xace22` | **Modified** (`vfp=30`): small HR helper (`sim=0.3372`). |
+| `0x0b6aa0` | `148` | `0xb9726` | **Shrunk** → `0x0bdd50` (`56 B`, `sim=0.4815`): small VFP (`16` ins) HR helper. |
+| `0x0a9930` | `48` | `0xb6326` | Small non-FP helper stub (`vfp=0`). |
+| `0x0ba3e0` | `32` | `0xa1e9c` | Small VFP helper stub (`vfp=3`). |
+
+### 7.3 Shifted `50.44.1.0` `SIGPROC` Band (`VA 0x0a7000..0x0c6500`) Unmatched Functions
+
+- **`60`** functions shifted into the `50.44.1.0` window from outside `50.41.1.0`'s `0x0a0000..0x0bf000` band (relocated).
+- **`23`** unmatched functions partitioned cleanly:
+  - **`11` non-physiological** `RRQ36031` WLC / `HLP` framing / OEM driver functions **excluded from physiological scope** (`0xa7002`, `0xa702c`, `0xa7414`, `0xa7458`, `0xa747a`, `0xa749e`, `0xa74c0`, `0xa7674`, `0xa7df8`, `0xa7f24`, `0xa8054`; all `vfp=0`, `n_flt=0`).
+  - **`7` physiological refactor / V5 functions:** `0x0add0c` (`WEAR-DETECT V5`), `0x0be59c` (`160`-float HR extractor), `0x0bdebc` (HR helper), `0x0bee40` (HR helper), `0x0c0e08` (indexed `hr_rnn_feature_map`), `0x0bd614` (`156 B`, `vfp=7` HR helper), `0x0bdd50` (`56 B`, `vfp=5` HR helper).
+  - **`5` small integer/stub helpers (`16..200 B`, `vfp=0`):** `0x0b3604` (`200 B`), `0x0b35b4` (`80 B`), `0x0b8c30` (`44 B`), `0x0b70f4` (`16 B`), `0x0c5694` (`16 B`).
+
+### 7.4 Newly Identified Minor `CHANGED_BEHAVIOR` Item (`0x0b9f84` → `0x0bf29c`)
+
+- `50.41.1.0` `0x0b9f84` (`1,040 B`, `vfp=113`, caller `0x0ba4be`) → `50.44.1.0` `0x0bf29c` (`1,120 B`, `vfp=130`, caller `0x0bf7de`, `sim=0.8000`).
+- Retains exact `25 Hz` spectral/harmonic constants (`[0.0, 0.03162, 0.05623, 0.5, 6.283185, 12.566371, 18.849556, 25.0, 100.0]`), and **adds `vmov.f32 s29, #3.0` (`0x0bf516`) → `vmul.f32 s0, s16, s29` (`0x0bf552`)** (`3.0f` absent from `50.41` `0x0b9f84`). Status: **`PARTIALLY_UNDERSTOOD`** (exact physiological role of the `3×` multiplier not overclaimed).
+
+### 7.5 Whole-Binary Physio-Keyword String Diff Check
+
+- Across the entire binary (`50.41.1.0` → `50.44.1.0`), `52` physio-keyword strings were added and `3` removed. Excluding crypto/auth strings (`SECG_PRIME_*`, `load cert`), **every single added physiological string belongs to already-documented changes**: `Live Steps` (`WSBLE_CMD_SET_LIVE_STEPS`), `IMU APEX boost inhibit`, `VLED` (`3.5 V`), `red LED issue` / `ANALYTICS_FLAG_BAD_LED_SIG`, `ECG` raw default, `hr_rnn_feature_map entry out of range`, `WEAR-DETECT V5` (`skin_temp`/`hrc`), and the `3` config flags (`wear_detect_fast_event`, `spo2_group_add`, `spo2_group_remove`).
+
+### 7.6 Final Nine-Domain Verdict & Confidence
+
+| Domain | Change in `50.44.1.0` vs `50.41.1.0` | Confidence |
+| --- | --- | --- |
+| **1. HR measurement quality** | **Major refactor:** PR `#786` 200-tree residual GBDT removed; base features `397 → 160`; Model A (`sim=1.0000`) retrained; `0x0bf29c` adds `3.0×` scale (`PARTIALLY_UNDERSTOOD`); `PDAF` unchanged (`sim=0.9598`). | High (arch) / Low (clinical accuracy) |
+| **2. RR / HRV provenance** | No change found; `R17` HeartKey `inner[23]` still `0x00`, `0xFFFF` sentinel unchanged. | High (binary) / Blocked (HeartKey units) |
+| **3. Optical signal reliability** | `6-ch AGC` (`6,844 B`, `44/44` strings) & `SPO2` wrapper unchanged; new `VLED < 3.5 V` + `red LED` diagnostics + `spo2_group_add/remove`. | High |
+| **4. Respiratory evidence** | Zero new strings, constants, or reachable modules found (`EXTERNALLY_BLOCKED`). | Medium (negative string/const check only) |
+| **5. Sleep, wake & wear-state** | `SLEEPFLAG` (`sim=0.9441`) & `STRAP_FIT_DETECTOR` (`sim=0.9630`) unchanged; `WEAR-DETECT V5` adds `skin_temp`/`hrc` logging + `-40.0f → 0.001f` guard + `wear_detect_fast_event` (`id=46`). | High (binary) / Low (struct field `s18`) |
+| **6. Sensor timing & sync** | No `R18` `subsecQ15` or timing-builder change observed; `Live Steps` adds timeout timer `0x13` & deferred packet replace. | Medium |
+| **7. Activity, gait & motion** | `IMU APEX boost` adds `inhibit`/`pending` bytes; `WSBLE_CMD_SET_LIVE_STEPS` (`0x0743f8`) added as firmware counterpart to `WHOOP 5.84.0` `LiveStepsSessionGate`. | High |
+| **8. Temperature measurement quality** | No thermistor driver/calibration change observed outside `WEAR-DETECT V5` `skin_temp` logging (`#0xaac`); `diag_nov28` confirms `-skinTemp` separates `HR==0` dropouts (`AUC 0.7239 / 0.9975`). | Medium |
+| **9. Physiological telemetry availability** | `R16`, `R17`, `R18`, `R20`, `R21`, `R22`, `R26` string/builder layouts unchanged; `ECG` raw default enabled (`1`); internal QP signals NOT promoted to BLE opcodes. | High |
+
+### 7.7 Exit Verdict
+
+Locally actionable physiological differential analysis of **`50.44.1.0-bypass.bin` vs `maverick-50.41.1.0.bin`** is **exhausted**. Remaining gaps are strictly external (clinical ECG/PSG ground truth, paired `50.41.1.0`/`50.43.1.0` raw `R18` archives, live BLE wire captures for `Live Steps` / `VLED` / `red LED`, physical Red/IR mux identity, proprietary HeartKey units, and macOS `xcodebuild`/`XCTest` CI runners for Swift edits on `#793`, `#807`, `#810`).
