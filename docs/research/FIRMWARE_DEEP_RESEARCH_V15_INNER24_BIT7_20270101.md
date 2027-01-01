@@ -20,7 +20,7 @@ Live archive: `925,483` R18 seconds with 12-byte `auxiliaryDiagnostics` (`aux12[
 ## 1. Instruction-Exact `50.41.1.0` Mechanism (`0x0abbf0` -> `0x0acb3e..0x0acb5a`)
 
 At `0x0acb22..0x0acb2a`, `0x0ac6ec` calls `0x0abbf0(r0 = [r5 + 0x1c9c], r1 = sp + 0x74)`:
-- `out+0x00` (`sp+0x74`): caller seed/previous float HR (`[arg8 + 0xda0]`, `0x0ac7e2..0x0ac7ea`).
+- `out+0x00` (`sp+0x74`): time-domain `60 / mean_IBI` float HR (`0x0ac438` → `arg6 + 0xda0` = `0x100abfd0 + 0xda0 = 0x100acd70`, read at `0x0ac7e2..0x0ac7ea`; full proof in V16).
 - `out+0x04` (`sp+0x78`): secondary cross-channel spectral bin (`0x0ab9fc`, active when `[r0+0x19e4] < [r0+0x19e0] * 0.47315` and `![r0+0x1ca2]`).
 - `out+0x08` (`sp+0x7c`): primary locked FFT bin (`[r5 + 0x1c98]`).
 - `out+0x0c` (`sp+0x80`): dominant FFT peak bin (`0x0abb0c`).

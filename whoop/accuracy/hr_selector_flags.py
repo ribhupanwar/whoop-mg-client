@@ -5,7 +5,8 @@ single consumer `0x0acb3e..0x0acb5a`, peak-energy tracker `0x0b9b28`):
 - `inner[24]` bit 7 (`0x80`) is set iff the 4-branch HR estimator selector enters
   `state == 3`: primary locked FFT bin (`[r5+0x1c98] == 0`), secondary cross-channel
   bin (`0x0ab9fc() == 0`), 3-channel consensus motion-harmonic bin from `0x0b4074`
-  (`out+0xa4 -> [r5+0x1c9c] == 0`), and caller seed float HR (`out+0x00 > 0.0f`).
+  (`out+0xa4 -> [r5+0x1c9c] == 0`), and time-domain `60 / mean_IBI` float HR
+  (`0x0ac438` -> `0x100abfd0 + 0xda0 = 0x100acd70` -> `out+0x00 > 0.0f`).
 - In `state == 3`, `0x0b9b28` blends the spectral peak-energy tracker with
   `0.1 * new + 0.9 * prev`.
 
