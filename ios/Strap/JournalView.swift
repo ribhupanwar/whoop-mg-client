@@ -5,10 +5,18 @@ import SwiftUI
 /// The journal NEVER alters any score — the band sends no journal data.
 struct JournalView: View {
     @EnvironmentObject private var store: AppStore
+    private let initialDayKey: String?
+
+    init(initialDayKey: String? = nil) {
+        self.initialDayKey = initialDayKey
+    }
 
     @State private var entry = JournalEntry(dateKey: "")
     @State private var saved = false
     @State private var loaded = false
+    @State private var originalEntry: JournalEntry?
+    @State private var loadError: JournalStore.Failure?
+    @State private var saveError: JournalStore.Failure?
     @State private var comparisonMetric: JournalComparisonMetric = .sleep
     @AppStorage("strap.journal.hiddenQuestions") private var hiddenQuestions = ""
     @State private var customizingQuestions = false
@@ -25,10 +33,25 @@ struct JournalView: View {
                     .foregroundStyle(Color.appMuted)
                     .padding(.bottom, 10)
                     .accessibilityIdentifier("journal.date")
-                questionsPanel
-                moodPanel
-                saveButton
-                behaviorPanel
+                if loaded {
+                    questionsPanel
+                    moodPanel
+                    saveButton
+                    if let saveError {
+                        Hint(saveError.localizedDescription)
+                            .accessibilityIdentifier("journal.saveError")
+                    }
+                    behaviorPanel
+                } else if let loadError {
+                    Panel {
+                        Hint(loadError.localizedDescription)
+                            .accessibilityIdentifier("journal.loadError")
+                        if loadError != .invalidEntry {
+                            Button("Retry journal read") { loadIfNeeded() }
+                                .accessibilityIdentifier("journal.retryRead")
+                        }
+                    }
+                }
                 Hint("Stays on this phone and never edits recovery, strain or any other score. This is self-report: the band sends no journal data. After enough matched days, each behaviour gets a yes-days vs no-days comparison — an association, not a cause proven.")
             }
         }
@@ -177,8 +200,17 @@ struct JournalView: View {
 
     private var saveButton: some View {
         Button {
-            store.saveJournal(entry)
-            saved = true
+            guard loaded else { return }
+            saved = false
+            switch store.saveJournal(entry, expecting: .unchanged(originalEntry)) {
+            case .success:
+                originalEntry = entry
+                saveError = nil
+                saved = true
+            case .failure(let error):
+                // Keep the unsaved draft and never present a false Saved badge.
+                saveError = error
+            }
         } label: {
             Text(saved ? "Saved ✓" : "SAVE JOURNAL")
                 .font(StrapTypography.body(12, weight: .medium))
@@ -193,13 +225,25 @@ struct JournalView: View {
 
     private func loadIfNeeded() {
         guard !loaded else { return }
-        let key = JournalStore.dayKey(for: Date())
-        if let existing = store.journal.entry(forDayKey: key) {
-            entry = existing
-        } else {
-            entry = JournalEntry(dateKey: key)
+        // An explicit historical route is authoritative; never replace it with
+        // today's key, even after a midnight/zone change or a failed read.
+        let selected = entry.dateKey.isEmpty ? initialDayKey : entry.dateKey
+        guard let key = JournalDatePresentation.editorDayKey(selectedDayKey: selected, openedAt: Date()) else {
+            loadError = .invalidEntry
+            saved = false
+            return
         }
-        loaded = true
+        entry = JournalEntry(dateKey: key)
+        switch store.refreshJournal() {
+        case .success(let entries):
+            originalEntry = entries[key]
+            entry = originalEntry ?? JournalEntry(dateKey: key)
+            loadError = nil
+            loaded = true
+        case .failure(let error):
+            loadError = error
+            saved = false
+        }
     }
 
 }
@@ -207,6 +251,34 @@ struct JournalView: View {
 /// A draft keeps the civil day it was opened for, including after midnight.
 /// Invalid persisted keys must not acquire today's date through a fallback.
 enum JournalDatePresentation {
+    struct DayLink: Identifiable {
+        let date: Date
+        let key: String
+        var id: String { key }
+    }
+
+    /// The same immutable day key identifies the weekly cell and its route.
+    /// Calendar-day arithmetic (not fixed elapsed seconds) crosses DST.
+    static func recentDays(through date: Date, calendar: Calendar = .current) -> [DayLink] {
+        let anchor = calendar.startOfDay(for: date)
+        var seen: Set<String> = []
+        return (0..<7).compactMap { offset in
+            guard let day = calendar.date(byAdding: .day, value: offset - 6, to: anchor) else { return nil }
+            let key = JournalStore.dayKey(for: day, calendar: calendar)
+            guard seen.insert(key).inserted else { return nil }
+            return DayLink(date: day, key: key)
+        }
+    }
+
+    /// A nil route intentionally opens today's journal. An invalid explicit
+    /// route must refuse instead of silently opening or writing today's entry.
+    static func editorDayKey(selectedDayKey: String?, openedAt: Date,
+                             calendar: Calendar = .current) -> String? {
+        let key = selectedDayKey ?? JournalStore.dayKey(for: openedAt, calendar: calendar)
+        guard title(for: key, calendar: calendar) != nil else { return nil }
+        return key
+    }
+
     static func title(for dayKey: String, calendar: Calendar = .current,
                       locale: Locale = .current) -> String? {
         let parser = DateFormatter()

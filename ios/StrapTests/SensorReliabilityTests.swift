@@ -170,6 +170,64 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertEqual(statusTruncated?.contactState, .unknown)
     }
 
+    /// Declared-body length, not the full transport tail, authorizes status
+    /// fields. Keep supported partial diagnostics and all existing live gates.
+    func testStatusFieldsNeverReadOutsideDeclaredEventBody() throws {
+        func frame(_ event: UInt16, declared: UInt16, bodyAndTail: [UInt8]) -> [UInt8] {
+            [0x30, 0x01, UInt8(truncatingIfNeeded: event), UInt8(truncatingIfNeeded: event >> 8),
+             0, 0, 0, 0, 0, 0, UInt8(truncatingIfNeeded: declared),
+             UInt8(truncatingIfNeeded: declared >> 8)] + bodyAndTail
+        }
+        // Synthetic SoC 33.7%, voltage 3776, charging 1. These bytes are
+        // deliberately present beyond the declared body in negative controls.
+        let battery: [UInt8] = [2, 0x51, 0x01, 0, 0, 0xC0, 0x0E, 0, 0, 1]
+        for length in [UInt16(0), 1, 4] {
+            let packet = frame(3, declared: length, bodyAndTail: battery)
+            let raw = try XCTUnwrap(BandHardwareEventPacket.decode(packet))
+            XCTAssertEqual(raw.payload, Array(battery.prefix(Int(length))))
+            XCTAssertTrue(raw.envelopeComplete, "Transport tail is not a truncated declared body")
+            XCTAssertFalse(raw.hasExactFramedEnvelope)
+            XCTAssertNil(WhoopStatusPacket.decode(packet), "No required SoC bytes inside length \(length)")
+        }
+        for length in [UInt16(5), 8, 9, 10] {
+            let packet = frame(3, declared: length, bodyAndTail: battery)
+            let decoded = try XCTUnwrap(WhoopStatusPacket.decode(packet))
+            XCTAssertTrue(decoded.envelopeComplete)
+            XCTAssertEqual(decoded.batteryPercent, 33.7)
+            XCTAssertEqual(decoded.batteryMV, length >= 9 ? 3776 : nil)
+            XCTAssertEqual(decoded.isCharging, length >= 10 ? true : nil)
+            XCTAssertNil(decoded.wristStateRaw)
+            XCTAssertEqual(decoded.contactState, .unknown)
+        }
+        let incomplete = frame(3, declared: 20, bodyAndTail: Array(battery.prefix(5)))
+        let partial = try XCTUnwrap(WhoopStatusPacket.decode(incomplete))
+        XCTAssertFalse(partial.envelopeComplete)
+        XCTAssertEqual(partial.batteryPercent, 33.7, "Retain the existing partial diagnostic contract")
+        XCTAssertNil(partial.batteryMV)
+        XCTAssertNil(partial.isCharging)
+
+        // STRAP_CONDITION_REPORT: pages=7, SoC=60%, flash=0,
+        // charging=1, raw wrist=2. Existing Swift minimum is 8 body bytes.
+        let condition: [UInt8] = [7, 0, 0, 0, 0, 0, 0x58, 0x02, 0, 1, 2]
+        for length in [UInt16(0), 4, 7] {
+            let packet = frame(29, declared: length, bodyAndTail: condition)
+            XCTAssertNil(WhoopStatusPacket.decode(packet), "No complete required status fields within \(length)")
+        }
+        for length in [UInt16(8), 9, 10, 11] {
+            let decoded = try XCTUnwrap(WhoopStatusPacket.decode(frame(29, declared: length, bodyAndTail: condition)))
+            XCTAssertTrue(decoded.envelopeComplete)
+            XCTAssertEqual(decoded.conditionPagesBehind, 7)
+            XCTAssertEqual(decoded.batteryPercent, 60)
+            XCTAssertEqual(decoded.isCharging, length >= 10 ? true : nil)
+            XCTAssertEqual(decoded.conditionWristStateRaw, length >= 11 ? 2 : nil)
+            XCTAssertEqual(decoded.contactState, .unknown)
+        }
+
+        // Link-level admission is intentionally not executed here: the
+        // existing BandLink initializer reads shared persisted defaults.
+        // Its production handler only applies complete status packets.
+    }
+
     // MARK: - Fixture 6: Reconnection during history sync preserves cursors
 
     func testReconnectionPreservesHistoryContinuationFrontier() {

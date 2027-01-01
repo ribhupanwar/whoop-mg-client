@@ -139,6 +139,15 @@ def assess_window_morphology(
     points, rejects flat/non-positive beats explicitly, builds the per-window
     coordinate-wise median template, and reports median MSE to that template.
     """
+    try:
+        invalid_configuration = not all(math.isfinite(t) and t >= 0.0 for t in (motion_gate_g, max_template_mse)) or any(
+            t is not None and (not math.isfinite(t) or t < 0.0)
+            for t in (max_beat_span_cv, max_beat_amp_cv)
+        )
+    except (TypeError, ValueError, OverflowError):
+        invalid_configuration = True
+    if invalid_configuration:
+        return MorphologyQualityResult(False, "invalid_configuration", 0, None, 0.0, accel_g)
     if len(waveform) < SAMPLES_PER_RECORD:
         return MorphologyQualityResult(False, "too_short", 0, None, 0.0, accel_g)
     if not all(math.isfinite(x) for x in waveform):
@@ -201,11 +210,11 @@ def assess_window_morphology(
     )
     m_mid = len(mses) // 2
     med_mse = mses[m_mid] if len(mses) % 2 == 1 else 0.5 * (mses[m_mid - 1] + mses[m_mid])
-    if med_mse > max_template_mse:
+    if not math.isfinite(med_mse) or med_mse > max_template_mse:
         return MorphologyQualityResult(False, "template_mse_high", len(beats), med_mse, pos_frac, accel_g, span_cv, amp_cv)
-    if max_beat_span_cv is not None and (span_cv is None or span_cv > max_beat_span_cv):
+    if max_beat_span_cv is not None and (span_cv is None or not math.isfinite(span_cv) or span_cv > max_beat_span_cv):
         return MorphologyQualityResult(False, "beat_span_cv_high", len(beats), med_mse, pos_frac, accel_g, span_cv, amp_cv)
-    if max_beat_amp_cv is not None and (amp_cv is None or amp_cv > max_beat_amp_cv):
+    if max_beat_amp_cv is not None and (amp_cv is None or not math.isfinite(amp_cv) or amp_cv > max_beat_amp_cv):
         return MorphologyQualityResult(False, "beat_amp_cv_high", len(beats), med_mse, pos_frac, accel_g, span_cv, amp_cv)
     return MorphologyQualityResult(
         accepted=True,

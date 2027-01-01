@@ -348,3 +348,344 @@ final class JournalStoreTests: XCTestCase {
     }
 
 }
+extension JournalStoreTests {
+    private var journalArchiveKey: String { "strap.journal.entries.v1" }
+
+    // These two regression controls also compile against the old API. The old
+    // implementation interprets both inputs as empty and writes over them.
+    func testMalformedJournalSaveDoesNotOverwriteOriginalBytes() {
+        let original = Data("{not valid journal JSON".utf8)
+        defaults.set(original, forKey: journalArchiveKey)
+        store.save(JournalEntry(dateKey: "2026-12-30"))
+        XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+    }
+
+    func testWrongTypeJournalSaveDoesNotOverwriteOriginalValue() {
+        let original = "not a journal archive"
+        defaults.set(original, forKey: journalArchiveKey)
+        store.save(JournalEntry(dateKey: "2026-12-30"))
+        XCTAssertEqual(defaults.object(forKey: journalArchiveKey) as? String, original)
+    }
+
+    func testMissingAndExplicitEmptyArchiveAreWritableAndVerified() throws {
+        let emptyArchives: [Data?] = [nil, Data("{}".utf8)]
+        for empty in emptyArchives {
+            if let empty { defaults.set(empty, forKey: journalArchiveKey) }
+            else { defaults.removeObject(forKey: journalArchiveKey) }
+            XCTAssertEqual(defaults.data(forKey: journalArchiveKey), empty)
+            XCTAssertTrue(try store.snapshot().get().isEmpty)
+            XCTAssertEqual(defaults.data(forKey: journalArchiveKey), empty)
+            let entry = JournalEntry(dateKey: "2026-12-30")
+            XCTAssertEqual(try store.save(entry, expecting: .unchanged(nil)).get(), [entry.dateKey: entry])
+            let savedData = try XCTUnwrap(defaults.data(forKey: journalArchiveKey))
+            XCTAssertEqual(try JSONDecoder().decode([String: JournalEntry].self, from: savedData), [entry.dateKey: entry])
+            XCTAssertEqual(try JournalStore(defaults: defaults).snapshot().get(), [entry.dateKey: entry])
+        }
+    }
+
+    func testInvalidDraftDayRefusesWithoutChangingAnExistingArchive() throws {
+        let entry = JournalEntry(dateKey: "2026-12-29")
+        _ = try store.save(entry).get()
+        let original = try XCTUnwrap(defaults.data(forKey: journalArchiveKey))
+        for key in ["", "2026-2-3", "non-date"] {
+            assertJournalFailure(store.save(JournalEntry(dateKey: key)), .invalidEntry)
+            XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+        }
+    }
+
+    func testReadFailureAndWrongTypeAreNotReportedAsEmptySnapshots() {
+        defaults.set(Data([0xff, 0x00, 0x01]), forKey: journalArchiveKey)
+        assertJournalFailure(store.snapshot(), .unreadableArchive)
+        assertJournalFailure(store.save(JournalEntry(dateKey: "2026-12-30")), .unreadableArchive)
+        XCTAssertEqual(defaults.data(forKey: journalArchiveKey), Data([0xff, 0x00, 0x01]))
+        defaults.set(7, forKey: journalArchiveKey)
+        assertJournalFailure(store.snapshot(), .wrongStoredType)
+        assertJournalFailure(store.save(JournalEntry(dateKey: "2026-12-30")), .wrongStoredType)
+        XCTAssertEqual(defaults.object(forKey: journalArchiveKey) as? Int, 7)
+    }
+
+    func testMismatchedAndDuplicateEmbeddedDayIdentitiesRefuseWrite() throws {
+        let entry = JournalEntry(dateKey: "2026-12-29")
+        for archive in [
+            ["2026-12-28": entry],
+            ["2026-12-28": entry, "2026-12-29": entry]
+        ] {
+            let original = try JSONEncoder().encode(archive)
+            defaults.set(original, forKey: journalArchiveKey)
+            assertJournalFailure(store.snapshot(), .unreadableArchive)
+            assertJournalFailure(store.save(JournalEntry(dateKey: "2026-12-30")), .unreadableArchive)
+            XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+        }
+    }
+
+    func testDuplicateJSONKeysEvenEscapedAndUnknownFieldsAreNotDiscarded() throws {
+        let entry = JournalEntry(dateKey: "2026-12-29")
+        let encoded = String(decoding: try JSONEncoder().encode(entry), as: UTF8.self)
+        let unknownField = String(encoded.dropLast()) + #","futureField":42}"#
+        let duplicateNote = String(encoded.dropLast()) + #","n\u006ftes":"another value"}"#
+        for raw in [
+            "{\"2026-12-29\":\(encoded),\"2026-12-29\":\(encoded)}",
+            "{\"2026-12-29\":\(encoded),\"2026-12-\\u00329\":\(encoded)}",
+            "{\"2026-12-29\":\(duplicateNote)}",
+            "{\"2026-12-29\":\(unknownField)}"
+        ] {
+            let original = Data(raw.utf8)
+            defaults.set(original, forKey: journalArchiveKey)
+            assertJournalFailure(store.snapshot(), .unreadableArchive)
+            assertJournalFailure(store.save(JournalEntry(dateKey: "2026-12-30")), .unreadableArchive)
+            XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+        }
+    }
+
+    func testSameDayEditAndUnrelatedNewDayPreserveEveryOtherEntry() throws {
+        var older = JournalEntry(dateKey: "2026-12-28")
+        older.notes = "Keep this prior entry."
+        let initial = JournalEntry(dateKey: "2026-12-29")
+        let incoming = JournalEntry(dateKey: "2026-12-30")
+        _ = try store.save(older).get()
+        _ = try store.save(initial).get()
+        _ = try store.save(incoming).get()
+        var changed = initial
+        changed.setAnswer(.lateMeal, true)
+        changed.notes = "Explicit same-day edit."
+        let expected = [older.dateKey: older, changed.dateKey: changed, incoming.dateKey: incoming]
+        XCTAssertEqual(try store.save(changed, expecting: .unchanged(initial)).get(), expected)
+        XCTAssertEqual(try store.snapshot().get(), expected)
+    }
+
+    func testStaleSameDayDraftRefusesToOverwriteAnotherSavedEdit() throws {
+        let initial = JournalEntry(dateKey: "2026-12-29")
+        _ = try store.save(initial).get()
+        var anotherEdit = initial
+        anotherEdit.notes = "A later saved edit."
+        _ = try store.save(anotherEdit).get()
+        let original = try XCTUnwrap(defaults.data(forKey: journalArchiveKey))
+        var staleDraft = initial
+        staleDraft.notes = "An older draft."
+        assertJournalFailure(store.save(staleDraft, expecting: .unchanged(initial)), .archiveChanged)
+        XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+        XCTAssertEqual(try store.snapshot().get(), [anotherEdit.dateKey: anotherEdit])
+    }
+
+    func testOpeningAndAbandoningDraftPerformNoWrites() throws {
+        let entry = JournalEntry(dateKey: "2026-12-29")
+        let original = try JSONEncoder().encode([entry.dateKey: entry])
+        var writeCount = 0
+        let injected = JournalStore(readValue: { original }, writeValue: { _ in writeCount += 1 })
+        var draft = try XCTUnwrap(injected.snapshot().get()[entry.dateKey])
+        draft.notes = "This edit was never saved."
+        XCTAssertEqual(writeCount, 0)
+        XCTAssertEqual(try injected.snapshot().get(), [entry.dateKey: entry])
+        XCTAssertNotEqual(draft, entry)
+    }
+
+    func testReadbackFailureDoesNotReportSuccessfulSave() throws {
+        let entry = JournalEntry(dateKey: "2026-12-29")
+        let original = try JSONEncoder().encode([entry.dateKey: entry])
+        var retained = original
+        var writeCount = 0
+        let failedWrite = JournalStore(readValue: { retained }, writeValue: { _ in writeCount += 1 })
+        assertJournalFailure(failedWrite.save(JournalEntry(dateKey: "2026-12-30")), .verificationFailed)
+        XCTAssertEqual(writeCount, 1)
+        XCTAssertEqual(retained, original)
+        XCTAssertEqual(try failedWrite.snapshot().get(), [entry.dateKey: entry])
+
+        let replacement = Data("changed externally".utf8)
+        let substituted = JournalStore(readValue: { retained }, writeValue: { _ in
+            retained = replacement
+            writeCount += 1
+        })
+        assertJournalFailure(substituted.save(JournalEntry(dateKey: "2026-12-30")), .verificationFailed)
+        XCTAssertEqual(writeCount, 2, "No automatic retry or rollback overwrites an unknown current value.")
+        XCTAssertEqual(retained, replacement)
+    }
+
+    func testArchiveChangedAfterReadRefusesBeforeWriting() throws {
+        let originalEntry = JournalEntry(dateKey: "2026-12-29")
+        let original = try JSONEncoder().encode([originalEntry.dateKey: originalEntry])
+        var changed = originalEntry
+        changed.notes = "Saved by another writer."
+        let later = try JSONEncoder().encode([changed.dateKey: changed])
+        var readCount = 0
+        var writeCount = 0
+        let injected = JournalStore(readValue: {
+            readCount += 1
+            return readCount == 1 ? original : later
+        }, writeValue: { _ in writeCount += 1 })
+        assertJournalFailure(injected.save(JournalEntry(dateKey: "2026-12-30")), .archiveChanged)
+        XCTAssertEqual(writeCount, 0)
+        XCTAssertEqual(try injected.snapshot().get(), [changed.dateKey: changed])
+    }
+
+    func testAppStorePublishesOnlyVerifiedJournalSaveAndDoesNotReplaceLastGoodProjection() throws {
+        let application = AppStore(defaults: defaults)
+        let first = JournalEntry(dateKey: "2026-12-29")
+        _ = try application.saveJournal(first).get()
+        let lastGood = application.journalEntries
+        XCTAssertEqual(lastGood, [first.dateKey: first])
+        let corrupt = Data("{malformed".utf8)
+        defaults.set(corrupt, forKey: journalArchiveKey)
+        assertJournalFailure(application.saveJournal(JournalEntry(dateKey: "2026-12-30")), .unreadableArchive)
+        XCTAssertEqual(application.journalEntries, lastGood)
+        XCTAssertEqual(defaults.data(forKey: journalArchiveKey), corrupt)
+        assertJournalFailure(application.refreshJournal(), .unreadableArchive)
+        XCTAssertEqual(application.journalEntries, lastGood)
+    }
+
+    func testAppStoreInitializationWithDuplicateEmbeddedDayDoesNotTrapOrWrite() throws {
+        let entry = JournalEntry(dateKey: "2026-12-29")
+        let original = try JSONEncoder().encode(["2026-12-28": entry, entry.dateKey: entry])
+        defaults.set(original, forKey: journalArchiveKey)
+        let application = AppStore(defaults: defaults)
+        XCTAssertTrue(application.journalEntries.isEmpty)
+        XCTAssertEqual(application.journalPersistenceError, .unreadableArchive)
+        XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+    }
+
+    private func assertJournalFailure<T>(_ result: Result<T, JournalStore.Failure>,
+                                         _ expected: JournalStore.Failure,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        switch result {
+        case .success: XCTFail("Unreadable or unverified journal was reported as success.", file: file, line: line)
+        case .failure(let error): XCTAssertEqual(error, expected, file: file, line: line)
+        }
+    }
+}
+
+import Dispatch
+
+extension JournalStoreTests {
+    /// The two stores have independent locks in a broken implementation, but
+    /// share the same persisted bytes. Pause writer one inside actual writeValue;
+    /// writer two must not even begin its read until writer one's verification
+    /// returns. The semaphores expose the exact formerly lossy interleaving.
+    func testTwoStoreInstancesSerializeReadWriteAndVerificationForDistinctDays() throws {
+        let initial = JournalEntry(dateKey: "2026-12-28")
+        let backing = try JSONEncoder().encode([initial.dateKey: initial])
+        let fixture = ConcurrentJournalFixture(backing)
+        let firstInsideWrite = DispatchSemaphore(value: 0)
+        let releaseFirstWrite = DispatchSemaphore(value: 0)
+        let secondAttemptStarted = DispatchSemaphore(value: 0)
+        let secondReadStarted = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "strap.tests.journal.concurrent", attributes: .concurrent)
+
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            let writer = JournalStore(readValue: { fixture.read() }, writeValue: { data in
+                firstInsideWrite.signal()
+                if releaseFirstWrite.wait(timeout: .now() + 10) != .success {
+                    fixture.recordTimeout()
+                }
+                fixture.write(data)
+            })
+            let entry = JournalEntry(dateKey: "2026-12-29")
+            fixture.record(writer.save(entry, expecting: .unchanged(nil)), for: entry.dateKey)
+        }
+        guard firstInsideWrite.wait(timeout: .now() + 5) == .success else {
+            releaseFirstWrite.signal()
+            _ = group.wait(timeout: .now() + 10)
+            return XCTFail("First writer never entered its controlled write.")
+        }
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            let writer = JournalStore(readValue: {
+                secondReadStarted.signal()
+                return fixture.read()
+            }, writeValue: { fixture.write($0) })
+            secondAttemptStarted.signal()
+            let entry = JournalEntry(dateKey: "2026-12-30")
+            fixture.record(writer.save(entry, expecting: .unchanged(nil)), for: entry.dateKey)
+        }
+        let secondBegan = secondAttemptStarted.wait(timeout: .now() + 5)
+        XCTAssertEqual(secondBegan, .success, "Second writer must actually attempt its save.")
+        XCTAssertEqual(secondReadStarted.wait(timeout: .now() + 1.0), .timedOut,
+                       "The second instance must not read shared bytes while writer one's transaction is paused.")
+        releaseFirstWrite.signal()
+        guard group.wait(timeout: .now() + 10) == .success else {
+            return XCTFail("Serialized journal writers did not finish.")
+        }
+        XCTAssertFalse(fixture.didTimeOut)
+        let one = try XCTUnwrap(fixture.result(for: "2026-12-29")).get()
+        let two = try XCTUnwrap(fixture.result(for: "2026-12-30")).get()
+        XCTAssertEqual(Set(one.keys), Set(["2026-12-28", "2026-12-29"]))
+        XCTAssertEqual(Set(two.keys), Set(["2026-12-28", "2026-12-29", "2026-12-30"]))
+        let reloaded = JournalStore(readValue: { fixture.read() }, writeValue: { fixture.write($0) })
+        XCTAssertEqual(try reloaded.snapshot().get(), two)
+        XCTAssertEqual(two["2026-12-28"], initial)
+    }
+
+    func testUnsupportedArrayAndDeepNestingRefuseWithoutOverwritingArchive() throws {
+        let day = JournalEntry(dateKey: "2026-12-29")
+        let row = String(decoding: try JSONEncoder().encode(day), as: UTF8.self)
+        let arrayField = String(row.dropLast()) + #","futureField":[true,false]}"#
+        let deepField = String(row.dropLast()) + #","futureField":"# +
+            String(repeating: #"{"n":"#, count: 10_000) + "true" +
+            String(repeating: "}", count: 10_000) + "}"
+        for raw in [
+            "{\"2026-12-29\":\(arrayField)}",
+            "{\"2026-12-29\":\(deepField)}",
+            "{\"2026-12-29\":[\(row)]}"
+        ] {
+            let original = Data(raw.utf8)
+            defaults.set(original, forKey: journalArchiveKey)
+            assertJournalFailure(store.snapshot(), .unreadableArchive)
+            assertJournalFailure(store.save(JournalEntry(dateKey: "2026-12-30")), .unreadableArchive)
+            XCTAssertEqual(defaults.data(forKey: journalArchiveKey), original)
+        }
+    }
+
+    func testThreeObjectLevelsAndLongNotesContainingStructuralCharactersRoundTrip() throws {
+        var day = JournalEntry(dateKey: "2026-12-29")
+        day.setAnswer(.lateCaffeine, true)
+        day.answers["unknown but preserved self-report key"] = false
+        day.notes = String(repeating: #"A note with [ ], { }, "quotes", a colon: and \ slash."#, count: 4_096)
+        let first = try store.save(day).get()
+        XCTAssertEqual(first[day.dateKey]?.notes, day.notes)
+        XCTAssertEqual(try store.snapshot().get(), [day.dateKey: day])
+        let persisted = try XCTUnwrap(defaults.data(forKey: journalArchiveKey))
+        XCTAssertEqual(try JSONDecoder().decode([String: JournalEntry].self, from: persisted), [day.dateKey: day])
+    }
+
+    /// Shared synthetic backing value and receipts; never uses UserDefaults.standard.
+    private final class ConcurrentJournalFixture: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bytes: Data
+        private var receipts: [String: Result<[String: JournalEntry], JournalStore.Failure>] = [:]
+        private var timedOut = false
+
+        init(_ bytes: Data) { self.bytes = bytes }
+        func read() -> Any? {
+            lock.lock()
+            defer { lock.unlock() }
+            return bytes
+        }
+        func write(_ data: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            bytes = data
+        }
+        func record(_ result: Result<[String: JournalEntry], JournalStore.Failure>, for key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            receipts[key] = result
+        }
+        func result(for key: String) -> Result<[String: JournalEntry], JournalStore.Failure>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return receipts[key]
+        }
+        func recordTimeout() {
+            lock.lock()
+            defer { lock.unlock() }
+            timedOut = true
+        }
+        var didTimeOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return timedOut
+        }
+    }
+}

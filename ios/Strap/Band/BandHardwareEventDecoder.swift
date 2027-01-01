@@ -462,9 +462,13 @@ struct WhoopStatusPacket: Equatable {
 
         let declaredLen = Int(UInt16(inner[10]) | (UInt16(inner[11]) << 8))
         let complete = inner.count >= 12 + declaredLen
+        // The declared body is the authority for status fields. A transport
+        // tail is not part of the event; a truncated body may still expose
+        // partial diagnostics, but cannot authorize live publication.
+        let bodyEnd = min(inner.count, 12 + declaredLen)
 
         if eventID == 0x0003 {
-            guard inner.count >= 17, inner[12] == 0x02 else { return nil }
+            guard bodyEnd >= 17, inner[12] == 0x02 else { return nil }
             let socRaw = UInt32(inner[13])
                 | (UInt32(inner[14]) << 8)
                 | (UInt32(inner[15]) << 16)
@@ -474,7 +478,7 @@ struct WhoopStatusPacket: Equatable {
             let batteryPct = Double(tenths) / 10.0
 
             var mv: Int? = nil
-            if inner.count >= 21 {
+            if bodyEnd >= 21 {
                 let rawMV = UInt32(inner[17])
                     | (UInt32(inner[18]) << 8)
                     | (UInt32(inner[19]) << 16)
@@ -484,7 +488,7 @@ struct WhoopStatusPacket: Equatable {
                 }
             }
             let charging: Bool?
-            if inner.count >= 22 {
+            if bodyEnd >= 22 {
                 switch inner[21] {
                 case 0: charging = false
                 case 1: charging = true
@@ -502,7 +506,7 @@ struct WhoopStatusPacket: Equatable {
                 contactState: .unknown,
                 envelopeComplete: complete
             )
-        } else if eventID == 0x001D, inner.count >= 20 {
+        } else if eventID == 0x001D, bodyEnd >= 20 {
             let pagesBehind = Int(
                 UInt32(inner[12])
                     | (UInt32(inner[13]) << 8)
@@ -513,7 +517,7 @@ struct WhoopStatusPacket: Equatable {
             let tenths = socRaw <= 1000 ? socRaw : nil
             let batteryPct = tenths.map { Double($0) / 10.0 }
             let charging: Bool?
-            if inner.count >= 22 {
+            if bodyEnd >= 22 {
                 switch inner[21] {
                 case 0: charging = false
                 case 1: charging = true
@@ -522,7 +526,7 @@ struct WhoopStatusPacket: Equatable {
             } else {
                 charging = nil
             }
-            let wristCondRaw: UInt8? = inner.count >= 23 ? inner[22] : nil
+            let wristCondRaw: UInt8? = bodyEnd >= 23 ? inner[22] : nil
             return WhoopStatusPacket(
                 rawBatteryTenths: tenths,
                 batteryPercent: batteryPct,

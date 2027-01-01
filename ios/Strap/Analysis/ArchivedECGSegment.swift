@@ -130,20 +130,62 @@ struct ArchivedECGSession: Identifiable, Equatable {
             if lhs.id.subseconds != rhs.id.subseconds { return lhs.id.subseconds < rhs.id.subseconds }
             if lhs.id.sequence != rhs.id.sequence { return lhs.id.sequence < rhs.id.sequence }
             if lhs.id.revision != rhs.id.revision { return lhs.id.revision < rhs.id.revision }
-            return (lhs.source ?? "") < (rhs.source ?? "")
+            if let leftSource = lhs.source, let rightSource = rhs.source {
+                return leftSource < rightSource
+            }
+            // nil and an empty source are distinct unassigned observations.
+            return lhs.source == nil && rhs.source != nil
         }
 
+        struct StreamKey: Hashable {
+            let source: String
+            let revision: UInt8
+        }
         var buckets: [[ArchivedECGSegment]] = []
+        var lastBucketByStream: [StreamKey: Int] = [:]
+        var previousBucketIndex: Int?
+        var terminalOrAbortObservedBuckets = Set<Int>()
+
         for segment in ordered {
-            if let last = buckets.last?.last,
+            let stream: StreamKey?
+            if let source = segment.source, !source.isEmpty {
+                stream = StreamKey(source: source, revision: segment.id.revision)
+            } else {
+                stream = nil
+            }
+            // A known device and revision can resume its own contiguous
+            // stream across interleaving observations. Without a source
+            // identity, keep only the existing immediate adjacency.
+            let candidateIndex: Int?
+            if let stream {
+                candidateIndex = lastBucketByStream[stream]
+            } else {
+                candidateIndex = previousBucketIndex
+            }
+            let bucketIndex: Int
+            if let candidateIndex,
+               // Do not newly extend a terminal/aborted telemetry bucket
+               // across another stream. These raw status bits are not proof
+               // of the ownership of the subsequent reading.
+               (candidateIndex == previousBucketIndex || !terminalOrAbortObservedBuckets.contains(candidateIndex)),
+               let last = buckets[candidateIndex].last,
                last.source == segment.source,
                last.id.revision == segment.id.revision,
                segment.id.seconds >= last.id.seconds,
                segment.id.seconds - last.id.seconds <= maxGapSeconds {
-                buckets[buckets.count - 1].append(segment)
+                buckets[candidateIndex].append(segment)
+                bucketIndex = candidateIndex
             } else {
+                bucketIndex = buckets.count
                 buckets.append([segment])
             }
+            if let stream {
+                lastBucketByStream[stream] = bucketIndex
+            }
+            if segment.hasTerminalStatus || segment.hasAbortedStatus {
+                terminalOrAbortObservedBuckets.insert(bucketIndex)
+            }
+            previousBucketIndex = bucketIndex
         }
 
         return buckets.compactMap { group -> ArchivedECGSession? in

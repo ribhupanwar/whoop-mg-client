@@ -139,6 +139,40 @@ final class HomeScoreRingTests: XCTestCase {
         XCTAssertEqual(refresh.label, "Syncing band history")
     }
 
+    func testHomePastJournalDayOpensThatDateInsteadOfToday() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--design-preview"]
+        app.launch()
+
+        let home = app.buttons["tab.home"]
+        XCTAssertTrue(home.waitForExistence(timeout: 15))
+        let scroll = app.scrollViews.firstMatch
+        let datedButtons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "journal.day."))
+        let first = datedButtons.firstMatch
+        for _ in 0..<10 where !first.isHittable || first.frame.maxY >= home.frame.minY {
+            if first.exists && !first.frame.isEmpty && first.frame.maxY < scroll.frame.minY {
+                scroll.swipeDown()
+            } else {
+                scroll.swipeUp()
+            }
+        }
+        let days = datedButtons.allElementsBoundByIndex.sorted { $0.identifier < $1.identifier }
+        XCTAssertEqual(days.count, 7)
+        guard let today = days.last, let past = days.first else { return XCTFail("Journal day links unavailable.") }
+        XCTAssertNotEqual(past.identifier, today.identifier)
+        XCTAssertNotEqual(past.label, today.label)
+        XCTAssertTrue(past.isHittable)
+        XCTAssertLessThan(past.frame.maxY, home.frame.minY, "The past-day control must clear floating navigation.")
+        let expectedDayLabel = past.label
+        past.tap()
+        let journalDate = app.staticTexts["journal.date"]
+        XCTAssertTrue(journalDate.waitForExistence(timeout: 5))
+        XCTAssertEqual(journalDate.label, expectedDayLabel)
+        XCTAssertTrue(app.buttons["Customize"].exists, "A real archive editor must be reachable for the selected day.")
+        // Navigation-only: deliberately do not save or mutate the journal.
+    }
+
     private func capture(_ name: String, in app: XCUIApplication) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name

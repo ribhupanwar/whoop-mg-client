@@ -44,6 +44,7 @@ enum Route: Hashable {
     case strain
     case stress
     case journal
+    case journalDay(String)
     case sleepCoach
     case sleepAnalysis
     case settings
@@ -621,6 +622,7 @@ extension View {
             case .strain: MetricDetailView(recoveryMode: false)
             case .stress: StressView()
             case .journal: JournalView()
+            case .journalDay(let key): JournalView(initialDayKey: key)
             case .sleepCoach: SleepCoachView()
             case .sleepAnalysis: SleepAnalysisView()
             case .settings: SettingsView()

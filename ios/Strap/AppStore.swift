@@ -23,6 +23,7 @@ final class AppStore: ObservableObject {
     }
     @Published private(set) var whoopImportReadError: String?
     @Published private(set) var journalEntries: [String: JournalEntry] = [:]
+    @Published private(set) var journalPersistenceError: JournalStore.Failure?
     @Published private(set) var activityWriteError: String?
     @Published private(set) var manualActivities: [ManualActivity] = []
     @Published private(set) var liveActivities: [LiveActivityRecord] = []
@@ -137,9 +138,10 @@ final class AppStore: ObservableObject {
             self.settings = AppSettings()
         }
         WakeAlarm.restoreWakeTimeIfNeeded(settings.wakeTimeMinutes, defaults: defaults)
-        self.journalEntries = Dictionary(
-            uniqueKeysWithValues: journal.allEntries().map { ($0.dateKey, $0) }
-        )
+        switch journal.snapshot() {
+        case .success(let entries): self.journalEntries = entries
+        case .failure(let error): self.journalPersistenceError = error
+        }
         self.manualActivities = activities.manualActivities()
         self.liveActivities = activities.liveActivities()
         self.detectedBandActivities = activities.detectedActivities()
@@ -1512,11 +1514,33 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func saveJournal(_ entry: JournalEntry) {
-        journal.save(entry)
-        journalEntries = Dictionary(
-            uniqueKeysWithValues: journal.allEntries().map { ($0.dateKey, $0) }
-        )
+    @discardableResult
+    func refreshJournal() -> Result<[String: JournalEntry], JournalStore.Failure> {
+        let result = journal.snapshot()
+        switch result {
+        case .success(let entries):
+            journalEntries = entries
+            journalPersistenceError = nil
+        case .failure(let error):
+            // Preserve the last successfully read projection.
+            journalPersistenceError = error
+        }
+        return result
+    }
+
+    @discardableResult
+    func saveJournal(_ entry: JournalEntry, expecting expectation: JournalStore.SaveExpectation = .currentOrNew)
+        -> Result<[String: JournalEntry], JournalStore.Failure> {
+        let result = journal.save(entry, expecting: expectation)
+        switch result {
+        case .success(let entries):
+            journalEntries = entries
+            journalPersistenceError = nil
+        case .failure(let error):
+            // Never reload a failed read as an empty published archive.
+            journalPersistenceError = error
+        }
+        return result
     }
 
     func todayEntry() -> JournalEntry? {

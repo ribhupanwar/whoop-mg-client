@@ -1,99 +1,118 @@
 import SwiftUI
 
-/// WHOOP 5.80.2 Forensic Regulatory Labels View
-/// Extracted directly from WhoopRegulatoryInfo_WhoopRegulatoryInfo.bundle
-struct RegulatoryLabelsView: View {
-    @EnvironmentObject private var store: AppStore
+/// A regulatory reference is not a verified physical label. Reuse the existing
+/// explicit appearance resolver, but decline to select a family if current
+/// evidence is missing or recognised identity evidence contradicts it.
+enum RegulatoryLabelsPresentation {
+    static let manufacturerURL = URL(string: "https://www.whoop.com/us/en/product-compliance/")
 
-    private var hardwareHeader: String {
-        let model = (store.band.hardwareRevision ?? store.band.modelNumber ?? "").lowercased()
-        if model.contains("5") || model.contains("goose") {
-            return "5.0 REGULATORY LABELS"
-        } else if model.contains("mg") || model.contains("maverick") || model.contains("ws50") {
-            return "MG REGULATORY LABELS"
-        } else {
-            return "4.0 REGULATORY LABELS"
+    static func family(isConnected: Bool, authenticated: Bool, currentModel: String?,
+                       hello: Gen5HelloInfo?, serial: String?, hardware: String?,
+                       model: String?) -> DeviceBandAppearance {
+        // BandLink clears currentBandModel on link reset; cached DIS names and
+        // a retained HELLO must not alone select regulatory information.
+        guard isConnected, authenticated, let serial, !serial.isEmpty else { return .unknown }
+        let current = DeviceBandAppearance.resolve(hello: nil, serial: nil,
+                                                  hardware: nil, model: currentModel)
+        guard current != .unknown else { return .unknown }
+
+        if let hello {
+            guard hello.serial == serial else { return .unknown }
+            let reported = DeviceBandAppearance.resolve(hello: hello, serial: serial,
+                                                       hardware: nil, model: nil)
+            guard reported == .unknown || reported == current else { return .unknown }
+        }
+
+        // Consult only the exact identities already supported by the resolver.
+        // Unknown auxiliary values do not identify an alternative family.
+        let reportedHardware = DeviceBandAppearance.resolve(hello: nil, serial: nil,
+                                                           hardware: hardware, model: nil)
+        let reportedModel = DeviceBandAppearance.resolve(hello: nil, serial: nil,
+                                                        hardware: nil, model: model)
+        guard [reportedHardware, reportedModel].allSatisfy({ $0 == .unknown || $0 == current })
+        else { return .unknown }
+        return current
+    }
+
+    static func title(for family: DeviceBandAppearance) -> String {
+        switch family {
+        case .mg: return "MG REGULATORY LABELS"
+        case .five: return "5.0 REGULATORY LABELS"
+        case .unknown: return "REGULATORY LABELS"
         }
     }
 
-    private var modelIdContent: String {
-        let model = (store.band.hardwareRevision ?? store.band.modelNumber ?? "").lowercased()
-        if model.contains("5") || model.contains("goose") {
-            return "WG50 (DEVICE)\nWD50 (BASIC CHARGER)\nWB50 (WIRELESS CHARGER)"
-        } else if model.contains("mg") || model.contains("maverick") || model.contains("ws50") {
-            return "WS50 (DEVICE)\nWM50 (DEVICE)\nWD50 (BASIC CHARGER)\nWB50 (WIRELESS CHARGER)"
-        } else {
-            return "WS40 (DEVICE)\nWP40 (CHARGER)"
-        }
+    static func familyText(for family: DeviceBandAppearance) -> String {
+        family.title ?? "Unavailable"
+    }
+
+    /// Neither a BLE model-family string nor a charger attachment event
+    /// establishes the identity on a physical regulatory marking.
+    static let markingText = "Exact regulatory identifiers and regional certifications are not verified by STRAP. Check the markings on the band and its own charger, and the manufacturer's regulatory information."
+}
+
+struct RegulatoryLabelsView: View {
+    @EnvironmentObject private var store: AppStore
+
+    private var family: DeviceBandAppearance {
+        let band = store.band
+        return RegulatoryLabelsPresentation.family(
+            isConnected: band.isConnected,
+            authenticated: band.hrBondConfirmed,
+            currentModel: band.currentBandModel,
+            hello: band.hrBondConfirmed ? band.gen5HelloInfo : nil,
+            serial: band.serialNumber,
+            hardware: band.hardwareRevision,
+            model: band.modelNumber
+        )
     }
 
     var body: some View {
         Screen {
             VStack(spacing: 16) {
-                // Header Banner
                 Panel {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(hardwareHeader)
+                        Text(RegulatoryLabelsPresentation.title(for: family))
                             .font(StrapTypography.body(14, weight: .bold))
                             .foregroundStyle(Color.appFG)
+                            .accessibilityIdentifier("regulatory.familyTitle")
 
-                        Text("Official regulatory markings and wireless certifications for your WHOOP hardware.")
+                        Text("Manufacturer regulatory reference")
                             .font(StrapTypography.body(11))
                             .foregroundStyle(Color.appMuted)
                     }
                 }
 
-                // Model ID
                 Panel {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("MODEL ID")
+                        Text("REPORTED DEVICE FAMILY")
                             .font(StrapTypography.metric(10, weight: .bold))
                             .foregroundStyle(Color.appMuted)
 
-                        Text(modelIdContent)
+                        Text(RegulatoryLabelsPresentation.familyText(for: family))
                             .font(StrapTypography.body(12, weight: .medium))
                             .foregroundStyle(Color.appFG)
                             .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("regulatory.reportedFamily")
                     }
                 }
 
-                // International Certifications
                 Panel {
-                    SectionTitle("INTERNATIONAL COMPLIANCE")
-
-                    regulatoryRow(region: "UNITED STATES", cert: "FCC ID: 2ADXO-WS40 / 2ADXO-WS50\nComplies with Part 15 of FCC Rules.")
-                    Divider().background(Color.appLine)
-                    regulatoryRow(region: "CANADA", cert: "IC: 21107-WS40 / 21107-WS50\nCAN ICES-003(B) / NMB-003(B)")
-                    Divider().background(Color.appLine)
-                    regulatoryRow(region: "EUROPE", cert: "CE Conformity\nRadio Equipment Directive 2014/53/EU\nRoHS 2011/65/EU")
-                    Divider().background(Color.appLine)
-                    regulatoryRow(region: "AUSTRALIA\nNEW ZEALAND", cert: "RCM Compliance Standard AS/NZS 4268")
-                    Divider().background(Color.appLine)
-                    regulatoryRow(region: "SINGAPORE", cert: "Complies with IMDA Standards")
-                    Divider().background(Color.appLine)
-                    regulatoryRow(region: "SOUTH AFRICA", cert: "TA-2021 / 2643\nTA-2024 / 0465\nAPPROVED")
+                    SectionTitle("REGULATORY INFORMATION")
+                    Text(RegulatoryLabelsPresentation.markingText)
+                        .font(StrapTypography.body(11))
+                        .foregroundStyle(Color.appMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let url = RegulatoryLabelsPresentation.manufacturerURL {
+                        Link("Manufacturer regulatory information", destination: url)
+                            .font(StrapTypography.body(12, weight: .medium))
+                            .accessibilityIdentifier("regulatory.manufacturerReference")
+                    }
                 }
             }
             .padding(.top, 4)
         }
         .navigationTitle("Regulatory Labels")
         .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func regulatoryRow(region: String, cert: String) -> some View {
-        HStack(alignment: .top) {
-            Text(region)
-                .font(StrapTypography.body(11, weight: .bold))
-                .foregroundStyle(Color.appMuted)
-                .frame(width: 100, alignment: .leading)
-
-            Spacer()
-
-            Text(cert)
-                .font(StrapTypography.body(11))
-                .foregroundStyle(Color.appFG)
-                .multilineTextAlignment(.trailing)
-        }
-        .padding(.vertical, 4)
     }
 }
