@@ -1,0 +1,34 @@
+{
+  "schema": "v35_whoop_584_delta_gap_matrix/v1",
+  "proprietary_weights_exported": false,
+  "auth_drm_payment_excluded": true,
+  "personal_data_exported": false,
+  "artifacts": {
+    "ios_578": { "version": "5.78.0", "build": "772673", "ipa_bytes": 326369964, "main_bin_bytes": 208052192, "sha256": "B920845500F53EA54F79F55C7A630AF384DCA1FE4A3634F5765FC08F77AD96FC", "present": true },
+    "ios_583": { "version": "5.83.0", "build": "805928", "ipa_bytes": 297278044, "main_bin_bytes": 218610240, "sha256": "A75FBE2FFAAB652472780369522724D3E5EBF04732675EBF7ED4ABE6F1EBA1B7", "present": true },
+    "ios_584": { "version": "5.84.0", "build": "817582", "ipa_bytes": 304463304, "main_bin_bytes": 225134592, "sha256": "7384D1D0D72C641DFD4DDE4D4D6330A7D883FD4F8E96364A37C2893228F11151", "present": true },
+    "android_54830": { "version": "5.483.0", "build": "709799", "present": false, "note": "Only prior DEX analysis docs on origin/main" }
+  },
+  "coreml_models_identical_578_583_584": 4,
+  "frameworks_count_all_versions": 18,
+  "bundles_583": 129,
+  "bundles_584": 128,
+  "removed_bundle_584": "WhoopFindMy_WhoopFindMy.bundle",
+  "non_media_added_578_to_583": 0,
+  "non_media_added_583_to_584": 3,
+  "handstill_exercises_count": 346,
+  "proxy_exercises_total_keys": 281,
+  "proxy_exercises_list_lengths": { "1": 34, "2": 61, "3": 186 },
+  "binary_physio_idents": { "583": 32198, "584": 32701, "new_in_584": 590 },
+  "added_en_strings_584": 96,
+  "new_584_capabilities": [
+    { "id": "minimum_rep_threshold", "default_reps": 3, "strap_status": "ALREADY_IMPLEMENTED_DEFAULT", "strap_ref": "ios/Strap/Analysis/GymExerciseIntelligence.swift:1534" },
+    { "id": "auto_detection_mode_restricted", "modes": ["off", "on", "restricted"], "strap_status": "MISSING" },
+    { "id": "strength_rpe_1_10_rir", "scale": [1, 10], "strap_status": "MISSING" },
+    { "id": "per_side_exercise_multiplier", "strap_status": "MISSING" },
+    { "id": "set_detected_and_rest_alerts", "rest_countdown_s": [15, 3], "channels": ["phone", "sound", "strap"], "strap_status": "MISSING" },
+    { "id": "live_steps_session_gate", "local_vs_server": "on_device", "strap_status": "MISSING" },
+    { "id": "activity_optimal_strain_store", "local_vs_server": "server_dto_cache", "strap_status": "OUT_OF_SCOPE" },
+    { "id": "sleep_stage_annotation_and_nap_hr_metrics", "local_vs_server": "server_ui", "strap_status": "INFORMATIONAL" }
+  ]
+}
