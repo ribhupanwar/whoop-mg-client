@@ -3941,7 +3941,9 @@ final class HistoryDatabase {
                       sqlite3_step(del) == SQLITE_DONE else { throw failure() }
             }()
             // Also delete by identity keys
-            for (sessID, setID) in identityKeys {
+            for key in identityKeys {
+                let sessID = key.sessionID
+                let setID = key.setID
                 let delID = try prepare("DELETE FROM shadow_gym_set WHERE source = ? AND session_id = ? AND set_id = ?")
                 defer { sqlite3_finalize(delID) }
                 guard sqlite3_bind_text(delID, 1, source, -1, transient) == SQLITE_OK,
