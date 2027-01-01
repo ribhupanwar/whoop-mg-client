@@ -13,7 +13,7 @@ Leave-one-subject-out (LOSO) evaluation of STRAP's existing `64D` and `70D` embe
 | `Lateral Raise \| Squat Rack Shoulder Press` | `68` | `73.5% → 86.8%` (**`+13.2 pp`**) | `63.2% → 79.4%` (**`+16.2 pp`**) |
 
 - Baseline `ON` (`3` classes): `64D = 63.64% (63/99)`, `70D = 60.61% (60/99)`.
-- **Cross-dataset summary (`MM-Fit` `#807` + `RecoFit` `#808` = `480` real wrist-IMU sets, `49` subjects):** Template-restricted candidate filtering delivered **`+3.3 pp` to `+30.5 pp`** gains on `MM-Fit` (`6/6` subjects across all `5` templates) AND **`+4.7 pp` to `+16.7 pp`** gains on `RecoFit` (`43` subjects across all `3` pairs).
+- **Cross-dataset summary (`MM-Fit` `#807` + `RecoFit` `#808` = `480` real wrist-IMU sets, `49` subjects):** These tables measure **offline LOSO nearest-centroid prototypes** on `64D`/`70D` embeddings (`+3.3 pp` to `+30.5 pp` on `MM-Fit`; `+4.7 pp` to `+16.7 pp` on `RecoFit`). They do **NOT** measure the shipped zero-shot production functions (`14D` `classify_exercise_window`, `70D` `classify_shadow_70d`, `56D`, `65D`); see the V39 P0 production-path audit in PR `#807` for shipped classifier accuracy and out-of-template false acceptance (`56.6%–100.0%` on heuristic `70D`).
 
 ## 2. `IPA_APK_MASTER_COVERAGE`
 
@@ -31,9 +31,9 @@ Leave-one-subject-out (LOSO) evaluation of STRAP's existing `64D` and `70D` embe
 | Strength exercise classifier + rep detector | CoreML `4` models (`MotionTracking_V2DetectionCoreML.bundle`) | TFLite (`Lt42/h;.d`, `Lc52/f;.d`) + encrypted bundle | On-device | Original clean-room (`whoop/gym_exercise_intelligence.py`, `GymExerciseIntelligence.swift`) |
 | `HandStillExercises` / `ProxyExercises` | Added in `5.84.0` (`346` / `281`, lengths `1:34, 2:61, 3:186`) | Not reported in prior `5.483.0` docs | On-device metadata | Audited (V2, V3, V35 `#806`) |
 | `MinimumRepThreshold` (default `3`) | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device gate | **`ALREADY_IMPLEMENTED`** (`minRepsPerSet = 3`); validated on `MM-Fit` (`100%` recall, `1.5%` rest FP) |
-| `AutoDetectionMode.restricted` | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device gate | **IMPLEMENTED (Python, V37 `#807`)**; Swift spec ready pending macOS runner |
-| `StrengthWorkout.RPE` (`1–10` RIR) / `PerSide` / `SetDetectedAlerter` | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device UX/metadata | Missing (additive non-protected UX) |
-| `LiveStepsSessionGate` / `LiveStepsDisplaySampler` | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device BLE gate | Missing (historical steps remain protected) |
+| `AutoDetectionMode.restricted` | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device gate | **IMPLEMENTED (Python + Swift parity spec in V37/V39 `#807`, uncompiled on Windows)** — opt-in only; see `#807` V39 P0 audit for shipped zero-shot vs LOSO prototype accuracy |
+| `StrengthWorkout.RPE` (`1–10` RIR) / `PerSide` / `SetDetectedAlerter` | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device UX/metadata | **Model/hook implemented in V39 `#807`** (`SetEffortRPE`, `compute_manual_set_volume_kg`, `RestCountdownTimer`, `WorkSet.rpe`/`perSide`, `onSetDetected`) |
+| `LiveStepsSessionGate` / `LiveStepsDisplaySampler` | New in `5.84.0` | Not reported in prior `5.483.0` docs | On-device BLE gate | **Session gate `ALREADY_IMPLEMENTED`** (`WorkoutLiveActivityCoordinator.swift`, `WorkoutRecorder.swift`); in-app `WorkoutLivePages.swift` row added in V39 `#807` (historical steps remain protected) |
 | `GPSLocationFilter` | New class in `5.84.0` | — | On-device filter | Concept `ALREADY_IMPLEMENTED` (`GPSRunRecorder.swift`, `WorkoutRecorder.swift`) |
 | `ActivityOptimalStrainStore` / `StartActivityStrainResponse` | New in `5.84.0` | Server DTO | **Server DTO cache** | Out of scope (no server backend) |
 | `SleepStageAnnotationCard` / `nap_hr_metrics` | New in `5.84.0` (`SleepDetailsStateMapper`) | Server DTO | **Server / UI rendering** | Informational only |
