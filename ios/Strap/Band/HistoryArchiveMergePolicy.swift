@@ -29,7 +29,25 @@ enum HistoryArchiveMergePolicy {
         return .current
     }
 
-    static func route(foregroundActive: Bool, drainActive: Bool) -> HistoryArchiveMergeRoute {
-        (foregroundActive && !drainActive) ? .persistAndHydrate : .persistOnly
+    /// The completion receipt survives a process restart. Reject non-finite
+    /// or unrepresentable elapsed times rather than trapping on a corrupt
+    /// preference or certifying it. A representable negative elapsed time
+    /// remains valid after a system wall-clock correction.
+    static func publicationElapsedMilliseconds(since completedAt: Date, now: Date = Date()) -> Int? {
+        Int(exactly: (now.timeIntervalSince(completedAt) * 1000).rounded(.towardZero))
+    }
+
+    /// Admission to hydrate is not permission to publish indefinitely. A
+    /// warning can arrive while the archive queue is reading the extended
+    /// upgrade window. Keep the committed rows and defer that result instead
+    /// of immediately replacing the buffer that memory relief released.
+    static func mayInstallHydratedWindow(requestedSeconds: Int, steadyWindowSeconds: Int,
+                                         extendedHydrationWithheld: Bool) -> Bool {
+        !extendedHydrationWithheld || requestedSeconds <= steadyWindowSeconds
+    }
+
+    static func route(foregroundActive: Bool, drainActive: Bool,
+                      canonicalWorkerActive: Bool = false) -> HistoryArchiveMergeRoute {
+        (foregroundActive && !drainActive && !canonicalWorkerActive) ? .persistAndHydrate : .persistOnly
     }
 }

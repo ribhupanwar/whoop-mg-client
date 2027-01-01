@@ -2,6 +2,30 @@ import SwiftUI
 import MapKit
 import UIKit
 
+private struct WorkoutRootNavigationBarTopKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var workoutRootNavigationBarTop: CGFloat? {
+        get { self[WorkoutRootNavigationBarTopKey.self] }
+        set { self[WorkoutRootNavigationBarTopKey.self] = newValue }
+    }
+}
+
+enum WorkoutPrestartNavigationLayout {
+    /// A pushed NavigationStack can report a content frame that extends
+    /// beneath the root's safe-area-inset bar. Reserve only the actual shared
+    /// vertical region, not the bar's nominal height or a second safe area.
+    static func bottomClearance(content: CGRect, navigationTop: CGFloat?) -> CGFloat {
+        guard let navigationTop, navigationTop.isFinite,
+              !content.isNull, !content.isInfinite,
+              content.minY.isFinite, content.maxY.isFinite, content.height.isFinite,
+              content.height > 0 else { return 0 }
+        return min(content.height, max(0, content.maxY - navigationTop))
+    }
+}
+
 struct GPSRunView: View {
     private enum ActivitySheet: String, Identifiable {
         case history, strainTarget, workoutOptions
@@ -10,11 +34,9 @@ struct GPSRunView: View {
 
     @StateObject private var recorder: WorkoutRecorder
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.workoutRootNavigationBarTop) private var rootNavigationBarTop
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .headline) private var historyTitleSize: CGFloat = 16
-    @ScaledMetric(relativeTo: .caption) private var historyDateSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .subheadline) private var historyDurationSize: CGFloat = 13
     @AppStorage("strap.workout.keepScreenOn") private var keepScreenOn = false
     @State private var previousIdleTimer: Bool?
     @State private var workoutScreenVisible = false
@@ -40,14 +62,30 @@ struct GPSRunView: View {
     @State private var workoutPage: WorkoutPage = .strain
     private let visualFixture: Bool
     private let holdCountdown: Bool
+    private let reservesRootNavigationBar: Bool
+    #if DEBUG && targetEnvironment(simulator)
+    private let historyFixture: VisualCaptureFixtures.SavedHistory?
+    @State private var activityTraceID = UUID()
+    #endif
 
-    init() {
+    init(reservesRootNavigationBar: Bool = false) {
+        // Modal Home/Plan activity screens are not under the root bar.
+        self.reservesRootNavigationBar = reservesRootNavigationBar
         #if DEBUG && targetEnvironment(simulator)
         let arguments = ProcessInfo.processInfo.arguments
         let fixture = StrapMotion.capturingFixture && arguments.contains("--activity-live-fixture")
-        visualFixture = fixture
+        // A requested history fixture must validate its flags, never fall
+        // back to the shared recorder if synthetic configuration fails.
+        let historyFixture = arguments.contains("--activity-history-fixture")
+            ? VisualCaptureFixtures.savedHistory() : nil
+        self.historyFixture = historyFixture
+        visualFixture = fixture || historyFixture != nil
         holdCountdown = fixture && arguments.contains("--activity-countdown-fixture")
-        _recorder = StateObject(wrappedValue: fixture ? VisualCaptureFixtures.liveWorkoutRecorder() : .shared)
+        if let historyFixture {
+            _recorder = StateObject(wrappedValue: VisualCaptureFixtures.savedHistoryRecorder(historyFixture))
+        } else {
+            _recorder = StateObject(wrappedValue: fixture ? VisualCaptureFixtures.liveWorkoutRecorder() : .shared)
+        }
         #else
         visualFixture = false
         holdCountdown = false
@@ -137,18 +175,27 @@ struct GPSRunView: View {
             workoutScreenVisible = true
             updateIdleTimer()
             reconcilePrestartLease()
+            #if DEBUG && targetEnvironment(simulator)
+            traceActivitySheet("screen.appeared")
+            #endif
         }
         .onDisappear {
             workoutScreenVisible = false
             countdown.cancel()
             restoreIdleTimer()
             reconcilePrestartLease()
+            #if DEBUG && targetEnvironment(simulator)
+            traceActivitySheet("screen.disappeared")
+            #endif
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { recorder.refreshLocationServices() }
             else { countdown.cancel() }
             updateIdleTimer()
             reconcilePrestartLease()
+            #if DEBUG && targetEnvironment(simulator)
+            traceActivitySheet("scene.changed")
+            #endif
         }
         .onChange(of: activitySheet) { _, _ in traceActivitySheet("selection.changed") }
         .onChange(of: keepScreenOn) { _, _ in updateIdleTimer() }
@@ -191,6 +238,10 @@ struct GPSRunView: View {
     }
 
     private func startWorkout() {
+        #if DEBUG && targetEnvironment(simulator)
+        // A history fixture is read-only; never start even a synthetic workout.
+        guard historyFixture == nil else { return }
+        #endif
         recorder.updateProfile(
             weightKg: store.settings.weightKG,
             maxHR: store.maxHeartRate,
@@ -241,6 +292,12 @@ struct GPSRunView: View {
         #if DEBUG && targetEnvironment(simulator)
         guard StrapMotion.capturingFixture else { return }
         print("STRAP_ACTIVITY_SHEET event=\(event) selection=\(activitySheet?.rawValue ?? "none") picker=\(showPicker)")
+        guard let trace = FixtureActivitySheetTrace.shared,
+              let kind = FixtureActivitySheetTrace.EventKind(rawValue: event),
+              let selection = FixtureActivitySheetTrace.Selection(rawValue: activitySheet?.rawValue ?? "none")
+        else { return }
+        trace.record(kind, snapshot: .init(screenID: activityTraceID, selection: selection,
+            pickerOpen: showPicker, sceneActive: scenePhase == .active, showsPrestart: showsPrestart))
         #endif
     }
 
@@ -276,111 +333,73 @@ struct GPSRunView: View {
         self.previousIdleTimer = nil
     }
 
+    @ViewBuilder
     private var savedActivities: some View {
-        NavigationStack {
-            List {
-                Section("Recorded activities") {
-                    let saved = recorder.savedWorkouts.filter { $0.phase == .saved }
-                    if saved.isEmpty {
-                        Text("Activities you record and save in STRAP appear here.")
-                            .foregroundStyle(Color.appMuted)
-                    }
-                    ForEach(saved) { session in
-                        NavigationLink {
-                            ActivityDetailView(workout: session)
-                        } label: {
-                            savedActivityRow(title: session.activityLabel, startedAt: session.startedAt,
-                                             seconds: session.metrics.elapsedSeconds)
-                        }
-                        .accessibilityIdentifier("running.savedWorkout." + session.id.uuidString)
-                    }
-                }
-                if !store.liveActivities.isEmpty {
-                    Section("Live heart-rate sessions") {
-                        ForEach(store.liveActivities.sorted { $0.startedUnix > $1.startedUnix }) { record in
-                            NavigationLink {
-                                ActivityDetailView(live: record, activeCalories: store.activeKcal(for: record))
-                            } label: {
-                                savedActivityRow(title: "Live heart-rate session",
-                                                 startedAt: Date(timeIntervalSince1970: Double(record.startedUnix)),
-                                                 seconds: record.seconds)
-                            }
-                            .accessibilityIdentifier("running.savedLive." + record.id.uuidString)
-                        }
-                    }
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Color.appBG)
-            .navigationTitle("SAVED ACTIVITIES")
-            .navigationBarTitleDisplayMode(.inline)
-            .accessibilityIdentifier("running.savedActivities")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { activitySheet = nil }
-                }
-            }
+        #if DEBUG && targetEnvironment(simulator)
+        if let historyFixture {
+            SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil },
+                                     fixture: historyFixture)
+        } else {
+            SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil })
         }
-    }
-
-    private func savedActivityRow(title: String, startedAt: Date, seconds: Int) -> some View {
-        VStack(alignment: .leading, spacing: StrapDesign.Layout.compactSpacing) {
-            Text(title).font(StrapTypography.body(historyTitleSize, weight: .semibold)).foregroundStyle(Color.appFG)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(startedAt.formatted(date: .abbreviated, time: .shortened))
-                .font(StrapTypography.body(historyDateSize)).foregroundStyle(Color.appMuted)
-            if seconds >= 0 {
-                Text(Duration.seconds(seconds).formatted(.time(pattern: .hourMinuteSecond)))
-                    .font(StrapTypography.body(historyDurationSize, weight: .medium))
-                    .foregroundStyle(Color.appStrain)
-            }
-        }
-        .frame(minHeight: StrapDesign.Layout.minimumTarget)
-        .padding(.vertical, StrapDesign.Layout.compactSpacing)
+        #else
+        SavedActivityHistoryView(recorder: recorder, onDone: { activitySheet = nil })
+        #endif
     }
 
     private var prestartView: some View {
         GeometryReader { geometry in
             let diameter = min(geometry.size.width * 0.52, 238)
-            ZStack {
-                Map(position: $mapPosition) { UserAnnotation() }
-                    .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
-                    .environment(\.colorScheme, .light)
-                    .ignoresSafeArea()
-                    .accessibilityIdentifier("running.prestartMap")
+            let clearance = WorkoutPrestartNavigationLayout.bottomClearance(
+                content: geometry.frame(in: .global),
+                navigationTop: reservesRootNavigationBar ? rootNavigationBarTop : nil
+            )
+            VStack(spacing: 0) {
+                prestartHeader
+                if showPicker {
+                    // The picker has its own passive map background. Do not
+                    // leave an interactive full-screen map under its controls.
+                    prestartActivityPicker
+                } else {
+                    ZStack {
+                        // Keep the UIKit-backed map inside the actual middle
+                        // region. Drawing a header over a full-screen map does
+                        // not establish disjoint touch regions for its buttons.
+                        Map(position: $mapPosition) { UserAnnotation() }
+                            .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+                            .environment(\.colorScheme, .light)
+                            .clipped()
+                            .contentShape(Rectangle())
+                            .accessibilityIdentifier("running.prestartMap")
 
-                VStack(spacing: 0) {
-                    prestartHeader
-                    if showPicker {
-                        prestartActivityPicker
-                    } else {
-                        ZStack {
-                            prestartHeartRate(diameter: diameter)
-                            HStack(spacing: 8) {
-                                Spacer()
-                                recenterButton("running.recenterPrestartMap", position: $mapPosition)
-                                Toggle("Track Route", isOn: Binding(
-                                    get: { trackingRoute },
-                                    set: { trackRoute = $0 }
-                                ))
-                                .font(.system(size: 13, weight: .semibold))
-                                .toggleStyle(TransparentPrestartToggleStyle())
-                                .fixedSize()
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 10)
-                                .background(.white, in: Capsule())
-                                .disabled(!canRecordGPS)
-                                .accessibilityIdentifier("running.trackRouteToggle")
-                            }
-                            .frame(maxHeight: .infinity, alignment: .topTrailing)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 16)
+                        prestartHeartRate(diameter: diameter)
+                        HStack(spacing: 8) {
+                            Spacer()
+                            recenterButton("running.recenterPrestartMap", position: $mapPosition)
+                            Toggle("Track Route", isOn: Binding(
+                                get: { trackingRoute },
+                                set: { trackRoute = $0 }
+                            ))
+                            .font(.system(size: 13, weight: .semibold))
+                            .toggleStyle(TransparentPrestartToggleStyle())
+                            .fixedSize()
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10)
+                            .background(.white, in: Capsule())
+                            .disabled(!canRecordGPS)
+                            .accessibilityIdentifier("running.trackRouteToggle")
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        prestartActions
+                        .frame(maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    prestartActions
                 }
             }
+            // Shrink the flexible map/picker region, never translate or hide the
+            // controls. An already-honored root inset produces zero clearance.
+            .padding(.bottom, clearance)
         }
     }
 
@@ -859,6 +878,9 @@ struct GPSRunView: View {
     private func recenterButton(_ id: String, position: Binding<MapCameraPosition>,
                                 fallback: MapCameraPosition = .automatic) -> some View {
         Button {
+            #if DEBUG && targetEnvironment(simulator)
+            guard historyFixture == nil else { return }
+            #endif
             recorder.requestLocationAccess()
             position.wrappedValue = .userLocation(followsHeading: false, fallback: fallback)
         } label: {

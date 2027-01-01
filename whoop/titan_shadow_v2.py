@@ -35,6 +35,7 @@ Addresses Requirement 8 & 9 targets strictly offline:
 from __future__ import annotations
 
 import math
+from numbers import Integral, Real
 import statistics
 from dataclasses import dataclass
 from typing import Sequence
@@ -196,38 +197,67 @@ def evaluate_gym_set_candidate_shadow(
     Thresholds are explicit research defaults for sensitivity sweeps; never
     replaces `count_reps_physics_v2` in production.
     """
-    n = min(len(ax), len(ay), len(az))
-    dur_s = (n / hz) if (hz > 0 and n > 0) else 0.0
-    if n < 10 or hz <= 0:
-        return GymSetGateDecision(False, "insufficient_samples", rep_count, 0.0, dur_s, None, None)
-    # Remove gravity mean vector to compute dynamic acceleration RMS (g).
-    mx = sum(ax[:n]) / n
-    my = sum(ay[:n]) / n
-    mz = sum(az[:n]) / n
-    dyn_sq = sum((ax[i] - mx) ** 2 + (ay[i] - my) ** 2 + (az[i] - mz) ** 2 for i in range(n))
-    rms_g = math.sqrt(dyn_sq / n)
+    def finite_number(value):
+        if isinstance(value, bool) or not isinstance(value, Real):
+            return None
+        try:
+            return float(value) if math.isfinite(value) else None
+        except (OverflowError, ValueError):
+            return None
 
+    n = len(ax)
+    rate = finite_number(hz)
+    if rate is None or rate <= 0:
+        return GymSetGateDecision(False, "insufficient_samples", rep_count, 0.0, 0.0, None, None)
+    dur_s = n / rate
+    if (len(ay) != n or len(az) != n or not math.isfinite(dur_s)
+            or not all(finite_number(v) is not None for axis in (ax, ay, az) for v in axis)):
+        return GymSetGateDecision(False, "invalid_sensor_evidence", rep_count, 0.0, 0.0, None, None)
+    if n < 10:
+        # Still too short, but the duration of aligned measured samples is known.
+        return GymSetGateDecision(False, "insufficient_samples", rep_count, 0.0, dur_s, None, None)
+    if isinstance(rep_count, bool) or not isinstance(rep_count, Integral) or rep_count < 0:
+        return GymSetGateDecision(False, "invalid_rep_count", rep_count, 0.0, dur_s, None, None)
+
+    # Preserve the original dynamic-RMS calculation for valid aligned evidence.
+    try:
+        mx = sum(ax) / n
+        my = sum(ay) / n
+        mz = sum(az) / n
+        dyn_sq = sum((ax[i] - mx) ** 2 + (ay[i] - my) ** 2 + (az[i] - mz) ** 2 for i in range(n))
+        rms_g = math.sqrt(dyn_sq / n)
+    except (OverflowError, ValueError):
+        rms_g = math.inf
+    if not math.isfinite(rms_g):
+        return GymSetGateDecision(False, "invalid_sensor_evidence", rep_count, 0.0, dur_s, None, None)
+
+    if not isinstance(diagnostics, dict):
+        return GymSetGateDecision(False, "invalid_periodicity_evidence", rep_count, rms_g, dur_s, None, None)
     peak_acf = diagnostics.get("acf")
     if peak_acf is None:
         peak_acf = diagnostics.get("acf_peak")
-    peak_acf_f = float(peak_acf) if isinstance(peak_acf, (int, float)) and math.isfinite(peak_acf) else None
-
+    peak_acf_f = finite_number(peak_acf)
     period_cv = diagnostics.get("ibi_cv")
     if period_cv is None:
         period_cv = diagnostics.get("period_cv")
-    period_cv_f = float(period_cv) if isinstance(period_cv, (int, float)) and math.isfinite(period_cv) else None
+    period_cv_f = finite_number(period_cv)
 
-    if not diagnostics.get("is_periodic_set", False):
+    if diagnostics.get("is_periodic_set") is not True:
         return GymSetGateDecision(False, "not_periodic", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
+    # Stage E emits both metrics for periodic sets. Missing/corrupt diagnostics
+    # must never bypass the existing periodicity or cycle-consistency gates.
+    if (peak_acf_f is None or not -1 <= peak_acf_f <= 1
+            or period_cv_f is None or period_cv_f < 0):
+        return GymSetGateDecision(False, "invalid_periodicity_evidence", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
     if rep_count < min_reps:
         return GymSetGateDecision(False, "too_few_reps", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
     if dur_s < min_duration_s:
         return GymSetGateDecision(False, "too_short", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
     if rms_g < min_rms_g:
         return GymSetGateDecision(False, "low_dynamic_energy", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
-    if peak_acf_f is not None and peak_acf_f < min_peak_acf:
+    if peak_acf_f < min_peak_acf:
         return GymSetGateDecision(False, "weak_periodicity", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
-    if period_cv_f is not None and period_cv_f > max_period_cv:
+    if period_cv_f > max_period_cv:
         return GymSetGateDecision(False, "irregular_cadence", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
     return GymSetGateDecision(True, "accepted_shadow", rep_count, rms_g, dur_s, peak_acf_f, period_cv_f)
 

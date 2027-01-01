@@ -409,7 +409,7 @@ extension LiveRRArchiveTests {
             XCTAssertEqual(try db.liveRRCount(), 0)
             XCTAssertNil(try db.metadata(restoreRRMarker))
             XCTAssertNil(defaults.object(forKey: restoreRRKey))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("restore-pending").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("restore-pending-v1").path))
             XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: target.path).contains { $0.hasPrefix("restore-rejected-") })
             XCTAssertNoThrow(try StrapBackup.activatePending(support: target, documents: docs, defaults: defaults))
         }

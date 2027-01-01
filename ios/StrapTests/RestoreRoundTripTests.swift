@@ -336,14 +336,14 @@ final class RestoreRoundTripTests: XCTestCase {
         let copyTarget = f.root.appendingPathComponent("copy-target")
         try StrapBackup.stage(borrowed, support: copyTarget)
         XCTAssertTrue(FileManager.default.fileExists(atPath: preview.folder.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: copyTarget.appendingPathComponent("restore-pending/manifest.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copyTarget.appendingPathComponent("restore-pending-v1/manifest.json").path))
         // A disposable preview is renamed into place: no second full copy remains.
         let moveTarget = f.root.appendingPathComponent("move-target")
         try StrapBackup.stage(preview, support: moveTarget)
         XCTAssertFalse(FileManager.default.fileExists(atPath: preview.folder.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: moveTarget.appendingPathComponent("restore-pending/manifest.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: moveTarget.appendingPathComponent("restore-pending-v1/manifest.json").path))
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: moveTarget.path)
-        XCTAssertEqual(leftovers, ["restore-pending"])
+        XCTAssertEqual(leftovers, ["restore-pending-v1"])
         // The moved tree still activates with full rollback-capable validation.
         let defaults = try freshDefaults()
         try StrapBackup.activatePending(support: moveTarget, documents: f.root.appendingPathComponent("move-docs"), defaults: defaults)

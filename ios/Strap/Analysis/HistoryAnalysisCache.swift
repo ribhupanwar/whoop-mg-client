@@ -38,11 +38,33 @@ final class HistoryAnalysisCache {
         let fingerprint: String
     }
 
+    /// Receipts describe the tier that actually supplied a decodable value.
+    /// L1 may contain a computed value whose optional SQLite write failed.
+    enum LookupOutcome: String, Sendable {
+        case l1, l2, miss, failed
+        case noTicket = "no_ticket"
+        case unavailable
+    }
+
+    /// `persisted` means the exact checkpoint write returned successfully;
+    /// it does not certify the raw archive or a canonical metrics publication.
+    enum WriteOutcome: String, Sendable {
+        case persisted, failed
+        case noTicket = "no_ticket"
+        case unavailable
+        case notRequested = "not_requested"
+    }
+
     struct TelemetrySnapshot: Equatable, Sendable {
         let l1Hits: Int
         let l2Hits: Int
         let misses: Int
-        let stores: Int
+        let stores: Int // encoded store attempts, not durable writes
+        let persistedWrites: Int
+        let failedWrites: Int
+        let noTicketWrites: Int
+        let noTicketReads: Int
+        let failedReads: Int
         let l1EntryCount: Int
         let l1PayloadBytes: Int
         let totalHashNanoseconds: UInt64
@@ -68,6 +90,11 @@ final class HistoryAnalysisCache {
     private var l2Hits = 0
     private var misses = 0
     private var stores = 0
+    private var persistedWrites = 0
+    private var failedWrites = 0
+    private var noTicketWrites = 0
+    private var noTicketReads = 0
+    private var failedReads = 0
     private var totalHashNanoseconds: UInt64 = 0
     private var fingerprintedSampleCount: UInt64 = 0
     private(set) var lastError: String?
@@ -150,24 +177,131 @@ final class HistoryAnalysisCache {
         return Ticket(key: "recipe:\(Self.recipe):\(key)", fingerprint: ticket.fingerprint)
     }
 
-    /// Exact-window detector reuse. A changed sample, ordering, calendar or
-    /// app build invalidates the result. Never splice sleep boundaries from
-    /// an earlier prefix: detection uses whole-window evidence.
-    func sleepPeriods(samples: [V18Sample], calendar: Calendar,
-                      traceSink: SleepDetect.TraceSink? = nil,
-                      shouldContinue: () -> Bool = { true }) -> (periods: [SleepPeriod], reused: Bool) {
+    /// All consumers must use the same immutable, ordered input array. This is
+    /// an exact computation checkpoint, not an archive/completion receipt.
+    struct ExactWindowCheckpoint {
+        fileprivate let detector: Ticket?
+        fileprivate let verifiedBuild: Bool
+    }
+
+    enum CaptureWindowMetric: String {
+        case restingHR, restingHRV, steps, respiration, oxygen
+    }
+
+    private struct CompletedWindowValue<Value: Codable>: Codable {
+        let value: Value
+    }
+
+    /// Detect accidental corruption or a mixed-up value from another exact
+    /// key/input. This checksum is not a signature or source authority.
+    private struct SealedWindowValue: Codable {
+        let payload: Data
+        let integritySHA256: String
+    }
+
+    private static func captureWindowIntegrity(payload: Data, ticket: Ticket) -> String {
+        var hasher = SHA256()
+        hashString("capture-window-metric-integrity-v1", into: &hasher)
+        hashString(ticket.key, into: &hasher)
+        hashString(ticket.fingerprint, into: &hasher)
+        hashInt(payload.count, into: &hasher)
+        hasher.update(data: payload)
+        return hexString(hasher.finalize())
+    }
+
+    private func loadSealedWindowValue<Value: Codable>(_ type: Value.Type, ticket: Ticket)
+        -> CompletedWindowValue<Value>? {
+        var verified: CompletedWindowValue<Value>?
+        _ = loadReportingOutcome(SealedWindowValue.self, ticket: ticket, validating: { sealed in
+            guard Self.captureWindowIntegrity(payload: sealed.payload, ticket: ticket) == sealed.integritySHA256,
+                  let decoded = try? JSONDecoder().decode(CompletedWindowValue<Value>.self, from: sealed.payload) else {
+                return false
+            }
+            verified = decoded
+            return true
+        })
+        return verified
+    }
+
+    private func saveSealedWindowValue<Value: Codable>(_ value: Value, ticket: Ticket) {
+        do {
+            let payload = try autoreleasepool { try encoder.encode(CompletedWindowValue(value: value)) }
+            let sealed = SealedWindowValue(payload: payload,
+                integritySHA256: Self.captureWindowIntegrity(payload: payload, ticket: ticket))
+            save(sealed, ticket: ticket)
+        } catch {
+            lock.lock()
+            lastError = error.localizedDescription
+            failedWrites += 1
+            lock.unlock()
+        }
+    }
+
+    /// Reuse the existing detector digest for raw-only capture metrics instead
+    /// of hashing the whole archive once per phase. Keep the detector's exact
+    /// previous key, context bytes and recipe (including local/debug builds).
+    func exactWindowCheckpoint(samples: [V18Sample], calendar: Calendar,
+                               build: SleepUpgradeReconciliation.BuildStamp = .current(),
+                               shouldContinue: () -> Bool = { true }) -> ExactWindowCheckpoint {
         struct Context: Codable {
             let build: SleepUpgradeReconciliation.BuildStamp
             let onsetRecipe: Int
             let calendar: Calendar
             let operatingSystem: String
         }
-        guard shouldContinue() else { return ([], false) }
-        let context = Context(build: SleepUpgradeReconciliation.BuildStamp.current(),
+        let context = Context(build: build,
                               onsetRecipe: SleepDetect.onsetRecipe, calendar: calendar,
                               operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString)
-        let ticket = ticket(key: "sleep-detector-exact-window-v1", samples: samples,
-                            context: context, shouldContinue: shouldContinue)
+        let detector = ticket(key: "sleep-detector-exact-window-v1", samples: samples,
+                              context: context, shouldContinue: shouldContinue)
+        // The production IPA embeds the full source revision. Do not introduce
+        // cross-install metric reuse for an unknown or shortened local build.
+        let revision = build.buildRevision.utf8
+        let verifiedBuild = revision.count == 40 && revision.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+        return ExactWindowCheckpoint(detector: detector, verifiedBuild: verifiedBuild)
+    }
+
+    /// Save completed independent phases even if a later phase is cancelled.
+    /// Optional values (including an observed unavailable result) are wrapped so
+    /// a genuine nil result is distinguishable from a cache miss. These
+    /// checkpoints contain computational outputs only, never source authority,
+    /// settings-dependent scores, publication or upgrade settlement state.
+    func captureWindowValue<Value: Codable>(
+        _ metric: CaptureWindowMetric, checkpoint: ExactWindowCheckpoint,
+        shouldContinue: () -> Bool, compute: () -> Value
+    ) -> Value? {
+        guard shouldContinue() else { return nil }
+        let metricTicket = checkpoint.verifiedBuild
+            ? pairedTicket(from: checkpoint.detector, key: "capture-window-metric-v1:\(metric.rawValue)")
+            : nil
+        if let metricTicket,
+           let saved = loadSealedWindowValue(Value.self, ticket: metricTicket) {
+            return shouldContinue() ? .some(saved.value) : nil
+        }
+        guard shouldContinue() else { return nil }
+        let value = compute()
+        guard shouldContinue() else { return nil }
+        if let metricTicket { saveSealedWindowValue(value, ticket: metricTicket) }
+        return .some(value)
+    }
+
+    /// Exact-window detector reuse. A changed sample, ordering, calendar or
+    /// app build invalidates the result. Never splice sleep boundaries from
+    /// an earlier prefix: detection uses whole-window evidence.
+    func sleepPeriods(samples: [V18Sample], calendar: Calendar,
+                      traceSink: SleepDetect.TraceSink? = nil,
+                      shouldContinue: () -> Bool = { true }) -> (periods: [SleepPeriod], reused: Bool) {
+        let checkpoint = exactWindowCheckpoint(samples: samples, calendar: calendar, shouldContinue: shouldContinue)
+        return sleepPeriods(samples: samples, calendar: calendar, checkpoint: checkpoint,
+                            traceSink: traceSink, shouldContinue: shouldContinue)
+    }
+
+    func sleepPeriods(samples: [V18Sample], calendar: Calendar, checkpoint: ExactWindowCheckpoint,
+                      traceSink: SleepDetect.TraceSink? = nil,
+                      shouldContinue: () -> Bool = { true }) -> (periods: [SleepPeriod], reused: Bool) {
+        let ticket = checkpoint.detector
         guard shouldContinue() else { return ([], false) }
         if let periods = load([SleepPeriod].self, ticket: ticket) {
             traceSink?(["gate": "exactWindowCheckpoint", "verdict": "reused", "periodCount": periods.count])
@@ -179,18 +313,31 @@ final class HistoryAnalysisCache {
     }
 
     func load<T: Decodable>(_ type: T.Type, ticket: Ticket?) -> T? {
-        guard let ticket else { return nil }
+        loadReportingOutcome(type, ticket: ticket).value
+    }
+
+    func loadReportingOutcome<T: Decodable>(_ type: T.Type, ticket: Ticket?,
+                                             validating: (T) -> Bool = { _ in true })
+        -> (value: T?, outcome: LookupOutcome) {
+        guard let ticket else {
+            lock.lock()
+            noTicketReads += 1
+            lock.unlock()
+            return (nil, .noTicket)
+        }
         lock.lock()
         if var cached = memoryCache[ticket.key], cached.fingerprint == ticket.fingerprint {
             accessCounter &+= 1
             cached.lastAccessTick = accessCounter
             memoryCache[ticket.key] = cached
-            l1Hits += 1
             let payload = cached.payload
             lock.unlock()
-            if let decoded = try? JSONDecoder().decode(type, from: payload) {
+            if let decoded = try? JSONDecoder().decode(type, from: payload), validating(decoded) {
+                lock.lock()
+                l1Hits += 1
+                lock.unlock()
                 PerformanceProfiler.recordCacheLookup(l1Hit: true, l2Hit: false)
-                return decoded
+                return (decoded, .l1)
             }
         } else {
             lock.unlock()
@@ -198,7 +345,8 @@ final class HistoryAnalysisCache {
 
         do {
             if let data = try database.cachedPayload(key: ticket.key, fingerprint: ticket.fingerprint),
-               let diskValue = try? autoreleasepool(invoking: { try JSONDecoder().decode(type, from: data) }) {
+               let diskValue = try? autoreleasepool(invoking: { try JSONDecoder().decode(type, from: data) }),
+               validating(diskValue) {
                 // The original bytes are already the validated checkpoint. Do
                 // not serialize the decoded object again to populate L1.
                 storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: data, countStore: false)
@@ -206,35 +354,48 @@ final class HistoryAnalysisCache {
                 l2Hits += 1
                 lock.unlock()
                 PerformanceProfiler.recordCacheLookup(l1Hit: false, l2Hit: true)
-                return diskValue
+                return (diskValue, .l2)
             }
             lock.lock()
             misses += 1
             lock.unlock()
             PerformanceProfiler.recordCacheLookup(l1Hit: false, l2Hit: false)
-            return nil
+            return (nil, .miss)
         } catch {
             lock.lock()
             lastError = error.localizedDescription
             misses += 1
+            failedReads += 1
             lock.unlock()
             PerformanceProfiler.recordCacheLookup(l1Hit: false, l2Hit: false)
-            return nil
+            return (nil, .failed)
         }
     }
 
-    func save<T: Encodable>(_ value: T, ticket: Ticket?) {
-        guard let ticket else { return }
+    @discardableResult
+    func save<T: Encodable>(_ value: T, ticket: Ticket?) -> WriteOutcome {
+        guard let ticket else {
+            lock.lock()
+            noTicketWrites += 1
+            lock.unlock()
+            return .noTicket
+        }
         do {
             // Sorted keys match the existing SQLite encoder. Encode once,
             // share the immutable Data with L1, and bind it directly for L2.
             let encoded = try autoreleasepool { try encoder.encode(value) }
             storeMemory(key: ticket.key, fingerprint: ticket.fingerprint, data: encoded, countStore: true)
             try database.cacheEncoded(encoded, key: ticket.key, fingerprint: ticket.fingerprint)
+            lock.lock()
+            persistedWrites += 1
+            lock.unlock()
+            return .persisted
         } catch {
             lock.lock()
             lastError = error.localizedDescription
+            failedWrites += 1
             lock.unlock()
+            return .failed
         }
     }
 
@@ -257,6 +418,11 @@ final class HistoryAnalysisCache {
             l2Hits: l2Hits,
             misses: misses,
             stores: stores,
+            persistedWrites: persistedWrites,
+            failedWrites: failedWrites,
+            noTicketWrites: noTicketWrites,
+            noTicketReads: noTicketReads,
+            failedReads: failedReads,
             l1EntryCount: memoryCache.count,
             l1PayloadBytes: memoryPayloadBytes,
             totalHashNanoseconds: totalHashNanoseconds,

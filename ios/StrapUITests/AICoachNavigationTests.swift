@@ -41,6 +41,9 @@ final class AICoachNavigationTests: XCTestCase {
             coachOpened = question.waitForExistence(timeout: 5)
         }
         XCTAssertTrue(coachOpened, "Coach composer did not open after tapping the Coach button")
+        let brief = app.scrollViews["coach.transcript"].staticTexts["coach.dailyBrief.headline"]
+        XCTAssertTrue(brief.waitForExistence(timeout: 5), "Local daily brief not visible")
+        XCTAssertTrue(brief.label.contains("Design preview"), "Preview must not imply real personal measurements")
         question.tap()
         question.typeText("What is VO2 max?")
         let send = app.buttons["coach.send"]

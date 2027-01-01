@@ -5,6 +5,10 @@ import Foundation
 struct NativeSensorSnapshot: Equatable, Codable {
     static let unavailablePSNR = -128
     static let validCadenceRange = 0...250
+    /// 60 s/min × 4 quarter-samples/sample × 50 Hz pedometer rate (ICM-45686 AN-000478).
+    /// Applies to the traced 100 Hz and 400 Hz eDMP profiles in Maverick 50.41.1.0.
+    static let pedometerCadenceNumerator = 12_000
+    static let validCadenceSPMRange = 30...260
 
     /// Latest observation across sources, for diagnostics only.
     let observedAt: Date
@@ -26,6 +30,8 @@ struct NativeSensorSnapshot: Equatable, Codable {
     let spo2CandidateKind: Spo2CandidateKind
     var batteryVoltageMV: Int? = nil
     var stepWireReference: FirmwareStepWireReference? = nil
+    /// Original R18 `inner[51]` quarter-sample period byte (0...250), retained for diagnostics.
+    var stepCadenceRaw: Int? = nil
 
     /// Raw R18 wire fields traced to the 50.41.1.0 writer. This does not
     /// establish sample firmware provenance or qualify a physiological unit.
@@ -218,6 +224,16 @@ struct NativeSensorSnapshot: Equatable, Codable {
         return raw
     }
 
+    /// Converts R18 `inner[51]` (50 Hz eDMP quarter-sample step period) to steps per minute.
+    /// Zero, negative, or out-of-range bytes (including 0xFF invalid sentinel) return `nil`.
+    /// Does not prove the pedometer output is fresh; callers must separately gate on sample age.
+    static func convertedCadenceSPM(fromRawPeriod raw: Int?) -> Int? {
+        guard let raw, raw > 0, validCadenceRange.contains(raw) else { return nil }
+        let spm = Int((Double(pedometerCadenceNumerator) / Double(raw)).rounded())
+        guard validCadenceSPMRange.contains(spm) else { return nil }
+        return spm
+    }
+
     static func build(
         latestSample: V18Sample?,
         statusPacket: WhoopStatusPacket?,
@@ -271,13 +287,14 @@ struct NativeSensorSnapshot: Equatable, Codable {
             psnrB: sanitizedPSNR(latestSample?.psnrB),
             signalQualityLogVariance: latestSample?.signalQualityLogVariance,
             hrQualityFlags: latestSample?.hrQualityFlags,
-            stepCadenceSPM: sanitizedCadence(latestSample?.stepCadence),
+            stepCadenceSPM: convertedCadenceSPM(fromRawPeriod: latestSample?.stepCadence),
             activityClass: latestSample?.activityClass,
             skinTempC: latestSample?.skinTempC,
             spo2CandidateRaw: latestSample?.spo2CandidateRaw,
             spo2CandidateKind: latestSample?.spo2CandidateKind ?? .absent,
             batteryVoltageMV: statusPacket?.batteryMV,
             stepWireReference: latestSample.flatMap { FirmwareStepWireReference.read($0) },
+            stepCadenceRaw: sanitizedCadence(latestSample?.stepCadence),
             writerFields: latestSample.flatMap { WriterFields(sample: $0) },
             wireEvidence: latestSample.map { WireEvidence($0) }
         )

@@ -170,7 +170,8 @@ enum SleepReliabilityV5 {
         captured?.sleepSessions == current?.sleepSessions &&
         captured?.confirmedWakeSessionID == current?.confirmedWakeSessionID &&
         captured?.confirmedOnsetSessionID == current?.confirmedOnsetSessionID &&
-        captured?.retainedPendingSleepIDs == current?.retainedPendingSleepIDs
+        captured?.retainedPendingSleepIDs == current?.retainedPendingSleepIDs &&
+        captured?.provisionalHeldWakeEvaluations == current?.provisionalHeldWakeEvaluations
     }
 
     /// Match the detector's verified-window RTC safety bound. This is not a

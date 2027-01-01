@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Maps local capture filenames to their originating strap identifier without writing
@@ -180,10 +181,22 @@ enum HistoricalCaptureRecovery {
             $0.filename != receipt.capture && $0.filename.hasSuffix("." + CaptureRecord.fileExtension)
         }).prefix(sequenceReplayFileLimit) {
             guard remaining > 0, evidenceFiles < sequenceReplayEvidenceLimit else { break }
-            guard let bytes = try readSequenceCapture(directory: directory, filename: entry.filename,
-                                                      maxBytes: remaining, registeredSize: entry.fileSize)
+            // A name/source registration alone does not bind the current
+            // file bytes to that peer. Prior closed captures already have
+            // full-prefix SHA receipts from the serial capture checkpoint.
+            // Unsealed legacy/partial files remain raw evidence, not authority
+            // to resolve an earlier band sequence gap.
+            guard entry.fileSize > 0, entry.prefixBytes == entry.fileSize,
+                  let digest = entry.prefixSha256, digest.utf8.count == 64,
+                  digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  let bytes = try readSequenceCapture(directory: directory, filename: entry.filename,
+                                                       maxBytes: remaining, registeredSize: entry.fileSize)
             else { continue }
+            // Charge every read, including a rejected hash, against the
+            // existing replay budget. Verify the identical bounded bytes
+            // that will be scanned, not a separate check-then-reopen read.
             remaining -= bytes.count
+            guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest else { continue }
             var hasEvidence = false
             scanVerifiedBursts(in: bytes) { _, transport in
                 if !transport.v18Frames.isEmpty { hasEvidence = true }
@@ -235,7 +248,10 @@ enum HistoricalCaptureRecovery {
     ) {
         guard bytes.starts(with: CaptureRecord.fileHeader) else { return }
         var offset = CaptureRecord.fileHeader.count
-        let reassembler = FrameReassembler()
+        // Raw notification route and CRC are necessary, but neither replaces
+        // the original inbound AA01 sender marker for authoritative receipts.
+        // General capture replay remains unchanged and keeps diagnostic bytes.
+        let reassembler = FrameReassembler(requiresInboundEvidence: true)
         var accounting = HistoryBurstFrameAccounting()
         var clean = false
         while offset < bytes.endIndex {
@@ -245,9 +261,23 @@ enum HistoricalCaptureRecovery {
             guard record.kind == .chunk, record.channel.lowercased() == "fd4b0005-cce1-4033-93ce-002d5875f58a"
             else { continue }
             let previousDropped = reassembler.droppedBytes
+            let priorKnownBoundaries = reassembler.diagnostics.nonInboundEvidenceBytes
+                + reassembler.diagnostics.quarantinedFormat2Bytes
             let frames = reassembler.feed(record.payload,
                 now: Date(timeIntervalSinceReferenceDate: Double(record.elapsedTicks) / 10_000))
-            let chunkClean = previousDropped == reassembler.droppedBytes
+            let dropped = reassembler.droppedBytes - previousDropped
+            let knownBoundaries = reassembler.diagnostics.nonInboundEvidenceBytes
+                + reassembler.diagnostics.quarantinedFormat2Bytes - priorKnownBoundaries
+            // Best-effort live recovery may discard a stalled/oversized or
+            // corrupt prefix and later find CRC-valid bytes. That cannot
+            // establish a persisted burst boundary: the discarded prefix
+            // could be an outer envelope containing those nested bytes.
+            // Stop authority scanning for the remainder of this capture on
+            // any unproven boundary loss. Whole CRC-verified rejected frames
+            // have known extents and need not bar a later separate START.
+            // The original capture and all ordinary diagnostic replay remain.
+            guard dropped == knownBoundaries else { return }
+            let chunkClean = dropped == 0
             if !chunkClean { clean = false }
             for frame in frames {
                 if frame.count >= 3, frame[0] == BandPacket.metadata {
@@ -579,6 +609,20 @@ enum HistoricalCaptureRecovery {
         var unmatchedNonV18Epochs: [UInt32] = []
         var eofReached = false
 
+        // Ordinary replay deliberately resynchronizes damaged wire data.
+        // Independent source attribution may only use proven frame extents:
+        // a discarded corrupt prefix could itself contain the later decoded
+        // bytes. Whole CRC-verified quarantined atoms are known boundaries.
+        func wireBoundariesAreProven() -> Bool {
+            reassemblers.values.allSatisfy { worker in
+                let diagnostics = worker.diagnostics
+                return worker.droppedBytes == diagnostics.quarantinedFormat2Bytes
+                    + diagnostics.nonInboundEvidenceBytes
+                    && worker.badFrames == diagnostics.quarantinedFormat2Frames
+                    + diagnostics.nonInboundEvidenceFrames
+            }
+        }
+
         func inspect(_ frames: [[UInt8]]) throws -> Bool {
             for bytes in frames {
                 guard bytes.count > 1 else { continue }
@@ -635,7 +679,7 @@ enum HistoricalCaptureRecovery {
                 if start != pending.startIndex { pending.removeSubrange(pending.startIndex..<start) }
                 if !compact && pending.count > 1024 * 1024 { rejected = true }
             }
-            if damaged || rejected { return nil }
+            if damaged || rejected || !wireBoundariesAreProven() { return nil }
             if eofReached { break }
         }
 
@@ -650,7 +694,10 @@ enum HistoricalCaptureRecovery {
             if !(try inspect(trailing)) { return nil }
         }
 
-        guard reassemblers.values.allSatisfy({ $0.pending == 0 }) else { return nil }
+        // Legacy JSONL may end with a complete non-newline-terminated chunk.
+        // Its wire losses must also disqualify source attribution.
+        guard wireBoundariesAreProven(),
+              reassemblers.values.allSatisfy({ $0.pending == 0 }) else { return nil }
         guard matchedSources.count == 1,
               matchedKeys.count >= 3,
               matchedEpochs.count >= 2,
@@ -713,7 +760,6 @@ enum HistoricalCaptureRecovery {
         var sizer = AdaptiveBatchSizer(initial: min(4096, max(1, batchSize)), maximum: 4096,
                                        enabled: adaptiveBatching)
         var limit = sizer.size
-        let passStart = Date()
 
         func signature(size: Int, modified: Date) -> String {
             "\(size):\(modified.timeIntervalSince1970)"
@@ -972,6 +1018,11 @@ enum HistoricalCaptureRecovery {
             if lhs.modified != rhs.modified { return lhs.modified > rhs.modified }
             return lhs.filename < rhs.filename
         }
+
+        // Finish required integrity discovery before starting the existing
+        // decode/replay allowance. Discovery is not yet a bounded wall-time
+        // stage, but must not consume all progress of the first replay record.
+        let passStart = Date()
 
         for (candidateIdx, candidate) in orderedCandidates.enumerated() {
             let remainingFiles = orderedCandidates.count - candidateIdx

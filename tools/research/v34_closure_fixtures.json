@@ -1,0 +1,40 @@
+{
+  "schema": "v34_478_deep_scan_and_pr_consolidation/v1",
+  "firmware_analyzed": "maverick-50.41.1.0.bin",
+  "binary_equivalence_assumed": false,
+  "proprietary_weights_exported": false,
+  "personal_data_exported": false,
+  "deep_scan_gt_64b": {
+    "v33_bucket_count": 478,
+    "v34_ldr_only_bucket_count": 484,
+    "heartkey_sdk_count": 108,
+    "libm_count": 9,
+    "remaining_non_hk_non_libm_count": 367,
+    "new_hidden_physio_algorithms_found": 0,
+    "screened_top_candidates": [
+      { "va": "0x04ba10", "size_bytes": 664, "status": "KNOWN", "ref": "R20_WRITER_ROUTE_CONSUMER_PARITY_20261213.md" },
+      { "va": "0x0ed504", "size_bytes": 956, "vfp": 89, "status": "KNOWN_LIBRARY", "desc": "CMSIS-DSP arm_fir_f32" },
+      { "va": "0x0801cc", "size_bytes": 440, "vfp": 28, "status": "TRIAGED_ECG_HELPER", "desc": "ecg_control_ao.c ms scaling" },
+      { "va": "0x04f2a4", "size_bytes": 316, "vfp": 27, "status": "NON_PHYSIOLOGICAL", "desc": "7x32 byte tbb lookup copy" },
+      { "va": "0x0c007c", "size_bytes": 152, "vfp": 21, "status": "NON_PHYSIOLOGICAL", "desc": "sample-rate u8 quantizer" },
+      { "va": "0x0bffcc", "size_bytes": 176, "vfp": 17, "status": "NON_PHYSIOLOGICAL", "desc": "4-bit voltage regulator trim" },
+      { "va": "0x05c4c4", "size_bytes": 108, "vfp": 14, "status": "KNOWN", "desc": "LC709205F deci-Kelvin to C" },
+      { "va": "0x0c4c40", "size_bytes": 160, "vfp": 8, "status": "NON_PHYSIOLOGICAL", "desc": "atof parser" },
+      { "va": "0x0c630c", "size_bytes": 176, "vfp": 9, "status": "NON_PHYSIOLOGICAL", "desc": "PCONF atof parser" }
+    ]
+  },
+  "pr_consolidation_774_804": {
+    "pr_min": 774,
+    "pr_max": 804,
+    "pr_count": 31,
+    "all_mergeable": true,
+    "non_mergeable_count": 0,
+    "overlapping_files": {
+      "ios/Strap/Analysis/DataQuality.swift": [775, 776, 792],
+      "ios/Strap/Protocol/V18Record.swift": [780, 784],
+      "ios/StrapTests/V18WireSnapshotTests.swift": [775, 776, 780, 784],
+      "tests/test_r18_diagnostic_quality.py": [774, 776, 777, 778, 780, 781, 782, 783],
+      "whoop/accuracy/quality.py": [774, 776, 777]
+    }
+  }
+}

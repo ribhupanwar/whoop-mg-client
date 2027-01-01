@@ -1,0 +1,57 @@
+{
+  "schema": "v33_coverage_heartkey_fixtures/v1",
+  "firmware_analyzed": "maverick-50.41.1.0.bin",
+  "binary_equivalence_assumed": false,
+  "proprietary_weights_exported": false,
+  "personal_data_exported": false,
+  "sigproc_345_classification": {
+    "total_count": 345,
+    "total_bytes": 126512,
+    "tiers": {
+      "SEMANTIC_DOC_OR_TRIAGED": { "count": 192, "bytes": 105996 },
+      "PIPELINE_HELPER_TRIAGED": { "count": 119, "bytes": 10278 },
+      "NON_PHYSIOLOGICAL_TAG_READER": { "count": 28, "bytes": 8512 },
+      "NON_PHYSIOLOGICAL": { "count": 2, "bytes": 1392 },
+      "DEAD_OR_UNUSED": { "count": 4, "bytes": 334 }
+    },
+    "remaining_152_size_bins": { "<=64B": 80, "65..128B": 37, "129..256B": 23, ">256B": 10 }
+  },
+  "r17_heartkey_status_proof": {
+    "r17_serializer_va": "0x09883a",
+    "ecg_control_packer_va": "0x0c35a0",
+    "heartkey_sdk_range_va": ["0x0e2000", "0x0e9500"],
+    "heartkey_external_callers": 26,
+    "heartkey_string_count": 9,
+    "inner_20_getter_va": "0x0e25f4",
+    "inner_20_helper_va": "0x0e2c08",
+    "inner_21_22_getter_va": "0x0e263c",
+    "inner_21_22_helper_va": "0x0e2d5c",
+    "inner_21_22_endian": "little",
+    "inner_21_22_unavailable_sentinel": "0xFFFF",
+    "inner_21_22_units_verified": false,
+    "inner_23_hardcoded_zero": true,
+    "inner_23_write_va": "0x0c3740",
+    "inner_23_other_writes_in_ecg_ao": 0
+  },
+  "unreachable_1519_triage": {
+    "total_count": 1519,
+    "categories": {
+      "UNCLASSIFIED_TINY_LE_64B": { "count": 758, "bytes": 22968 },
+      "UNCLASSIFIED_GT_64B": { "count": 478, "bytes": 96940 },
+      "BLE_RADIO_EXCLUDED": { "count": 110, "bytes": 155306 },
+      "SENSOR_OPTICAL_WEAR": { "count": 38, "bytes": 20440 },
+      "STORAGE_LOGGING_INFRA": { "count": 33, "bytes": 9178 },
+      "SENSOR_IMU_MOTION": { "count": 28, "bytes": 11640 },
+      "POWER_CHARGER_PMIC": { "count": 15, "bytes": 3424 },
+      "MATH_OR_DSP_NO_STR": { "count": 14, "bytes": 8380 },
+      "RTOS_KERNEL_INFRA": { "count": 11, "bytes": 4112 },
+      "SENSOR_ECG": { "count": 10, "bytes": 7156 },
+      "SECURITY_AUTH_EXCLUDED": { "count": 8, "bytes": 84152 },
+      "SENSOR_TEMP": { "count": 5, "bytes": 6816 },
+      "HAL_PERIPHERAL_DRIVER": { "count": 4, "bytes": 844 },
+      "DFU_BOOT_INFRA": { "count": 3, "bytes": 1040 },
+      "PHYSIO_METRIC_CANDIDATE": { "count": 2, "bytes": 1916 },
+      "UI_HAPTIC_LED": { "count": 2, "bytes": 556 }
+    }
+  }
+}

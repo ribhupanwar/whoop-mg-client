@@ -30,7 +30,8 @@ enum Respiration {
     static let lowHREmptyBridgeMaxBPM = 60
 
     static func estimate(_ samples: [V18Sample]) -> RespRate {
-        let segments = beatSegments(samples)
+        let ordered = orderedRRQualitySamples(samples)
+        let segments = beatSegments(ordered: ordered)
         let totalBeats = segments.reduce(0) { $0 + $1.count }
         guard totalBeats >= minBeats else {
             return RespRate(
@@ -41,40 +42,36 @@ enum Respiration {
             )
         }
 
-        // Deduplicate replayed records by second, keeping the highest R-R beat quality.
-        var uniqueBySecond: [Int: V18Sample] = [:]
-        for sample in samples {
-            if let previous = uniqueBySecond[sample.unix],
-               !Hrv.preferRetransmittedRR(sample.rrIntervalsMS, over: previous.rrIntervalsMS) {
-                continue
-            }
-            uniqueBySecond[sample.unix] = sample
-        }
-        let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
 
         // Group strictly consecutive wearing, quiet, HR-valid seconds into unbroken stretches,
         // then evaluate non-overlapping 120-second wall-clock windows inside each stretch.
         // Preserving wall-clock timing eliminates the ~1.0 rpm positive time-compression bias
         // caused by cumulative-RR axes over intermittent empty seconds.
-        var stretches: [[V18Sample]] = []
-        var currentStretch: [V18Sample] = []
-        for sample in ordered {
+        // The ordered rows are immutable. Retain slice bounds rather than
+        // copying every V18Sample into separate continuous-stretch arrays.
+        var stretches: [ArraySlice<V18Sample>] = []
+        var stretchStart: Int?
+        for index in ordered.indices {
+            let sample = ordered[index]
             let validRR = sample.rrIntervalsMS.allSatisfy { $0 >= 320 && $0 <= 1800 }
                 && sample.rrIntervalsMS.count <= 4
             let quietMotion = sample.dynamicAccelG.map { $0.isFinite && (0...wallClockMaxQuietMotionG).contains($0) } ?? false
             let validHR = (wallClockMinHRBPM...wallClockMaxHRBPM).contains(sample.heartRate)
             if sample.wearing && quietMotion && validHR && validRR {
-                if let last = currentStretch.last, sample.unix != last.unix + 1 {
-                    if !currentStretch.isEmpty { stretches.append(currentStretch) }
-                    currentStretch = []
+                if let start = stretchStart {
+                    if sample.unix != ordered[index - 1].unix + 1 {
+                        stretches.append(ordered[start..<index])
+                        stretchStart = index
+                    }
+                } else {
+                    stretchStart = index
                 }
-                currentStretch.append(sample)
-            } else {
-                if !currentStretch.isEmpty { stretches.append(currentStretch) }
-                currentStretch = []
+            } else if let start = stretchStart {
+                stretches.append(ordered[start..<index])
+                stretchStart = nil
             }
         }
-        if !currentStretch.isEmpty { stretches.append(currentStretch) }
+        if let start = stretchStart { stretches.append(ordered[start...]) }
 
         var spectralRates: [Double] = []
         var timeDomainCorroborationRates: [Double] = []
@@ -85,20 +82,20 @@ enum Respiration {
         // A short analysis window must never bridge a sustained loss of R-R
         // observations. Retain naturally empty seconds, but split at runs
         // longer than the established local gap tolerance.
-        var beatContinuousStretches: [[V18Sample]] = []
+        var beatContinuousStretches: [ArraySlice<V18Sample>] = []
         for stretch in stretches {
-            var start = 0
-            var i = 0
-            while i < stretch.count {
+            var start = stretch.startIndex
+            var i = start
+            while i < stretch.endIndex {
                 guard stretch[i].rrIntervalsMS.isEmpty else { i += 1; continue }
                 let gapStart = i
-                while i < stretch.count && stretch[i].rrIntervalsMS.isEmpty { i += 1 }
+                while i < stretch.endIndex && stretch[i].rrIntervalsMS.isEmpty { i += 1 }
                 if Double(i - gapStart) > gapToleranceS {
-                    if gapStart > start { beatContinuousStretches.append(Array(stretch[start..<gapStart])) }
+                    if gapStart > start { beatContinuousStretches.append(stretch[start..<gapStart]) }
                     start = i
                 }
             }
-            if start < stretch.count { beatContinuousStretches.append(Array(stretch[start...])) }
+            if start < stretch.endIndex { beatContinuousStretches.append(stretch[start...]) }
         }
 
         for stretch in beatContinuousStretches {
@@ -110,8 +107,8 @@ enum Respiration {
             }
             guard Double(stretch.count) >= minimumEvidenceS,
                   beatDurationS + 1e-9 >= minimumEvidenceS else { continue }
-            var offset = 0
-            while offset + wallClockWindowS <= stretch.count {
+            var offset = stretch.startIndex
+            while offset + wallClockWindowS <= stretch.endIndex {
                 let winSlice = stretch[offset..<(offset + wallClockWindowS)]
                 offset += wallClockWindowS
                 let startUnix = winSlice.first!.unix
@@ -423,6 +420,16 @@ enum Respiration {
         // Offload/reconnect may replay a timestamp. Keep the most complete
         // second rather than letting duplicates break an otherwise valid
         // continuous breathing window or double-count R-R beats.
+        return beatSegments(ordered: orderedRRQualitySamples(samples))
+    }
+
+    /// Canonical archive rows are commonly strictly ordered and unique.
+    /// Verify that rather than copying them. All other callers retain the
+    /// exact RR-quality winner and clock-order fallback used previously.
+    private static func orderedRRQualitySamples(_ samples: [V18Sample]) -> [V18Sample] {
+        if zip(samples, samples.dropFirst()).allSatisfy({ $0.0.unix < $0.1.unix }) {
+            return samples
+        }
         var uniqueBySecond: [Int: V18Sample] = [:]
         for sample in samples {
             if let previous = uniqueBySecond[sample.unix],
@@ -431,7 +438,10 @@ enum Respiration {
             }
             uniqueBySecond[sample.unix] = sample
         }
-        let ordered = uniqueBySecond.values.sorted { $0.unix < $1.unix }
+        return uniqueBySecond.values.sorted { $0.unix < $1.unix }
+    }
+
+    private static func beatSegments(ordered: [V18Sample]) -> [[(unix: Int, rr: Int)]] {
         var segments: [[(unix: Int, rr: Int)]] = []
         var current: [(unix: Int, rr: Int)] = []
         // Last-valid-beat anchor: the second and valid-beat span of the most

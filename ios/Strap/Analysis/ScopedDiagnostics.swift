@@ -12,6 +12,10 @@ struct DiagnosticDateScope: Codable, Equatable, Sendable {
         var id: String { rawValue }
     }
 
+    // Both export entry points start with the smallest useful existing
+    // rolling range. Longer/full history remains an explicit choice.
+    static let defaultSelection: Selection = .last24Hours
+
     let selection: Selection
     let timezone: String
     // Integer-second SQLite membership uses ceiling on both half-open
@@ -28,6 +32,21 @@ struct DiagnosticDateScope: Codable, Equatable, Sendable {
     static func make(_ selection: Selection, from: Date, through: Date,
                      now: Date = Date(), timezone: TimeZone = .current) throws -> Self? {
         if selection == .fullHistory { return nil }
+        // Date can represent invalid floating-point instants. Reject before
+        // passing them to Calendar or converting to integer Unix timestamps.
+        func representable(_ date: Date) -> Bool {
+            let seconds = date.timeIntervalSince1970
+            return seconds.isFinite && Int64(exactly: ceil(seconds)) != nil
+        }
+        if selection == .custom {
+            guard representable(from), representable(through) else {
+                throw PersistenceDiagnostics.Failure(message: "Invalid diagnostic calendar date.")
+            }
+        } else {
+            guard representable(now) else {
+                throw PersistenceDiagnostics.Failure(message: "Cannot calculate diagnostic dates.")
+            }
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timezone
         let start: Date

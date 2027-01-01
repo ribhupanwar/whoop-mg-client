@@ -198,7 +198,8 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertNotNil(snapshot)
         XCTAssertNil(snapshot?.psnrB, "-128 pSNR sentinel must be unavailable, not low quality")
         XCTAssertEqual(snapshot?.psnrA, 14)
-        XCTAssertEqual(snapshot?.stepCadenceSPM, 112)
+        XCTAssertEqual(snapshot?.stepCadenceSPM, 107)
+        XCTAssertEqual(snapshot?.stepCadenceRaw, 112)
         XCTAssertEqual(snapshot?.capacitiveTouch, true)
         XCTAssertEqual(snapshot?.opticalReflectance, true)
         XCTAssertEqual(snapshot?.onBodyPlacement, true)
@@ -243,7 +244,7 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertTrue(snapshot.isContactFresh(at: now))
         XCTAssertFalse(snapshot.isSampleFresh(at: now))
         XCTAssertNil(snapshot.recentStepCadence(at: now, connected: true))
-        XCTAssertEqual(snapshot.recentStepCadence(at: measured.addingTimeInterval(15), connected: true), 176)
+        XCTAssertEqual(snapshot.recentStepCadence(at: measured.addingTimeInterval(15), connected: true), 68)
         XCTAssertNil(snapshot.recentStepCadence(at: measured.addingTimeInterval(16), connected: true))
         XCTAssertNil(snapshot.recentStepCadence(at: measured.addingTimeInterval(-1), connected: true))
         XCTAssertNil(snapshot.recentStepCadence(at: measured, connected: false))
@@ -258,6 +259,43 @@ final class NativeBandUtilizationTests: XCTestCase {
         XCTAssertEqual(NativeSensorSnapshot.sanitizedCadence(180), 180)
         XCTAssertNil(NativeSensorSnapshot.sanitizedCadence(-1))
         XCTAssertNil(NativeSensorSnapshot.sanitizedCadence(255))
+    }
+
+    func testNativeCadenceConvertsQuarterSamplePeriodToSPM() throws {
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 100), 120)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 150), 80)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 67), 179)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 112), 107)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 176), 68)
+        XCTAssertEqual(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 250), 48)
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 0))
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 40))
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: -1))
+        XCTAssertNil(NativeSensorSnapshot.convertedCadenceSPM(fromRawPeriod: 255))
+
+        // Zero raw period preserves diagnostic raw byte while yielding nil SPM.
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let zeroSample = V18Sample(
+            header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: 2,
+                                     unix: UInt32(now.timeIntervalSince1970), subsecQ15: 0),
+            heartRate: 62, stepCadence: 0)
+        let zeroSnapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+            latestSample: zeroSample, statusPacket: nil, statusObservedAt: nil,
+            fallbackWristState: .onWrist, fallbackWristObservedAt: now))
+        XCTAssertNil(zeroSnapshot.stepCadenceSPM)
+        XCTAssertEqual(zeroSnapshot.stepCadenceRaw, 0)
+        XCTAssertNil(zeroSnapshot.recentStepCadence(at: now, connected: true))
+
+        // Codable round-trip preserves stepCadenceRaw and decodes legacy JSON without it.
+        let encoded = try JSONEncoder().encode(zeroSnapshot)
+        let roundTripped = try JSONDecoder().decode(NativeSensorSnapshot.self, from: encoded)
+        XCTAssertEqual(roundTripped, zeroSnapshot)
+        var legacyDict = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacyDict.removeValue(forKey: "stepCadenceRaw")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyDict)
+        let legacyDecoded = try JSONDecoder().decode(NativeSensorSnapshot.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.stepCadenceRaw)
+        XCTAssertNil(legacyDecoded.stepCadenceSPM)
     }
 
     func testV18DecoderRejectsMinus5000SkinTemperatureSentinel() {

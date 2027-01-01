@@ -36,6 +36,26 @@ final class ScopedDiagnosticsTests: XCTestCase {
         XCTAssertNil(try DiagnosticDateScope.make(.fullHistory, from: spring, through: spring))
     }
 
+    func testDefaultRollingDayAndInvalidDateInputsFailClosed() throws {
+        XCTAssertEqual(DiagnosticDateScope.defaultSelection, .last24Hours)
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let now = try utc("2026-12-27T12:00:00Z").addingTimeInterval(0.25)
+        let rolling = try XCTUnwrap(DiagnosticDateScope.make(DiagnosticDateScope.defaultSelection,
+            from: now, through: now, now: now, timezone: zone))
+        XCTAssertEqual(rolling.endExclusiveUnix - rolling.startUnix, 86400)
+        XCTAssertEqual(rolling.exactEndExclusiveUnix, now.timeIntervalSince1970)
+        XCTAssertTrue(rolling.contains(now.addingTimeInterval(-86400)))
+        XCTAssertFalse(rolling.contains(now))
+        for invalid in [Date(timeIntervalSince1970: .infinity), Date(timeIntervalSince1970: 1e25)] {
+            XCTAssertThrowsError(try DiagnosticDateScope.make(.custom, from: invalid, through: now, timezone: zone))
+            XCTAssertThrowsError(try DiagnosticDateScope.make(.custom, from: now, through: invalid, timezone: zone))
+            XCTAssertThrowsError(try DiagnosticDateScope.make(.lastSevenDays, from: now, through: now, now: invalid, timezone: zone))
+            XCTAssertThrowsError(try DiagnosticDateScope.make(.last24Hours, from: now, through: now, now: invalid, timezone: zone))
+            // Explicit full remains the existing all-dates diagnostic option.
+            XCTAssertNil(try DiagnosticDateScope.make(.fullHistory, from: invalid, through: invalid))
+        }
+    }
+
     func testRollingLogMembershipUsesExactFractionalInstantsNotSQLCeilings() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -128,6 +148,7 @@ final class ScopedDiagnosticsTests: XCTestCase {
         defer { StrapBackup.discard(preview) }
         XCTAssertEqual(preview.manifest.purpose, "strap-backup")
         XCTAssertNil(preview.manifest.scopedDiagnostic)
+        XCTAssertNil(preview.manifest.diagnosticBuild, "Restorable backup manifest unchanged")
         let path = preview.folder.appendingPathComponent("manifest.json")
         let originalJSON = try Data(contentsOf: path)
         var metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: originalJSON) as? [String: Any])
@@ -263,8 +284,12 @@ final class ScopedDiagnosticsTests: XCTestCase {
             ["dateKey": "2026-03-08", "value": "INSIDE"],
             ["dateKey": "2026-03-09", "value": "OUTSIDE"]
         ])
+        let privateNutrition = Data("PRIVATE NUTRITION DIARY".utf8)
+        let nutritionFile = support.appendingPathComponent("nutrition-diary.json")
+        try privateNutrition.write(to: nutritionFile)
         let preferences: [String: Any] = [BandMetricsStorage.daysKey: dayData,
-                                         BandMetricsStorage.summaryKey: Data("PRIVATE CACHE".utf8)]
+                                         BandMetricsStorage.summaryKey: Data("PRIVATE CACHE".utf8),
+                                         "strap.food.diary.v1": privateNutrition]
         let zip = try PersistenceDiagnostics.write(support: support, documents: docs, preferences: preferences,
                                                   destinationDirectory: root, diagnosticScope: range)
         let archive = try Archive(url: zip, accessMode: .read)
@@ -273,6 +298,7 @@ final class ScopedDiagnosticsTests: XCTestCase {
         XCTAssertTrue(names.contains("ble-diagnostics.log"))
         XCTAssertFalse(names.contains("captures/example.strapcap"))
         XCTAssertFalse(names.contains("strap-history-v18.json"))
+        XCTAssertFalse(names.contains("nutrition-diary.json"))
         func data(_ path: String) throws -> Data {
             let entry = try XCTUnwrap(archive[path])
             var value = Data()
@@ -285,6 +311,8 @@ final class ScopedDiagnosticsTests: XCTestCase {
         let manifest = try decoder.decode(PersistenceDiagnostics.Manifest.self, from: manifestBytes)
         let receipt = try XCTUnwrap(manifest.scopedDiagnostic)
         XCTAssertEqual(manifest.purpose, "diagnostics")
+        XCTAssertEqual(manifest.diagnosticBuild,
+                       QuickDiagnosticReport.BuildEvidence.capture(algorithmVersion: SleepSession.algorithmVersion))
         XCTAssertEqual(manifest.database?.rows, 2)
         XCTAssertEqual(manifest.database?.liveRRRecords, 1)
         XCTAssertEqual(manifest.database?.oldestUnix, range.startUnix)
@@ -302,6 +330,8 @@ final class ScopedDiagnosticsTests: XCTestCase {
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data("persisted-records.plist"),
             options: [], format: nil) as? [String: Any])
         XCTAssertNil(plist[BandMetricsStorage.summaryKey])
+        XCTAssertNil(plist["strap.food.diary.v1"])
+        XCTAssertEqual(try Data(contentsOf: nutritionFile), privateNutrition)
         let days = try XCTUnwrap(plist[BandMetricsStorage.daysKey] as? Data)
         XCTAssertFalse(String(decoding: days, as: UTF8.self).contains("OUTSIDE"))
         XCTAssertFalse(String(decoding: try data("ble-diagnostics.log"), as: UTF8.self).contains("outside"))
@@ -316,6 +346,49 @@ final class ScopedDiagnosticsTests: XCTestCase {
         // A date-filtered ZIP is never a restorable full backup.
         XCTAssertThrowsError(try PersistenceDiagnostics.write(support: support, documents: docs,
             preferences: preferences, destinationDirectory: root, fullBackup: true, diagnosticScope: range))
+    }
+
+    func testScopedProjectionRetainsExactBoundaryAndOmitsUnlistedPrivateTable() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("history.sqlite")
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let now = try utc("2026-12-27T12:00:00Z").addingTimeInterval(0.25)
+        let scope = try XCTUnwrap(DiagnosticDateScope.make(.last24Hours, from: now, through: now, now: now, timezone: zone))
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        let sql = """
+        PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE history_sample(unix INTEGER PRIMARY KEY,payload BLOB);
+        CREATE TABLE nutrition_diary(unix INTEGER,payload BLOB);
+        INSERT INTO history_sample VALUES(\(scope.startUnix-1),CAST('OUTSIDE' AS BLOB)),(\(scope.startUnix),x'01'),(\(scope.endExclusiveUnix-1),x'02'),(\(scope.endExclusiveUnix),CAST('OUTSIDE' AS BLOB));
+        INSERT INTO nutrition_diary VALUES(\(scope.startUnix),CAST('PRIVATE DIARY' AS BLOB));
+        """
+        XCTAssertEqual(sqlite3_exec(writer, sql, nil, nil, nil), SQLITE_OK)
+        let target = root.appendingPathComponent("scoped.sqlite")
+        var receipt = ScopedDiagnostics.Receipt(range: scope)
+        try ScopedDiagnostics.projectHistory(source: source, destination: target, range: scope,
+                                              cancellation: nil, receipt: &receipt)
+        XCTAssertEqual(receipt.rowsByTable["history_sample"], 2)
+        XCTAssertTrue(receipt.omittedTables.contains("nutrition_diary"))
+        let projected = try Data(contentsOf: target)
+        XCTAssertNil(projected.range(of: Data("OUTSIDE".utf8)))
+        XCTAssertNil(projected.range(of: Data("PRIVATE DIARY".utf8)))
+        var check: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(writer, "SELECT COUNT(*) FROM history_sample", -1, &check, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(check), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(check, 0), 4)
+        sqlite3_finalize(check)
+        let progress = Progress(totalUnitCount: 0)
+        progress.cancel()
+        var canceledReceipt = ScopedDiagnostics.Receipt(range: scope)
+        XCTAssertThrowsError(try ScopedDiagnostics.projectHistory(source: source,
+            destination: root.appendingPathComponent("cancelled-scratch.sqlite"), range: scope,
+            cancellation: progress, receipt: &canceledReceipt)) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(canceledReceipt.rowsByTable.isEmpty)
     }
 
     func testCancelledScopedProjectionNeverPublishesAndEmptyScopeIsNotInvented() throws {

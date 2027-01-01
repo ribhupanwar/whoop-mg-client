@@ -241,12 +241,11 @@ enum RecoveryDiagnostics {
 
     static func write(_ report: Report, to directory: URL) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("recovery-\(report.assessment.dateKey)-\(UUID().uuidString).json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "Infinity", negativeInfinity: "-Infinity", nan: "NaN")
-        try encoder.encode(report).write(to: url, options: [.atomic, .completeFileProtection])
-        return url
+        return try DerivedDiagnosticReportCache.write(encoder.encode(report), kind: .recovery,
+            prefix: "recovery-\(report.assessment.dateKey)", directory: directory)
     }
 }

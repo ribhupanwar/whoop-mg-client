@@ -65,6 +65,9 @@ enum Route: Hashable {
 
 private final class AppStoreOwner: ObservableObject {
     let store: AppStore
+    #if DEBUG
+    let tabTraceRootID: UUID? = FixtureTabNavigationTrace.shared == nil ? nil : UUID()
+    #endif
 
     init() {
         LaunchMemoryTrace.shared.record(.storeInitBegan)
@@ -98,6 +101,7 @@ struct RootView: View {
     private var store: AppStore { owner.store }
     @State private var tab: AppTab = .home
     @State private var navigationViewportWidth = StrapDesign.Navigation.referenceViewportWidth
+    @State private var rootNavigationBarTop: CGFloat?
 
     private var navigationHeight: CGFloat {
         StrapDesign.Navigation.referenceBarHeight(viewportWidth: navigationViewportWidth)
@@ -192,7 +196,7 @@ struct RootView: View {
             NavigationStack(path: $homePath) {
                 HomeView(openPlan: { showPlan = true }, openInsights: { showInsights = true },
                          openMore: { tab = .more })
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.home.label, systemImage: AppTab.home.icon) }
@@ -200,7 +204,7 @@ struct RootView: View {
 
             NavigationStack(path: $healthPath) {
                 HealthHubView()
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.health.label, systemImage: AppTab.health.icon) }
@@ -208,7 +212,7 @@ struct RootView: View {
 
             NavigationStack {
                 HumansView()
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.humans.label, systemImage: AppTab.humans.icon) }
@@ -216,7 +220,7 @@ struct RootView: View {
 
             NavigationStack(path: $morePath) {
                 MoreView(openCoach: { showCoach = true })
-                    .strapDestinations()
+                    .strapDestinations(reservesRootNavigationBar: true)
             }
             .font(StrapTypography.body(15))
             .tabItem { Label(AppTab.more.label, systemImage: AppTab.more.icon) }
@@ -224,12 +228,26 @@ struct RootView: View {
         }
         .preferredColorScheme(preferredAppearance)
         .toolbar(.hidden, for: .tabBar)
-        .safeAreaInset(edge: .bottom, spacing: 0) { navigationBar }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            navigationBar
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.frame(in: .global).minY
+                } action: { top in
+                    rootNavigationBarTop = top.isFinite ? top : nil
+                    #if DEBUG
+                    traceTabNavigation(.barGeometry)
+                    #endif
+                }
+        }
+        .environment(\.workoutRootNavigationBarTop, rootNavigationBarTop)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
             if width.isFinite && width > 0 && abs(width - navigationViewportWidth) >= 0.5 {
                 navigationViewportWidth = width
+                #if DEBUG
+                traceTabNavigation(.viewportGeometry)
+                #endif
             }
         }
         .sheet(isPresented: $showInsights) { DailyInsightsView().environmentObject(store) }
@@ -263,6 +281,9 @@ struct RootView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
+                #if DEBUG
+                traceTabNavigation(.activeStart)
+                #endif
                 LaunchMemoryTrace.shared.record(.foregroundBegan)
                 store.band.historyForegroundDidBecomeActive()
                 // Count app launches even when returning to Health, Train, Plan or More.
@@ -276,13 +297,22 @@ struct RootView: View {
                 }
                 store.refreshHealthWidget()
                 LaunchMemoryTrace.shared.record(.foregroundFinished)
+                #if DEBUG
+                traceTabNavigation(.activeEnd)
+                #endif
             } else {
+                #if DEBUG
+                traceTabNavigation(phase == .background ? .background : .inactive)
+                #endif
                 store.band.historySceneDidBecomeInactive()
                 if phase == .background { store.band.persistLiveRRArchive(force: true) }
             }
         }
         .onAppear {
             LaunchMemoryTrace.shared.record(.rootAppeared)
+            #if DEBUG
+            traceTabNavigation(.rootAppeared)
+            #endif
             if fixtureWelcome || (!bandWelcomeComplete && !store.isPreview && store.band.preferredBandID == nil) {
                 showBandWelcome = true
             }
@@ -309,8 +339,17 @@ struct RootView: View {
             else if args.contains("--preview-plan") { showPlan = true }
             else if args.contains("--preview-icons") { homePath = [.iconGallery] }
             else if args.contains("--preview-more") { tab = .more }
+            traceTabNavigation(.rootConfigured)
             #endif
         }
+        #if DEBUG
+        .onChange(of: tab) { previous, _ in
+            traceTabNavigation(.tabChanged, previous: previous)
+        }
+        .onChange(of: homePath) { _, _ in traceTabNavigation(.homePathChanged) }
+        .onChange(of: healthPath) { _, _ in traceTabNavigation(.healthPathChanged) }
+        .onChange(of: morePath) { _, _ in traceTabNavigation(.morePathChanged) }
+        #endif
         .tint(.appAccent)
         .font(StrapTypography.body(15))
         .environmentObject(store)
@@ -322,6 +361,30 @@ struct RootView: View {
             }
         }
     }
+
+    #if DEBUG
+    /// Passive, private synthetic fixture events. No new gestures, overlays,
+    /// state changes, navigation, waiting or sensor reads.
+    private func traceTabNavigation(_ event: FixtureTabNavigationTrace.EventKind,
+                                    requested: AppTab? = nil, previous: AppTab? = nil) {
+        guard store.isPreview, let trace = FixtureTabNavigationTrace.shared,
+              let rootID = owner.tabTraceRootID,
+              let current = FixtureTabNavigationTrace.TabName(rawValue: tab.rawValue) else { return }
+        let homeTop: FixtureTabNavigationTrace.PathTop
+        switch homePath.last {
+        case nil: homeTop = .empty
+        case .sleepAnalysis?: homeTop = .sleepAnalysis
+        case .settings?: homeTop = .settings
+        default: homeTop = .other
+        }
+        trace.record(event, snapshot: .init(
+            rootID: rootID, tab: current,
+            requested: requested.flatMap { FixtureTabNavigationTrace.TabName(rawValue: $0.rawValue) },
+            previous: previous.flatMap { FixtureTabNavigationTrace.TabName(rawValue: $0.rawValue) },
+            homeDepth: homePath.count, homeTop: homeTop, healthDepth: healthPath.count, moreDepth: morePath.count,
+            barTop: rootNavigationBarTop.map { Double($0) }, viewportWidth: Double(navigationViewportWidth)))
+    }
+    #endif
 
     private var navigationBar: some View {
         HStack(alignment: .bottom, spacing: StrapDesign.Navigation.spacing) {
@@ -361,9 +424,23 @@ struct RootView: View {
                 let selected = tab == item
                 Button {
                     // Read the current binding, not the selection captured by an earlier render.
-                    guard tab != item else { return }
+                    #if DEBUG
+                    traceTabNavigation(.actionEntry, requested: item)
+                    #endif
+                    guard tab != item else {
+                        #if DEBUG
+                        traceTabNavigation(.actionIgnored, requested: item)
+                        #endif
+                        return
+                    }
                     StrapFeedback.selection()
+                    #if DEBUG
+                    traceTabNavigation(.feedbackReturned, requested: item)
+                    #endif
                     tab = item
+                    #if DEBUG
+                    traceTabNavigation(.actionAssigned, requested: item)
+                    #endif
                 } label: {
                     navigationItem(item, selected: selected)
                 }
@@ -532,14 +609,14 @@ private struct FloatingTabGlyph: Shape {
 
 extension View {
     /// Registers every pushed destination on each tab's navigation stack.
-    func strapDestinations() -> some View {
+    func strapDestinations(reservesRootNavigationBar: Bool = false) -> some View {
         toolbar(.hidden, for: .tabBar)
             .toolbarBackground(Color.appCanvasTop, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .navigationDestination(for: Route.self) { route in
             switch route {
             case .health: HealthView()
-            case .gpsRun: GPSRunView()
+            case .gpsRun: GPSRunView(reservesRootNavigationBar: reservesRootNavigationBar)
             case .recovery: MetricDetailView(recoveryMode: true)
             case .strain: MetricDetailView(recoveryMode: false)
             case .stress: StressView()

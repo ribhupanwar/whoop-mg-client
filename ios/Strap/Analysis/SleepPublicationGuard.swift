@@ -49,6 +49,10 @@ enum SleepPublicationGuard: Sendable {
         return retainedTail >= requiredTail
     }
 
+    static func calendarChanged(captured: Calendar, current: Calendar) -> Bool {
+        captured.identifier != current.identifier || captured.timeZone != current.timeZone
+    }
+
     enum FullResultDecision: Equatable, Sendable {
         case publish
         case retryFromFreshSnapshot
