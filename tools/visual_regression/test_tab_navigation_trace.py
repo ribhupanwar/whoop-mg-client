@@ -88,6 +88,29 @@ class TabNavigationTraceExportTests(unittest.TestCase):
         self.assertEqual(set(output), {accepted.name})
         self.assertEqual(json.loads(output[accepted.name]), self.row)
 
+    def test_sleep_back_trace_preserves_observed_route_without_inventing_pop(self):
+        def record(ordinal, event, depth, top):
+            row = json.loads(json.dumps(self.row))
+            row.update(ordinal=ordinal, event=event)
+            row["snapshot"].update(homeDepth=depth, homeTop=top)
+            row["snapshot"].pop("requested")
+            return row
+
+        before = [
+            record(0, "rootConfigured", 0, "empty"),
+            record(1, "homePathChanged", 1, "sleepAnalysis"),
+            record(2, "barGeometry", 1, "sleepAnalysis"),
+        ]
+        # A failed or incomplete navigation trace is not a successful pop.
+        incomplete = self.write("\n".join(map(json.dumps, before)), "sleep-back")
+        after = before + [record(3, "homePathChanged", 0, "empty")]
+        completed = self.write("\n".join(map(json.dumps, after)), "sleep-back")
+        self.write("\n".join(map(json.dumps, before)), "sleep-back-extra")
+        output = self.export()
+        self.assertEqual(set(output), {incomplete.name, completed.name})
+        self.assertEqual([json.loads(line) for line in output[incomplete.name].splitlines()], before)
+        self.assertEqual([json.loads(line) for line in output[completed.name].splitlines()], after)
+
     def test_export_caps_file_count_without_changing_valid_event_values(self):
         raw = json.dumps(self.row)
         for _ in range(16):

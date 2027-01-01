@@ -197,7 +197,7 @@ def copy_traces(source, destination, pattern, validate):
     finally:
         os.close(directory_fd)
 copy_traces(source, destination,
-    re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
+    re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch|sleep-back)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
     validated)
 if len(sys.argv) == 5:
     activity_source, activity_destination = map(Path, sys.argv[3:5])

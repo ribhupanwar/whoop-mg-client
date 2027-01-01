@@ -10,6 +10,7 @@ final class FixtureTabNavigationTrace: @unchecked Sendable {
         case fresh
         case pairFirst = "pair-first"
         case pairRelaunch = "pair-relaunch"
+        case sleepBack = "sleep-back"
 
         var argument: String { "--trace-tab-navigation-" + rawValue }
     }

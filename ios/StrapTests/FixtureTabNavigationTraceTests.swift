@@ -81,6 +81,32 @@ final class FixtureTabNavigationTraceTests: XCTestCase {
         }
     }
 
+    func testSleepBackTraceRecordsRouteChangesWithoutInferringADismissal() throws {
+        try withDirectory { directory in
+            let trace = try XCTUnwrap(FixtureTabNavigationTrace(arguments: fixtureArgs + ["--trace-tab-navigation-sleep-back"],
+                                                               directory: directory))
+            XCTAssertTrue(trace.fileURL.lastPathComponent.hasPrefix("tab-navigation-sleep-back-"))
+            trace.record(.rootConfigured, snapshot: snapshot())
+            trace.record(.homePathChanged, snapshot: snapshot(homeDepth: 1, homeTop: .sleepAnalysis))
+            trace.record(.barGeometry, snapshot: snapshot(homeDepth: 1, homeTop: .sleepAnalysis))
+            trace.drainForTesting()
+            let before = try records(trace)
+            XCTAssertEqual(before.map(\.ordinal), Array(0..<3))
+            XCTAssertEqual(before.map(\.snapshot.homeDepth), [0, 1, 1])
+            XCTAssertEqual(before.map(\.snapshot.homeTop), [.empty, .sleepAnalysis, .sleepAnalysis])
+            // A trace without an observed pop is still useful evidence.
+            // The writer must not invent a route transition on its own.
+            trace.record(.homePathChanged, snapshot: snapshot())
+            trace.drainForTesting()
+            let after = try records(trace)
+            XCTAssertEqual(after.map(\.ordinal), Array(0..<4))
+            XCTAssertEqual(after.map(\.snapshot.homeDepth), [0, 1, 1, 0])
+            XCTAssertEqual(after.map(\.snapshot.homeTop), [.empty, .sleepAnalysis, .sleepAnalysis, .empty])
+            XCTAssertTrue(after.allSatisfy { $0.snapshot.rootID == root && $0.snapshot.tab == .home })
+            XCTAssertEqual(after.last?.event, .homePathChanged)
+        }
+    }
+
     func testTraceAdmissionAndWrittenBytesRemainBoundedWithoutFurtherWrites() throws {
         try withDirectory { directory in
             let trace = try XCTUnwrap(FixtureTabNavigationTrace(arguments: fixtureArgs + ["--trace-tab-navigation-fresh"],

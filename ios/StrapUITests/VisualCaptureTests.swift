@@ -43,7 +43,7 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testHomeScoreRoutesAndSleepTimelineSelection() throws {
-        let app = launch(arguments: ["--preview-home-connected-battery"])
+        let app = launch(arguments: ["--preview-home-connected-battery", "--trace-tab-navigation-sleep-back"])
         let anchors = homeAnchors(in: app)
         let date = app.staticTexts["home.today"]
         XCTAssertTrue(date.waitForExistence(timeout: 5))
