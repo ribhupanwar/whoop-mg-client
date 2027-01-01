@@ -175,10 +175,16 @@ def verify_multipart_archive(archive_dir: str | Path) -> dict[str, Any]:
 
     verified_entries = 0
     seen_entries: set[str] = set()
-    for pm in parts:
+    seen_filenames: set[str] = set()
+    for expected_index, pm in enumerate(parts, start=1):
+        if pm.get("part_index") != expected_index:
+            return {"ok": False, "error": f"part_order_mismatch:expected_{expected_index}_got_{pm.get('part_index')}"}
         pname = pm["filename"]
         if not _is_safe_relpath(pname):
             return {"ok": False, "error": f"unsafe_part_name:{pname}"}
+        if pname in seen_filenames:
+            return {"ok": False, "error": f"duplicate_part_filename:{pname}"}
+        seen_filenames.add(pname)
         ppath = root / pname
         if not ppath.exists():
             return {"ok": False, "error": f"missing_part:{pname}"}
@@ -187,6 +193,8 @@ def verify_multipart_archive(archive_dir: str | Path) -> dict[str, Any]:
         if _sha256_file(ppath) != pm["part_sha256"]:
             return {"ok": False, "error": f"part_sha256_mismatch:{pname}"}
         expected_entries = pm["entries"]
+        if pm.get("entry_count") != len(expected_entries):
+            return {"ok": False, "error": f"part_entry_count_mismatch:{pname}"}
         with zipfile.ZipFile(ppath, mode="r") as zf:
             names = zf.namelist()
             if set(names) != set(expected_entries.keys()) or len(names) != len(expected_entries):

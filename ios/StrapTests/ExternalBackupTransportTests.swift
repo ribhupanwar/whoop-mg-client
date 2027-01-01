@@ -199,4 +199,64 @@ extension ExternalBackupTransportTests {
         XCTAssertEqual(try restored.samples(from: 0, through: 1000).map(\.unix), [100])
         XCTAssertEqual(try db.samples(from: 0, through: 1000).map(\.unix), [100])
     }
+
+    func testFinishPackageAutoMultipartExportVerifyAndRestoreRoundTrip() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("mp-e2e-" + UUID().uuidString, isDirectory: true)
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let documents = root.appendingPathComponent("documents", isDirectory: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try fm.createDirectory(at: documents, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let suite = "mp-e2e-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("[]".utf8), forKey: BandMetricsStorage.daysKey)
+        let db = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
+        let row = V18Sample(header: BandRecordHeader(version: 18, flags: 0x80, recordIndex: 2, unix: 200, subsecQ15: 0),
+            heartRate: 61, rrIntervalsMS: [980], dynamicAccelG: 0.01,
+            gravityXG: nil, gravityYG: nil, gravityZG: nil, stepCounter: 5, stepCadence: nil,
+            activityClass: nil, skinTempC: nil, tempAux1C: nil, tempAux2C: nil,
+            sleepStateByte: nil, sleepState: nil, cardiacFlags: nil, hrQualityFlags: nil,
+            spo2CandidateRaw: nil, spo2CandidatePct: nil, spo2CandidateKind: .absent,
+            signalQualityLogVariance: nil, psnrB: nil, psnrA: nil)
+        try db.commit([row])
+        let proof = try BackupCaptureVerification.prepare(directory: nil, database: db, registry: [:])
+        // Create the saved pending preparation via normal start()
+        _ = try PortableChunkedBackup.start(support: support, documents: documents,
+            backupProof: proof, defaults: defaults, destinationDirectory: root)
+        let pendingRoot = support.appendingPathComponent("portable-backup-pending", isDirectory: true)
+
+        // Drive finish() -> packageAuto() -> PreparedExport(isMultipart: true)
+        let prepared = try PortableChunkedBackup.finish(
+            root: pendingRoot,
+            cancellation: nil,
+            destinationDirectory: root,
+            maxSingleZIPEntries: 1,
+            maxPartBytes: 1024 * 1024,
+            maxPartEntries: 2
+        )
+        XCTAssertTrue(prepared.isMultipart)
+        XCTAssertGreaterThanOrEqual(prepared.partCount, 2)
+        // Single-ZIP identity check must still reject multipart directories
+        XCTAssertThrowsError(try Transport.identity(of: prepared.url))
+        let mpRequest = try Transport.prepareMultipart(prepared.url, expected: prepared.verifiedArchiveIdentity,
+            snapshotCreatedAt: prepared.snapshotCreatedAt)
+        XCTAssertTrue(mpRequest.isMultipart)
+        let mpReceipt = try XCTUnwrap(Transport.receipt(for: mpRequest, outcome: .handedOff, callbackAt: Date()))
+        XCTAssertEqual(mpReceipt.snapshotCreatedAt, prepared.snapshotCreatedAt)
+
+        // Full inspect -> restore -> HistoryDatabase parity
+        let preview = try StrapBackup.inspect(prepared.url)
+        defer { StrapBackup.discard(preview) }
+        XCTAssertEqual(preview.manifest.createdAt, prepared.snapshotCreatedAt)
+        XCTAssertEqual(preview.manifest.database?.rows, 1)
+        let restored = try HistoryDatabase(url: preview.folder.appendingPathComponent("history.sqlite"), readOnly: true)
+        XCTAssertEqual(try restored.samples(from: 0, through: 1000).map(\.unix), [200])
+
+        // Deleting a part must fail multipartIdentity verification immediately
+        let part1 = prepared.url.appendingPathComponent("part_0001.zip")
+        try fm.removeItem(at: part1)
+        XCTAssertThrowsError(try Transport.multipartIdentity(of: prepared.url))
+    }
 }

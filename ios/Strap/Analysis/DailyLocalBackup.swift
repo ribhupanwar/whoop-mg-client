@@ -263,7 +263,12 @@ actor DailyLocalBackup {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             // The opted-in cap never removes old interrupted artifacts or
             // prunes existing backups to make room.
-            if repositoryLimit == nil, budgetStillSelected() { Self.removeInterruptedStaging(in: directory) }
+            if repositoryLimit == nil, budgetStillSelected(), !PortableBackupCoordinator.isAnyJobRunning {
+                Self.removeInterruptedStaging(in: directory)
+                let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+                _ = SleepRecoveryVault.compactLegacyFiles(directory: vault,
+                    cancelled: { Task<Never, Never>.isCancelled || PortableBackupCoordinator.isAnyJobRunning })
+            }
             // If a previous commit reached manifest publication but not its
             // receipt, prove an actually recent saved snapshot before skipping.
             let recovered = Self.recoverRecentSnapshot(repository: repository, directory: directory,
@@ -362,6 +367,7 @@ actor DailyLocalBackup {
     static func repository(in directory: URL, keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore) -> ChunkedBackupRepository {
         var repository = ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
         repository.keys = try? BackupEncryptionManager(store: keyStore).keys(repositoryRoot: repository.root)
+        repository.compressionLevel = 6
         return repository
     }
 
