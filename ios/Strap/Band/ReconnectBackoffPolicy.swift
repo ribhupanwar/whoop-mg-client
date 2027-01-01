@@ -33,6 +33,31 @@ public enum ReconnectBackoffPolicy {
         return 0
     }
 
+    /// The cooldown deadline is independent of a scheduled DispatchWorkItem.
+    /// Radio interruptions cancel the wake, not the retry floor.
+    enum CooldownWakeAction: Equatable {
+        case noActiveFloor
+        case hold
+        case keepExisting
+        case arm(after: TimeInterval)
+    }
+
+    static func cooldownWakeAction(notBefore: Date?, now: Date,
+                                   wakeArmed: Bool, eligible: Bool) -> CooldownWakeAction {
+        guard let notBefore, now < notBefore else { return .noActiveFloor }
+        guard eligible else { return .hold }
+        if wakeArmed { return .keepExisting }
+        return .arm(after: notBefore.timeIntervalSince(now))
+    }
+
+    /// Pending work must still be the same unique wake, deadline and remembered peer.
+    /// The caller separately checks the existing connection-generation gate.
+    static func matchesCooldownWake(deadline: Date, peer: String, wakeID: UUID,
+                                    currentDeadline: Date?, currentPeer: String?,
+                                    currentWakeID: UUID?) -> Bool {
+        currentDeadline == deadline && currentPeer == peer && currentWakeID == wakeID
+    }
+
     /// Suppress HR-only healing when the band has explicitly reported that
     /// it is off-body or charging, or an authenticated transfer owns the link.
     public static func permitsStreamHealing(authenticated: Bool, explicitlyOffBody: Bool,
