@@ -2,6 +2,89 @@ import XCTest
 @testable import Strap
 
 final class NativeBandUtilizationTests: XCTestCase {
+
+    func testBatteryOnlyStatusDoesNotReplaceContactOrRefreshItsAge() throws {
+        let measured = Date(timeIntervalSince1970: 1_700_000_000)
+        let offAt = measured.addingTimeInterval(2)
+        let statusAt = measured.addingTimeInterval(4)
+        let now = measured.addingTimeInterval(6)
+        let sample = V18Sample(
+            header: BandRecordHeader(version: 18, flags: 128, recordIndex: 1,
+                unix: UInt32(measured.timeIntervalSince1970), subsecQ15: 0),
+            heartRate: 100, stepCadence: 90)
+        XCTAssertTrue(sample.wearing, "Positive cadence control is a measured on-wrist sample")
+        var battery = [UInt8](repeating: 0, count: 20)
+        battery[0] = 2
+        battery[1] = 238; battery[2] = 2 // 750 tenths, little-endian 32-bit
+        battery[5] = 192; battery[6] = 14 // 3776 mV
+        var condition = [UInt8](repeating: 0, count: 12)
+        condition[6] = 238; condition[7] = 2
+        condition[10] = 1 // retained raw condition value, not authoritative wear
+        let packets: [(UInt8, [UInt8])] = [(3, battery), (29, condition)]
+        for (eid, body) in packets {
+            let bytes: [UInt8] = [0x30, 1, eid, 0, 0, 0, 0, 0, 0, 0, UInt8(body.count), 0] + body
+            let status = try XCTUnwrap(WhoopStatusPacket.decode(bytes))
+            XCTAssertEqual(status.contactState, .unknown)
+            XCTAssertNil(status.wristStateRaw)
+            if eid == 29 { XCTAssertEqual(status.conditionWristStateRaw, 1) }
+            let snapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(snapshot.wristContact, .offWrist)
+            XCTAssertEqual(snapshot.contactObservedAt, offAt)
+            XCTAssertEqual(snapshot.sampleObservedAt, measured)
+            XCTAssertEqual(snapshot.observedAt, statusAt)
+            XCTAssertEqual(snapshot.stepCadenceSPM, 90)
+            XCTAssertNil(snapshot.recentStepCadence(at: now, connected: true))
+            let on = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .onWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(on.recentStepCadence(at: now, connected: true), 90)
+            XCTAssertEqual(on.contactObservedAt, offAt)
+            XCTAssertEqual(snapshot.wristStateRaw, nil)
+            let laterStatus = offAt.addingTimeInterval(700)
+            let later = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: laterStatus,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: offAt))
+            XCTAssertEqual(later.contactObservedAt, offAt)
+            XCTAssertFalse(later.isContactFresh(at: laterStatus))
+            XCTAssertTrue(later.isFresh(at: laterStatus))
+            let statusOnly = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: nil, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .unknown, fallbackWristObservedAt: nil))
+            XCTAssertEqual(statusOnly.wristContact, .unknown)
+            XCTAssertNil(statusOnly.contactObservedAt)
+            XCTAssertFalse(statusOnly.isContactFresh(at: now))
+            XCTAssertEqual(statusOnly.observedAt, statusAt)
+            let untimedFallback = try XCTUnwrap(NativeSensorSnapshot.build(
+                latestSample: sample, statusPacket: status, statusObservedAt: statusAt,
+                fallbackWristState: .offWrist, fallbackWristObservedAt: nil))
+            XCTAssertEqual(untimedFallback.wristContact, .offWrist)
+            XCTAssertNil(untimedFallback.contactObservedAt)
+            XCTAssertFalse(untimedFallback.isContactFresh(at: now))
+        }
+    }
+
+    func testKnownStatusContactStillWinsWhenNewerThanIndependentFallback() throws {
+        let earlier = Date(timeIntervalSince1970: 1_700_000_000)
+        let later = earlier.addingTimeInterval(5)
+        let status = WhoopStatusPacket(
+            rawBatteryTenths: 800, batteryPercent: 80, isCharging: false,
+            wristStateRaw: 0x0007, contactState: .onWrist)
+        let snapshot = try XCTUnwrap(NativeSensorSnapshot.build(
+            latestSample: nil, statusPacket: status, statusObservedAt: later,
+            fallbackWristState: .offWrist, fallbackWristObservedAt: earlier))
+        XCTAssertEqual(snapshot.wristContact, .onWrist)
+        XCTAssertEqual(snapshot.contactObservedAt, later)
+        XCTAssertEqual(snapshot.wristStateRaw, 0x0007)
+        let sameTime = try XCTUnwrap(NativeSensorSnapshot.build(
+            latestSample: nil, statusPacket: status, statusObservedAt: later,
+            fallbackWristState: .offWrist, fallbackWristObservedAt: later))
+        XCTAssertEqual(sameTime.wristContact, .onWrist,
+                       "Preserve existing qualified status tie behavior")
+        XCTAssertEqual(sameTime.contactObservedAt, later)
+    }
+
     func testBandCommandResultDecodesSuccessAndFailure() {
         let ackBytes: [UInt8] = [0x24, 0x05, 0x16, 0x04, 0x01]
         let ack = BandCommandResult.decode(ackBytes)

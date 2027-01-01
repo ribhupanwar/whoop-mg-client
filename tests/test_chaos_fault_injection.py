@@ -601,30 +601,53 @@ class TestStaleAsyncCallbacks(TestCase):
         
         state = OperationState()
         
-        def async_operation(version: int, data: bytes, delay: float = 0.01):
+        import threading
+
+        # Signal actual callback ordering instead of assuming relative sleep durations.
+        timeout = 10.0
+        old_ready = threading.Event()
+        release_old = threading.Event()
+        old_callback_attempted = threading.Event()
+
+        def async_operation(version: int, data: bytes, wait_for_release: bool = False):
             """Simulate async operation that calls back on completion."""
-            time.sleep(delay)
+            if wait_for_release:
+                old_ready.set()
+                if not release_old.wait(timeout=3 * timeout):
+                    return
             # STALE CALLBACK CHECK: only apply if version matches current
             if version == state.current_version:
                 state.completed_data = data
                 state.completion_count += 1
-        
-        import threading
-        
-        # Start old operation (version 1)
+            if wait_for_release:
+                old_callback_attempted.set()
+
+        # Start the old generation, but hold its callback pending.
         state.current_version = 1
-        t1 = threading.Thread(target=async_operation, args=(1, b"old_data", 0.05))
+        t1 = threading.Thread(
+            target=async_operation, args=(1, b"old_data", True), daemon=True
+        )
+        t2 = threading.Thread(target=async_operation, args=(2, b"new_data"), daemon=True)
+        new_started = False
         t1.start()
-        
-        # Immediately start new operation (version 2)
-        time.sleep(0.01)
-        state.current_version = 2
-        t2 = threading.Thread(target=async_operation, args=(2, b"new_data", 0.01))
-        t2.start()
-        
-        t1.join()
-        t2.join()
-        
+        try:
+            self.assertTrue(old_ready.wait(timeout=timeout), "Old callback did not become pending")
+            # Advance the generation and complete the newer operation first.
+            state.current_version = 2
+            t2.start()
+            new_started = True
+            t2.join(timeout=timeout)
+            self.assertFalse(t2.is_alive(), "New callback did not complete")
+        finally:
+            # Even on an assertion failure, release the worker and bound cleanup.
+            release_old.set()
+            t1.join(timeout=timeout)
+            if new_started and t2.is_alive():
+                t2.join(timeout=timeout)
+
+        self.assertFalse(t1.is_alive(), "Old callback did not complete")
+        self.assertTrue(old_callback_attempted.is_set(), "Stale callback never attempted completion")
+
         # New data must win; stale callback must be ignored
         self.assertEqual(state.completed_data, b"new_data")
         self.assertEqual(state.completion_count, 1)
