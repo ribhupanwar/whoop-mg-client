@@ -88,6 +88,29 @@ class TabNavigationTraceExportTests(unittest.TestCase):
         self.assertEqual(set(output), {accepted.name})
         self.assertEqual(json.loads(output[accepted.name]), self.row)
 
+    def test_sleep_back_trace_preserves_observed_route_without_inventing_pop(self):
+        def record(ordinal, event, depth, top):
+            row = json.loads(json.dumps(self.row))
+            row.update(ordinal=ordinal, event=event)
+            row["snapshot"].update(homeDepth=depth, homeTop=top)
+            row["snapshot"].pop("requested")
+            return row
+
+        before = [
+            record(0, "rootConfigured", 0, "empty"),
+            record(1, "homePathChanged", 1, "sleepAnalysis"),
+            record(2, "barGeometry", 1, "sleepAnalysis"),
+        ]
+        # A failed or incomplete navigation trace is not a successful pop.
+        incomplete = self.write("\n".join(map(json.dumps, before)), "sleep-back")
+        after = before + [record(3, "homePathChanged", 0, "empty")]
+        completed = self.write("\n".join(map(json.dumps, after)), "sleep-back")
+        self.write("\n".join(map(json.dumps, before)), "sleep-back-extra")
+        output = self.export()
+        self.assertEqual(set(output), {incomplete.name, completed.name})
+        self.assertEqual([json.loads(line) for line in output[incomplete.name].splitlines()], before)
+        self.assertEqual([json.loads(line) for line in output[completed.name].splitlines()], after)
+
     def test_export_caps_file_count_without_changing_valid_event_values(self):
         raw = json.dumps(self.row)
         for _ in range(16):
@@ -146,6 +169,35 @@ class ActivitySheetTraceExportTests(unittest.TestCase):
         expected = b"\n".join(json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
                               for row in sequence) + b"\n"
         self.assertEqual(output[accepted.name], expected)
+
+    def test_live_strain_target_done_and_presentation_evidence_survives_export(self):
+        presented = dict(self.row["snapshot"], selection="strainTarget")
+        dismissed = dict(self.row["snapshot"], selection="none")
+        states = [
+            ("screen.appeared", dismissed),
+            ("selection.changed", presented),
+            ("strainTarget.appeared", presented),
+            ("strainTarget.done.before", presented),
+            ("strainTarget.done.after", dismissed),
+            ("selection.changed", dismissed),
+            ("strainTarget.disappeared", dismissed),
+        ]
+        full = [dict(self.row, ordinal=i, event=event, snapshot=state)
+                for i, (event, state) in enumerate(states)]
+        # A valid but incomplete trace is evidence, not a successful dismissal.
+        # Never synthesize missing after, selection or disappearance records.
+        partial = full[:4]
+        full_path = self.write("\n".join(json.dumps(row) for row in full), "live")
+        partial_path = self.write("\n".join(json.dumps(row) for row in partial), "live")
+        self.write(json.dumps(dict(self.row, event="strainTarget.done.after.extra")), "live")
+        self.write(json.dumps(dict(self.row, event="strainTarget.done.before",
+                                   snapshot=dict(presented, privateValue=MARKER))), "live")
+        self.write(json.dumps(self.row), "live-extra")
+        output = self.export()
+        self.assertEqual(set(output), {full_path.name, partial_path.name})
+        self.assertEqual([json.loads(line) for line in output[full_path.name].splitlines()], full)
+        self.assertEqual([json.loads(line) for line in output[partial_path.name].splitlines()], partial)
+        self.assertNotIn(MARKER.encode(), b"".join(output.values()))
 
     def test_activity_duplicate_keys_and_malformed_ordinals_fail_closed(self):
         raw = json.dumps(self.row)

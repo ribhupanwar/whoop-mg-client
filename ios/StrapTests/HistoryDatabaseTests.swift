@@ -1226,6 +1226,20 @@ extension HistoryDatabaseTests {
         wait(for: [dupExpect], timeout: 5.0)
         XCTAssertNil(try oooDBBeforeDup.opticalRespiratoryBurstDirtyState(source: "BAND-OOO"))
 
+        // Keep the dirty-state observation deterministic: the existing writer pause
+        // holds derived maintenance, but still permits the durable conflicting commit.
+        // The first writer remains in scope; drain its serial queue before that commit.
+        writerB.setOpticalMaintenancePaused(true)
+        defer { writerB.setOpticalMaintenancePaused(false) }
+        let predecessorFlush = expectation(description: "finish predecessor archive work")
+        writerA.flush { result in
+            if case .failure(let error) = result {
+                XCTFail("Predecessor archive flush failed: \(error)")
+            }
+            predecessorFlush.fulfill()
+        }
+        wait(for: [predecessorFlush], timeout: 5.0)
+
         // True conflicting same-unix payload must invalidate the derived 40s burst
         // on rebuild while retaining raw revision_evidence rows.
         var conflicting = v26Frames[15]
@@ -1242,8 +1256,10 @@ extension HistoryDatabaseTests {
         // and dirty optical bursts refuse publication.
         XCTAssertEqual(try oooDBMid.revisionEvidenceCounts(source: "BAND-OOO")[26], 40)
         XCTAssertEqual(try oooDBMid.revisionEvidenceConflictCount(source: "BAND-OOO"), 1)
+        XCTAssertNotNil(try oooDBMid.opticalRespiratoryBurstDirtyState(source: "BAND-OOO"))
         XCTAssertThrowsError(try oooDBMid.opticalRespiratoryBursts(source: "BAND-OOO"))
 
+        writerB.setOpticalMaintenancePaused(false)
         let flushExp = expectation(description: "coalesced rebuild flush")
         writerB.flush { flushRes in
             if case .failure(let error) = flushRes {

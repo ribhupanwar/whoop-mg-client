@@ -43,7 +43,7 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testHomeScoreRoutesAndSleepTimelineSelection() throws {
-        let app = launch(arguments: ["--preview-home-connected-battery"])
+        let app = launch(arguments: ["--preview-home-connected-battery", "--trace-tab-navigation-sleep-back"])
         let anchors = homeAnchors(in: app)
         let date = app.staticTexts["home.today"]
         XCTAssertTrue(date.waitForExistence(timeout: 5))
@@ -549,7 +549,7 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     func testWorkoutLivePagesAndInlineControls() throws {
-        let app = launch(arguments: ["--preview-activity", "--activity-live-fixture"])
+        let app = launch(arguments: ["--preview-activity", "--activity-live-fixture", "--trace-activity-sheet"])
         let start = app.buttons["running.startActivity"]
         XCTAssertTrue(start.waitForExistence(timeout: 12))
         let target = app.buttons["running.strainTarget"]

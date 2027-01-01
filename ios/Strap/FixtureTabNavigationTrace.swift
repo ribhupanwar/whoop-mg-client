@@ -10,6 +10,7 @@ final class FixtureTabNavigationTrace: @unchecked Sendable {
         case fresh
         case pairFirst = "pair-first"
         case pairRelaunch = "pair-relaunch"
+        case sleepBack = "sleep-back"
 
         var argument: String { "--trace-tab-navigation-" + rawValue }
     }
@@ -162,11 +163,11 @@ private final class FixtureNavigationTraceWriter: @unchecked Sendable {
 }
 
 #if targetEnvironment(simulator)
-/// Redacted evidence for synthetic history navigation only. Persist handler
+/// Redacted evidence for synthetic activity-sheet navigation only. Persist handler
 /// entry, assignment and sheet lifecycle independently from test tap logs.
 final class FixtureActivitySheetTrace: @unchecked Sendable {
     enum Scenario: String, Equatable, Sendable {
-        case prestart, populated
+        case prestart, populated, live
     }
 
     enum EventKind: String, Codable, Equatable, Sendable {
@@ -178,6 +179,10 @@ final class FixtureActivitySheetTrace: @unchecked Sendable {
         case selectionChanged = "selection.changed"
         case historyAppeared = "history.appeared"
         case historyDisappeared = "history.disappeared"
+        case strainTargetAppeared = "strainTarget.appeared"
+        case strainTargetDisappeared = "strainTarget.disappeared"
+        case strainTargetDoneBefore = "strainTarget.done.before"
+        case strainTargetDoneAfter = "strainTarget.done.after"
     }
 
     enum Selection: String, Codable, Equatable, Sendable {
@@ -209,8 +214,12 @@ final class FixtureActivitySheetTrace: @unchecked Sendable {
               arguments.contains("--preview-activity"),
               arguments.filter({ $0 == "--trace-activity-sheet" }).count == 1,
               !arguments.contains("--no-design-preview"),
-              !arguments.contains("--activity-live-fixture"),
               !arguments.contains("--activity-countdown-fixture") else { return nil }
+        if arguments.contains("--activity-live-fixture") {
+            guard arguments.filter({ $0 == "--activity-live-fixture" }).count == 1,
+                  !arguments.contains("--activity-history-fixture") else { return nil }
+            return .live
+        }
         return arguments.contains("--activity-history-fixture") ? .populated : .prestart
     }
 

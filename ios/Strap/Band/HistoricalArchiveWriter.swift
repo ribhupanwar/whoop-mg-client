@@ -943,6 +943,94 @@ final class HistoricalArchiveWriter {
         }
     }
 
+    /// Current metadata candidate only. Does not open or flush, read raw
+    /// captures, change registry, claim backup success, or authorize repair.
+    struct BackupRecoveryCurrentObservation: Equatable, Sendable {
+        let database: HistoryDatabase.RecoveryDatabaseObservation
+        let registry: CaptureSourceRegistry.RecoveryObservation
+    }
+    func observeBackupRecoveryCurrent(filename: String,
+        expected: BackupRecoveryCurrentObservation? = nil,
+        isolatedDefaultsSuite: String? = nil,
+        cancellation: BackupRecoveryReadCancellation,
+        completion: @escaping (Result<BackupRecoveryCurrentObservation, BackupRecoveryReadHold>) -> Void) {
+        queue.async(qos:.utility) {
+            let result: Result<BackupRecoveryCurrentObservation,BackupRecoveryReadHold>
+            do {
+                guard !cancellation.isCancelled else { throw BackupRecoveryReadHold.cancelled }
+                guard let database = self.database else { throw BackupRecoveryReadHold.archiveUnavailable }
+                guard !self.backupCaptureMetadataJournalUncertain,
+                      self.pendingCaptureRegistrations.isEmpty, self.pendingCaptureCheckpoints.isEmpty else {
+                    throw BackupRecoveryReadHold.pendingMetadata
+                }
+                let defaults: UserDefaults
+                if let isolatedDefaultsSuite {
+                    guard let suite = UserDefaults(suiteName:isolatedDefaultsSuite) else { throw BackupRecoveryReadHold.registryUnavailable }
+                    defaults = suite
+                } else { defaults = .standard }
+                let before = try CaptureSourceRegistry.observeRecoveryMapping(filename:filename,defaults:defaults,cancellation:cancellation)
+                let row = try database.observeBackupRecoveryCurrentRow(filename:filename,cancellation:cancellation)
+                let after = try CaptureSourceRegistry.observeRecoveryMapping(filename:filename,defaults:defaults,cancellation:cancellation)
+                guard !cancellation.isCancelled else { throw BackupRecoveryReadHold.cancelled }
+                guard self.database === database, before == after else { throw BackupRecoveryReadHold.changed }
+                guard let source = row.row.source, before.agrees(with:source) else { throw BackupRecoveryReadHold.registryConflict }
+                let observation = BackupRecoveryCurrentObservation(database:row, registry:after)
+                guard expected == nil || expected == observation else { throw BackupRecoveryReadHold.changed }
+                result = .success(observation)
+            } catch let hold as BackupRecoveryReadHold {
+                result = .failure(hold)
+            } catch {
+                result = .failure(.archiveUnavailable)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// Narrow async adapter: immutable directory and only read-only serialized
+    /// operations may cross executors. No access to writer mutation methods.
+    final class BackupRecoveryPreviewReader: @unchecked Sendable {
+        private let writer: HistoricalArchiveWriter
+        let captureDirectory: URL
+        fileprivate init(writer: HistoricalArchiveWriter, captureDirectory: URL) {
+            self.writer=writer; self.captureDirectory=captureDirectory
+        }
+        func firstCandidate(cancellation: BackupRecoveryReadCancellation) async throws -> String? {
+            try await withCheckedThrowingContinuation { continuation in
+                writer.queue.async(qos:.utility) {
+                    do {
+                        guard !cancellation.isCancelled else { throw BackupRecoveryReadHold.cancelled }
+                        guard let database=self.writer.database else { throw BackupRecoveryReadHold.archiveUnavailable }
+                        guard !self.writer.backupCaptureMetadataJournalUncertain,
+                              self.writer.pendingCaptureRegistrations.isEmpty,
+                              self.writer.pendingCaptureCheckpoints.isEmpty else { throw BackupRecoveryReadHold.pendingMetadata }
+                        let selected=try database.firstBackupRecoveryCandidate(cancellation:cancellation)
+                        guard self.writer.database === database, !cancellation.isCancelled else {
+                            throw BackupRecoveryReadHold.changed
+                        }
+                        continuation.resume(returning:selected)
+                    } catch { continuation.resume(throwing:error) }
+                }
+            }
+        }
+        func observe(filename: String, expected: BackupRecoveryCurrentObservation? = nil,
+                     isolatedDefaultsSuite: String? = nil, cancellation: BackupRecoveryReadCancellation)
+            async throws -> BackupRecoveryCurrentObservation {
+            try await withCheckedThrowingContinuation { continuation in
+                writer.observeBackupRecoveryCurrent(filename:filename,expected:expected,
+                    isolatedDefaultsSuite:isolatedDefaultsSuite,cancellation:cancellation) { result in
+                    switch result {
+                    case .success(let observation): continuation.resume(returning:observation)
+                    case .failure(let hold): continuation.resume(throwing:hold)
+                    }
+                }
+            }
+        }
+    }
+    func backupRecoveryPreviewReader() -> BackupRecoveryPreviewReader? {
+        guard let captureDirectory else { return nil }
+        return BackupRecoveryPreviewReader(writer:self,captureDirectory:captureDirectory)
+    }
+
     private func scheduleCoalescedOpticalBurstRebuild() {
         guard allowsOpticalMaintenance, !pendingOpticalRebuildSources.isEmpty,
               scheduledOpticalRebuildWorkItem == nil else { return }

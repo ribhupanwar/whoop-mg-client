@@ -273,6 +273,7 @@ struct MoreView: View {
 /// Explicit backup controls, with no claim of guaranteed background execution.
 private struct BackupRestoreSettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.scenePhase) private var recoveryScenePhase
     @AppStorage(DailyLocalBackup.enabledKey) private var enabled = false
     @AppStorage(DailyLocalBackup.intervalKey) private var cadence = 86_400
     @AppStorage(DailyLocalBackup.retentionKey) private var retention = 30
@@ -296,6 +297,52 @@ private struct BackupRestoreSettingsView: View {
     }
     @State private var pendingFilesConsent: PendingFilesConsent?
     @State private var confirmingFilesConsent = false
+    @State private var recoveryPreviewTask: Task<Void,Never>?
+    @State private var recoveryPreview: BackupRecoveryPreview.Report?
+    @State private var datedStatus:DatedArchiveHandoff.PendingStatus = .none
+    @State private var datedMessage:String?
+    @State private var datedChecksum:String?
+    @State private var datedTask:Task<Void,Never>?
+    @State private var datedToken:ChunkedBackupRepository.ReceiptProofCancellation?
+    @State private var datedFilesRequest:DatedArchiveHandoff.FilesRequest?
+    @State private var datedReadbackGate=DatedExternalReadback.Gate()
+    @State private var presentedDatedReadback:DatedExternalReadback.Request?
+    @State private var datedReadbackObservation:DatedExternalReadback.Observation?
+    @State private var datedReadinessReport:DatedNativeProtectionProbe.Report?
+    private enum DatedConsent {
+        case prepare(DailyLocalBackup.VerifiedReceipt)
+        case files(UUID,Date)
+        case readback(UUID,Date)
+
+        var confirmLabel:String {
+            switch self {
+            case .prepare:return "Prepare older ZIP"
+            case .files:return "Verify & open Files"
+            case .readback:return "Select saved ZIP"
+            }
+        }
+        var explanation:String {
+            switch self {
+            case .prepare(let receipt):
+                return "Create a local ZIP only from the recorded snapshot dated "+receipt.capturedAt.formatted()
+                    + ". It excludes data saved later and is not a current backup. The ZIP is unencrypted private health data. Preparing it needs free storage; STRAP will not delete or upload anything."
+            case .files(_,let date):
+                return "Reverify and copy the older dated ZIP from "+date.formatted()
+                    + ". It does not include later changes. Choose a new trusted Files destination and do not replace an earlier backup. The unencrypted health-data ZIP may be uploaded by that provider. No automatic upload or destination verification occurs."
+            case .readback(_,let date):
+                return "Select an already saved ZIP for the older snapshot "+date.formatted()
+                    + " from Files, outside STRAP's own storage. STRAP reads and compares its exact bytes and checksum only. Your Files provider may need to make the file available locally. No upload, restore, deletion, or proof of off-device availability occurs."
+            }
+        }
+    }
+    @State private var pendingDatedConsent:DatedConsent?
+    @State private var confirmingDatedConsent=false
+    private var backupRoutePresentation:DatedArchiveHandoff.RoutePresentation {
+        .init(busy:busy,recoveryActive:recoveryPreviewTask != nil,
+            datedTaskActive:datedTask != nil,datedTokenActive:datedToken != nil,
+            datedFilesActive:datedFilesRequest != nil || datedReadbackGate.active != nil || presentedDatedReadback != nil,
+            datedConsentActive:confirmingDatedConsent)
+    }
 
     var body: some View {
         Form {
@@ -340,7 +387,7 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
             }
             Section("Backup now") {
-                Button(busy ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
+                Button(backupRoutePresentation.showsCurrentCreating ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
                     requestBackup()
                 }
                 .disabled(busy)
@@ -380,8 +427,10 @@ private struct BackupRestoreSettingsView: View {
                 Text("Confirm that the ZIP is saved in your chosen provider before explicitly discarding temporary preparation. STRAP never removes it after the Files handoff. An interrupted ZIP may need to be rebuilt from the same saved snapshot.")
                     .font(.footnote)
             }
+            datedSection
             Section("Restore") {
                 NavigationLink("View and restore backups") { DataManagementView() }
+                    .disabled(backupRoutePresentation.restoreDisabled)
                 Text("Restores use STRAP's existing validated restore workflow. Review the archive before restoring.")
                     .font(.footnote)
             }
@@ -408,9 +457,29 @@ private struct BackupRestoreSettingsView: View {
                 }
                 if let message { Text(message).font(.footnote) }
             }
+            Section("Backup recovery evidence") {
+                Text("If backup verification is blocked, check one supported older capture against the last recorded local automatic backup. This read-only check temporarily reconstructs the prior history database and needs free storage. It does not upload, restore, repair or create a backup.")
+                    .font(.footnote)
+                Button(recoveryPreviewTask == nil ? "Check backup recovery evidence" : "Checking recovery evidence…") {
+                    startRecoveryPreview()
+                }
+                .disabled(busy || confirmingFilesConsent || confirmingDatedConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .accessibilityIdentifier("backup.recoveryEvidence.check")
+                if recoveryPreviewTask != nil {
+                    Button("Cancel recovery evidence check") { recoveryPreviewTask?.cancel() }
+                }
+                if let recoveryPreview { Text(recoveryPreview.message).font(.footnote) }
+            }
         }
         .navigationTitle("Backup & Restore")
-        .onAppear { lastHandoff = ExternalBackupTransport.lastReceipt(); refreshPortableStatus() }
+        .onDisappear { recoveryPreviewTask?.cancel(); cancelDatedWork() }
+        .onChange(of:recoveryScenePhase) { _,phase in
+            if phase == .background { recoveryPreviewTask?.cancel(); cancelDatedWork() }
+        }
+        .onAppear {
+            lastHandoff = ExternalBackupTransport.lastReceipt()
+            refreshPortableStatus();refreshDatedStatus()
+        }
         // Privacy consent always needs an explicit, accessible Cancel action;
         // an adaptive action sheet may omit that control.
         .alert("Export a private backup using Files?", isPresented: $confirmingFilesConsent) {
@@ -430,6 +499,11 @@ private struct BackupRestoreSettingsView: View {
         .sheet(item: $presentedFilesRequest) { request in
             BackupFilesExportPicker(request: request) { completion in
                 finishFilesHandoff(completion)
+            }
+        }
+        .sheet(item:$presentedDatedReadback) { request in
+            DatedReadbackPicker(requestID:request.id) { id,url in
+                finishDatedReadbackSelection(id,selected:url)
             }
         }
         .confirmationDialog("Discard only the temporary large backup preparation?", isPresented: $confirmDiscardPortable, titleVisibility: .visible) {
@@ -453,6 +527,19 @@ private struct BackupRestoreSettingsView: View {
         }
     }
 
+    @MainActor private func startRecoveryPreview() {
+        guard !busy, recoveryPreviewTask == nil, !confirmingFilesConsent,!confirmingDatedConsent,
+              !confirmDiscardPortable, presentedFilesRequest == nil else { return }
+        recoveryPreview=nil
+        busy=true
+        recoveryPreviewTask=Task {
+            let report=await store.band.checkBackupRecoveryEvidenceReport()
+            recoveryPreview=Task.isCancelled ? BackupRecoveryPreview.Report(.cancelled) : report
+            recoveryPreviewTask=nil
+            busy=false
+        }
+    }
+
     private func refreshPortableStatus() {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
         portableStatus = PortableChunkedBackup.pendingStatus(support: support)
@@ -460,7 +547,7 @@ private struct BackupRestoreSettingsView: View {
 
     @MainActor private func requestBackup(mode: BackupMode = .legacy,
                                           expectedPortable: PortableChunkedBackup.PendingStatus? = nil) {
-        guard !busy else { return }
+        guard !busy,!confirmingDatedConsent else { return }
         if openFilesAfterBackup {
             pendingFilesConsent = PendingFilesConsent(mode: mode, expectedPortable: expectedPortable)
             confirmingFilesConsent = true
@@ -472,6 +559,15 @@ private struct BackupRestoreSettingsView: View {
     @MainActor private func finishFilesHandoff(_ completion: ExternalBackupTransport.Completion) {
         guard let request = filesGate.take(completion.requestID) else { return }
         if presentedFilesRequest?.id == completion.requestID { presentedFilesRequest = nil }
+        if let dated=datedFilesRequest {
+            datedFilesRequest=nil
+            guard dated.transport==request else {
+                datedMessage="The dated Files request changed. No handoff was verified."
+                busy=false;refreshDatedStatus();return
+            }
+            finishDatedFilesHandoff(dated,outcome:completion.outcome)
+            return
+        }
         if completion.outcome == .cancelled {
             message = "Files export cancelled. STRAP did not remove your local backup or saved preparation; temporary ZIPs may be reclaimed by iOS."
             busy = false
@@ -490,6 +586,256 @@ private struct BackupRestoreSettingsView: View {
                 message = "System Files handoff completed; destination bytes and cloud upload are not verified. Check the saved ZIP in your selected provider before relying on it."
             } catch {
                 message = "Files handoff could not be tied to the verified local ZIP. Check the provider copy; no handoff receipt was recorded. " + error.localizedDescription
+            }
+        }
+    }
+
+    private var datedSection:some View {
+        // A deliberately separate dated rescue route. It never uses
+        // the current/live backup button, live writer fence, automatic
+        // Files toggle, or a current-backup success message.
+        Section("Older dated backup rescue") {
+            Text("If the current backup is blocked, a previously recorded automatic snapshot may be exportable. This is older data only, not a replacement for a verified current backup.")
+                .font(.footnote)
+            Button("Check native private-file readiness (empty probe)") {startDatedReadiness()}
+                .disabled(busy || confirmingDatedConsent || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .accessibilityIdentifier("backup.dated.readiness")
+            Text("Checks actual private-file protection on a new empty folder and file only. No backup data is read.")
+                .font(.caption)
+            if let datedReadinessReport {
+                Text(datedReadinessReport.message).font(.footnote)
+                    .accessibilityIdentifier("backup.dated.readinessStatus")
+            }
+            switch datedStatus {
+            case .none:
+                if let receipt=DailyLocalBackup.recordedReceipt() {
+                    Text("Recorded older snapshot: "+receipt.capturedAt.formatted()+". Later changes are excluded.")
+                        .font(.footnote)
+                    Button("Prepare older dated backup ZIP") {
+                        requestDatedConsent(.prepare(receipt))
+                    }
+                    .disabled(busy || confirmingDatedConsent || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                    .accessibilityIdentifier("backup.dated.prepare")
+                } else {
+                    Text("No recorded older snapshot is available.").font(.footnote)
+                }
+            case .recorded(let operationID,let date,let bytes):
+                Text("Saved dated preparation: "+date.formatted()+" · "
+                     + ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+                     + ". This recorded preparation must be reverified before Files. It is not a current backup.")
+                    .font(.footnote)
+                Button("Verify & save older ZIP to Files") {
+                    requestDatedConsent(.files(operationID,date))
+                }
+                .disabled(busy || confirmingDatedConsent || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .accessibilityIdentifier("backup.dated.verifyFiles")
+                Button("Verify saved ZIP bytes") {
+                    requestDatedConsent(.readback(operationID,date))
+                }
+                .disabled(busy || confirmingDatedConsent || confirmingFilesConsent || confirmDiscardPortable || presentedFilesRequest != nil)
+                .accessibilityIdentifier("backup.dated.verifySavedBytes")
+            case .held:
+                Text("A dated preparation is interrupted, changed or has no trusted local identity. STRAP will not overwrite, adopt or delete it.")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .accessibilityIdentifier("backup.dated.held")
+            }
+            if datedTask != nil {
+                Button("Cancel dated backup work"){cancelDatedWork()}
+                    .accessibilityIdentifier("backup.dated.cancel")
+            }
+            if let datedMessage {
+                Text(datedMessage).font(.footnote)
+                    .accessibilityIdentifier("backup.dated.status")
+            }
+            if let datedChecksum {
+                Text("Expected dated ZIP SHA-256: "+datedChecksum)
+                    .font(.caption.monospaced()).textSelection(.enabled)
+            }
+            if let matched=datedReadbackObservation {
+                Text("Selected ZIP bytes matched the older snapshot "+matched.date.formatted() +
+                    " at "+matched.matchedAt.formatted()+". Exact length and SHA-256 matched when read. This does not prove off-device availability, future provider access, a restored backup, or current backup coverage.")
+                    .font(.footnote).accessibilityIdentifier("backup.dated.readbackMatched")
+            }
+            Text("A Files handoff does not prove destination bytes, off-device availability or cloud upload. Keep STRAP installed and your existing data until an independent saved copy matches the ZIP checksum and an isolated restore is verified. No automatic cleanup is offered for this dated preparation.")
+                .font(.footnote)
+        }
+        .alert("Older dated snapshot export",isPresented:$confirmingDatedConsent) {
+            Button(pendingDatedConsent?.confirmLabel ?? "Continue"){
+                guard let consent=pendingDatedConsent else {return}
+                pendingDatedConsent=nil
+                startDatedWork(consent)
+            }
+            Button("Cancel",role:.cancel){pendingDatedConsent=nil}
+        } message: {
+            Text(pendingDatedConsent?.explanation ?? "")
+        }
+    }
+
+    @MainActor private func refreshDatedStatus() {
+        guard let support=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask).first else {
+            datedStatus = .held;datedChecksum=nil;datedReadbackObservation=nil;return
+        }
+        datedStatus=DatedArchiveHandoff.pendingStatus(support:support)
+        if case .held=datedStatus {datedChecksum=nil}
+        if case .none=datedStatus {datedChecksum=nil}
+        if let matched=datedReadbackObservation {
+            let expected=DatedArchiveHandoff.PendingStatus.recorded(operationID:matched.request.artifact.operationID,
+                date:matched.date,bytes:matched.identity.bytes)
+            if datedStatus != expected || !matched.matches(DatedArchiveHandoff.recorded(.standard)) {
+                datedReadbackObservation=nil
+                datedMessage="The dated local identity changed. No saved-copy observation is retained."
+            }
+        }
+    }
+
+    @MainActor private func requestDatedConsent(_ consent:DatedConsent) {
+        guard !busy,!confirmingDatedConsent,!confirmingFilesConsent,!confirmDiscardPortable,
+              recoveryPreviewTask==nil,presentedFilesRequest==nil,
+              datedReadbackGate.active==nil,presentedDatedReadback==nil else {return}
+        pendingDatedConsent=consent;confirmingDatedConsent=true
+    }
+
+    @MainActor private func cancelDatedWork() {
+        // Real UI cancellation always reaches the monotonic locked token,
+        // including the terminal indivisible proofs. No external Progress
+        // getter is relied on as the terminal cancellation authority.
+        datedToken?.cancel();datedTask?.cancel()
+        datedReadbackObservation=nil;datedReadinessReport=nil
+        if let request=datedReadbackGate.active {
+            _=datedReadbackGate.take(request.id);presentedDatedReadback=nil
+            if datedTask==nil && filesGate.active==nil {busy=false}
+            datedMessage="Saved ZIP selection cancelled. No copy was verified."
+        }
+    }
+
+    @MainActor private func startDatedWork(_ consent:DatedConsent) {
+        guard !busy,datedTask==nil,filesGate.active==nil,presentedFilesRequest==nil,
+              datedReadbackGate.active==nil,presentedDatedReadback==nil else {return}
+        let token=ChunkedBackupRepository.ReceiptProofCancellation()
+        datedToken=token;busy=true;datedMessage=nil;datedChecksum=nil;datedReadbackObservation=nil
+        datedTask=Task {
+            defer {
+                datedTask=nil;datedToken=nil
+                if filesGate.active==nil && datedReadbackGate.active==nil {busy=false}
+                refreshDatedStatus()
+            }
+            do {
+                switch consent {
+                case .prepare(let receipt):
+                    datedMessage="Preparing the older snapshot only. Keep STRAP open."
+                    let result=try await DailyLocalBackup.shared.prepareRecordedPriorDatedArchive(
+                        expectedReceipt:receipt,confirmedOlderPlaintextExport:true,cancellation:token)
+                    if token.isCancelled || Task.isCancelled {throw CancellationError()}
+                    datedChecksum=result.sha256
+                    datedMessage="Verified local dated ZIP prepared from "+result.capturedAt.formatted()
+                        + ". Not a current backup. Use Verify & save older ZIP to Files."
+                case .files(let operationID,_):
+                    datedMessage="Reverifying the exact saved dated ZIP…"
+                    let request=try await DailyLocalBackup.shared.prepareDatedFilesHandoff(
+                        expectedOperationID:operationID,confirmedOlderPlaintextExport:true,cancellation:token)
+                    if token.isCancelled || Task.isCancelled {throw CancellationError()}
+                    guard filesGate.begin(request.transport) else {throw DatedArchiveHandoff.Failure.held}
+                    datedFilesRequest=request;datedChecksum=request.transport.archive.sha256
+                    datedMessage="Choose a new trusted Files destination for the older snapshot. Do not replace earlier backups. Local ZIP retained."
+                    presentedFilesRequest=request.transport
+                case .readback(let operationID,_):
+                    let request=try await DailyLocalBackup.shared.prepareDatedReadback(expectedOperationID:operationID,
+                        confirmedReadOnlySelection:true,cancellation:token)
+                    if token.isCancelled || Task.isCancelled {throw CancellationError()}
+                    guard datedReadbackGate.begin(request) else {throw DatedExternalReadback.Failure.staleArtifact}
+                    datedChecksum=request.artifact.identity.sha256
+                    datedMessage="Choose the already saved ZIP to compare its bytes. No restore or upload."
+                    presentedDatedReadback=request
+                }
+            } catch {
+                if token.isCancelled || Task.isCancelled || error is CancellationError {
+                    datedMessage="Dated work cancelled. Any existing saved preparation is retained; no current backup was created."
+                } else if let readback=error as? DatedExternalReadback.Failure {
+                    datedMessage=readback.message
+                } else if (error as? ChunkedBackupRepository.DatedCopyFailure) == .insufficientSpace
+                    || (error as? DatedPortableZIP32.Failure) == .insufficientSpace {
+                    datedMessage="Not enough free storage for the dated preparation. Existing data and backups are retained."
+                } else {
+                    // No raw filesystem paths, source identifiers or private
+                    // metadata in a user-facing error. Remain fail-closed.
+                    datedMessage="The dated preparation or exact local ZIP could not be verified. Existing data and backups are retained. No current backup was created."
+                }
+            }
+        }
+    }
+
+    @MainActor private func startDatedReadiness() {
+        guard !busy,datedTask==nil,recoveryPreviewTask==nil,filesGate.active==nil,
+              datedReadbackGate.active==nil,presentedFilesRequest==nil,presentedDatedReadback==nil,
+              !confirmingDatedConsent,!confirmingFilesConsent,!confirmDiscardPortable else {return}
+        let token=ChunkedBackupRepository.ReceiptProofCancellation()
+        datedToken=token;busy=true;datedReadinessReport=nil;datedReadbackObservation=nil
+        datedMessage="Checking empty native private-file metadata only…"
+        datedTask=Task {
+            defer {datedTask=nil;datedToken=nil;busy=false;refreshDatedStatus()}
+            let report=await Task.detached(priority:.userInitiated){
+                DatedNativeProtectionProbe.run(token:token)
+            }.value
+            datedMessage=nil
+            datedReadinessReport=(token.isCancelled || Task.isCancelled)
+                ? .init(stage:.cancelled,cleanup:report.cleanup):report
+        }
+    }
+
+    @MainActor private func finishDatedReadbackSelection(_ id:UUID,selected:URL?) {
+        guard let request=datedReadbackGate.take(id) else {return}
+        presentedDatedReadback=nil
+        datedReadbackObservation=nil
+        guard let selected else {
+            datedMessage="Saved ZIP selection cancelled. No copy was verified."
+            busy=false;refreshDatedStatus();return
+        }
+        let token=ChunkedBackupRepository.ReceiptProofCancellation()
+        datedToken=token;busy=true
+        datedMessage="Reading the selected ZIP and comparing its exact bytes…"
+        datedTask=Task {
+            defer {datedTask=nil;datedToken=nil;busy=false;refreshDatedStatus()}
+            do {
+                let matched=try await DailyLocalBackup.shared.verifyDatedSelectedCopy(request,
+                    selected:selected,cancellation:token)
+                guard !token.isCancelled,!Task.isCancelled else {throw CancellationError()}
+                datedChecksum=matched.identity.sha256
+                datedReadbackObservation=matched
+                // Only the identity-bound observation renders a match; a
+                // later local receipt mismatch must not leave success text.
+                datedMessage=nil
+            } catch {
+                datedReadbackObservation=nil
+                if token.isCancelled || Task.isCancelled || error is CancellationError {
+                    datedMessage="Saved ZIP readback cancelled. No copy was verified."
+                } else if let failure=error as? DatedExternalReadback.Failure {
+                    datedMessage=failure.message
+                } else {
+                    datedMessage="The selected ZIP could not be verified. No copy was verified, restored or deleted."
+                }
+            }
+        }
+    }
+
+    @MainActor private func finishDatedFilesHandoff(_ request:DatedArchiveHandoff.FilesRequest,
+                                                    outcome:ExternalBackupTransport.Outcome) {
+        if outcome == .cancelled {
+            datedMessage="Files copy cancelled. The local older ZIP is retained; nothing was deleted."
+            busy=false;refreshDatedStatus();return
+        }
+        let token=ChunkedBackupRepository.ReceiptProofCancellation()
+        datedToken=token
+        datedTask=Task {
+            defer {datedTask=nil;datedToken=nil;busy=false;refreshDatedStatus()}
+            do {
+                guard try await DailyLocalBackup.shared.finishDatedFilesHandoff(request,outcome:outcome,cancellation:token),
+                      !token.isCancelled,!Task.isCancelled else {throw CancellationError()}
+                datedChecksum=request.transport.archive.sha256
+                datedMessage="System Files handoff completed for the older snapshot "
+                    + request.transport.snapshotCreatedAt.formatted()
+                    + ". Destination bytes, off-device availability and cloud upload are NOT verified. Keep STRAP and existing data until an independent copy and isolated restore are verified."
+            } catch {
+                datedMessage="STRAP could not reverify the local dated ZIP after Files handoff. No destination verification or deletion occurred."
             }
         }
     }
@@ -624,6 +970,40 @@ private struct BackupFilesExportPicker: UIViewControllerRepresentable {
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(.cancelled) }
+    }
+}
+
+/// Open one explicitly selected saved ZIP in place for readback. Unlike
+/// export, this never infers a destination or stores the provider URL.
+private struct DatedReadbackPicker:UIViewControllerRepresentable {
+    let requestID:UUID
+    let completion:(UUID,URL?)->Void
+    func makeCoordinator()->Coordinator {Coordinator(requestID:requestID,completion:completion)}
+    func makeUIViewController(context:Context)->UIDocumentPickerViewController {
+        let picker=UIDocumentPickerViewController(forOpeningContentTypes:[.zip],asCopy:false)
+        picker.allowsMultipleSelection=false
+        picker.delegate=context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller:UIDocumentPickerViewController,context:Context) {}
+    static func dismantleUIViewController(_ controller:UIDocumentPickerViewController,coordinator:Coordinator) {
+        DispatchQueue.main.async {coordinator.finish(nil)}
+    }
+    final class Coordinator:NSObject,UIDocumentPickerDelegate {
+        let requestID:UUID
+        private let completion:(UUID,URL?)->Void
+        private var finished=false
+        init(requestID:UUID,completion:@escaping (UUID,URL?)->Void) {
+            self.requestID=requestID;self.completion=completion
+        }
+        func finish(_ selected:URL?) {
+            guard !finished else {return}
+            finished=true;completion(requestID,selected)
+        }
+        func documentPicker(_ controller:UIDocumentPickerViewController,didPickDocumentsAt urls:[URL]) {
+            finish(urls.count==1 ? urls.first:nil)
+        }
+        func documentPickerWasCancelled(_ controller:UIDocumentPickerViewController) {finish(nil)}
     }
 }
 

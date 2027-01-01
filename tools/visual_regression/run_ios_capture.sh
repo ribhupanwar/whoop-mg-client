@@ -139,7 +139,9 @@ def validated(data):
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         return None
 activity_events = {"screen.appeared", "screen.disappeared", "scene.changed", "history.tap.before",
-                   "history.tap.after", "selection.changed", "history.appeared", "history.disappeared"}
+                   "history.tap.after", "selection.changed", "history.appeared", "history.disappeared",
+                   "strainTarget.appeared", "strainTarget.disappeared",
+                   "strainTarget.done.before", "strainTarget.done.after"}
 activity_selections = {"none", "history", "strainTarget", "workoutOptions"}
 def validated_activity(data):
     try:
@@ -196,12 +198,12 @@ def copy_traces(source, destination, pattern, validate):
     finally:
         os.close(directory_fd)
 copy_traces(source, destination,
-    re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
+    re.compile(r"tab-navigation-(?:fresh|pair-first|pair-relaunch|sleep-back)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
     validated)
 if len(sys.argv) == 5:
     activity_source, activity_destination = map(Path, sys.argv[3:5])
     copy_traces(activity_source, activity_destination,
-        re.compile(r"activity-sheet-(?:prestart|populated)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
+        re.compile(r"activity-sheet-(?:prestart|populated|live)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"),
         validated_activity)
 PYTRACE
     then

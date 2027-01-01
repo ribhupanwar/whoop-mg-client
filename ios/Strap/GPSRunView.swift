@@ -164,7 +164,14 @@ struct GPSRunView: View {
                 savedActivities
                     .onAppear { traceActivitySheet("history.appeared") }
                     .onDisappear { traceActivitySheet("history.disappeared") }
-            case .strainTarget: strainTargetSheet
+            case .strainTarget:
+                #if DEBUG && targetEnvironment(simulator)
+                strainTargetSheet
+                    .onAppear { traceStrainTargetSheet(.strainTargetAppeared) }
+                    .onDisappear { traceStrainTargetSheet(.strainTargetDisappeared) }
+                #else
+                strainTargetSheet
+                #endif
             case .workoutOptions: workoutCoachingSheet
             }
         }
@@ -300,6 +307,13 @@ struct GPSRunView: View {
             pickerOpen: showPicker, sceneActive: scenePhase == .active, showsPrestart: showsPrestart))
         #endif
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private func traceStrainTargetSheet(_ event: FixtureActivitySheetTrace.EventKind) {
+        guard FixtureActivitySheetTrace.scenario(arguments: ProcessInfo.processInfo.arguments) == .live else { return }
+        traceActivitySheet(event.rawValue)
+    }
+    #endif
 
     private var savedActivitiesButton: some View {
         Button {
@@ -727,7 +741,15 @@ struct GPSRunView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 20)
 
-                Button("Done") { activitySheet = nil }
+                Button("Done") {
+                    #if DEBUG && targetEnvironment(simulator)
+                    traceStrainTargetSheet(.strainTargetDoneBefore)
+                    #endif
+                    activitySheet = nil
+                    #if DEBUG && targetEnvironment(simulator)
+                    traceStrainTargetSheet(.strainTargetDoneAfter)
+                    #endif
+                }
                     .font(.system(size: 17, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)

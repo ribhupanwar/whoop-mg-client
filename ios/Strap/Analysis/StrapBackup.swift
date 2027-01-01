@@ -1,6 +1,11 @@
 import Foundation
 import SQLite3
 import ZIPFoundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// Stage and validate while running; activate only before any app store/BLE
 /// writer exists. Existing raw seconds, settings and corrections always win.
@@ -98,6 +103,15 @@ enum StrapBackup {
         if cancellation?.isCancelled == true { throw CancellationError() }
     }
     static func failure(_ message: String) -> PersistenceDiagnostics.Failure { .init(message: message) }
+
+    /// A staged archive or interruption whose authority is unknown. The
+    /// pending evidence must remain in place; restarting is not permission
+    /// to discard it, infer rollback ownership or start live writers.
+    struct RestoreHold: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+    private static func hold(_ message: String) -> RestoreHold { .init(message: message) }
 
     private static func pendingRestore(support: URL) throws -> (url: URL, requiresReceipt: Bool)? {
         func exists(_ url: URL) throws -> Bool {
@@ -392,7 +406,8 @@ enum StrapBackup {
                     guard visited.insert(path).inserted else { throw failure("Duplicate backup file inventory path.") }
                 } else {
                     guard path == "manifest.json" || (allowJournal && path == "restore-journal.json")
-                            || (allowRestoreReceipt && (path == restoreStageName || path == restorePreflightName)) else {
+                            || (allowRestoreReceipt && (path == restoreStageName || path == restorePreflightName
+                                || path == RestoreCaptureActivationAdmission.receiptName)) else {
                         throw failure("Backup file is missing from the checksum manifest: " + path)
                     }
                 }
@@ -484,8 +499,41 @@ enum StrapBackup {
             let receipt = RestorePreflightReceipt(version: 1, stageID: stageID,
                 manifestSHA256: copied.manifestSHA256,
                 history: copied.manifest.files.first { $0.path == "history.sqlite" }.map(RestoreHistoryIdentity.init))
-            try JSONEncoder().encode(marker).write(to: staging.appendingPathComponent(restoreStageName), options: .atomic)
-            try JSONEncoder().encode(receipt).write(to: staging.appendingPathComponent(restorePreflightName), options: .atomic)
+            let markerBytes = try JSONEncoder().encode(marker)
+            let preflightBytes = try JSONEncoder().encode(receipt)
+            try markerBytes.write(to: staging.appendingPathComponent(restoreStageName), options: .atomic)
+            try preflightBytes.write(to: staging.appendingPathComponent(restorePreflightName), options: .atomic)
+            // Historical ownership is checked off the startup path against
+            // this stage owner's private verified copy; never invent proof
+            // for a valid archive that lacks original ownership authority.
+            do {
+                typealias A = RestoreCaptureOriginReadOnlyAdmission
+                if try !RestoreCaptureActivationAdmission.activeRecords(copied.manifest).isEmpty {
+                    let original = try PersistenceDiagnostics.fileRecord(staging.appendingPathComponent("manifest.json"),
+                        relativePath: "manifest.json", cancellation: cancellation)
+                    guard original.sha256 == selected.manifestSHA256 else {
+                        throw RestoreCaptureActivationAdmission.Failure.changed
+                    }
+                    let history = copied.manifest.files.first { $0.path == "history.sqlite" }.map {
+                        A.Identity(bytes: Int64($0.bytes), sha256: $0.sha256)
+                    }
+                    func identity(_ bytes: Data) -> A.Identity {
+                        .init(bytes: Int64(bytes.count), sha256: PersistenceDiagnostics.digest(bytes))
+                    }
+                    let expected = A.ExpectedStage(stageID: stageID, root: try A.observeRoot(staging),
+                        manifest: .init(bytes: Int64(original.bytes), sha256: original.sha256),
+                        stageMarker: identity(markerBytes), preflightMarker: identity(preflightBytes), history: history)
+                    if let proof = try RestoreCaptureActivationAdmission.prepareProof(root: staging, expected: expected,
+                        manifest: copied.manifest, cancelled: { cancellation?.isCancelled == true }) {
+                        try proof.write(to: staging.appendingPathComponent(RestoreCaptureActivationAdmission.receiptName), options: .atomic)
+                    }
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                // Retain the exact stage, without a positive ownership
+                // receipt. Activation must hold before any live mutation.
+                try checkRestoreCancellation(cancellation)
+            }
             report(.publishing)
             try checkRestoreCancellation(cancellation)
             guard try pendingRestore(support: support) == nil else {
@@ -506,7 +554,8 @@ enum StrapBackup {
     /// by ordinary startup validation. Only the versioned pending format
     /// calls this method, and missing either or both records must fail closed.
     /// No structural SQLite scan on startup.
-    private static func verifyRestoreReceipt(_ preview: Preview) throws {
+    @discardableResult
+    private static func verifyRestoreReceipt(_ preview: Preview) throws -> UUID {
         func boundedRecord(_ name: String) throws -> Data? {
             let url = preview.folder.appendingPathComponent(name)
             let attributes: [FileAttributeKey: Any]
@@ -525,14 +574,19 @@ enum StrapBackup {
         }
         let markerData = try boundedRecord(restoreStageName)
         let receiptData = try boundedRecord(restorePreflightName)
-        guard let markerData, let receiptData,
-              let marker = try? JSONDecoder().decode(RestoreStageMarker.self, from: markerData),
+        guard let markerData, let receiptData else {
+            throw failure("The staged restore verification receipt is missing.")
+        }
+        try RestoreCaptureOriginReadOnlyAdmission.requireUniqueJSONKeys(markerData)
+        try RestoreCaptureOriginReadOnlyAdmission.requireUniqueJSONKeys(receiptData)
+        guard let marker = try? JSONDecoder().decode(RestoreStageMarker.self, from: markerData),
               let receipt = try? JSONDecoder().decode(RestorePreflightReceipt.self, from: receiptData),
               marker.version == 1, receipt.version == 1, marker.stageID == receipt.stageID,
               receipt.manifestSHA256 == preview.manifestSHA256,
               receipt.history == preview.manifest.files.first(where: { $0.path == "history.sqlite" }).map(RestoreHistoryIdentity.init) else {
             throw failure("The staged restore verification receipt does not match this backup.")
         }
+        return marker.stageID
     }
 
     /// Removes the temporary tree of a preview the person declined. Never touches
@@ -562,57 +616,227 @@ enum StrapBackup {
         return target.deletingLastPathComponent().appendingPathComponent(".strap-restore-" + name + ".partial")
     }
 
-    private static func copyRestoreFile(from source: URL, to target: URL, relativePath: String, token: String) throws {
+    private static func restorePathExistsWithoutFollowingLink(_ url: URL) throws -> Bool {
+        var status = stat()
+        if lstat(url.path, &status) == 0 { return true }
+        guard errno == ENOENT else { throw failure("Cannot verify restore destination absence.") }
+        return false
+    }
+
+    private static func copyRestoreFile(from source: URL, to target: URL, relativePath: String, token: String,
+                                        retainOnFailure: Bool = false) throws {
         let fm = FileManager.default
         let temporary = temporaryRestoreFile(for: target, relativePath: relativePath, token: token)
         try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard !fm.fileExists(atPath: target.path), !fm.fileExists(atPath: temporary.path) else {
-            throw failure("Restore destination already exists; original files preserved.")
+        if retainOnFailure {
+            // A companion of an active capture restore must also retain
+            // uncertain evidence. It is never an active owner publication.
+            guard try !restorePathExistsWithoutFollowingLink(target),
+                  try !restorePathExistsWithoutFollowingLink(temporary) else {
+                throw failure("Restore destination already exists; original files preserved.")
+            }
+        } else {
+            // Unrelated ordinary no-active-raw restore behavior is unchanged.
+            guard !fm.fileExists(atPath: target.path), !fm.fileExists(atPath: temporary.path) else {
+                throw failure("Restore destination already exists; original files preserved.")
+            }
         }
-        defer { try? fm.removeItem(at: temporary) }
+        defer { if !retainOnFailure { try? fm.removeItem(at: temporary) } }
         // Use the filesystem copy instead of materializing the capture in Data.
         // Publish only after the complete copy, without overwriting a target.
         try fm.copyItem(at: source, to: temporary)
         try fm.moveItem(at: temporary, to: target)
     }
 
+    /// Validate the exact ordinary, no-active journal before any writable
+    /// database or rollback. A committed marker is read without migration;
+    /// this preserves the existing exact committed replay (including the
+    /// documented predecessor) without inventing uncommitted ownership.
+    private static func verifyExistingNoActiveJournal(_ url: URL, preview: Preview,
+        requiresReceipt: Bool, restoredKeys: [String], databaseURL: URL) throws -> (journal: Journal, committed: Bool) {
+        typealias A = RestoreCaptureOriginReadOnlyAdmission
+        let root = try A.observeRoot(preview.folder)
+        let bytes = try A.readOwnedSmallRecord(root: preview.folder, expectedRoot: root,
+            path: url.lastPathComponent, maximum: A.maximumJournalBytes)
+        let fixedFields: Set<String> = ["token", "absentKeys", "createdFiles"]
+        guard let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              Set(object.keys) == fixedFields || Set(object.keys) == fixedFields.union(["manifestSHA256"]),
+              let copyRecords = object["createdFiles"] as? [[String: Any]],
+              copyRecords.allSatisfy({ Set($0.keys) == ["path", "bytes", "sha256"] }) else {
+            throw hold("Interrupted restore journal structure could not be proven.")
+        }
+        let journal = try JSONDecoder().decode(Journal.self, from: bytes)
+        guard RestoreCaptureOriginPlanner.safeComponent(journal.token),
+              journal.createdFiles.count <= RestoreCaptureOriginPlanner.maxFiles,
+              Set(journal.absentKeys).count == journal.absentKeys.count,
+              Set(journal.absentKeys).isSubset(of: Set(restoredKeys)),
+              (!requiresReceipt || journal.manifestSHA256 == preview.manifestSHA256),
+              (journal.manifestSHA256 == nil || journal.manifestSHA256 == preview.manifestSHA256) else {
+            throw hold("Interrupted restore journal identity could not be proven.")
+        }
+
+        // Only the manifest's own ordinary copy records may be named by
+        // this journal. A changed or guessed path, digest, size, duplicate
+        // or case alias is not rollback authority.
+        var expected = [String: PersistenceDiagnostics.FileRecord]()
+        for record in preview.manifest.files {
+            guard allowedPath(record.path),
+                  !["persisted-records.plist", "history.sqlite", "strap-history-v18.json"].contains(record.path) else { continue }
+            guard expected.updateValue(record, forKey: record.path) == nil else {
+                throw hold("Interrupted restore file identity could not be proven.")
+            }
+        }
+        var seen = Set<String>()
+        for record in journal.createdFiles {
+            let key = record.path.precomposedStringWithCanonicalMapping.lowercased()
+            guard seen.insert(key).inserted, let original = expected[record.path],
+                  original.path.utf8.elementsEqual(record.path.utf8),
+                  original.bytes == record.bytes, original.sha256 == record.sha256 else {
+                throw hold("Interrupted restore file identity could not be proven.")
+            }
+        }
+
+        func regular(_ url: URL) throws -> Bool {
+            var status = stat()
+            let code = lstat(url.path, &status)
+            if code != 0, errno == ENOENT { return false }
+            guard code == 0, (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+                  status.st_nlink == 1 else {
+                throw hold("Interrupted restore transaction identity could not be proven.")
+            }
+            return true
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            _ = try regular(URL(fileURLWithPath: databaseURL.path + suffix))
+        }
+        // The actual writer always opens/initializes HistoryDatabase before
+        // publishing a journal. A now-missing main DB is not proof of a
+        // genuine uncommitted restore, even with no SQLite sidecars.
+        guard try regular(databaseURL) else {
+            throw hold("Interrupted restore live history identity could not be proven.")
+        }
+        let reader = try HistoryDatabase(url: databaseURL, readOnly: true)
+        let marker = try reader.metadata("restore:" + journal.token)
+        guard marker == nil || marker == "committed" else {
+            throw hold("Interrupted restore transaction marker could not be proven.")
+        }
+        let committed = marker == "committed"
+        if !committed {
+            // The predecessor did not bind a staged journal to a durable
+            // verification receipt. Keep unknown uncommitted predecessor
+            // evidence and any companion outputs; never guess rollback.
+            guard requiresReceipt else { throw hold("Unverified predecessor restore journal is retained.") }
+            try verifyRestoreReceipt(preview)
+        }
+        return (journal, committed)
+    }
+
     /// Crash recovery uses the SQLite commit marker to distinguish rollback
     /// from completion. On failure the app does not construct its live stores.
-    static func activatePending(support: URL, documents: URL, defaults: UserDefaults = .standard) throws {
+    static func activatePending(support: URL, documents: URL, defaults: UserDefaults = .standard,
+                                startupRestoreToken: UUID? = nil) throws {
         let fm = FileManager.default
-        guard let request = try pendingRestore(support: support) else { return }
-        let pending = request.url
-        // Remove interrupted staging copies; no live writer exists yet.
-        for entry in (try? fm.contentsOfDirectory(atPath: support.path)) ?? [] where entry.hasPrefix("restore-staging-") {
-            try? fm.removeItem(at: support.appendingPathComponent(entry))
-        }
-        // Verify hashes and paths, then stream-validate the allowlisted plist.
-        let journalExists = fm.fileExists(atPath: pending.appendingPathComponent("restore-journal.json").path)
-        let preview: Preview
+        let request: (url: URL, requiresReceipt: Bool)
         do {
+            guard let selected = try pendingRestore(support: support) else { return }
+            request = selected
+        } catch {
+            throw hold("Restore held. Pending archive identity could not be established. All staged evidence and existing records are preserved; no live restore was performed.")
+        }
+        let pending = request.url
+        // A directory prefix is not ownership. Never clean unknown staging
+        // siblings as a side effect of startup, validation or admission.
+        // Verify hashes and paths before any live store or preferences write.
+        let journalExists: Bool
+        let preview: Preview
+        var verifiedDate: String? = nil
+        do {
+            journalExists = try restorePathExistsWithoutFollowingLink(pending.appendingPathComponent("restore-journal.json"))
             guard try fm.attributesOfItem(atPath: pending.path)[.type] as? FileAttributeType == .typeDirectory else {
                 throw failure("The pending restore is not a private directory.")
             }
             preview = try validateFiles(pending, allowJournal: true, allowRestoreReceipt: request.requiresReceipt)
+            verifiedDate = preview.manifest.createdAt.ISO8601Format()
             if request.requiresReceipt && !journalExists { try verifyRestoreReceipt(preview) }
         } catch {
-            // A staged backup that never began activation and fails validation
-            // can never succeed. Set it aside so startup is not blocked forever.
-            if !journalExists {
-                let rejected = support.appendingPathComponent("restore-rejected-" + UUID().uuidString, isDirectory: true)
-                if (try? fm.moveItem(at: pending, to: rejected)) != nil {
-                    throw failure("The staged backup failed validation and was set aside. Existing records are unchanged.")
-                }
-            }
-            throw error
+            let dated = verifiedDate.map { " for saved snapshot " + $0 } ?? ""
+            throw hold("Restore held" + dated + ". Staged backup validation could not be established. The pending archive, other staged evidence and existing records are preserved; no live restore was performed.")
         }
-        let restoredKeys = try preferenceKeys(pending)
+        // A replay-visible raw restore must have full original historical
+        // ownership and compatible current local evidence, before any
+        // preferences, live history, copy journal or destination are written.
+        var scopedToken: UUID? = nil
+        defer {
+            if let scopedToken { CaptureWriter.finishPriorCaptureReadStartupRestore(scopedToken, captureRoot: nil) }
+        }
+        let activeRecords: [String: RestoreCaptureOriginReadOnlyAdmission.Identity]
+        let admittedCaptureOwners: [String: Bool]
+        let captureAdmission: RestoreCaptureActivationAdmission.Admission?
+        let captureWriteExclusion: UUID?
+        do {
+            activeRecords = try RestoreCaptureActivationAdmission.activeRecords(preview.manifest)
+            if activeRecords.isEmpty {
+                admittedCaptureOwners = [:]
+                captureAdmission = nil
+                captureWriteExclusion = nil
+            } else {
+                // The legacy copy journal lacks durable per-file birth and
+                // rollback ownership. Preserve interrupted active raw; no
+                // retry/removal can infer that ownership from a path.
+                guard request.requiresReceipt, !journalExists else {
+                    throw RestoreCaptureActivationAdmission.Failure.unproven
+                }
+                let id = try verifyRestoreReceipt(preview)
+                let token: UUID
+                if let startupRestoreToken { token = startupRestoreToken }
+                else {
+                    // Internal startup/test callers use the same exclusion.
+                    token = try CaptureWriter.beginPriorCaptureReadStartupRestore()
+                    scopedToken = token
+                }
+                try CaptureWriter.requireStartupRestoreWriterExclusion(token,
+                    captureRoot: documents.appendingPathComponent("captures", isDirectory: true))
+                let admission = try RestoreCaptureActivationAdmission.admit(preview: preview, stageID: id,
+                    support: support, documents: documents, defaults: defaults)
+                admittedCaptureOwners = admission.owners
+                captureAdmission = admission
+                try CaptureWriter.requireStartupRestoreWriterExclusion(token,
+                    captureRoot: documents.appendingPathComponent("captures", isDirectory: true))
+                captureWriteExclusion = token
+            }
+        } catch {
+            let date = preview.manifest.createdAt.ISO8601Format()
+            throw hold("Restore held for saved snapshot " + date + ". Capture ownership or interrupted copy state could not be proven. The pending archive, other staged evidence and existing records are preserved; no new live restore was performed.")
+        }
+        let restoredKeys: [String]
+        do { restoredKeys = try preferenceKeys(pending) }
+        catch { throw hold("Restore held. Staged preferences could not be verified. The pending archive and existing records are preserved.") }
         let journalURL = pending.appendingPathComponent("restore-journal.json")
-        let database = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"))
+        let databaseURL = support.appendingPathComponent("strap-history-v18.sqlite")
+        let admittedJournal: (journal: Journal, committed: Bool)?
+        do {
+            if journalExists {
+                admittedJournal = try verifyExistingNoActiveJournal(journalURL, preview: preview,
+                    requiresReceipt: request.requiresReceipt, restoredKeys: restoredKeys, databaseURL: databaseURL)
+            } else { admittedJournal = nil }
+        } catch {
+            throw hold("Restore held for saved snapshot " + preview.manifest.createdAt.ISO8601Format() + ". Interrupted restore authority could not be proven. Pending archive, copy evidence and existing records are preserved; no rollback was performed.")
+        }
+        let database = try HistoryDatabase(url: databaseURL)
+        // Observations of the original exclusive creators, not adopted
+        // path stamps or deletion permissions. Retain active outputs on
+        // any failure until a durable B2 recovery transaction exists.
+        var activePublications = [String: RestoreCaptureOriginReadOnlyAdmission.ActivePublication]()
         func destination(_ path: String) -> URL {
             path.hasPrefix("captures/") ? documents.appendingPathComponent(path) : support.appendingPathComponent(path)
         }
         func rollback(_ journal: Journal) throws {
+            // No active-raw transaction, even one that has completed some
+            // copies, may reach pathname cleanup without durable birth
+            // ownership. Preserve the journal and all companion evidence.
+            guard captureAdmission == nil else {
+                throw failure("Active capture recovery is paused. Retained evidence was not removed.")
+            }
             for key in journal.absentKeys { defaults.removeObject(forKey: key) }
             guard defaults.synchronize() else { throw failure("Cannot persist restore rollback; restart to retry.") }
             for file in journal.createdFiles {
@@ -634,9 +858,14 @@ enum StrapBackup {
             try fm.createDirectory(at: history, withIntermediateDirectories: true)
             try fm.moveItem(at: pending, to: history.appendingPathComponent(token, isDirectory: true))
         }
-        if fm.fileExists(atPath: journalURL.path) {
-            let journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: journalURL))
-            if try database.metadata("restore:" + journal.token) == "committed" {
+        if let admittedJournal {
+            let journal = admittedJournal.journal
+            let markerNow = try database.metadata("restore:" + journal.token)
+            let expectedMarker: String? = admittedJournal.committed ? "committed" : nil
+            guard markerNow == expectedMarker else {
+                throw hold("Restore held. Interrupted restore transaction state changed; retained evidence was not removed.")
+            }
+            if admittedJournal.committed {
                 // Repair preference delivery only from the exact manifest
                 // accepted before the SQLite commit. The required v1 journal
                 // identity survives even if the stage receipt is unavailable;
@@ -651,24 +880,13 @@ enum StrapBackup {
                 try finish(journal.token)
                 return
             }
+            // Only a verified, versioned, uncommitted no-active journal
+            // reaches the inherited ordinary rollback. Validation preceded
+            // the writable database and every cleanup operation.
             try rollback(journal)
-            // An uncommitted restore has rolled back. A new attempt still
-            // requires its local stage receipt; a committed replay above
-            // repairs preferences only and never repeats this admission.
-            do {
-                if request.requiresReceipt {
-                    guard journal.manifestSHA256 == preview.manifestSHA256 else {
-                        throw failure("The interrupted restore no longer matches its accepted manifest.")
-                    }
-                    try verifyRestoreReceipt(preview)
-                }
-            } catch {
-                if try database.rolledBackRestore(token: journal.token) {
-                    let rejected = support.appendingPathComponent("restore-rejected-" + UUID().uuidString, isDirectory: true)
-                    try fm.moveItem(at: pending, to: rejected)
-                    throw failure("Staged backup verification changed after rollback. Existing records are unchanged.")
-                }
-                throw error
+            do { try verifyRestoreReceipt(preview) }
+            catch {
+                throw hold("Restore held. Staged verification changed after the previously admitted rollback. The pending archive is preserved.")
             }
         }
         let absent = restoredKeys.filter { key in autoreleasepool { defaults.object(forKey: key) == nil } }.sorted()
@@ -676,6 +894,14 @@ enum StrapBackup {
         let files = preview.manifest.files.filter { record in
             allowedPath(record.path) && !["persisted-records.plist", "history.sqlite", "strap-history-v18.json"].contains(record.path)
                 && !fm.fileExists(atPath: destination(record.path).path)
+        }
+        let copyPaths = Set(files.map { $0.path })
+        for path in activeRecords.keys {
+            guard let name = try RestoreCaptureOriginPlanner.replayVisibleBasename(path),
+                  let wasExisting = admittedCaptureOwners[name],
+                  copyPaths.contains(path) == !wasExisting else {
+                throw hold("Restore held. Admitted capture destination changed. Pending archive and existing records are preserved.")
+            }
         }
         let journal = Journal(token: UUID().uuidString, absentKeys: absent, createdFiles: files,
                               manifestSHA256: request.requiresReceipt ? preview.manifestSHA256 : nil)
@@ -685,7 +911,18 @@ enum StrapBackup {
         let source = preview.manifest.files.contains { $0.path == "history.sqlite" }
             ? pending.appendingPathComponent("history.sqlite") : nil
         let legacy = pending.appendingPathComponent("strap-history-v18.json")
-        try JSONEncoder().encode(journal).write(to: journalURL, options: .atomic)
+        let journalBytes = try JSONEncoder().encode(journal)
+        let activeJournal: RestoreCaptureOriginReadOnlyAdmission.ActiveJournalObservation?
+        if let captureAdmission {
+            do {
+                activeJournal = try RestoreCaptureActivationAdmission.writeJournal(captureAdmission, source: pending, bytes: journalBytes)
+            } catch {
+                throw hold("Restore held. Active capture journal could not be proven. Pending archive and any uncertain journal bytes are retained.")
+            }
+        } else {
+            try journalBytes.write(to: journalURL, options: .atomic)
+            activeJournal = nil
+        }
         do {
             try database.restoreMissing(token: journal.token, stream: { accept in
                 if let source { try streamSamples(source, accept: accept) }
@@ -697,12 +934,29 @@ enum StrapBackup {
                verifiedStandaloneRestore: true,
                documentsCapturesDirectory: documents.appendingPathComponent("captures", isDirectory: true),
                backupCapturesDirectory: pending.appendingPathComponent("captures", isDirectory: true),
+               admittedCaptureOwners: admittedCaptureOwners,
                legacyJSON: fm.fileExists(atPath: legacy.path) ? legacy : nil,
                allowMalformedLegacy: source != nil) {
-                for file in files {
+                // Do all actual active publications first, through their
+                // original exclusive creator held through rename/readback.
+                for file in files where activeRecords[file.path] != nil {
+                    guard let captureAdmission else { throw RestoreCaptureActivationAdmission.Failure.unproven }
+                    let target = destination(file.path)
+                    let temporary = temporaryRestoreFile(for: target, relativePath: file.path, token: journal.token)
+                    let publication = try RestoreCaptureActivationAdmission.copyNew(captureAdmission, source: pending,
+                        documents: documents, path: file.path, temporaryLeaf: temporary.lastPathComponent)
+                    guard activePublications.updateValue(publication, forKey: file.path) == nil else {
+                        throw RestoreCaptureActivationAdmission.Failure.changed
+                    }
+                }
+                for file in files where activeRecords[file.path] == nil {
                     let target = destination(file.path)
                     try copyRestoreFile(from: pending.appendingPathComponent(file.path), to: target,
-                                        relativePath: file.path, token: journal.token)
+                        relativePath: file.path, token: journal.token, retainOnFailure: captureAdmission != nil)
+                }
+                if let captureWriteExclusion {
+                    try CaptureWriter.requireStartupRestoreWriterExclusion(captureWriteExclusion,
+                        captureRoot: documents.appendingPathComponent("captures", isDirectory: true))
                 }
                 try forEachPreference(pending, wanted: absentSet) { key, value in
                     // This preference was absent locally. Reconcile only the adopted
@@ -721,8 +975,28 @@ enum StrapBackup {
                     defaults.set(value, forKey: key)
                 }
                 guard defaults.synchronize() else { throw failure("Cannot persist restored preferences; SQLite restore rolled back.") }
+                if let captureAdmission {
+                    guard let activeJournal, let captureWriteExclusion else {
+                        throw RestoreCaptureActivationAdmission.Failure.unproven
+                    }
+                    // Exact original journal and creator identities, current
+                    // existing files, and source stamps before the SQLite
+                    // commit. An identical-byte substituted path is a hold.
+                    try RestoreCaptureOriginReadOnlyAdmission.verifyActiveJournal(root: pending, observation: activeJournal)
+                    try RestoreCaptureActivationAdmission.verifyBeforeCommit(captureAdmission, source: pending,
+                        documents: documents, published: activePublications)
+                    try CaptureWriter.requireStartupRestoreWriterExclusion(captureWriteExclusion,
+                        captureRoot: documents.appendingPathComponent("captures", isDirectory: true))
+                }
             }
         } catch {
+            if captureAdmission != nil {
+                // The SQLite transaction itself rolls back. Do not guess
+                // ownership of any raw/temp/final/companion/defaults after
+                // a mid-operation fault. Existing values were never replaced;
+                // preserve exact pending stage and journal, stop live startup.
+                throw hold("Restore held. Original staged archive and any new capture copy evidence are retained; no uncertain cleanup was performed.")
+            }
             try rollback(journal)
             let permanentMessage = (error as? HistoryDatabase.RejectedRRPreference)?.message
                 ?? (error as? HistoryDatabase.RejectedRevisionAuthority)?.message
@@ -736,7 +1010,13 @@ enum StrapBackup {
             }
             throw error
         }
-        try finish(journal.token)
+        do { try finish(journal.token) }
+        catch {
+            if captureAdmission != nil {
+                throw hold("Restore held. Active capture completion could not be proven. Pending archive and copy evidence are retained.")
+            }
+            throw error
+        }
     }
 }
 
