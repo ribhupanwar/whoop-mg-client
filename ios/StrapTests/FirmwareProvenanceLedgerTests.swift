@@ -30,7 +30,7 @@ final class FirmwareProvenanceLedgerTests: XCTestCase {
         var ledger = FirmwareProvenanceLedger()
         ledger.observe(
             deviceScope: "band_a", sessionID: "s1", observedUnix: 1000.0,
-            acquisitionUnix: 50.0, firmwareVersion: "50.44.1.0", sessionExpiresUnix: 1500.0
+            firmwareVersion: "50.44.1.0", acquisitionUnix: 50.0, sessionExpiresUnix: 1500.0
         )
         XCTAssertNil(ledger.resolve(acquisitionUnix: 50.0, deviceScope: "band_a"))
         XCTAssertNil(ledger.resolve(acquisitionUnix: 900.0, deviceScope: "band_a"))
