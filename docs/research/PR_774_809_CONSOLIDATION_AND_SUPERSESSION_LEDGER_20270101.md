@@ -15,13 +15,13 @@
   4. `tests/test_r18_diagnostic_quality.py`: `#774`, `#776`, `#777`, `#778`, `#780`, `#781`, `#782`, `#783`
   5. `whoop/accuracy/quality.py`: `#774`, `#776`, `#777`
 
-| Failing PR | Failing Check | Action |
+| Failing PR | Failing Check | Verified Root Cause & Action |
 | --- | --- | --- |
-| `#775` | `fixture-capture (iPhone-17-Pro)` | Do **not** merge; Swift `DataQuality` overlap superseded by **`#792` (`GREEN`)** |
-| `#780` | `fixture-capture (iPhone-17-Pro)` | Do **not** merge until CI passes; overlaps `#784` on `V18Record.swift` |
-| `#786` | `protocol-tests (macos-latest, 3.13)` | Pre-`#795` `TestStaleAsyncCallbacks` race; rebase on `main` only if merging stacked chain |
-| `#787` | `fixture-capture (iPhone-17-Pro)` | Do **not** merge; `sq × b5` already included cleanly in **`#792` (`GREEN`)** |
-| `#790` | `fixture-capture (iPhone-Air)` | Do **not** merge; `inner[24].b7` counter already surfaced in **`#792` (`GREEN`)** |
+| `#775` | `fixture-capture (iPhone-17-Pro)` | `VisualCaptureTests.swift:505` (`testActivityPrestartAndSavedHistoryRemainReachable`) — **unrelated** to `#775` (`DataQuality.swift` only). Superseded in UI by **`#792` (`GREEN`)** |
+| `#780` | `fixture-capture (iPhone-17-Pro)` | `VisualCaptureTests.swift:505` + `testSavedHistoryPeriodTypeEmptyAndResetUTC` timeout (`XCTWaiterResult 2`) — **unrelated** to `#780` (`V18Record.swift` only); rerun failed job only |
+| `#786` | `protocol-tests (macos-latest, 3.13)` | `TestStaleAsyncCallbacks` (`AssertionError: 2 != 1`) — **exact pre-`#795` timing race already fixed on `origin/main`** (`f97b0f35`); rebase on `main` |
+| `#787` | `fixture-capture (iPhone-17-Pro)` | `VisualCaptureTests.swift:505` (`testActivityPrestartAndSavedHistoryRemainReachable`) — **unrelated** to `#787`; `sq × b5` already in **`#792` (`GREEN`)** |
+| `#790` | `fixture-capture (iPhone-Air)` | `testSavedHistoryPeriodTypeEmptyAndResetUTC` timeout (`Legacy saved sport`, `XCTWaiterResult 2`) — **unrelated** to `#790`; `inner[24].b7` already in **`#792` (`GREEN`)** |
 
 ---
 
@@ -60,11 +60,11 @@ All diagnostics remain **strictly non-gating** (zero protected scoring algorithm
 
 ---
 
-## P4 — Additive Per-Session Firmware Provenance (`whoop/firmware_provenance.py` + Swift Parity)
+## P4 — Additive Per-Session Firmware Provenance (`firmware_provenance_ledger/v2`, Fully Wired)
 
-- **Gap confirmed on `origin/main`:** `QuickDiagnosticReport.swift:293` exports only a **single live scalar `firmwareVersion`**, `BandLink.swift:8044` (`observeFirmwareChange`) only logs a transient text notice, and SQLite `history_sample` stores only `(unix, payload)`.
-- **Implemented (additive, zero conflict with open PRs):**
-  - [whoop/firmware_provenance.py](../../whoop/firmware_provenance.py) + [ios/Strap/Analysis/FirmwareProvenanceLedger.swift](../../ios/Strap/Analysis/FirmwareProvenanceLedger.swift)
-  - Strictly records explicit `client_hello` / `boot_device_info` observations and `unknown_gap` boundaries.
-  - **`resolve(unix)` returns `None` / `nil` for any timestamp prior to the first observation or inside an `unknown_gap` — zero retroactive guessing.**
-- **Recommended 3-line follow-up wiring (after `#792` merges):** call `ledger.observe(...)` in `BandLink.swift:8044` (`observeFirmwareChange`) and include optional `firmwareProvenance: FirmwareProvenanceLedger?` in `QuickDiagnosticReport.BandEvidence`.
+- **Gap confirmed on `origin/main`:** `QuickDiagnosticReport.swift:293` exported only a single live scalar `firmwareVersion`, `BandLink.swift:12799` (`observeFirmwareChange`) only logged a transient text notice, and SQLite `history_sample` stored only `(unix, payload)`.
+- **Implemented (canonical `snake_case` v2 schema, Python + Swift parity, zero retroactive guessing):**
+  - [whoop/firmware_provenance.py](../../whoop/firmware_provenance.py) + [ios/Strap/Analysis/FirmwareProvenanceLedger.swift](../../ios/Strap/Analysis/FirmwareProvenanceLedger.swift) + shared golden fixture [firmware_provenance_golden_fixture.json](../../tools/research/firmware_provenance_golden_fixture.json).
+  - **Late-arrival compaction fix:** Only collapses exact duplicates; distinct timestamps are never dropped (`A@100, A@300, gap@200` preserves `A@300`).
+  - **Fail-closed safety:** Same-timestamp version disagreement, `unknown_gap`, `conflict`, and expired sessions (`acquisition_unix > session_expires_unix`) all resolve to `None` / `nil`. Strictly separates `observed_unix` from `acquisition_unix` and isolates devices by opaque `device_scope`.
+  - **Production call sites wired:** `BandLink.swift` (`CLIENT_HELLO 0x91`, device replacement scope rotation, `observeFirmwareChange` gap marker, `didDisconnectPeripheral` gap marker, DIS `firmwareRevision` read) persists durably via `FirmwareProvenanceStore` (`firmware-provenance-v2.json`) and exports compacted `Summary` inside `QuickDiagnosticReport.BandEvidence.firmwareProvenance`.
