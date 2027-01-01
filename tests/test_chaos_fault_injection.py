@@ -600,31 +600,33 @@ class TestStaleAsyncCallbacks(TestCase):
             completion_count: int = 0
         
         state = OperationState()
-        
-        def async_operation(version: int, data: bytes, delay: float = 0.01):
+        lock = threading.Lock()
+        stale_release = threading.Event()
+
+        def async_operation(version: int, data: bytes, gate: Optional[threading.Event] = None):
             """Simulate async operation that calls back on completion."""
-            time.sleep(delay)
+            if gate is not None:
+                self.assertTrue(gate.wait(timeout=5.0))
             # STALE CALLBACK CHECK: only apply if version matches current
-            if version == state.current_version:
-                state.completed_data = data
-                state.completion_count += 1
-        
-        import threading
-        
-        # Start old operation (version 1)
+            with lock:
+                if version == state.current_version:
+                    state.completed_data = data
+                    state.completion_count += 1
+
+        # Start old operation (version 1) that completes after version 2 starts
         state.current_version = 1
-        t1 = threading.Thread(target=async_operation, args=(1, b"old_data", 0.05))
+        t1 = threading.Thread(target=async_operation, args=(1, b"old_data", stale_release))
         t1.start()
-        
-        # Immediately start new operation (version 2)
-        time.sleep(0.01)
-        state.current_version = 2
-        t2 = threading.Thread(target=async_operation, args=(2, b"new_data", 0.01))
+
+        # Advance to version 2 deterministically before releasing stale callback
+        with lock:
+            state.current_version = 2
+        t2 = threading.Thread(target=async_operation, args=(2, b"new_data"))
         t2.start()
-        
-        t1.join()
-        t2.join()
-        
+        t2.join(timeout=5.0)
+        stale_release.set()
+        t1.join(timeout=5.0)
+
         # New data must win; stale callback must be ignored
         self.assertEqual(state.completed_data, b"new_data")
         self.assertEqual(state.completion_count, 1)
