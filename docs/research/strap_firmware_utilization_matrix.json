@@ -243,15 +243,15 @@
     },
     {
       "id": "fw_internal_fit_xgb",
-      "revision": "INTERNAL_ONLY",
-      "packet_field": "Not transmitted as general fit class (wrist fit states 0..3)",
-      "firmware_producer": "0x000af1dc (XGBoost wrist-fit quality, 18 spectral features)",
-      "python_decoder": "N/A",
-      "ios_decoder": "N/A",
-      "persistence": "N/A",
-      "consumers": ["Internal firmware signal quality gating only"],
-      "validation_status": "verified_non_sport_phase2_and_phase3",
-      "remaining_opportunity": "NONE direct."
+      "revision": "R18",
+      "packet_field": "inner[73] bits 2..3 ((sleepStateByte >> 2) & 0x03); state==2 also sets inner[25] bit 3 (0x08)",
+      "firmware_producer": "0x000af1dc (file 0x0661dc, STRAP_FIT_DETECTOR XGBoost wrist-fit quality, 0..3) -> 0x058d02/0x058d08 -> 0x04f408",
+      "python_decoder": "whoop/records.py:V18Sample.strap_fit_state_raw",
+      "ios_decoder": "ios/Strap/Protocol/V18Record.swift -> V18Sample.strapFitStateRaw",
+      "persistence": "history.sqlite:history_sample (JSON sleepStateByte, cardiacFlags)",
+      "consumers": ["diagnostic-only (not score-gating)"],
+      "validation_status": "verified_217975_of_217975_exact_match_fit2_cf_bit3_on_50_44_1_0",
+      "remaining_opportunity": "CORRECTED (V5): Previously misclassified as INTERNAL_ONLY. State names (0..3) pending full enum label verification; diagnostic-only."
     }
   ]
 }
