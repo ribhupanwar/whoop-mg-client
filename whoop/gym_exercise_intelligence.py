@@ -281,6 +281,10 @@ class ExerciseSetSegment:
     stage_e_rep_count: int | None = None
     stage_e_channel: str | None = None
     stage_e_periodic_set: bool | None = None
+    set_id: str | None = None
+    session_id: str | None = None
+    revision: int | None = None
+    provenance: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2122,6 +2126,18 @@ def analyze_gym_session(
 
     return GymWorkoutSummary(sets=sets, rests=rests, total_reps=sum(s.rep_count for s in sets))
 
+def _normalized_identity_token(value: str | None) -> str:
+    return value.strip() if value else ""
+
+def _shadow_provenance_priority(provenance: str | None, source: str) -> int:
+    raw = (provenance.strip() if provenance and provenance.strip() else source.strip()).lower()
+    if any(tok in raw for tok in ("user", "manual", "authoritative")):
+        return 3
+    if "r21" in raw:
+        return 2
+    if "r22" in raw:
+        return 1
+    return 0
 
 def _shadow_source_priority(source: str) -> int:
     low = source.lower()
@@ -2133,6 +2149,14 @@ def _shadow_source_priority(source: str) -> int:
 
 
 def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -> bool:
+    ex_id = _normalized_identity_token(existing.set_id)
+    cand_id = _normalized_identity_token(cand.set_id)
+    ex_sess = _normalized_identity_token(existing.session_id)
+    cand_sess = _normalized_identity_token(cand.session_id)
+    if ex_id and cand_id:
+        return ex_sess == cand_sess and ex_id == cand_id
+    if ex_sess and cand_sess and ex_sess != cand_sess:
+        return False
     if abs(existing.start_unix - cand.start_unix) > 3.0:
         return False
     if existing.exercise != cand.exercise and (
@@ -2147,16 +2171,40 @@ def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -
 
 
 def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSegment, authoritative: bool) -> bool:
+    ex_id = _normalized_identity_token(existing.set_id)
+    cand_id = _normalized_identity_token(cand.set_id)
+    ex_prov = _shadow_provenance_priority(existing.provenance, existing.source)
+    cand_prov = _shadow_provenance_priority(cand.provenance, cand.source)
+
+    if ex_id and not cand_id and existing.revision is not None:
+        return False
+
+    if existing.revision is not None or cand.revision is not None:
+        if existing.revision is not None:
+            if cand.revision is None:
+                return False
+            if cand.revision < existing.revision:
+                return False
+            if cand.revision == existing.revision:
+                return cand_prov > ex_prov
+            if not authoritative and cand_prov < ex_prov:
+                return False
+            return True
+        assert cand.revision is not None
+        if cand.revision <= 0 and not authoritative:
+            return False
+        if not authoritative and cand_prov < ex_prov:
+            return False
+        return True
+
     if authoritative:
         return True
     if existing.exercise == ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN:
         return True
     if existing.exercise != ExerciseKind.UNKNOWN and cand.exercise == ExerciseKind.UNKNOWN:
         return False
-    cand_pri = _shadow_source_priority(cand.source)
-    ex_pri = _shadow_source_priority(existing.source)
-    if cand_pri != ex_pri:
-        return cand_pri > ex_pri
+    if cand_prov != ex_prov:
+        return cand_prov > ex_prov
     if cand.confidence > existing.confidence + 1e-6:
         return True
     if cand.confidence < existing.confidence - 1e-6:
@@ -2167,7 +2215,7 @@ def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSe
         return True
     if cand_dur < ex_dur - 0.5:
         return False
-    return True
+    return False
 
 
 def merge_shadow_gym_sets(
