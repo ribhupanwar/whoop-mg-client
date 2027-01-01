@@ -19,6 +19,23 @@ enum DataQuality {
         var contaminated = 0
         var qualified = 0
         var unqualified: Int { total - qualified - contaminated }
+        // Shadow-only R18 inner[105..108] log-variance diagnostic parity with Python SensorQualityMonitor.
+        // Validated across 3 diagnostic DBs (non-overlapping holdout AUC 0.9026-0.9296; sleep-2 0.9727-0.9766).
+        // Trailing/contemporaneous indicator only; never score-gating.
+        var signalQualityLogVarianceAssessed = 0
+        var signalQualityLogVarianceElevated = 0
+        var signalQualityLogVarianceMedian: Double?
+        static let signalQualityLogVarianceThreshold = -5.2
+        /// Derived HR tracker 1-sigma (BPM) from median `ln(Var[Hz^2])`: `60 * exp(lv / 2)`.
+        /// Traced in Maverick 50.41.1.0 (0x63d08 -> logf, 0x63d56 -> *60). Diagnostic-only.
+        var pdafHRSigmaBPMMedian: Double? {
+            DataQuality.pdafHRSigmaBPM(signalQualityLogVarianceMedian)
+        }
+    }
+
+    static func pdafHRSigmaBPM(_ logVariance: Double?) -> Double? {
+        guard let lv = logVariance, lv.isFinite, (-20.0...20.0).contains(lv) else { return nil }
+        return (60.0 * exp(lv / 2.0) * 1000.0).rounded() / 1000.0
     }
 
     /// Non-gating shadow reliability summary from the validated two-feature
@@ -100,8 +117,15 @@ enum DataQuality {
     /// This is explanatory only; never feed it to a physiological estimator.
     static func opticalDiagnostics(_ rows: [V18Sample]) -> OpticalDiagnostics {
         var result = OpticalDiagnostics()
+        var logVariances: [Double] = []
         for row in rows {
             result.total += 1
+            if let lv = row.signalQualityLogVariance, lv.isFinite {
+                logVariances.append(lv)
+                if lv >= OpticalDiagnostics.signalQualityLogVarianceThreshold {
+                    result.signalQualityLogVarianceElevated += 1
+                }
+            }
             let saturation = row.opticalSaturated
             if saturation == true { result.saturated += 1 }
             else if saturation == false { result.nonSaturated += 1 }
@@ -118,6 +142,14 @@ enum DataQuality {
                       let psnr, (6...127).contains(psnr) {
                 result.qualified += 1
             }
+        }
+        result.signalQualityLogVarianceAssessed = logVariances.count
+        if !logVariances.isEmpty {
+            logVariances.sort()
+            let mid = logVariances.count / 2
+            result.signalQualityLogVarianceMedian = logVariances.count.isMultiple(of: 2)
+                ? (logVariances[mid - 1] + logVariances[mid]) / 2.0
+                : logVariances[mid]
         }
         return result
     }
@@ -189,6 +221,16 @@ enum DataQuality {
                     available: optical.contaminated,
                     total: optical.total,
                     reason: "\(optical.contaminated)s had dynamic accel > 0.10 g paired with low optical quality or saturation."
+                ))
+            }
+            if optical.signalQualityLogVarianceAssessed > 0 {
+                let lvMedian = optical.signalQualityLogVarianceMedian.map { String(format: "%.2f", $0) } ?? "n/a"
+                let sigma = optical.pdafHRSigmaBPMMedian.map { String(format: " (~%.1f bpm 1σ)", $0) } ?? ""
+                items.append(Item(
+                    name: "R18 log-variance quality (shadow)",
+                    available: optical.signalQualityLogVarianceAssessed - optical.signalQualityLogVarianceElevated,
+                    total: optical.total > 0 ? optical.signalQualityLogVarianceAssessed : 0,
+                    reason: String(format: "Median: %@%@; >= %.1f: %d s (PDAF tracker log-var; non-gating).", lvMedian, sigma, OpticalDiagnostics.signalQualityLogVarianceThreshold, optical.signalQualityLogVarianceElevated)
                 ))
             }
             items.append(Item(

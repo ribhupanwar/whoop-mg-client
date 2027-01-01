@@ -429,6 +429,21 @@ struct V18Sample: Equatable, Codable {
         guard let byte = sleepStateByte else { return nil }
         return (byte >> 2) & 0x03
     }
+    /// Mirrors firmware `STRAP_FIT_DETECTOR == 2` flag (`inner[25]` bit 3, `0x08`).
+    /// Confirmed 2,503,129 / 2,503,129 match on retained archive; does not assign loose/tight labels.
+    var strapFitState2Flag: Bool? {
+        cardiacFlags.map { ($0 & 0x08) != 0 }
+    }
+    /// Non-gating diagnostic views of `inner[25]` traced in Maverick 50.41.1.0.
+    var ppgGateBit0Flag: Bool? { cardiacFlags.map { ($0 & 0x01) != 0 } }
+    var ch1SpectralRatioLowFlag: Bool? { cardiacFlags.map { ($0 & 0x10) != 0 } }
+    var ch2SpectralRatioLowFlag: Bool? { cardiacFlags.map { ($0 & 0x20) != 0 } }
+    var multimodalPeaksFlag: Bool? { cardiacFlags.map { ($0 & 0x40) != 0 } }
+    var fftHRDisagreementFlag: Bool? { cardiacFlags.map { ($0 & 0x80) != 0 } }
+    /// Exact 1-second burst-start marker (`inner[27]` bit 7) for the 0x0af910 spectral-peak stream.
+    var spectralBurstStartFlag: Bool? {
+        auxiliaryDiagnostics?.rawByte(at: 27).map { ($0 & 0x80) != 0 }
+    }
     var primaryFlagsRaw: Int? {
         guard let byte = sleepStateByte else { return nil }
         return byte & 0x03
