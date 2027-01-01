@@ -12,6 +12,10 @@ enum GymExerciseIntelligence {
         case unknown
     }
 
+    enum AutoDetectionMode: String, Codable, Equatable, CaseIterable {
+        case off, on, restricted
+    }
+
     enum ExerciseKind: String, Codable, Equatable, CaseIterable {
         case benchPress = "bench_press"
         case chestPress = "chest_press"
@@ -306,10 +310,13 @@ enum GymExerciseIntelligence {
     static func classifyWindow(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
-        minDynamicG: Double = 0.06
+        minDynamicG: Double = 0.06,
+        allowedExercises: Set<ExerciseKind>? = nil,
+        minSimilarity: Double = 0.78
     ) -> (exercise: ExerciseKind, confidence: Double) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= 20 else { return (.unknown, 0) }
+        if let allowedExercises, allowedExercises.isEmpty { return (.unknown, 0) }
         let (emb, dynRMS, gnorm, crest) = embedMotionWindow(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS)
         guard dynRMS >= minDynamicG else { return (.unknown, 0) }
 
@@ -321,44 +328,50 @@ enum GymExerciseIntelligence {
         let vz = Stats.mean((0..<n).map { (az[$0] - mz) * (az[$0] - mz) })
         let vtot = vx + vy + vz
 
-        let scored = multiCentroids14D.map { kind, protos in
+        let scored = multiCentroids14D.compactMap { kind, protos -> (ExerciseKind, Double)? in
+            if let allowedExercises, !allowedExercises.contains(kind) { return nil }
             let maxSim = protos.map { p in zip(emb, p).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
             return (kind, maxSim)
         }.sorted { $0.1 > $1.1 }
-        var best = scored[0]
+        guard var best = scored.first else { return (.unknown, 0) }
 
         let maxAxisFrac = max(vx, max(vy, vz)) / max(1e-9, vtot)
         if crest >= 0.65 && maxAxisFrac < 0.75 {
             return (.unknown, max(0.0, best.1 * 0.65))
         }
 
+        func allow(_ candidate: ExerciseKind) -> ExerciseKind {
+            guard let allowedExercises else { return candidate }
+            return allowedExercises.contains(candidate) ? candidate : best.0
+        }
+
         if [.shoulderPress, .squat, .pullUp, .deadlift, .lunge].contains(best.0), vy >= 0.42 * vtot {
             let ySlice = ay.prefix(n)
             let p2p = (ySlice.max() ?? 0) - (ySlice.min() ?? 0)
             if vx / vtot >= 0.16 {
-                best.0 = .lunge
+                best.0 = allow(.lunge)
             } else if abs(mx) >= 0.30 && gnorm >= 0.16 {
-                best.0 = .pullUp
+                best.0 = allow(.pullUp)
             } else if abs(mz) >= 0.32 && vz / vtot >= 0.18 && p2p < 0.85 {
-                best.0 = .deadlift
+                best.0 = allow(.deadlift)
             } else if p2p >= 0.85 || (gnorm >= 0.12 && abs(mx) < 0.25) {
-                best.0 = .shoulderPress
+                best.0 = allow(.shoulderPress)
             } else {
-                best.0 = .squat
+                best.0 = allow(.squat)
             }
         } else if [.chestPress, .benchPress, .pushUp].contains(best.0), vz >= 0.45 * vtot {
             if abs(mx) >= 0.45 && gnorm <= 0.08 {
-                best.0 = .pushUp
+                best.0 = allow(.pushUp)
             } else {
-                best.0 = abs(my) > abs(mz) ? .chestPress : .benchPress
+                best.0 = allow(abs(my) > abs(mz) ? .chestPress : .benchPress)
             }
         } else if best.0 == .bicepCurl || best.0 == .tricepExtension {
-            best.0 = (vy / vtot >= 0.62 && abs(my) > abs(mz)) ? .tricepExtension : .bicepCurl
+            best.0 = allow((vy / vtot >= 0.62 && abs(my) > abs(mz)) ? .tricepExtension : .bicepCurl)
         } else if best.0 == .dumbbellRow || best.0 == .lateralRaise {
-            best.0 = (abs(mx) >= 0.55 && gnorm >= 0.35) ? .lateralRaise : .dumbbellRow
+            best.0 = allow((abs(mx) >= 0.55 && gnorm >= 0.35) ? .lateralRaise : .dumbbellRow)
         }
 
-        if best.1 < 0.78 { return (.unknown, best.1) }
+        if best.1 < minSimilarity { return (.unknown, best.1) }
         return (best.0, min(0.99, best.1))
     }
 
@@ -474,15 +487,19 @@ enum GymExerciseIntelligence {
     static func classifyShadow70D(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
-        sampleRateHz: Double = 50.0
+        sampleRateHz: Double = 50.0,
+        allowedExercises: Set<ExerciseKind>? = nil,
+        minScore: Double = 0.70
     ) -> (exercise: ExerciseKind, confidence: Double) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= 20 else { return (.unknown, 0) }
+        if let allowedExercises, allowedExercises.isEmpty { return (.unknown, 0) }
         let e70 = embedMotionWindow70D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
         let (emb14, _, _, _) = embedMotionWindow(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS)
         let diffParPerp = e70[64] - e70[65]
         let tiltSweep = e70[66]
-        let scored = multiCentroids14D.map { kind, protos -> (ExerciseKind, Double) in
+        let scored = multiCentroids14D.compactMap { kind, protos -> (ExerciseKind, Double)? in
+            if let allowedExercises, !allowedExercises.contains(kind) { return nil }
             let baseS = protos.map { p in zip(emb14, p).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
             var adj = 0.0
             if [.shoulderPress, .squat, .pullUp, .deadlift].contains(kind) { adj = 0.25 * diffParPerp }
@@ -490,8 +507,8 @@ enum GymExerciseIntelligence {
             else if [.lateralRaise, .bicepCurl].contains(kind) { adj = 0.20 * tiltSweep }
             return (kind, baseS + adj)
         }.sorted { $0.1 > $1.1 }
-        let best = scored[0]
-        if best.1 < 0.70 { return (.unknown, max(0.0, best.1)) }
+        guard let best = scored.first else { return (.unknown, 0) }
+        if best.1 < minScore { return (.unknown, max(0.0, best.1)) }
         return (best.0, min(0.99, max(0.0, best.1)))
     }
 
@@ -668,16 +685,19 @@ enum GymExerciseIntelligence {
         sd: [Double],
         centroids: [String: [[Double]]],
         rejectSim: Double = 0.55,
-        rejectMargin: Double = 0.02
+        rejectMargin: Double = 0.02,
+        allowedLabels: Set<String>? = nil
     ) -> (label: String?, similarity: Double, margin: Double) {
         let d = mu.count
         guard !centroids.isEmpty, feats.count >= d else { return (nil, 0.0, 0.0) }
+        if let allowedLabels, allowedLabels.isEmpty { return (nil, 0.0, 0.0) }
         let e = l2Normalize((0..<d).map { (feats[$0] - mu[$0]) / max(1e-6, sd[$0]) })
-        let scored = centroids.map { cls, cts -> (String, Double) in
+        let scored = centroids.compactMap { cls, cts -> (String, Double)? in
+            if let allowedLabels, !allowedLabels.contains(cls) { return nil }
             let sim = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
             return (cls, sim)
         }.sorted { $0.1 > $1.1 }
-        let best = scored[0]
+        guard let best = scored.first else { return (nil, 0.0, 0.0) }
         let margin = best.1 - (scored.count > 1 ? scored[1].1 : 0.0)
         let accepted = best.1 >= rejectSim && margin >= rejectMargin
         return (accepted ? best.0 : nil, best.1, margin)
@@ -729,15 +749,20 @@ enum GymExerciseIntelligence {
     static func classifyCanonicalShadow56D(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
-        sampleRateHz: Double = 50.0
+        sampleRateHz: Double = 50.0,
+        allowedExercises: Set<ExerciseKind>? = nil,
+        rejectSim: Double = 0.52,
+        rejectMargin: Double = 0.015
     ) -> (exercise: ExerciseKind, confidence: Double) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= 20 else { return (.unknown, 0) }
+        if let allowedExercises, allowedExercises.isEmpty { return (.unknown, 0) }
         let feats = embedCanonicalTemporal56D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
         let bundle = canonical56DBundle
+        let allowedLabels = allowedExercises.map { Set($0.map(\.rawValue)) }
         let scored = scoreCanonicalMultiCentroid(
             feats: feats, mu: bundle.mu, sd: bundle.sd, centroids: bundle.centroids,
-            rejectSim: 0.52, rejectMargin: 0.015
+            rejectSim: rejectSim, rejectMargin: rejectMargin, allowedLabels: allowedLabels
         )
         guard let label = scored.label, let kind = ExerciseKind(rawValue: label) else {
             return (.unknown, max(0.0, scored.similarity))
@@ -1174,18 +1199,23 @@ enum GymExerciseIntelligence {
     static func classifyHierarchicalShadow65D(
         ax: [Double], ay: [Double], az: [Double],
         gxDPS: [Double]? = nil, gyDPS: [Double]? = nil, gzDPS: [Double]? = nil,
-        sampleRateHz: Double = 50.0
+        sampleRateHz: Double = 50.0,
+        allowedExercises: Set<ExerciseKind>? = nil
     ) -> (family: ExerciseFamily, exercise: ExerciseKind, confidence: Double) {
         let n = min(ax.count, min(ay.count, az.count))
         guard n >= 20 else { return (.unknown, .unknown, 0) }
+        if let allowedExercises, allowedExercises.isEmpty { return (.unknown, .unknown, 0) }
         let feats = embedHybrid65D(ax: ax, ay: ay, az: az, gxDPS: gxDPS, gyDPS: gyDPS, gzDPS: gzDPS, sampleRateHz: sampleRateHz)
         let b = hybrid65DBundle
         let d = b.mu.count
         let e = l2Normalize((0..<d).map { ((feats[$0] - b.mu[$0]) / max(1e-6, b.sd[$0])) * b.fw[$0] - b.wg[$0] })
-        let exScores = b.centroids.map { cls, cts -> (String, Double) in
+        let allowedVals = allowedExercises.map { Set($0.map(\.rawValue)) }
+        let exScores = b.centroids.compactMap { cls, cts -> (String, Double)? in
+            if let allowedVals, !allowedVals.contains(cls) { return nil }
             let s = cts.map { c in zip(e, c).reduce(0.0) { $0 + $1.0 * $1.1 } }.max() ?? 0.0
             return (cls, s)
         }.sorted { $0.1 > $1.1 }
+        guard !exScores.isEmpty else { return (.unknown, .unknown, 0) }
         let famMap = Dictionary(uniqueKeysWithValues: ExerciseKind.allCases.filter { $0 != .unknown }.map { ($0.rawValue, $0.family.rawValue) })
         var famScores: [String: Double] = [:]
         for (cls, sc) in exScores {
@@ -1533,8 +1563,23 @@ enum GymExerciseIntelligence {
         maxInterRepS: Double = 6.0,
         minRepsPerSet: Int = 3,
         source: String = "r21_primary_100hz",
-        strictPeriodicGate: Bool = true
+        strictPeriodicGate: Bool = true,
+        autoDetectionMode: AutoDetectionMode = .on,
+        allowedExercises: Set<ExerciseKind>? = nil,
+        onSetDetected: ((ExerciseSetSegment) -> Void)? = nil
     ) -> Summary {
+        if autoDetectionMode == .off {
+            return Summary(sets: [], rests: [], totalReps: 0)
+        }
+        let effectiveAllowed: Set<ExerciseKind>?
+        if autoDetectionMode == .restricted {
+            guard let allowedExercises, !allowedExercises.isEmpty else {
+                return Summary(sets: [], rests: [], totalReps: 0)
+            }
+            effectiveAllowed = allowedExercises
+        } else {
+            effectiveAllowed = nil
+        }
         guard ax.count == ay.count, ax.count == az.count else {
             return Summary(sets: [], rests: [], totalReps: 0)
         }
@@ -1571,7 +1616,8 @@ enum GymExerciseIntelligence {
                     ax: Array(ax[s0..<s1]), ay: Array(ay[s0..<s1]), az: Array(az[s0..<s1]),
                     gxDPS: gxDPS.map { Array($0[s0..<min($0.count, s1)]) },
                     gyDPS: gyDPS.map { Array($0[s0..<min($0.count, s1)]) },
-                    gzDPS: gzDPS.map { Array($0[s0..<min($0.count, s1)]) }
+                    gzDPS: gzDPS.map { Array($0[s0..<min($0.count, s1)]) },
+                    allowedExercises: effectiveAllowed
                 )
                 subLabels.append(exI)
             }
@@ -1628,8 +1674,8 @@ enum GymExerciseIntelligence {
                 }
             }
 
-            let (ex, conf) = classifyWindow(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS)
-            let (shEx, shConf) = classifyShadow70D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (ex, conf) = classifyWindow(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, allowedExercises: effectiveAllowed)
+            let (shEx, shConf) = classifyShadow70D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz, allowedExercises: effectiveAllowed)
             let cc = detectRepEventsInternal(
                 ax: Array(ax[w0Pad..<w1Pad]), ay: Array(ay[w0Pad..<w1Pad]), az: Array(az[w0Pad..<w1Pad]),
                 gxDPS: gxDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
@@ -1637,8 +1683,8 @@ enum GymExerciseIntelligence {
                 gzDPS: gzDPS.map { Array($0[w0Pad..<min($0.count, w1Pad)]) },
                 sampleRateHz: sampleRateHz, exerciseHint: ex
             )
-            let (canEx, canConf) = classifyCanonicalShadow56D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
-            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz)
+            let (canEx, canConf) = classifyCanonicalShadow56D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz, allowedExercises: effectiveAllowed)
+            let (hierFam, hierEx, hierConf) = classifyHierarchicalShadow65D(ax: segAx, ay: segAy, az: segAz, gxDPS: gxS, gyDPS: gyS, gzDPS: gzS, sampleRateHz: sampleRateHz, allowedExercises: effectiveAllowed)
             let winLoS = Double(i0) / sampleRateHz - 0.5
             let winHiS = Double(i1) / sampleRateHz + 0.5
             let sLo = idxCl > 0 ? max(winLoS, 0.5 * (activeClusters[idxCl - 1].last! + cl[0])) : winLoS
@@ -1754,7 +1800,7 @@ enum GymExerciseIntelligence {
                 }
             }
 
-            sets.append(ExerciseSetSegment(
+            let detectedSet = ExerciseSetSegment(
                 startUnix: startUnix + max(0, cl[0] - 1.0),
                 endUnix: startUnix + cl.last!,
                 exercise: ex, repCount: repCnt, confidence: conf, source: source,
@@ -1776,7 +1822,9 @@ enum GymExerciseIntelligence {
                 stageERepCount: stageE.count,
                 stageEChannel: stageE.channel,
                 stageEPeriodicSet: stageE.isPeriodicSet
-            ))
+            )
+            sets.append(detectedSet)
+            onSetDetected?(detectedSet)
         }
         var rests: [RestSegment] = []
         for i in sets.indices.dropFirst() {
