@@ -409,6 +409,24 @@ final class BandLink: NSObject, ObservableObject {
         return .init(peer: peer.identifier, generation: connectionGeneration,
                      clockRevision: historyClock.revision)
     }
+    // Contact ordering uses the real authenticated scope in release.
+    // The DEBUG-only fixture has no peripheral and cannot send real BLE.
+    private var contactOrderingScope: ExplicitOffEventFence.Scope? {
+        #if DEBUG
+        if peripheral == nil, let scope = contactClockFixtureScope, hrBondConfirmed { return scope }
+        #endif
+        return authenticatedContactScope
+    }
+    private var contactOrderingUptime: TimeInterval {
+        #if DEBUG
+        if peripheral == nil, let uptime = contactClockFixtureUptime { return uptime }
+        #endif
+        return ProcessInfo.processInfo.systemUptime
+    }
+    #if DEBUG
+    private var contactClockFixtureScope: ExplicitOffEventFence.Scope?
+    private var contactClockFixtureUptime: TimeInterval?
+    #endif
     @Published private(set) var bandDataLocked: Bool? = nil
     @Published private(set) var rawIMUCaptureFeatureEnabled: Bool = false
     @Published private(set) var rawIMUCaptureActive: Bool = false
@@ -1771,6 +1789,7 @@ final class BandLink: NSObject, ObservableObject {
         let generation: UInt64
         var onWrite: (() -> Void)? = nil
         var onFailure: ((String) -> Void)? = nil
+        var contactClockReanchorID: UUID? = nil
     }
 
     private struct PendingAlarmConfirmation: Equatable {
@@ -2799,6 +2818,8 @@ final class BandLink: NSObject, ObservableObject {
     private var historyRestartWork: DispatchWorkItem?
     private var clockPreflightExchange: HistoryCommandExchange?
     private var preflightAfterContactOff: UInt64?
+    private var preflightContactEpoch: UInt64?
+    private var preflightContactScope: ExplicitOffEventFence.Scope?
     private var clockPreflightOpcode: UInt8?
     private var clockPreflightConnectionGeneration: UInt64?
     private var clockPreflightDeadline: DispatchWorkItem?
@@ -2807,6 +2828,19 @@ final class BandLink: NSObject, ObservableObject {
     private var clockPreflightResponse: Gen5ClockResponse?
     private var clockPreflightContinuing = false
     private(set) var clockPreflightLastOutcomeForTesting: String?
+    private struct ContactClockReanchor {
+        let id: UUID
+        let scope: ExplicitOffEventFence.Scope
+        let epoch: UInt64
+        let offRevision: UInt64
+        let startedUptime: TimeInterval
+        var sequence: UInt8? = nil
+        var exchange: HistoryCommandExchange? = nil
+        var response: Gen5ClockResponse? = nil
+    }
+    private var pendingContactClockEpoch: UInt64?
+    private var contactClockReanchor: ContactClockReanchor?
+    private var contactClockReanchorDeadline: DispatchWorkItem?
     private var historyRepairAttempts = 0
     private var historyRepairCooldownUntil: Date?
     /// The old repair plan remains authoritative until its non-trimming abort
@@ -3259,6 +3293,7 @@ final class BandLink: NSObject, ObservableObject {
         historyRestartWork?.cancel()
         offBodyBacklogRetryWork?.cancel()
         clockPreflightDeadline?.cancel()
+        contactClockReanchorDeadline?.cancel()
         analysisCancellation?.cancel()
         recoveryCancellation?.cancel()
         captureWriter?.close()
@@ -7741,6 +7776,14 @@ final class BandLink: NSObject, ObservableObject {
         rawIMUStopLastSentSeq = nil
         lastHardwareEventTimestamps.removeAll()
         liveContactFence = ExplicitOffEventFence()
+        pendingContactClockEpoch = nil
+        contactClockReanchorDeadline?.cancel()
+        contactClockReanchorDeadline = nil
+        contactClockReanchor = nil
+        #if DEBUG
+        contactClockFixtureScope = nil
+        contactClockFixtureUptime = nil
+        #endif
         bandDataLocked = nil
         alarmWritePending = false
         alarmConfirmationDeadline?.cancel()
@@ -7899,6 +7942,8 @@ final class BandLink: NSObject, ObservableObject {
         clockPreflightOpcode = nil
         clockPreflightConnectionGeneration = nil
         preflightAfterContactOff = nil
+        preflightContactEpoch = nil
+        preflightContactScope = nil
         clockPreflightPendingHistoryStart = false
         clockPreflightCompletedGeneration = nil
         clockPreflightResponse = nil
@@ -8186,6 +8231,13 @@ final class BandLink: NSObject, ObservableObject {
         // Snapshot at request initiation, never at response delivery: a delayed
         // reply to a pre-OFF request cannot establish post-OFF ordering.
         preflightAfterContactOff = liveContactFence.currentOffRevision
+        preflightContactEpoch = liveContactFence.epoch
+        preflightContactScope = contactOrderingScope
+        // A normal post-reset preflight already serves as the bounded read.
+        if preflightContactScope != nil, preflightAfterContactOff != nil,
+           pendingContactClockEpoch == preflightContactEpoch {
+            pendingContactClockEpoch = nil
+        }
         clockPreflightContinuing = continuing
         clockPreflightPendingHistoryStart = true
         clockPreflightLastOutcomeForTesting = nil
@@ -8233,10 +8285,16 @@ final class BandLink: NSObject, ObservableObject {
             isOffloadActive: drainStartedAt != nil
         )
         lastClockDriftObservation = obs
-        liveContactFence.noteClock(scope: authenticatedContactScope, unix: clock.strapUnix, uptime: ProcessInfo.processInfo.systemUptime,
-                                   plausible: obs.isCrystalDriftPlausible && clock.evidenceSource == .physicalCapture0x0B
-                                       && (clock.subsecQ15.map { $0 < 32768 } ?? true),
-                                   requestedAfterOff: preflightAfterContactOff)
+        // A correlated preflight begun before a qualified reset must not
+        // restore the old era's contact anchor. Keep history policy unchanged.
+        if preflightContactEpoch == liveContactFence.epoch,
+           preflightContactScope == contactOrderingScope {
+            liveContactFence.noteClock(scope: contactOrderingScope, unix: clock.strapUnix, subsecQ15: clock.subsecQ15,
+                                       uptime: contactOrderingUptime,
+                                       plausible: obs.isCrystalDriftPlausible && clock.evidenceSource == .physicalCapture0x0B
+                                           && (clock.subsecQ15.map { $0 < 32768 } ?? true),
+                                       requestedAfterOff: preflightAfterContactOff)
+        }
         if obs.isCrystalDriftPlausible {
             dataRangeFallbackDater.noteRtcSynchronized()
         } else {
@@ -8257,7 +8315,7 @@ final class BandLink: NSObject, ObservableObject {
             let firstUnsent = commandInFlight ? 1 : 0
             if firstUnsent < commandQueue.count {
                 let retained = commandQueue[firstUnsent...].filter {
-                    $0.opcode != opcode || $0.generation != connectionGeneration
+                    $0.contactClockReanchorID != nil || $0.opcode != opcode || $0.generation != connectionGeneration
                 }
                 commandQueue.replaceSubrange(firstUnsent..., with: retained)
             }
@@ -8268,11 +8326,14 @@ final class BandLink: NSObject, ObservableObject {
         clockPreflightOpcode = nil
         clockPreflightConnectionGeneration = nil
         preflightAfterContactOff = nil
+        preflightContactEpoch = nil
+        preflightContactScope = nil
         clockPreflightPendingHistoryStart = false
         clockPreflightContinuing = false
         clockPreflightCompletedGeneration = connectionGeneration
         clockPreflightLastOutcomeForTesting = outcome
         BLEDiagnosticLog.shared.log("GET_CLOCK preflight outcome=\(outcome) gen=\(connectionGeneration)")
+        defer { startPendingContactClockReanchorIfReady() }
         guard hrBondConfirmed, peripheral?.state == .connected else { return }
         if isSavingHistory {
             if foregroundHistoryIntent.pendingAt == nil, historyRestartWork == nil {
@@ -8295,6 +8356,9 @@ final class BandLink: NSObject, ObservableObject {
         clockPreflightResponse = nil
         clockPreflightOpcode = BandCommand.getClock.rawValue
         clockPreflightConnectionGeneration = connectionGeneration
+        preflightAfterContactOff = liveContactFence.currentOffRevision
+        preflightContactEpoch = liveContactFence.epoch
+        preflightContactScope = contactOrderingScope
         clockPreflightPendingHistoryStart = true
         clockPreflightContinuing = false
         clockPreflightLastOutcomeForTesting = nil
@@ -8311,6 +8375,160 @@ final class BandLink: NSObject, ObservableObject {
         clockPreflightExchange?.noteWrite()
         completeClockPreflightIfReady()
     }
+
+    // Contact-only GET_CLOCK uses the verified opcode and the same
+    // correlated ATT write + final response requirements as preflight.
+    // Never start history, change history dating, or claim wearing here.
+    private var contactClockRecoveryIdle: Bool {
+        firmwareBLELease == nil && status.isReady && !explicitlyDisconnected &&
+            !pickerMode && pendingPairID == nil && hrBondConfirmed &&
+            foregroundHistoryIntent.pendingAt == nil && backgroundSyncCompletion == nil &&
+            !preparingHistoryAfterHello && !clockPreflightPendingHistoryStart && drainStartedAt == nil && historyAbortReason == nil &&
+            historyRestartWork == nil && !isSavingHistory && !isAnalyzingHistory &&
+            !historyRecoveryRunning && pendingHistoryFlushes == 0 &&
+            captureWriter == nil && rawCaptureWriter == nil && !rawIMUCaptureActive
+    }
+
+    private func startPendingContactClockReanchorIfReady() {
+        guard let epoch = pendingContactClockEpoch else { return }
+        guard epoch == liveContactFence.epoch, explicitOffBody,
+              let offRevision = liveContactFence.currentOffRevision else {
+            pendingContactClockEpoch = nil
+            return
+        }
+        let uptime = contactOrderingUptime
+        guard contactClockReanchor == nil, contactClockRecoveryIdle, uptime.isFinite,
+              let scope = contactOrderingScope, clockPreflightCompletedGeneration == connectionGeneration,
+              !commandInFlight, commandQueue.isEmpty, currentWriteID == nil, !commandWriteTimedOut else { return }
+        #if DEBUG
+        let fixture = peripheral == nil && contactClockFixtureScope != nil
+        #else
+        let fixture = false
+        #endif
+        guard fixture || commandCharacteristic != nil else { return }
+        // One attempt for the accepted reset era. Failure leaves OFF in
+        // place, with no retry loop or unsolicited drain.
+        pendingContactClockEpoch = nil
+        let id = UUID()
+        contactClockReanchor = ContactClockReanchor(id: id, scope: scope, epoch: epoch,
+                                                     offRevision: offRevision, startedUptime: uptime)
+        let deadline = DispatchWorkItem { [weak self] in self?.retireContactClockReanchor(id: id) }
+        contactClockReanchorDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: deadline)
+        #if DEBUG
+        if fixture {
+            let seq = commandSeq
+            commandSeq &+= 1
+            noteContactClockReanchorDispatch(id: id, sequence: seq)
+            return
+        }
+        #endif
+        enqueuePendingCommand(PendingCommand(
+            opcode: BandCommand.getClock.rawValue, body: [0x00], expectResponse: true,
+            priority: .high, generation: connectionGeneration,
+            onWrite: { [weak self] in self?.noteContactClockReanchorWrite(id: id) },
+            contactClockReanchorID: id
+        ))
+    }
+
+    private func noteContactClockReanchorDispatch(id: UUID, sequence: UInt8) {
+        guard var request = contactClockReanchor, request.id == id,
+              request.exchange == nil else { return }
+        request.sequence = sequence
+        request.exchange = HistoryCommandExchange(sequence: sequence)
+        contactClockReanchor = request
+    }
+
+    private func noteContactClockReanchorWrite(id: UUID) {
+        guard var request = contactClockReanchor, request.id == id,
+              request.exchange != nil else { return }
+        request.exchange?.noteWrite()
+        contactClockReanchor = request
+        completeContactClockReanchorIfReady()
+    }
+
+    private func noteContactClockReanchorResponse(_ result: BandCommandResult, inner: [UInt8]) {
+        guard hrBondConfirmed,
+              result.commandOpcode == BandCommand.getClock.rawValue, !result.isPending,
+              var request = contactClockReanchor,
+              request.scope == contactOrderingScope,
+              request.exchange?.receive(sequence: result.originSequence, success: result.isSuccess) == true else { return }
+        request.response = result.isSuccess ? Gen5ClockResponse.decodeFromCommandResponse(inner) : nil
+        contactClockReanchor = request
+        completeContactClockReanchorIfReady()
+    }
+
+    private func completeContactClockReanchorIfReady() {
+        guard let request = contactClockReanchor, let exchange = request.exchange,
+              exchange.written, let response = exchange.response else { return }
+        retireContactClockReanchor(id: request.id)
+        let uptime = contactOrderingUptime
+        guard contactClockRecoveryIdle, uptime.isFinite, uptime >= request.startedUptime,
+              uptime - request.startedUptime <= 2.5,
+              response == .accepted, let clock = request.response,
+              request.scope == contactOrderingScope, request.epoch == liveContactFence.epoch,
+              request.offRevision == liveContactFence.currentOffRevision, explicitOffBody,
+              clock.evidenceSource == .physicalCapture0x0B,
+              clock.subsecQ15.map({ $0 < 32768 }) ?? true else { return }
+        // Reuse the plausibility bound on a value copy: no history
+        // drift/fallback state changes from contact-only evidence.
+        var detector = clockDriftDetector
+        let observation = detector.observe(phoneUnix: Int(Date().timeIntervalSince1970),
+                                           strapUnix: Int(clock.strapUnix), isOffloadActive: drainStartedAt != nil)
+        guard observation.isCrystalDriftPlausible else { return }
+        liveContactFence.noteClock(scope: request.scope, unix: clock.strapUnix,
+                                   subsecQ15: clock.subsecQ15, uptime: uptime,
+                                   plausible: true, requestedAfterOff: request.offRevision)
+    }
+
+    private func retireContactClockReanchor(id: UUID) {
+        guard contactClockReanchor?.id == id else { return }
+        contactClockReanchorDeadline?.cancel()
+        contactClockReanchorDeadline = nil
+        contactClockReanchor = nil
+        // Remove only this unissued read, never active ATT ownership,
+        // history or ACK commands. The normal write deadline owns ATT.
+        let firstUnsent = commandInFlight ? 1 : 0
+        if firstUnsent < commandQueue.count {
+            let retained = commandQueue[firstUnsent...].filter { $0.contactClockReanchorID != id }
+            commandQueue.replaceSubrange(firstUnsent..., with: retained)
+        }
+    }
+
+    #if DEBUG
+    func configureContactClockFixtureForTesting(peer: UUID, uptime: TimeInterval) {
+        precondition(peripheral == nil)
+        setAuthenticatedForTesting(true)
+        contactClockFixtureScope = .init(peer: peer, generation: connectionGeneration,
+                                        clockRevision: historyClock.revision)
+        contactClockFixtureUptime = uptime
+    }
+    func setContactClockFixtureUptimeForTesting(_ uptime: TimeInterval) {
+        precondition(peripheral == nil && contactClockFixtureScope != nil)
+        contactClockFixtureUptime = uptime
+    }
+    func setContactClockFixtureSavingForTesting(_ saving: Bool) {
+        precondition(peripheral == nil && contactClockFixtureScope != nil)
+        isSavingHistory = saving
+    }
+    func setContactClockFixtureForegroundIntentForTesting(_ pending: Bool) {
+        precondition(peripheral == nil && contactClockFixtureScope != nil)
+        if pending { _ = foregroundHistoryIntent.activate(at: Date()) }
+        else { foregroundHistoryIntent.deactivate() }
+    }
+    func servicePendingContactClockFixtureForTesting(simulateAutomaticHistoryDue: Bool = false) {
+        precondition(peripheral == nil && contactClockFixtureScope != nil)
+        // Substitute only a synthetic history admission for the real radio.
+        // Production and fixture share the same history-first sequencing.
+        serviceHistoryAdmissionThenContact {
+            if simulateAutomaticHistoryDue { isSavingHistory = true }
+        }
+    }
+    var contactClockReanchorSequenceForTesting: UInt8? { contactClockReanchor?.sequence }
+    func completeContactClockReanchorWriteForTesting() {
+        if let id = contactClockReanchor?.id { noteContactClockReanchorWrite(id: id) }
+    }
+    #endif
 
     private var probingHistoryStart: Bool {
         #if DEBUG
@@ -8432,19 +8650,28 @@ final class BandLink: NSObject, ObservableObject {
         readHistory()
     }
 
+    private func serviceHistoryAdmissionThenContact(_ admitHistory: () -> Void) {
+        // Preserve original history admission priority. The optional read
+        // observes the resulting actual idle/pending state, not a stale one.
+        admitHistory()
+        startPendingContactClockReanchorIfReady()
+    }
+
     private func refreshAutomaticHistoryIfDue() {
         let powerPolicy = refreshPowerBudgetPolicy()
         guard !powerPolicy.deferNonUrgentHistoryPolling, !ingestQuarantined else { return }
-        guard status.isReady, let peripheral, peripheral.state == .connected,
-              hrBondConfirmed, commandCharacteristic != nil, drainStartedAt == nil,
-              !isSavingHistory, !isAnalyzingHistory,
-              historyClock.permitsHistory(on: peripheral.identifier),
-              hasIncompleteHistory || HistorySyncPolicy.shouldSync(
-                  now: Date(),
-                  lastAttempt: lastSyncAttempt,
-                  emptyStreak: emptySyncStreak
-              ) else { return }
-        readHistory()
+        serviceHistoryAdmissionThenContact {
+            guard status.isReady, let peripheral, peripheral.state == .connected,
+                  hrBondConfirmed, commandCharacteristic != nil, drainStartedAt == nil,
+                  !isSavingHistory, !isAnalyzingHistory,
+                  historyClock.permitsHistory(on: peripheral.identifier),
+                  hasIncompleteHistory || HistorySyncPolicy.shouldSync(
+                      now: Date(),
+                      lastAttempt: lastSyncAttempt,
+                      emptyStreak: emptySyncStreak
+                  ) else { return }
+            readHistory()
+        }
     }
 
     private func armAutomaticSync() {
@@ -8539,6 +8766,9 @@ final class BandLink: NSObject, ObservableObject {
             beginClockPreflightAndDrain(continuing: continuing)
             return
         }
+        // Real history keeps its existing admission priority. Retire only
+        // the optional contact evidence, never a dispatched ATT slot.
+        if let id = contactClockReanchor?.id { retireContactClockReanchor(id: id) }
         // Evaluate the preceding raw-clean completion before startCaptureFile
         // advances the generation and this new drain marks history incomplete.
         // Derived hydration alone is not an unsaved raw record.
@@ -9325,7 +9555,10 @@ final class BandLink: NSObject, ObservableObject {
             historyRangeUsedRecords = nil
             historyRangePreflight?.noteDispatch(sequence: commandSeq)
         }
-        if clockPreflightPendingHistoryStart,
+        if let id = next.contactClockReanchorID {
+            noteContactClockReanchorDispatch(id: id, sequence: commandSeq)
+        }
+        if next.contactClockReanchorID == nil, clockPreflightPendingHistoryStart,
            clockPreflightConnectionGeneration == connectionGeneration,
            next.opcode == clockPreflightOpcode {
             clockPreflightExchange = HistoryCommandExchange(sequence: commandSeq)
@@ -9418,6 +9651,7 @@ final class BandLink: NSObject, ObservableObject {
                 return
             }
             self.pump()
+            self.startPendingContactClockReanchorIfReady()
         }
     }
 
@@ -11658,6 +11892,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             if uuid == BandUUID.commandFrom {
                 noteHistoryCommandResponse(cmdResult)
+                noteContactClockReanchorResponse(cmdResult, inner: inner)
                 if hrBondConfirmed,
                    clockPreflightPendingHistoryStart,
                    clockPreflightConnectionGeneration == connectionGeneration,
@@ -13163,8 +13398,8 @@ final class BandLink: NSObject, ObservableObject {
         guard packet.isValidLiveMutation else { return }
         let framed = innerType == BandPacket.hardwareEvent
         let wristEdge = packet.event == .wristOn || packet.event == .wristOff
-        let scope = authenticatedContactScope
-        let uptime = ProcessInfo.processInfo.systemUptime
+        let scope = contactOrderingScope
+        let uptime = contactOrderingUptime
         let contactTick = (framed && wristEdge && packet.payload.isEmpty)
             ? liveContactFence.tick(packet, scope: scope, uptime: uptime) : nil
         if wristEdge, packet.event == .wristOn, explicitOffBody,
@@ -13172,10 +13407,28 @@ final class BandLink: NSObject, ObservableObject {
             pendingPipelineDiagnostics.recordRejected("event_duplicate_or_late")
             return
         }
+        // An exact replay cannot repeat contact or capture side effects even
+        // when no clock anchor can order this event. This does not authorize ON.
+        if framed, wristEdge, !liveContactFence.admitWristReceipt(packet) {
+            pendingPipelineDiagnostics.recordRejected("event_duplicate_or_late")
+            return
+        }
         // Contact-only observation precedes independent opcode deduplication: an
         // earlier bad reset cannot suppress a later qualified marker in this fence.
         // Do not alter receipt ordering/dispatch on the actual clock/history path.
+        let contactEpochBefore = liveContactFence.epoch
         if framed { liveContactFence.observeClockMarker(packet, scope: scope, uptime: uptime) }
+        let qualifiedClockReset = liveContactFence.epoch != contactEpochBefore
+        if qualifiedClockReset && explicitOffBody {
+            pendingContactClockEpoch = liveContactFence.epoch
+        }
+        // The contact-only marker has its own existing qualification gate.
+        // A later SET_RTC can also release a pending RTC-loss hold.
+        defer {
+            if qualifiedClockReset || (framed && packet.event == .setRTC) {
+                startPendingContactClockReanchorIfReady()
+            }
+        }
         if framed, !wristEdge || contactTick != nil, let ts = packet.timestamp, ts > 0 {
             let dev = stressDeviceID ?? peripheral?.identifier.uuidString
             let subsec = packet.subsecQ15 ?? 0
@@ -14113,8 +14366,19 @@ extension BandLink: CBPeripheralDelegate {
         commandDeadline?.cancel()
         commandDeadline = nil
         if let error {
+            if let id = commandQueue.first?.contactClockReanchorID {
+                retireContactClockReanchor(id: id)
+                if !isAuthenticationError(error) {
+                    // Actual ATT failure callback owns this slot. The optional
+                    // evidence read failed; no retry and no history failure.
+                    completeCommandSent()
+                    return
+                }
+                // Authentication loss must still take the normal failure
+                // path below, not be hidden by the optional evidence read.
+            }
             if commandQueue.first?.opcode == BandCommand.clientHello.rawValue { helloExchange = nil }
-            if isAuthenticationError(error), helloAttempts < 2 {
+            if isAuthenticationError(error), commandQueue.first?.contactClockReanchorID == nil, helloAttempts < 2 {
                 helloAttempts += 1
                 if !hrBondConfirmed {
                     deviceSetupPhase = .awaitingSystemPairing
@@ -14240,7 +14504,7 @@ extension BandLink: CBPeripheralDelegate {
               !pickerMode, pendingPairID == nil, !commandInFlight, commandQueue.isEmpty,
               currentWriteID == nil, !commandWriteTimedOut,
               drainStartedAt == nil, historyAbortReason == nil, historyRestartWork == nil,
-              !clockPreflightPendingHistoryStart, backgroundSyncCompletion == nil,
+              !clockPreflightPendingHistoryStart, contactClockReanchor == nil, backgroundSyncCompletion == nil,
               !isSavingHistory, !isAnalyzingHistory, !historyRecoveryRunning,
               !historyRecoveryPending, !historyPersistenceStalled, !hasIncompleteHistory,
               !hasUnsavedArchiveRecords, pendingRevisionEntries.isEmpty, !revisionPersistenceFailed,

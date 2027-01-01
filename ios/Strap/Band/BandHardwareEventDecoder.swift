@@ -221,21 +221,42 @@ struct ExplicitOffEventFence {
         let clockRevision: Int
     }
     private(set) var epoch: UInt64 = 0
+    // Independent of clock-qualified chronological ordering. Keep a bounded
+    // receipt window per era; replacing this fence on link reset clears it.
+    private var wristReceiptEpoch: UInt64 = 0
+    private var wristReceipts: [BandHardwareEventPacket] = []
+
+    mutating func admitWristReceipt(_ packet: BandHardwareEventPacket) -> Bool {
+        guard packet.event == .wristOn || packet.event == .wristOff,
+              packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              let timestamp = packet.timestamp, timestamp > 0,
+              packet.subsecQ15 != nil, packet.sequenceRaw != nil else { return true }
+        if wristReceiptEpoch != epoch {
+            wristReceiptEpoch = epoch
+            wristReceipts.removeAll(keepingCapacity: true)
+        }
+        guard !wristReceipts.contains(packet) else { return false }
+        wristReceipts.append(packet)
+        if wristReceipts.count > 32 { wristReceipts.removeFirst() }
+        return true
+    }
+
     private var offRevision: UInt64 = 0
     var currentOffRevision: UInt64? { off == nil ? nil : offRevision }
-    private var anchor: (scope: Scope, unix: UInt32, uptime: TimeInterval, requestedAfterOff: UInt64?, retryAnchorID: UUID)?
+    private var anchor: (scope: Scope, unix: UInt32, subsecQ15: UInt16, uptime: TimeInterval, requestedAfterOff: UInt64?, retryAnchorID: UUID)?
     private var off: (scope: Scope?, tick: UInt64?, uptime: TimeInterval)?
 
     // Called only by the correlated HELLO / GET_CLOCK completion for this peer.
-    mutating func noteClock(scope: Scope?, unix: UInt32, uptime: TimeInterval, plausible: Bool, requestedAfterOff: UInt64? = nil) {
-        guard let scope, plausible && unix != 0 else { invalidateClock(uptime: uptime); return }
+    mutating func noteClock(scope: Scope?, unix: UInt32, subsecQ15: UInt16? = nil, uptime: TimeInterval, plausible: Bool, requestedAfterOff: UInt64? = nil) {
+        guard let scope, plausible && unix != 0, (subsecQ15.map { $0 < 32768 } ?? true) else { invalidateClock(uptime: uptime); return }
         if let old = anchor, old.scope != scope || unix < old.unix { epoch &+= 1 }
         if let prior = off, let tick = prior.tick, scope == prior.scope, UInt64(unix) < tick / 32768 {
             epoch &+= 1
             // A correlated clock read has positively demonstrated an era change.
             off = (nil, nil, prior.uptime)
         }
-        anchor = (scope, unix, uptime, requestedAfterOff, UUID())
+        // Unknown fractional time remains the conservative whole-second bound.
+        anchor = (scope, unix, subsecQ15 ?? 0, uptime, requestedAfterOff, UUID())
     }
 
     /// Read-only scheduling observation of the existing correlated band clock.
@@ -245,7 +266,7 @@ struct ExplicitOffEventFence {
         guard let scope, let anchor, anchor.scope == scope, anchor.unix != 0,
               uptime.isFinite, anchor.uptime.isFinite, anchor.uptime >= 0,
               uptime >= anchor.uptime else { return nil }
-        let deviceNow = Double(anchor.unix) + (uptime - anchor.uptime)
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
         let ticks = (deviceNow * 32768).rounded(.down)
         let maximum = Double(UInt64(UInt32.max) * 32768 + 32767)
         guard ticks.isFinite, ticks > 0, ticks <= maximum else { return nil }
@@ -257,7 +278,7 @@ struct ExplicitOffEventFence {
               packet.hasExactFramedEnvelope, let ts = packet.timestamp, ts != 0,
               let sub = packet.subsecQ15, sub < 32768 else { return nil }
         // A correlated device-clock anchor can have a small offset from the phone.
-        let deviceNow = Double(anchor.unix) + (uptime - anchor.uptime)
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
         guard Double(ts) + Double(sub) / 32768 <= deviceNow else { return nil }
         return UInt64(ts) * 32768 + UInt64(sub)
     }
@@ -265,7 +286,7 @@ struct ExplicitOffEventFence {
     mutating func observeClockMarker(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) {
         guard packet.event == .rtcLost || packet.event == .setRTC || packet.event == .boot,
               let t = tick(packet, scope: scope, uptime: uptime), let anchor,
-              t / 32768 >= UInt64(anchor.unix) else { return }
+              t >= UInt64(anchor.unix) * 32768 + UInt64(anchor.subsecQ15) else { return }
         invalidateClock(uptime: uptime)
     }
 
