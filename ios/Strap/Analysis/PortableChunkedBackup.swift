@@ -695,7 +695,7 @@ enum PortableChunkedBackup {
         // Retain the verified preparation until the person explicitly discards
         // this private job. A verified Files read-back does not prove upload.
         // A relaunch / failed provider copy can resume the same saved date.
-        let output = try packageAuto(layout, repository: repository,
+        let output = try packageAuto(layout: layout, repository: repository,
                                      destinationDirectory: destinationDirectory,
                                      maxPartBytes: maxPartBytes,
                                      maxPartEntries: maxPartEntries,
@@ -895,7 +895,7 @@ enum PortableChunkedBackup {
         var totalPhysical: UInt64 = 0
         for path in paths {
             let url = repository.root.appendingPathComponent(path)
-            let size = try regularSize(url, maximum: path == marker ? maximumManifestBytes : ChunkedBackupRepository.chunkSize + 1)
+            let size = UInt64(try regularSize(url, maximum: path == marker ? maximumManifestBytes : ChunkedBackupRepository.chunkSize + 1))
             let (sum, overflow) = totalPhysical.addingReportingOverflow(size)
             guard !overflow else { throw failure("Multipart backup size overflow; saved preparation retained.") }
             totalPhysical = sum

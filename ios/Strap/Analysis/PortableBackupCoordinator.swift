@@ -21,14 +21,14 @@ final class PortableBackupCoordinator: ObservableObject {
     /// Thread-safe active-job indicator so background maintenance (e.g.
     /// `SleepRecoveryVault.compactLegacyFiles`) never races with a manual or
     /// portable backup/restore operation without hopping to `@MainActor`.
-    private static let activeLock = NSLock()
-    private static var _isAnyJobRunning = false
-    static var isAnyJobRunning: Bool {
+    nonisolated private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var _isAnyJobRunning = false
+    nonisolated static var isAnyJobRunning: Bool {
         activeLock.lock()
         defer { activeLock.unlock() }
         return _isAnyJobRunning
     }
-    private static func setAnyJobRunning(_ value: Bool) {
+    nonisolated private static func setAnyJobRunning(_ value: Bool) {
         activeLock.lock()
         _isAnyJobRunning = value
         activeLock.unlock()
