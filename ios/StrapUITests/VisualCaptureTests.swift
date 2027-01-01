@@ -669,9 +669,16 @@ final class VisualCaptureTests: XCTestCase {
                             includes: ["Archived walk fixture", "Dec 1, 2024"], in: app)
     }
 
-    func testSavedHistoryPeriodTypeEmptyAndResetUTC() throws {
+    // Back is a no-mutation interaction: its own fixture keeps this check
+    // independent of later period/type choices and their timing.
+    func testSavedHistoryBackKeepsPeriodUTC() throws {
         let app = openSavedHistoryFixture()
         assertSavedHistoryBackKeepsPeriod(in: app)
+    }
+
+    func testSavedHistoryPeriodTypeEmptyAndResetUTC() throws {
+        let app = openSavedHistoryFixture()
+        assertSavedHistoryDefaultFilters(in: app)
         chooseSavedHistoryFilter("type", option: "Cycling", key: "workout.cycling", in: app)
         let boundaryID = "running.savedWorkout.00000000-0000-0000-0000-000000000302"
         _ = savedHistoryRow(boundaryID, includes: ["Boundary ride fixture", "Nov 30, 2026"], in: app)
@@ -694,9 +701,21 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "Legacy type remains selected when its only row is older")
         app.buttons["Show all saved activities"].tap()
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        assertSavedHistoryDefaultFilters(in: app)
         _ = savedHistoryRow("running.savedLive.00000000-0000-0000-0000-000000000301",
                             includes: ["Measured live session"], in: app)
+        // Verify that the reset also retained the old archive before the
+        // independent archive-exclusion test opens the exact same fixture.
+        _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
+                            includes: ["Archived walk fixture"], in: app)
+    }
 
+    // This scenario starts from the same verified default filter state as
+    // the first reset. A fresh synthetic history prevents test-order coupling.
+    func testSavedHistoryOlderArchivePeriodExclusionAndResetUTC() throws {
+        let app = openSavedHistoryFixture()
+        assertSavedHistoryDefaultFilters(in: app)
+        let empty = element("running.history.noMatches", in: app)
         chooseSavedHistoryFilter("type", option: "Walk", key: "workout.walk", in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
                             includes: ["Archived walk fixture"], in: app)
@@ -704,8 +723,15 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(empty.waitForExistence(timeout: 5), "Older archive must be excluded by the period, not deleted")
         app.buttons["Show all saved activities"].tap()
         XCTAssertTrue(empty.waitForNonExistence(timeout: 5))
+        assertSavedHistoryDefaultFilters(in: app)
         _ = savedHistoryRow("running.savedWorkout.00000000-0000-0000-0000-000000000304",
                             includes: ["Archived walk fixture"], in: app)
+    }
+
+    private func assertSavedHistoryDefaultFilters(in app: XCUIApplication) {
+        let list = app.collectionViews["running.savedActivities"]
+        XCTAssertEqual(list.buttons["running.history.period"].label, "Period, All time")
+        XCTAssertEqual(list.buttons["running.history.type"].label, "Activity, All activities")
     }
 
     func testSavedHistoryKolkataLocalDayAndWeekBoundary() throws {
@@ -1170,6 +1196,320 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertTrue(outlook.waitForExistence(timeout: 8))
         try capture("training-plan", in: app, anchors: ["outlook": outlook])
     }
+
+
+    // The ordinary visual suite explicitly excludes this single method.
+    // It is invoked once on a separate newly created simulator whose identity
+    // the host verified before xcodebuild installed either app.
+    func testManualStrengthRepeatOnDisposableSimulator() throws {
+        #if DEBUG && targetEnvironment(simulator)
+        try requireDisposableStrengthSimulator()
+        executionTimeAllowance = 360
+        let name = "Fixture Lift A"
+        let sourceLabel = name + ", 2 sets · 16 reps · 960 kg"
+        let repeatedLabel = name + ", 3 sets · 24 reps · 1440 kg"
+
+        var app = launch()
+        try openStrengthHistory(in: app)
+        XCTAssertEqual(strengthRows(in: app).count, 0,
+                       "The disposable archive must be genuinely empty before any save")
+        try openStrengthDraft(in: app)
+        try chooseStrengthKind("Weightlifting", in: app)
+        let nameField = strengthNameField(kind: "Weightlifting", in: app)
+        try strengthTap(nameField, in: app, scroll: app.scrollViews.firstMatch,
+                        message: "The source name field must be reachable")
+        nameField.firstMatch.typeText(name + "\n")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5),
+                      "The name entry must finish before interacting with sets")
+        try strengthTap(app.buttons.matching(identifier: "+ ADD SET"), in: app,
+                        scroll: app.scrollViews.firstMatch, message: "Add the second source set")
+        try assertStrengthDraft(kind: "Weightlifting", name: name, sets: 2, in: app)
+        try closeStrengthDraft(save: true, in: app)
+        let sourceID = try strengthRowID(label: sourceLabel, in: app)
+        XCTAssertEqual(strengthRows(in: app).count, 1, "Only explicit Save creates the source row")
+
+        // Cancel the confirmation: default type, name and sets remain intact.
+        try openStrengthDraft(in: app)
+        try assertStrengthDraft(kind: "Lift", name: nil, sets: 1, in: app)
+        try chooseStrengthTemplate(sourceID, expand: true, confirm: false, in: app)
+        try assertStrengthDraft(kind: "Lift", name: nil, sets: 1, in: app)
+
+        // Confirming only fills a draft. Cancel the form and independently
+        // relaunch: no second activity may have reached the durable archive.
+        try chooseStrengthTemplate(sourceID, expand: false, confirm: true, in: app)
+        try assertStrengthDraft(kind: "Weightlifting", name: name, sets: 2, in: app)
+        try closeStrengthDraft(save: false, in: app)
+        XCTAssertEqual(try strengthRowID(label: sourceLabel, in: app), sourceID)
+        XCTAssertEqual(strengthRows(in: app).count, 1)
+        app.terminate()
+        app = launch()
+        try openStrengthHistory(in: app)
+        XCTAssertEqual(try strengthRowID(label: sourceLabel, in: app), sourceID)
+        XCTAssertEqual(strengthRows(in: app).count, 1, "Cancelled draft must not appear after relaunch")
+
+        // A new confirmed draft is editable. A third set changes its summary
+        // while the previously persisted activity retains its own identity.
+        try openStrengthDraft(in: app)
+        try chooseStrengthTemplate(sourceID, expand: true, confirm: true, in: app)
+        try assertStrengthDraft(kind: "Weightlifting", name: name, sets: 2, in: app)
+        try strengthTap(app.buttons.matching(identifier: "+ ADD SET"), in: app,
+                        scroll: app.scrollViews.firstMatch, message: "Edit the repeated draft")
+        try assertStrengthDraft(kind: "Weightlifting", name: name, sets: 3, in: app)
+        try closeStrengthDraft(save: true, in: app)
+        let repeatID = try strengthRowID(label: repeatedLabel, in: app)
+        XCTAssertNotEqual(repeatID, sourceID, "Repeat must save a new manual activity identity")
+        XCTAssertEqual(try strengthRowID(label: sourceLabel, in: app), sourceID)
+        XCTAssertEqual(strengthRows(in: app).count, 2)
+
+        app.terminate()
+        app = launch()
+        try openStrengthHistory(in: app)
+        XCTAssertEqual(try strengthRowID(label: sourceLabel, in: app), sourceID)
+        XCTAssertEqual(try strengthRowID(label: repeatedLabel, in: app), repeatID)
+        XCTAssertEqual(strengthRows(in: app).count, 2, "Both manual entries must survive relaunch, without duplication")
+        #else
+        XCTFail("Manual-strength acceptance is a DEBUG disposable-simulator test only")
+        #endif
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private enum StrengthAcceptanceFailure: Error { case admission, unreachable }
+
+    private func requireDisposableStrengthSimulator() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let requested = environment["STRAP_STRENGTH_DISPOSABLE_UUID"],
+              let expected = UUID(uuidString: requested),
+              requested.caseInsensitiveCompare(expected.uuidString) == .orderedSame else {
+            XCTFail("Missing or invalid host-verified disposable simulator identity")
+            throw StrengthAcceptanceFailure.admission
+        }
+
+        // The marker is not self-authenticating. Independently qualify the
+        // simulator runtime's actual device UUID and/or the runner's real
+        // CoreSimulator sandbox path; contradictory observations fail closed.
+        var observations = [UUID]()
+        if let raw = environment["SIMULATOR_UDID"] {
+            guard let actual = UUID(uuidString: raw),
+                  raw.caseInsensitiveCompare(actual.uuidString) == .orderedSame else {
+                XCTFail("Malformed simulator runtime identity")
+                throw StrengthAcceptanceFailure.admission
+            }
+            observations.append(actual)
+        }
+        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.pathComponents
+        let candidates = home.indices.filter { i in
+            i + 6 < home.count && home[i] == "CoreSimulator" && home[i + 1] == "Devices"
+                && home[i + 3] == "data" && home[i + 4] == "Containers"
+                && home[i + 5] == "Data" && home[i + 6] == "Application"
+        }
+        if !candidates.isEmpty {
+            guard candidates.count == 1, let i = candidates.first, i + 7 == home.count - 1,
+                  let actual = UUID(uuidString: home[i + 2]), UUID(uuidString: home[i + 7]) != nil else {
+                XCTFail("Malformed simulator runner sandbox identity")
+                throw StrengthAcceptanceFailure.admission
+            }
+            observations.append(actual)
+        }
+        guard !observations.isEmpty, observations.allSatisfy({ $0 == expected }) else {
+            XCTFail("Disposable host marker did not match the actual simulator; no app was launched")
+            throw StrengthAcceptanceFailure.admission
+        }
+    }
+
+    private func strengthRows(in app: XCUIApplication) -> XCUIElementQuery {
+        app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "manual.row."))
+    }
+
+    private func strengthHistoryScroll(in app: XCUIApplication) -> XCUIElement {
+        // SwiftUI List can expose its scrolling container as a collection or
+        // a table depending on the simulator's accessibility implementation.
+        if app.collectionViews.firstMatch.exists { return app.collectionViews.firstMatch }
+        return app.tables.firstMatch
+    }
+
+    private func strengthTap(_ query: XCUIElementQuery, in app: XCUIApplication,
+                             scroll: XCUIElement? = nil, message: String) throws {
+        let target = query.firstMatch
+        if let scroll {
+            guard scroll.exists else {
+                XCTFail("Missing scrolling container: " + message)
+                throw StrengthAcceptanceFailure.unreachable
+            }
+            func visible() -> Bool {
+                guard query.count == 1, target.exists, target.isHittable else { return false }
+                let r = target.frame
+                let viewport = scroll.frame.intersection(app.frame)
+                let bars = app.navigationBars
+                let navBottom = bars.count == 1 && bars.firstMatch.exists
+                    ? bars.firstMatch.frame.maxY : viewport.minY
+                return !r.isNull && !r.isEmpty && !r.isInfinite &&
+                    r.minX.isFinite && r.minY.isFinite && r.maxX.isFinite && r.maxY.isFinite &&
+                    !viewport.isNull && !viewport.isEmpty && viewport.contains(r) && r.minY >= navBottom
+            }
+            // If a lazy view does not yet expose the target, first move
+            // toward the top a bounded number of times; then reveal forward.
+            // No repeated tap or coordinate-based action is permitted.
+            for _ in 0..<3 {
+                if visible() || target.exists { break }
+                scroll.swipeDown()
+            }
+            for _ in 0..<12 {
+                if visible() { break }
+                let top = app.navigationBars.firstMatch.exists
+                    ? app.navigationBars.firstMatch.frame.maxY : scroll.frame.minY
+                if target.exists, target.frame.minY < max(top, scroll.frame.minY) {
+                    scroll.swipeDown()
+                } else {
+                    scroll.swipeUp()
+                }
+            }
+            guard visible() else {
+                XCTFail("The unique control must be fully visible before tapping: " + message)
+                throw StrengthAcceptanceFailure.unreachable
+            }
+        } else {
+            guard target.waitForExistence(timeout: 8), query.count == 1 else {
+                XCTFail("Missing or ambiguous control: " + message)
+                throw StrengthAcceptanceFailure.unreachable
+            }
+            assertHittable(target, message)
+            guard target.isHittable, app.frame.contains(target.frame) else {
+                XCTFail("Control is not fully reachable: " + message)
+                throw StrengthAcceptanceFailure.unreachable
+            }
+        }
+        target.tap() // One semantic tap, never a coordinate or retry.
+    }
+
+    private func openStrengthHistory(in app: XCUIApplication) throws {
+        selectTab("more", in: app)
+        try strengthTap(app.buttons.matching(identifier: "more.dataImportExport"), in: app,
+                        scroll: app.scrollViews.firstMatch, message: "Open Data Import & Export")
+        XCTAssertTrue(app.navigationBars["Data Import & Export"].waitForExistence(timeout: 8))
+        let history = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Manual Activity History & Merges"))
+        try strengthTap(history, in: app, scroll: app.scrollViews.firstMatch,
+                        message: "Open actual Manual Activity History & Merges")
+        XCTAssertTrue(app.navigationBars["Manual activity history"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["manual.history.add"].waitForExistence(timeout: 5))
+    }
+
+    private func openStrengthDraft(in app: XCUIApplication) throws {
+        try strengthTap(app.buttons.matching(identifier: "manual.history.add"), in: app,
+                        message: "Open actual Add entry form")
+        XCTAssertTrue(app.navigationBars["ADD ACTIVITY"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["manual.activityPicker"].waitForExistence(timeout: 5))
+    }
+
+    private func closeStrengthDraft(save: Bool, in app: XCUIApplication) throws {
+        let title = app.navigationBars["ADD ACTIVITY"]
+        try strengthTap(title.buttons.matching(identifier: save ? "Save" : "Cancel"), in: app,
+                        message: save ? "Explicitly save a new manual entry" : "Cancel only the unsaved draft")
+        XCTAssertTrue(title.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["manual.history.add"].waitForExistence(timeout: 8))
+    }
+
+    private func chooseStrengthKind(_ name: String, in app: XCUIApplication) throws {
+        try strengthTap(app.buttons.matching(identifier: "manual.activityPicker"), in: app,
+                        scroll: app.scrollViews.firstMatch, message: "Choose a nondefault strength type")
+        let search = app.textFields.matching(identifier: "manual.activitySearch")
+        try strengthTap(search, in: app, scroll: app.scrollViews.firstMatch,
+                        message: "Search actual activity choices")
+        search.firstMatch.typeText(name)
+        let option = app.buttons.matching(NSPredicate(format: "label == %@", name))
+        try strengthTap(option, in: app, message: "Select the unique " + name + " choice")
+        XCTAssertTrue(app.navigationBars["SELECT ACTIVITY"].waitForNonExistence(timeout: 8))
+    }
+
+    private func strengthNameField(kind: String, in app: XCUIApplication) -> XCUIElementQuery {
+        app.textFields.matching(NSPredicate(format: "placeholderValue == %@ OR label == %@", kind, kind))
+    }
+
+    private func assertStrengthDraft(kind: String, name: String?, sets: Int, in app: XCUIApplication) throws {
+        let picker = app.buttons["manual.activityPicker"]
+        XCTAssertTrue(picker.exists)
+        XCTAssertTrue(picker.label.contains(kind), "The exact selected strength type must be preserved")
+        let names = strengthNameField(kind: kind, in: app)
+        XCTAssertEqual(names.count, 1)
+        let actualName = names.firstMatch.value as? String
+        if let name { XCTAssertEqual(actualName, name) }
+        else { XCTAssertTrue(actualName == "" || actualName == kind, "The default draft name remains empty") }
+
+        let volume = "\(sets) sets · \(8 * sets) reps · \((8 * 60) * sets) kg total volume"
+        let total = app.staticTexts[volume]
+        let scroll = app.scrollViews.firstMatch
+        guard scroll.exists else { throw StrengthAcceptanceFailure.unreachable }
+        // Scroll without tapping any set or changing a value. Require the
+        // actual total label below the sheet bar, not merely an AX match.
+        for _ in 0..<12 {
+            let viewport = scroll.frame.intersection(app.frame)
+            let top = app.navigationBars["ADD ACTIVITY"].frame.maxY
+            if total.exists, viewport.contains(total.frame), total.frame.minY >= top { break }
+            if total.exists, total.frame.minY < top { scroll.swipeDown() }
+            else { scroll.swipeUp() }
+        }
+        XCTAssertTrue(total.exists, "Exact set count, repetitions and volume must match")
+        XCTAssertTrue(scroll.frame.intersection(app.frame).contains(total.frame))
+        XCTAssertGreaterThanOrEqual(total.frame.minY, app.navigationBars["ADD ACTIVITY"].frame.maxY)
+        let fields = app.textFields.matching(NSPredicate(format: "placeholderValue == %@ OR label == %@", "kg", "kg"))
+        XCTAssertEqual(fields.count, sets, "Each set retains its own explicit load field")
+        for field in fields.allElementsBoundByIndex {
+            XCTAssertEqual(field.value as? String, "60", "The copied source load is 60 kg, not a measurement")
+        }
+        XCTAssertTrue(app.navigationBars["ADD ACTIVITY"].buttons["Save"].isEnabled)
+    }
+
+    private func chooseStrengthTemplate(_ sourceID: String, expand: Bool, confirm: Bool, in app: XCUIApplication) throws {
+        let template = app.buttons.matching(identifier: "manual.strengthRepeat.template." + sourceID)
+        // The actual form starts collapsed; cancelling the confirmation does
+        // not close it. Do not toggle based on an offscreen AX observation.
+        if expand {
+            let group = app.buttons.matching(NSPredicate(format: "label == %@", "Repeat a previous strength log"))
+            try strengthTap(group, in: app, scroll: app.scrollViews.firstMatch,
+                            message: "Expand the actual repeat-strength disclosure")
+        }
+        try strengthTap(template, in: app, scroll: app.scrollViews.firstMatch,
+                        message: "Select the template bound to the original saved activity")
+        let action = app.buttons["Use as starting point"]
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        // Match only the modal container that actually exposes this action,
+        // never the underlying form's separately named Cancel button.
+        let sheets = app.sheets.containing(.button, identifier: "Use as starting point")
+        let alerts = app.alerts.containing(.button, identifier: "Use as starting point")
+        guard sheets.count + alerts.count == 1 else {
+            XCTFail("Confirmation must expose one identifiable modal container")
+            throw StrengthAcceptanceFailure.unreachable
+        }
+        let dialog = sheets.count == 1 ? sheets.firstMatch : alerts.firstMatch
+        let apply = dialog.buttons.matching(identifier: "Use as starting point")
+        XCTAssertEqual(apply.count, 1, "No activity may be copied without the real confirmation")
+        try strengthTap(confirm ? apply : dialog.buttons.matching(identifier: "Cancel"),
+                        in: app, message: confirm ? "Confirm editable starting values" : "Cancel confirmation")
+        XCTAssertTrue(action.waitForNonExistence(timeout: 5))
+    }
+
+    private func strengthRowID(label: String, in app: XCUIApplication) throws -> String {
+        let matches = strengthRows(in: app).matching(NSPredicate(format: "label == %@", label))
+        let row = matches.firstMatch
+        let list = strengthHistoryScroll(in: app)
+        guard list.exists else { throw StrengthAcceptanceFailure.unreachable }
+        // This is a read-only reveal, not a selection toggle.
+        for _ in 0..<6 {
+            if matches.count == 1, row.exists, row.isHittable { break }
+            if row.exists, row.frame.minY < app.navigationBars["Manual activity history"].frame.maxY {
+                list.swipeDown()
+            } else {
+                list.swipeUp()
+            }
+        }
+        XCTAssertEqual(matches.count, 1, "Exactly one saved row must have the expected label")
+        XCTAssertTrue(row.exists)
+        let prefix = "manual.row."
+        XCTAssertTrue(row.identifier.hasPrefix(prefix))
+        let value = String(row.identifier.dropFirst(prefix.count))
+        _ = try XCTUnwrap(UUID(uuidString: value))
+        return value
+    }
+    #endif
 
     private func launch(preview: Bool = true, arguments: [String] = [], timeZone: String = "UTC") -> XCUIApplication {
         let app = XCUIApplication()
