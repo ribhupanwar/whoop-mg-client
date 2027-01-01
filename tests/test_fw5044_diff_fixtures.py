@@ -91,6 +91,29 @@ class Fw5044DeepDiffFixtureTests(unittest.TestCase):
         self.assertTrue(aud["rrq_hlp_excluded_from_physio"])
         self.assertFalse(aud["claims_exhaustive_semantic_understanding"])
 
+    def test_advanced_rd_targets_1_to_10_invariants(self):
+        rd = self.data["advanced_rd_targets_1_to_10"]
+        self.assertTrue(rd["wd_v5_minus40_is_sole_literal_in_image"])
+        self.assertFalse(rd["wd_v5_minus40_struct_field_proved"])
+        self.assertEqual(rd["spectral_helper_0x0bf29c_role"], "synthetic_3_harmonic_test_generator")
+        self.assertEqual(rd["sigproc_hr_main_added_or_removed_floats"], 0)
+        self.assertEqual(rd["hr_extractor_added_floats"], [])
+        hv = rd["high_vfp_outside_sigproc"]
+        self.assertEqual(
+            hv["heartkey_excluded"] + hv["newlib_libm_dtoa"] + hv["pre_0xa7000"] + hv["other_0xc65_0xe20"],
+            hv["total"],
+        )
+        cs = rd["cross_sensor_consistency_2_5m"]
+        self.assertEqual(cs["hr0_with_nonempty_rr"], 0)
+        self.assertGreater(cs["hr_alt_diff_ge10_with_b5_1"] / cs["hr_alt_diff_ge10"], 0.90)
+        ps = rd["psnr_ablation_irls_valid_ne_neg128"]
+        self.assertLess(ps["delta_psnrA"], 0.0)
+        self.assertLess(ps["day_clustered_95ci"][1], 0.0)
+        self.assertFalse(ps["promoted_to_production"])
+        ma = rd["motionless_awake_vs_sleep2"]
+        self.assertFalse(ma["clinical_psg_ground_truth"])
+        self.assertAlmostEqual(ma["auc_neg_skin_temp"][0], ma["auc_neg_skin_temp"][1], delta=0.01)
+
 
 if __name__ == "__main__":
     unittest.main()

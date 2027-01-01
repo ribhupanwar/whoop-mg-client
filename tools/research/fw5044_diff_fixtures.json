@@ -140,6 +140,66 @@
     "rrq_hlp_excluded_from_physio": true,
     "claims_exhaustive_semantic_understanding": false
   },
+  "advanced_rd_targets_1_to_10": {
+    "wd_v5_minus40_is_sole_literal_in_image": true,
+    "wd_v5_minus40_hits_50_41": 0,
+    "wd_v5_minus40_hits_50_44": 1,
+    "wd_v5_minus40_arg0_offset": "0x20",
+    "wd_v5_minus40_struct_field_proved": false,
+    "spectral_helper_0x0bf29c_role": "synthetic_3_harmonic_test_generator",
+    "spectral_helper_test_table_va": "0x00167a5c",
+    "sigproc_hr_main_shared_floats": 10,
+    "sigproc_hr_main_added_or_removed_floats": 0,
+    "hr_extractor_dropped_floats": [-200.0, 0.2, 0.6, 0.7, 0.8, 0.9],
+    "hr_extractor_added_floats": [],
+    "high_vfp_outside_sigproc": {
+      "heartkey_excluded": 32,
+      "newlib_libm_dtoa": 17,
+      "pre_0xa7000": 15,
+      "other_0xc65_0xe20": 5,
+      "total": 69
+    },
+    "cross_sensor_consistency_2_5m": {
+      "total_rows": 2503129,
+      "hr0_total": 1323,
+      "hr0_with_nonempty_rr": 0,
+      "rr_invalid_slot_mask_nonzero": 0,
+      "rr_padding_invalid": 0,
+      "rr_declared_len_mismatch_unmasked": 0,
+      "stuck_skin_runs_ge60s": 0,
+      "hr_alt_diff_ge10": 10926,
+      "hr_alt_diff_ge10_with_b5_1": 9965
+    },
+    "psnr_ablation_irls_valid_ne_neg128": {
+      "n_train": 175020,
+      "n_holdout": 175020,
+      "auc_sq_only": 0.72569,
+      "auc_sq_b5": 0.74916,
+      "auc_sq_b5_psnrA": 0.71076,
+      "delta_psnrA": -0.03841,
+      "day_clustered_95ci": [-0.05166, -0.01978],
+      "reverse_delta_psnrA": -0.03413,
+      "corr_psnrA_psnrB": 0.9989,
+      "promoted_to_production": false
+    },
+    "prospective_hr0_onset": {
+      "n_pos_isolated_full_window": 22,
+      "n_neg": 1355,
+      "auc_cooling_60_300": 0.5942,
+      "auc_abs_daux_negctrl": 0.6056,
+      "auc_sq_m60": 0.6554
+    },
+    "motionless_awake_vs_sleep2": {
+      "half1_n": 9943,
+      "half2_n": 9943,
+      "auc_hr": [0.895, 0.8674],
+      "auc_sq": [0.7858, 0.7958],
+      "auc_neg_skin_temp": [0.7779, 0.7796],
+      "auc_thermal_grad": [0.7091, 0.6674],
+      "auc_daux_signed": [0.3083, 0.3559],
+      "clinical_psg_ground_truth": false
+    }
+  },
   "r17_heartkey_unchanged": {
     "fn_09883a_matched_50_44_va": "0x09e2da",
     "inner23_zero_matched_50_44_va": "0x0c85f4"
