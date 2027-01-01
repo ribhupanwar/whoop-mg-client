@@ -10827,7 +10827,7 @@ final class BandLink: NSObject, ObservableObject {
         }
         let encoder = JSONEncoder()
         if let previous = summary {
-            try SleepRecoveryVault.preserve(encoder.encode(previous), key: Keys.summary)
+            try SleepRecoveryVault.preserve(encoder.encode(previous), key: Keys.summary, compress: true)
         }
         let overrides = UserDefaults.standard.dictionary(forKey: SleepCorrectionStore.defaultsKey) as? [String: [Int]] ?? [:]
         let restored = candidate.session.applyingSavedBounds(overrides)
@@ -10851,7 +10851,7 @@ final class BandLink: NSObject, ObservableObject {
         if let withWake = SavedBandMetrics.restoringManualWake(in: updated, defaults: .standard) {
             updated = withWake
         }
-        try SleepRecoveryVault.preserve(encoder.encode(updated), key: Keys.summary)
+        try SleepRecoveryVault.preserve(encoder.encode(updated), key: Keys.summary, compress: true)
         summary = updated
         noteWakeActionPublication(.savedWindow)
         lastSleepAnalysis = nil

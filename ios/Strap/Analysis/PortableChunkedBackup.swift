@@ -85,11 +85,14 @@ enum PortableChunkedBackup {
         case incomplete(UUID?)
     }
 
-    /// A verified local ZIP and the exact immutable preparation it represents.
-    /// Delayed external completion must not clear a different pending job.
+    /// A verified local backup (single classic ZIP or multipart directory) and
+    /// the exact immutable preparation it represents. Delayed external
+    /// completion must not clear a different pending job.
     struct PreparedExport: Sendable {
         let url: URL
         let snapshotCreatedAt: Date
+        let isMultipart: Bool
+        let partCount: Int
         fileprivate let jobID: UUID
         fileprivate let manifestSHA256: String
         fileprivate let snapshotID: String
@@ -97,9 +100,12 @@ enum PortableChunkedBackup {
         private let archiveSHA256: String
 
         fileprivate init(url: URL, jobID: UUID, manifestSHA256: String, snapshotID: String,
-                         snapshotCreatedAt: Date, archiveRecord: PersistenceDiagnostics.FileRecord) {
+                         snapshotCreatedAt: Date, archiveRecord: PersistenceDiagnostics.FileRecord,
+                         isMultipart: Bool = false, partCount: Int = 1) {
             self.url = url
             self.snapshotCreatedAt = snapshotCreatedAt
+            self.isMultipart = isMultipart
+            self.partCount = partCount
             self.jobID = jobID
             self.manifestSHA256 = manifestSHA256
             self.snapshotID = snapshotID
@@ -623,7 +629,11 @@ enum PortableChunkedBackup {
         return try finish(root: pending(support), cancellation: cancellation, destinationDirectory: destinationDirectory)
     }
 
-    private static func finish(root: URL, cancellation: Progress?, destinationDirectory: URL) throws -> PreparedExport {
+    static func finish(root: URL, cancellation: Progress?, destinationDirectory: URL,
+                       maxSingleZIPBytes: UInt64 = maximumPhysicalZIPBytes,
+                       maxSingleZIPEntries: Int = maximumPhysicalEntries,
+                       maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
+                       maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries) throws -> PreparedExport {
         try check(cancellation)
         var ready = try readReady(root)
         let folder = root.appendingPathComponent("snapshot", isDirectory: true)
@@ -645,7 +655,8 @@ enum PortableChunkedBackup {
             }
             total += UInt64(file.bytes)
         }
-        let repository = ChunkedBackupRepository(root: root.appendingPathComponent("repository", isDirectory: true))
+        var repository = ChunkedBackupRepository(root: root.appendingPathComponent("repository", isDirectory: true))
+        repository.compressionLevel = 6
         // A completed commit can be reused from the exact same saved snapshot.
         // If the persisted index is damaged, rebuild from the verified source.
         let expectedByPath = Dictionary(uniqueKeysWithValues: expected.map { ($0.path, $0) })
@@ -684,11 +695,29 @@ enum PortableChunkedBackup {
         // Retain the verified preparation until the person explicitly discards
         // this private job. A verified Files read-back does not prove upload.
         // A relaunch / failed provider copy can resume the same saved date.
-        let url = try package(layout, repository: repository, cancellation: cancellation,
-                              destinationDirectory: destinationDirectory, alreadyVerified: true)
-        let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "archive", cancellation: cancellation)
-        return PreparedExport(url: url, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
-                              snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt, archiveRecord: record)
+        let output = try packageAuto(layout: layout, repository: repository,
+                                     destinationDirectory: destinationDirectory,
+                                     maxPartBytes: maxPartBytes,
+                                     maxPartEntries: maxPartEntries,
+                                     maxSingleZIPBytes: maxSingleZIPBytes,
+                                     maxSingleZIPEntries: maxSingleZIPEntries,
+                                     cancellation: cancellation,
+                                     alreadyVerified: true)
+        switch output {
+        case .singleZIP(let url):
+            let record = try PersistenceDiagnostics.fileRecord(url, relativePath: "archive", cancellation: cancellation)
+            return PreparedExport(url: url, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
+                                  snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt,
+                                  archiveRecord: record, isMultipart: false, partCount: 1)
+        case .multipart(let directoryURL, let partCount, _):
+            let manifestURL = directoryURL.appendingPathComponent(MultipartBackupArchive.manifestName)
+            let record = try PersistenceDiagnostics.fileRecord(manifestURL,
+                                                               relativePath: MultipartBackupArchive.manifestName,
+                                                               cancellation: cancellation)
+            return PreparedExport(url: directoryURL, jobID: ready.jobID, manifestSHA256: ready.manifestSHA256,
+                                  snapshotID: layout.snapshot.id, snapshotCreatedAt: layout.snapshot.createdAt,
+                                  archiveRecord: record, isMultipart: true, partCount: partCount)
+        }
     }
 
     /// Stream the existing compressed chunk records as stored ZIP entries, and
@@ -773,6 +802,164 @@ enum PortableChunkedBackup {
             return final
         } catch {
             try? fm.removeItem(at: partial)
+            throw error
+        }
+    }
+
+    // MARK: - Multipart Classic-ZIP Transport (> 4 GiB / > 65,534 entries)
+
+    enum PackagedOutput: Equatable {
+        case singleZIP(URL)
+        case multipart(directory: URL, partCount: Int, totalLogicalBytes: Int64)
+    }
+
+    static func requiresMultipart(entryCount: Int, totalBytes: UInt64, overheadBytes: UInt64,
+                                  maxSingleZIPBytes: UInt64 = maximumPhysicalZIPBytes,
+                                  maxSingleZIPEntries: Int = maximumPhysicalEntries) -> Bool {
+        if entryCount > maxSingleZIPEntries || totalBytes > maxSingleZIPBytes {
+            return true
+        }
+        return overheadBytes > maxSingleZIPBytes - totalBytes
+    }
+
+    /// Automatically emits a classic single ZIP when within classic limits,
+    /// or a verified `strap-multipart-backup-v1` directory when exceeding
+    /// 4 GiB physical bytes or 65,534 entries.
+    static func packageAuto(
+        layout: Layout,
+        repository: ChunkedBackupRepository,
+        destinationDirectory: URL,
+        maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
+        maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries,
+        maxSingleZIPBytes: UInt64 = maximumPhysicalZIPBytes,
+        maxSingleZIPEntries: Int = maximumPhysicalEntries,
+        cancellation: Progress? = nil,
+        alreadyVerified: Bool = false
+    ) throws -> PackagedOutput {
+        let validated = try validateLayout(layout.snapshot)
+        let paths = [marker] + validated.names.sorted().map(chunkPath)
+        let overhead = UInt64(paths.reduce(22) { $0 + 76 + 2 * $1.utf8.count })
+        let manifestSource = repository.root.appendingPathComponent("snapshots/" + validated.snapshot.id + ".json")
+        var estimatedBytes: UInt64 = 0
+        for path in paths {
+            try check(cancellation)
+            let url = path == marker ? manifestSource : repository.root.appendingPathComponent(path)
+            if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value {
+                let (sum, overflow) = estimatedBytes.addingReportingOverflow(size)
+                estimatedBytes = overflow ? UInt64.max : sum
+            }
+        }
+        if requiresMultipart(entryCount: paths.count, totalBytes: estimatedBytes, overheadBytes: overhead,
+                             maxSingleZIPBytes: maxSingleZIPBytes, maxSingleZIPEntries: maxSingleZIPEntries) {
+            let result = try packageMultipart(
+                layout: validated,
+                repository: repository,
+                destinationDirectory: destinationDirectory,
+                maxPartBytes: maxPartBytes,
+                maxPartEntries: maxPartEntries,
+                cancellation: cancellation,
+                alreadyVerified: alreadyVerified
+            )
+            return .multipart(directory: result.directory, partCount: result.manifest.partCount,
+                              totalLogicalBytes: result.manifest.totalLogicalBytes)
+        }
+        let zipURL = try package(validated, repository: repository, cancellation: cancellation,
+                                 destinationDirectory: destinationDirectory, alreadyVerified: alreadyVerified)
+        return .singleZIP(zipURL)
+    }
+
+    /// Packages a validated chunked repository snapshot into verified classic-ZIP
+    /// parts (`strap-multipart-backup-v1`) so backups exceeding 4 GiB or 65,534
+    /// entries remain directly readable across Google Drive, Dropbox, and iCloud Drive.
+    @discardableResult
+    static func packageMultipart(
+        layout: Layout,
+        repository: ChunkedBackupRepository,
+        destinationDirectory: URL,
+        maxPartBytes: Int64 = MultipartBackupArchive.defaultMaxPartBytes,
+        maxPartEntries: Int = MultipartBackupArchive.defaultMaxPartEntries,
+        cancellation: Progress? = nil,
+        alreadyVerified: Bool = false
+    ) throws -> (directory: URL, manifest: MultipartBackupArchive.Manifest) {
+        let validated = try validateLayout(layout.snapshot)
+        if !alreadyVerified {
+            try repository.verify(validated.snapshot.id, cancelled: { cancellation?.isCancelled == true })
+        }
+        let fm = FileManager.default
+        let source = repository.root.appendingPathComponent("snapshots/" + validated.snapshot.id + ".json")
+        let metadata = try readBounded(source, maximum: maximumManifestBytes)
+        let markerURL = repository.root.appendingPathComponent(marker)
+        try metadata.write(to: markerURL, options: .atomic)
+        defer { try? fm.removeItem(at: markerURL) }
+        let paths = [marker] + validated.names.sorted().map(chunkPath)
+        var totalPhysical: UInt64 = 0
+        for path in paths {
+            let url = repository.root.appendingPathComponent(path)
+            let size = UInt64(try regularSize(url, maximum: path == marker ? maximumManifestBytes : ChunkedBackupRepository.chunkSize + 1))
+            let (sum, overflow) = totalPhysical.addingReportingOverflow(size)
+            guard !overflow else { throw failure("Multipart backup size overflow; saved preparation retained.") }
+            totalPhysical = sum
+        }
+        let reserve = ChunkedBackupRepository.defaultReserveBytes
+        guard let destinationFree = ChunkedBackupRepository.freeBytes(destinationDirectory),
+              destinationFree > reserve,
+              totalPhysical <= UInt64(destinationFree - reserve) else {
+            throw failure("Insufficient storage to package multipart backup; saved preparation retained.")
+        }
+        let outputDir = destinationDirectory.appendingPathComponent("STRAP-multipart-backup-" + UUID().uuidString, isDirectory: true)
+        do {
+            let manifest = try MultipartBackupArchive.createArchive(
+                sourceRoot: repository.root,
+                relativePaths: paths,
+                outputDirectory: outputDir,
+                snapshotID: validated.snapshot.id,
+                maxPartBytes: maxPartBytes,
+                maxPartEntries: maxPartEntries,
+                cancellation: cancellation
+            )
+            _ = try MultipartBackupArchive.verifyArchive(at: outputDir, cancellation: cancellation)
+            return (outputDir, manifest)
+        } catch {
+            try? fm.removeItem(at: outputDir)
+            throw error
+        }
+    }
+
+    /// Verifies and restores a `strap-multipart-backup-v1` directory through
+    /// the existing `ChunkedBackupRepository` + `StrapBackup.validate` pipeline.
+    static func inspectMultipart(
+        directory: URL,
+        staging: URL,
+        cancellation: Progress? = nil
+    ) throws -> StrapBackup.Preview {
+        let fm = FileManager.default
+        let repoStaging = staging.appendingPathComponent("repository", isDirectory: true)
+        let restored = staging.deletingLastPathComponent()
+            .appendingPathComponent("restore-preview-" + UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        let manifest = try MultipartBackupArchive.restoreArchive(
+            from: directory,
+            to: repoStaging,
+            overwrite: true,
+            cancellation: cancellation
+        )
+        let markerURL = repoStaging.appendingPathComponent(marker)
+        let metadata = try readBounded(markerURL, maximum: maximumManifestBytes)
+        let layout = try decode(metadata)
+        guard layout.snapshot.id == manifest.snapshotID else {
+            throw failure("Multipart snapshot ID mismatch.")
+        }
+        let snapshotManifestURL = repoStaging.appendingPathComponent("snapshots/" + layout.snapshot.id + ".json")
+        try fm.createDirectory(at: snapshotManifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try metadata.write(to: snapshotManifestURL, options: .atomic)
+        let repository = ChunkedBackupRepository(root: repoStaging)
+        do {
+            try repository.materialize(layout.snapshot.id, to: restored)
+            var preview = try StrapBackup.validate(restored)
+            preview.isDisposable = true
+            return preview
+        } catch {
+            try? fm.removeItem(at: restored)
             throw error
         }
     }

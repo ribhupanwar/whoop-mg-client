@@ -195,7 +195,7 @@ enum BandMetricsStorage {
                     let data = try value.map { try encoder.encode($0) }
                     let previous = try BandMetricsStorage.value(key, database: db)
                     guard previous != data else { return }
-                    if let previous { try SleepRecoveryVault.preserve(previous, key: key, directory: vault) }
+                    if let previous { try SleepRecoveryVault.preserve(previous, key: key, directory: vault, compress: true) }
                     if let data {
                         let statement = try prepare("INSERT INTO snapshot(key,payload) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", db)
                         defer { sqlite3_finalize(statement) }
@@ -226,7 +226,7 @@ enum BandMetricsStorage {
             for key in legacyKeys {
                 try autoreleasepool {
                     if let original = defaults.data(forKey: key) {
-                        try SleepRecoveryVault.preserve(original, key: key, directory: vault)
+                        try SleepRecoveryVault.preserve(original, key: key, directory: vault, compress: false)
                     }
                 }
             }
