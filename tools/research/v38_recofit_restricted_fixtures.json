@@ -1,0 +1,39 @@
+{
+  "schema": "v38_recofit_restricted_and_ipa_master/v1",
+  "proprietary_weights_exported": false,
+  "personal_data_exported": false,
+  "recofit_loso": {
+    "n_recordings": 99,
+    "n_subjects": 43,
+    "classes": ["Chest Press (rack)", "Lateral Raise", "Squat Rack Shoulder Press"],
+    "loso_64d": {
+      "on_all_acc_pct": 63.64,
+      "pairs": {
+        "Chest Press (rack)|Lateral Raise": { "n_in": 66, "n_out": 33, "on_acc_pct": 66.67, "restricted_acc_pct": 83.33, "delta_pp": 16.67 },
+        "Chest Press (rack)|Squat Rack Shoulder Press": { "n_in": 64, "n_out": 35, "on_acc_pct": 50.0, "restricted_acc_pct": 57.81, "delta_pp": 7.81 },
+        "Lateral Raise|Squat Rack Shoulder Press": { "n_in": 68, "n_out": 31, "on_acc_pct": 73.53, "restricted_acc_pct": 86.76, "delta_pp": 13.24 }
+      }
+    },
+    "loso_70d": {
+      "on_all_acc_pct": 60.61,
+      "pairs": {
+        "Chest Press (rack)|Lateral Raise": { "n_in": 66, "n_out": 33, "on_acc_pct": 65.15, "restricted_acc_pct": 81.82, "delta_pp": 16.67 },
+        "Chest Press (rack)|Squat Rack Shoulder Press": { "n_in": 64, "n_out": 35, "on_acc_pct": 53.12, "restricted_acc_pct": 57.81, "delta_pp": 4.69 },
+        "Lateral Raise|Squat Rack Shoulder Press": { "n_in": 68, "n_out": 31, "on_acc_pct": 63.24, "restricted_acc_pct": 79.41, "delta_pp": 16.18 }
+      }
+    }
+  },
+  "cross_dataset_summary": {
+    "mmfit_sets": 381,
+    "mmfit_subjects": 6,
+    "recofit_sets": 99,
+    "recofit_subjects": 43,
+    "total_sets": 480,
+    "total_subjects": 49,
+    "all_templates_positive_gain": true
+  },
+  "android_54830_apk_present_locally": false,
+  "ios_health_bundles_byte_identical_583_to_584": [
+    "WhoopHealth", "WhoopSleepCoach", "WhoopStrain", "WhoopBloodPressure", "WhoopECG", "WhoopHealthspan", "WhoopVO2"
+  ]
+}
