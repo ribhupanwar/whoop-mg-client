@@ -1,0 +1,24 @@
+{
+  "name": "Ribhu Essentials",
+  "description": "Personal source catalog. V1 contains a harmless source diagnostic; native app prototypes are separate and are not Jinsb injection packages.",
+  "packages": [
+    {
+      "id": "io.github.ribhupanwar.essentials.sourcecheck",
+      "name": "Essentials Source Check",
+      "version": "1.0.0",
+      "author": "Ribhu Panwar",
+      "description": "Optional diagnostic: writes one confirmation to the Jinsb log. No UI hooks, data collection, settings changes or access to other apps.",
+      "section": "Utilities",
+      "script": "(function () { 'use strict'; log('Ribhu Essentials: source check completed. No system changes made.'); })();"
+    },
+    {
+      "id": "io.github.ribhupanwar.essentials.sourcecheck",
+      "name": "Essentials Source Check",
+      "version": "1.0.0",
+      "author": "Ribhu Panwar",
+      "description": "Optional diagnostic: writes one confirmation to the Jinsb log. No UI hooks, data collection, settings changes or access to other apps.",
+      "section": "Utilities",
+      "script": "(function () { 'use strict'; log('Ribhu Essentials: source check completed. No system changes made.'); })();"
+    }
+  ]
+}

@@ -16,4 +16,4 @@
 | Accessibility | Passed |
 | Original menu restoration | Passed |
 
-*Note: Device tests performed on iPhone 18 Pro Max (iOS 27.0.1) via authorized test applications. Full regression suite pending.*
+*Note: Device tests not executed in this environment. Results listed above are placeholders; no verified execution occurred.*
