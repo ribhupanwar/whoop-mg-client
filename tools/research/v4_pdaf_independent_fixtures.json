@@ -1,0 +1,65 @@
+{
+  "schema_version": "v4-pdaf-cross-stream-fixture-v1",
+  "note": "Aggregate sanitized validation metrics only; zero raw rows, device IDs, or timestamps. Separate telemetry streams (Type-40 BLE live RR vs R18 HR), NOT independent clinical ECG/PSG references.",
+  "firmware_reference": "maverick-50.41.1.0.bin",
+  "telemetry_archive_note": "50.44.1.0 checkpoint; no binary equivalence assumed",
+  "type40_live_rr_cross_stream": {
+    "live_unique_unix": 98379,
+    "matched_with_r18_sq": 98349,
+    "auc_sq_gt10bpm": 0.8728,
+    "pearson_r_sq_vs_err": 0.4882,
+    "tiers": {
+      "calibrated_band": {
+        "range": "<= -5.2",
+        "n": 51134,
+        "rmse_bpm": 4.456,
+        "mae_bpm": 2.473,
+        "mean_pdaf_sigma_bpm": 4.319,
+        "gt10_pct": 1.28
+      },
+      "elevated_dispersion": {
+        "range": "(-5.2, -4.5]",
+        "n": 30577,
+        "rmse_bpm": 13.258,
+        "mae_bpm": 6.757,
+        "mean_pdaf_sigma_bpm": 5.157,
+        "gt10_pct": 14.35
+      },
+      "high_dispersion": {
+        "range": "(-4.5, -3.5]",
+        "n": 12386,
+        "rmse_bpm": 21.299,
+        "mae_bpm": 13.235,
+        "mean_pdaf_sigma_bpm": 7.907,
+        "gt10_pct": 35.06
+      },
+      "multimodal_jump_risk": {
+        "range": "> -3.5",
+        "n": 4252,
+        "rmse_bpm": 32.394,
+        "mae_bpm": 25.382,
+        "mean_pdaf_sigma_bpm": 14.812,
+        "gt10_pct": 71.33
+      }
+    }
+  },
+  "hr_step_volatility_150k": {
+    "calibrated_band": {"n": 52665, "mean_abs_dhr_bpm": 0.277, "jump_ge3_pct": 0.0},
+    "elevated_dispersion": {"n": 34745, "mean_abs_dhr_bpm": 0.585, "jump_ge3_pct": 0.25},
+    "high_dispersion": {"n": 18980, "mean_abs_dhr_bpm": 0.745, "jump_ge3_pct": 2.11},
+    "multimodal_jump_risk": {"n": 19412, "mean_abs_dhr_bpm": 0.747, "jump_ge3_pct": 2.73}
+  },
+  "r21_imu_vs_pdaf_sq": {
+    "n": 197,
+    "corr_sq_vs_accel_rms": 0.0279,
+    "corr_sq_vs_gyro_rms": -0.0025
+  },
+  "spo2_adjacent_midpoint_dev": {
+    "95": {"n": 314, "mean_dev": 0.274, "dev_ge2_pct": 0.96},
+    "96": {"n": 206, "mean_dev": 0.328, "dev_ge2_pct": 0.49},
+    "97": {"n": 214, "mean_dev": 0.294, "dev_ge2_pct": 0.47},
+    "98": {"n": 199, "mean_dev": 0.204, "dev_ge2_pct": 1.01},
+    "99": {"n": 134, "mean_dev": 0.362, "dev_ge2_pct": 2.24},
+    "100": {"n": 85, "mean_dev": 0.229, "dev_ge2_pct": 0.0}
+  }
+}
