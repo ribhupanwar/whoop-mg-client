@@ -78,6 +78,10 @@ enum GymExerciseIntelligence {
         var stageERepCount: Int? = nil
         var stageEChannel: String? = nil
         var stageEPeriodicSet: Bool? = nil
+        var setID: String? = nil
+        var sessionID: String? = nil
+        var revision: Int? = nil
+        var provenance: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case startUnix, endUnix, exercise, repCount, confidence, source
@@ -87,6 +91,7 @@ enum GymExerciseIntelligence {
             case unilateralAlternating, observedSingleWristReps, inferredAlternatingTotalReps, repEvents
             case titanV2Exercise, titanV2Confidence, titanV2TopCandidates
             case stageERepCount, stageEChannel, stageEPeriodicSet
+            case setID, sessionID, revision, provenance
         }
 
         init(
@@ -113,7 +118,11 @@ enum GymExerciseIntelligence {
             titanV2TopCandidates: [TitanCandidate] = [],
             stageERepCount: Int? = nil,
             stageEChannel: String? = nil,
-            stageEPeriodicSet: Bool? = nil
+            stageEPeriodicSet: Bool? = nil,
+            setID: String? = nil,
+            sessionID: String? = nil,
+            revision: Int? = nil,
+            provenance: String? = nil
         ) {
             self.startUnix = startUnix
             self.endUnix = endUnix
@@ -139,6 +148,10 @@ enum GymExerciseIntelligence {
             self.stageERepCount = stageERepCount
             self.stageEChannel = stageEChannel
             self.stageEPeriodicSet = stageEPeriodicSet
+            self.setID = setID
+            self.sessionID = sessionID
+            self.revision = revision
+            self.provenance = provenance
         }
 
         init(from decoder: Decoder) throws {
@@ -167,6 +180,10 @@ enum GymExerciseIntelligence {
             stageERepCount = try c.decodeIfPresent(Int.self, forKey: .stageERepCount)
             stageEChannel = try c.decodeIfPresent(String.self, forKey: .stageEChannel)
             stageEPeriodicSet = try c.decodeIfPresent(Bool.self, forKey: .stageEPeriodicSet)
+            setID = try c.decodeIfPresent(String.self, forKey: .setID)
+            sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
+            revision = try c.decodeIfPresent(Int.self, forKey: .revision)
+            provenance = try c.decodeIfPresent(String.self, forKey: .provenance)
         }
     }
 
@@ -1566,7 +1583,10 @@ enum GymExerciseIntelligence {
         strictPeriodicGate: Bool = true,
         autoDetectionMode: AutoDetectionMode = .on,
         allowedExercises: Set<ExerciseKind>? = nil,
-        onSetDetected: ((ExerciseSetSegment) -> Void)? = nil
+        onSetDetected: ((ExerciseSetSegment) -> Void)? = nil,
+        sessionID: String? = nil,
+        revision: Int = 1,
+        provenance: String? = nil
     ) -> Summary {
         if autoDetectionMode == .off {
             return Summary(sets: [], rests: [], totalReps: 0)
@@ -1645,6 +1665,10 @@ enum GymExerciseIntelligence {
         let activeClusters = splitClusters.filter { $0.count >= minRepsPerSet }
         var sets: [ExerciseSetSegment] = []
         var ownedSessTimes: [[Double]] = []
+        var acceptedClusters: [[Double]] = []
+        let effectiveSessionID = (sessionID != nil && !sessionID!.isEmpty) ? sessionID! : "gym-\(Int(round(startUnix * 1000.0)))"
+        let effectiveRevision = max(1, revision)
+        let effectiveProvenance = (provenance != nil && !provenance!.isEmpty) ? provenance! : source
         for (idxCl, cl) in activeClusters.enumerated() {
             let i0 = max(0, Int(((cl[0] - 1.0) * sampleRateHz).rounded()))
             let i1 = min(ax.count, Int(((cl.last! + 0.5) * sampleRateHz).rounded()))
@@ -1709,18 +1733,21 @@ enum GymExerciseIntelligence {
             }
             let useCC = ccInSess.count >= minRepsPerSet && abs(ccInSess.count - cl.count) <= max(2, cl.count / 2)
             var currTimes = useCC ? ccInSess : cl
+            var stagedPrevTimes: [Double]? = nil
+            var stagedPrevSeg: ExerciseSetSegment? = nil
             if !sets.isEmpty && !ownedSessTimes[ownedSessTimes.count - 1].isEmpty && !currTimes.isEmpty {
-                let prevCl = activeClusters[idxCl - 1]
+                let prevCl = acceptedClusters[idxCl - 1]
                 var prevTimes = ownedSessTimes[ownedSessTimes.count - 1]
+                let prevSeg = sets[sets.count - 1]
                 while !prevTimes.isEmpty && !currTimes.isEmpty && (currTimes[0] - prevTimes.last!) < 0.35 {
                     let prevLeaked = prevTimes.last! > prevCl.last! + 0.15 && prevTimes.count > prevCl.count
                     let currLeaked = currTimes[0] < cl[0] - 0.15 && currTimes.count > cl.count
                     let dropPrev = prevLeaked || (!currLeaked && abs(currTimes[0] - cl[0]) < abs(prevTimes.last! - prevCl.last!))
                     if dropPrev && prevTimes.count > 1 {
                         prevTimes.removeLast()
-                        let prevSeg = sets[sets.count - 1]
                         let nPrev = prevTimes.count
-                        sets[sets.count - 1] = ExerciseSetSegment(
+                        stagedPrevTimes = prevTimes
+                        stagedPrevSeg = ExerciseSetSegment(
                             startUnix: prevSeg.startUnix,
                             endUnix: prevSeg.endUnix,
                             exercise: prevSeg.exercise,
@@ -1738,7 +1765,17 @@ enum GymExerciseIntelligence {
                             unilateralAlternating: prevSeg.unilateralAlternating,
                             observedSingleWristReps: nPrev,
                             inferredAlternatingTotalReps: prevSeg.unilateralAlternating ? (2 * nPrev) : nil,
-                            repEvents: prevSeg.repEvents.isEmpty ? [] : Array(prevSeg.repEvents.dropLast())
+                            repEvents: prevSeg.repEvents.isEmpty ? [] : Array(prevSeg.repEvents.dropLast()),
+                            titanV2Exercise: prevSeg.titanV2Exercise,
+                            titanV2Confidence: prevSeg.titanV2Confidence,
+                            titanV2TopCandidates: prevSeg.titanV2TopCandidates,
+                            stageERepCount: prevSeg.stageERepCount,
+                            stageEChannel: prevSeg.stageEChannel,
+                            stageEPeriodicSet: prevSeg.stageEPeriodicSet,
+                            setID: prevSeg.setID,
+                            sessionID: prevSeg.sessionID,
+                            revision: prevSeg.revision,
+                            provenance: prevSeg.provenance
                         )
                     } else if currTimes.count > 1 {
                         currTimes.removeFirst()
@@ -1751,7 +1788,12 @@ enum GymExerciseIntelligence {
                 }
                 ownedSessTimes[ownedSessTimes.count - 1] = prevTimes
             }
+            if let spSeg = stagedPrevSeg, let spTimes = stagedPrevTimes {
+                sets[sets.count - 1] = spSeg
+                ownedSessTimes[ownedSessTimes.count - 1] = spTimes
+            }
             ownedSessTimes.append(currTimes)
+            acceptedClusters.append(cl)
             let repCnt = currTimes.count
             let rejCnt = max(idxCl == 0 ? detailed.partialRejected : 0, useCC ? cc.partialRejected : 0)
             var isAlt = false
@@ -1800,9 +1842,13 @@ enum GymExerciseIntelligence {
                 }
             }
 
+            let setStartUnix = round(startUnix + max(0.0, cl[0] - 1.0) * 100.0) / 100.0
+            let setEndUnix = round(startUnix + cl.last! * 100.0) / 100.0
+            let setStartMs = Int(round((startUnix + max(0.0, cl[0] - 1.0)) * 100.0)) * 10
+            let setEndMs = Int(round((startUnix + cl.last!) * 100.0)) * 10
             let detectedSet = ExerciseSetSegment(
-                startUnix: startUnix + max(0, cl[0] - 1.0),
-                endUnix: startUnix + cl.last!,
+                startUnix: setStartUnix,
+                endUnix: setEndUnix,
                 exercise: ex, repCount: repCnt, confidence: conf, source: source,
                 partialRepsRejected: rejCnt,
                 shadow70DExercise: shEx,
@@ -1821,7 +1867,11 @@ enum GymExerciseIntelligence {
                 titanV2TopCandidates: tV2Cands,
                 stageERepCount: stageE.count,
                 stageEChannel: stageE.channel,
-                stageEPeriodicSet: stageE.isPeriodicSet
+                stageEPeriodicSet: stageE.isPeriodicSet,
+                setID: "set-\(setStartMs)-\(setEndMs)",
+                sessionID: effectiveSessionID,
+                revision: effectiveRevision,
+                provenance: effectiveProvenance
             )
             sets.append(detectedSet)
             onSetDetected?(detectedSet)
