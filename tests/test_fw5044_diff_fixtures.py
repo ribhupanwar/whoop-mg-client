@@ -1,0 +1,52 @@
+import json
+import unittest
+from pathlib import Path
+
+
+class Fw5044DeepDiffFixtureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        path = Path(__file__).resolve().parents[1] / "tools" / "research" / "fw5044_diff_fixtures.json"
+        cls.data = json.loads(path.read_text(encoding="utf-8"))
+
+    def test_safety_and_provenance_flags(self):
+        self.assertFalse(self.data["proprietary_weights_exported"])
+        self.assertFalse(self.data["personal_data_exported"])
+        self.assertFalse(self.data["bypass_mechanism_analyzed"])
+        self.assertFalse(self.data["internal_qp_signals_promoted_to_ble"])
+
+    def test_artifact_container_header_math(self):
+        for art in self.data["artifacts"].values():
+            self.assertEqual(art["size_bytes"] - art["payload_bytes"], 512)
+            self.assertEqual(art["vma_offset_from_file"], "0x49000")
+        self.assertEqual(
+            self.data["artifacts"]["target_50_44_1_0"]["sha256"],
+            "693bde4b6d7f813bae6f1f1cba4b544c85eb80df3b01d6e37626fea6a66db070",
+        )
+
+    def test_hr_rnn_architecture_invariants(self):
+        hr = self.data["hr_model_overhaul"]["hr_rnn_feature_map"]
+        self.assertEqual(hr["base_features"] + hr["extra_tbb_features"], hr["total_mapped_features"])
+        self.assertEqual(hr["total_mapped_features"], 170)
+        self.assertLess(self.data["hr_model_overhaul"]["pdaf_to_edmp_delta_bytes"], -200_000)
+
+    def test_phase5_non_overlapping_halves_and_subset_audit(self):
+        ov = self.data["phase5_validation"]["overlap_check"]
+        self.assertEqual(ov["shared_unix"], ov["diag_extracted_rows"])
+        self.assertEqual(ov["diag_nov28_rows"] - ov["shared_unix"], ov["non_overlapping_extra_rows"])
+        halves = self.data["phase5_validation"]["diag_nov28_chronological_halves"]
+        self.assertEqual(halves["half1"]["n"] + halves["half2"]["n"], ov["diag_nov28_rows"])
+        for h in halves.values():
+            self.assertEqual(sum(h["spo2_kind"].values()), h["n"])
+            self.assertGreater(h["hr0_auc_neg_skin_temp"], 0.70)
+            self.assertLess(h["hr0_auc_abs_aux_dt"], 0.50)
+
+    def test_unchanged_sigproc_and_new_diagnostics(self):
+        for entry in self.data["unchanged_sigproc_similarity"].values():
+            self.assertGreater(entry["norm_sim"], 0.94)
+        self.assertEqual(self.data["new_50_44_diagnostics"]["vled_min_volts"], 3.5)
+        self.assertTrue(self.data["new_50_44_diagnostics"]["wear_detect_v5_logging_only"])
+
+
+if __name__ == "__main__":
+    unittest.main()
