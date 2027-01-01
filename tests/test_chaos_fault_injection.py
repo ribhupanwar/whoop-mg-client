@@ -600,32 +600,53 @@ class TestStaleAsyncCallbacks(TestCase):
             completion_count: int = 0
         
         state = OperationState()
-        lock = threading.Lock()
-        stale_release = threading.Event()
+        
+        import threading
 
-        def async_operation(version: int, data: bytes, gate: Optional[threading.Event] = None):
+        # Signal actual callback ordering instead of assuming relative sleep durations.
+        timeout = 10.0
+        old_ready = threading.Event()
+        release_old = threading.Event()
+        old_callback_attempted = threading.Event()
+
+        def async_operation(version: int, data: bytes, wait_for_release: bool = False):
             """Simulate async operation that calls back on completion."""
-            if gate is not None:
-                self.assertTrue(gate.wait(timeout=5.0))
+            if wait_for_release:
+                old_ready.set()
+                if not release_old.wait(timeout=3 * timeout):
+                    return
             # STALE CALLBACK CHECK: only apply if version matches current
-            with lock:
-                if version == state.current_version:
-                    state.completed_data = data
-                    state.completion_count += 1
+            if version == state.current_version:
+                state.completed_data = data
+                state.completion_count += 1
+            if wait_for_release:
+                old_callback_attempted.set()
 
-        # Start old operation (version 1) that completes after version 2 starts
+        # Start the old generation, but hold its callback pending.
         state.current_version = 1
-        t1 = threading.Thread(target=async_operation, args=(1, b"old_data", stale_release))
+        t1 = threading.Thread(
+            target=async_operation, args=(1, b"old_data", True), daemon=True
+        )
+        t2 = threading.Thread(target=async_operation, args=(2, b"new_data"), daemon=True)
+        new_started = False
         t1.start()
-
-        # Advance to version 2 deterministically before releasing stale callback
-        with lock:
+        try:
+            self.assertTrue(old_ready.wait(timeout=timeout), "Old callback did not become pending")
+            # Advance the generation and complete the newer operation first.
             state.current_version = 2
-        t2 = threading.Thread(target=async_operation, args=(2, b"new_data"))
-        t2.start()
-        t2.join(timeout=5.0)
-        stale_release.set()
-        t1.join(timeout=5.0)
+            t2.start()
+            new_started = True
+            t2.join(timeout=timeout)
+            self.assertFalse(t2.is_alive(), "New callback did not complete")
+        finally:
+            # Even on an assertion failure, release the worker and bound cleanup.
+            release_old.set()
+            t1.join(timeout=timeout)
+            if new_started and t2.is_alive():
+                t2.join(timeout=timeout)
+
+        self.assertFalse(t1.is_alive(), "Old callback did not complete")
+        self.assertTrue(old_callback_attempted.is_set(), "Stale callback never attempted completion")
 
         # New data must win; stale callback must be ignored
         self.assertEqual(state.completed_data, b"new_data")
