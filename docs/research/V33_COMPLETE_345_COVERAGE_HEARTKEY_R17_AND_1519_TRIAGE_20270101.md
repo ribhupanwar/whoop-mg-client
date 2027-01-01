@@ -25,11 +25,13 @@ Previously, `origin/main` documented `heartKeyHRV` (`inner[21..22]`) and `heartK
 
 | `R17 inner[k]` | Wire `r4[8+k]` | Struct `[r4+off]` | Exact `50.41.1.0` Producer | Finding |
 | --- | --- | --- | --- | --- |
-| `inner[15]` | `r4[0x17]` | `[r5+0xca]` (`u8`) | `sp[0x68]` (`Afib %d`) | HeartKey result / AFib code |
-| `inner[16]` | `r4[0x18]` | `[r5+0xcb]` (`u8`) | `sp[0x64]` (`HR %d`) | HeartKey HR (BPM) |
-| `inner[17]` | `r4[0x19]` | `[r5+0xcc]` (`u8`) | `sp[0x60]` (`Prsnt %d`) | HeartKey signal-present byte |
-| `inner[18]` | `r4[0x1a]` | `[r5+0xcd]` (`u8`) | `(sp[0x6f]<<3)\|(sp[0x6e]<<2)\|(sp[0x6d]<<1)\|sp[0x6c]` | 4-bit HeartKey status flags |
-| `inner[19]` | `r4[0x1b]` | `[r5+0xce]` (`u8`) | `sp[0x70]` (`Qual %d`) | HeartKey signal quality |
+| `inner[13]` | `r4[0x15]` | `[r5+0xd3]` (`u8`) | `sp[0x4c]` (`Qual %d`) | Matches `MGEcgPacket.swift` `qualityCode` |
+| `inner[14]` | `r4[0x16]` | `[r5+0xd4]` (`u8`) | `0x0c3748..0x0c37de` (`bits 0..3`) | Matches `MGEcgPacket.swift` `stateBits` |
+| `inner[15]` | `r4[0x17]` | `[r5+0xca]` (`u8`) | `sp[0x68]` (`Afib %d`) | Matches `MGEcgPacket.swift` `classifierCode` |
+| `inner[16]` | `r4[0x18]` | `[r5+0xcb]` (`u8`) | `sp[0x64]` (`S2: %d`) | Matches `MGEcgPacket.swift` `classifierState` |
+| `inner[17]` | `r4[0x19]` | `[r5+0xcc]` (`u8`) | `sp[0x60]` (`%%: %d`) | Matches `MGEcgPacket.swift` `progressRaw` |
+| `inner[18]` | `r4[0x1a]` | `[r5+0xcd]` (`u8`) | `(sp[0x6f]<<3)\|(sp[0x6e]<<2)\|(sp[0x6d]<<1)\|sp[0x6c]` | Matches `MGEcgPacket.swift` `flagsRaw` |
+| `inner[19]` | `r4[0x1b]` | `[r5+0xce]` (`u8`) | `sp[0x70]` (`HR %d`) | Matches `MGEcgPacket.swift` `hrRelatedRaw` |
 | **`inner[20]`** | `r4[0x1c]` | `[r5+0xcf]` (`u8`) | `bl 0x0e25f4(0)` → `0x0e2c08` (`0x1011afe4`, default `0`) | **R17-only `u8` HeartKey getter** (`R16` skips it) |
 | **`inner[21..22]`** | `r4[0x1d..0x1e]` | `[r5+0xd0..0xd1]` (`u16 LE`) | `bl 0x0e263c(0)` → `0x0e2d5c` (`0x1011afe6`, **sentinel `0xFFFF`** at `0x0e263e`) | **PINS `MGEcgPacket.swift` offset & `0xFFFF` sentinel (`N-1` layout gap resolved!)**; exact units/scale remain proprietary to HeartKey SDK |
 | **`inner[23]`** | `r4[0x1f]` | `[r5+0xd2]` (`u8`) | **`0x0c3732: movs r1, #0; 0x0c3740: strb.w r1, [r4, #0xd2]`** | **PROVES `N-3` — `heartKeyStressRaw` is HARDCODED `0x00` in `50.41.1.0`!** Zero other `#0xd2` writes in `0x0c3000..0x0c3900` |
