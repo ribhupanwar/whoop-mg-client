@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "batch": "V15",
+  "firmware_disassembly_version": "50.41.1.0",
+  "archive_checkpoint_version": "50.44.1.0",
+  "binary_equivalence_assumed": false,
+  "type40_is_clinical_reference": false,
+  "total_aux_sq_rows": 925483,
+  "total_type40_matched": 6804,
+  "b24_7_overall_census": {
+    "n": 39140,
+    "pct_of_aux": 4.23,
+    "hr0_pct": 0.05,
+    "rr_cov_pct": 58.28,
+    "sq_le_minus5_2_pct": 0.0,
+    "sq_gt_minus3_5_pct": 16.4,
+    "mot_avg_g": 0.0106,
+    "b25_b5_pct": 72.97,
+    "b25_b6_pct": 39.83,
+    "b25_b7_pct": 38.44
+  },
+  "b24_7_baseline_b24_zero": {
+    "n": 863262,
+    "pct_of_aux": 93.28,
+    "hr0_pct": 0.0,
+    "rr_cov_pct": 56.59,
+    "sq_le_minus5_2_pct": 33.91,
+    "sq_gt_minus3_5_pct": 17.51,
+    "mot_avg_g": 0.0711,
+    "b25_b5_pct": 46.82,
+    "b25_b6_pct": 31.67,
+    "b25_b7_pct": 2.79
+  },
+  "b24_other_bits_census": {
+    "bit0": {"n": 109, "hr0_pct": 7.34, "rr_cov_pct": 0.0, "sq_le_minus5_2_pct": 0.0, "sq_gt_minus3_5_pct": 100.0, "mot_avg_g": 0.2226},
+    "bit1": {"n": 151, "hr0_pct": 2.65, "rr_cov_pct": 0.0, "sq_le_minus5_2_pct": 0.0, "sq_gt_minus3_5_pct": 80.13, "mot_avg_g": 8.5524},
+    "bit2": {"n": 543, "hr0_pct": 100.0, "rr_cov_pct": 0.0, "sq_le_minus5_2_pct": 0.0, "sq_gt_minus3_5_pct": 100.0, "mot_avg_g": 0.2408},
+    "bit6": {"n": 24639, "hr0_pct": 0.22, "rr_cov_pct": 86.33, "sq_le_minus5_2_pct": 45.22, "sq_gt_minus3_5_pct": 15.05, "mot_avg_g": 0.0202}
+  },
+  "by_sq_b5_b24_7": {
+    "-5.2..-3.5|b5=0|b24_7=0": {"n": 184380, "hr0_pct": 0.0, "rr_cov_pct": 64.57, "hr_jump_ge5_pct": 0.013, "rr_jump_gt250ms_pct": 9.66, "rr_pair_n": 114386},
+    "-5.2..-3.5|b5=0|b24_7=1": {"n": 10476, "hr0_pct": 0.0, "rr_cov_pct": 82.93, "hr_jump_ge5_pct": 0.076, "rr_jump_gt250ms_pct": 3.94, "rr_pair_n": 8501},
+    "-5.2..-3.5|b5=1|b24_7=0": {"n": 243100, "hr0_pct": 0.0, "rr_cov_pct": 35.51, "hr_jump_ge5_pct": 0.07, "rr_jump_gt250ms_pct": 23.37, "rr_pair_n": 76846},
+    "-5.2..-3.5|b5=1|b24_7=1": {"n": 22245, "hr0_pct": 0.0, "rr_cov_pct": 56.21, "hr_jump_ge5_pct": 0.054, "rr_jump_gt250ms_pct": 12.02, "rr_pair_n": 11734},
+    "gt_-3.5|b5=0|b24_7=0": {"n": 701, "hr0_pct": 19.116, "rr_cov_pct": 23.54, "hr_jump_ge5_pct": 0.885, "rr_jump_gt250ms_pct": 16.0, "rr_pair_n": 150},
+    "gt_-3.5|b5=0|b24_7=1": {"n": 104, "hr0_pct": 0.962, "rr_cov_pct": 24.04, "hr_jump_ge5_pct": 0.971, "rr_jump_gt250ms_pct": 16.67, "rr_pair_n": 24},
+    "gt_-3.5|b5=1|b24_7=0": {"n": 154268, "hr0_pct": 0.267, "rr_cov_pct": 8.51, "hr_jump_ge5_pct": 0.302, "rr_jump_gt250ms_pct": 49.37, "rr_pair_n": 9743},
+    "gt_-3.5|b5=1|b24_7=1": {"n": 6315, "hr0_pct": 0.285, "rr_cov_pct": 25.26, "hr_jump_ge5_pct": 0.556, "rr_jump_gt250ms_pct": 41.74, "rr_pair_n": 1277},
+    "le_-5.2|b5=0|b24_7=0": {"n": 284066, "hr0_pct": 0.0, "rr_cov_pct": 95.84, "hr_jump_ge5_pct": 0.0, "rr_jump_gt250ms_pct": 0.0, "rr_pair_n": 271137},
+    "le_-5.2|b5=1|b24_7=0": {"n": 19828, "hr0_pct": 0.0, "rr_cov_pct": 85.39, "hr_jump_ge5_pct": 0.0, "rr_jump_gt250ms_pct": 0.04, "rr_pair_n": 16477}
+  },
+  "type40_by_sq_b5_b24_7": {
+    "-5.2..-3.5|b5=0|b24_7=0": {"n": 2753, "mae": 5.775, "rmse": 12.336, "ge10_pct": 10.39},
+    "-5.2..-3.5|b5=0|b24_7=1": {"n": 48, "mae": 12.083, "rmse": 18.236, "ge10_pct": 33.33, "distinct_hours": 20, "distinct_days": 13},
+    "-5.2..-3.5|b5=1|b24_7=0": {"n": 1619, "mae": 16.006, "rmse": 25.148, "ge10_pct": 39.53},
+    "-5.2..-3.5|b5=1|b24_7=1": {"n": 185, "mae": 18.566, "rmse": 27.41, "ge10_pct": 46.49},
+    "gt_-3.5|b5=1|b24_7=0": {"n": 238, "mae": 29.576, "rmse": 36.077, "ge10_pct": 80.25},
+    "gt_-3.5|b5=1|b24_7=1": {"n": 30, "mae": 34.067, "rmse": 39.749, "ge10_pct": 83.33},
+    "le_-5.2|b5=0|b24_7=0": {"n": 1808, "mae": 2.187, "rmse": 3.824, "ge10_pct": 0.5},
+    "le_-5.2|b5=1|b24_7=0": {"n": 123, "mae": 4.13, "rmse": 9.811, "ge10_pct": 4.88}
+  },
+  "type40_b24_6_simpsons_control": {
+    "unstratified_on": {"n": 197, "mae": 12.335, "rmse": 22.893, "ge10_pct": 31.47},
+    "unstratified_off": {"n": 6607, "mae": 8.464, "ge10_pct": 18.12},
+    "le_-5.2|b5=0|b24_6=0": {"n": 1773, "mae": 2.203, "ge10_pct": 0.51},
+    "le_-5.2|b5=0|b24_6=1": {"n": 35, "mae": 1.42, "ge10_pct": 0.0},
+    "-5.2..-3.5|b5=0|b24_6=0": {"n": 2771, "mae": 5.899, "ge10_pct": 10.83},
+    "-5.2..-3.5|b5=0|b24_6=1": {"n": 30, "mae": 4.432, "ge10_pct": 6.67}
+  }
+}
