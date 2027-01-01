@@ -649,6 +649,10 @@ struct DataManagementView: View {
                         .font(StrapTypography.body(10.5))
                         .foregroundStyle(Color.appMuted)
                     Divider().background(Color.appLine).padding(.vertical, 4)
+                    Text("Food Diary is separate from STRAP backups and iOS device backup. Use Health → Food Diary → Export private food diary JSON before reinstalling.")
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
+                        .accessibilityIdentifier("dataManagement.foodDiaryScope")
                     Button {
                         prepareExport(fullBackup: true)
                     } label: {

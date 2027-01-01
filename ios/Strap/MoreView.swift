@@ -340,6 +340,9 @@ private struct BackupRestoreSettingsView: View {
                     .font(.footnote)
             }
             Section("Backup now") {
+                Text("Food Diary is separate. Automatic, standard and large STRAP backups and iOS device backups do not include it. Use Health → Food Diary → Export private food diary JSON before reinstalling.")
+                    .font(.footnote)
+                    .accessibilityIdentifier("backup.foodDiaryScope")
                 Button(busy ? "Creating backup…" : (openFilesAfterBackup ? "Create backup & open Files" : "Create backup ZIP")) {
                     requestBackup()
                 }
