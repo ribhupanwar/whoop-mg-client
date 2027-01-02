@@ -1998,22 +1998,227 @@ final class HistoryDatabase {
         }
     }
 
-    private static func locateCaptureFile(filename: String, in directory: URL?) -> URL? {
-        guard let directory else { return nil }
+    private enum RestoreCaptureFile {
+        case absent
+        case present(URL)
+        case unavailable
+    }
+
+    private static func locateCaptureFile(filename: String, in directory: URL?) -> RestoreCaptureFile {
+        guard let directory, directory.isFileURL else { return .unavailable }
         let fm = FileManager.default
+        let prefix = directory.standardizedFileURL.pathComponents
+        let root = directory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
         let candidates = [
             directory.appendingPathComponent(filename),
             directory.appendingPathComponent("passive-live", isDirectory: true).appendingPathComponent(filename),
             directory.appendingPathComponent("aptures", isDirectory: true).appendingPathComponent(filename),
             directory.appendingPathComponent("aptures/passive-live", isDirectory: true).appendingPathComponent(filename),
         ]
+        var found: URL?
         for candidate in candidates {
-            guard fm.fileExists(atPath: candidate.path),
-                  let values = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-            return candidate
+            do {
+                let attributes = try fm.attributesOfItem(atPath: candidate.path)
+                let requested = candidate.standardizedFileURL.pathComponents
+                let actual = candidate.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+                guard requested.count > prefix.count, requested.starts(with: prefix),
+                      attributes[.type] as? FileAttributeType == .typeRegular,
+                      actual == root + Array(requested.dropFirst(prefix.count)), found == nil
+                else { return .unavailable }
+                found = candidate
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain
+                && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+                continue
+            } catch { return .unavailable }
         }
-        return nil
+        if let found { return .present(found) }
+        return .absent
+    }
+
+    /// A file integrity observation for an already admitted private restore
+    /// path. Never use a newly calculated digest as a source attestation.
+    private static func matchesArchivedCapture(
+        _ file: URL, size: Int64, digest: String, ownerModified: Double?
+    ) -> Bool {
+        let fm = FileManager.default
+        func stamp(_ url: URL) -> (Int64, UInt64, UInt64, Double)? {
+            guard let attributes = try? fm.attributesOfItem(atPath: url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let actualSize = (attributes[.size] as? NSNumber)?.int64Value,
+                  let device = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
+                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970,
+                  modified.isFinite else { return nil }
+            return (actualSize, device, inode, modified)
+        }
+        guard let before = stamp(file), before.0 == size,
+              ownerModified.map({ abs(before.3 - $0) <= 0.001 }) ?? true,
+              let actual = try? Self.verifiedPrefixSnapshot(of: file, expectedPriorBytes: size,
+                  expectedPriorSha256: digest, targetPrefixBytes: size),
+              actual.fileSize == size, actual.prefixBytes == size, actual.prefixSha256 == digest,
+              let after = stamp(file), after == before else { return false }
+        return true
+    }
+
+    private static var backupCaptureLegacyColumns: Set<String> {
+        [
+            "filename", "source", "source_confidence", "file_size", "modified_unix", "byte_offset",
+            "v18_complete", "revision_complete", "status", "attempted_records", "valid_records",
+            "newly_inserted_records", "exact_duplicates", "cross_transport_duplicates",
+            "conflicting_payloads", "rejected_records", "failed_transactions", "unattributed_records",
+            "durably_persisted_records", "last_error", "updated_unix"
+        ]
+    }
+
+    private static var backupCaptureCurrentColumns: Set<String> {
+        backupCaptureLegacyColumns.union([
+            "retained_bytes", "prefix_bytes", "prefix_sha256", "decoded_offset",
+            "committed_offset", "anchor_checked_revision_count"
+        ])
+    }
+
+    /// Do not assume a named PRIMARY KEY implies the current ordinary
+    /// bytewise comparator. Use SQLite's real, bound index metadata before
+    /// any source-owner lookup or mutation.
+    private func hasBinaryRestorePrimaryKey(table: String, column: String) throws -> Bool {
+        let list = try prepare("""
+            SELECT name, "unique", partial FROM pragma_index_list(?) WHERE origin = 'pk'
+            """)
+        defer { sqlite3_finalize(list) }
+        guard sqlite3_bind_text(list, 1, table, -1, transient) == SQLITE_OK else { throw failure() }
+        let status = sqlite3_step(list)
+        if status == SQLITE_DONE { return false }
+        guard status == SQLITE_ROW else { throw failure() }
+        guard let index = Self.salvageText(list, column: 0, maxBytes: 255),
+              sqlite3_column_type(list, 1) == SQLITE_INTEGER, sqlite3_column_int64(list, 1) == 1,
+              sqlite3_column_type(list, 2) == SQLITE_INTEGER, sqlite3_column_int64(list, 2) == 0
+        else { return false }
+        let final = sqlite3_step(list)
+        if final == SQLITE_ROW { return false }
+        guard final == SQLITE_DONE else { throw failure() }
+
+        let info = try prepare("""
+            SELECT name, coll, "desc", "key" FROM pragma_index_xinfo(?) WHERE "key" = 1
+            """)
+        defer { sqlite3_finalize(info) }
+        guard sqlite3_bind_text(info, 1, index, -1, transient) == SQLITE_OK else { throw failure() }
+        let row = sqlite3_step(info)
+        if row == SQLITE_DONE { return false }
+        guard row == SQLITE_ROW else { throw failure() }
+        guard Self.salvageText(info, column: 0, maxBytes: 128) == column,
+              Self.salvageText(info, column: 1, maxBytes: 32) == "BINARY",
+              sqlite3_column_type(info, 2) == SQLITE_INTEGER, sqlite3_column_int64(info, 2) == 0,
+              sqlite3_column_type(info, 3) == SQLITE_INTEGER, sqlite3_column_int64(info, 3) == 1
+        else { return false }
+        let done = sqlite3_step(info)
+        if done == SQLITE_ROW { return false }
+        guard done == SQLITE_DONE else { throw failure() }
+        return true
+    }
+
+    private func hasCurrentCaptureRestoreTable() throws -> Bool {
+        guard let columns = try restoreAuthorityColumns("capture_inventory"),
+              columns == Self.backupCaptureCurrentColumns else { return false }
+        let primary = try prepare("PRAGMA table_xinfo(capture_inventory)")
+        defer { sqlite3_finalize(primary) }
+        var primaryFilename = false
+        while true {
+            let result = sqlite3_step(primary)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW else { throw failure() }
+            guard let column = Self.salvageText(primary, column: 1, maxBytes: 128),
+                  sqlite3_column_type(primary, 5) == SQLITE_INTEGER else { return false }
+            let key = sqlite3_column_int64(primary, 5)
+            if column == "filename" {
+                guard key == 1, Self.salvageText(primary, column: 2, maxBytes: 16) == "TEXT"
+                else { return false }
+                primaryFilename = true
+            } else if key != 0 { return false }
+        }
+        guard primaryFilename else { return false }
+        return try hasBinaryRestorePrimaryKey(table: "capture_inventory", column: "filename")
+    }
+
+    /// Current source ownership admission cannot rely on the generic reader's
+    /// absent-history_meta compatibility result. Require the actual ordinary
+    /// current issue ledger and a bounded, typed census of all keys. Never
+    /// coerce a BLOB/malformed key into an absent issue or read unrelated value
+    /// bytes. A present issue (recognized or not) blocks new source authority.
+    private func captureRestoreLedgerClear() throws -> Bool {
+        guard let columns = try restoreAuthorityColumns("history_meta"),
+              columns == Set(["key", "value"]) else { return false }
+        let fields = try prepare("PRAGMA table_xinfo(history_meta)")
+        defer { sqlite3_finalize(fields) }
+        var sawKey = false, sawValue = false
+        while true {
+            let result = sqlite3_step(fields)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW else { throw failure() }
+            guard let name = Self.salvageText(fields, column: 1, maxBytes: 128),
+                  Self.salvageText(fields, column: 2, maxBytes: 16) == "TEXT",
+                  sqlite3_column_type(fields, 3) == SQLITE_INTEGER,
+                  sqlite3_column_type(fields, 5) == SQLITE_INTEGER else { return false }
+            let notNull = sqlite3_column_int64(fields, 3)
+            let primary = sqlite3_column_int64(fields, 5)
+            if name == "key" {
+                guard !sawKey, primary == 1 else { return false }
+                sawKey = true
+            } else if name == "value" {
+                guard !sawValue, primary == 0, notNull == 1 else { return false }
+                sawValue = true
+            } else { return false }
+        }
+        guard sawKey, sawValue,
+              try hasBinaryRestorePrimaryKey(table: "history_meta", column: "key") else { return false }
+        let keys = try prepare("SELECT key, typeof(value) FROM history_meta")
+        defer { sqlite3_finalize(keys) }
+        var scanned = 0
+        while true {
+            let result = sqlite3_step(keys)
+            if result == SQLITE_DONE { break }
+            guard result == SQLITE_ROW else { throw failure() }
+            guard scanned < StrapBackup.manualZIPMaxEntries,
+                  let key = Self.salvageText(keys, column: 0, maxBytes: 4096), !key.isEmpty,
+                  !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+                  Self.salvageText(keys, column: 1, maxBytes: 16) == "text",
+                  !key.lowercased().hasPrefix(Self.backupCaptureIssuePrefix)
+            else { return false }
+            scanned += 1
+        }
+        let issues = try backupCaptureMetadataIssueSummary()
+        return issues.retryable == 0 && issues.rejected == 0
+    }
+
+    private struct CaptureRestoreNames {
+        var exactByFold = [String: Data]()
+        var ambiguous = Set<String>()
+    }
+
+    /// Source and target filenames are authority keys, not lookup hints.
+    /// Reject malformed names before any enrollment; distinguish exact UTF-8
+    /// identity from a folded alias even on case-insensitive volumes.
+    private func captureRestoreNames() throws -> CaptureRestoreNames? {
+        let stmt = try prepare("SELECT filename FROM capture_inventory")
+        defer { sqlite3_finalize(stmt) }
+        var result = CaptureRestoreNames()
+        var scanned = 0
+        while true {
+            let status = sqlite3_step(stmt)
+            if status == SQLITE_DONE { return result }
+            guard status == SQLITE_ROW else { throw failure() }
+            guard scanned < StrapBackup.manualZIPMaxEntries,
+                  let filename = Self.salvageText(stmt, column: 0, maxBytes: 255),
+                  Self.isValidCaptureFilename(filename),
+                  !filename.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+            else { return nil }
+            scanned += 1
+            let fold = filename.precomposedStringWithCanonicalMapping.lowercased()
+            let exact = Data(filename.utf8)
+            if let prior = result.exactByFold[fold] {
+                if prior == exact { return nil } // contradictory duplicate authority row
+                result.ambiguous.insert(fold)
+            } else { result.exactByFold[fold] = exact }
+        }
     }
 
     private func restoreCaptureInventory(
@@ -2021,28 +2226,29 @@ final class HistoryDatabase {
         documentsCapturesDirectory: URL?,
         backupCapturesDirectory: URL?
     ) throws {
-        let trustedConfidences: Set<String> = [
-            "explicit_runtime",
-            "verified_registry",
-            "owner_confirmed_same_band",
-            "verified_payload_anchor"
-        ]
-        let archiveCols = try archive.tableColumns("capture_inventory")
-        let hasPrefixCols = archiveCols.contains("prefix_bytes") && archiveCols.contains("prefix_sha256")
-        let sql = hasPrefixCols
-            ? """
-              SELECT filename, source, source_confidence, file_size, modified_unix, status, prefix_bytes, prefix_sha256
-              FROM capture_inventory
-              WHERE source IS NOT NULL AND source != ''
-              """
-            : """
-              SELECT filename, source, source_confidence, file_size, modified_unix, status, 0, NULL
-              FROM capture_inventory
-              WHERE source IS NOT NULL AND source != ''
-              """
-        let read = try archive.prepare(sql)
+        // Predecessor or unknown ownership evidence remains in the retained
+        // backup; it cannot mint a new active source claim. Use the same
+        // ordinary current-table shape required by the backup proof reader.
+        guard try archive.hasCurrentCaptureRestoreTable(),
+              try hasCurrentCaptureRestoreTable(),
+              try archive.captureRestoreLedgerClear(),
+              try captureRestoreLedgerClear(),
+              let incomingNames = try archive.captureRestoreNames(),
+              let localNames = try captureRestoreNames() else { return }
+        var ambiguous = incomingNames.ambiguous.union(localNames.ambiguous)
+        for (fold, exact) in incomingNames.exactByFold {
+            if let local = localNames.exactByFold[fold], local != exact { ambiguous.insert(fold) }
+        }
+
+        let read = try archive.prepare("""
+            SELECT filename, source, source_confidence, file_size, modified_unix, status,
+                   prefix_bytes, prefix_sha256, last_error, byte_offset, decoded_offset,
+                   committed_offset, retained_bytes
+            FROM capture_inventory
+            WHERE source IS NOT NULL AND source != ''
+            """)
         defer { sqlite3_finalize(read) }
-        let lookup = try prepare("SELECT source, last_error FROM capture_inventory WHERE filename = ?")
+        let lookup = try prepare("SELECT source, source_confidence, last_error, file_size, prefix_bytes, prefix_sha256, filename FROM capture_inventory WHERE filename COLLATE BINARY = ?")
         defer { sqlite3_finalize(lookup) }
         let insert = try prepare("""
             INSERT INTO capture_inventory(
@@ -2057,118 +2263,139 @@ final class HistoryDatabase {
             SET source = ?, source_confidence = ?, file_size = ?, modified_unix = ?,
                 revision_complete = 0, byte_offset = 0, decoded_offset = 0, committed_offset = 0,
                 status = ?, updated_unix = ?, retained_bytes = ?, prefix_bytes = ?, prefix_sha256 = ?
-            WHERE filename = ?
+            WHERE filename COLLATE BINARY = ?
             """)
         defer { sqlite3_finalize(promote) }
         let recordConflict = try prepare("""
             UPDATE capture_inventory
             SET last_error = COALESCE(last_error, ?), updated_unix = ?
-            WHERE filename = ?
+            WHERE filename COLLATE BINARY = ?
             """)
         defer { sqlite3_finalize(recordConflict) }
         let nowUnix = Date().timeIntervalSince1970
+        let knownStatuses: Set<String> = [
+            "pending", "closed", "in_progress", "partial", "completed",
+            "completed_v18_only", "passive_live_retained"
+        ]
+        var validatedOwnerSources = [String: Bool]()
+
+        func localOwner(filename: String) -> (source: String?, valid: Bool) {
+            let exact = Data(filename.utf8)
+            let fold = filename.precomposedStringWithCanonicalMapping.lowercased()
+            guard localNames.exactByFold[fold] == exact,
+                  let observed = Self.salvageText(lookup, column: 6, maxBytes: 255),
+                  Data(observed.utf8) == exact,
+                  sqlite3_column_type(lookup, 2) == SQLITE_NULL,
+                  let confidence = Self.salvageText(lookup, column: 1, maxBytes: 128)
+            else { return (nil, false) }
+            if sqlite3_column_type(lookup, 0) == SQLITE_NULL {
+                return (nil, confidence == "unattributed")
+            }
+            guard let source = Self.salvageText(lookup, column: 0, maxBytes: 128) else { return (nil, false) }
+            if source.isEmpty { return (nil, confidence == "unattributed") }
+            return (source, Self.isValidCaptureSource(source)
+                && BackupCaptureVerification.trustedConfidences.contains(confidence))
+        }
 
         while true {
             let status = sqlite3_step(read)
             if status == SQLITE_DONE { return }
             guard status == SQLITE_ROW else { throw archive.failure() }
-            guard let fnPtr = sqlite3_column_text(read, 0),
-                  let srcPtr = sqlite3_column_text(read, 1),
-                  let confPtr = sqlite3_column_text(read, 2) else { continue }
-            let filename = String(cString: fnPtr)
-            let source = String(cString: srcPtr)
-            let confidence = String(cString: confPtr)
-            guard Self.isValidCaptureFilename(filename),
-                  Self.isValidCaptureSource(source),
-                  trustedConfidences.contains(confidence) else { continue }
+            guard let filename = Self.salvageText(read, column: 0, maxBytes: 255),
+                  let source = Self.salvageText(read, column: 1, maxBytes: 128),
+                  let confidence = Self.salvageText(read, column: 2, maxBytes: 128),
+                  let backupStatus = Self.salvageText(read, column: 5, maxBytes: 128),
+                  let backupPrefixSha = Self.salvageText(read, column: 7, maxBytes: 64),
+                  Self.isValidCaptureFilename(filename), Self.isValidCaptureSource(source),
+                  StrapBackup.allowedPath("captures/" + filename),
+                  !ambiguous.contains(filename.precomposedStringWithCanonicalMapping.lowercased()),
+                  BackupCaptureVerification.trustedConfidences.contains(confidence),
+                  knownStatuses.contains(backupStatus),
+                  // A rejected or unrecognized saved error is not positive
+                  // ownership evidence. Do not coerce it to missing.
+                  sqlite3_column_type(read, 8) == SQLITE_NULL,
+                  sqlite3_column_type(read, 4) == SQLITE_FLOAT || sqlite3_column_type(read, 4) == SQLITE_INTEGER,
+                  [Int32(3), 6, 9, 10, 11, 12].allSatisfy({ sqlite3_column_type(read, $0) == SQLITE_INTEGER })
+            else { continue }
 
             let backupRecordedSize = sqlite3_column_int64(read, 3)
             let backupModifiedUnix = sqlite3_column_double(read, 4)
-            let backupStatus = sqlite3_column_text(read, 5).map { String(cString: $0) } ?? "pending"
             let backupPrefixBytes = sqlite3_column_int64(read, 6)
-            let backupPrefixSha = sqlite3_column_text(read, 7).map { String(cString: $0) }.flatMap { $0.isEmpty ? nil : $0 }
+            let byteOffset = sqlite3_column_int64(read, 9)
+            let decodedOffset = sqlite3_column_int64(read, 10)
+            let committedOffset = sqlite3_column_int64(read, 11)
+            let retainedBytes = sqlite3_column_int64(read, 12)
+            guard backupRecordedSize > 0, backupPrefixBytes == backupRecordedSize,
+                  backupPrefixSha.utf8.count == 64,
+                  backupPrefixSha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  backupModifiedUnix.isFinite,
+                  (0...backupRecordedSize).contains(byteOffset),
+                  (0...backupRecordedSize).contains(committedOffset),
+                  (max(byteOffset, committedOffset)...backupRecordedSize).contains(decodedOffset),
+                  (0...backupRecordedSize).contains(retainedBytes)
+            else { continue }
 
-            let destFile = Self.locateCaptureFile(filename: filename, in: documentsCapturesDirectory)
-            let backupFile = Self.locateCaptureFile(filename: filename, in: backupCapturesDirectory)
+            let ownerModified: Double?
+            if confidence == "owner_confirmed_same_band" {
+                guard backupModifiedUnix > 0 else { continue }
+                let valid: Bool
+                if let cached = validatedOwnerSources[source] { valid = cached }
+                else {
+                    do {
+                        try archive.validateOwnerLegacyBackfillSource(source)
+                        valid = true
+                    } catch { valid = false }
+                    validatedOwnerSources[source] = valid
+                }
+                guard valid else { continue }
+                ownerModified = backupModifiedUnix
+            } else { ownerModified = nil }
 
-            var verifiedFileSize: Int64 = backupRecordedSize
-            var verifiedModifiedUnix: Double = confidence == "owner_confirmed_same_band" ? backupModifiedUnix : 0
-            var verifiedPrefixBytes: Int64 = backupPrefixBytes
-            var verifiedPrefixSha: String? = backupPrefixSha
-
-            // Verify backup capture content against its own prefix attestation if present.
-            var backupFileSha: String?
-            if let backupFile {
-                let bVals = try backupFile.resourceValues(forKeys: [.fileSizeKey])
-                let bSize = Int64(bVals.fileSize ?? 0)
-                if backupPrefixBytes > 0 {
-                    guard let expected = backupPrefixSha, bSize >= backupPrefixBytes,
-                          let actual = try Self.prefixSHA256(of: backupFile, byteCount: backupPrefixBytes),
-                          actual == expected else { continue }
-                }
-                if confidence == "owner_confirmed_same_band", backupRecordedSize > 0, bSize != backupRecordedSize {
-                    continue
-                }
-                if bSize > 0 {
-                    backupFileSha = try Self.prefixSHA256(of: backupFile, byteCount: bSize)
-                    guard backupFileSha != nil else { continue }
-                    verifiedFileSize = bSize
-                    verifiedPrefixBytes = bSize
-                    verifiedPrefixSha = backupFileSha
-                } else {
-                    verifiedFileSize = 0
-                    verifiedPrefixBytes = 0
-                    verifiedPrefixSha = nil
-                }
+            // A complete archived checkpoint must match the actual incoming
+            // capture. Matching a new hash to a filename, or verified bytes
+            // only at the existing target, cannot upgrade a legacy claim.
+            guard case .present(let backupFile) = Self.locateCaptureFile(filename: filename, in: backupCapturesDirectory),
+                  Self.matchesArchivedCapture(backupFile, size: backupRecordedSize, digest: backupPrefixSha,
+                      ownerModified: ownerModified) else { continue }
+            let destFile: URL?
+            switch Self.locateCaptureFile(filename: filename, in: documentsCapturesDirectory) {
+            case .present(let file): destFile = file
+            case .absent: destFile = nil
+            case .unavailable: continue
             }
 
-            // Never attribute a pre-existing destination file merely because its filename matches.
-            if let destFile {
-                let dVals = try destFile.resourceValues(forKeys: [.fileSizeKey])
-                let dSize = Int64(dVals.fileSize ?? 0)
-                var contentVerified = false
-                if let backupFile {
-                    let bVals = try backupFile.resourceValues(forKeys: [.fileSizeKey])
-                    let bSize = Int64(bVals.fileSize ?? 0)
-                    if dSize == bSize {
-                        if dSize == 0 {
-                            contentVerified = true
-                        } else if let backupFileSha,
-                                  let destSha = try Self.prefixSHA256(of: destFile, byteCount: dSize),
-                                  destSha == backupFileSha {
-                            contentVerified = true
-                        }
-                    }
-                } else if backupPrefixBytes > 0, backupRecordedSize == backupPrefixBytes,
-                          let expected = backupPrefixSha, dSize == backupRecordedSize,
-                          let destSha = try Self.prefixSHA256(of: destFile, byteCount: dSize),
-                          destSha == expected {
-                    contentVerified = true
-                    verifiedFileSize = dSize
-                }
-                guard contentVerified else {
-                    sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
-                    guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
-                    if sqlite3_step(lookup) == SQLITE_ROW {
-                        sqlite3_reset(recordConflict); sqlite3_clear_bindings(recordConflict)
-                        guard sqlite3_bind_text(recordConflict, 1, "Backup restore skipped source for changed existing file \(filename)", -1, transient) == SQLITE_OK,
-                              sqlite3_bind_double(recordConflict, 2, nowUnix) == SQLITE_OK,
-                              sqlite3_bind_text(recordConflict, 3, filename, -1, transient) == SQLITE_OK,
-                              sqlite3_step(recordConflict) == SQLITE_DONE else { throw failure() }
-                    }
-                    continue
-                }
-            } else {
-                // Without a destination file already present, require the backed-up file itself.
-                guard backupFile != nil else { continue }
+            if let destFile,
+               !Self.matchesArchivedCapture(destFile, size: backupRecordedSize, digest: backupPrefixSha,
+                   ownerModified: ownerModified) {
+                sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
+                guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
+                let result = sqlite3_step(lookup)
+                if result == SQLITE_ROW, localOwner(filename: filename).valid {
+                    sqlite3_reset(recordConflict); sqlite3_clear_bindings(recordConflict)
+                    guard sqlite3_bind_text(recordConflict, 1, "Backup restore skipped source for changed existing file \(filename)", -1, transient) == SQLITE_OK,
+                          sqlite3_bind_double(recordConflict, 2, nowUnix) == SQLITE_OK,
+                          sqlite3_bind_text(recordConflict, 3, filename, -1, transient) == SQLITE_OK,
+                          sqlite3_step(recordConflict) == SQLITE_DONE else { throw failure() }
+                } else if result != SQLITE_ROW && result != SQLITE_DONE { throw failure() }
+                continue
             }
 
+            // Retain the original whole-source checkpoint, never an enlarged
+            // digest/length re-derived from an unattested archive tail.
+            let verifiedFileSize = backupRecordedSize
+            let verifiedModifiedUnix = ownerModified ?? 0
+            let verifiedPrefixBytes = backupPrefixBytes
+            let verifiedPrefixSha = backupPrefixSha
             let targetStatus = backupStatus == "passive_live_retained" ? "passive_live_retained" : "pending"
 
             sqlite3_reset(lookup); sqlite3_clear_bindings(lookup)
             guard sqlite3_bind_text(lookup, 1, filename, -1, transient) == SQLITE_OK else { throw failure() }
             let lookupStatus = sqlite3_step(lookup)
             if lookupStatus == SQLITE_DONE {
+                // A supposedly missing exact row must agree with the typed
+                // local census. Do not enroll a conflicting unknown alias.
+                let fold = filename.precomposedStringWithCanonicalMapping.lowercased()
+                guard localNames.exactByFold[fold] == nil else { continue }
                 sqlite3_reset(insert); sqlite3_clear_bindings(insert)
                 guard sqlite3_bind_text(insert, 1, filename, -1, transient) == SQLITE_OK,
                       sqlite3_bind_text(insert, 2, source, -1, transient) == SQLITE_OK,
@@ -2179,15 +2406,12 @@ final class HistoryDatabase {
                       sqlite3_bind_double(insert, 7, nowUnix) == SQLITE_OK,
                       sqlite3_bind_int64(insert, 8, verifiedFileSize) == SQLITE_OK,
                       sqlite3_bind_int64(insert, 9, verifiedPrefixBytes) == SQLITE_OK else { throw failure() }
-                if let verifiedPrefixSha, !verifiedPrefixSha.isEmpty {
-                    guard sqlite3_bind_text(insert, 10, verifiedPrefixSha, -1, transient) == SQLITE_OK else { throw failure() }
-                } else {
-                    guard sqlite3_bind_null(insert, 10) == SQLITE_OK else { throw failure() }
-                }
-                guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+                guard sqlite3_bind_text(insert, 10, verifiedPrefixSha, -1, transient) == SQLITE_OK,
+                      sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
             } else if lookupStatus == SQLITE_ROW {
-                let existingSource = sqlite3_column_text(lookup, 0).map { String(cString: $0) }
-                if let existingSource, !existingSource.isEmpty {
+                let existing = localOwner(filename: filename)
+                guard existing.valid else { continue }
+                if let existingSource = existing.source {
                     if existingSource != source {
                         sqlite3_reset(recordConflict); sqlite3_clear_bindings(recordConflict)
                         guard sqlite3_bind_text(recordConflict, 1, "Backup restore skipped conflicting source for \(filename)", -1, transient) == SQLITE_OK,
@@ -2196,6 +2420,28 @@ final class HistoryDatabase {
                               sqlite3_step(recordConflict) == SQLITE_DONE else { throw failure() }
                     }
                 } else {
+                    // A source-empty local row can acquire a fully attested
+                    // owner only for its present, identical file, without a
+                    // contradictory local size or checkpoint.
+                    guard let destFile,
+                          sqlite3_column_type(lookup, 3) == SQLITE_INTEGER,
+                          sqlite3_column_type(lookup, 4) == SQLITE_INTEGER else { continue }
+                    let localSize = sqlite3_column_int64(lookup, 3)
+                    let priorBytes = sqlite3_column_int64(lookup, 4)
+                    guard localSize == 0 || localSize == verifiedFileSize,
+                          priorBytes >= 0, priorBytes <= localSize else { continue }
+                    if priorBytes == 0 {
+                        guard sqlite3_column_type(lookup, 5) == SQLITE_NULL else { continue }
+                    } else {
+                        guard let priorSha = Self.salvageText(lookup, column: 5, maxBytes: 64),
+                              priorSha.utf8.count == 64,
+                              priorSha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                              let verified = try? Self.verifiedPrefixSnapshot(of: destFile,
+                                  expectedPriorBytes: priorBytes, expectedPriorSha256: priorSha,
+                                  targetPrefixBytes: verifiedFileSize),
+                              verified.fileSize == verifiedFileSize, verified.prefixSha256 == backupPrefixSha
+                        else { continue }
+                    }
                     sqlite3_reset(promote); sqlite3_clear_bindings(promote)
                     guard sqlite3_bind_text(promote, 1, source, -1, transient) == SQLITE_OK,
                           sqlite3_bind_text(promote, 2, confidence, -1, transient) == SQLITE_OK,
@@ -2205,12 +2451,8 @@ final class HistoryDatabase {
                           sqlite3_bind_double(promote, 6, nowUnix) == SQLITE_OK,
                           sqlite3_bind_int64(promote, 7, verifiedFileSize) == SQLITE_OK,
                           sqlite3_bind_int64(promote, 8, verifiedPrefixBytes) == SQLITE_OK else { throw failure() }
-                    if let verifiedPrefixSha, !verifiedPrefixSha.isEmpty {
-                        guard sqlite3_bind_text(promote, 9, verifiedPrefixSha, -1, transient) == SQLITE_OK else { throw failure() }
-                    } else {
-                        guard sqlite3_bind_null(promote, 9) == SQLITE_OK else { throw failure() }
-                    }
-                    guard sqlite3_bind_text(promote, 10, filename, -1, transient) == SQLITE_OK,
+                    guard sqlite3_bind_text(promote, 9, verifiedPrefixSha, -1, transient) == SQLITE_OK,
+                          sqlite3_bind_text(promote, 10, filename, -1, transient) == SQLITE_OK,
                           sqlite3_step(promote) == SQLITE_DONE else { throw failure() }
                 }
             } else {
@@ -6219,18 +6461,8 @@ final class HistoryDatabase {
             if requiresCurrentSchema { throw BackupCaptureVerification.Failure(reason: .unverifiedCapture) }
             return nil
         }
-        let legacy: Set<String> = [
-            "filename", "source", "source_confidence", "file_size", "modified_unix", "byte_offset",
-            "v18_complete", "revision_complete", "status", "attempted_records", "valid_records",
-            "newly_inserted_records", "exact_duplicates", "cross_transport_duplicates",
-            "conflicting_payloads", "rejected_records", "failed_transactions", "unattributed_records",
-            "durably_persisted_records", "last_error", "updated_unix"
-        ]
-        let additions: Set<String> = [
-            "retained_bytes", "prefix_bytes", "prefix_sha256", "decoded_offset",
-            "committed_offset", "anchor_checked_revision_count"
-        ]
-        let current = legacy.union(additions)
+        let legacy = Self.backupCaptureLegacyColumns
+        let current = Self.backupCaptureCurrentColumns
         let isCurrent = columns == current
         guard isCurrent || (!requiresCurrentSchema && legacy.isSubset(of: columns) && columns.isSubset(of: current)) else {
             throw BackupCaptureVerification.Failure(reason: .unverifiedCapture)

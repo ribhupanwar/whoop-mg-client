@@ -276,6 +276,219 @@ final class RestoreRoundTripTests: XCTestCase {
         XCTAssertEqual(try restored.samples(from: 0, through: 400), f.rows)
     }
 
+
+    func testPortableRestorePreservesBundledWhoopLegacyFallbackAndMeasuredCaptureOwnership() throws {
+        let root = try makeRoot()
+        let fm = FileManager.default
+        let source = root.appendingPathComponent("mixed-source", isDirectory: true)
+        let sourceDocs = root.appendingPathComponent("mixed-source-docs", isDirectory: true)
+        let captures = sourceDocs.appendingPathComponent("captures", isDirectory: true)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try fm.createDirectory(at: captures, withIntermediateDirectories: true)
+        let sourceDefaults = try freshDefaults()
+        let bundleKey = WhoopCSVImport.bundleKey
+        let cycles = "physiological_cycles"
+        let sleeps = "sleeps"
+        let cycleKey = "strap.whoop.import." + cycles + ".v1"
+        let sleepKey = "strap.whoop.import." + sleeps + ".v1"
+        let allKeys = [bundleKey, BandMetricsStorage.daysKey]
+            + WhoopCSVImport.sourceCategories.map { "strap.whoop.import." + $0 + ".v1" }
+        XCTAssertTrue(allKeys.allSatisfy(PersistenceDiagnostics.permittedKey))
+        XCTAssertTrue(allKeys.allSatisfy { sourceDefaults.object(forKey: $0) == nil })
+        let bundledDay = "2026-10-02", staleOnlyDay = "2026-10-03"
+        let fallbackSleepDay = "2026-10-04", measuredDay = "2026-12-10"
+        let sentinelDay = "2026-09-01", sentinelSleepDay = "2026-09-02"
+
+        // Genuine supported synthetic partial-cycle CSV import, not a local
+        // band measurement or invented baseline. Legacy category values
+        // intentionally disagree with the bundle and cover a different day.
+        let csv = root.appendingPathComponent("physiological_cycles.csv")
+        let header = "Cycle start time,Recovery score %,Day Strain,Resting heart rate (bpm)\n"
+        try Data((header + "2026-10-02 12:00:00,52,7.5,57\n").utf8).write(to: csv)
+        let plan = try WhoopImportBatch.prepare(csv, defaults: sourceDefaults)
+        XCTAssertEqual(plan.added, 1)
+        XCTAssertTrue(plan.biometricRows.isEmpty)
+        try plan.commit(defaults: sourceDefaults)
+        let bundleBytes = try XCTUnwrap(sourceDefaults.data(forKey: bundleKey))
+        let bundled = try XCTUnwrap(try WhoopCSVImport.loadSources(defaults: sourceDefaults)[cycles])
+        XCTAssertEqual(bundled.count, 1)
+        let stale = try WhoopCSVImport.parseSupplemental(
+            Data((header + "2026-10-02 12:00:00,12,1,45\n2026-10-03 12:00:00,15,2,49\n").utf8),
+            source: cycles)
+        XCTAssertEqual(stale.count, 2)
+        let sleepHeader = "Wake onset,Asleep duration (min),Nap\n"
+        let legacySleep = try WhoopCSVImport.parseSupplemental(
+            Data((sleepHeader + "2026-10-04 06:00:00,360,false\n").utf8), source: sleeps)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let staleBytes = try encoder.encode(stale)
+        let sleepBytes = try encoder.encode(legacySleep)
+        sourceDefaults.set(staleBytes, forKey: cycleKey)
+        sourceDefaults.set(sleepBytes, forKey: sleepKey)
+        let sourceRecords = try WhoopCSVImport.loadSources(defaults: sourceDefaults)
+        XCTAssertEqual(sourceRecords, [cycles: bundled, sleeps: legacySleep])
+        XCTAssertEqual(sourceRecords[sleeps]?.count, 1)
+        XCTAssertEqual(sourceRecords[cycles]?.count, 1)
+
+        // Separately authored local measured-history stands-in and a real
+        // complete capture-byte/source checkpoint. No physical row, decoder
+        // replay, BLE traffic or actual personal import is performed.
+        let measured = DayMetrics(dateKey: measuredDay, state: "fixture-measured",
+            restingHR: 63, lnRMSSD: log(42.0), hrvWindowSeconds: 300, sleepHours: 7.5,
+            sleepStartUnix: nil, sleepEndUnix: nil, strain: 9.25, steps: 1200,
+            sleepDurationReliable: true)
+        let unix = 1_796_904_000
+        let raw = sample(unix, hr: 72)
+        let captureName = "synthetic-current.jsonl"
+        let captureOwner = "synthetic-current-owner"
+        let capture = Data("{\"fixture\":\"current-capture-bytes\"}\n".utf8)
+        let file = captures.appendingPathComponent(captureName)
+        try capture.write(to: file)
+        let captureDigest = PersistenceDiagnostics.digest(capture)
+        let proof: BackupCaptureVerification
+        do {
+            let database = try HistoryDatabase(url: source.appendingPathComponent("strap-history-v18.sqlite"))
+            try database.commit([raw])
+            try database.registerCaptureSource(filename: captureName, source: captureOwner)
+            let prefix = try HistoryDatabase.verifiedPrefixSnapshot(of: file, expectedPriorBytes: 0,
+                expectedPriorSha256: nil, targetPrefixBytes: Int64(capture.count))
+            XCTAssertEqual(prefix.prefixSha256, captureDigest)
+            let modified = try XCTUnwrap(try fm.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+            try database.checkpointCaptureFileMetadata(filename: captureName, source: captureOwner,
+                fileSize: prefix.fileSize, modifiedUnix: modified.timeIntervalSince1970,
+                prefixBytes: prefix.prefixBytes, prefixSha256: prefix.prefixSha256,
+                status: "closed", priorPrefixVerified: true)
+            proof = try BackupCaptureVerification.prepare(directory: captures, database: database, registry: [:])
+            XCTAssertEqual(proof.knownRequiredCaptureBytes, UInt64(capture.count))
+        }
+        try BandMetricsStorage.save(SavedBandMetrics(days: [measured], summary: nil,
+            sleepAnalysis: nil, estimatedSleepPerformance: nil), support: source, defaults: sourceDefaults)
+        let sourceMetrics = try XCTUnwrap(BandMetricsStorage.rawPreferences(support: source))
+        let daysBytes = try XCTUnwrap(sourceMetrics[BandMetricsStorage.daysKey])
+        XCTAssertEqual(try JSONDecoder().decode([DayMetrics].self, from: daysBytes), [measured])
+
+        // Actual existing portableFresh shared full writer and verified local
+        // archive. This fixture is small and uses ordinary P0-supported paths;
+        // it makes no compressed-vault or external-provider claim.
+        let prepared = try PortableChunkedBackup.start(support: source, documents: sourceDocs,
+            backupProof: proof, defaults: sourceDefaults, destinationDirectory: root)
+        XCTAssertFalse(prepared.isMultipart)
+        let archive = prepared.url
+        let archiveRecord = try PersistenceDiagnostics.fileRecord(archive, relativePath: "synthetic.zip")
+        XCTAssertTrue(prepared.matchesArchive(archiveRecord))
+
+        func restore(_ support: URL, documents: URL, defaults: UserDefaults) throws {
+            let preview = try StrapBackup.inspect(archive)
+            defer { StrapBackup.discard(preview) }
+            XCTAssertEqual(preview.manifest.database?.rows, 1)
+            let plist = try collect(preview.folder.appendingPathComponent("persisted-records.plist")).values
+            XCTAssertEqual(plist[bundleKey] as? Data, bundleBytes)
+            XCTAssertEqual(plist[cycleKey] as? Data, staleBytes)
+            XCTAssertEqual(plist[sleepKey] as? Data, sleepBytes)
+            XCTAssertEqual(plist[BandMetricsStorage.daysKey] as? Data, daysBytes)
+            let record = try XCTUnwrap(preview.manifest.files.first { $0.path == "captures/" + captureName })
+            XCTAssertEqual(record.sha256, captureDigest)
+            XCTAssertEqual(record.bytes, capture.count)
+            try StrapBackup.stage(preview, support: support)
+            try StrapBackup.activatePending(support: support, documents: documents, defaults: defaults)
+        }
+
+        func assertMeasuredAndCapture(support: URL, documents: URL, defaults: UserDefaults) throws -> [DayMetrics] {
+            let localBytes = try XCTUnwrap(defaults.data(forKey: BandMetricsStorage.daysKey))
+            XCTAssertEqual(localBytes, daysBytes)
+            let local = try JSONDecoder().decode([DayMetrics].self, from: localBytes)
+            XCTAssertEqual(local, [measured])
+            let history = try HistoryDatabase(url: support.appendingPathComponent("strap-history-v18.sqlite"),
+                readOnly: true)
+            XCTAssertEqual(try history.samples(from: 0, through: unix + 1), [raw])
+            XCTAssertEqual(try Data(contentsOf: documents.appendingPathComponent("captures/" + captureName)), capture)
+            let entry = try XCTUnwrap(history.captureInventoryEntry(filename: captureName))
+            XCTAssertEqual(entry.source, captureOwner)
+            XCTAssertEqual(entry.sourceConfidence, "explicit_runtime")
+            XCTAssertEqual(entry.fileSize, Int64(capture.count))
+            XCTAssertEqual(entry.prefixBytes, Int64(capture.count))
+            XCTAssertEqual(entry.prefixSha256, captureDigest)
+            return local
+        }
+
+        let clean = root.appendingPathComponent("mixed-clean")
+        let cleanDocs = root.appendingPathComponent("mixed-clean-docs")
+        let cleanDefaults = try freshDefaults()
+        XCTAssertFalse(fm.fileExists(atPath: clean.path))
+        XCTAssertFalse(fm.fileExists(atPath: cleanDocs.path))
+        XCTAssertTrue(allKeys.allSatisfy { cleanDefaults.object(forKey: $0) == nil })
+        for _ in 0..<2 {
+            try restore(clean, documents: cleanDocs, defaults: cleanDefaults)
+            XCTAssertEqual(cleanDefaults.data(forKey: bundleKey), bundleBytes)
+            XCTAssertEqual(cleanDefaults.data(forKey: cycleKey), staleBytes) // retained, not authoritative
+            XCTAssertEqual(cleanDefaults.data(forKey: sleepKey), sleepBytes)
+            let restoredSources = try WhoopCSVImport.loadSources(defaults: cleanDefaults)
+            XCTAssertEqual(restoredSources, sourceRecords)
+            let imported = WhoopImportedHistory.make(restoredSources)
+            XCTAssertEqual(Set(imported.keys), Set([bundledDay, fallbackSleepDay]))
+            XCTAssertEqual(imported[bundledDay]?.recovery, 52)
+            XCTAssertEqual(imported[bundledDay]?.restingHR, 57)
+            XCTAssertNil(imported[bundledDay]?.hrvMS)
+            XCTAssertNil(imported[staleOnlyDay])
+            XCTAssertEqual(imported[fallbackSleepDay]?.sleepHours, 6)
+            let local = try assertMeasuredAndCapture(support: clean, documents: cleanDocs, defaults: cleanDefaults)
+            let display = DashboardHistoryMemoizer().days(revision: .init(local: 1, imported: 1),
+                local: local, imported: imported)
+            XCTAssertEqual(display.map(\.dateKey), [bundledDay, fallbackSleepDay, measuredDay])
+            XCTAssertTrue(display.prefix(2).allSatisfy { $0.state == "whoop-imported" && $0.hrvWindowSeconds == 0 })
+            XCTAssertEqual(display.last, measured)
+        }
+
+        // A separate populated destination owns its complete bundle and
+        // legacy sleeps key. Independently absent legacy cycles may restore,
+        // but the destination bundle's present category still takes priority.
+        let populated = root.appendingPathComponent("mixed-populated")
+        let populatedDocs = root.appendingPathComponent("mixed-populated-docs")
+        let populatedDefaults = try freshDefaults()
+        XCTAssertTrue(allKeys.allSatisfy { populatedDefaults.object(forKey: $0) == nil })
+        let sentinelCycle = try WhoopCSVImport.parseSupplemental(
+            Data((header + "2026-09-01 12:00:00,31,4,59\n").utf8), source: cycles)
+        let sentinelSleep = try WhoopCSVImport.parseSupplemental(
+            Data((sleepHeader + "2026-09-02 06:00:00,330,false\n").utf8), source: sleeps)
+        try WhoopCSVImport.saveSources([cycles: sentinelCycle], defaults: populatedDefaults)
+        let sentinelBundle = try XCTUnwrap(populatedDefaults.data(forKey: bundleKey))
+        let sentinelSleepBytes = try encoder.encode(sentinelSleep)
+        populatedDefaults.set(sentinelSleepBytes, forKey: sleepKey)
+        XCTAssertNotEqual(sentinelBundle, bundleBytes)
+        XCTAssertNotEqual(sentinelSleepBytes, sleepBytes)
+        for _ in 0..<2 {
+            try restore(populated, documents: populatedDocs, defaults: populatedDefaults)
+            XCTAssertEqual(populatedDefaults.data(forKey: bundleKey), sentinelBundle)
+            XCTAssertEqual(populatedDefaults.data(forKey: sleepKey), sentinelSleepBytes)
+            XCTAssertEqual(populatedDefaults.data(forKey: cycleKey), staleBytes)
+            let restoredSources = try WhoopCSVImport.loadSources(defaults: populatedDefaults)
+            XCTAssertEqual(restoredSources, [cycles: sentinelCycle, sleeps: sentinelSleep])
+            let imported = WhoopImportedHistory.make(restoredSources)
+            XCTAssertEqual(Set(imported.keys), Set([sentinelDay, sentinelSleepDay]))
+            XCTAssertNil(imported[bundledDay])
+            XCTAssertNil(imported[fallbackSleepDay])
+            XCTAssertNil(imported[staleOnlyDay])
+            let local = try assertMeasuredAndCapture(support: populated, documents: populatedDocs, defaults: populatedDefaults)
+            let display = DashboardHistoryMemoizer().days(revision: .init(local: 1, imported: 1),
+                local: local, imported: imported)
+            XCTAssertEqual(display.map(\.dateKey), [sentinelDay, sentinelSleepDay, measuredDay])
+            XCTAssertEqual(display.last, measured)
+        }
+
+        XCTAssertEqual(sourceDefaults.data(forKey: bundleKey), bundleBytes)
+        XCTAssertEqual(sourceDefaults.data(forKey: cycleKey), staleBytes)
+        XCTAssertEqual(sourceDefaults.data(forKey: sleepKey), sleepBytes)
+        XCTAssertEqual(try BandMetricsStorage.rawPreferences(support: source), sourceMetrics)
+        XCTAssertEqual(try Data(contentsOf: file), capture)
+        let sourceHistory = try HistoryDatabase(url: source.appendingPathComponent("strap-history-v18.sqlite"), readOnly: true)
+        XCTAssertEqual(try sourceHistory.samples(from: 0, through: unix + 1), [raw])
+        XCTAssertEqual(try sourceHistory.attributedSource(forCapture: captureName), captureOwner)
+        XCTAssertEqual(try sourceHistory.captureInventoryEntry(filename: captureName)?.prefixSha256, captureDigest)
+        let after = try PersistenceDiagnostics.fileRecord(archive, relativePath: "synthetic.zip")
+        XCTAssertEqual(after.bytes, archiveRecord.bytes)
+        XCTAssertEqual(after.sha256, archiveRecord.sha256)
+    }
+
     // MARK: Anonymization
 
     func testAnonymizedExportExcludesRealIdentifierKeysAndIdentityEvidence() throws {

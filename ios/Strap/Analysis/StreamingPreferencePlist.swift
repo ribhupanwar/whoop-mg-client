@@ -13,17 +13,40 @@ import Foundation
 final class StreamingPreferencePlistWriter {
     /// A multiple of three so every piece except the last encodes without padding.
     static let pieceBytes = 192 * 1024
+    // The byte sink never receives a larger synchronous write, even for
+    // a legacy non-Data value whose XML serialization is one fragment.
+    private static let sinkPieceBytes = 256 * 1024
 
-    private let handle: FileHandle
+    private enum Output {
+        case file(FileHandle)
+        case sink((Data) throws -> Void)
+    }
+
+    private let output: Output
     private var carry = Data()
     private var inData = false
     private var closed = false
+    private var sinkInFlight = false
 
     init(url: URL) throws {
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw PersistenceDiagnostics.Failure(message: "Cannot create the preference snapshot.")
         }
-        handle = try FileHandle(forWritingTo: url)
+        output = .file(try FileHandle(forWritingTo: url))
+        try emitHeader()
+    }
+
+    /// Byte-only synchronous serialization foundation. The caller owns its
+    /// destination and must separately prove protection, identity, capacity,
+    /// synchronization and terminal readback. No URL, descriptor, close or
+    /// publication authority is transferred to this writer. A failed sink
+    /// permanently retires this serializer; its partial bytes are not valid.
+    init(sink: @escaping (Data) throws -> Void) throws {
+        output = .sink(sink)
+        try emitHeader()
+    }
+
+    private func emitHeader() throws {
         try emit("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
             + "<plist version=\"1.0\">\n<dict>\n")
@@ -31,25 +54,26 @@ final class StreamingPreferencePlistWriter {
 
     deinit { abandon() }
 
-    /// Closes the handle after a failure. The partial file belongs to a private
-    /// staging folder that the caller deletes.
+    /// Retires the serializer after failure. Only a legacy URL writer owns
+    /// its FileHandle. The sink's destination remains its owner's concern;
+    /// abandoning this serializer never grants cleanup permission.
     func abandon() {
         guard !closed else { return }
         closed = true
-        try? handle.close()
+        if case let .file(handle) = output { try? handle.close() }
     }
 
     func finish() throws {
-        guard !closed, !inData else { throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.") }
+        guard !closed, !sinkInFlight, !inData else { throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.") }
         try emit("</dict>\n</plist>\n")
         closed = true
-        try handle.close()
+        if case let .file(handle) = output { try handle.close() }
     }
 
     // MARK: Data entries (streamed)
 
     func beginData(key: String) throws {
-        guard !closed, !inData else { throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.") }
+        guard !closed, !sinkInFlight, !inData else { throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.") }
         try emit("\t<key>" + Self.escape(key) + "</key>\n\t<data>\n")
         inData = true
         carry.removeAll(keepingCapacity: true)
@@ -58,7 +82,7 @@ final class StreamingPreferencePlistWriter {
     /// Accepts pieces of any size; only the unaligned tail (under three bytes)
     /// is retained between calls.
     func append(_ piece: Data) throws {
-        guard inData else { throw PersistenceDiagnostics.Failure(message: "Preference data was not started.") }
+        guard !closed, !sinkInFlight, inData else { throw PersistenceDiagnostics.Failure(message: "Preference data was not started.") }
         guard !piece.isEmpty else { return }
         var offset = piece.startIndex
         if !carry.isEmpty {
@@ -84,7 +108,7 @@ final class StreamingPreferencePlistWriter {
     }
 
     func endData() throws {
-        guard inData else { throw PersistenceDiagnostics.Failure(message: "Preference data was not started.") }
+        guard !closed, !sinkInFlight, inData else { throw PersistenceDiagnostics.Failure(message: "Preference data was not started.") }
         if !carry.isEmpty { try emit(carry.base64EncodedString()) }
         carry.removeAll(keepingCapacity: true)
         try emit("\n\t</data>\n")
@@ -96,6 +120,7 @@ final class StreamingPreferencePlistWriter {
     /// `Data` values stream in bounded slices; anything else is a small scalar
     /// or collection serialized on its own.
     func write(key: String, value: Any) throws {
+        guard !closed, !sinkInFlight, !inData else { throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.") }
         if let data = value as? Data {
             try beginData(key: key)
             var offset = data.startIndex
@@ -120,7 +145,35 @@ final class StreamingPreferencePlistWriter {
         try emit("\t<key>" + Self.escape(key) + "</key>\n\t" + fragment + "\n")
     }
 
-    private func emit(_ text: String) throws { try handle.write(contentsOf: Data(text.utf8)) }
+    private func emit(_ text: String) throws {
+        guard !closed, !sinkInFlight else { throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.") }
+        let bytes = Data(text.utf8)
+        switch output {
+        case let .file(handle):
+            try handle.write(contentsOf: bytes)
+        case let .sink(sink):
+            // The sink is synchronous and single-owner, never a reentrant
+            // writer interface. No additional piece follows an abandonment.
+            sinkInFlight = true
+            defer { sinkInFlight = false }
+            do {
+                var offset = bytes.startIndex
+                while offset < bytes.endIndex {
+                    let end = offset + min(Self.sinkPieceBytes, bytes.endIndex - offset)
+                    try sink(bytes[offset..<end])
+                    guard !closed else {
+                        throw PersistenceDiagnostics.Failure(message: "Preference snapshot is incomplete.")
+                    }
+                    offset = end
+                }
+            } catch {
+                // A short/failed downstream write may have emitted a prefix.
+                // Never let a retry turn that unknown partial into valid XML.
+                closed = true
+                throw error
+            }
+        }
+    }
 
     static func escape(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")

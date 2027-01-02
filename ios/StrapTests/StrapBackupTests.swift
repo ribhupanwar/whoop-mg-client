@@ -984,6 +984,24 @@ extension StrapBackupTests {
         try Data("{}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-a.jsonl"))
         try Data("{\"anchor\":true}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-b.jsonl"))
         try Data("{\"conflict\":true}\n".utf8).write(to: sourceDocuments.appendingPathComponent("captures/cap-conflict.jsonl"))
+        // These are controlled positive ownership fixtures, not prefixless
+        // legacy labels. Certify their actual complete bytes before backup.
+        for (filename, owner) in [("cap-a.jsonl", bandA), ("cap-b.jsonl", bandB), ("cap-conflict.jsonl", bandA)] {
+            let file = sourceDocuments.appendingPathComponent("captures").appendingPathComponent(filename)
+            let size = Int64(try XCTUnwrap(try fm.attributesOfItem(atPath: file.path)[.size] as? NSNumber).int64Value)
+            let prefix = try HistoryDatabase.verifiedPrefixSnapshot(of: file,
+                expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: size)
+            XCTAssertEqual(prefix.fileSize, size)
+            XCTAssertEqual(prefix.prefixBytes, size)
+            XCTAssertNotNil(prefix.prefixSha256)
+            try sourceDB.checkpointCaptureFileMetadata(filename: filename, source: owner,
+                fileSize: prefix.fileSize, modifiedUnix: 1_797_000_000,
+                prefixBytes: prefix.prefixBytes, prefixSha256: prefix.prefixSha256,
+                status: "closed", priorPrefixVerified: true)
+        }
+        let sourceSuite = "BackupOwnershipSource-" + UUID().uuidString
+        let sourceDefaults = try XCTUnwrap(UserDefaults(suiteName: sourceSuite))
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuite) }
         let prefs: [String: Any] = [
             "strap.days.v1": Data("[]".utf8),
             "strap.capture.sourceMap.v1": ["cap-a.jsonl": bandA],
@@ -998,7 +1016,8 @@ extension StrapBackupTests {
             documents: sourceDocuments,
             preferences: prefs,
             destinationDirectory: root,
-            fullBackup: true
+            fullBackup: true,
+            defaults: sourceDefaults
         )
         let preview = try StrapBackup.inspect(backup)
         defer { try? fm.removeItem(at: preview.folder) }
@@ -1317,4 +1336,512 @@ extension StrapBackupTests {
         XCTAssertEqual(try existing.samples(from: 0, through: 300), [original])
     }
 
+
+    // RED characterization: a checksummed legacy archive may retain capture
+    // bytes and a historical source label without certifying the complete
+    // content as replayable source-owned evidence. This uses only the real
+    // restore route and disposable synthetic files/defaults/databases.
+    func testRestoreDoesNotPromotePrefixlessOrShorterCaptureEvidenceToFullOwnership() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("capture-restore-authority-" + UUID().uuidString, isDirectory: true)
+        let archive = root.appendingPathComponent("archive", isDirectory: true)
+        let backupCaptures = archive.appendingPathComponent("captures", isDirectory: true)
+        let targetSupport = root.appendingPathComponent("target-support", isDirectory: true)
+        let targetDocuments = root.appendingPathComponent("target-documents", isDirectory: true)
+        let targetCaptures = targetDocuments.appendingPathComponent("captures", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        for folder in [backupCaptures, targetSupport, targetCaptures] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let suite = "RestoreCaptureAuthority-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let retainedPreference = Data("{\"fixture\":\"local\"}".utf8)
+        defaults.set(retainedPreference, forKey: "strap.settings.v1")
+
+        let prefix = Data("{\"fixture\":\"verified-prefix\"}\n".utf8)
+        let suffix = Data("{\"fixture\":\"not-attested-by-old-row\"}\n".utf8)
+        let bytes = prefix + suffix
+        let short = Int64(prefix.count)
+        let full = Int64(bytes.count)
+        let source = "synthetic-restore-owner"
+        let fixtures: [(name: String, attested: Int64, existing: Bool)] = [
+            ("prefixless-new.jsonl", 0, false),
+            ("short-prefix-new.jsonl", short, false),
+            ("prefixless-existing.jsonl", 0, true),
+            ("short-prefix-existing.jsonl", short, true),
+            ("complete-prefix-control.jsonl", full, false),
+            ("complete-prefix-existing-control.jsonl", full, true)
+        ]
+        XCTAssertGreaterThan(full, short)
+        let sourceURL = root.appendingPathComponent("producer.sqlite")
+        let sourceDB = try HistoryDatabase(url: sourceURL)
+        let original = sample(100, hr: 72)
+        try sourceDB.commit([sample(100), sample(200)])
+
+        var originalRows: [String: HistoryDatabase.CaptureInventoryEntry] = [:]
+        for fixture in fixtures {
+            let file = backupCaptures.appendingPathComponent(fixture.name)
+            try bytes.write(to: file)
+            try sourceDB.registerCaptureSource(filename: fixture.name, source: source, confidence: "explicit_runtime")
+            if fixture.attested > 0 {
+                let observed = try HistoryDatabase.verifiedPrefixSnapshot(
+                    of: file, expectedPriorBytes: 0, expectedPriorSha256: nil,
+                    targetPrefixBytes: fixture.attested)
+                XCTAssertEqual(observed.fileSize, full, fixture.name)
+                XCTAssertEqual(observed.prefixBytes, fixture.attested, fixture.name)
+                let digest = PersistenceDiagnostics.digest(Data(bytes.prefix(Int(fixture.attested))))
+                XCTAssertEqual(observed.prefixSha256, digest, fixture.name)
+                try sourceDB.checkpointCaptureFileMetadata(
+                    filename: fixture.name, source: source, fileSize: observed.fileSize,
+                    modifiedUnix: 1_797_000_000, prefixBytes: observed.prefixBytes,
+                    prefixSha256: observed.prefixSha256, status: "closed", priorPrefixVerified: true)
+            }
+            let row = try XCTUnwrap(sourceDB.captureInventoryEntry(filename: fixture.name))
+            XCTAssertEqual(row.source, source, fixture.name)
+            XCTAssertEqual(row.sourceConfidence, "explicit_runtime", fixture.name)
+            XCTAssertEqual(row.prefixBytes, fixture.attested, fixture.name)
+            if fixture.attested == 0 { XCTAssertNil(row.prefixSha256, fixture.name) }
+            originalRows[fixture.name] = row
+        }
+        // Deliberately model a structurally valid older archive, not a fresh
+        // writer certifying today's partial capture. The standalone history
+        // is made by the existing actual snapshot API, and all file hashes are
+        // recomputed only to represent archive integrity, never provenance.
+        let snapshotURL = archive.appendingPathComponent("history.sqlite")
+        let summary = try PersistenceDiagnostics.snapshot(sourceURL, to: snapshotURL)
+        let plist = try PropertyListSerialization.data(fromPropertyList: [
+            "strap.settings.v1": Data("{\"fixture\":\"archive\"}".utf8)
+        ], format: .xml, options: 0)
+        try plist.write(to: archive.appendingPathComponent("persisted-records.plist"))
+        let paths = ["history.sqlite", "persisted-records.plist"] + fixtures.map { "captures/" + $0.name }
+        let records = try paths.sorted().map { path in
+            try PersistenceDiagnostics.fileRecord(archive.appendingPathComponent(path), relativePath: path)
+        }
+        let manifest = PersistenceDiagnostics.Manifest(formatVersion: 1, purpose: "strap-backup",
+            createdAt: Date(timeIntervalSince1970: 1_797_000_000),
+            bundleIdentifier: "synthetic", build: "fixture", algorithmVersion: 0,
+            database: summary, files: records, persistedRecords: [], missing: [],
+            note: "Synthetic legacy capture evidence", deviceIdentity: nil)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(manifest).write(to: archive.appendingPathComponent("manifest.json"))
+        let preview = try StrapBackup.validate(archive)
+        XCTAssertEqual(preview.manifest.files.count, records.count)
+
+        // A matching local pathname and bytes must not grant the historical
+        // label new authority either. Snapshot exact pre-existing local rows.
+        let targetURL = targetSupport.appendingPathComponent("strap-history-v18.sqlite")
+        var priorTargetRows: [String: HistoryDatabase.CaptureInventoryEntry] = [:]
+        do {
+            let target = try HistoryDatabase(url: targetURL)
+            try target.commit([original])
+            for fixture in fixtures where fixture.existing {
+                let localFile = targetCaptures.appendingPathComponent(fixture.name)
+                try bytes.write(to: localFile)
+                let localBytes = try HistoryDatabase.verifiedPrefixSnapshot(of: localFile,
+                    expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: full)
+                XCTAssertEqual(localBytes.prefixBytes, full, fixture.name)
+                XCTAssertEqual(localBytes.prefixSha256, PersistenceDiagnostics.digest(bytes), fixture.name)
+                // A byte-integrity checkpoint without an owner is not source authority.
+                try target.upsertCaptureInventoryCheckpoint(.init(
+                    filename: fixture.name, source: nil, sourceConfidence: "unattributed",
+                    fileSize: full, modifiedUnix: 1_797_000_100, byteOffset: 0,
+                    v18Complete: true, revisionComplete: false, status: "isolated_unattributed",
+                    attemptedRecords: 1, validRecords: 0, newlyInsertedRecords: 0,
+                    exactDuplicates: 0, crossTransportDuplicates: 0, conflictingPayloads: 0,
+                    rejectedRecords: 0, failedTransactions: 0, unattributedRecords: 1,
+                    durablyPersistedRecords: 0, lastError: nil, updatedUnix: 1_797_000_100,
+                    retainedBytes: full, prefixBytes: localBytes.prefixBytes, prefixSha256: localBytes.prefixSha256))
+                priorTargetRows[fixture.name] = try XCTUnwrap(target.captureInventoryEntry(filename: fixture.name))
+            }
+        }
+        try StrapBackup.stage(preview, support: targetSupport)
+        try StrapBackup.activatePending(support: targetSupport, documents: targetDocuments, defaults: defaults)
+
+        let restored = try HistoryDatabase(url: targetURL)
+        XCTAssertEqual(try restored.samples(from: 0, through: 300), [original, sample(200)])
+        XCTAssertEqual(defaults.data(forKey: "strap.settings.v1"), retainedPreference)
+        let historyRoot = targetSupport.appendingPathComponent("restore-history", isDirectory: true)
+        let archived = try fm.contentsOfDirectory(at: historyRoot, includingPropertiesForKeys: nil)
+        XCTAssertEqual(archived.count, 1)
+        let preserved = try XCTUnwrap(archived.first)
+        let oldHistoryRecord = try XCTUnwrap(records.first { $0.path == "history.sqlite" })
+        for dir in [archive, preserved] {
+            let actual = try PersistenceDiagnostics.fileRecord(dir.appendingPathComponent("history.sqlite"),
+                relativePath: "history.sqlite")
+            XCTAssertEqual(actual.bytes, oldHistoryRecord.bytes)
+            XCTAssertEqual(actual.sha256, oldHistoryRecord.sha256)
+        }
+        let trusted: Set<String> = ["explicit_runtime", "verified_registry", "owner_confirmed_same_band", "verified_payload_anchor"]
+        for fixture in fixtures {
+            XCTAssertEqual(try Data(contentsOf: backupCaptures.appendingPathComponent(fixture.name)), bytes, fixture.name)
+            XCTAssertEqual(try Data(contentsOf: preserved.appendingPathComponent("captures/" + fixture.name)), bytes, fixture.name)
+            // Existing local files and the fully attested controls must survive.
+            // The test does not require fresh unattested raw files to be placed
+            // in the live capture namespace; full restore quarantine is separate.
+            let local = targetCaptures.appendingPathComponent(fixture.name)
+            if fixture.existing || fixture.attested == full || fm.fileExists(atPath: local.path) {
+                XCTAssertEqual(try Data(contentsOf: local), bytes, fixture.name)
+            }
+            let old = try XCTUnwrap(originalRows[fixture.name])
+            XCTAssertEqual(try sourceDB.captureInventoryEntry(filename: fixture.name), old, fixture.name)
+            let actual = try restored.captureInventoryEntry(filename: fixture.name)
+            if fixture.attested == full {
+                // Positive control: real full-byte checkpoint and controlled
+                // synthetic runtime owner still restore exact attribution.
+                let complete = try XCTUnwrap(actual)
+                XCTAssertEqual(try restored.attributedSource(forCapture: fixture.name), source)
+                XCTAssertEqual(complete.sourceConfidence, old.sourceConfidence)
+                XCTAssertEqual(complete.prefixBytes, full)
+                XCTAssertEqual(complete.prefixSha256, old.prefixSha256)
+                XCTAssertEqual(complete.byteOffset, 0)
+                XCTAssertEqual(complete.committedOffset, 0)
+                XCTAssertFalse(complete.revisionComplete)
+            } else {
+                XCTAssertNil(try restored.attributedSource(forCapture: fixture.name), fixture.name)
+                if fixture.existing {
+                    XCTAssertEqual(actual, priorTargetRows[fixture.name], fixture.name)
+                } else if let actual {
+                    XCTAssertNil(actual.source, fixture.name)
+                    XCTAssertFalse(trusted.contains(actual.sourceConfidence), fixture.name)
+                    XCTAssertLessThanOrEqual(actual.prefixBytes, fixture.attested, fixture.name)
+                    if actual.prefixBytes > 0 {
+                        XCTAssertEqual(actual.prefixSha256, old.prefixSha256, fixture.name)
+                    } else {
+                        XCTAssertNil(actual.prefixSha256, fixture.name)
+                    }
+                    XCTAssertFalse(actual.revisionComplete, fixture.name)
+                }
+            }
+        }
+    }
+
+    func testRestoreCaptureAuthorityRequiresTypedFullReceiptAndOriginalOwnerFile() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("capture-full-proof-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let incoming = root.appendingPathComponent("incoming-captures", isDirectory: true)
+        let local = root.appendingPathComponent("local-captures", isDirectory: true)
+        let evidence = root.appendingPathComponent("held-elsewhere", isDirectory: true)
+        for folder in [incoming, local, evidence] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        let source = "synthetic-complete-owner"
+        let other = "synthetic-existing-owner"
+        let bytes = Data("{\"fixture\":\"complete-byte-checkpoint\"}\n".utf8)
+        let size = Int64(bytes.count)
+        let sha = PersistenceDiagnostics.digest(bytes)
+        let when = Date(timeIntervalSince1970: 1_797_000_000)
+        let later = when.addingTimeInterval(10)
+        let sourceURL = root.appendingPathComponent("source.sqlite")
+        let sourceDB = try HistoryDatabase(url: sourceURL)
+        try sourceDB.commitSyncCheckpoint(.init(lastToken: nil, deviceIdentifier: source,
+            durableRecords: 0, recordEpoch: 0, lastRecordIndex: nil, newestUnix: nil,
+            oldestUnix: nil, missingPackets: 0, sequenceGaps: 0, updatedUnix: when.timeIntervalSince1970))
+        let canonicalIncoming = "canonical-\u{e9}.jsonl"
+        let canonicalLocal = "canonical-e\u{301}.jsonl"
+        XCTAssertNotEqual(Data(canonicalIncoming.utf8), Data(canonicalLocal.utf8))
+        XCTAssertEqual(canonicalIncoming.precomposedStringWithCanonicalMapping,
+            canonicalLocal.precomposedStringWithCanonicalMapping)
+        let filenames = [
+            "recorded-prefixless.jsonl", "digest-blob.jsonl", "rejected-error.jsonl",
+            "unknown-error-blob.jsonl", "unknown-status.jsonl", "bad-offset.jsonl",
+            "owner-exact.jsonl", "owner-source-mtime.jsonl", "owner-target-mtime.jsonl",
+            "verified-but-missing-in-archive.jsonl", "complete-conflict.jsonl",
+            "alias-file.jsonl", "ALIAS-FILE.jsonl", "complete-control.jsonl",
+            "Local-Alias.jsonl", canonicalIncoming
+        ]
+        for name in filenames {
+            let outside = name == "verified-but-missing-in-archive.jsonl" || name == "ALIAS-FILE.jsonl"
+            let file = (outside ? evidence : incoming).appendingPathComponent(name)
+            try bytes.write(to: file)
+            try fm.setAttributes([.modificationDate: when], ofItemAtPath: file.path)
+            let modified = try XCTUnwrap(try fm.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+            if name.hasPrefix("owner-") {
+                // Actual existing owner-attestation API with a real synthetic
+                // single-band checkpoint, not a forged owner label.
+                XCTAssertEqual(try sourceDB.registerOwnerConfirmedLegacySources(
+                    captures: [(filename: name, size: size, modified: modified.timeIntervalSince1970)],
+                    source: source), 1)
+            } else {
+                try sourceDB.registerCaptureSource(filename: name, source: source)
+            }
+            let attested: Int64 = name == "recorded-prefixless.jsonl" ? 0 : size
+            let prefix = try HistoryDatabase.verifiedPrefixSnapshot(of: file,
+                expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: attested)
+            XCTAssertEqual(prefix.fileSize, size, name)
+            XCTAssertEqual(prefix.prefixBytes, attested, name)
+            try sourceDB.checkpointCaptureFileMetadata(filename: name, source: source,
+                fileSize: prefix.fileSize, modifiedUnix: modified.timeIntervalSince1970,
+                prefixBytes: prefix.prefixBytes, prefixSha256: prefix.prefixSha256,
+                status: "closed", priorPrefixVerified: true)
+            if name == "owner-source-mtime.jsonl" {
+                // Identical bytes with a different observed closed-file time.
+                try fm.setAttributes([.modificationDate: later], ofItemAtPath: file.path)
+            }
+        }
+        let prefixless = try XCTUnwrap(sourceDB.captureInventoryEntry(filename: "recorded-prefixless.jsonl"))
+        XCTAssertEqual(prefixless.fileSize, size)
+        XCTAssertEqual(prefixless.prefixBytes, 0)
+        XCTAssertNil(prefixless.prefixSha256)
+
+        // Preserve checksum-valid bytes while making the archived SQL proof
+        // shape invalid. All mutations apply only to this disposable DB.
+        try mutateRevisionBackup(sourceURL, sql: """
+            UPDATE capture_inventory SET prefix_sha256=CAST(prefix_sha256 AS BLOB) WHERE filename='digest-blob.jsonl';
+            UPDATE capture_inventory SET last_error='Capture prefix changed at same length' WHERE filename='rejected-error.jsonl';
+            UPDATE capture_inventory SET last_error=X'616263' WHERE filename='unknown-error-blob.jsonl';
+            UPDATE capture_inventory SET status='unknown-fixture-status' WHERE filename='unknown-status.jsonl';
+            UPDATE capture_inventory SET decoded_offset=CAST('1' AS BLOB) WHERE filename='bad-offset.jsonl';
+            """)
+        let snapshot = root.appendingPathComponent("history.sqlite")
+        _ = try PersistenceDiagnostics.snapshot(sourceURL, to: snapshot)
+        let oldSnapshot = try PersistenceDiagnostics.fileRecord(snapshot, relativePath: "history.sqlite")
+
+        func assertOriginalStorageClass(_ sql: String, _ expected: Int32) throws {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            guard sqlite3_open_v2(snapshot.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+                return XCTFail("Cannot read synthetic archived proof shape")
+            }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW else { return XCTFail("Missing synthetic archived proof") }
+            XCTAssertEqual(sqlite3_column_type(stmt, 0), expected)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+        }
+        try assertOriginalStorageClass("SELECT prefix_sha256 FROM capture_inventory WHERE filename='digest-blob.jsonl'", SQLITE_BLOB)
+        try assertOriginalStorageClass("SELECT last_error FROM capture_inventory WHERE filename='unknown-error-blob.jsonl'", SQLITE_BLOB)
+        try assertOriginalStorageClass("SELECT decoded_offset FROM capture_inventory WHERE filename='bad-offset.jsonl'", SQLITE_BLOB)
+        XCTAssertEqual(try sourceDB.captureInventoryEntry(filename: "rejected-error.jsonl")?.lastError,
+            "Capture prefix changed at same length")
+        let ownerRow = try XCTUnwrap(sourceDB.captureInventoryEntry(filename: "owner-exact.jsonl"))
+        XCTAssertEqual(ownerRow.sourceConfidence, "owner_confirmed_same_band")
+        XCTAssertEqual(ownerRow.prefixSha256, sha)
+
+        for name in ["owner-exact.jsonl", "owner-target-mtime.jsonl",
+                     "verified-but-missing-in-archive.jsonl", "complete-conflict.jsonl"] {
+            let file = local.appendingPathComponent(name)
+            try bytes.write(to: file)
+            try fm.setAttributes([.modificationDate: name == "owner-target-mtime.jsonl" ? later : when],
+                ofItemAtPath: file.path)
+        }
+        let target = try HistoryDatabase(url: root.appendingPathComponent("target.sqlite"))
+        let conflicting = local.appendingPathComponent("complete-conflict.jsonl")
+        let localPrefix = try HistoryDatabase.verifiedPrefixSnapshot(of: conflicting,
+            expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: size)
+        try target.checkpointCaptureFileMetadata(filename: conflicting.lastPathComponent, source: other,
+            fileSize: localPrefix.fileSize, modifiedUnix: when.timeIntervalSince1970,
+            prefixBytes: localPrefix.prefixBytes, prefixSha256: localPrefix.prefixSha256,
+            status: "closed", priorPrefixVerified: true)
+        let originalConflict = try XCTUnwrap(target.captureInventoryEntry(filename: conflicting.lastPathComponent))
+        var localAliasRows: [HistoryDatabase.CaptureInventoryEntry] = []
+        for alias in ["local-alias.jsonl", canonicalLocal] {
+            let file = local.appendingPathComponent(alias)
+            try bytes.write(to: file)
+            let attested = try HistoryDatabase.verifiedPrefixSnapshot(of: file,
+                expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: size)
+            try target.checkpointCaptureFileMetadata(filename: alias, source: other,
+                fileSize: attested.fileSize, modifiedUnix: when.timeIntervalSince1970,
+                prefixBytes: attested.prefixBytes, prefixSha256: attested.prefixSha256,
+                status: "closed", priorPrefixVerified: true)
+            localAliasRows.append(try XCTUnwrap(target.captureInventoryEntry(filename: alias)))
+        }
+
+        // Exercise the real source-enrollment transaction only. No active
+        // capture placement or decoder replay is needed for these proof tests.
+        try target.restoreMissing(token: "synthetic-complete-capture-proof", stream: { _ in },
+            revisionArchive: snapshot, verifiedStandaloneRestore: true,
+            documentsCapturesDirectory: local, backupCapturesDirectory: incoming,
+            accompanyingWrites: {})
+        XCTAssertEqual(try target.metadata("restore:synthetic-complete-capture-proof"), "committed")
+        for name in filenames where name != "complete-control.jsonl" && name != "owner-exact.jsonl"
+            && name != conflicting.lastPathComponent {
+            XCTAssertNil(try target.attributedSource(forCapture: name), name)
+        }
+        for name in ["complete-control.jsonl", "owner-exact.jsonl"] {
+            let actual = try XCTUnwrap(target.captureInventoryEntry(filename: name))
+            XCTAssertEqual(actual.source, source, name)
+            XCTAssertEqual(actual.prefixBytes, size, name)
+            XCTAssertEqual(actual.prefixSha256, sha, name)
+            XCTAssertFalse(actual.revisionComplete, name)
+        }
+        let actualOwner = try XCTUnwrap(target.captureInventoryEntry(filename: "owner-exact.jsonl"))
+        XCTAssertEqual(actualOwner.sourceConfidence, "owner_confirmed_same_band")
+        XCTAssertEqual(actualOwner.modifiedUnix, ownerRow.modifiedUnix)
+        let actualConflict = try XCTUnwrap(target.captureInventoryEntry(filename: conflicting.lastPathComponent))
+        XCTAssertEqual(actualConflict.source, originalConflict.source)
+        XCTAssertEqual(actualConflict.sourceConfidence, originalConflict.sourceConfidence)
+        XCTAssertEqual(actualConflict.prefixBytes, originalConflict.prefixBytes)
+        XCTAssertEqual(actualConflict.prefixSha256, originalConflict.prefixSha256)
+        XCTAssertNotNil(actualConflict.lastError)
+        XCTAssertEqual(try Data(contentsOf: conflicting), bytes)
+        for before in localAliasRows {
+            XCTAssertEqual(try target.captureInventoryEntry(filename: before.filename), before)
+            XCTAssertEqual(try target.attributedSource(forCapture: before.filename), other)
+            XCTAssertEqual(try Data(contentsOf: local.appendingPathComponent(before.filename)), bytes)
+        }
+        let stillSnapshot = try PersistenceDiagnostics.fileRecord(snapshot, relativePath: "history.sqlite")
+        XCTAssertEqual(stillSnapshot.bytes, oldSnapshot.bytes)
+        XCTAssertEqual(stillSnapshot.sha256, oldSnapshot.sha256)
+        for name in filenames {
+            let outside = name == "verified-but-missing-in-archive.jsonl" || name == "ALIAS-FILE.jsonl"
+            XCTAssertEqual(try Data(contentsOf: (outside ? evidence : incoming).appendingPathComponent(name)), bytes, name)
+        }
+    }
+
+    func testRestoreCaptureOwnershipRequiresTypedUnambiguousNamesAndPresentCleanLedger() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("capture-restore-ledger-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let name = "whole.jsonl"
+        let bytes = Data("{\"fixture\":\"fully-attested\"}\n".utf8)
+        let size = Int64(bytes.count)
+        let sha = PersistenceDiagnostics.digest(bytes)
+        let owner = "synthetic-archived-source"
+        let scenarios: [(name: String, archiveSQL: String?, localSQL: String?, checkSQL: String?, local: Bool)] = [
+            ("clean", nil, nil, nil, false),
+            ("archive-blob-filename", "INSERT INTO capture_inventory(filename,source) VALUES(CAST('whole.jsonl' AS BLOB),'synthetic-conflict')",
+                nil, "SELECT COUNT(*) FROM capture_inventory WHERE typeof(filename)='blob'", false),
+            ("local-blob-filename", nil, "INSERT INTO capture_inventory(filename,source) VALUES(CAST('whole.jsonl' AS BLOB),'synthetic-conflict')",
+                "SELECT COUNT(*) FROM capture_inventory WHERE typeof(filename)='blob'", true),
+            ("local-rtrim-filename", nil, nil,
+                "SELECT COUNT(*) FROM pragma_index_list('capture_inventory') AS il JOIN pragma_index_xinfo(il.name) AS xi WHERE il.origin='pk' AND xi.key=1 AND xi.coll='RTRIM'", true),
+            ("archive-blob-issue-key", "INSERT INTO history_meta(key,value) VALUES(CAST('backup-capture-metadata-v1:fixture' AS BLOB),'{}')",
+                nil, "SELECT COUNT(*) FROM history_meta WHERE typeof(key)='blob'", false),
+            ("local-blob-issue-key", nil, "INSERT INTO history_meta(key,value) VALUES(CAST('backup-capture-metadata-v1:fixture' AS BLOB),'{}')",
+                "SELECT COUNT(*) FROM history_meta WHERE typeof(key)='blob'", true),
+            ("archive-missing-ledger", "DROP TABLE history_meta", nil,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='history_meta'", false),
+            ("archive-unknown-ledger", "DROP TABLE history_meta; CREATE TABLE history_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL)", nil,
+                "SELECT COUNT(*) FROM pragma_table_info('history_meta') WHERE name='value' AND type='BLOB'", false),
+            ("archive-present-issue", "INSERT INTO history_meta(key,value) VALUES('backup-capture-metadata-v1:fixture','{}')", nil,
+                "SELECT COUNT(*) FROM history_meta WHERE key='backup-capture-metadata-v1:fixture'", false)
+        ]
+        func count(_ url: URL, _ sql: String) throws -> Int64 {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+                throw HistoryDatabase.Failure(message: "Cannot read synthetic authority fixture.")
+            }
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_type(stmt, 0) == SQLITE_INTEGER
+            else { throw HistoryDatabase.Failure(message: "Cannot read synthetic authority count.") }
+            let value = sqlite3_column_int64(stmt, 0)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw HistoryDatabase.Failure(message: "Unexpected synthetic authority rows.")
+            }
+            return value
+        }
+        func syntheticRTRIMTable(_ url: URL) throws {
+            func definition() throws -> String {
+                var db: OpaquePointer?
+                defer { sqlite3_close(db) }
+                guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+                    throw HistoryDatabase.Failure(message: "Cannot read synthetic table definition.")
+                }
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='capture_inventory'", -1, &stmt, nil) == SQLITE_OK,
+                      sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_type(stmt, 0) == SQLITE_TEXT,
+                      let raw = sqlite3_column_text(stmt, 0) else {
+                    throw HistoryDatabase.Failure(message: "Missing synthetic table definition.")
+                }
+                let original = String(cString: raw)
+                guard sqlite3_step(stmt) == SQLITE_DONE,
+                      original.components(separatedBy: "filename TEXT PRIMARY KEY").count == 2
+                else { throw HistoryDatabase.Failure(message: "Unexpected synthetic table definition.") }
+                return original
+            }
+            let altered = try definition().replacingOccurrences(of: "filename TEXT PRIMARY KEY",
+                with: "filename TEXT COLLATE RTRIM PRIMARY KEY")
+            // Only the test-created table is rebuilt, using its actual
+            // producer DDL and one changed comparator. No production migration.
+            try mutateRevisionBackup(url, sql: "ALTER TABLE capture_inventory RENAME TO fixture_old_capture_inventory; "
+                + altered + "; INSERT INTO capture_inventory SELECT * FROM fixture_old_capture_inventory; "
+                + "DROP TABLE fixture_old_capture_inventory;")
+        }
+        for item in scenarios {
+            let folder = root.appendingPathComponent(item.name, isDirectory: true)
+            let incoming = folder.appendingPathComponent("incoming", isDirectory: true)
+            let targetCaptures = folder.appendingPathComponent("local", isDirectory: true)
+            for dir in [incoming, targetCaptures] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let input = incoming.appendingPathComponent(name)
+            let output = targetCaptures.appendingPathComponent(name)
+            try bytes.write(to: input)
+            try bytes.write(to: output)
+            let sourceURL = folder.appendingPathComponent("source.sqlite")
+            let source = try HistoryDatabase(url: sourceURL)
+            let verified = try HistoryDatabase.verifiedPrefixSnapshot(of: input,
+                expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: size)
+            XCTAssertEqual(verified.prefixSha256, sha, item.name)
+            try source.checkpointCaptureFileMetadata(filename: name, source: owner,
+                fileSize: verified.fileSize, modifiedUnix: 1_797_000_000,
+                prefixBytes: verified.prefixBytes, prefixSha256: verified.prefixSha256,
+                status: "closed", priorPrefixVerified: true)
+            if let sql = item.archiveSQL { try mutateRevisionBackup(sourceURL, sql: sql) }
+            let snapshot = folder.appendingPathComponent("history.sqlite")
+            _ = try PersistenceDiagnostics.snapshot(sourceURL, to: snapshot)
+            let recorded = try PersistenceDiagnostics.fileRecord(snapshot, relativePath: "history.sqlite")
+
+            let targetURL = folder.appendingPathComponent("target.sqlite")
+            let target = try HistoryDatabase(url: targetURL)
+            let retained = sample(100, hr: 72)
+            try target.commit([retained])
+            let localProof = try HistoryDatabase.verifiedPrefixSnapshot(of: output,
+                expectedPriorBytes: 0, expectedPriorSha256: nil, targetPrefixBytes: size)
+            let localName = item.name == "local-rtrim-filename" ? name + " " : name
+            try target.upsertCaptureInventoryCheckpoint(.init(filename: localName,
+                source: nil, sourceConfidence: "unattributed", fileSize: localProof.fileSize,
+                modifiedUnix: 1_797_000_000, byteOffset: 0, v18Complete: true,
+                revisionComplete: false, status: "isolated_unattributed",
+                attemptedRecords: 1, validRecords: 0, newlyInsertedRecords: 0,
+                exactDuplicates: 0, crossTransportDuplicates: 0, conflictingPayloads: 0,
+                rejectedRecords: 0, failedTransactions: 0, unattributedRecords: 1,
+                durablyPersistedRecords: 0, lastError: nil, updatedUnix: 1_797_000_000,
+                retainedBytes: size, prefixBytes: localProof.prefixBytes, prefixSha256: localProof.prefixSha256))
+            if let sql = item.localSQL { try mutateRevisionBackup(targetURL, sql: sql) }
+            if item.name == "local-rtrim-filename" { try syntheticRTRIMTable(targetURL) }
+            let existing = try XCTUnwrap(target.captureInventoryEntry(filename: name))
+            XCTAssertEqual(existing.filename, localName, item.name)
+            let checkURL = item.local ? targetURL : snapshot
+            let oldCount: Int64?
+            if let sql = item.checkSQL {
+                oldCount = try count(checkURL, sql)
+                XCTAssertEqual(oldCount, Int64(item.name == "archive-missing-ledger" ? 0 : 1), item.name)
+            } else { oldCount = nil }
+
+            try target.restoreMissing(token: "typed-\(item.name)", stream: { _ in },
+                revisionArchive: snapshot, verifiedStandaloneRestore: true,
+                documentsCapturesDirectory: targetCaptures, backupCapturesDirectory: incoming,
+                accompanyingWrites: {})
+            XCTAssertEqual(try target.metadata("restore:typed-\(item.name)"), "committed", item.name)
+            if item.name == "clean" {
+                XCTAssertEqual(try target.attributedSource(forCapture: name), owner)
+                XCTAssertEqual(try target.captureInventoryEntry(filename: name)?.prefixSha256, sha)
+            } else {
+                XCTAssertNil(try target.attributedSource(forCapture: name), item.name)
+                XCTAssertEqual(try target.captureInventoryEntry(filename: name), existing, item.name)
+                XCTAssertEqual(try target.captureInventoryEntry(filename: localName), existing, item.name)
+            }
+            if let sql = item.checkSQL {
+                XCTAssertEqual(try count(checkURL, sql), oldCount, item.name)
+            }
+            XCTAssertEqual(try target.samples(from: 0, through: 300), [retained], item.name)
+            XCTAssertEqual(try Data(contentsOf: input), bytes, item.name)
+            XCTAssertEqual(try Data(contentsOf: output), bytes, item.name)
+            let after = try PersistenceDiagnostics.fileRecord(snapshot, relativePath: "history.sqlite")
+            XCTAssertEqual(after.bytes, recorded.bytes, item.name)
+            XCTAssertEqual(after.sha256, recorded.sha256, item.name)
+        }
+    }
 }
