@@ -1328,7 +1328,8 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     private func strengthTap(_ query: XCUIElementQuery, in app: XCUIApplication,
-                             scroll: XCUIElement? = nil, message: String) throws {
+                             scroll: XCUIElement? = nil, message: String,
+                             failureEvidence: (() -> Void)? = nil) throws {
         let target = query.firstMatch
         if let scroll {
             guard scroll.exists else {
@@ -1372,7 +1373,7 @@ final class VisualCaptureTests: XCTestCase {
                 XCTFail("Missing or ambiguous control: " + message)
                 throw StrengthAcceptanceFailure.unreachable
             }
-            assertHittable(target, message)
+            assertHittable(target, message, failureEvidence: failureEvidence)
             guard target.isHittable, app.frame.contains(target.frame) else {
                 XCTFail("Control is not fully reachable: " + message)
                 throw StrengthAcceptanceFailure.unreachable
@@ -1482,9 +1483,69 @@ final class VisualCaptureTests: XCTestCase {
         let dialog = sheets.count == 1 ? sheets.firstMatch : alerts.firstMatch
         let apply = dialog.buttons.matching(identifier: "Use as starting point")
         XCTAssertEqual(apply.count, 1, "No activity may be copied without the real confirmation")
+        let failureEvidence: (() -> Void)?
+        if confirm {
+            failureEvidence = {
+                self.attachStrengthConfirmationFailure(expandedThisSelection: expand, dialog: dialog,
+                                                       apply: apply, in: app)
+            }
+        } else {
+            failureEvidence = nil
+        }
         try strengthTap(confirm ? apply : dialog.buttons.matching(identifier: "Cancel"),
-                        in: app, message: confirm ? "Confirm editable starting values" : "Cancel confirmation")
+                        in: app, message: confirm ? "Confirm editable starting values" : "Cancel confirmation",
+                        failureEvidence: failureEvidence)
         XCTAssertTrue(action.waitForNonExistence(timeout: 5))
+    }
+
+    private func attachStrengthConfirmationFailure(expandedThisSelection: Bool, dialog: XCUIElement,
+                                                   apply: XCUIElementQuery, in app: XCUIApplication) {
+        // Failure-only synthetic structural observations. Never include the
+        // selected template/record identifier, name, form values or text.
+        func rect(_ frame: CGRect) -> String {
+            let numbers = [frame.minX, frame.minY, frame.width, frame.height]
+            guard numbers.allSatisfy({ $0.isFinite }) else { return "unobserved" }
+            return numbers.map { String(describing: $0) }.joined(separator: ",")
+        }
+
+        let state = app.state
+        var fields = [
+            "stage=strength_confirm_after_modal_and_action_uniqueness",
+            "expandedThisSelection=\(expandedThisSelection)",
+            "appForeground=\(state == .runningForeground)"
+        ]
+        print("STRAP_STRENGTH_CONFIRM_FAILURE " + fields.joined(separator: " "))
+        if state == .runningForeground {
+            fields.append("viewport=\(rect(app.frame))")
+            let dialogExists = dialog.exists
+            fields.append("dialogExists=\(dialogExists)")
+            if dialogExists {
+                fields.append("dialogFrame=\(rect(dialog.frame))")
+                func observe(_ query: XCUIElementQuery, key: String) {
+                    let count = query.count
+                    fields.append("\(key)Count=\(count)")
+                    if count == 1 {
+                        let target = query.firstMatch
+                        let exists = target.exists
+                        fields.append("\(key)Exists=\(exists)")
+                        if exists {
+                            fields.append("\(key)Hittable=\(target.isHittable)")
+                            fields.append("\(key)Frame=\(rect(target.frame))")
+                        }
+                    }
+                }
+                observe(apply, key: "confirm")
+                observe(dialog.buttons.matching(identifier: "Cancel"), key: "cancel")
+            }
+            let keyboard = app.keyboards.firstMatch
+            let keyboardExists = keyboard.exists
+            fields.append("keyboardExists=\(keyboardExists)")
+            if keyboardExists { fields.append("keyboardFrame=\(rect(keyboard.frame))") }
+        }
+        let attachment = XCTAttachment(string: fields.joined(separator: "\n"))
+        attachment.name = "Strength confirmation reachability (synthetic structure)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func strengthRowID(label: String, in app: XCUIApplication) throws -> String {
@@ -1712,9 +1773,16 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     private func assertHittable(_ element: XCUIElement, _ message: String,
-                               file: StaticString = #filePath, line: UInt = #line) {
+                               file: StaticString = #filePath, line: UInt = #line,
+                               failureEvidence: (() -> Void)? = nil) {
         let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: element)
-        XCTAssertEqual(XCTWaiter.wait(for: [reachable], timeout: 5), .completed, message, file: file, line: line)
+        let result = XCTWaiter.wait(for: [reachable], timeout: 5)
+        if result != .completed, let failureEvidence {
+            // Keep the original failed assertion first. Only the red path
+            // runs a teardown observation; it cannot rescue the wait.
+            addTeardownBlock { failureEvidence() }
+        }
+        XCTAssertEqual(result, .completed, message, file: file, line: line)
     }
 
     private func goBack(in app: XCUIApplication) {
