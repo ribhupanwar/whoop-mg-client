@@ -431,7 +431,9 @@ final class VisualCaptureTests: XCTestCase {
             XCTAssertTrue(done.isHittable)
             done.tap()
             XCTAssertTrue(details.waitForNonExistence(timeout: 5))
-            assertHittable(card, "Dismissal must return to the same reachable card")
+            assertHittable(card, "Dismissal must return to the same reachable card", failureEvidence: {
+                self.attachHealthMetricReturnFailure(metric: metric, card: card, details: details, in: app)
+            })
         }
     }
 
@@ -1920,6 +1922,47 @@ final class VisualCaptureTests: XCTestCase {
             addTeardownBlock { failureEvidence() }
         }
         XCTAssertEqual(result, .completed, message, file: file, line: line)
+    }
+
+    private func attachHealthMetricReturnFailure(metric: String, card: XCUIElement,
+                                                 details: XCUIElement, in app: XCUIApplication) {
+        // Synthetic fixture only: no text/value/debug hierarchy, screenshot,
+        // repeated wait, gesture or retry. These are sequential observations
+        // after failure, not an atomic snapshot of the earlier predicate.
+        func rect(_ frame: CGRect) -> String {
+            let numbers = [frame.minX, frame.minY, frame.width, frame.height]
+            guard numbers.allSatisfy({ $0.isFinite }) else { return "unobserved" }
+            return numbers.map { String(describing: $0) }.joined(separator: ",")
+        }
+
+        let state = app.state
+        var fields = [
+            "stage=after_done_and_detail_absence",
+            "metric=\(metric)",
+            "appForeground=\(state == .runningForeground)"
+        ]
+        // Record the failure stage before querying the AX tree again.
+        print("STRAP_HEALTH_RETURN_FAILURE " + fields.joined(separator: " "))
+        if state == .runningForeground {
+            let cardExists = card.exists
+            fields.append("cardExists=\(cardExists)")
+            if cardExists {
+                fields.append("cardHittable=\(card.isHittable)")
+                fields.append("cardFrame=\(rect(card.frame))")
+            }
+            fields.append("viewport=\(rect(app.frame))")
+            fields.append("detailExists=\(details.exists)")
+            let scroll = app.scrollViews.firstMatch
+            let scrollExists = scroll.exists
+            fields.append("scrollExists=\(scrollExists)")
+            if scrollExists {
+                fields.append("scrollFrame=\(rect(scroll.frame))")
+            }
+        }
+        let attachment = XCTAttachment(string: fields.joined(separator: "\n"))
+        attachment.name = "Health metric return reachability (synthetic structure)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func goBack(in app: XCUIApplication) {
