@@ -12,6 +12,30 @@ final class VisualCaptureTests: XCTestCase {
         let anchors: [String: [CGFloat]]
     }
 
+    /// A visible AX row is not sufficient if its intended tap is covered by
+    /// another control. The existing trailing-switch tap geometry is shared
+    /// by the actual consent test and its pure characterization below.
+    private enum FilesOptInTapGeometry {
+        static func point(in switchFrame: CGRect) -> CGPoint? {
+            guard !switchFrame.isNull, !switchFrame.isInfinite, !switchFrame.isEmpty else { return nil }
+            let x = switchFrame.maxX - min(switchFrame.width / 2, 50)
+            let y = switchFrame.midY
+            guard x.isFinite, y.isFinite else { return nil }
+            return CGPoint(x: x, y: y)
+        }
+
+        static func isClear(switchFrame: CGRect, viewport: CGRect, coachFrame: CGRect?) -> Bool {
+            guard let tap = point(in: switchFrame),
+                  !viewport.isNull, !viewport.isInfinite, !viewport.isEmpty,
+                  viewport.contains(switchFrame), viewport.contains(tap) else { return false }
+            guard let coachFrame else { return true }
+            guard !coachFrame.isNull, !coachFrame.isInfinite, !coachFrame.isEmpty else { return false }
+            // Small clearance also avoids a tap on the edge of the fixed
+            // control while its presentation settles.
+            return !coachFrame.insetBy(dx: -4, dy: -4).contains(tap)
+        }
+    }
+
     override func setUpWithError() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Screenshot fixtures require a fresh iOS simulator")
@@ -1211,6 +1235,40 @@ final class VisualCaptureTests: XCTestCase {
         XCTAssertFalse(app.keyboards.firstMatch.exists)
     }
 
+    func testFilesOptInTapGeometryRespectsCoachAndViewport() throws {
+        let viewport = CGRect(x: 0, y: 0, width: 420, height: 912)
+        // Exact synthetic Air failure attachment: the row was fully inside
+        // the app viewport but the computed tap opened the Coach sheet.
+        let failedRow = CGRect(x: 20, y: 824.7, width: 380, height: 60)
+        let coach = CGRect(x: 348, y: 815, width: 61, height: 61)
+        let tap = try XCTUnwrap(FilesOptInTapGeometry.point(in: failedRow))
+        XCTAssertEqual(tap.x, 350, accuracy: 0.001)
+        XCTAssertEqual(tap.y, 854.7, accuracy: 0.001)
+        XCTAssertTrue(viewport.contains(failedRow))
+        XCTAssertTrue(coach.contains(tap))
+        XCTAssertFalse(FilesOptInTapGeometry.isClear(switchFrame: failedRow, viewport: viewport, coachFrame: coach))
+        XCTAssertTrue(FilesOptInTapGeometry.isClear(switchFrame: failedRow.offsetBy(dx: 0, dy: -120),
+                                                     viewport: viewport, coachFrame: coach))
+        let leftCoach = CGRect(x: 20, y: 815, width: 61, height: 61)
+        XCTAssertTrue(FilesOptInTapGeometry.isClear(switchFrame: failedRow, viewport: viewport, coachFrame: leftCoach))
+        let nearEdgeCoach = CGRect(x: 353, y: 815, width: 61, height: 61)
+        XCTAssertFalse(FilesOptInTapGeometry.isClear(switchFrame: failedRow, viewport: viewport, coachFrame: nearEdgeCoach))
+        // A different viewport, no Coach, a non-intersecting Coach, clipped
+        // row, empty frame, and narrow switch-only AX bounds stay distinct.
+        let compactViewport = CGRect(x: 0, y: 0, width: 360, height: 780)
+        let visibleRow = CGRect(x: 12, y: 400, width: 336, height: 48)
+        let remoteCoach = CGRect(x: 285, y: 696, width: 60, height: 60)
+        XCTAssertTrue(FilesOptInTapGeometry.isClear(switchFrame: visibleRow, viewport: compactViewport, coachFrame: nil))
+        XCTAssertTrue(FilesOptInTapGeometry.isClear(switchFrame: visibleRow, viewport: compactViewport, coachFrame: remoteCoach))
+        XCTAssertFalse(FilesOptInTapGeometry.isClear(switchFrame: visibleRow.offsetBy(dx: 0, dy: 350),
+                                                     viewport: compactViewport, coachFrame: nil))
+        XCTAssertFalse(FilesOptInTapGeometry.isClear(switchFrame: CGRect.zero, viewport: compactViewport, coachFrame: nil))
+        XCTAssertFalse(FilesOptInTapGeometry.isClear(switchFrame: visibleRow, viewport: compactViewport, coachFrame: CGRect.zero))
+        let narrow = CGRect(x: 270, y: 500, width: 51, height: 31)
+        XCTAssertEqual(try XCTUnwrap(FilesOptInTapGeometry.point(in: narrow)).x, narrow.midX, accuracy: 0.001)
+        XCTAssertTrue(FilesOptInTapGeometry.isClear(switchFrame: narrow, viewport: compactViewport, coachFrame: remoteCoach))
+    }
+
     func testLocalFirstPrivacyDisclosureAndFilesConsentCancellation() {
         let app = launch()
         selectTab("more", in: app)
@@ -1223,6 +1281,27 @@ final class VisualCaptureTests: XCTestCase {
 
         let filesOption = app.switches["Open Save to Files after the next manual backup"]
         reveal(filesOption, in: app, fullyVisible: true)
+        let coachButton = app.buttons["nav.aiCoach"]
+        func switchTapIsClear(_ frame: CGRect) -> Bool {
+            FilesOptInTapGeometry.isClear(switchFrame: frame, viewport: app.frame,
+                                         coachFrame: coachButton.exists ? coachButton.frame : nil)
+        }
+        // The root Coach can cover the trailing point of an otherwise
+        // hittable AX row. Move the row clear with bounded gutter drags
+        // before making the single opt-in tap below.
+        for _ in 0..<4 {
+            let frame = filesOption.frame
+            if filesOption.isHittable && switchTapIsClear(frame) { break }
+            if !filesOption.isHittable || !app.frame.contains(frame) {
+                reveal(filesOption, in: app, fullyVisible: true)
+                continue
+            }
+            let scroll = app.scrollViews.firstMatch
+            let container = scroll.exists ? scroll : app
+            let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.78))
+            let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.40))
+            start.press(forDuration: 0.02, thenDragTo: end)
+        }
         XCTAssertEqual(filesOption.value as? String, "0", "Files handoff must be off by default")
         XCTAssertTrue(filesOption.isEnabled, "Files opt-in must be enabled before a manual backup")
         // Air's native AX row was 380pt wide; its recorded computed tap
@@ -1232,6 +1311,11 @@ final class VisualCaptureTests: XCTestCase {
         let switchFrame = filesOption.frame
         XCTAssertGreaterThan(switchFrame.width, 0)
         let trailingInset = min(switchFrame.width / 2, 50)
+        XCTAssertTrue(filesOption.isHittable, "Files opt-in switch must be hittable")
+        XCTAssertTrue(app.frame.contains(switchFrame), "Files opt-in switch must fit in the viewport")
+        let clearTap = switchTapIsClear(switchFrame)
+        XCTAssertTrue(clearTap, "Files opt-in tap must be clear of the Coach button")
+        guard clearTap, filesOption.isHittable else { return }
         filesOption.coordinate(withNormalizedOffset: CGVector(
             dx: 1 - trailingInset / switchFrame.width, dy: 0.5)).tap()
         let optedIn = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: filesOption)

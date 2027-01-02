@@ -32,9 +32,23 @@ struct HealthHubView: View {
                     || store.band.durableRevisionFrameCounts[17, default: 0] > 0 {
                     passiveECGCard
                 }
+                if !demo {
+                    NavigationLink {
+                        ManualCuffLogView()
+                    } label: {
+                        Panel {
+                            Label("Blood pressure", systemImage: "heart.text.square")
+                                .font(StrapTypography.body(14, weight: .semibold))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("healthHub.manualCuff.open")
+                    .padding(.bottom, 11)
+                }
                 Panel {
                     DisclosureGroup("Available health measurements") {
-                        Text("Blood pressure and laboratory results are unavailable in STRAP.")
+                        Text(demo ? "Blood pressure and laboratory results are unavailable in STRAP." : "Laboratory results are unavailable. STRAP does not calculate blood pressure.")
                             .font(.footnote)
                             .foregroundStyle(Color.appMuted)
                             .padding(.top, StrapDesign.Layout.itemSpacing)

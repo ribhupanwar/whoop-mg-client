@@ -649,6 +649,9 @@ struct DataManagementView: View {
                         .font(StrapTypography.body(10.5))
                         .foregroundStyle(Color.appMuted)
                     Divider().background(Color.appLine).padding(.vertical, 4)
+                    Text(ManualCuffLogView.backupScopeNotice)
+                        .font(StrapTypography.body(10.5))
+                        .foregroundStyle(Color.appMuted)
                     Button {
                         prepareExport(fullBackup: true)
                     } label: {
