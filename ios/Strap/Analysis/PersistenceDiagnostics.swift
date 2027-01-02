@@ -371,6 +371,50 @@ enum PersistenceDiagnostics {
                   defaults: defaults, cancellation: cancellation, skipSummary: skipSummary, report: report, packager: packager)
     }
 
+    /// Full version-1 backup transports still admit only flat, ordinary .json
+    /// recovery-vault records. Compressed or interrupted/unknown evidence must
+    /// never disappear from a successful backup merely because it is unlisted.
+    /// This is an observational, metadata-only admission check, not a lock
+    /// against concurrent vault writers and not proof of record contents.
+    @discardableResult
+    static func fullBackupVaultEntries(in support: URL,
+                                       checkCancellation: () throws -> Void = {}) throws -> [URL] {
+        let fm = FileManager.default
+        let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+        let failure = Failure(message: "Full backup not verified: recovery vault contains unsupported or unreadable evidence. Original records and existing backups are unchanged.")
+        try checkCancellation()
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try fm.attributesOfItem(atPath: vault.path)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain
+            && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError) {
+            return []
+        } catch {
+            throw failure
+        }
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw failure }
+        let entries: [URL]
+        do {
+            entries = try fm.contentsOfDirectory(at: vault, includingPropertiesForKeys: nil)
+        } catch {
+            throw failure
+        }
+        guard entries.count <= StrapBackup.manualZIPMaxEntries else { throw failure }
+        for url in entries {
+            try checkCancellation()
+            let relative = "sleep-recovery/" + url.lastPathComponent
+            guard url.pathExtension == "json", StrapBackup.allowedPath(relative) else { throw failure }
+            let values: [FileAttributeKey: Any]
+            do {
+                values = try fm.attributesOfItem(atPath: url.path)
+            } catch {
+                throw failure
+            }
+            guard values[.type] as? FileAttributeType == .typeRegular else { throw failure }
+        }
+        return entries
+    }
+
     /// Acquire the export lease before creating any large preference snapshot.
     /// Call from a background worker. Preferences are streamed key by key into
     /// the plist; no full dictionary or serialized buffer is ever built.
@@ -397,6 +441,7 @@ enum PersistenceDiagnostics {
         }
         guard exportLock.try() else { throw Failure(message: "Another diagnostics or backup export is running. Retry when it finishes.") }
         defer { exportLock.unlock() }
+        if fullBackup { try fullBackupVaultEntries(in: support, checkCancellation: checkCancellation) }
         let journal = ExportJournal(support: support, fullBackup: fullBackup)
         var outcome = "failed"
         defer { journal.finish(cancellation?.isCancelled == true && outcome != "completed" ? "cancelled" : outcome) }
@@ -406,6 +451,16 @@ enum PersistenceDiagnostics {
         defer { try? fm.removeItem(at: folder) }
         var files: [FileRecord] = []
         var missing: [String] = []
+        func requireFullBackupVaultInventory() throws {
+            guard fullBackup else { return }
+            try fullBackupVaultEntries(in: support, checkCancellation: checkCancellation)
+            let copied = try fullBackupVaultEntries(in: folder, checkCancellation: checkCancellation)
+            let paths = Set(copied.map { "sleep-recovery/" + $0.lastPathComponent })
+            let listed = Set(files.filter { $0.path.hasPrefix("sleep-recovery/") }.map(\.path))
+            guard paths == listed else {
+                throw Failure(message: "Full backup not verified: recovery vault inventory changed. Original records and existing backups are unchanged.")
+            }
+        }
         var scopedReceipt = diagnosticScope.map { ScopedDiagnostics.Receipt(range: $0) }
         func record(_ relative: String) throws {
             try autoreleasepool {
@@ -569,10 +624,19 @@ enum PersistenceDiagnostics {
                 }
             }
             let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+            if fullBackup { try fullBackupVaultEntries(in: support, checkCancellation: checkCancellation) }
             if fm.fileExists(atPath: vault.path) {
                 try fm.copyItem(at: vault, to: folder.appendingPathComponent("sleep-recovery", isDirectory: true))
-                for url in try fm.contentsOfDirectory(at: vault, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
-                    try record("sleep-recovery/" + url.lastPathComponent)
+                if fullBackup {
+                    // Inventory the actual private copy, not a second enumeration
+                    // of the mutable source that could omit a copied entry.
+                    for url in try fullBackupVaultEntries(in: folder, checkCancellation: checkCancellation) {
+                        try record("sleep-recovery/" + url.lastPathComponent)
+                    }
+                } else {
+                    for url in try fm.contentsOfDirectory(at: vault, includingPropertiesForKeys: nil) where url.pathExtension == "json" {
+                        try record("sleep-recovery/" + url.lastPathComponent)
+                    }
                 }
             }
         }
@@ -689,6 +753,7 @@ enum PersistenceDiagnostics {
             try checkCancellation()
             journal.update("packaging", files: 0, force: true)
             report(.packaging)
+            try requireFullBackupVaultInventory()
             let published = try packager(folder, manifest)
             outcome = "completed"
             return published
@@ -711,6 +776,7 @@ enum PersistenceDiagnostics {
             try checkCancellation()
             journal.update("packaging", files: 0, force: true)
             report(.packaging)
+            try requireFullBackupVaultInventory()
             // Write only the manifest entries to an unpublished sibling. Never
             // expose a final ZIP merely because writing the last entry succeeded.
             do {
@@ -728,6 +794,7 @@ enum PersistenceDiagnostics {
             }
             try verifyPackagedArchive(partial, expected: packagedFiles + [manifestRecord], cancellation: cancellation)
             try checkCancellation()
+            try requireFullBackupVaultInventory()
             // Same directory, unique UUID, no overwrite of any previous backup.
             try fm.moveItem(at: partial, to: destination)
             outcome = "completed"

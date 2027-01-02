@@ -228,6 +228,151 @@ final class PersistenceDiagnosticsTests: XCTestCase {
 
 
 extension PersistenceDiagnosticsTests {
+    func testFullBackupRecoveryVaultAdmissionPreservesRawAndRejectsUnsupportedEvidence() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        XCTAssertTrue(try PersistenceDiagnostics.fullBackupVaultEntries(in: root).isEmpty)
+        let vault = root.appendingPathComponent("sleep-recovery", isDirectory: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: false)
+        let raw = vault.appendingPathComponent("synthetic.json")
+        let rawBytes = Data("opaque original record".utf8)
+        try rawBytes.write(to: raw)
+        XCTAssertEqual(try PersistenceDiagnostics.fullBackupVaultEntries(in: root).map(\.lastPathComponent), ["synthetic.json"])
+        // Presence-only checks: no compression, decoding or interpretation is
+        // needed to reject an unsupported record or an unproven duplicate.
+        let compressed = vault.appendingPathComponent("synthetic.json.zlib")
+        let compressedBytes = Data([0x78, 0x9c, 0x00, 0x01])
+        try compressedBytes.write(to: compressed)
+        XCTAssertThrowsError(try PersistenceDiagnostics.fullBackupVaultEntries(in: root))
+        XCTAssertEqual(try Data(contentsOf: raw), rawBytes)
+        XCTAssertEqual(try Data(contentsOf: compressed), compressedBytes)
+        // Each additional negative has its own otherwise-empty vault. A
+        // compressed entry in one fixture must not mask another regression.
+        func isolatedVault(_ label: String) throws -> (support: URL, vault: URL) {
+            let support = root.appendingPathComponent(label, isDirectory: true)
+            let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+            try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+            XCTAssertTrue(try PersistenceDiagnostics.fullBackupVaultEntries(in: support).isEmpty)
+            return (support, vault)
+        }
+        let temporaryCase = try isolatedVault("temporary")
+        let interrupted = temporaryCase.vault.appendingPathComponent("interrupted.json.zlib.tmp")
+        try compressedBytes.write(to: interrupted)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: temporaryCase.vault.path), ["interrupted.json.zlib.tmp"])
+        XCTAssertThrowsError(try PersistenceDiagnostics.fullBackupVaultEntries(in: temporaryCase.support))
+        XCTAssertEqual(try Data(contentsOf: interrupted), compressedBytes)
+
+        let unknownCase = try isolatedVault("unknown")
+        let unknown = unknownCase.vault.appendingPathComponent("record.unknown")
+        try rawBytes.write(to: unknown)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: unknownCase.vault.path), ["record.unknown"])
+        XCTAssertThrowsError(try PersistenceDiagnostics.fullBackupVaultEntries(in: unknownCase.support))
+        XCTAssertEqual(try Data(contentsOf: unknown), rawBytes)
+
+        let directoryCase = try isolatedVault("directory")
+        let impostor = directoryCase.vault.appendingPathComponent("record.json", isDirectory: true)
+        try fm.createDirectory(at: impostor, withIntermediateDirectories: false)
+        let nested = impostor.appendingPathComponent("retained.json")
+        try rawBytes.write(to: nested)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: directoryCase.vault.path), ["record.json"])
+        XCTAssertThrowsError(try PersistenceDiagnostics.fullBackupVaultEntries(in: directoryCase.support))
+        XCTAssertEqual(try Data(contentsOf: nested), rawBytes)
+
+        let symlinkCase = try isolatedVault("symlink")
+        let target = symlinkCase.support.appendingPathComponent("local-target")
+        try rawBytes.write(to: target)
+        let link = symlinkCase.vault.appendingPathComponent("record.json")
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: symlinkCase.vault.path), ["record.json"])
+        XCTAssertThrowsError(try PersistenceDiagnostics.fullBackupVaultEntries(in: symlinkCase.support))
+        XCTAssertEqual(try fm.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try Data(contentsOf: target), rawBytes)
+    }
+
+    func testManualBackupRefusesCompressedOnlyVaultBeforeOpeningPreferencesOrPublishing() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let documents = root.appendingPathComponent("documents", isDirectory: true)
+        let output = root.appendingPathComponent("output", isDirectory: true)
+        let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+        for directory in [vault, documents, output] {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let source = vault.appendingPathComponent("synthetic.json.zlib")
+        let bytes = Data([0x78, 0x9c, 0x01, 0x02])
+        try bytes.write(to: source)
+        let prior = output.appendingPathComponent("prior.synthetic")
+        let oldBytes = Data("prior output sentinel".utf8)
+        try oldBytes.write(to: prior)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var readPreferences = false
+        XCTAssertThrowsError(try PersistenceDiagnostics.write(support: support, documents: documents,
+            preferenceSource: {
+                readPreferences = true
+                return .dictionary([:])
+            }, destinationDirectory: output, fullBackup: true, defaults: defaults)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("recovery vault"))
+        }
+        XCTAssertFalse(readPreferences)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), ["prior.synthetic"])
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+        XCTAssertEqual(try Data(contentsOf: prior), oldBytes)
+    }
+
+    func testNewUnsupportedVaultEvidenceBeforePackagingNeverInvokesAutomaticPublisher() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let support = root.appendingPathComponent("support", isDirectory: true)
+        let documents = root.appendingPathComponent("documents", isDirectory: true)
+        let output = root.appendingPathComponent("output", isDirectory: true)
+        let vault = support.appendingPathComponent("sleep-recovery", isDirectory: true)
+        for directory in [vault, documents, output] {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let raw = vault.appendingPathComponent("synthetic.json")
+        let rawBytes = Data("original record".utf8)
+        try rawBytes.write(to: raw)
+        let concurrent = vault.appendingPathComponent("later.json.zlib")
+        let opaqueBytes = Data([0x78, 0x9c, 0x05])
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var injected = false
+        var publisherCalled = false
+        var injectionError: Error?
+        XCTAssertThrowsError(try PersistenceDiagnostics.write(support: support, documents: documents,
+            preferenceSource: { .dictionary([:]) },
+            destinationDirectory: output, fullBackup: true, defaults: defaults,
+            report: { stage in
+                // After the raw private copy and manifest are prepared, before
+                // the selected packager receives publication authority.
+                guard stage == .packaging, !injected else { return }
+                injected = true
+                do { try opaqueBytes.write(to: concurrent) }
+                catch { injectionError = error }
+            }, packager: { _, _ in
+                publisherCalled = true
+                throw PersistenceDiagnostics.Failure(message: "Unexpected test publisher")
+            })) { error in
+            XCTAssertTrue(error.localizedDescription.contains("recovery vault"))
+        }
+        XCTAssertTrue(injected)
+        XCTAssertNil(injectionError)
+        XCTAssertFalse(publisherCalled)
+        XCTAssertEqual(try Data(contentsOf: raw), rawBytes)
+        XCTAssertEqual(try Data(contentsOf: concurrent), opaqueBytes)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: output.path).isEmpty)
+    }
+
     func testCalorieShadowEvidenceOnlyInDiagnosticNotRestoreBackup() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
