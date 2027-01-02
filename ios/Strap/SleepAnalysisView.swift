@@ -13,7 +13,9 @@ struct SleepAnalysisView: View {
     @State private var historyRange: SleepHistoryRange = .week
     @State private var historyOffset = 0
     @State private var recoveryExportURL: URL?
-    @State private var sleepExportURL: URL?
+    @State private var sleepExport: SleepDiagnostics.LocalExport?
+    @State private var sleepExportSession: SleepSession?
+    @State private var sleepExportRequest: SleepDiagnostics.PresentationRequest?
     @State private var sleepExportError: String?
     @State private var preparingSleepExport = false
     @State private var showSleepEditor = false
@@ -715,9 +717,55 @@ struct SleepAnalysisView: View {
     }
 
     private func clearExportLinks() {
-        sleepExportURL = nil
+        sleepExportRequest?.invalidate()
+        sleepExport = nil
+        sleepExportSession = nil
         recoveryExportURL = nil
         sleepExportError = nil
+    }
+
+    private func exportCoverageLine(_ title: String, _ interval: SleepDiagnostics.IntervalCoverage,
+                                    formatter: DateFormatter) -> String {
+        func time(_ unix: Int) -> String {
+            guard UInt32(exactly: unix) != nil else { return "Unix \(unix)" }
+            let formatted = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
+            return formatted.isEmpty ? "Unix \(unix)" : formatted
+        }
+        let range = "\(time(interval.startUnix)) to before \(time(interval.endExclusiveUnix))"
+        let count: String
+        if let slots = interval.intervalSeconds, let missing = interval.secondsWithoutRetainedRows {
+            count = "\(interval.observedTimestampSeconds)/\(slots) timestamp seconds have retained rows; \(missing) without."
+        } else {
+            count = "\(interval.observedTimestampSeconds) timestamp seconds have retained rows; interval count unavailable."
+        }
+        let observed: String
+        if let first = interval.firstObservedUnix, let last = interval.lastObservedUnix {
+            observed = "First/last observed: \(time(first)) / \(time(last))."
+        } else {
+            observed = "No retained rows in this interval."
+        }
+        return "\(title): \(range). \(count) \(observed)"
+    }
+
+    private func sleepExportCoverageReport(_ coverage: SleepDiagnostics.Coverage) -> some View {
+        let zone = coverage.recordedTimezoneIdentifier.flatMap { TimeZone(identifier: $0) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        let displayZone = zone ?? TimeZone(secondsFromGMT: 0) ?? .current
+        formatter.timeZone = displayZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let pre = coverage.pre.intervalSeconds.map { String($0) } ?? "unavailable"
+        let post = coverage.post.intervalSeconds.map { String($0) } ?? "unavailable"
+        return VStack(alignment: .leading, spacing: 4) {
+            Hint("CSV row coverage at export; times in \(displayZone.identifier). Recorded session timezone: \(coverage.recordedTimezoneIdentifier ?? "unavailable").")
+            Hint("Requested pre/post: \(coverage.requestedPreSeconds) / \(coverage.requestedPostSeconds) s. Admitted pre/post: \(pre) / \(post) s. Earlier or later records outside these bounds are not included.")
+            Hint(exportCoverageLine("Before saved sleep", coverage.pre, formatter: formatter))
+            Hint(exportCoverageLine("Saved sleep", coverage.saved, formatter: formatter))
+            Hint(exportCoverageLine("After saved wake", coverage.post, formatter: formatter))
+            Hint("Counts are distinct integer timestamp seconds with a retained row, not valid sensor coverage or proof of missing band data. Hardware source is unverified in this retained projection. Context outside the saved window has no stage labels. Share only when you choose.")
+        }
+        .accessibilityIdentifier("sleep.diagnostics.csvCoverage")
     }
 
     private var diagnosticDisclosures: some View {
@@ -732,17 +780,31 @@ struct SleepAnalysisView: View {
 
             if !demo, session != nil {
                 Button {
+                    guard !preparingSleepExport, let requestedSession = store.band.latestSleepSession else { return }
+                    let request = SleepDiagnostics.PresentationRequest(id: UUID())
+                    sleepExportRequest = request
                     preparingSleepExport = true
+                    sleepExport = nil
+                    sleepExportSession = nil
                     sleepExportError = nil
-                    let requestedSession = store.band.latestSleepSession
-                    Task {
-                        defer { preparingSleepExport = false }
+                    Task { @MainActor in
+                        defer {
+                            if sleepExportRequest?.id == request.id {
+                                sleepExportRequest = nil
+                                preparingSleepExport = false
+                            }
+                        }
                         do {
-                            let url = try await store.band.exportSleepDiagnostics()
-                            guard store.band.latestSleepSession == requestedSession else { return }
-                            sleepExportURL = url
+                            let exported = try await store.band.exportSleepDiagnosticsWithCoverage(expectedSession: requestedSession)
+                            guard request.permitsPublication(current: sleepExportRequest,
+                                requestedSession: requestedSession, selectedSession: store.band.latestSleepSession,
+                                cancelled: Task.isCancelled) else { return }
+                            sleepExportSession = requestedSession
+                            sleepExport = exported
                         } catch {
-                            guard store.band.latestSleepSession == requestedSession else { return }
+                            guard request.permitsPublication(current: sleepExportRequest,
+                                requestedSession: requestedSession, selectedSession: store.band.latestSleepSession,
+                                cancelled: Task.isCancelled) else { return }
                             sleepExportError = error.localizedDescription
                         }
                     }
@@ -752,12 +814,13 @@ struct SleepAnalysisView: View {
                 }
                 .disabled(preparingSleepExport || store.band.isAnalyzingHistory)
                 .padding(.top, 4)
-                if let sleepExportURL {
-                    ShareLink("Share sleep CSV", item: sleepExportURL)
+                if let sleepExport, let sleepExportSession, let session, sleepExportSession == session {
+                    ShareLink("Share sleep CSV", item: sleepExport.url)
                         .padding(.top, 6)
-                    Hint("Includes available raw records from 30 minutes before sleep to 3 hours after the saved end. Context outside the saved window has no stage labels. Share only when you choose.")
+                    sleepExportCoverageReport(sleepExport.coverage)
                 }
                 Button {
+                    guard !preparingSleepExport else { return }
                     preparingSleepExport = true
                     sleepExportError = nil
                     recoveryExportURL = nil

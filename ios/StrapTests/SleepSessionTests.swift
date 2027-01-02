@@ -1512,3 +1512,161 @@ extension SleepSessionTests {
             restingHR: resting, maxHR: 190))
     }
 }
+
+
+extension SleepSessionTests {
+    func testDiagnosticCSVRowCoverageUsesExactClampedHalfOpenIntervalsAndDistinctSeconds() throws {
+        let end = start + 120
+        let staging = SleepStaging(
+            segments: [SleepStageSegment(startUnix: start, endUnix: start + 30, stage: .light)],
+            deepMinutes: 0, lightMinutes: 0.5, remMinutes: 0, wakeMinutes: 0,
+            epochs: 1, hrCoverage: 0, reason: nil)
+        let night = SleepSession(version: SleepSession.algorithmVersion, sourceStartUnix: start,
+            startUnix: start, endUnix: end, staging: staging, heartRate: [],
+            movementBouts: 0, isEdited: false, sourceEndUnix: end, timezoneIdentifier: "Etc/UTC")
+        let rows = [start - 3601, start - 3600, start - 3600, start - 1, start,
+                    start + 60, end - 1, end, end + 10799, end + 10800].map { sample($0) }
+        let rendered = try SleepDiagnostics.render(samples: rows, session: night,
+            preSleepSeconds: 10800, postSleepSeconds: Int.max)
+        XCTAssertEqual(rendered.text, try SleepDiagnostics.csv(samples: rows, session: night,
+            preSleepSeconds: 10800, postSleepSeconds: Int.max))
+        let lines = rendered.text.split(separator: "\n")
+        let header = try XCTUnwrap(lines.first).split(separator: ",", omittingEmptySubsequences: false)
+        let timeIndex = try XCTUnwrap(header.firstIndex(of: "unix"))
+        let stageIndex = try XCTUnwrap(header.firstIndex(of: "estimated_stage"))
+        let fields = lines.dropFirst().map { $0.split(separator: ",", omittingEmptySubsequences: false) }
+        XCTAssertEqual(fields.compactMap { Int($0[timeIndex]) },
+                       [start - 3600, start - 3600, start - 1, start, start + 60, end - 1, end, end + 10799],
+                       "Coverage must not deduplicate, extend or otherwise change the legacy CSV.")
+        XCTAssertTrue(fields.filter { (Int($0[timeIndex]) ?? 0) < start || (Int($0[timeIndex]) ?? 0) >= end }
+            .allSatisfy { $0[stageIndex].isEmpty })
+        let c = rendered.coverage
+        XCTAssertEqual(c.requestedPreSeconds, 10800)
+        XCTAssertEqual(c.requestedPostSeconds, Int.max)
+        XCTAssertEqual(c.recordedTimezoneIdentifier, "Etc/UTC")
+        XCTAssertEqual(c.pre.startUnix, start - 3600)
+        XCTAssertEqual(c.pre.endExclusiveUnix, start)
+        XCTAssertEqual(c.pre.intervalSeconds, 3600)
+        XCTAssertEqual(c.pre.observedTimestampSeconds, 2)
+        XCTAssertEqual(c.pre.secondsWithoutRetainedRows, 3598)
+        XCTAssertEqual(c.pre.firstObservedUnix, start - 3600)
+        XCTAssertEqual(c.pre.lastObservedUnix, start - 1)
+        XCTAssertEqual(c.saved.startUnix, start)
+        XCTAssertEqual(c.saved.endExclusiveUnix, end)
+        XCTAssertEqual(c.saved.intervalSeconds, 120)
+        XCTAssertEqual(c.saved.observedTimestampSeconds, 3)
+        XCTAssertEqual(c.saved.secondsWithoutRetainedRows, 117)
+        XCTAssertEqual(c.saved.firstObservedUnix, start)
+        XCTAssertEqual(c.saved.lastObservedUnix, end - 1)
+        XCTAssertEqual(c.post.startUnix, end)
+        XCTAssertEqual(c.post.endExclusiveUnix, end + 10800)
+        XCTAssertEqual(c.post.intervalSeconds, 10800)
+        XCTAssertEqual(c.post.observedTimestampSeconds, 2)
+        XCTAssertEqual(c.post.secondsWithoutRetainedRows, 10798)
+        XCTAssertEqual(c.post.firstObservedUnix, end)
+        XCTAssertEqual(c.post.lastObservedUnix, end + 10799)
+        XCTAssertEqual(c.pre.observedTimestampSeconds + c.saved.observedTimestampSeconds
+            + c.post.observedTimestampSeconds, Set(fields.compactMap { Int($0[timeIndex]) }).count)
+    }
+
+    func testDiagnosticCSVRowCoverageReportsEmptyContextAndUnknownZoneWithoutInventingRows() throws {
+        let end = start + 60
+        let night = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: end,
+            staging: .unavailable, heartRate: [], movementBouts: 0,
+            isEdited: false, sourceEndUnix: end, timezoneIdentifier: nil)
+        let rendered = try SleepDiagnostics.render(samples: [sample(start + 1)], session: night,
+            preSleepSeconds: 1800, postSleepSeconds: 10800)
+        XCTAssertNil(rendered.coverage.recordedTimezoneIdentifier)
+        XCTAssertEqual(rendered.coverage.pre.intervalSeconds, 1800)
+        XCTAssertEqual(rendered.coverage.pre.observedTimestampSeconds, 0)
+        XCTAssertEqual(rendered.coverage.pre.secondsWithoutRetainedRows, 1800)
+        XCTAssertNil(rendered.coverage.pre.firstObservedUnix)
+        XCTAssertNil(rendered.coverage.pre.lastObservedUnix)
+        XCTAssertEqual(rendered.coverage.saved.observedTimestampSeconds, 1)
+        XCTAssertEqual(rendered.coverage.saved.secondsWithoutRetainedRows, 59)
+        XCTAssertEqual(rendered.coverage.post.intervalSeconds, 10800)
+        XCTAssertEqual(rendered.coverage.post.observedTimestampSeconds, 0)
+        XCTAssertEqual(rendered.coverage.post.secondsWithoutRetainedRows, 10800)
+        XCTAssertNil(rendered.coverage.post.firstObservedUnix)
+        XCTAssertNil(rendered.coverage.post.lastObservedUnix)
+        XCTAssertEqual(rendered.text.split(separator: "\n").count, 2)
+        XCTAssertThrowsError(try SleepDiagnostics.render(samples: [], session: night,
+            preSleepSeconds: 1800, postSleepSeconds: 10800))
+    }
+
+    func testDiagnosticCSVWithCoverageWritesOnlyTheExactLegacyCSVBytes() throws {
+        let end = start + 60
+        let staging = SleepStaging(
+            segments: [SleepStageSegment(startUnix: start, endUnix: end, stage: .light)],
+            deepMinutes: 0, lightMinutes: 1, remMinutes: 0, wakeMinutes: 0,
+            epochs: 2, hrCoverage: 0, reason: nil)
+        let session = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: end, staging: staging,
+            heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: end,
+            timezoneIdentifier: "Etc/UTC")
+        let rows = [sample(start)]
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let header = "window_start_unix,window_end_unix,algorithm_version,unix,record_index,subsec_q15,heart_rate_bpm,rr_ms,dynamic_accel_g,gravity_x_g,gravity_y_g,gravity_z_g,band_state,hr_quality_flags,estimated_stage,skin_temp_c,temp_aux1_c,temp_aux2_c,spo2_candidate_raw,spo2_candidate_pct,spo2_candidate_kind,cardiac_flags,signal_quality_log_variance,step_motion_counter,activity_class,wearing"
+        let fields = [String(start), String(end), String(SleepSession.algorithmVersion), String(start),
+                      String(start), "0", "55", "", "0.01", "0.0", "0.0", "1.0", "", "", "light",
+                      "", "", "", "", "", "absent", "", "", "", "0", "1"]
+        let expected = header + "\n" + fields.joined(separator: ",") + "\n"
+        let exported = try SleepDiagnostics.writeWithCoverage(samples: rows, session: session,
+            directory: directory, preSleepSeconds: 1800, postSleepSeconds: 10800)
+        XCTAssertEqual(try Data(contentsOf: exported.url), Data(expected.utf8))
+        XCTAssertEqual(try SleepDiagnostics.csv(samples: rows, session: session,
+            preSleepSeconds: 1800, postSleepSeconds: 10800), expected)
+        XCTAssertEqual(exported.coverage.saved.observedTimestampSeconds, 1)
+        XCTAssertEqual(exported.coverage.saved.secondsWithoutRetainedRows, 59)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [exported.url.lastPathComponent])
+        XCTAssertEqual(exported.url.pathExtension, "csv")
+        XCTAssertThrowsError(try SleepDiagnostics.writeWithCoverage(samples: [], session: session,
+            directory: directory, preSleepSeconds: 1800, postSleepSeconds: 10800))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [exported.url.lastPathComponent],
+            "A failed render must not publish a second file or a coverage-only artifact.")
+    }
+}
+
+
+extension SleepSessionTests {
+    func testDiagnosticCSVPresentationRequiresLiveMatchingRequestAndExactSavedSession() {
+        let end = start + 60
+        let selected = SleepSession(version: SleepSession.algorithmVersion,
+            sourceStartUnix: start, startUnix: start, endUnix: end, staging: .unavailable,
+            heartRate: [], movementBouts: 0, isEdited: false, sourceEndUnix: end,
+            timezoneIdentifier: "Etc/UTC")
+        // Same lifecycle and boundaries, but a changed stored night is not
+        // the exact saved-session snapshot for the previous CSV.
+        var changed = selected
+        changed.bandSleepConfirmed = true
+        XCTAssertEqual(changed.lifecycleID, selected.lifecycleID)
+        XCTAssertNotEqual(changed, selected)
+        let request = SleepDiagnostics.PresentationRequest(id: UUID())
+        let otherRequest = SleepDiagnostics.PresentationRequest(id: UUID())
+        XCTAssertTrue(request.permitsPublication(current: request, requestedSession: selected,
+                                                  selectedSession: selected, cancelled: false))
+        XCTAssertFalse(request.permitsPublication(current: request, requestedSession: selected,
+                                                   selectedSession: selected, cancelled: true))
+        XCTAssertFalse(request.permitsPublication(current: request, requestedSession: selected,
+                                                   selectedSession: changed, cancelled: false))
+        XCTAssertFalse(request.permitsPublication(current: request, requestedSession: selected,
+                                                   selectedSession: nil, cancelled: false))
+        XCTAssertFalse(request.permitsPublication(current: nil, requestedSession: selected,
+                                                   selectedSession: selected, cancelled: false))
+        XCTAssertFalse(request.permitsPublication(current: otherRequest, requestedSession: selected,
+                                                   selectedSession: selected, cancelled: false))
+        var invalidated = request
+        invalidated.invalidate()
+        XCTAssertEqual(invalidated.id, request.id)
+        XCTAssertFalse(invalidated.isCurrent)
+        XCTAssertFalse(request.permitsPublication(current: invalidated, requestedSession: selected,
+                                                   selectedSession: selected, cancelled: false))
+        XCTAssertFalse(invalidated.permitsPublication(current: request, requestedSession: selected,
+                                                       selectedSession: selected, cancelled: false))
+        XCTAssertTrue(otherRequest.permitsPublication(current: otherRequest, requestedSession: selected,
+                                                       selectedSession: selected, cancelled: false))
+    }
+}
