@@ -1540,7 +1540,7 @@ extension StrapBackupTests {
         let sourceDB = try HistoryDatabase(url: sourceURL)
         try sourceDB.commitSyncCheckpoint(.init(lastToken: nil, deviceIdentifier: source,
             durableRecords: 0, recordEpoch: 0, lastRecordIndex: nil, newestUnix: nil,
-            oldestUnix: nil, missingPackets: 0, sequenceGaps: 0, updatedUnix: when.timeIntervalSince1970))
+            oldestUnix: nil, missingPackets: 0, sequenceGaps: 0, updatedUnix: Int(when.timeIntervalSince1970)))
         let canonicalIncoming = "canonical-\u{e9}.jsonl"
         let canonicalLocal = "canonical-e\u{301}.jsonl"
         XCTAssertNotEqual(Data(canonicalIncoming.utf8), Data(canonicalLocal.utf8))
