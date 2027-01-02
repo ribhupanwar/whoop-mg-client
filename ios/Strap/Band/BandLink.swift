@@ -2178,8 +2178,24 @@ final class BandLink: NSObject, ObservableObject {
     /// Export the exact retained channels for this displayed night and bounded
     /// surrounding context. Only the saved sleep window has staged labels.
     /// The file stays local until the user explicitly shares it.
+    @MainActor
     func exportSleepDiagnostics() async throws -> URL {
+        let exported = try await prepareSleepDiagnosticsExport(expectedSession: nil)
+        return exported.url
+    }
+
+    @MainActor
+    func exportSleepDiagnosticsWithCoverage(expectedSession: SleepSession) async throws -> SleepDiagnostics.LocalExport {
+        try await prepareSleepDiagnosticsExport(expectedSession: expectedSession)
+    }
+
+    @MainActor
+    private func prepareSleepDiagnosticsExport(expectedSession: SleepSession?) async throws -> SleepDiagnostics.LocalExport {
         guard !isAnalyzingHistory, let session = latestSleepSession else { throw SleepDiagnostics.ExportError.noNight }
+        if let expectedSession {
+            guard expectedSession == session else { throw CancellationError() }
+            try Task.checkCancellation()
+        }
         // The in-memory analysis window may start exactly at detected sleep
         // onset. Fetch the preceding 30 minutes from the durable raw archive
         // instead of exporting only the currently retained analysis samples.
@@ -2194,14 +2210,23 @@ final class BandLink: NSObject, ObservableObject {
                 continuation.resume(with: result)
             }
         }
+        if let expectedSession {
+            guard latestSleepSession == expectedSession else { throw CancellationError() }
+            try Task.checkCancellation()
+        }
         let samples = HistoricalCaptureRecovery.merged(retainedHistoricalSamples + archiveRows)
             .values.sorted { $0.unix < $1.unix }
         let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("sleep-exports", isDirectory: true)
-        return try await Task.detached(priority: .utility) {
-            try SleepDiagnostics.write(samples: samples, session: session, directory: directory,
-                                       preSleepSeconds: lookback, postSleepSeconds: lookahead)
+        let exported = try await Task.detached(priority: .utility) {
+            try SleepDiagnostics.writeWithCoverage(samples: samples, session: session, directory: directory,
+                                                   preSleepSeconds: lookback, postSleepSeconds: lookahead)
         }.value
+        if let expectedSession {
+            guard latestSleepSession == expectedSession else { throw CancellationError() }
+            try Task.checkCancellation()
+        }
+        return exported
     }
 
     @MainActor private var stagingExportInFlight = false

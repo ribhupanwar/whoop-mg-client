@@ -672,3 +672,228 @@ final class SleepWakeTailBoundaryTests: XCTestCase {
             coverageStart: full.firstUnix, coverageEnd: full.lastUnix, samples: rows), firstPass)
     }
 }
+
+
+extension SleepWakeTailBoundaryTests {
+    // Characterization of the current detector, not independent wake labels.
+    // A future separately approved policy change must update the expected
+    // current behavior only after running the full entry point and controls.
+    func testCurrentTerminalSuffixMissingStateInterruptsPriorFiveMinuteUpEvidence() throws {
+        let (baseRows, upStart, upEnd) = capture(upSeconds: 300)
+        let knownSuffix = (1...60).map { row(upEnd + $0, hr: 55, accel: 0.01, state: 0) }
+        let currentKnown = try XCTUnwrap(SleepDetect.detect(baseRows + knownSuffix).first)
+        XCTAssertEqual(currentKnown.endUnix, upStart - 1)
+
+        let missingState = (1...60).map {
+            row(upEnd + $0, hr: 55, accel: 0.01, state: $0 == 30 ? nil : 0)
+        }
+        XCTAssertNil(missingState[29].sleepState)
+        XCTAssertTrue(missingState[29].wearing)
+        let result = SleepDetect.detect(baseRows + missingState)
+        XCTAssertEqual(result.count, 1)
+        let currentMissing = try XCTUnwrap(result.first)
+        XCTAssertEqual(currentMissing.startUnix, currentKnown.startUnix)
+        XCTAssertEqual(currentMissing.endUnix, upEnd + 60,
+                       "Current code stops at a valid-worn row with missing coarse state.")
+        XCTAssertEqual(currentMissing.endUnix - currentKnown.endUnix, 360)
+
+        // Existing nonwear/invalid-HR dropout is distinct from a valid-worn
+        // missing-state row. Keep it as a control, not proof of actual wake.
+        let nonwearSuffix = (1...60).map {
+            row(upEnd + $0, hr: $0 == 30 ? 0 : 55, accel: 0.01, state: $0 == 30 ? nil : 0)
+        }
+        XCTAssertFalse(nonwearSuffix[29].wearing)
+        XCTAssertEqual(try XCTUnwrap(SleepDetect.detect(baseRows + nonwearSuffix).first).endUnix,
+                       currentKnown.endUnix)
+    }
+
+    func testCurrentMissingStateInsideUpDoesNotJoinTheTwoRuns() throws {
+        let (baseRows, upStart, upEnd) = capture(upSeconds: 300)
+        let interrupted = baseRows.map { sample in
+            sample.unix == upStart + 150
+                ? row(sample.unix, hr: 55, accel: 0.01, state: nil) : sample
+        }
+        let actual = SleepDetect.detect(interrupted)
+        XCTAssertEqual(actual.count, 1)
+        XCTAssertEqual(try XCTUnwrap(actual.first).endUnix, upEnd,
+                       "One missing state within the explicit run must not join the two up fragments.")
+    }
+
+    func testCurrentQuietMissingStateWithoutUpAndAfterDeclaredResumptionRetainsTail() throws {
+        let (withoutUp, _, quietEnd) = capture(upSeconds: 0)
+        let missing = (1...300).map { row(quietEnd + $0, hr: 55, accel: 0.01, state: nil) }
+        let quiet = SleepDetect.detect(withoutUp + missing)
+        XCTAssertEqual(quiet.count, 1)
+        XCTAssertEqual(try XCTUnwrap(quiet.first).endUnix, quietEnd + 300,
+                       "Missing coarse state with low HR and motion is not affirmative wake.")
+        let (withUp, _, upEnd) = capture(upSeconds: 300)
+        for resumedState in [1, 2] {
+            let resumed = (1...900).map {
+                row(upEnd + $0, hr: 55, accel: 0.01, state: resumedState)
+            }
+            let tail = row(upEnd + 901, hr: 55, accel: 0.01, state: nil)
+            let result = SleepDetect.detect(withUp + resumed + [tail])
+            XCTAssertEqual(result.count, 1)
+            XCTAssertEqual(try XCTUnwrap(result.first).endUnix, tail.unix,
+                           "A state-\(resumedState) suffix plus later unknown must not expose the earlier up interval.")
+        }
+    }
+
+    /// A test-only transcription of the *suffix-scan* accounting (current
+    /// SleepDetect.swift terminal-up loop), with one hypothetical nil branch.
+    /// It is not SleepDetect.detect, not a stage or wake classifier, and does
+    /// not execute the upstream run gates, extended HR validation, fallback
+    /// terminalWake, wake prelude, merge, or post-wake resumption. Its result
+    /// is only whether the loop would expose an up candidate for those gates.
+    private struct TerminalSuffixShadow {
+        var firstUpUnix: Int? = nil
+        var countedUpSeconds = 0
+        var observedUpRows = 0
+        var trailingSeconds = 0
+        var dropoutSeconds = 0
+
+        var hasCountedUpCandidate: Bool {
+            firstUpUnix != nil && countedUpSeconds >= 300
+        }
+        var requiresExtendedValidation: Bool { trailingSeconds > 30 * 60 }
+    }
+
+    private func suffixShadow(_ chronological: [V18Sample], nilAsDropout: Bool) -> TerminalSuffixShadow {
+        let limit = SleepDetect.gapToleranceS
+        let maxSuffix = 90 * 60
+        var candidate = TerminalSuffixShadow()
+        var nextUnix: Int?
+        for sample in chronological.reversed() {
+            let gap = nextUnix.map { $0 - sample.unix } ?? 1
+            if candidate.countedUpSeconds == 0 {
+                guard gap <= limit else { break }
+                if gap > 2 {
+                    candidate.trailingSeconds += gap - 1
+                    candidate.dropoutSeconds += gap - 1
+                    guard candidate.trailingSeconds <= maxSuffix, candidate.dropoutSeconds <= limit else { break }
+                }
+                let validWornHR = sample.wearing && (35...220).contains(sample.heartRate)
+                if !validWornHR || (nilAsDropout && sample.sleepState == nil) {
+                    candidate.trailingSeconds += 1
+                    candidate.dropoutSeconds += 1
+                } else if sample.sleepState == 0 {
+                    candidate.trailingSeconds += 1
+                } else if sample.sleepState == 3 {
+                    candidate.firstUpUnix = sample.unix
+                    candidate.countedUpSeconds += 1
+                    candidate.observedUpRows += 1
+                } else {
+                    break
+                }
+                guard candidate.trailingSeconds <= maxSuffix, candidate.dropoutSeconds <= limit else { break }
+            } else {
+                guard sample.wearing, (35...220).contains(sample.heartRate),
+                      gap <= 2, sample.sleepState == 3 else { break }
+                candidate.firstUpUnix = sample.unix
+                candidate.countedUpSeconds += gap
+                candidate.observedUpRows += 1
+            }
+            nextUnix = sample.unix
+        }
+        return candidate
+    }
+
+    private func shadowUp(_ base: Int, count: Int = 300) -> [V18Sample] {
+        (0..<count).map { row(base + $0, hr: 55, accel: 0.01, state: 3) }
+    }
+
+    func testShadowMissingStateConsumesExistingDropoutBudgetAndDoesNotIncreaseUpCount() {
+        let base = 1_700_000_000
+        let up = shadowUp(base)
+        XCTAssertEqual(SleepDetect.gapToleranceS, 300)
+        for missingCount in [1, 299, 300, 301] {
+            let tail = (0..<missingCount).map { row(base + 300 + $0, hr: 55, accel: 0.01, state: nil) }
+            let legacy = suffixShadow(up + tail, nilAsDropout: false)
+            let hypothetical = suffixShadow(up + tail, nilAsDropout: true)
+            XCTAssertFalse(legacy.hasCountedUpCandidate)
+            XCTAssertEqual(hypothetical.dropoutSeconds, missingCount)
+            XCTAssertEqual(hypothetical.hasCountedUpCandidate, missingCount <= 300)
+            XCTAssertEqual(hypothetical.observedUpRows, missingCount <= 300 ? 300 : 0)
+            XCTAssertEqual(hypothetical.countedUpSeconds, missingCount <= 300 ? 300 : 0)
+            let expectedStart: Int? = missingCount <= 300 ? base : nil
+            XCTAssertEqual(hypothetical.firstUpUnix, expectedStart)
+        }
+        let shortUp = shadowUp(base, count: 299)
+        let oneNil = row(base + 299, hr: 55, accel: 0.01, state: nil)
+        XCTAssertFalse(suffixShadow(shortUp + [oneNil], nilAsDropout: true).hasCountedUpCandidate)
+    }
+
+    func testShadowMissingTimeAndNilShareTheCumulativeExistingBudget() {
+        let base = 1_700_000_000
+        let up = shadowUp(base)
+        // At least two absent timestamp seconds are an existing counted
+        // gap (gap > 2); a single absent timestamp is characterized below.
+        for absentCount in [149, 150, 151] {
+            let presentNil = (0..<150).map {
+                row(base + 300 + absentCount + $0, hr: 55, accel: 0.01, state: nil)
+            }
+            let hypothetical = suffixShadow(up + presentNil, nilAsDropout: true)
+            XCTAssertEqual(hypothetical.dropoutSeconds, absentCount + 150)
+            XCTAssertEqual(hypothetical.hasCountedUpCandidate, absentCount + 150 <= 300)
+            let expectedStart: Int? = absentCount + 150 <= 300 ? base : nil
+            XCTAssertEqual(hypothetical.firstUpUnix, expectedStart)
+        }
+        // One absent timestamp is tolerated, not counted by the existing
+        // gap > 2 suffix rule; do not claim exact measured 300-second proof.
+        let singleGap = row(base + 301, hr: 55, accel: 0.01, state: nil)
+        let oneGap = suffixShadow(up + [singleGap], nilAsDropout: true)
+        XCTAssertEqual(oneGap.dropoutSeconds, 1)
+        XCTAssertTrue(oneGap.hasCountedUpCandidate)
+        // Likewise gaps of two inside the up run contribute elapsed rather
+        // than strictly observed seconds in the existing scan.
+        let sparseUp = up.filter { $0.unix != base + 150 }
+        let sparse = suffixShadow(sparseUp, nilAsDropout: true)
+        XCTAssertEqual(sparse.observedUpRows, 299)
+        XCTAssertEqual(sparse.countedUpSeconds, 300)
+    }
+
+    func testShadowMissingStateDoesNotJoinUpOrOverrideDeclaredResumption() {
+        let base = 1_700_000_000
+        let up = shadowUp(base)
+        let interrupted = up.map { sample in
+            sample.unix == base + 150 ? row(sample.unix, hr: 55, accel: 0.01, state: nil) : sample
+        }
+        let innerNil = suffixShadow(interrupted, nilAsDropout: true)
+        XCTAssertEqual(innerNil.observedUpRows, 149)
+        XCTAssertFalse(innerNil.hasCountedUpCandidate)
+        let onlyNil = (0..<300).map { row(base + $0, hr: 55, accel: 0.01, state: nil) }
+        XCTAssertFalse(suffixShadow(onlyNil, nilAsDropout: true).hasCountedUpCandidate)
+        for resumedState in [1, 2] {
+            let resumed = (300..<360).map { row(base + $0, hr: 55, accel: 0.01, state: resumedState) }
+            let nilTail = row(base + 360, hr: 55, accel: 0.01, state: nil)
+            let hypothetical = suffixShadow(up + resumed + [nilTail], nilAsDropout: true)
+            XCTAssertFalse(hypothetical.hasCountedUpCandidate)
+            XCTAssertEqual(hypothetical.dropoutSeconds, 1)
+            XCTAssertEqual(hypothetical.observedUpRows, 0)
+        }
+    }
+
+    func testShadowNilAndNonwearShareBudgetAndLongSuffixStillRequiresExtendedValidation() {
+        let base = 1_700_000_000
+        let up = shadowUp(base)
+        for nonwearCount in [149, 150, 151] {
+            let nilRows = (0..<150).map { row(base + 300 + $0, hr: 55, accel: 0.01, state: nil) }
+            let nonwear = (0..<nonwearCount).map { row(base + 450 + $0, hr: 0, accel: 0.01, state: 0) }
+            let hypothetical = suffixShadow(up + nilRows + nonwear, nilAsDropout: true)
+            XCTAssertEqual(hypothetical.dropoutSeconds, 150 + nonwearCount)
+            XCTAssertEqual(hypothetical.hasCountedUpCandidate, 150 + nonwearCount <= 300)
+        }
+        // The 90-minute bound applies to combined trailing seconds, not just
+        // dropout. Even an admitted long suffix still needs native HR proof.
+        for suffixCount in [5400, 5401] {
+            let suffix = (0..<suffixCount).map {
+                row(base + 300 + $0, hr: 55, accel: 0.01, state: $0 == suffixCount - 1 ? nil : 0)
+            }
+            let hypothetical = suffixShadow(up + suffix, nilAsDropout: true)
+            XCTAssertEqual(hypothetical.trailingSeconds, suffixCount)
+            XCTAssertEqual(hypothetical.dropoutSeconds, 1)
+            XCTAssertEqual(hypothetical.hasCountedUpCandidate, suffixCount == 5400)
+            XCTAssertTrue(hypothetical.requiresExtendedValidation)
+        }
+    }
+}
