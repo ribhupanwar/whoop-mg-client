@@ -63,6 +63,8 @@ struct WorkoutSession: Codable, Identifiable, Equatable {
     // Optional for backward compatibility with existing saved workouts.
     var exportHeartRate: [WorkoutExportHeartRate]? = nil
     var exportPauses: [WorkoutExportPause]? = nil
+    var autoDetectionMode: String? = nil
+    var allowedTemplateExercises: [String]? = nil
 
     var duration: TimeInterval? {
         guard let endedAt else { return nil }

@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 struct ManualCuffLogView: View {
     static let backupScopeNotice = "The private blood pressure log is not included in STRAP ZIP backups, including automatic backups, or in device backups. Open Health → Blood pressure to export and verify its separate JSON backup."
 
-    private enum FileAction { case merge, verify }
+    private typealias FileAction = ManualCuffImportPresentation.Action
     @State private var readings: [ManualCuffReading] = []
     @State private var isLoaded = false
     @State private var busy = false
@@ -19,10 +19,9 @@ struct ManualCuffLogView: View {
     @State private var source = ""
     @State private var measuredAt = Date()
     @State private var confirmedCuff = false
-    @State private var document: CuffBackupDocument?
+    @State private var exportPresentation = ManualCuffExportPresentation<CuffBackupDocument>()
     @State private var showingExporter = false
-    @State private var showingImporter = false
-    @State private var fileAction: FileAction = .merge
+    @State private var importPresentation = ManualCuffImportPresentation()
 
     private var systolicValue: String? {
         ManualCuffReading.normalizedMMHg(systolic, decimalSeparator: Locale.current.decimalSeparator ?? ".")
@@ -31,7 +30,16 @@ struct ManualCuffLogView: View {
         ManualCuffReading.normalizedMMHg(diastolic, decimalSeparator: Locale.current.decimalSeparator ?? ".")
     }
 
+    // SwiftUI may clear isPresented before delivering its terminal callback.
+    // Both the selected import action and the in-memory export document
+    // remain owned until their matching terminal callbacks retire them.
+    private var operationInFlight: Bool {
+        busy || exportPresentation.isInFlight || showingExporter || importPresentation.isInFlight
+    }
+
     var body: some View {
+        let exportToken = exportPresentation.token
+        let importToken = importPresentation.token
         Form {
             Section("Cuff measurement") {
                 Text("Copy both values from the same cuff measurement. STRAP does not measure, estimate or interpret blood pressure.")
@@ -53,23 +61,23 @@ struct ManualCuffLogView: View {
                 Toggle("I copied this pair from one actual cuff reading", isOn: $confirmedCuff)
                     .accessibilityIdentifier("bp.confirmCuff")
                 Button("Save cuff reading", action: save)
-                    .disabled(!isLoaded || busy || !confirmedCuff || systolicValue == nil || diastolicValue == nil ||
+                    .disabled(!isLoaded || operationInFlight || !confirmedCuff || systolicValue == nil || diastolicValue == nil ||
                               source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("bp.save")
             }
-            .disabled(busy || !isLoaded)
+            .disabled(operationInFlight || !isLoaded)
 
             Section("Private backup") {
                 Text(Self.backupScopeNotice)
                 Text("The separate JSON is unencrypted. Save it to a trusted local location you control, then select it with Verify backup. A verification checks the selected file against the currently saved readings; it does not verify an external provider or future availability.")
                 Button("Export blood pressure JSON", action: prepareExport)
-                    .disabled(!isLoaded || busy)
+                    .disabled(!isLoaded || operationInFlight)
                     .accessibilityIdentifier("bp.export")
                 Button("Verify existing blood pressure backup") { choose(.verify) }
-                    .disabled(!isLoaded || busy)
+                    .disabled(!isLoaded || operationInFlight)
                     .accessibilityIdentifier("bp.verify")
                 Button("Merge blood pressure backup") { choose(.merge) }
-                    .disabled(!isLoaded || busy)
+                    .disabled(!isLoaded || operationInFlight)
                     .accessibilityIdentifier("bp.import")
                 Text("Import adds missing reading IDs only. Identical records are ignored; conflicting IDs refuse the entire import. This log has no automatic deletion, editing, or clearing.")
                     .font(.footnote)
@@ -81,7 +89,7 @@ struct ManualCuffLogView: View {
                 if let status { Text(status).font(.footnote) }
                 if let failure {
                     Text(failure).font(.footnote).foregroundStyle(.secondary)
-                    Button("Retry reading saved log", action: refresh).disabled(busy)
+                    Button("Retry reading saved log", action: refresh).disabled(operationInFlight)
                 }
                 if !isLoaded {
                     Text("The saved log has not been read successfully.")
@@ -105,28 +113,45 @@ struct ManualCuffLogView: View {
         }
         .navigationTitle("Blood pressure")
         .onAppear {
-            if !isLoaded, !busy { refresh() }
+            if !isLoaded, !operationInFlight { refresh() }
         }
         .onChange(of: systolic) { _, _ in confirmedCuff = false }
         .onChange(of: diastolic) { _, _ in confirmedCuff = false }
         .onChange(of: source) { _, _ in confirmedCuff = false }
         .onChange(of: measuredAt) { _, _ in confirmedCuff = false }
-        .fileExporter(isPresented: $showingExporter, document: document, contentType: .json,
-                      defaultFilename: "STRAP-Blood-Pressure.json") { result in
-            document = nil
-            switch result {
-            case .success:
-                status = "Files handoff completed. Select the saved JSON with Verify backup before relying on it."
-            case .failure:
-                status = "No verified backup reported. Existing readings are unchanged."
-            }
-        }
-        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
-            switch result {
-            case .success(let url): acceptSelection(url, action: fileAction)
-            case .failure: status = "No blood pressure file was merged or verified."
-            }
-        }
+        .fileExporter(isPresented: $showingExporter, document: exportPresentation.document,
+                      contentTypes: [.json], defaultFilename: "STRAP-Blood-Pressure.json",
+                      onCompletion: { result in
+                          guard exportPresentation.retire(exportToken) else { return }
+                          switch result {
+                          case .success:
+                              status = "Files handoff completed. Select the saved JSON with Verify backup before relying on it."
+                          case .failure:
+                              status = "No verified backup reported. Existing readings are unchanged."
+                          }
+                      },
+                      onCancellation: {
+                          guard exportPresentation.retire(exportToken) else { return }
+                          status = "No verified backup reported. Existing readings are unchanged."
+                      })
+        .fileImporter(isPresented: Binding(
+            get: { importPresentation.isPresented(importToken) },
+            set: { importPresentation.setPresented($0, token: importToken) }
+        ), allowedContentTypes: [.json], allowsMultipleSelection: false,
+            onCompletion: { result in
+                guard let action = importPresentation.retire(importToken) else { return }
+                switch result {
+                case .success(let urls):
+                    guard urls.count == 1, let url = urls.first else {
+                        status = "No blood pressure file was merged or verified."
+                        return
+                    }
+                    acceptSelection(url, action: action)
+                case .failure:
+                    status = "No blood pressure file was merged or verified."
+                }
+            },
+            onCancellation: { _ = importPresentation.retire(importToken) })
     }
 
     private func message(for error: Error) -> String {
@@ -135,7 +160,7 @@ struct ManualCuffLogView: View {
     }
 
     private func refresh() {
-        guard !busy else { return }
+        guard !operationInFlight else { return }
         busy = true
         status = nil
         failure = nil
@@ -152,7 +177,7 @@ struct ManualCuffLogView: View {
     }
 
     private func save() {
-        guard isLoaded, !busy, confirmedCuff, let sys = systolicValue, let dia = diastolicValue else { return }
+        guard isLoaded, !operationInFlight, confirmedCuff, let sys = systolicValue, let dia = diastolicValue else { return }
         // Capture this single confirmed pair and its input context before awaiting.
         let label = source, when = measuredAt, entered = Date(), zone = TimeZone.current
         busy = true
@@ -176,14 +201,18 @@ struct ManualCuffLogView: View {
     }
 
     private func prepareExport() {
-        guard isLoaded, !busy else { return }
+        guard isLoaded, !operationInFlight else { return }
         busy = true
         status = nil
         failure = nil
         Task { @MainActor in
             defer { busy = false }
             do {
-                document = CuffBackupDocument(bytes: try await ManualCuffLogStore.shared.exportData())
+                let prepared = CuffBackupDocument(bytes: try await ManualCuffLogStore.shared.exportData())
+                guard exportPresentation.begin(prepared) != nil else {
+                    failure = "A file export is already in progress."
+                    return
+                }
                 showingExporter = true
             } catch {
                 failure = message(for: error)
@@ -192,15 +221,16 @@ struct ManualCuffLogView: View {
     }
 
     private func choose(_ action: FileAction) {
-        guard isLoaded, !busy else { return }
+        guard isLoaded, !operationInFlight else { return }
         status = nil
         failure = nil
-        fileAction = action
-        showingImporter = true
+        _ = importPresentation.begin(action)
     }
 
     private func acceptSelection(_ url: URL, action: FileAction) {
-        guard isLoaded, !busy else { return }
+        // The matching terminal callback retired the selection immediately
+        // before this synchronous MainActor handoff; no await precedes busy.
+        guard isLoaded, !operationInFlight else { return }
         busy = true
         status = nil
         failure = nil
@@ -221,6 +251,81 @@ struct ManualCuffLogView: View {
                 failure = message(for: error)
             }
         }
+    }
+}
+
+/// The user selects Merge or Verify before opening Files. The binding can
+/// become false before the terminal callback, but cannot change this action
+/// or admit a new request until that exact callback retires it.
+struct ManualCuffImportPresentation {
+    enum Action: Equatable { case merge, verify }
+
+    private struct Flight {
+        let token: UUID
+        let action: Action
+        var isPresented: Bool
+    }
+    private var flight: Flight?
+
+    init() { }
+
+    var token: UUID? { flight?.token }
+    var isInFlight: Bool { flight != nil }
+
+    mutating func begin(_ action: Action) -> UUID? {
+        guard flight == nil else { return nil }
+        let token = UUID()
+        flight = Flight(token: token, action: action, isPresented: true)
+        return token
+    }
+
+    func isPresented(_ token: UUID?) -> Bool {
+        guard let token, flight?.token == token else { return false }
+        return flight?.isPresented == true
+    }
+
+    mutating func setPresented(_ presented: Bool, token: UUID?) {
+        // Only explicit begin admits/presents an operation. A system binding
+        // reset cannot retire the request or affect a later presentation.
+        guard !presented, let token, flight?.token == token else { return }
+        flight?.isPresented = false
+    }
+
+    mutating func retire(_ token: UUID?) -> Action? {
+        guard let token, let current = flight, current.token == token else { return nil }
+        flight = nil
+        return current.action
+    }
+}
+
+/// Owns only the selected in-memory export snapshot while a system dialog
+/// is in flight. Completion and cancellation use the same retirement gate;
+/// a stale callback cannot retire a subsequent document.
+struct ManualCuffExportPresentation<Document> {
+    private struct Flight {
+        let token: UUID
+        let document: Document
+    }
+    private var flight: Flight?
+
+    init() { }
+
+    var token: UUID? { flight?.token }
+    var document: Document? { flight?.document }
+    var isInFlight: Bool { flight != nil }
+
+    mutating func begin(_ document: Document) -> UUID? {
+        guard flight == nil else { return nil }
+        let token = UUID()
+        flight = Flight(token: token, document: document)
+        return token
+    }
+
+    @discardableResult
+    mutating func retire(_ token: UUID?) -> Bool {
+        guard let token, flight?.token == token else { return false }
+        flight = nil
+        return true
     }
 }
 

@@ -736,7 +736,8 @@ struct HealthView: View {
                         .foregroundStyle(Color.appMuted)
                 }
                 if let cadence = sensor.recentStepCadence(at: clock, connected: store.band.isConnected) {
-                    Text("Native cadence raw: \(cadence) · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
+                    let rawSuffix = sensor.stepCadenceRaw.map { " (raw \($0))" } ?? ""
+                    Text("Native cadence: \(cadence) spm\(rawSuffix) · activityClass: \(sensor.activityClass.map(String.init) ?? "—")")
                         .font(StrapTypography.body(12))
                         .foregroundStyle(Color.appMuted)
                 }

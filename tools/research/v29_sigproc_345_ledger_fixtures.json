@@ -1,0 +1,273 @@
+{
+  "schema_version": 1,
+  "batch": "V29",
+  "firmware_version": "50.41.1.0",
+  "archive_checkpoint_version": "50.44.1.0",
+  "binary_equivalence_assumed": false,
+  "canonical_total": 345,
+  "documented_count": 180,
+  "documented_fn_pct": 52.17,
+  "total_bytes": 126512,
+  "documented_bytes": 101908,
+  "documented_byte_pct": 80.55,
+  "family_summary": {
+    "SIGPROC_ORCHESTRATION_AND_PACKING": {
+      "TINY_HELPER_LE_128B": 15,
+      "total": 31,
+      "bytes": 16904,
+      "DOCUMENTED_OR_TRIAGED": 11,
+      "doc_bytes": 13552,
+      "UNEXPLORED_GT_128B": 5
+    },
+    "OPTICAL_AGC_AND_SLOT_CONTROL": {
+      "DOCUMENTED_OR_TRIAGED": 2,
+      "total": 6,
+      "bytes": 8560,
+      "doc_bytes": 7980,
+      "TINY_HELPER_LE_128B": 3,
+      "UNEXPLORED_GT_128B": 1
+    },
+    "WEAR_DETECT_AND_OPTICAL_QUALITY": {
+      "DOCUMENTED_OR_TRIAGED": 3,
+      "total": 5,
+      "bytes": 7948,
+      "doc_bytes": 7848,
+      "TINY_HELPER_LE_128B": 2
+    },
+    "RING_BUFFER_STATS_UTILITIES": {
+      "TINY_HELPER_LE_128B": 19,
+      "total": 43,
+      "bytes": 3776,
+      "DOCUMENTED_OR_TRIAGED": 17,
+      "doc_bytes": 1394,
+      "UNEXPLORED_GT_128B": 7
+    },
+    "HR_SPO2_LMS_AND_CANDIDATES": {
+      "DOCUMENTED_OR_TRIAGED": 11,
+      "total": 22,
+      "bytes": 9960,
+      "doc_bytes": 7784,
+      "TINY_HELPER_LE_128B": 4,
+      "UNEXPLORED_GT_128B": 7
+    },
+    "HR_SELECTOR_IBI_AND_FFT_FLAGS": {
+      "DOCUMENTED_OR_TRIAGED": 9,
+      "total": 14,
+      "bytes": 6936,
+      "doc_bytes": 6172,
+      "UNEXPLORED_GT_128B": 3,
+      "TINY_HELPER_LE_128B": 2
+    },
+    "GBDT_CALLER_FIT_SLEEPFLAG_BURST": {
+      "DOCUMENTED_OR_TRIAGED": 19,
+      "total": 39,
+      "bytes": 11128,
+      "doc_bytes": 9372,
+      "TINY_HELPER_LE_128B": 15,
+      "UNEXPLORED_GT_128B": 5
+    },
+    "PDAF_KALMAN_AND_R26_MORPHOLOGY": {
+      "DOCUMENTED_OR_TRIAGED": 51,
+      "total": 74,
+      "bytes": 9448,
+      "doc_bytes": 7474,
+      "TINY_HELPER_LE_128B": 20,
+      "UNEXPLORED_GT_128B": 3
+    },
+    "ORIENTATION_HARMONICS_AND_MOTION": {
+      "DOCUMENTED_OR_TRIAGED": 23,
+      "total": 30,
+      "bytes": 17340,
+      "doc_bytes": 16488,
+      "TINY_HELPER_LE_128B": 4,
+      "UNEXPLORED_GT_128B": 3
+    },
+    "ROLLING_WINDOWS_AND_397F_BUILDER": {
+      "DOCUMENTED_OR_TRIAGED": 7,
+      "total": 12,
+      "bytes": 13076,
+      "doc_bytes": 12692,
+      "UNEXPLORED_GT_128B": 2,
+      "TINY_HELPER_LE_128B": 3
+    },
+    "HR_GBDT_200TREE_AND_GAIT_PHASE": {
+      "DOCUMENTED_OR_TRIAGED": 9,
+      "total": 17,
+      "bytes": 2644,
+      "doc_bytes": 2220,
+      "TINY_HELPER_LE_128B": 8
+    },
+    "HR_NEURAL_MODEL_A_AND_B": {
+      "TINY_HELPER_LE_128B": 3,
+      "total": 13,
+      "bytes": 6616,
+      "UNEXPLORED_GT_128B": 2,
+      "DOCUMENTED_OR_TRIAGED": 8,
+      "doc_bytes": 5524
+    },
+    "HAMMING_FIR_IIR_FILTER_BANK": {
+      "DOCUMENTED_OR_TRIAGED": 10,
+      "total": 11,
+      "bytes": 3664,
+      "doc_bytes": 3408,
+      "UNEXPLORED_GT_128B": 1
+    },
+    "TAG_READER_DIAGNOSTICS": {
+      "UNEXPLORED_GT_128B": 7,
+      "total": 28,
+      "bytes": 8512,
+      "TINY_HELPER_LE_128B": 21
+    }
+  },
+  "non_tag_reader_remaining_gt128b_count": 39,
+  "top_remaining_unexplored": [
+    {
+      "va": "0xa0240",
+      "fo": "0x57240",
+      "sz": 1148,
+      "callers": 2,
+      "family": "SIGPROC_ORCHESTRATION_AND_PACKING",
+      "documented": false
+    },
+    {
+      "va": "0xba6fc",
+      "fo": "0x716fc",
+      "sz": 660,
+      "callers": 1,
+      "family": "HR_NEURAL_MODEL_A_AND_B",
+      "documented": false
+    },
+    {
+      "va": "0xa10b4",
+      "fo": "0x580b4",
+      "sz": 652,
+      "callers": 2,
+      "family": "SIGPROC_ORCHESTRATION_AND_PACKING",
+      "documented": false
+    },
+    {
+      "va": "0xaaafc",
+      "fo": "0x61afc",
+      "sz": 524,
+      "callers": 2,
+      "family": "HR_SPO2_LMS_AND_CANDIDATES",
+      "documented": false
+    },
+    {
+      "va": "0xa0ddc",
+      "fo": "0x57ddc",
+      "sz": 512,
+      "callers": 2,
+      "family": "SIGPROC_ORCHESTRATION_AND_PACKING",
+      "documented": false
+    },
+    {
+      "va": "0xa4898",
+      "fo": "0x5b898",
+      "sz": 388,
+      "callers": 7,
+      "family": "OPTICAL_AGC_AND_SLOT_CONTROL",
+      "documented": false
+    },
+    {
+      "va": "0xa9e80",
+      "fo": "0x60e80",
+      "sz": 340,
+      "callers": 2,
+      "family": "HR_SPO2_LMS_AND_CANDIDATES",
+      "documented": false
+    },
+    {
+      "va": "0xae4e4",
+      "fo": "0x654e4",
+      "sz": 328,
+      "callers": 2,
+      "family": "GBDT_CALLER_FIT_SLEEPFLAG_BURST",
+      "documented": false
+    },
+    {
+      "va": "0xb6448",
+      "fo": "0x6d448",
+      "sz": 320,
+      "callers": 5,
+      "family": "ORIENTATION_HARMONICS_AND_MOTION",
+      "documented": false
+    },
+    {
+      "va": "0xab5f0",
+      "fo": "0x625f0",
+      "sz": 292,
+      "callers": 1,
+      "family": "HR_SPO2_LMS_AND_CANDIDATES",
+      "documented": false
+    },
+    {
+      "va": "0xb0454",
+      "fo": "0x67454",
+      "sz": 284,
+      "callers": 1,
+      "family": "PDAF_KALMAN_AND_R26_MORPHOLOGY",
+      "documented": false
+    },
+    {
+      "va": "0xabd94",
+      "fo": "0x62d94",
+      "sz": 280,
+      "callers": 1,
+      "family": "HR_SELECTOR_IBI_AND_FFT_FLAGS",
+      "documented": false
+    },
+    {
+      "va": "0xa9054",
+      "fo": "0x60054",
+      "sz": 264,
+      "callers": 6,
+      "family": "RING_BUFFER_STATS_UTILITIES",
+      "documented": false
+    },
+    {
+      "va": "0xaed14",
+      "fo": "0x65d14",
+      "sz": 264,
+      "callers": 3,
+      "family": "GBDT_CALLER_FIT_SLEEPFLAG_BURST",
+      "documented": false
+    },
+    {
+      "va": "0xab714",
+      "fo": "0x62714",
+      "sz": 260,
+      "callers": 1,
+      "family": "HR_SPO2_LMS_AND_CANDIDATES",
+      "documented": false
+    }
+  ],
+  "triaged_in_v29": {
+    "0x0a0240": "NFC COMMS (Unwrapping BPK SoC) - non-physiological",
+    "0x0a4898": "AGC: initializing AGC for channel %u"
+  },
+  "nonrep0_spo2_burst_proof": {
+    "n_seconds": 11970,
+    "sleep_state_dist": {
+      "2": 11967,
+      "3": 3
+    },
+    "all_sw_sleep_state_dist": {
+      "0": 841881,
+      "1": 53577,
+      "2": 505318,
+      "3": 78921
+    },
+    "spo2_kind_dist": {
+      "diagnostic": 2150,
+      "pct": 6773,
+      "saturated": 3047
+    },
+    "runs_count": 399,
+    "runs_median_s": 30.0,
+    "runs_p90_s": 30.0,
+    "runs_max_s": 30,
+    "skin_temp_median_c": 34.19,
+    "mot_median_g": 0.0066
+  }
+}

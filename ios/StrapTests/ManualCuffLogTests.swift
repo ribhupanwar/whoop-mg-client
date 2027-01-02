@@ -164,6 +164,86 @@ final class ManualCuffLogTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), invalid)
     }
 
+    func testExportPresentationRetiresOnlyItsOwnDocumentAndAllowsNextExport() throws {
+        let firstBytes = try ManualCuffArchive(entries: [reading()]).encoded()
+        let laterBytes = try ManualCuffArchive(entries: [reading(), reading()]).encoded()
+        var presentation = ManualCuffExportPresentation<Data>()
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertNil(presentation.document)
+        XCTAssertNil(presentation.token)
+        XCTAssertFalse(presentation.retire(nil))
+
+        let first = try XCTUnwrap(presentation.begin(firstBytes))
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertEqual(presentation.document, firstBytes)
+        XCTAssertEqual(presentation.token, first)
+        // A second operation is refused until the first dialog terminal
+        // callback, even after isPresented has become false.
+        XCTAssertNil(presentation.begin(laterBytes))
+        XCTAssertFalse(presentation.retire(nil))
+        XCTAssertEqual(presentation.document, firstBytes)
+
+        // The same retirement method handles cancellation and completion.
+        XCTAssertTrue(presentation.retire(first))
+        XCTAssertNil(presentation.document)
+        XCTAssertNil(presentation.token)
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertFalse(presentation.retire(first))
+
+        let second = try XCTUnwrap(presentation.begin(laterBytes))
+        XCTAssertNotEqual(second, first)
+        XCTAssertFalse(presentation.retire(first))
+        XCTAssertEqual(presentation.token, second)
+        XCTAssertEqual(presentation.document, laterBytes)
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertTrue(presentation.retire(second))
+        XCTAssertNil(presentation.document)
+        XCTAssertFalse(presentation.isInFlight)
+        // No archive is changed by selecting or retiring a copy for export.
+        XCTAssertEqual(try ManualCuffArchive.decode(firstBytes).encoded(), firstBytes)
+        XCTAssertEqual(try ManualCuffArchive.decode(laterBytes).encoded(), laterBytes)
+    }
+
+    func testImportPresentationKeepsVerifyAuthorityUntilMatchingTerminal() throws {
+        var presentation = ManualCuffImportPresentation()
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertNil(presentation.retire(nil))
+        let verify = try XCTUnwrap(presentation.begin(.verify))
+        XCTAssertTrue(presentation.isPresented(verify))
+        presentation.setPresented(false, token: verify)
+        XCTAssertFalse(presentation.isPresented(verify))
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertEqual(presentation.token, verify)
+        XCTAssertNil(presentation.begin(.merge))
+        XCTAssertNil(presentation.retire(UUID()))
+        presentation.setPresented(true, token: verify)
+        XCTAssertFalse(presentation.isPresented(verify))
+        XCTAssertEqual(presentation.retire(verify), .verify)
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertNil(presentation.retire(verify))
+    }
+
+    func testImportPresentationStaleVerifyCancelCannotRetireNewMerge() throws {
+        var presentation = ManualCuffImportPresentation()
+        let verify = try XCTUnwrap(presentation.begin(.verify))
+        presentation.setPresented(false, token: verify)
+        // Cancellation consumes the selection, not its action.
+        XCTAssertEqual(presentation.retire(verify), .verify)
+        let merge = try XCTUnwrap(presentation.begin(.merge))
+        XCTAssertNotEqual(verify, merge)
+        presentation.setPresented(false, token: verify)
+        XCTAssertTrue(presentation.isPresented(merge))
+        XCTAssertNil(presentation.retire(verify))
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertNil(presentation.begin(.verify))
+        presentation.setPresented(false, token: merge)
+        XCTAssertFalse(presentation.isPresented(merge))
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertEqual(presentation.retire(merge), .merge)
+        XCTAssertNil(presentation.retire(merge))
+        XCTAssertFalse(presentation.isInFlight)
+    }
+
     func testPrivateMarkerExcludedFromDiagnosticFullZIPAndAutomaticChunkRepository() throws {
         let folder = try root()
         let support = folder.appendingPathComponent("support", isDirectory: true)
@@ -213,5 +293,78 @@ final class ManualCuffLogTests: XCTestCase {
             absent(try Data(contentsOf: restored.appendingPathComponent(name)))
         }
         XCTAssertEqual(try Data(contentsOf: file), payload)
+    }
+
+    func testEmptyFoodDiaryCannotVerifyOrMutateCuffArchive() async throws {
+        // Exact empty legacy FoodDiaryArchive.encoded() contract, without a
+        // format discriminator. No Food Diary module dependency in this lane.
+        let foodV1 = Data(#"{"entries":[],"version":1}"#.utf8)
+        let escapedFoodV1 = Data(#"{"\u0065ntries":[],"version":1}"#.utf8)
+        let wrongFamily = [foodV1, escapedFoodV1]
+
+        func checkError(_ error: Error) {
+            guard let cuffError = error as? ManualCuffLogError, case .invalid = cuffError else {
+                return XCTFail("Expected invalid foreign archive, got \(error)")
+            }
+        }
+
+        func requireRefusal(_ input: Data, store: ManualCuffLogStore) async {
+            XCTAssertThrowsError(try ManualCuffArchive.decode(input)) { checkError($0) }
+            do {
+                _ = try await store.verifyBackup(input)
+                XCTFail("Foreign diary must never be a verified cuff backup")
+            } catch { checkError(error) }
+            do {
+                _ = try await store.mergeBackup(input)
+                XCTFail("Foreign diary must never be merged as cuff readings")
+            } catch { checkError(error) }
+        }
+
+        let fm = FileManager.default
+        let folder = try root()
+        let absentParent = folder.appendingPathComponent("not-yet-created", isDirectory: true)
+        let file = absentParent.appendingPathComponent("saved.json")
+        let store = ManualCuffLogStore(fileURL: file)
+        for input in wrongFamily {
+            await requireRefusal(input, store: store)
+            XCTAssertFalse(fm.fileExists(atPath: absentParent.path))
+            XCTAssertFalse(fm.fileExists(atPath: file.path))
+            let empty = try await store.entries()
+            XCTAssertTrue(empty.isEmpty)
+        }
+
+        // A legitimate empty cuff archive is still accepted; an empty merge
+        // remains a no-op rather than creating a file.
+        let emptyCuff = try ManualCuffArchive(entries: []).encoded()
+        XCTAssertEqual(emptyCuff, Data(#"{"entries":[],"format":"strap.manual-cuff-bp","version":1}"#.utf8))
+        XCTAssertTrue(try ManualCuffArchive.decode(emptyCuff).entries.isEmpty)
+        let validVerification = try await store.verifyBackup(emptyCuff)
+        XCTAssertTrue(validVerification.matchesExactly)
+        let emptyMerged = try await store.mergeBackup(emptyCuff)
+        XCTAssertTrue(emptyMerged.isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: absentParent.path))
+
+        let row = try reading()
+        let valid = try ManualCuffArchive(entries: [row]).encoded()
+        let merged = try await store.mergeBackup(valid)
+        XCTAssertEqual(merged, [row])
+        let original = try Data(contentsOf: file)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)],
+                             ofItemAtPath: file.path)
+        let before = try fm.attributesOfItem(atPath: file.path)
+        let originalFileNumber = try XCTUnwrap(before[.systemFileNumber] as? NSNumber)
+        let originalModified = try XCTUnwrap(before[.modificationDate] as? Date)
+
+        for input in wrongFamily {
+            await requireRefusal(input, store: store)
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            let after = try fm.attributesOfItem(atPath: file.path)
+            XCTAssertEqual(after[.systemFileNumber] as? NSNumber, originalFileNumber)
+            XCTAssertEqual(after[.modificationDate] as? Date, originalModified)
+            let retained = try await ManualCuffLogStore(fileURL: file).entries()
+            XCTAssertEqual(retained, [row])
+        }
+        let exact = try await store.verifyBackup(valid)
+        XCTAssertTrue(exact.matchesExactly)
     }
 }

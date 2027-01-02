@@ -46,6 +46,12 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     @Published private(set) var liveStepSummary: LiveStepSummary?
     @Published var autoPauseEnabled: Bool = false
     @Published var voiceCuesEnabled: Bool = false
+    @Published var autoDetectionMode: GymExerciseIntelligence.AutoDetectionMode = .on
+    @Published var allowedTemplateExercises: Set<GymExerciseIntelligence.ExerciseKind>? = nil
+    @Published var restCountdownTargetSeconds: Int = 90
+    @Published private(set) var restCountdown: WorkoutRestCountdown?
+    @Published private(set) var lastRestCountdownEvents: [WorkoutRestCountdown.Event] = []
+    @Published private(set) var lastDetectedSet: GymExerciseIntelligence.ExerciseSetSegment?
     @Published var intervalPlan: WorkoutIntervalPlan?
     @Published var ghostTargetPaceSecondsPerKm: Double?
     @Published private(set) var isAutoPaused: Bool = false
@@ -184,6 +190,9 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
         liveActivityStrain = nil
         liveStepSummary = nil
         lastEnergySample = nil
+        restCountdown = nil
+        lastRestCountdownEvents = []
+        lastDetectedSet = nil
         autoPauseMonitor.reset()
         isAutoPaused = false
         manualLapSeconds = []
@@ -200,7 +209,9 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
             activityKind: activity.rawValue,
             activityLabel: activity.label,
             startedAt: startedAt,
-            hasGPS: self.trackRoute
+            hasGPS: self.trackRoute,
+            autoDetectionMode: autoDetectionMode.rawValue,
+            allowedTemplateExercises: allowedTemplateExercises.map { $0.map(\.rawValue).sorted() }
         )
         phase = .recording
         reconcileGPS(requestPermission: true)
@@ -283,6 +294,34 @@ final class WorkoutRecorder: NSObject, ObservableObject, CLLocationManagerDelega
     func recordLiveStepSummary(_ summary: LiveStepSummary?) {
         guard phase == .recording || phase == .paused else { return }
         liveStepSummary = summary
+    }
+
+    func startRestCountdown(seconds: Int? = nil) {
+        let target = seconds ?? restCountdownTargetSeconds
+        guard target > 0 else { return }
+        restCountdownTargetSeconds = target
+        restCountdown = WorkoutRestCountdown(targetSeconds: target)
+        lastRestCountdownEvents = []
+    }
+
+    @discardableResult
+    func tickRestCountdown(elapsedSeconds: Int = 1) -> [WorkoutRestCountdown.Event] {
+        guard var timer = restCountdown else { return [] }
+        let events = timer.tick(elapsedSeconds: elapsedSeconds)
+        restCountdown = timer.isCompleted ? nil : timer
+        lastRestCountdownEvents = events
+        return events
+    }
+
+    func cancelRestCountdown() {
+        restCountdown = nil
+        lastRestCountdownEvents = []
+    }
+
+    func recordDetectedSet(_ segment: GymExerciseIntelligence.ExerciseSetSegment) {
+        guard phase == .recording || phase == .paused else { return }
+        lastDetectedSet = segment
+        startRestCountdown()
     }
 
     func stop(save: Bool = true) {

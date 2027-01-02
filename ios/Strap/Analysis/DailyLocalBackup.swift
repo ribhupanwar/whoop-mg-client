@@ -259,11 +259,22 @@ actor DailyLocalBackup {
                 do { return try Self.repositoryLimitBytes(defaults) == repositoryLimit }
                 catch { return false }
             }
+            func requireSupportedVault() throws {
+                try PersistenceDiagnostics.fullBackupVaultEntries(in: support, checkCancellation: {
+                    if Task<Never, Never>.isCancelled { throw CancellationError() }
+                })
+            }
+            // Until the full backup writer and restorer support compressed
+            // vault evidence, do not compact source records or adopt a new
+            // receipt when current retained evidence cannot be represented.
+            try requireSupportedVault()
             defaults.removeObject(forKey: Self.repositoryBudgetPauseKey)
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             // The opted-in cap never removes old interrupted artifacts or
             // prunes existing backups to make room.
-            if repositoryLimit == nil, budgetStillSelected() { Self.removeInterruptedStaging(in: directory) }
+            if repositoryLimit == nil, budgetStillSelected(), !PortableBackupCoordinator.isAnyJobRunning {
+                Self.removeInterruptedStaging(in: directory)
+            }
             // If a previous commit reached manifest publication but not its
             // receipt, prove an actually recent saved snapshot before skipping.
             let recovered = Self.recoverRecentSnapshot(repository: repository, directory: directory,
@@ -272,6 +283,7 @@ actor DailyLocalBackup {
             // proceed to a fresh expensive backup in the cancelled task.
             guard !Task<Never, Never>.isCancelled else { return false }
             if let verified = recovered.verified {
+                try requireSupportedVault()
                 try Self.recordVerified(verified, defaults: defaults)
                 lastAttemptUptime = nil
                 if !recovered.hadReadIssue { defaults.removeObject(forKey: Self.lastErrorKey) }
@@ -298,6 +310,7 @@ actor DailyLocalBackup {
                 destinationDirectory: staging, fullBackup: true, defaults: defaults,
                 packager: { folder, manifest in
                     guard budgetStillSelected() else { throw ChunkedBackupRepository.StorageBudgetFailure.selectionChanged }
+                    try requireSupportedVault()
                     let snapshot = try Self.publishVerifiedSnapshot(folder: folder, manifest: manifest,
                         repository: repository, now: now, storageLimitBytes: repositoryLimit,
                         budgetStillSelected: budgetStillSelected)
@@ -307,6 +320,7 @@ actor DailyLocalBackup {
             guard let verified, try repository.identityStatus(verified.identity) == .matches else {
                 throw ChunkedBackupRepository.Failure(message: "Missing automatic backup verification receipt.")
             }
+            try requireSupportedVault()
             try Self.recordVerified(verified, defaults: defaults)
             let identity = verified.identity
             // Only failed attempts are throttled; deletion of a successfully
@@ -362,6 +376,7 @@ actor DailyLocalBackup {
     static func repository(in directory: URL, keyStore: BackupKeyStoring = StrapBackup.defaultKeyStore) -> ChunkedBackupRepository {
         var repository = ChunkedBackupRepository(root: directory.appendingPathComponent("repository", isDirectory: true))
         repository.keys = try? BackupEncryptionManager(store: keyStore).keys(repositoryRoot: repository.root)
+        repository.compressionLevel = 6
         return repository
     }
 

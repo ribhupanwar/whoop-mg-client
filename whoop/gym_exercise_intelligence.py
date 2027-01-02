@@ -15,7 +15,7 @@ import math
 from pathlib import Path
 import sqlite3
 import statistics
-from typing import Sequence
+from typing import Callable, Sequence
 
 from whoop.titan_activity_intelligence import (
     OrientationMode,
@@ -49,6 +49,93 @@ class ExerciseFamily(str, Enum):
     LOWER_HINGE = "lower_hinge"
     ROTATIONAL_ISOLATION = "rotational_isolation"
     UNKNOWN = "unknown"
+
+
+class AutoDetectionMode(str, Enum):
+    """Workout-level gym auto-detection mode (default ON preserves existing behavior)."""
+
+    OFF = "off"
+    ON = "on"
+    RESTRICTED = "restricted"
+
+
+@dataclass(frozen=True)
+class SetEffortRPE:
+    """RIR-anchored RPE (1..10) where RIR = 10 - RPE (e.g. RPE 10 = 0 RIR, RPE 8 = 2 RIR)."""
+
+    rpe: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.rpe, bool) or not isinstance(self.rpe, int) or not (1 <= self.rpe <= 10):
+            raise ValueError("RPE must be an integer in 1..10 (RIR-anchored)")
+
+    @property
+    def rir(self) -> int:
+        return 10 - self.rpe
+
+
+def compute_manual_set_volume_kg(
+    reps: int,
+    load_kg: float,
+    *,
+    per_side: bool = False,
+    unilateral_alternating_already_doubled: bool = False,
+) -> float:
+    """Compute manual set load volume with explicit per-side semantics.
+
+    Avoids double-counting when reps already come from ``inferred_alternating_total_reps``.
+    """
+    if isinstance(reps, bool) or not isinstance(reps, int) or reps <= 0:
+        raise ValueError("reps must be a positive integer")
+    if isinstance(load_kg, bool) or not math.isfinite(load_kg) or load_kg < 0.0:
+        raise ValueError("load_kg must be finite and nonnegative")
+    side_mult = 2.0 if (per_side and not unilateral_alternating_already_doubled) else 1.0
+    volume = float(reps) * side_mult * float(load_kg)
+    if not math.isfinite(volume):
+        raise ValueError("computed volume overflowed")
+    return volume
+
+
+class RestCountdownTimer:
+    """Configurable inter-set rest countdown (separate from pre-workout 3-2-1 start timer)."""
+
+    def __init__(self, target_seconds: int = 90) -> None:
+        if isinstance(target_seconds, bool) or not isinstance(target_seconds, int) or target_seconds <= 0:
+            raise ValueError("target_seconds must be a positive integer")
+        self.target_seconds = target_seconds
+        self.remaining_seconds = target_seconds
+        self._warned_15 = False
+        self._warned_3 = set()
+        self._completed = False
+
+    def reset(self, target_seconds: int | None = None) -> None:
+        if target_seconds is not None:
+            if isinstance(target_seconds, bool) or not isinstance(target_seconds, int) or target_seconds <= 0:
+                raise ValueError("target_seconds must be a positive integer")
+            self.target_seconds = target_seconds
+        self.remaining_seconds = self.target_seconds
+        self._warned_15 = False
+        self._warned_3.clear()
+        self._completed = False
+
+    def tick(self, elapsed_seconds: int = 1) -> list[str]:
+        """Advance countdown by ``elapsed_seconds`` and return milestone alert events once each."""
+        if self._completed or elapsed_seconds <= 0:
+            return []
+        prev = self.remaining_seconds
+        self.remaining_seconds = max(0, prev - elapsed_seconds)
+        events: list[str] = []
+        if self.target_seconds > 15 and not self._warned_15 and prev > 15 >= self.remaining_seconds > 0:
+            self._warned_15 = True
+            events.append("warning_15s")
+        for s in (3, 2, 1):
+            if self.target_seconds >= s and s not in self._warned_3 and prev > s >= self.remaining_seconds:
+                self._warned_3.add(s)
+                events.append(f"countdown_{s}s")
+        if self.remaining_seconds == 0 and not self._completed:
+            self._completed = True
+            events.append("complete")
+        return events
 
 
 _FAMILY_MAP: dict[ExerciseKind, ExerciseFamily] = {
@@ -194,6 +281,10 @@ class ExerciseSetSegment:
     stage_e_rep_count: int | None = None
     stage_e_channel: str | None = None
     stage_e_periodic_set: bool | None = None
+    set_id: str | None = None
+    session_id: str | None = None
+    revision: int | None = None
+    provenance: str | None = None
 
 
 @dataclass(frozen=True)
@@ -292,10 +383,20 @@ def classify_exercise_window(
     gz_dps: Sequence[float] | None = None,
     *,
     min_dynamic_g: float = 0.06,
+    allowed_exercises: frozenset[ExerciseKind] | None = None,
+    min_similarity: float = 0.78,
 ) -> tuple[ExerciseKind, float]:
-    """Classify one active gym set window via STRAP unit-norm multi-centroid cosine similarity + unknown rejection."""
+    """Classify one active gym set window via STRAP unit-norm multi-centroid cosine similarity + unknown rejection.
+
+    When ``allowed_exercises`` is provided (opt-in template-restricted auto-detection),
+    both candidate scoring and kinematic tie-breaks are constrained strictly to that set.
+    Passing ``None`` preserves exact unrestricted behavior.
+    """
     n = min(len(ax), len(ay), len(az))
     if n < 20:
+        return ExerciseKind.UNKNOWN, 0.0
+
+    if allowed_exercises is not None and not allowed_exercises:
         return ExerciseKind.UNKNOWN, 0.0
 
     emb, dyn_rms, gnorm, crest = embed_motion_window(ax, ay, az, gx_dps, gy_dps, gz_dps)
@@ -311,8 +412,12 @@ def classify_exercise_window(
     # Score class via max cosine similarity across each exercise's unit-norm sub-centroids
     class_scores: list[tuple[ExerciseKind, float]] = []
     for kind, protos in MULTI_CENTROIDS_14D.items():
+        if allowed_exercises is not None and kind not in allowed_exercises:
+            continue
         best_c = max(sum(a * b for a, b in zip(emb, p)) for p in protos)
         class_scores.append((kind, best_c))
+    if not class_scores:
+        return ExerciseKind.UNKNOWN, 0.0
     class_scores.sort(key=lambda item: item[1], reverse=True)
     best_kind, best_sim = class_scores[0]
 
@@ -321,38 +426,43 @@ def classify_exercise_window(
     if crest >= 0.65 and max_axis_frac < 0.75:
         return ExerciseKind.UNKNOWN, round(max(0.0, best_sim * 0.65), 3)
 
+    def _allow(candidate: ExerciseKind) -> ExerciseKind:
+        if allowed_exercises is None or candidate in allowed_exercises:
+            return candidate
+        return best_kind
+
     # Kinematic confusion-pair disambiguation rules
     if best_kind in (ExerciseKind.SHOULDER_PRESS, ExerciseKind.SQUAT, ExerciseKind.PULL_UP, ExerciseKind.DEADLIFT, ExerciseKind.LUNGE) and vy >= 0.42 * vtot:
         y_p2p = max(ay[:n]) - min(ay[:n])
         if vx / vtot >= 0.16:
-            best_kind = ExerciseKind.LUNGE
+            best_kind = _allow(ExerciseKind.LUNGE)
         elif abs(mx) >= 0.30 and gnorm >= 0.16:
-            best_kind = ExerciseKind.PULL_UP
+            best_kind = _allow(ExerciseKind.PULL_UP)
         elif abs(mz) >= 0.32 and vz / vtot >= 0.18 and y_p2p < 0.85:
-            best_kind = ExerciseKind.DEADLIFT
+            best_kind = _allow(ExerciseKind.DEADLIFT)
         elif y_p2p >= 0.85 or (gnorm >= 0.12 and abs(mx) < 0.25):
-            best_kind = ExerciseKind.SHOULDER_PRESS
+            best_kind = _allow(ExerciseKind.SHOULDER_PRESS)
         else:
-            best_kind = ExerciseKind.SQUAT
+            best_kind = _allow(ExerciseKind.SQUAT)
     elif best_kind in (ExerciseKind.CHEST_PRESS, ExerciseKind.BENCH_PRESS, ExerciseKind.PUSH_UP) and vz >= 0.45 * vtot:
         if abs(mx) >= 0.45 and gnorm <= 0.08:
-            best_kind = ExerciseKind.PUSH_UP
+            best_kind = _allow(ExerciseKind.PUSH_UP)
         elif abs(my) > abs(mz):
-            best_kind = ExerciseKind.CHEST_PRESS
+            best_kind = _allow(ExerciseKind.CHEST_PRESS)
         else:
-            best_kind = ExerciseKind.BENCH_PRESS
+            best_kind = _allow(ExerciseKind.BENCH_PRESS)
     elif best_kind in (ExerciseKind.BICEP_CURL, ExerciseKind.TRICEP_EXTENSION):
         if vy / vtot >= 0.62 and abs(my) > abs(mz):
-            best_kind = ExerciseKind.TRICEP_EXTENSION
+            best_kind = _allow(ExerciseKind.TRICEP_EXTENSION)
         else:
-            best_kind = ExerciseKind.BICEP_CURL
+            best_kind = _allow(ExerciseKind.BICEP_CURL)
     elif best_kind in (ExerciseKind.DUMBBELL_ROW, ExerciseKind.LATERAL_RAISE):
         if abs(mx) >= 0.55 and gnorm >= 0.35:
-            best_kind = ExerciseKind.LATERAL_RAISE
+            best_kind = _allow(ExerciseKind.LATERAL_RAISE)
         else:
-            best_kind = ExerciseKind.DUMBBELL_ROW
+            best_kind = _allow(ExerciseKind.DUMBBELL_ROW)
 
-    if best_sim < 0.78:
+    if best_sim < min_similarity:
         return ExerciseKind.UNKNOWN, round(best_sim, 3)
     return best_kind, round(min(0.99, best_sim), 3)
 
@@ -475,10 +585,17 @@ def classify_shadow_70d(
     gz_dps: Sequence[float] | None = None,
     *,
     sample_rate_hz: float = 50.0,
+    allowed_exercises: frozenset[ExerciseKind] | None = None,
+    min_score: float = 0.70,
 ) -> tuple[ExerciseKind, float]:
-    """Shadow 70-D directional+temporal embedding classifier wired alongside heuristic classification."""
+    """Shadow 70-D directional+temporal embedding classifier wired alongside heuristic classification.
+
+    Passing ``allowed_exercises=None`` preserves exact unrestricted behavior.
+    """
     n = min(len(ax), len(ay), len(az))
     if n < 20:
+        return ExerciseKind.UNKNOWN, 0.0
+    if allowed_exercises is not None and not allowed_exercises:
         return ExerciseKind.UNKNOWN, 0.0
     e70 = embed_motion_window_70d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
     emb14, _, _, _ = embed_motion_window(ax, ay, az, gx_dps, gy_dps, gz_dps)
@@ -486,6 +603,8 @@ def classify_shadow_70d(
     tilt_sweep = e70[66]
     scores: list[tuple[ExerciseKind, float]] = []
     for kind, protos in MULTI_CENTROIDS_14D.items():
+        if allowed_exercises is not None and kind not in allowed_exercises:
+            continue
         base_s = max(sum(a * b for a, b in zip(emb14, p)) for p in protos)
         adj = 0.0
         if kind in (ExerciseKind.SHOULDER_PRESS, ExerciseKind.SQUAT, ExerciseKind.PULL_UP, ExerciseKind.DEADLIFT):
@@ -495,9 +614,11 @@ def classify_shadow_70d(
         elif kind in (ExerciseKind.LATERAL_RAISE, ExerciseKind.BICEP_CURL):
             adj = 0.20 * tilt_sweep
         scores.append((kind, base_s + adj))
+    if not scores:
+        return ExerciseKind.UNKNOWN, 0.0
     scores.sort(key=lambda item: item[1], reverse=True)
     best_kind, best_sc = scores[0]
-    if best_sc < 0.70:
+    if best_sc < min_score:
         return ExerciseKind.UNKNOWN, round(max(0.0, best_sc), 3)
     return best_kind, round(min(0.99, max(0.0, best_sc)), 3)
 
@@ -669,17 +790,26 @@ def score_canonical_multi_centroid(
     *,
     reject_sim: float = 0.55,
     reject_margin: float = 0.02,
+    allowed_labels: frozenset[str] | None = None,
 ) -> tuple[str | None, float, float]:
     """Score raw feature vector against calibrated L2 multi-centroids with unknown rejection."""
     d = len(mu)
     if not centroids or len(feats) < d:
         return None, 0.0, 0.0
+    if allowed_labels is not None and not allowed_labels:
+        return None, 0.0, 0.0
     e = _l2_normalize([(feats[i] - mu[i]) / max(1e-6, sd[i]) for i in range(d)])
     scored = sorted(
-        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        (
+            (cls, max(sum(a * b for a, b in zip(e, c)) for c in cts))
+            for cls, cts in centroids.items()
+            if allowed_labels is None or cls in allowed_labels
+        ),
         key=lambda item: item[1],
         reverse=True,
     )
+    if not scored:
+        return None, 0.0, 0.0
     best_cls, best_sim = scored[0]
     margin = best_sim - (scored[1][1] if len(scored) > 1 else 0.0)
     accepted = best_sim >= reject_sim and margin >= reject_margin
@@ -742,15 +872,22 @@ def classify_canonical_shadow_56d(
     gz_dps: Sequence[float] | None = None,
     *,
     sample_rate_hz: float = 50.0,
+    allowed_exercises: frozenset[ExerciseKind] | None = None,
+    reject_sim: float = 0.52,
+    reject_margin: float = 0.015,
 ) -> tuple[ExerciseKind, float]:
     """Shadow 56-D canonical gravity-aligned + temporal spectral classifier (independent STRAP model)."""
     n = min(len(ax), len(ay), len(az))
     if n < 20:
         return ExerciseKind.UNKNOWN, 0.0
+    if allowed_exercises is not None and not allowed_exercises:
+        return ExerciseKind.UNKNOWN, 0.0
     feats = embed_canonical_temporal_56d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
     mu, sd, centroids = _get_canonical_56d_bundle()
+    allowed_labels = frozenset(k.value for k in allowed_exercises) if allowed_exercises is not None else None
     pred_val, sim, _ = score_canonical_multi_centroid(
-        feats, mu, sd, centroids, reject_sim=0.52, reject_margin=0.015
+        feats, mu, sd, centroids,
+        reject_sim=reject_sim, reject_margin=reject_margin, allowed_labels=allowed_labels,
     )
     if pred_val is None:
         return ExerciseKind.UNKNOWN, round(max(0.0, sim), 3)
@@ -1239,20 +1376,30 @@ def classify_hierarchical_shadow_65d(
     gz_dps: Sequence[float] | None = None,
     *,
     sample_rate_hz: float = 50.0,
+    allowed_exercises: frozenset[ExerciseKind] | None = None,
 ) -> tuple[ExerciseFamily, ExerciseKind, float]:
     """Shadow hierarchical Family -> Exact Exercise classifier over Fisher-centered 65-D features."""
     n = min(len(ax), len(ay), len(az))
     if n < 20:
         return ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0
+    if allowed_exercises is not None and not allowed_exercises:
+        return ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0
     feats = embed_hybrid_65d(ax, ay, az, gx_dps, gy_dps, gz_dps, sample_rate_hz=sample_rate_hz)
     mu, sd, fw, w_g, centroids = _get_hybrid_65d_bundle()
     d = len(mu)
     e = _l2_normalize([((feats[i] - mu[i]) / max(1e-6, sd[i])) * fw[i] - w_g[i] for i in range(d)])
+    allowed_vals = frozenset(k.value for k in allowed_exercises) if allowed_exercises is not None else None
     ex_scores = sorted(
-        ((cls, max(sum(a * b for a, b in zip(e, c)) for c in cts)) for cls, cts in centroids.items()),
+        (
+            (cls, max(sum(a * b for a, b in zip(e, c)) for c in cts))
+            for cls, cts in centroids.items()
+            if allowed_vals is None or cls in allowed_vals
+        ),
         key=lambda item: item[1],
         reverse=True,
     )
+    if not ex_scores:
+        return ExerciseFamily.UNKNOWN, ExerciseKind.UNKNOWN, 0.0
     fam_map = {k.value: exercise_family(k).value for k in ExerciseKind if k != ExerciseKind.UNKNOWN}
     fam_scores: dict[str, float] = {}
     for cls, sc in ex_scores:
@@ -1658,8 +1805,19 @@ def analyze_gym_session(
     source: str = "r21_primary_100hz",
     strict_periodic_gate: bool = True,
     titan_bundle: TitanV2Bundle | None = None,
+    auto_detection_mode: AutoDetectionMode = AutoDetectionMode.ON,
+    allowed_exercises: frozenset[ExerciseKind] | None = None,
+    on_set_detected: Callable[[ExerciseSetSegment], None] | None = None,
 ) -> GymWorkoutSummary:
     """Segment continuous IMU stream into discrete exercise sets, intra-set transitions & rest intervals."""
+    if auto_detection_mode == AutoDetectionMode.OFF:
+        return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
+    if auto_detection_mode == AutoDetectionMode.RESTRICTED:
+        if not allowed_exercises:
+            return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
+        effective_allowed: frozenset[ExerciseKind] | None = allowed_exercises
+    else:
+        effective_allowed = None
     if len(ax) != len(ay) or len(ax) != len(az):
         return GymWorkoutSummary(sets=[], rests=[], total_reps=0)
     # Resolve the channel route before taking any per-set slices.
@@ -1696,6 +1854,7 @@ def analyze_gym_session(
                 gx_dps[s0:s1] if gx_dps else None,
                 gy_dps[s0:s1] if gy_dps else None,
                 gz_dps[s0:s1] if gz_dps else None,
+                allowed_exercises=effective_allowed,
             )
             sub_labels.append((ex_i, c_i))
         split_at = None
@@ -1761,6 +1920,7 @@ def analyze_gym_session(
             seg_gx,
             seg_gy,
             seg_gz,
+            allowed_exercises=effective_allowed,
         )
         sh_ex, sh_conf = classify_shadow_70d(
             seg_ax,
@@ -1770,6 +1930,7 @@ def analyze_gym_session(
             seg_gy,
             seg_gz,
             sample_rate_hz=sample_rate_hz,
+            allowed_exercises=effective_allowed,
         )
         cc_reps, cc_rej, cc_events = _detect_rep_events_internal(
             ax[w0_pad:w1_pad],
@@ -1789,6 +1950,7 @@ def analyze_gym_session(
             gy_dps[i0:i1] if gy_dps else None,
             gz_dps[i0:i1] if gz_dps else None,
             sample_rate_hz=sample_rate_hz,
+            allowed_exercises=effective_allowed,
         )
         hier_fam, hier_ex, hier_conf = classify_hierarchical_shadow_65d(
             ax[i0:i1],
@@ -1798,6 +1960,7 @@ def analyze_gym_session(
             gy_dps[i0:i1] if gy_dps else None,
             gz_dps[i0:i1] if gz_dps else None,
             sample_rate_hz=sample_rate_hz,
+            allowed_exercises=effective_allowed,
         )
         # Partition overlapping padding windows via half-open midpoint boundaries across adjacent sets
         win_lo_s = (i0 / sample_rate_hz) - 0.5
@@ -1911,34 +2074,35 @@ def analyze_gym_session(
             if not e_periodic and not short_coherent_ok:
                 continue
 
-        sets.append(
-            ExerciseSetSegment(
-                start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
-                end_unix=round(start_unix + cl[-1], 2),
-                exercise=ex,
-                rep_count=rep_cnt,
-                confidence=conf,
-                source=source,
-                partial_reps_rejected=rej_cnt,
-                shadow_70d_exercise=sh_ex,
-                shadow_70d_confidence=sh_conf,
-                shadow_canonical_exercise=can_ex,
-                shadow_canonical_confidence=can_conf,
-                shadow_family=hier_fam,
-                shadow_hierarchical_exercise=hier_ex,
-                shadow_hierarchical_confidence=hier_conf,
-                unilateral_alternating=is_alt,
-                observed_single_wrist_reps=rep_cnt,
-                inferred_alternating_total_reps=(2 * rep_cnt if is_alt else None),
-                rep_events=tuple(cc_evs_in if use_cc else ()),
-                titan_v2_exercise=t_v2_ex,
-                titan_v2_confidence=t_v2_conf,
-                titan_v2_top_candidates=t_v2_cands,
-                stage_e_rep_count=e_cnt,
-                stage_e_channel=e_meta.get("channel"),
-                stage_e_periodic_set=e_periodic,
-            )
+        seg_out = ExerciseSetSegment(
+            start_unix=round(start_unix + max(0.0, cl[0] - 1.0), 2),
+            end_unix=round(start_unix + cl[-1], 2),
+            exercise=ex,
+            rep_count=rep_cnt,
+            confidence=conf,
+            source=source,
+            partial_reps_rejected=rej_cnt,
+            shadow_70d_exercise=sh_ex,
+            shadow_70d_confidence=sh_conf,
+            shadow_canonical_exercise=can_ex,
+            shadow_canonical_confidence=can_conf,
+            shadow_family=hier_fam,
+            shadow_hierarchical_exercise=hier_ex,
+            shadow_hierarchical_confidence=hier_conf,
+            unilateral_alternating=is_alt,
+            observed_single_wrist_reps=rep_cnt,
+            inferred_alternating_total_reps=(2 * rep_cnt if is_alt else None),
+            rep_events=tuple(cc_evs_in if use_cc else ()),
+            titan_v2_exercise=t_v2_ex,
+            titan_v2_confidence=t_v2_conf,
+            titan_v2_top_candidates=t_v2_cands,
+            stage_e_rep_count=e_cnt,
+            stage_e_channel=e_meta.get("channel"),
+            stage_e_periodic_set=e_periodic,
         )
+        sets.append(seg_out)
+        if on_set_detected is not None:
+            on_set_detected(seg_out)
 
     rests: list[RestSegment] = []
     for i in range(1, len(sets)):
@@ -1962,6 +2126,18 @@ def analyze_gym_session(
 
     return GymWorkoutSummary(sets=sets, rests=rests, total_reps=sum(s.rep_count for s in sets))
 
+def _normalized_identity_token(value: str | None) -> str:
+    return value.strip() if value else ""
+
+def _shadow_provenance_priority(provenance: str | None, source: str) -> int:
+    raw = (provenance.strip() if provenance and provenance.strip() else source.strip()).lower()
+    if any(tok in raw for tok in ("user", "manual", "authoritative")):
+        return 3
+    if "r21" in raw:
+        return 2
+    if "r22" in raw:
+        return 1
+    return 0
 
 def _shadow_source_priority(source: str) -> int:
     low = source.lower()
@@ -1973,6 +2149,14 @@ def _shadow_source_priority(source: str) -> int:
 
 
 def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -> bool:
+    ex_id = _normalized_identity_token(existing.set_id)
+    cand_id = _normalized_identity_token(cand.set_id)
+    ex_sess = _normalized_identity_token(existing.session_id)
+    cand_sess = _normalized_identity_token(cand.session_id)
+    if ex_id and cand_id:
+        return ex_sess == cand_sess and ex_id == cand_id
+    if ex_sess and cand_sess and ex_sess != cand_sess:
+        return False
     if abs(existing.start_unix - cand.start_unix) > 3.0:
         return False
     if existing.exercise != cand.exercise and (
@@ -1987,16 +2171,40 @@ def _shadow_sets_match(existing: ExerciseSetSegment, cand: ExerciseSetSegment) -
 
 
 def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSegment, authoritative: bool) -> bool:
+    ex_id = _normalized_identity_token(existing.set_id)
+    cand_id = _normalized_identity_token(cand.set_id)
+    ex_prov = _shadow_provenance_priority(existing.provenance, existing.source)
+    cand_prov = _shadow_provenance_priority(cand.provenance, cand.source)
+
+    if ex_id and not cand_id and existing.revision is not None:
+        return False
+
+    if existing.revision is not None or cand.revision is not None:
+        if existing.revision is not None:
+            if cand.revision is None:
+                return False
+            if cand.revision < existing.revision:
+                return False
+            if cand.revision == existing.revision:
+                return cand_prov > ex_prov
+            if not authoritative and cand_prov < ex_prov:
+                return False
+            return True
+        assert cand.revision is not None
+        if cand.revision <= 0 and not authoritative:
+            return False
+        if not authoritative and cand_prov < ex_prov:
+            return False
+        return True
+
     if authoritative:
         return True
     if existing.exercise == ExerciseKind.UNKNOWN and cand.exercise != ExerciseKind.UNKNOWN:
         return True
     if existing.exercise != ExerciseKind.UNKNOWN and cand.exercise == ExerciseKind.UNKNOWN:
         return False
-    cand_pri = _shadow_source_priority(cand.source)
-    ex_pri = _shadow_source_priority(existing.source)
-    if cand_pri != ex_pri:
-        return cand_pri > ex_pri
+    if cand_prov != ex_prov:
+        return cand_prov > ex_prov
     if cand.confidence > existing.confidence + 1e-6:
         return True
     if cand.confidence < existing.confidence - 1e-6:
@@ -2007,7 +2215,7 @@ def _should_replace_shadow_set(existing: ExerciseSetSegment, cand: ExerciseSetSe
         return True
     if cand_dur < ex_dur - 0.5:
         return False
-    return True
+    return False
 
 
 def merge_shadow_gym_sets(

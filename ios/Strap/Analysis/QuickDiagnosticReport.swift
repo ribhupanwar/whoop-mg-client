@@ -296,15 +296,18 @@ enum QuickDiagnosticReport {
         let pipeline: PipelineEvidence
         let stress: StressEvidence
         let memory: MemoryEvidence
+        let firmwareProvenance: FirmwareProvenanceLedger.Summary?
 
         init(firmwareVersion: String?, sync: SyncEvidence, transfer: TransferEvidence?,
-             pipeline: PipelineEvidence, stress: StressEvidence, memory: MemoryEvidence) {
+             pipeline: PipelineEvidence, stress: StressEvidence, memory: MemoryEvidence,
+             firmwareProvenance: FirmwareProvenanceLedger.Summary? = nil) {
             self.firmwareVersion = QuickDiagnosticReport.firmwareVersion(firmwareVersion)
             self.sync = sync
             self.transfer = transfer
             self.pipeline = pipeline
             self.stress = stress
             self.memory = memory
+            self.firmwareProvenance = firmwareProvenance
         }
     }
 

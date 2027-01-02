@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "batch": "V9",
+  "firmware_reference": "maverick-50.41.1.0.bin",
+  "firmware_reference_sha256": "74b52a33fa138c1b17a426137f1f21648a83d8d35ddfb00398872327ad8d1e80",
+  "telemetry_checkpoint_version": "50.44.1.0",
+  "binary_equivalence_assumed": false,
+  "inner26_27_spectral_burst_spec": {
+    "producer_va": "0x000af910",
+    "producer_file_offset": "0x66910",
+    "fft_peak_helper_va": "0x000aad08",
+    "bin_width_bpm": 0.732421875,
+    "samples_per_capture": 180,
+    "bytes_per_sample": 5,
+    "buffer_bytes": 900,
+    "frame_layout": ["peak1_bpm_u8", "peak2_bpm_u8", "peak3_bpm_u8", "db1_255_plus_12ln_p1_u8", "db2_255_plus_12ln_p2_u8"],
+    "inner27_bit7_marker": "start_of_burst_1s",
+    "inner27_bits_0_3": "4bit_nibble_stream_of_r4_plus_idx_shr_1",
+    "inner27_bit4": "r4_0x23e_and_0x23f",
+    "inner27_bits_5_6": "sleepflag_state_0_wake_1_still_2_sleep_3_both"
+  },
+  "live_archive_400k_tail": {
+    "n_aux12_rows": 313852,
+    "inner26_nonzero_rows": 304739,
+    "inner26_nonzero_pct": 97.10,
+    "inner27_bit7_burst_count": 684,
+    "inner27_bit7_all_runs_1s": true,
+    "burst_len_med_s": 462.0,
+    "burst_len_p90_s": 462.0,
+    "burst_len_max_s": 462,
+    "inner27_bit4_count": 5,
+    "inner27_bits5_6_equals_sleep_state_exact": {
+      "0_0": 161826,
+      "1_1": 16170,
+      "2_2": 126134,
+      "3_3": 9722
+    },
+    "inner24_bits": {
+      "0": 21,
+      "1": 24,
+      "2": 90,
+      "3": 25,
+      "4": 35,
+      "5": 0,
+      "6": 7266,
+      "7": 13515
+    },
+    "inner30_nonzero_count": 0,
+    "inner31_nonzero_count": 0
+  },
+  "inner26_lag_mae_inside_bursts": {
+    "1": {"mae": 77.08, "med": 69.0, "n": 67613},
+    "2": {"mae": 85.43, "med": 78.0, "n": 66929},
+    "3": {"mae": 85.71, "med": 79.0, "n": 66245},
+    "4": {"mae": 75.14, "med": 68.0, "n": 65561},
+    "5": {"mae": 15.35, "med": 2.0, "n": 64877},
+    "6": {"mae": 74.89, "med": 67.0, "n": 64193},
+    "7": {"mae": 85.75, "med": 79.0, "n": 63509},
+    "8": {"mae": 85.72, "med": 79.0, "n": 62825},
+    "9": {"mae": 74.70, "med": 67.0, "n": 62141},
+    "10": {"mae": 22.89, "med": 5.0, "n": 61457}
+  },
+  "heart_rate_alt_provenance": {
+    "fallback_path_va": "0x000a1c14",
+    "fallback_clamp_va": "0x000ad514",
+    "fallback_sets_inner28_bit7": true,
+    "production_path_va": "0x000a1d1c",
+    "production_source_field": "r5+0xb4c"
+  },
+  "blocked_external_items": {
+    "firmware_50_44_1_0_binary": "absent_locally"
+  }
+}
