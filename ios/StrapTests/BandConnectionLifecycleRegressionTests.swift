@@ -511,7 +511,8 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertEqual(band.lastClockDriftObservation, oldObservation)
     }
 
-    func testBandLinkClockPreflightUnsupportedInvalidAndTimeoutFallThroughSafely() throws {
+    @MainActor
+    func testBandLinkClockPreflightUnsupportedInvalidAndTimeoutFallThroughSafely() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ClockPreflightFallback-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -544,7 +545,9 @@ final class BandConnectionLifecycleRegressionTests: XCTestCase {
         XCTAssertNil(band.lastClockDriftObservation)
         let deadline = Date().addingTimeInterval(1.0)
         while band.isClockPreflightPendingForTesting && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            // Suspend the main-actor test so the actual main-queue deadline
+            // callback can run; a nested RunLoop is not a queue-yield contract.
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertFalse(band.isClockPreflightPendingForTesting)
         XCTAssertEqual(band.clockPreflightLastOutcomeForTesting, "clock_preflight_timeout")
