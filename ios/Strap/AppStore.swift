@@ -469,6 +469,24 @@ final class AppStore: ObservableObject {
         )
     }
 
+    /// Continuous motion remains recorded as sensor/analysis evidence.
+    /// Preserve the existing projection and overlap/rank selection first.
+    /// Only its already-selected automatic walking workouts must satisfy
+    /// the baseline detector's existing duration floor. Removing a short
+    /// winner must not promote an overlapping candidate it had displaced.
+    /// Never apply this to the already saved, manually corrected, measured
+    /// or imported activity archives.
+    static func automaticContinuousWorkoutsForAdmission(
+        from sessions: [ContinuousActivityIntelligence.ContinuousSession]
+    ) -> [ActivitySession] {
+        let selected = Self.deduplicateContinuousCandidates(
+            sessions.compactMap(Self.userFacingActivitySession(from:))
+        )
+        return selected.filter {
+            $0.kind != "walk" || $0.durationS >= ActivityDetect.walkWorkoutMinSessionS
+        }
+    }
+
     private func loadCorrectionsV2() -> [DetectedActivityCorrection] {
         guard let data = defaults.data(forKey: Self.detectedLabelCorrectionsV2Key),
               let decoded = try? JSONDecoder().decode([DetectedActivityCorrection].self, from: data) else {
@@ -591,9 +609,8 @@ final class AppStore: ObservableObject {
     }
 
     private func syncContinuousDetectedActivities() {
-        let combined = Self.deduplicateContinuousCandidates(
-            (band.persistedContinuousWorkouts + (band.continuousActivityReport?.continuousSessions ?? []))
-                .compactMap(Self.userFacingActivitySession(from:))
+        let combined = Self.automaticContinuousWorkoutsForAdmission(
+            from: band.persistedContinuousWorkouts + (band.continuousActivityReport?.continuousSessions ?? [])
         )
         guard !combined.isEmpty else { return }
         detectedGeneration += 1

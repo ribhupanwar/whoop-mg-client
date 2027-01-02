@@ -805,18 +805,155 @@ final class VisualCaptureTests: XCTestCase {
         return app.collectionViews["running.history.options." + filter]
     }
 
+    /// Captures only values already evaluated by the readiness predicate.
+    /// No extra AX queries are made on the passing path or inside recording.
+    private final class SavedHistoryOptionProbe: @unchecked Sendable {
+        enum Stage: String {
+            case notEvaluated = "not evaluated"
+            case checkingPageExistence = "checking page existence"
+            case checkingOptionCount = "checking option count"
+            case optionNotUnique = "option not unique"
+            case checkingItemExistence = "checking item existence"
+            case itemAbsent = "item absent"
+            case checkingItemHittability = "checking item hittability"
+            case itemNotHittable = "item not hittable"
+            case readingItemFrame = "reading item frame"
+            case invalidItemFrame = "invalid item frame"
+            case readingAppFrame = "reading app frame"
+            case ready = "ready"
+            case appContainmentFailed = "app containment failed"
+            case pageAbsent = "page absent"
+        }
+
+        private struct Observation {
+            var attempt: Int = 0
+            var stage: Stage = .notEvaluated
+            var optionCount: Int? = nil
+            var itemFrame: CGRect? = nil
+            var appFrame: CGRect? = nil
+        }
+
+        private let lock = NSLock()
+        private var latest = Observation()
+
+        func begin() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            let attempt = latest.attempt + 1
+            latest = Observation(attempt: attempt, stage: .checkingPageExistence)
+            return attempt
+        }
+
+        func record(_ stage: Stage, attempt: Int, count: Int? = nil,
+                    itemFrame: CGRect? = nil, appFrame: CGRect? = nil) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard latest.attempt == attempt else { return }
+            latest.stage = stage
+            if let count { latest.optionCount = count }
+            if let itemFrame { latest.itemFrame = itemFrame }
+            if let appFrame { latest.appFrame = appFrame }
+        }
+
+        func diagnosticText() -> String {
+            lock.lock()
+            let observation = latest
+            lock.unlock()
+            let count = observation.optionCount.map { String($0) } ?? "not read"
+            func frameText(_ frame: CGRect?) -> String {
+                guard let frame else { return "not read" }
+                return "(x: \(frame.origin.x), y: \(frame.origin.y), width: \(frame.size.width), height: \(frame.size.height))"
+            }
+            let itemFrame = frameText(observation.itemFrame)
+            let appFrame = frameText(observation.appFrame)
+            let report = """
+            Last observed predicate stage (not a cause attribution)
+            attempt: \(observation.attempt)
+            stage: \(observation.stage.rawValue)
+            option count: \(count)
+            item frame: \(itemFrame)
+            app frame: \(appFrame)
+            """
+            // All fields are fixed ASCII stages or numeric values; bound even
+            // this redacted diagnostic independently of any UI content.
+            return String(report.prefix(1024))
+        }
+    }
+
+    private func savedHistoryOptionFailurePermitted(in app: XCUIApplication) -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        // Gate using the local launch configuration only, never a new AX query.
+        let arguments = Set(app.launchArguments)
+        let required: Set<String> = ["--visual-capture", "--design-preview", "--preview-activity",
+                                     "--activity-history-fixture", "--trace-activity-sheet"]
+        let incompatible: Set<String> = ["--no-design-preview", "--activity-live-fixture", "--activity-countdown-fixture"]
+        return required.isSubset(of: arguments) && arguments.isDisjoint(with: incompatible)
+            && ["UTC", "Asia/Kolkata"].contains(app.launchEnvironment["TZ"] ?? "")
+        #else
+        return false
+        #endif
+    }
+
+    private func attachSavedHistoryOptionFailure(_ report: String) {
+        #if DEBUG && targetEnvironment(simulator)
+        // Frozen redacted text only; the teardown does not query the app.
+        print("STRAP_SAVED_HISTORY_OPTION_FAILURE " + report.replacingOccurrences(of: "\n", with: " "))
+        let stage = XCTAttachment(string: report)
+        stage.name = "Saved-history option readiness - evaluated stage"
+        stage.lifetime = .keepAlways
+        add(stage)
+        #endif
+    }
+
     private func savedHistoryOption(_ filter: String, option: String, key: String,
                                     page: XCUIElement, in app: XCUIApplication) -> XCUIElement {
         let options = page.buttons.matching(identifier: "running.history.option." + filter + "." + key)
         let item = options.firstMatch
+        let probe = SavedHistoryOptionProbe()
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            guard page.exists, options.count == 1, item.exists, item.isHittable else { return false }
+            let attempt = probe.begin()
+            guard page.exists else {
+                probe.record(.pageAbsent, attempt: attempt)
+                return false
+            }
+            probe.record(.checkingOptionCount, attempt: attempt)
+            let count = options.count
+            guard count == 1 else {
+                probe.record(.optionNotUnique, attempt: attempt, count: count)
+                return false
+            }
+            probe.record(.checkingItemExistence, attempt: attempt, count: count)
+            guard item.exists else {
+                probe.record(.itemAbsent, attempt: attempt)
+                return false
+            }
+            probe.record(.checkingItemHittability, attempt: attempt)
+            guard item.isHittable else {
+                probe.record(.itemNotHittable, attempt: attempt)
+                return false
+            }
+            probe.record(.readingItemFrame, attempt: attempt)
             let frame = item.frame
-            return !frame.isNull && !frame.isInfinite && !frame.isEmpty
+            guard !frame.isNull && !frame.isInfinite && !frame.isEmpty
                 && frame.minX.isFinite && frame.minY.isFinite
-                && frame.maxX.isFinite && frame.maxY.isFinite && app.frame.contains(frame)
+                && frame.maxX.isFinite && frame.maxY.isFinite else {
+                probe.record(.invalidItemFrame, attempt: attempt, itemFrame: frame)
+                return false
+            }
+            probe.record(.readingAppFrame, attempt: attempt, itemFrame: frame)
+            let appFrame = app.frame
+            let contained = appFrame.contains(frame)
+            probe.record(contained ? .ready : .appContainmentFailed, attempt: attempt, appFrame: appFrame)
+            return contained
         }, object: item)
-        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed,
+        let outcome = XCTWaiter.wait(for: [ready], timeout: 5)
+        if outcome != .completed, savedHistoryOptionFailurePermitted(in: app) {
+            // Freeze the last already evaluated stage at the failed wait.
+            // XCTest runs teardown after recording the original assertion.
+            let report = probe.diagnosticText()
+            addTeardownBlock { self.attachSavedHistoryOptionFailure(report) }
+        }
+        XCTAssertEqual(outcome, .completed,
                        "Saved-history option must be unique and hittable: " + option)
         XCTAssertEqual(item.label, option)
         XCTAssertGreaterThanOrEqual(item.frame.height, 44, "A choice must have a full touch target")
@@ -1330,7 +1467,8 @@ final class VisualCaptureTests: XCTestCase {
     }
 
     private func strengthTap(_ query: XCUIElementQuery, in app: XCUIApplication,
-                             scroll: XCUIElement? = nil, message: String) throws {
+                             scroll: XCUIElement? = nil, message: String,
+                             failureEvidence: (() -> Void)? = nil) throws {
         let target = query.firstMatch
         if let scroll {
             guard scroll.exists else {
@@ -1374,7 +1512,7 @@ final class VisualCaptureTests: XCTestCase {
                 XCTFail("Missing or ambiguous control: " + message)
                 throw StrengthAcceptanceFailure.unreachable
             }
-            assertHittable(target, message)
+            assertHittable(target, message, failureEvidence: failureEvidence)
             guard target.isHittable, app.frame.contains(target.frame) else {
                 XCTFail("Control is not fully reachable: " + message)
                 throw StrengthAcceptanceFailure.unreachable
@@ -1484,9 +1622,69 @@ final class VisualCaptureTests: XCTestCase {
         let dialog = sheets.count == 1 ? sheets.firstMatch : alerts.firstMatch
         let apply = dialog.buttons.matching(identifier: "Use as starting point")
         XCTAssertEqual(apply.count, 1, "No activity may be copied without the real confirmation")
+        let failureEvidence: (() -> Void)?
+        if confirm {
+            failureEvidence = {
+                self.attachStrengthConfirmationFailure(expandedThisSelection: expand, dialog: dialog,
+                                                       apply: apply, in: app)
+            }
+        } else {
+            failureEvidence = nil
+        }
         try strengthTap(confirm ? apply : dialog.buttons.matching(identifier: "Cancel"),
-                        in: app, message: confirm ? "Confirm editable starting values" : "Cancel confirmation")
+                        in: app, message: confirm ? "Confirm editable starting values" : "Cancel confirmation",
+                        failureEvidence: failureEvidence)
         XCTAssertTrue(action.waitForNonExistence(timeout: 5))
+    }
+
+    private func attachStrengthConfirmationFailure(expandedThisSelection: Bool, dialog: XCUIElement,
+                                                   apply: XCUIElementQuery, in app: XCUIApplication) {
+        // Failure-only synthetic structural observations. Never include the
+        // selected template/record identifier, name, form values or text.
+        func rect(_ frame: CGRect) -> String {
+            let numbers = [frame.minX, frame.minY, frame.width, frame.height]
+            guard numbers.allSatisfy({ $0.isFinite }) else { return "unobserved" }
+            return numbers.map { String(describing: $0) }.joined(separator: ",")
+        }
+
+        let state = app.state
+        var fields = [
+            "stage=strength_confirm_after_modal_and_action_uniqueness",
+            "expandedThisSelection=\(expandedThisSelection)",
+            "appForeground=\(state == .runningForeground)"
+        ]
+        print("STRAP_STRENGTH_CONFIRM_FAILURE " + fields.joined(separator: " "))
+        if state == .runningForeground {
+            fields.append("viewport=\(rect(app.frame))")
+            let dialogExists = dialog.exists
+            fields.append("dialogExists=\(dialogExists)")
+            if dialogExists {
+                fields.append("dialogFrame=\(rect(dialog.frame))")
+                func observe(_ query: XCUIElementQuery, key: String) {
+                    let count = query.count
+                    fields.append("\(key)Count=\(count)")
+                    if count == 1 {
+                        let target = query.firstMatch
+                        let exists = target.exists
+                        fields.append("\(key)Exists=\(exists)")
+                        if exists {
+                            fields.append("\(key)Hittable=\(target.isHittable)")
+                            fields.append("\(key)Frame=\(rect(target.frame))")
+                        }
+                    }
+                }
+                observe(apply, key: "confirm")
+                observe(dialog.buttons.matching(identifier: "Cancel"), key: "cancel")
+            }
+            let keyboard = app.keyboards.firstMatch
+            let keyboardExists = keyboard.exists
+            fields.append("keyboardExists=\(keyboardExists)")
+            if keyboardExists { fields.append("keyboardFrame=\(rect(keyboard.frame))") }
+        }
+        let attachment = XCTAttachment(string: fields.joined(separator: "\n"))
+        attachment.name = "Strength confirmation reachability (synthetic structure)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func strengthRowID(label: String, in app: XCUIApplication) throws -> String {
