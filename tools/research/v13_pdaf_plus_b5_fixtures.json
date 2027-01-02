@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "batch": "V13",
+  "reference_stream_disclaimer": "Type-40 live_rr_record is a separate telemetry stream, NOT clinical ECG ground truth.",
+  "split": "strict_chronological_50_50",
+  "n_total": 414659,
+  "n_train": 207329,
+  "n_holdout": 207330,
+  "train_ge10_pct": 12.22,
+  "holdout_ge10_pct": 11.81,
+  "holdout_auc_and_brier": {
+    "sq_only": {"auc": 0.87818, "brier": 0.07998, "keep_p_lt_030_pct": 86.14, "kept_ge10_pct": 6.01, "kept_mae_bpm": 4.002},
+    "sq_plus_acc": {"auc": 0.87761, "brier": 0.08029, "keep_p_lt_030_pct": 86.08, "kept_ge10_pct": 6.01, "kept_mae_bpm": 4.000},
+    "sq_plus_acc_plus_b0": {"auc": 0.87679, "brier": 0.08090, "keep_p_lt_030_pct": 85.93, "kept_ge10_pct": 6.02, "kept_mae_bpm": 3.998},
+    "sq_plus_acc_plus_b4": {"auc": 0.87617, "brier": 0.08042, "keep_p_lt_030_pct": 86.06, "kept_ge10_pct": 6.04, "kept_mae_bpm": 4.012},
+    "sq_plus_acc_plus_b5": {"auc": 0.89622, "brier": 0.07720, "keep_p_lt_030_pct": 85.24, "kept_ge10_pct": 5.50, "kept_mae_bpm": 3.844},
+    "sq_plus_acc_plus_b6": {"auc": 0.87940, "brier": 0.07992, "keep_p_lt_030_pct": 86.12, "kept_ge10_pct": 5.99, "kept_mae_bpm": 3.993},
+    "sq_plus_acc_plus_b7": {"auc": 0.87739, "brier": 0.08029, "keep_p_lt_030_pct": 86.06, "kept_ge10_pct": 6.01, "kept_mae_bpm": 4.000},
+    "sq_plus_acc_plus_b04567": {"auc": 0.89130, "brier": 0.07862, "keep_p_lt_030_pct": 84.86, "kept_ge10_pct": 5.54, "kept_mae_bpm": 3.852}
+  },
+  "holdout_matrix_sq_by_b5": {
+    "le_-5.2|b5=0": {"n": 90320, "pct": 43.56, "mae_bpm": 2.086, "rmse_bpm": 3.557, "ge10_pct": 0.56},
+    "le_-5.2|b5=1": {"n": 12202, "pct": 5.89, "mae_bpm": 3.939, "rmse_bpm": 7.240, "ge10_pct": 4.52},
+    "-5.2..-3.5|b5=0": {"n": 48656, "pct": 23.47, "mae_bpm": 4.034, "rmse_bpm": 8.374, "ge10_pct": 5.10},
+    "-5.2..-3.5|b5=1": {"n": 48305, "pct": 23.30, "mae_bpm": 11.938, "rmse_bpm": 19.567, "ge10_pct": 31.87},
+    "gt_-3.5|b5=0": {"n": 36, "pct": 0.02, "mae_bpm": 12.822, "rmse_bpm": 14.668, "ge10_pct": 55.56},
+    "gt_-3.5|b5=1": {"n": 7811, "pct": 3.77, "mae_bpm": 24.909, "rmse_bpm": 31.884, "ge10_pct": 70.87}
+  },
+  "holdout_pareto": {
+    "sq_le_m52": {"cov_pct": 49.45, "n": 102522, "mae_bpm": 2.306, "rmse_bpm": 4.170, "ge10_pct": 1.04},
+    "sq_le_m52_not_b5": {"cov_pct": 43.56, "n": 90320, "mae_bpm": 2.086, "rmse_bpm": 3.557, "ge10_pct": 0.56},
+    "sq_le_m35_not_b5": {"cov_pct": 67.03, "n": 138976, "mae_bpm": 2.768, "rmse_bpm": 5.725, "ge10_pct": 2.15},
+    "sq_le_m35_not_b5_not_b6": {"cov_pct": 66.42, "n": 137702, "mae_bpm": 2.743, "rmse_bpm": 5.640, "ge10_pct": 2.09}
+  },
+  "holdout_by_sleep_state": {
+    "awake_0": {
+      "n": 86940,
+      "base_sq_le_m52": {"cov_pct": 18.34, "ge10_pct": 2.98, "mae_bpm": 3.089},
+      "expand_sq_le_m35_not_b5": {"cov_pct": 53.22, "ge10_pct": 4.68, "mae_bpm": 3.837},
+      "ultra_sq_le_m52_not_b5": {"cov_pct": 16.61, "ge10_pct": 1.85, "mae_bpm": 2.696}
+    },
+    "sleep_2": {
+      "n": 89624,
+      "base_sq_le_m52": {"cov_pct": 77.24, "ge10_pct": 0.55, "mae_bpm": 2.062},
+      "expand_sq_le_m35_not_b5": {"cov_pct": 80.69, "ge10_pct": 0.74, "mae_bpm": 2.111},
+      "ultra_sq_le_m52_not_b5": {"cov_pct": 68.47, "ge10_pct": 0.28, "mae_bpm": 1.892}
+    }
+  }
+}

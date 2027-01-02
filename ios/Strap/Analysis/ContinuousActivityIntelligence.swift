@@ -662,7 +662,9 @@ enum ContinuousActivityIntelligence {
     static func evaluateShadowGymOOD(
         spanSamples: [V18Sample],
         rawIMUByUnix: [Int: RawIMUSecondWindow],
-        oodModel: GymExerciseIntelligence.SubspaceOODModel? = nil
+        oodModel: GymExerciseIntelligence.SubspaceOODModel? = nil,
+        autoDetectionMode: GymExerciseIntelligence.AutoDetectionMode = .on,
+        allowedExercises: Set<GymExerciseIntelligence.ExerciseKind>? = nil
     ) -> (acceptedWindows: Int, rejectedWindows: Int, setCount: Int, repCount: Int) {
         guard !rawIMUByUnix.isEmpty, spanSamples.count >= 4 else { return (0, 0, 0, 0) }
         var totalAcc = 0
@@ -735,7 +737,9 @@ enum ContinuousActivityIntelligence {
                     gxDPS: hasG ? Array(gxL[p0..<p1]) : nil,
                     gyDPS: hasG ? Array(gyL[p0..<p1]) : nil,
                     gzDPS: hasG ? Array(gzL[p0..<p1]) : nil,
-                    sampleRateHz: 25.0
+                    sampleRateHz: 25.0,
+                    autoDetectionMode: autoDetectionMode,
+                    allowedExercises: allowedExercises
                 )
                 totalSets += gs.sets.count
                 totalReps += gs.totalReps

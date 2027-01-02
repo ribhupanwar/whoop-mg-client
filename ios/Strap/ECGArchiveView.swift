@@ -1,6 +1,67 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The user-selected snapshot and export kind remain owned until that
+/// presentation's matching terminal callback, even if Files first clears
+/// its visible binding. No callback can retire a subsequent snapshot.
+struct ECGArchiveExportPresentation<Document> {
+    enum Kind: Equatable {
+        case sessionJSON, segmentJSON, waveformPDF
+
+        var contentType: UTType {
+            switch self {
+            case .sessionJSON, .segmentJSON: return .json
+            case .waveformPDF: return .pdf
+            }
+        }
+
+        var defaultFilename: String {
+            self == .waveformPDF ? "STRAP-ECG-Waveform" : "STRAP-ECG"
+        }
+    }
+
+    private struct Flight {
+        let token: UUID
+        let kind: Kind
+        let document: Document
+        var isPresented: Bool
+    }
+    private var flight: Flight?
+
+    init() { }
+
+    var token: UUID? { flight?.token }
+    var kind: Kind? { flight?.kind }
+    var document: Document? { flight?.document }
+    var isInFlight: Bool { flight != nil }
+
+    mutating func begin(_ kind: Kind, document: Document) -> UUID? {
+        guard flight == nil else { return nil }
+        let token = UUID()
+        flight = Flight(token: token, kind: kind, document: document, isPresented: true)
+        return token
+    }
+
+    func isPresented(_ token: UUID?) -> Bool {
+        guard let token, flight?.token == token else { return false }
+        return flight?.isPresented == true
+    }
+
+    mutating func setPresented(_ presented: Bool, token: UUID?) {
+        // The system may hide its dialog before completion/cancellation.
+        // A stale binding write cannot dismiss a different request.
+        guard !presented, let token, flight?.token == token else { return }
+        flight?.isPresented = false
+    }
+
+    @discardableResult
+    mutating func retire(_ token: UUID?) -> Bool {
+        guard let token, flight?.token == token else { return false }
+        flight = nil
+        return true
+    }
+}
+
 struct ECGArchiveView: View {
     let load: @MainActor () async throws -> [ArchivedECGSegment]
     @State private var segments: [ArchivedECGSegment] = []
@@ -12,8 +73,7 @@ struct ECGArchiveView: View {
     @State private var loading = false
     @State private var loadError: String?
     @State private var exportError: String?
-    @State private var exportDocument: ECGSegmentDocument?
-    @State private var exporting = false
+    @State private var exportPresentation = ECGArchiveExportPresentation<ECGSegmentDocument>()
 
     private var selectedSession: ArchivedECGSession? {
         sessions.first { $0.id == sessionSelection } ?? sessions.first
@@ -27,6 +87,8 @@ struct ECGArchiveView: View {
     private var compared: ArchivedECGSegment? { segments.first { $0.id == comparison } }
 
     var body: some View {
+        let exportToken = exportPresentation.token
+        let exportKind = exportPresentation.kind
         Screen {
             VStack(alignment: .leading, spacing: 16) {
                 if let loadError {
@@ -89,14 +151,17 @@ struct ECGArchiveView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await refresh() }
         .refreshable { await refresh() }
-        .fileExporter(isPresented: $exporting, document: exportDocument,
-                      contentTypes: [exportDocument?.contentType ?? .json],
-                      defaultFilename: exportDocument?.contentType == .pdf ? "STRAP-ECG-Waveform" : "STRAP-ECG",
-                      onCompletion: { result in
-                          if case .failure(let error) = result { exportError = error.localizedDescription }
-                          exportDocument = nil
-                      },
-                      onCancellation: { exportDocument = nil })
+        .fileExporter(isPresented: Binding(
+            get: { exportPresentation.isPresented(exportToken) },
+            set: { exportPresentation.setPresented($0, token: exportToken) }
+        ), document: exportPresentation.document,
+            contentTypes: [exportKind?.contentType ?? .json],
+            defaultFilename: exportKind?.defaultFilename ?? "STRAP-ECG",
+            onCompletion: { result in
+                guard exportPresentation.retire(exportToken) else { return }
+                if case .failure(let error) = result { exportError = error.localizedDescription }
+            },
+            onCancellation: { _ = exportPresentation.retire(exportToken) })
     }
 
     private func sessionLabel(_ session: ArchivedECGSession) -> Text {
@@ -130,16 +195,18 @@ struct ECGArchiveView: View {
                     .foregroundStyle(Color.appMuted)
             }
             Button("Export session") {
+                guard !exportPresentation.isInFlight else { return }
                 do {
                     exportError = nil
-                    exportDocument = ECGSegmentDocument(data: try session.exportData())
-                    exporting = true
+                    let kind = ECGArchiveExportPresentation<ECGSegmentDocument>.Kind.sessionJSON
+                    let document = ECGSegmentDocument(data: try session.exportData(), contentType: kind.contentType)
+                    _ = exportPresentation.begin(kind, document: document)
                 } catch {
                     exportError = error.localizedDescription
                 }
             }
             .foregroundStyle(Color.appAccent)
-            .disabled(exporting)
+            .disabled(exportPresentation.isInFlight)
         }
     }
 
@@ -174,34 +241,36 @@ struct ECGArchiveView: View {
                 .font(StrapTypography.body(11))
                 .foregroundStyle(Color.appMuted)
             Button("Export segment") {
+                guard !exportPresentation.isInFlight else { return }
                 do {
                     exportError = nil
-                    exportDocument = ECGSegmentDocument(data: try segment.exportData())
-                    exporting = true
+                    let kind = ECGArchiveExportPresentation<ECGSegmentDocument>.Kind.segmentJSON
+                    let document = ECGSegmentDocument(data: try segment.exportData(), contentType: kind.contentType)
+                    _ = exportPresentation.begin(kind, document: document)
                 } catch {
                     exportError = error.localizedDescription
                 }
             }
             .foregroundStyle(Color.appAccent)
-            .disabled(exporting)
+            .disabled(exportPresentation.isInFlight)
             Button("Export waveform PDF") {
                 exportWaveformPDF(segment)
             }
             .foregroundStyle(Color.appAccent)
-            .disabled(exporting)
+            .disabled(exportPresentation.isInFlight)
         }
     }
 
     @MainActor
     private func exportWaveformPDF(_ segment: ArchivedECGSegment) {
-        guard !exporting else { return }
+        guard !exportPresentation.isInFlight else { return }
         exportError = nil
         do {
-            exportDocument = ECGSegmentDocument(data: try ArchivedECGWaveformPDF.data(for: segment),
-                                                contentType: .pdf)
-            exporting = true
+            let kind = ECGArchiveExportPresentation<ECGSegmentDocument>.Kind.waveformPDF
+            let document = ECGSegmentDocument(data: try ArchivedECGWaveformPDF.data(for: segment),
+                                              contentType: kind.contentType)
+            _ = exportPresentation.begin(kind, document: document)
         } catch {
-            exportDocument = nil
             exportError = "Waveform PDF could not be prepared. The saved ECG and JSON export are unchanged."
         }
     }

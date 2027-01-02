@@ -833,6 +833,134 @@ final class HistoryCorruptionEvidenceTests: XCTestCase {
         }
     }
 
+    func testInterruptedShadowGymSchemaAdmissionRequiresExactEmptyCurrentShape() throws {
+        let fm = FileManager.default
+        let originalColumns = "source TEXT NOT NULL, start_unix INTEGER NOT NULL, exercise TEXT NOT NULL, payload BLOB NOT NULL"
+        let identityColumns = "session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT ''"
+        let identityIndex = "CREATE INDEX shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)"
+        let exactRow = "INSERT INTO shadow_gym_set(source,start_unix,exercise,payload,session_id,set_id,revision,provenance) VALUES ('synthetic',1,'unknown',X'7B7D','session','set',1,'manual')"
+        let expectedFields = ["source", "start_unix", "exercise", "payload", "session_id", "set_id", "revision", "provenance"]
+
+        // These SQL mutations are confined to freshly created test-owned
+        // fixtures. Never run against an installed archive.
+        func sql(_ url: URL, _ statement: String, create: Bool = false) throws {
+            var handle: OpaquePointer?
+            let flags = SQLITE_OPEN_READWRITE | (create ? SQLITE_OPEN_CREATE : 0)
+            let opened = sqlite3_open_v2(url.path, &handle, flags, nil)
+            guard opened == SQLITE_OK, let handle else {
+                if let handle { sqlite3_close(handle) }
+                XCTFail("Cannot open synthetic shadow schema fixture")
+                throw Injected()
+            }
+            defer { sqlite3_close(handle) }
+            let result = sqlite3_exec(handle, statement, nil, nil, nil)
+            XCTAssertEqual(result, SQLITE_OK)
+            guard result == SQLITE_OK else { throw Injected() }
+        }
+        func shadowFields(_ url: URL) throws -> [String] {
+            var handle: OpaquePointer?
+            let opened = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil)
+            guard opened == SQLITE_OK, let handle else {
+                if let handle { sqlite3_close(handle) }
+                XCTFail("Cannot inspect synthetic shadow fixture")
+                throw Injected()
+            }
+            defer { sqlite3_close(handle) }
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(handle, "PRAGMA table_xinfo(shadow_gym_set)", -1, &statement, nil) == SQLITE_OK,
+                  let statement else { throw Injected() }
+            defer { sqlite3_finalize(statement) }
+            var fields: [String] = []
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { return fields }
+                guard status == SQLITE_ROW, let name = sqlite3_column_text(statement, 1) else { throw Injected() }
+                fields.append(String(cString: name))
+            }
+        }
+        func createShadow(_ stage: URL, extra: String?,
+                          primaryKey: String = "PRIMARY KEY(source, start_unix, exercise)",
+                          withIndex: Bool = false) throws {
+            let columns = extra.map { originalColumns + ", " + $0 } ?? originalColumns
+            try sql(stage, "CREATE TABLE shadow_gym_set (\(columns), \(primaryKey)) WITHOUT ROWID", create: true)
+            if withIndex { try sql(stage, identityIndex) }
+        }
+
+        for fault in ["current-empty", "legacy-empty", "occupied-duplicate", "unknown-field",
+                      "partial", "wrong-default", "wrong-type", "wrong-not-null", "hidden",
+                      "wrong-key", "unexpected-index", "missing-index"] {
+            let dir = directory.appendingPathComponent("shadow-stage-" + fault, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            let active = dir.appendingPathComponent("history.sqlite")
+            let stage = dir.appendingPathComponent("recovering-history.sqlite")
+            try seed(3, at: active)
+
+            switch fault {
+            case "current-empty", "occupied-duplicate", "unknown-field", "unexpected-index":
+                // Exercise the actual app constructor, not a hand-written
+                // approximation of the current ALTERed table declaration.
+                _ = try HistoryDatabase(url: stage)
+                XCTAssertEqual(try shadowFields(stage), expectedFields)
+                if fault == "occupied-duplicate" {
+                    // Even a duplicate of a current shadow identity row must
+                    // stay held until this new authority has a salvage policy.
+                    try sql(active, exactRow)
+                    try sql(stage, exactRow)
+                } else if fault == "unknown-field" {
+                    try sql(stage, "ALTER TABLE shadow_gym_set ADD COLUMN unknown_proof TEXT")
+                } else if fault == "unexpected-index" {
+                    try sql(stage, "CREATE INDEX unexpected_shadow_idx ON shadow_gym_set(revision)")
+                }
+            case "legacy-empty":
+                try createShadow(stage, extra: nil)
+                XCTAssertEqual(try shadowFields(stage), Array(expectedFields.prefix(4)))
+            case "partial":
+                try createShadow(stage, extra: "session_id TEXT NOT NULL DEFAULT ''")
+            case "wrong-default":
+                try createShadow(stage, extra: identityColumns.replacingOccurrences(
+                    of: "revision INTEGER NOT NULL DEFAULT 0", with: "revision INTEGER NOT NULL DEFAULT 1"), withIndex: true)
+            case "wrong-type":
+                try createShadow(stage, extra: identityColumns.replacingOccurrences(
+                    of: "revision INTEGER NOT NULL DEFAULT 0", with: "revision TEXT NOT NULL DEFAULT 0"), withIndex: true)
+            case "wrong-not-null":
+                try createShadow(stage, extra: identityColumns.replacingOccurrences(
+                    of: "provenance TEXT NOT NULL DEFAULT ''", with: "provenance TEXT DEFAULT ''"), withIndex: true)
+            case "hidden":
+                try createShadow(stage, extra: identityColumns.replacingOccurrences(
+                    of: "provenance TEXT NOT NULL DEFAULT ''", with: "provenance TEXT GENERATED ALWAYS AS ('') VIRTUAL"), withIndex: true)
+            case "wrong-key":
+                try createShadow(stage, extra: identityColumns, primaryKey: "PRIMARY KEY(source, exercise, start_unix)", withIndex: true)
+            case "missing-index":
+                try createShadow(stage, extra: identityColumns)
+            default:
+                return XCTFail("Unknown synthetic fixture")
+            }
+
+            try writeBuildingMarker(at: active)
+            let original = try Data(contentsOf: active), originalWAL = try nonemptyWAL(at: active)
+            let main = try Data(contentsOf: stage), wal = try nonemptyWAL(at: stage)
+            if fault == "current-empty" || fault == "legacy-empty" {
+                guard case .recovered(_, let count) = try HistoryCorruptionRecovery.recover(databaseURL: active) else {
+                    return XCTFail("Expected exact empty shadow shape to allow the ordinary retry")
+                }
+                XCTAssertEqual(count, 3, fault)
+                XCTAssertFalse(HistoryCorruptionRecovery.isPending(active), fault)
+                XCTAssertEqual(try HistoryDatabase(url: active, readOnly: true).historySampleCount(), 3, fault)
+            } else {
+                XCTAssertThrowsError(try HistoryCorruptionRecovery.recover(databaseURL: active,
+                    additionalRecovery: { _ in XCTFail("Held shadow shape must not restart replay") })) {
+                        XCTAssertTrue($0 is HistoryCorruptionRecovery.AuthorityBlocked, fault)
+                    }
+                XCTAssertEqual(try Data(contentsOf: active), original, fault)
+                XCTAssertEqual(try nonemptyWAL(at: active), originalWAL, fault)
+                XCTAssertEqual(try Data(contentsOf: stage), main, fault)
+                XCTAssertEqual(try nonemptyWAL(at: stage), wal, fault)
+                XCTAssertTrue(HistoryCorruptionRecovery.isPending(active), fault)
+            }
+            try assertAbandonedPair(stage: stage, main: main, wal: wal)
+        }
+    }
+
     func testInterruptedStageCannotInventSourceOrIgnoreUnknownSchemaAndWAL() throws {
         let known = r17(3, body: 4)
         for fault in ["source", "provenance", "schema", "unverified-wal", "rollback"] {

@@ -221,21 +221,42 @@ struct ExplicitOffEventFence {
         let clockRevision: Int
     }
     private(set) var epoch: UInt64 = 0
+    // Independent of clock-qualified chronological ordering. Keep a bounded
+    // receipt window per era; replacing this fence on link reset clears it.
+    private var wristReceiptEpoch: UInt64 = 0
+    private var wristReceipts: [BandHardwareEventPacket] = []
+
+    mutating func admitWristReceipt(_ packet: BandHardwareEventPacket) -> Bool {
+        guard packet.event == .wristOn || packet.event == .wristOff,
+              packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              let timestamp = packet.timestamp, timestamp > 0,
+              packet.subsecQ15 != nil, packet.sequenceRaw != nil else { return true }
+        if wristReceiptEpoch != epoch {
+            wristReceiptEpoch = epoch
+            wristReceipts.removeAll(keepingCapacity: true)
+        }
+        guard !wristReceipts.contains(packet) else { return false }
+        wristReceipts.append(packet)
+        if wristReceipts.count > 32 { wristReceipts.removeFirst() }
+        return true
+    }
+
     private var offRevision: UInt64 = 0
     var currentOffRevision: UInt64? { off == nil ? nil : offRevision }
-    private var anchor: (scope: Scope, unix: UInt32, uptime: TimeInterval, requestedAfterOff: UInt64?, retryAnchorID: UUID)?
+    private var anchor: (scope: Scope, unix: UInt32, subsecQ15: UInt16, uptime: TimeInterval, requestedAfterOff: UInt64?, retryAnchorID: UUID)?
     private var off: (scope: Scope?, tick: UInt64?, uptime: TimeInterval)?
 
     // Called only by the correlated HELLO / GET_CLOCK completion for this peer.
-    mutating func noteClock(scope: Scope?, unix: UInt32, uptime: TimeInterval, plausible: Bool, requestedAfterOff: UInt64? = nil) {
-        guard let scope, plausible && unix != 0 else { invalidateClock(uptime: uptime); return }
+    mutating func noteClock(scope: Scope?, unix: UInt32, subsecQ15: UInt16? = nil, uptime: TimeInterval, plausible: Bool, requestedAfterOff: UInt64? = nil) {
+        guard let scope, plausible && unix != 0, (subsecQ15.map { $0 < 32768 } ?? true) else { invalidateClock(uptime: uptime); return }
         if let old = anchor, old.scope != scope || unix < old.unix { epoch &+= 1 }
         if let prior = off, let tick = prior.tick, scope == prior.scope, UInt64(unix) < tick / 32768 {
             epoch &+= 1
             // A correlated clock read has positively demonstrated an era change.
             off = (nil, nil, prior.uptime)
         }
-        anchor = (scope, unix, uptime, requestedAfterOff, UUID())
+        // Unknown fractional time remains the conservative whole-second bound.
+        anchor = (scope, unix, subsecQ15 ?? 0, uptime, requestedAfterOff, UUID())
     }
 
     /// Read-only scheduling observation of the existing correlated band clock.
@@ -245,7 +266,7 @@ struct ExplicitOffEventFence {
         guard let scope, let anchor, anchor.scope == scope, anchor.unix != 0,
               uptime.isFinite, anchor.uptime.isFinite, anchor.uptime >= 0,
               uptime >= anchor.uptime else { return nil }
-        let deviceNow = Double(anchor.unix) + (uptime - anchor.uptime)
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
         let ticks = (deviceNow * 32768).rounded(.down)
         let maximum = Double(UInt64(UInt32.max) * 32768 + 32767)
         guard ticks.isFinite, ticks > 0, ticks <= maximum else { return nil }
@@ -257,7 +278,7 @@ struct ExplicitOffEventFence {
               packet.hasExactFramedEnvelope, let ts = packet.timestamp, ts != 0,
               let sub = packet.subsecQ15, sub < 32768 else { return nil }
         // A correlated device-clock anchor can have a small offset from the phone.
-        let deviceNow = Double(anchor.unix) + (uptime - anchor.uptime)
+        let deviceNow = Double(anchor.unix) + Double(anchor.subsecQ15) / 32768 + (uptime - anchor.uptime)
         guard Double(ts) + Double(sub) / 32768 <= deviceNow else { return nil }
         return UInt64(ts) * 32768 + UInt64(sub)
     }
@@ -265,7 +286,7 @@ struct ExplicitOffEventFence {
     mutating func observeClockMarker(_ packet: BandHardwareEventPacket, scope: Scope?, uptime: TimeInterval) {
         guard packet.event == .rtcLost || packet.event == .setRTC || packet.event == .boot,
               let t = tick(packet, scope: scope, uptime: uptime), let anchor,
-              t / 32768 >= UInt64(anchor.unix) else { return }
+              t >= UInt64(anchor.unix) * 32768 + UInt64(anchor.subsecQ15) else { return }
         invalidateClock(uptime: uptime)
     }
 
@@ -540,8 +561,89 @@ struct WhoopStatusPacket: Equatable {
 }
 
 
+/// Source-order telemetry only. The shared byte sequence cannot prove packet
+/// loss or event order, and history-clock availability is not RTC calibration.
+/// No decision from this type is applied to wearing, scoring, or history.
+struct ContactEventShadow: Equatable {
+    enum Verdict: String, Equatable {
+        case first, newer, incomparable
+        case sourceTimeRegression = "source_time_regression"
+        case contradictorySourceRegression = "contradictory_source_regression"
+        case sameTickConflict = "same_tick_conflict"
+        case repeatCompatible = "repeat_compatible"
+        case sameTickCompatible = "same_tick_compatible"
+    }
+
+    struct Observation: Equatable {
+        let eventID: UInt16
+        let sequenceRaw: UInt8?
+        let unix: UInt32?
+        let subsecQ15: UInt16?
+        let receivedAt: Date
+        let generation: UInt64?
+        let clockRevision: Int?
+
+        var tick: UInt64? {
+            guard let unix, unix > 0, let subsecQ15, subsecQ15 < 32768 else { return nil }
+            return UInt64(unix) * 32768 + UInt64(subsecQ15)
+        }
+    }
+
+    // Keep the peer only as a private comparison scope. Never export its ID.
+    private struct Scope: Equatable {
+        let peer: UUID
+        let generation: UInt64
+        let revision: Int
+    }
+
+    private var scope: Scope?
+    private var frontier: Observation?
+    private(set) var last: Observation?
+
+    @discardableResult
+    mutating func observe(_ packet: BandHardwareEventPacket, at receivedAt: Date,
+                          peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                          clockAvailable: Bool) -> Verdict? {
+        let row = Observation(eventID: packet.rawEventID, sequenceRaw: packet.sequenceRaw,
+                              unix: packet.timestamp, subsecQ15: packet.subsecQ15,
+                              receivedAt: receivedAt, generation: generation, clockRevision: clockRevision)
+        last = row
+        let nextScope: Scope?
+        if let peer, let generation, let clockRevision {
+            nextScope = Scope(peer: peer, generation: generation, revision: clockRevision)
+        } else {
+            nextScope = nil
+        }
+        let qualifiedClockEvent = packet.hasExactFramedEnvelope && [13, 15, 16].contains(Int(row.eventID))
+        if nextScope != scope || !clockAvailable || qualifiedClockEvent {
+            scope = nextScope
+            frontier = nil
+        }
+        guard row.eventID == 9 || row.eventID == 10 else { return nil }
+        // The reference emits an empty contact body. Retain other forms as
+        // observations, without guessing their chronology or semantics.
+        guard nextScope != nil, clockAvailable, packet.hasExactFramedEnvelope, packet.payload.isEmpty,
+              row.sequenceRaw != nil, let tick = row.tick else { return .incomparable }
+        guard let previous = frontier, let previousTick = previous.tick else {
+            frontier = row
+            return .first
+        }
+        if tick < previousTick {
+            return row.eventID == previous.eventID ? .sourceTimeRegression : .contradictorySourceRegression
+        }
+        if tick == previousTick {
+            if row.eventID != previous.eventID { return .sameTickConflict }
+            return row.sequenceRaw == previous.sequenceRaw ? .repeatCompatible : .sameTickCompatible
+        }
+        frontier = row
+        return .newer
+    }
+}
+
+
 /// Bounded, connection-local transport diagnostics. Counts are observations,
-/// not unique sensor records. No raw ECG, crash payload, or identifying data.
+/// not unique sensor records. No raw ECG or crash payload. Peer identity in
+/// contact shadow is a private comparison scope, not an exported observation.
 struct RemainingNativeRoutes: Equatable {
     private(set) var memfaultChunks = 0
     private(set) var memfaultBytes = 0
@@ -554,6 +656,7 @@ struct RemainingNativeRoutes: Equatable {
     private(set) var hardwareEvents = 0
     private(set) var lastEventOpcode: UInt8?
     private(set) var lastEventReceivedAt: Date?
+    private(set) var contactShadow = ContactEventShadow()
     private(set) var unknownHardwareEvents = 0
     private(set) var advertised08 = false
     private(set) var advertised09 = false
@@ -576,6 +679,13 @@ struct RemainingNativeRoutes: Equatable {
         ecgPackets += 1
         lastECGSampleCount = packet.samples.count
         lastECGReceivedAt = date
+    }
+
+    mutating func observeFramedEvent(_ packet: BandHardwareEventPacket, at date: Date,
+                                      peer: UUID?, generation: UInt64?, clockRevision: Int?,
+                                      clockAvailable: Bool) -> ContactEventShadow.Verdict? {
+        contactShadow.observe(packet, at: date, peer: peer, generation: generation,
+                              clockRevision: clockRevision, clockAvailable: clockAvailable)
     }
 
     mutating func recordEvent(_ packet: BandHardwareEventPacket, at date: Date) {

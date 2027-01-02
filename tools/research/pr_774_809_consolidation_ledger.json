@@ -1,0 +1,46 @@
+{
+  "schema": "pr_774_809_consolidation_ledger/v1",
+  "origin_main_sha": "f97b0f35a72c1720abea662d8cc123358ad907f7",
+  "total_prs": 36,
+  "ci_summary": {
+    "GREEN": 28,
+    "PENDING": 3,
+    "FAILING": 5,
+    "NONE": 0
+  },
+  "merged": [795],
+  "overlapping_files": {
+    "ios/Strap/Analysis/DataQuality.swift": [775, 776, 792],
+    "ios/Strap/Protocol/V18Record.swift": [780, 784],
+    "ios/StrapTests/V18WireSnapshotTests.swift": [775, 776, 780, 784],
+    "tests/test_r18_diagnostic_quality.py": [774, 776, 777, 778, 780, 781, 782, 783],
+    "whoop/accuracy/quality.py": [774, 776, 777]
+  },
+  "failing_ci_do_not_merge": {
+    "775": "fixture-capture (iPhone-17-Pro)",
+    "780": "fixture-capture (iPhone-17-Pro)",
+    "786": "protocol-tests (macos-latest, 3.13) [pre-#795 race]",
+    "787": "fixture-capture (iPhone-17-Pro)",
+    "790": "fixture-capture (iPhone-Air)"
+  },
+  "pending_ci_at_snapshot": [793, 807, 809],
+  "p1_quality_consolidation": {
+    "superseded_by_792_for_swift_ui": [774, 775],
+    "distinct_additive_modules": {
+      "776": "whoop/accuracy/stress_provenance.py + pdaf_hr_sigma",
+      "777": "tools/research/v4_pdaf_independent_fixtures.json + PDAF tiers",
+      "778": "whoop/records.py strap_fit_state_raw",
+      "792": "ios/Strap/Analysis/DataQuality.swift + unified_reliability_diagnostics.py",
+      "793": "ios/Strap/Analysis/HRVQualityProvenance.swift + hrv_rr_quality_audit.py"
+    }
+  },
+  "p2_production_integration_targets": {
+    "779": { "ci": "GREEN", "mergeable": true, "overlaps": [] },
+    "784": { "ci": "GREEN", "mergeable": true, "overlaps": ["ios/Strap/Protocol/V18Record.swift", "ios/StrapTests/V18WireSnapshotTests.swift"] },
+    "792": { "ci": "GREEN", "mergeable": true, "overlaps": ["ios/Strap/Analysis/DataQuality.swift"] },
+    "793": { "ci": "PENDING", "mergeable": true, "overlaps": [] },
+    "807": { "ci": "PENDING", "mergeable": true, "overlaps": [] }
+  },
+  "p4_firmware_provenance_implemented": true,
+  "retroactive_guessing": false
+}

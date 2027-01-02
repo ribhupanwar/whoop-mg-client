@@ -1,4 +1,5 @@
 import PDFKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import Strap
 
@@ -216,4 +217,69 @@ final class ArchivedECGWaveformPDFTests: XCTestCase {
         XCTAssertTrue(text.contains("Native code minimum: -131072"))
         XCTAssertFalse(text.contains("sensitive-identifier"))
     }
+
+    func testExportPresentationKeepsPDFKindAndBytesUntilMatchingTerminal() throws {
+        let pdf = Data([0x25, 0x50, 0x44, 0x46])
+        let json = Data([0x7B, 0x7D])
+        var presentation = ECGArchiveExportPresentation<Data>()
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertFalse(presentation.retire(nil))
+        let first = try XCTUnwrap(presentation.begin(.waveformPDF, document: pdf))
+        XCTAssertEqual(presentation.kind, .waveformPDF)
+        XCTAssertEqual(presentation.kind?.contentType, UTType.pdf)
+        XCTAssertEqual(presentation.kind?.defaultFilename, "STRAP-ECG-Waveform")
+        XCTAssertEqual(presentation.document, pdf)
+        XCTAssertTrue(presentation.isPresented(first))
+        presentation.setPresented(false, token: first)
+        XCTAssertFalse(presentation.isPresented(first))
+        XCTAssertTrue(presentation.isInFlight)
+        XCTAssertNil(presentation.begin(.sessionJSON, document: json))
+        XCTAssertNil(presentation.begin(.segmentJSON, document: json))
+        XCTAssertEqual(presentation.document, pdf)
+        XCTAssertEqual(presentation.kind, .waveformPDF)
+        XCTAssertFalse(presentation.retire(UUID()))
+        presentation.setPresented(true, token: first)
+        XCTAssertFalse(presentation.isPresented(first))
+        XCTAssertTrue(presentation.retire(first))
+        XCTAssertNil(presentation.kind)
+        XCTAssertNil(presentation.document)
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertFalse(presentation.retire(first))
+    }
+
+    func testExportPresentationKeepsNewJSONAndPDFIndependentOfStaleCallbacks() throws {
+        let session = Data([1])
+        let segment = Data([2])
+        let waveform = Data([3])
+        var presentation = ECGArchiveExportPresentation<Data>()
+        let first = try XCTUnwrap(presentation.begin(.sessionJSON, document: session))
+        XCTAssertEqual(presentation.kind, .sessionJSON)
+        XCTAssertEqual(presentation.kind?.contentType, UTType.json)
+        XCTAssertEqual(presentation.kind?.defaultFilename, "STRAP-ECG")
+        XCTAssertEqual(presentation.document, session)
+        presentation.setPresented(false, token: first)
+        XCTAssertTrue(presentation.retire(first))
+        let second = try XCTUnwrap(presentation.begin(.segmentJSON, document: segment))
+        XCTAssertNotEqual(first, second)
+        presentation.setPresented(false, token: first)
+        XCTAssertTrue(presentation.isPresented(second))
+        XCTAssertFalse(presentation.retire(first))
+        XCTAssertEqual(presentation.kind, .segmentJSON)
+        XCTAssertEqual(presentation.kind?.contentType, UTType.json)
+        XCTAssertEqual(presentation.kind?.defaultFilename, "STRAP-ECG")
+        XCTAssertEqual(presentation.document, segment)
+        XCTAssertTrue(presentation.retire(second))
+        let third = try XCTUnwrap(presentation.begin(.waveformPDF, document: waveform))
+        XCTAssertNotEqual(second, third)
+        presentation.setPresented(false, token: second)
+        XCTAssertTrue(presentation.isPresented(third))
+        XCTAssertFalse(presentation.retire(first))
+        XCTAssertFalse(presentation.retire(second))
+        XCTAssertEqual(presentation.kind?.contentType, UTType.pdf)
+        XCTAssertEqual(presentation.document, waveform)
+        XCTAssertTrue(presentation.retire(third))
+        XCTAssertFalse(presentation.isInFlight)
+        XCTAssertNil(presentation.document)
+    }
+
 }
