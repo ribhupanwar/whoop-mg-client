@@ -947,4 +947,75 @@ enum HistorySyncWarningPresentation {
               currentError != unverifiedChangedZeroRange else { return nil }
         return incident
     }
+
+    enum FailureKind: Hashable {
+        case attention, auxiliaryUnverified, qualifiedRetryWait
+    }
+
+    struct FailureCard: Equatable {
+        let kind: FailureKind
+        // Keep the actual failure visible even while an existing retry lease
+        // is waiting. This is presentation, not a completion decision.
+        let detail: String
+
+        var title: String {
+            switch kind {
+            case .attention: return "History sync needs attention"
+            case .auxiliaryUnverified: return "Sensor history still unverified"
+            case .qualifiedRetryWait: return "Waiting to retry band history"
+            }
+        }
+
+        private static let qualifiedWaitGuidance = "STRAP has paused another request after the band was reported off wrist during the last transfer. Sensor history is still unverified. If the band is off wrist, wear it. STRAP will retry when the normal sync checks allow it."
+
+        var usesWarningTone: Bool { kind != .qualifiedRetryWait }
+        var headerSymbol: String { usesWarningTone ? "exclamationmark.circle" : "clock" }
+        var diagnosticsInitiallyCollapsed: Bool { kind == .qualifiedRetryWait }
+        var primaryDetail: String {
+            diagnosticsInitiallyCollapsed ? Self.qualifiedWaitGuidance : detail
+        }
+
+        var guidance: String? {
+            switch kind {
+            case .attention: return nil
+            case .auxiliaryUnverified:
+                return "The retained incident records an acknowledged burst without historical sensor frames. This does not establish data loss. If the band is off wrist, wear it and retry sync when available."
+            case .qualifiedRetryWait: return Self.qualifiedWaitGuidance
+            }
+        }
+
+        // Qualified wait copy already occupies the primary detail. The raw
+        // failure remains available through the collapsed details disclosure.
+        var inlineGuidance: String? { diagnosticsInitiallyCollapsed ? nil : guidance }
+    }
+
+    /// The caller supplies the existing peer-filtered card incident. Describe
+    /// that failure without inferring current wear, authorizing a retry, or
+    /// treating acknowledged auxiliary bytes as sensor history. Only the
+    /// existing scoped scheduler lease authorizes wait copy.
+    static func failureCard(incident: HistoryOffloadIncident?, incomplete: Bool,
+                            currentError: String?, qualifiedRetryWaiting: Bool,
+                            competingFailureEvidence: Bool) -> FailureCard {
+        let detail = currentError ?? "History is incomplete. The previous failure was retained locally."
+        let attention = FailureCard(kind: .attention, detail: detail)
+        guard incomplete, !competingFailureEvidence,
+              currentError == OffBodyBacklogRetryLease.failureMessage,
+              let incident, incident.stage == .backlogWithoutRecords,
+              incident.requestWritten, incident.requestAccepted,
+              let pages = incident.reportedPages, pages > 0,
+              incident.historicalFrames == 0,
+              let confirmed = incident.confirmedScopedFrameCount, confirmed > 0,
+              incident.dataBytesDuringPass > 0, incident.dataBytesAfterAcceptance > 0,
+              incident.dataBytesAfterAcceptance <= incident.dataBytesDuringPass,
+              incident.rejectedDataCallbacks == 0,
+              (incident.unverifiedSequenceGaps ?? 0) == 0,
+              let evidence = incident.dataRouteEvidence, evidence.historicalFrames == 0,
+              evidence.typeCounts.values.allSatisfy({ $0 > 0 }),
+              evidence.typeCounts.contains(where: { $0.key != BandPacket.metadata && $0.value > 0 }),
+              evidence.droppedBytes == 0, evidence.badFrames == 0,
+              evidence.unsupportedHeaders == 0 else { return attention }
+
+        return FailureCard(kind: qualifiedRetryWaiting ? .qualifiedRetryWait : .auxiliaryUnverified,
+                           detail: detail)
+    }
 }

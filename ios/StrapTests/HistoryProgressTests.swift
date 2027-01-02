@@ -864,6 +864,130 @@ final class HistoryProgressTests: XCTestCase {
         XCTAssertEqual(incident.reportedPages, 2, "The archived diagnostic is not mutated")
     }
 
+    func testAuxiliaryOnlyWarningWaitsOnlyForTheExistingQualifiedRetryLease() throws {
+        var receipt = incident(stage: .backlogWithoutRecords, bytes: 960, afterAcceptance: 960, pages: 4)
+        var traffic = HistoryOffloadDataEvidence()
+        traffic.observe(type: BandPacket.metadata)
+        traffic.observe(type: BandPacket.consoleLog)
+        traffic.observe(type: BandPacket.hardwareEvent)
+        receipt.dataRouteEvidence = traffic
+        receipt.confirmedScopedFrameCount = 3
+        let error = OffBodyBacklogRetryLease.failureMessage
+
+        let unverified = HistorySyncWarningPresentation.failureCard(
+            incident: receipt, incomplete: true, currentError: error,
+            qualifiedRetryWaiting: false, competingFailureEvidence: false)
+        XCTAssertEqual(unverified.kind, .auxiliaryUnverified)
+        XCTAssertEqual(unverified.title, "Sensor history still unverified")
+        XCTAssertEqual(unverified.detail, error, "A specific label must not hide the actual failure")
+        let advice = try XCTUnwrap(unverified.guidance)
+        XCTAssertTrue(advice.contains("If the band is off wrist"))
+        XCTAssertTrue(advice.contains("retry sync when available"))
+        XCTAssertTrue(advice.contains("does not establish data loss"))
+        XCTAssertFalse(advice.contains("will retry"), "No active lease means no promise of scheduled retry")
+
+        let waiting = HistorySyncWarningPresentation.failureCard(
+            incident: receipt, incomplete: true, currentError: error,
+            qualifiedRetryWaiting: true, competingFailureEvidence: false)
+        XCTAssertEqual(waiting.kind, .qualifiedRetryWait)
+        XCTAssertEqual(waiting.title, "Waiting to retry band history")
+        XCTAssertEqual(waiting.detail, error)
+        let waitAdvice = try XCTUnwrap(waiting.guidance)
+        XCTAssertTrue(waitAdvice.contains("reported off wrist during the last transfer"))
+        XCTAssertTrue(waitAdvice.contains("Sensor history is still unverified"))
+        XCTAssertTrue(waitAdvice.contains("normal sync checks"))
+        XCTAssertFalse(waitAdvice.contains("currently off wrist"), "A historic observation is not current wear")
+    }
+
+    func testAuxiliaryWarningNeverMasksOtherFailuresOrAnOldIncident() {
+        var receipt = incident(stage: .backlogWithoutRecords, bytes: 960, afterAcceptance: 960, pages: 4)
+        var traffic = HistoryOffloadDataEvidence()
+        traffic.observe(type: BandPacket.consoleLog)
+        receipt.dataRouteEvidence = traffic
+        receipt.confirmedScopedFrameCount = 2
+        let error = OffBodyBacklogRetryLease.failureMessage
+        let otherErrors: [String?] = [nil, "Raw history could not be saved.",
+            "History sync stopped (band clock lost). Saved data is safe; retry to fetch the remaining records.",
+            "History sync stopped (\(OffBodyBacklogRetryLease.failureReason); 3 history attempts without confirmed sensor-history progress; automatic retry cooldown 60s). Saved data is safe; retry to fetch the remaining records.",
+            HistorySyncWarningPresentation.unverifiedZeroRange,
+            HistorySyncWarningPresentation.unverifiedChangedZeroRange]
+        for currentError in otherErrors {
+            for waiting in [false, true] {
+                let warning = HistorySyncWarningPresentation.failureCard(
+                    incident: receipt, incomplete: true, currentError: currentError,
+                    qualifiedRetryWaiting: waiting, competingFailureEvidence: false)
+                XCTAssertEqual(warning.kind, .attention)
+                XCTAssertEqual(warning.title, "History sync needs attention")
+                XCTAssertEqual(warning.detail, currentError ?? "History is incomplete. The previous failure was retained locally.")
+                XCTAssertNil(warning.guidance)
+            }
+        }
+        for waiting in [false, true] {
+            let competing = HistorySyncWarningPresentation.failureCard(
+                incident: receipt, incomplete: true, currentError: error,
+                qualifiedRetryWaiting: waiting, competingFailureEvidence: true)
+            XCTAssertEqual(competing.kind, .attention)
+            XCTAssertEqual(competing.detail, error)
+            XCTAssertNil(competing.guidance)
+            let complete = HistorySyncWarningPresentation.failureCard(
+                incident: receipt, incomplete: false, currentError: error,
+                qualifiedRetryWaiting: waiting, competingFailureEvidence: false)
+            XCTAssertEqual(complete.kind, .attention)
+            XCTAssertNil(complete.guidance)
+            let absent = HistorySyncWarningPresentation.failureCard(
+                incident: nil, incomplete: true, currentError: error,
+                qualifiedRetryWaiting: waiting, competingFailureEvidence: false)
+            XCTAssertEqual(absent.kind, .attention)
+            XCTAssertNil(absent.guidance)
+        }
+    }
+
+    func testUnqualifiedAuxiliaryIncidentsStayGenericFailures() {
+        var auxiliary = HistoryOffloadDataEvidence()
+        auxiliary.observe(type: BandPacket.consoleLog)
+        var metadataOnly = HistoryOffloadDataEvidence()
+        metadataOnly.observe(type: BandPacket.metadata)
+        var badWire = auxiliary
+        badWire.recordReassembly(dropped: 1, bad: 0, unsupported: 0)
+        var corruptWire = auxiliary
+        corruptWire.recordReassembly(dropped: 0, bad: 1, unsupported: 0)
+        var unsupportedWire = auxiliary
+        unsupportedWire.recordReassembly(dropped: 0, bad: 0, unsupported: 1)
+        var sensorWire = auxiliary
+        sensorWire.observe(type: BandPacket.historicalData)
+        func receipt(stage: HistoryOffloadIncident.Stage = .backlogWithoutRecords,
+                     written: Bool = true, accepted: Bool = true, pages: Int? = 4,
+                     bytes: Int = 960, afterAcceptance: Int = 960, rejected: Int = 0,
+                     historical: Int = 0, evidence: HistoryOffloadDataEvidence? = auxiliary,
+                     acknowledged: Int? = 3, gaps: Int? = nil) -> HistoryOffloadIncident {
+            .init(peerID: "fixture-peer", observedAt: Date(timeIntervalSince1970: 1000),
+                  firmware: nil, stage: stage, requestWritten: written, requestAccepted: accepted,
+                  reportedPages: pages, dataBytesDuringPass: bytes, dataBytesAfterAcceptance: afterAcceptance,
+                  rejectedDataCallbacks: rejected, historicalFrames: historical, dataRouteEvidence: evidence,
+                  unverifiedSequenceGaps: gaps, confirmedScopedFrameCount: acknowledged)
+        }
+        let error = OffBodyBacklogRetryLease.failureMessage
+        for invalid in [receipt(stage: .persistence), receipt(stage: .firstFrame),
+                        receipt(stage: .sequenceContinuity), receipt(stage: .burstVerification),
+                        receipt(written: false), receipt(accepted: false), receipt(pages: nil),
+                        receipt(pages: 0), receipt(pages: -1), receipt(bytes: 0),
+                        receipt(afterAcceptance: 0), receipt(afterAcceptance: 961),
+                        receipt(rejected: 1), receipt(historical: 1), receipt(evidence: nil),
+                        receipt(evidence: metadataOnly), receipt(evidence: badWire),
+                        receipt(evidence: corruptWire), receipt(evidence: unsupportedWire),
+                        receipt(evidence: sensorWire), receipt(acknowledged: nil),
+                        receipt(acknowledged: 0), receipt(gaps: 1)] {
+            for waiting in [false, true] {
+                let warning = HistorySyncWarningPresentation.failureCard(
+                    incident: invalid, incomplete: true, currentError: error,
+                    qualifiedRetryWaiting: waiting, competingFailureEvidence: false)
+                XCTAssertEqual(warning.kind, .attention)
+                XCTAssertEqual(warning.detail, error)
+                XCTAssertNil(warning.guidance)
+            }
+        }
+    }
+
     func testIncompleteNightResumesDespiteForegroundCooldown() {
         // Regression: a timed-out drain persisted an incomplete night whose
         // saved wake (06:08) preceded the real end (06:38). The foreground
