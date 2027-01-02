@@ -13,48 +13,55 @@ struct HistorySyncCard: View {
             incomplete: band.hasIncompleteHistoryForContract, currentError: band.historySyncError)
     }
 
+    private func failurePresentation(for incident: HistoryOffloadIncident?) -> HistorySyncWarningPresentation.FailureCard {
+        HistorySyncWarningPresentation.failureCard(
+            incident: incident, incomplete: band.hasIncompleteHistoryForContract,
+            currentError: band.historySyncError,
+            qualifiedRetryWaiting: band.awaitingOffBodyBacklogRetry,
+            competingFailureEvidence: band.isBandPickerActive || band.isClockInvalidForContract
+                || band.incompleteHistoryReason != nil || band.missingPacketCount > 0
+                || band.sequenceGapCount > 0 || band.corruptFrameCountForContract > 0
+                || band.unknownRecordCountForContract > 0)
+    }
+
     private var failed: Bool { stage == .failed }
 
     private var visible: Bool {
         !store.isPreview && (stage.isWorking || failed || stage == .awaitingSleepEvidence)
     }
 
+    private struct FailureContentID: Hashable {
+        let kind: HistorySyncWarningPresentation.FailureKind
+        let observedAt: Date?
+    }
+
     var body: some View {
+        let incident = unresolvedIncident
+        let warning = failurePresentation(for: incident)
         if visible {
             BandDevicePanel {
-                Label(title, systemImage: failed ? "exclamationmark.circle"
-                    : (stage == .awaitingSleepEvidence ? "clock" : "arrow.trianglehead.clockwise"))
-                    .font(StrapTypography.body(14, weight: .semibold))
-                    .foregroundStyle(failed ? Color.appWarn : Color.appFG)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("historySync.title")
+                if failed {
+                    HistorySyncFailureHost(warning: warning, incident: incident)
+                        .id(FailureContentID(kind: warning.kind, observedAt: incident?.observedAt))
+                } else {
+                    Label(title(for: warning), systemImage: stage == .awaitingSleepEvidence ? "clock" : "arrow.trianglehead.clockwise")
+                        .font(StrapTypography.body(14, weight: .semibold))
+                        .foregroundStyle(Color.appFG)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("historySync.title")
 
-                Group {
-                    if stage == .analyzing, let progress = band.historyProgress {
-                        TimelineView(.periodic(from: progress.lastStepAt, by: 15)) { tick in
-                            Text(progress.detail(now: tick.date))
+                    Group {
+                        if stage == .analyzing, let progress = band.historyProgress {
+                            TimelineView(.periodic(from: progress.lastStepAt, by: 15)) { tick in
+                                Text(progress.detail(now: tick.date))
+                            }
+                        } else {
+                            Text(detail(for: warning))
                         }
-                    } else {
-                        Text(detail)
                     }
-                }
                     .font(StrapTypography.body(13))
                     .foregroundStyle(Color.appMuted)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if failed, let incident = unresolvedIncident {
-                    Text(incident.diagnosis)
-                        .font(StrapTypography.body(12, weight: .semibold))
-                        .foregroundStyle(Color.appWarn)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(incident.evidence)
-                        .font(StrapTypography.body(11))
-                        .foregroundStyle(Color.appMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("Last observed failure. This does not establish a firmware defect. Firmware Lab retains the incident for comparison.")
-                        .font(StrapTypography.body(11))
-                        .foregroundStyle(Color.appMuted)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if stage.isWorking {
@@ -87,10 +94,9 @@ struct HistorySyncCard: View {
         }
     }
 
-    private var title: String {
+    private func title(for warning: HistorySyncWarningPresentation.FailureCard) -> String {
         switch stage {
-        case .failed: return band.awaitingOffBodyBacklogRetry
-            ? "Waiting to retry band history" : "History sync needs attention"
+        case .failed: return warning.title
         case .preparing: return "Preparing band sync"
         case .receiving: return "Syncing band history"
         case .validating: return "Validating band history"
@@ -101,13 +107,8 @@ struct HistorySyncCard: View {
         }
     }
 
-    private var detail: String {
-        if failed {
-            if band.awaitingOffBodyBacklogRetry {
-                return "The band reported stored pages but sent no sensor history during an off-wrist transfer. Saved records are retained. STRAP will retry after a short pause or confirmed wear, when the normal sync checks allow it."
-            }
-            return band.historySyncError ?? "History is incomplete. The previous failure was retained locally."
-        }
+    private func detail(for warning: HistorySyncWarningPresentation.FailureCard) -> String {
+        if failed { return warning.detail }
         if stage == .receiving || stage == .validating {
             return "\(band.historyDurableRecords) records saved so far"
         }
@@ -123,5 +124,90 @@ struct HistorySyncCard: View {
                 : "Waiting for qualifying sleep boundary evidence. Sleep and Recovery remain pending."
         }
         return "Your metrics will update as processing finishes."
+    }
+}
+
+
+/// Normal view-local expansion state; a new incident/kind receives a new
+/// identity from HistorySyncCard and opens with its diagnostic details closed.
+private struct HistorySyncFailureHost: View {
+    let warning: HistorySyncWarningPresentation.FailureCard
+    let incident: HistoryOffloadIncident?
+    @State private var detailsExpanded = false
+
+    var body: some View {
+        HistorySyncFailureContent(warning: warning, incident: incident, detailsExpanded: $detailsExpanded)
+    }
+}
+
+/// Shared production failure content. It does not own AppStore, BandLink,
+/// transfer state or any action. A native test can render only synthetic values.
+struct HistorySyncFailureContent: View {
+    let warning: HistorySyncWarningPresentation.FailureCard
+    let incident: HistoryOffloadIncident?
+    @Binding var detailsExpanded: Bool
+
+    var body: some View {
+        Group {
+            Label(warning.title, systemImage: warning.headerSymbol)
+                .font(StrapTypography.body(14, weight: .semibold))
+                .foregroundStyle(warning.usesWarningTone ? Color.appWarn : Color.appFG)
+                .accessibilityLabel(warning.title)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("historySync.title")
+
+            Text(warning.primaryDetail)
+                .font(StrapTypography.body(13))
+                .foregroundStyle(Color.appMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("historySync.primaryDetail")
+
+            if warning.diagnosticsInitiallyCollapsed {
+                DisclosureGroup(isExpanded: $detailsExpanded) {
+                    VStack(alignment: .leading, spacing: StrapDesign.Layout.itemSpacing) {
+                        Text(warning.detail)
+                            .font(StrapTypography.body(13))
+                            .foregroundStyle(Color.appMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("historySync.rawFailure")
+                        if let incident { diagnosticDetails(incident) }
+                    }
+                    .accessibilityElement(children: .contain)
+                } label: {
+                    Text("History sync details")
+                        .font(StrapTypography.body(12, weight: .semibold))
+                        .foregroundStyle(Color.appFG)
+                }
+                .tint(Color.appMuted)
+                .accessibilityIdentifier("historySync.details")
+            } else if let incident {
+                diagnosticDetails(incident)
+            }
+
+            if let guidance = warning.inlineGuidance {
+                Text(guidance)
+                    .font(StrapTypography.body(12))
+                    .foregroundStyle(Color.appMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("historySync.guidance")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func diagnosticDetails(_ incident: HistoryOffloadIncident) -> some View {
+        Text(incident.diagnosis)
+            .font(StrapTypography.body(12, weight: .semibold))
+            .foregroundStyle(warning.usesWarningTone ? Color.appWarn : Color.appMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("historySync.diagnosis")
+        Text(incident.evidence)
+            .font(StrapTypography.body(11))
+            .foregroundStyle(Color.appMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        Text("Last observed failure. This does not establish a firmware defect. Firmware Lab retains the incident for comparison.")
+            .font(StrapTypography.body(11))
+            .foregroundStyle(Color.appMuted)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
