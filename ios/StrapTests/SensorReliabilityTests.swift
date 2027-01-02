@@ -367,6 +367,54 @@ final class SensorReliabilityTests: XCTestCase {
         XCTAssertNil(link.hrStabilizationUntil)
     }
 
+    func testTimestampedOffReplayCannotUndoType40WearConfirmationWithoutClock() throws {
+        let link = BandLink(restoreIdentifier: nil)
+        let off: [UInt8] = [0x30, 5, 0x0A, 0, 0x20, 0x20, 0x30, 0x5E, 0, 0, 0, 0]
+        var distinctOff = off
+        distinctOff[1] = 6
+        distinctOff[4] = 0x21
+        let first = try XCTUnwrap(BandHardwareEventPacket.decode(off))
+        let second = try XCTUnwrap(BandHardwareEventPacket.decode(distinctOff))
+
+        link.handleHardwareEventPacket(first, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 75))
+        XCTAssertEqual(link.wristState, .onWrist)
+        link.handleHardwareEventPacket(first, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .onWrist, "exact replay cannot undo independent confirmation")
+        XCTAssertEqual(link.liveHeartRate, 75)
+
+        link.handleHardwareEventPacket(second, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist, "a genuinely distinct OFF still takes precedence")
+        link.handleType40Envelope(envelope(wearing: true, bpm: 76))
+        for replay in [first, second] {
+            link.handleHardwareEventPacket(replay, innerType: 0x30)
+            XCTAssertEqual(link.wristState, .onWrist)
+            XCTAssertEqual(link.liveHeartRate, 76)
+        }
+
+        // An event lacking timestamp identity must remain conservative.
+        let unidentifiableOff = event(0x0A)
+        link.handleHardwareEventPacket(unidentifiableOff, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.handleType40Envelope(envelope(wearing: true, bpm: 77))
+        link.handleHardwareEventPacket(unidentifiableOff, innerType: 0x30)
+        XCTAssertEqual(link.wristState, .offWrist)
+    }
+
+    func testWristReceiptWindowDoesNotCrossClockEraOrNewLink() throws {
+        let raw: [UInt8] = [0x30, 5, 0x0A, 0, 0x20, 0x20, 0x30, 0x5E, 0, 0, 0, 0]
+        let off = try XCTUnwrap(BandHardwareEventPacket.decode(raw))
+        var fence = ExplicitOffEventFence()
+        XCTAssertTrue(fence.admitWristReceipt(off))
+        XCTAssertFalse(fence.admitWristReceipt(off))
+        fence.invalidateClock(uptime: 10)
+        XCTAssertTrue(fence.admitWristReceipt(off), "a new era must not suppress a real OFF")
+        XCTAssertFalse(fence.admitWristReceipt(off))
+        fence = ExplicitOffEventFence()
+        XCTAssertTrue(fence.admitWristReceipt(off))
+    }
+
     func testExplicitOffFenceRequiresAuthenticatedClockAndOrdersOppositeOpcodes() throws {
         typealias Scope = ExplicitOffEventFence.Scope
         let a = Scope(peer: UUID(), generation: 1, clockRevision: 0)
@@ -440,6 +488,258 @@ final class SensorReliabilityTests: XCTestCase {
         let subsequent = try event(9, unix: 1004, sub: 0)
         XCTAssertFalse(f.allowsOn(scope: a, tick: f.tick(subsequent, scope: a, uptime: late + 2)))
     }
+
+    func testExplicitOffFencePreservesCorrelatedClockFractionWithoutFutureTolerance() throws {
+        let scope = ExplicitOffEventFence.Scope(peer: UUID(), generation: 1, clockRevision: 1)
+        let other = ExplicitOffEventFence.Scope(peer: scope.peer, generation: 2, clockRevision: 1)
+        let t: TimeInterval = 1000
+        let unix: UInt32 = 1_800_000_000
+        func event(_ id: UInt8, unix: UInt32, sub: UInt16) throws -> BandHardwareEventPacket {
+            var raw: [UInt8] = [0x30, 1, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: unix >> (8 * i))) }
+            raw += [UInt8(truncatingIfNeeded: sub), UInt8(truncatingIfNeeded: sub >> 8), 0, 0]
+            return try XCTUnwrap(BandHardwareEventPacket.decode(raw))
+        }
+
+        var fence = ExplicitOffEventFence()
+        fence.noteClock(scope: scope, unix: unix, subsecQ15: 24576, uptime: t, plausible: true)
+        let off = try event(10, unix: unix, sub: 24576)
+        let offTick = try XCTUnwrap(fence.tick(off, scope: scope, uptime: t))
+        fence.recordOff(scope: scope, tick: offTick, uptime: t)
+        let fresh = try event(9, unix: unix + 1, sub: 24576)
+        XCTAssertTrue(fence.allowsOn(scope: scope, tick: fence.tick(fresh, scope: scope, uptime: t + 1.125)))
+        let boundary = try event(9, unix: unix + 1, sub: 28672)
+        let future = try event(9, unix: unix + 1, sub: 28673)
+        XCTAssertNotNil(fence.tick(boundary, scope: scope, uptime: t + 1.125))
+        XCTAssertNil(fence.tick(future, scope: scope, uptime: t + 1.125))
+        XCTAssertFalse(fence.allowsOn(scope: scope, tick: offTick))
+        XCTAssertNil(fence.tick(fresh, scope: other, uptime: t + 1.125))
+        XCTAssertNil(fence.tick(fresh, scope: scope, uptime: t - 1))
+        XCTAssertNil(fence.tick(try event(9, unix: unix + 1, sub: 32768), scope: scope, uptime: t + 1.125))
+
+        let epoch = fence.epoch
+        fence.observeClockMarker(try event(16, unix: unix, sub: 24575), scope: scope, uptime: t + 0.125)
+        XCTAssertEqual(fence.epoch, epoch)
+        fence.observeClockMarker(try event(16, unix: unix, sub: 24577), scope: scope, uptime: t + 0.125)
+        XCTAssertNotEqual(fence.epoch, epoch)
+        XCTAssertFalse(fence.allowsOn(scope: scope, tick: offTick + 1))
+
+        fence.noteClock(scope: scope, unix: unix, subsecQ15: 32768, uptime: t, plausible: true)
+        XCTAssertNil(fence.tick(fresh, scope: scope, uptime: t + 1.125))
+        fence.noteClock(scope: scope, unix: unix, uptime: t, plausible: true)
+        XCTAssertNil(fence.tick(fresh, scope: scope, uptime: t + 1.125))
+        XCTAssertNotNil(fence.tick(try event(9, unix: unix + 1, sub: 0), scope: scope, uptime: t + 1.125))
+    }
+
+    #if DEBUG
+    // Full production event and command-response handlers. Only the
+    // authenticated scope/monotonic time and ATT completion are synthetic;
+    // no real peripheral, history transfer or Type-40 confirmation.
+    func testCompletedHistoryPreflightResetRequiresFreshCorrelatedContactClock() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = BandLink(restoreIdentifier: nil,
+                            captureDirectory: root.appendingPathComponent("captures"),
+                            archiveURL: root.appendingPathComponent("history.json"))
+        let unix = UInt32(Date().timeIntervalSince1970) - 10
+        link.configureContactClockFixtureForTesting(peer: UUID(), uptime: 1000)
+        func clock(_ origin: UInt8, at time: UInt32, opcode: UInt8 = 0x0B,
+                   result: UInt8 = 1, fraction: UInt16 = 0) -> [UInt8] {
+            var inner: [UInt8] = [0x24, 1, opcode, origin, result]
+            for i in 0..<4 { inner.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            inner += [UInt8(truncatingIfNeeded: fraction), UInt8(truncatingIfNeeded: fraction >> 8)]
+            return inner
+        }
+        func event(_ id: UInt8, at time: UInt32, sequence: UInt8, uptime: TimeInterval,
+                   fraction: UInt16 = 0) throws {
+            link.setContactClockFixtureUptimeForTesting(uptime)
+            var raw: [UInt8] = [0x30, sequence, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            raw += [UInt8(truncatingIfNeeded: fraction), UInt8(truncatingIfNeeded: fraction >> 8), 0, 0]
+            link.handleHardwareEventPacket(try XCTUnwrap(BandHardwareEventPacket.decode(raw)), innerType: 0x30)
+        }
+
+        let initial = link.beginClockPreflightForTesting()
+        link.feedClockCommandResponseForTesting(clock(initial, at: unix))
+        link.completeClockPreflightWriteForTesting()
+        XCTAssertEqual(link.clockPreflightLastOutcomeForTesting, "clock_preflight_confirmed")
+        XCTAssertFalse(link.isClockPreflightPendingForTesting)
+        XCTAssertEqual(link.wristState, .unknown, "a clock read is not wear evidence")
+        try event(0x0A, at: unix + 1, sequence: 2, uptime: 1001.25)
+        XCTAssertEqual(link.wristState, .offWrist)
+
+        // A stale or impossible marker does not open a new clock exchange.
+        try event(0x10, at: unix - 1, sequence: 3, uptime: 1001.25)
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting)
+        try event(0x10, at: UInt32.max, sequence: 4, uptime: 1001.5)
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting)
+        // The ordinary event receipt gate may have seen the future marker;
+        // the independently qualified contact marker must still request a read.
+        link.clearCommandEmissionLogForTesting()
+        try event(0x10, at: unix + 2, sequence: 5, uptime: 1002)
+        let fresh = try XCTUnwrap(link.contactClockReanchorSequenceForTesting)
+        XCTAssertNotEqual(fresh, initial)
+        try event(0x09, at: unix + 2, sequence: 6, uptime: 1002.1)
+        XCTAssertEqual(link.wristState, .offWrist)
+
+        link.feedClockCommandResponseForTesting(clock(initial, at: unix + 2))
+        link.feedClockCommandResponseForTesting(clock(fresh, at: unix + 2, result: 2))
+        link.feedClockCommandResponseForTesting(clock(fresh, at: unix + 2, opcode: 0x93))
+        link.feedClockCommandResponseForTesting(clock(fresh, at: unix + 2), uuid: BandUUID.events)
+        XCTAssertEqual(link.contactClockReanchorSequenceForTesting, fresh)
+        link.feedClockCommandResponseForTesting(clock(fresh, at: unix + 2))
+        try event(0x09, at: unix + 3, sequence: 7, uptime: 1003.1)
+        XCTAssertEqual(link.wristState, .offWrist, "response alone must not reanchor")
+        link.completeContactClockReanchorWriteForTesting()
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting)
+        XCTAssertEqual(link.wristState, .offWrist, "a fresh clock is not ON evidence")
+        try event(0x09, at: unix + 1, sequence: 8, uptime: 1004.25)
+        try event(0x09, at: unix + 2, sequence: 9, uptime: 1004.25)
+        try event(0x09, at: UInt32.max, sequence: 10, uptime: 1004.25)
+        try event(0x09, at: unix + 3, sequence: 11, uptime: 1004.25, fraction: 32768)
+        XCTAssertEqual(link.wristState, .offWrist)
+        try event(0x09, at: unix + 3, sequence: 12, uptime: 1004.25)
+        XCTAssertEqual(link.wristState, .onWrist)
+        XCTAssertFalse(link.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.sendHistoricalData.rawValue || $0.opcode == BandCommand.historicalDataResult.rawValue
+        }, "contact-only recovery must not initiate history or ACK")
+    }
+
+    func testContactClockReanchorCannotOverruleAnOffReceivedDuringRead() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = BandLink(restoreIdentifier: nil,
+                            captureDirectory: root.appendingPathComponent("captures"),
+                            archiveURL: root.appendingPathComponent("history.json"))
+        let unix = UInt32(Date().timeIntervalSince1970) - 10
+        link.configureContactClockFixtureForTesting(peer: UUID(), uptime: 1000)
+        func clock(_ origin: UInt8, at time: UInt32) -> [UInt8] {
+            var inner: [UInt8] = [0x24, 1, 0x0B, origin, 1]
+            for i in 0..<4 { inner.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            return inner + [0, 0]
+        }
+        func event(_ id: UInt8, at time: UInt32, sequence: UInt8, uptime: TimeInterval) throws {
+            link.setContactClockFixtureUptimeForTesting(uptime)
+            var raw: [UInt8] = [0x30, sequence, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            raw += [0, 0, 0, 0]
+            link.handleHardwareEventPacket(try XCTUnwrap(BandHardwareEventPacket.decode(raw)), innerType: 0x30)
+        }
+        let initial = link.beginClockPreflightForTesting()
+        link.completeClockPreflightWriteForTesting()
+        link.feedClockCommandResponseForTesting(clock(initial, at: unix))
+        XCTAssertEqual(link.clockPreflightLastOutcomeForTesting, "clock_preflight_confirmed")
+        try event(0x0A, at: unix + 1, sequence: 2, uptime: 1001)
+        try event(0x10, at: unix + 2, sequence: 3, uptime: 1002)
+        let request = try XCTUnwrap(link.contactClockReanchorSequenceForTesting)
+        link.completeContactClockReanchorWriteForTesting()
+        try event(0x0A, at: unix + 3, sequence: 4, uptime: 1003)
+        link.feedClockCommandResponseForTesting(clock(request, at: unix + 3))
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting)
+        try event(0x09, at: unix + 4, sequence: 5, uptime: 1005)
+        XCTAssertEqual(link.wristState, .offWrist, "request did not witness the later OFF")
+        try event(0x10, at: unix + 2, sequence: 3, uptime: 1005)
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting, "no blind retry on replay")
+    }
+    func testClockPreflightStartedBeforeMarkerCannotBecomeNewContactWitness() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = BandLink(restoreIdentifier: nil,
+                            captureDirectory: root.appendingPathComponent("captures"),
+                            archiveURL: root.appendingPathComponent("history.json"))
+        let unix = UInt32(Date().timeIntervalSince1970) - 10
+        link.configureContactClockFixtureForTesting(peer: UUID(), uptime: 1000)
+        func clock(_ origin: UInt8, at time: UInt32) -> [UInt8] {
+            var inner: [UInt8] = [0x24, 1, 0x0B, origin, 1]
+            for i in 0..<4 { inner.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            return inner + [0, 0]
+        }
+        func event(_ id: UInt8, at time: UInt32, sequence: UInt8, uptime: TimeInterval) throws {
+            link.setContactClockFixtureUptimeForTesting(uptime)
+            var raw: [UInt8] = [0x30, sequence, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            raw += [0, 0, 0, 0]
+            link.handleHardwareEventPacket(try XCTUnwrap(BandHardwareEventPacket.decode(raw)), innerType: 0x30)
+        }
+        let initial = link.beginClockPreflightForTesting()
+        link.completeClockPreflightWriteForTesting()
+        link.feedClockCommandResponseForTesting(clock(initial, at: unix))
+        try event(0x0A, at: unix + 1, sequence: 2, uptime: 1001)
+        // Synthetic already-dispatched normal preflight, deliberately opened
+        // before the accepted reset. Its reply must not serve the new era.
+        let preReset = link.beginClockPreflightForTesting()
+        link.completeClockPreflightWriteForTesting()
+        try event(0x10, at: unix + 2, sequence: 3, uptime: 1002)
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting, "no competing exchange")
+        link.feedClockCommandResponseForTesting(clock(preReset, at: unix + 2))
+        let afterReset = try XCTUnwrap(link.contactClockReanchorSequenceForTesting)
+        XCTAssertNotEqual(afterReset, preReset)
+        try event(0x09, at: unix + 3, sequence: 4, uptime: 1003.25)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.completeContactClockReanchorWriteForTesting()
+        link.feedClockCommandResponseForTesting(clock(afterReset, at: unix + 3))
+        XCTAssertEqual(link.wristState, .offWrist)
+        try event(0x09, at: unix + 4, sequence: 5, uptime: 1004.5)
+        XCTAssertEqual(link.wristState, .onWrist)
+    }
+    func testContactClockReanchorDefersForHistoryPriorityAndExpiresLateEvidence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let link = BandLink(restoreIdentifier: nil,
+                            captureDirectory: root.appendingPathComponent("captures"),
+                            archiveURL: root.appendingPathComponent("history.json"))
+        let unix = UInt32(Date().timeIntervalSince1970) - 10
+        link.configureContactClockFixtureForTesting(peer: UUID(), uptime: 1000)
+        func clock(_ origin: UInt8, at time: UInt32) -> [UInt8] {
+            var inner: [UInt8] = [0x24, 1, 0x0B, origin, 1]
+            for i in 0..<4 { inner.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            return inner + [0, 0]
+        }
+        func event(_ id: UInt8, at time: UInt32, sequence: UInt8, uptime: TimeInterval) throws {
+            link.setContactClockFixtureUptimeForTesting(uptime)
+            var raw: [UInt8] = [0x30, sequence, id, 0]
+            for i in 0..<4 { raw.append(UInt8(truncatingIfNeeded: time >> (8 * i))) }
+            raw += [0, 0, 0, 0]
+            link.handleHardwareEventPacket(try XCTUnwrap(BandHardwareEventPacket.decode(raw)), innerType: 0x30)
+        }
+        let initial = link.beginClockPreflightForTesting()
+        link.completeClockPreflightWriteForTesting()
+        link.feedClockCommandResponseForTesting(clock(initial, at: unix))
+        try event(0x0A, at: unix + 1, sequence: 2, uptime: 1001)
+        link.setContactClockFixtureForegroundIntentForTesting(true)
+        try event(0x10, at: unix + 2, sequence: 3, uptime: 1002)
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting, "pending foreground has priority")
+        link.servicePendingContactClockFixtureForTesting(simulateAutomaticHistoryDue: true)
+        XCTAssertTrue(link.isSavingHistory)
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting)
+        link.setContactClockFixtureForegroundIntentForTesting(false)
+        link.servicePendingContactClockFixtureForTesting()
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting, "automatic persistence still owns the link")
+        link.setContactClockFixtureSavingForTesting(false)
+
+        // At the next safe idle edge, the single deferred attempt is admitted.
+        link.setContactClockFixtureUptimeForTesting(1003)
+        link.servicePendingContactClockFixtureForTesting()
+        let sequence = try XCTUnwrap(link.contactClockReanchorSequenceForTesting)
+        link.completeContactClockReanchorWriteForTesting()
+        // Simulate a delayed main-queue timer: the evidence still expires by
+        // monotonic elapsed time even if its deadline work item has not run.
+        link.setContactClockFixtureUptimeForTesting(1005.501)
+        link.feedClockCommandResponseForTesting(clock(sequence, at: unix + 5))
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting)
+        try event(0x09, at: unix + 6, sequence: 4, uptime: 1007)
+        XCTAssertEqual(link.wristState, .offWrist)
+        link.servicePendingContactClockFixtureForTesting()
+        XCTAssertNil(link.contactClockReanchorSequenceForTesting, "no automatic retry after timeout")
+        XCTAssertFalse(link.commandEmissionLogForTesting.contains {
+            $0.opcode == BandCommand.sendHistoricalData.rawValue || $0.opcode == BandCommand.historicalDataResult.rawValue
+        })
+    }
+    #endif
 
     func testEvent01EnvelopeGatePuffinCharger255LateDuplicateAndHelloUnknownWrist() throws {
         let link = BandLink(restoreIdentifier: nil)

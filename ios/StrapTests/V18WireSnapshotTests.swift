@@ -121,6 +121,47 @@ final class V18WireSnapshotTests: XCTestCase {
             XCTAssertEqual(report.nonSaturated + report.saturated + report.saturationUnknown, report.total, c.name)
         }
         XCTAssertEqual(DataQuality.opticalDiagnostics([]).total, 0)
+        XCTAssertNil(DataQuality.opticalDiagnostics([]).signalQualityLogVarianceMedian)
+    }
+
+    func testSignalQualityLogVarianceDiagnosticsParity() throws {
+        var rows: [V18Sample] = []
+        for second in 0..<60 {
+            var bytes = [UInt8](repeating: 0, count: 112)
+            bytes[0] = 47; bytes[1] = 18; bytes[2] = 128
+            put32(UInt32(second), at: 3, into: &bytes)
+            put32(unix + UInt32(second), at: 7, into: &bytes)
+            bytes[14] = 65; bytes[15] = 1
+            put16(900, at: 16, into: &bytes)
+            put32(Float(0.01).bitPattern, at: 33, into: &bytes)
+            put32(Float(-1).bitPattern, at: 41, into: &bytes)
+            put16(3400, at: 65, into: &bytes)
+            let lv: Float = second < 36 ? -5.8 : (second == 36 ? -5.2 : -4.0)
+            put32(lv.bitPattern, at: 105, into: &bytes)
+            rows.append(try XCTUnwrap(V18Decoder.decode(bytes)))
+        }
+        // Append a row with missing (NaN) log-variance; must be ignored cleanly.
+        var missingBytes = [UInt8](repeating: 0, count: 112)
+        missingBytes[0] = 47; missingBytes[1] = 18; missingBytes[2] = 128
+        put32(60, at: 3, into: &missingBytes)
+        put32(unix + 60, at: 7, into: &missingBytes)
+        missingBytes[14] = 65; missingBytes[15] = 1
+        put16(900, at: 16, into: &missingBytes)
+        put32(Float.nan.bitPattern, at: 105, into: &missingBytes)
+        rows.append(try XCTUnwrap(V18Decoder.decode(missingBytes)))
+
+        let report = DataQuality.opticalDiagnostics(rows)
+        XCTAssertEqual(report.signalQualityLogVarianceAssessed, 60)
+        XCTAssertEqual(report.signalQualityLogVarianceElevated, 24) // seconds 36..59 inclusive
+        XCTAssertEqual(DataQuality.OpticalDiagnostics.signalQualityLogVarianceThreshold, -5.2)
+        let median = try XCTUnwrap(report.signalQualityLogVarianceMedian)
+        XCTAssertEqual(median, -5.8, accuracy: 0.001)
+        let sigma = try XCTUnwrap(DataQuality.pdafHRSigmaBPM(-5.2))
+        XCTAssertEqual(sigma, 4.456, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(DataQuality.pdafHRSigmaBPM(0.0)), 60.0, accuracy: 0.001)
+        XCTAssertNil(DataQuality.pdafHRSigmaBPM(nil))
+        XCTAssertNil(DataQuality.pdafHRSigmaBPM(.nan))
+        XCTAssertNil(DataQuality.pdafHRSigmaBPM(25.0))
     }
 
     func testLegacyAndStatusOnlyEvidenceDoNotInventMissingWireFields() throws {
@@ -142,5 +183,42 @@ final class V18WireSnapshotTests: XCTestCase {
             fallbackWristObservedAt: Date(timeIntervalSince1970: Double(unix))))
         XCTAssertNil(statusOnly.wireEvidence)
         XCTAssertNil(statusOnly.sampleObservedAt)
+    }
+
+    func testStrapFitStateAndState2CardiacFlagParity() throws {
+        // 50.41.1.0: STRAP_FIT_DETECTOR (0..3) packs into inner[73] bits 2..3,
+        // and state == 2 sets inner[25] bit 3 (0x08).
+        for fit in 0...3 {
+            var inner = [UInt8](repeating: 0, count: 112)
+            inner[0] = 0x2F
+            inner[1] = 18
+            inner[2] = 0x80
+            inner[7] = 0x00; inner[8] = 0x56; inner[9] = 0x53; inner[10] = 0x6B
+            inner[14] = 80
+            inner[25] = fit == 2 ? 0x08 : 0x00
+            inner[73] = UInt8((fit << 2) & 0x0C)
+            let sample = try XCTUnwrap(V18Decoder.decode(inner))
+            XCTAssertEqual(sample.strapFitStateRaw, fit)
+            XCTAssertEqual(sample.strapFitState2Flag, fit == 2)
+        }
+    }
+
+    func testCardiacFlagDiagnosticBitsAndBurstStartParity() throws {
+        var inner = [UInt8](repeating: 0, count: 112)
+        inner[0] = 0x2F
+        inner[1] = 18
+        inner[2] = 0x80
+        inner[7] = 0x00; inner[8] = 0x56; inner[9] = 0x53; inner[10] = 0x6B
+        inner[14] = 74
+        inner[25] = 0xD1 // bits 0, 4, 6, 7
+        inner[27] = 0x80 // burst-start marker
+        let sample = try XCTUnwrap(V18Decoder.decode(inner))
+        XCTAssertEqual(sample.ppgGateBit0Flag, true)
+        XCTAssertEqual(sample.strapFitState2Flag, false)
+        XCTAssertEqual(sample.ch1SpectralRatioLowFlag, true)
+        XCTAssertEqual(sample.ch2SpectralRatioLowFlag, false)
+        XCTAssertEqual(sample.multimodalPeaksFlag, true)
+        XCTAssertEqual(sample.fftHRDisagreementFlag, true)
+        XCTAssertEqual(sample.spectralBurstStartFlag, true)
     }
 }

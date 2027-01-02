@@ -144,6 +144,7 @@ struct HeartRatePage: View {
     let strain: Double?
     let calories: Int?
     let samples: ArraySlice<WorkoutExportHeartRate>
+    var liveStepSummary: WorkoutRecorder.LiveStepSummary? = nil
 
     var body: some View {
         ScrollView {
@@ -173,6 +174,9 @@ struct HeartRatePage: View {
                     WorkoutMetric(label: "ACTIVITY STRAIN", value: WorkoutAppearance.strain(strain))
                     WorkoutMetric(label: "CALORIES", value: calories.map(String.init), unit: "KCAL")
                 }
+                if let steps = liveStepSummary {
+                    LiveStepsRow(summary: steps)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 22)
@@ -192,6 +196,7 @@ struct ActivityStrainPage: View {
     let summary: WorkoutRecorder.LiveHeartRateSummary
     let strain: Double?
     let calories: Int?
+    var liveStepSummary: WorkoutRecorder.LiveStepSummary? = nil
 
     var body: some View {
         ScrollView {
@@ -252,6 +257,9 @@ struct ActivityStrainPage: View {
                     WorkoutMetric(label: "MAX HR", value: summary.maximum.map(String.init), unit: "BPM")
                     WorkoutMetric(label: "CALORIES", value: calories.map(String.init), unit: "KCAL")
                 }
+                if let steps = liveStepSummary {
+                    LiveStepsRow(summary: steps)
+                }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 22)
@@ -259,6 +267,28 @@ struct ActivityStrainPage: View {
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.hidden)
+    }
+}
+
+private struct LiveStepsRow: View {
+    let summary: WorkoutRecorder.LiveStepSummary
+
+    var body: some View {
+        HStack(spacing: 0) {
+            WorkoutMetric(
+                label: summary.isEstimated ? "EST. STEPS" : "STEPS",
+                value: "\(summary.steps)"
+            )
+            WorkoutMetric(
+                label: "CADENCE",
+                value: summary.cadenceSPM.map { String(format: "%.0f", $0) },
+                unit: "SPM"
+            )
+        }
+        .padding(.vertical, 10)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(WorkoutAppearance.surface, in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityIdentifier("workout.liveSteps")
     }
 }
 

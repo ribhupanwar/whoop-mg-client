@@ -1,0 +1,46 @@
+{
+  "schema": "firmware_provenance_ledger/v2",
+  "retroactive_guessing": false,
+  "entries": [
+    {
+      "acquisition_unix": null,
+      "device_scope": "band_a",
+      "firmware_version": "50.43.1.0",
+      "observed_unix": 100.0,
+      "session_expires_unix": 250.0,
+      "session_id": "sess_1",
+      "sigproc_version": "50.42.1.0",
+      "source": "client_hello"
+    },
+    {
+      "acquisition_unix": null,
+      "device_scope": "band_b",
+      "firmware_version": "50.44.1.0",
+      "observed_unix": 150.0,
+      "session_expires_unix": null,
+      "session_id": "sess_b1",
+      "sigproc_version": "50.42.1.0",
+      "source": "boot_device_info"
+    },
+    {
+      "acquisition_unix": null,
+      "device_scope": "band_a",
+      "firmware_version": null,
+      "observed_unix": 200.0,
+      "session_expires_unix": null,
+      "session_id": "sess_1",
+      "sigproc_version": null,
+      "source": "unknown_gap"
+    },
+    {
+      "acquisition_unix": 295.0,
+      "device_scope": "band_a",
+      "firmware_version": "50.43.1.0",
+      "observed_unix": 300.0,
+      "session_expires_unix": null,
+      "session_id": "sess_2",
+      "sigproc_version": "50.42.1.0",
+      "source": "client_hello"
+    }
+  ]
+}

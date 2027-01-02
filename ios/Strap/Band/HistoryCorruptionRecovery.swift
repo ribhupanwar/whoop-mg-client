@@ -78,6 +78,14 @@ enum HistoryCorruptionRecovery {
         "durable_step_observation_v1": ("unix device_identifier state counter selector", "unix")
     ]
     private static let knownTables = Set(stageShapes.keys)
+    // #726 added identity metadata to newly constructed shadow-gym tables.
+    // Only the complete, empty current shape is newly admitted. Occupied
+    // current tables may contain retained corrections that are not certified
+    // by the recovery salvage policy and must remain held.
+    private static let currentShadowGymFields = [
+        "source", "start_unix", "exercise", "payload",
+        "session_id", "set_id", "revision", "provenance"
+    ]
 
     static func markerURL(for databaseURL: URL) -> URL {
         URL(fileURLWithPath: databaseURL.path + ".recovery-pending")
@@ -270,6 +278,9 @@ enum HistoryCorruptionRecovery {
                 let occupied = try stageTables.filter { name, table in
                     try hasRows(handle, table: "main." + quoteIdentifier(name), columns: Set(table.fields))
                 }
+                guard !occupied.values.contains(where: { $0.currentShadowIdentityShape }) else {
+                    throw AuthorityBlocked(reason: "Interrupted history rebuild contains unverified shadow set identity evidence")
+                }
                 // SQLite rowid-table TEXT/composite primary keys can contain
                 // NULL; an existence query alone would not prove multiplicity
                 // for duplicated NULL keys. Such rows remain unverified.
@@ -355,6 +366,7 @@ enum HistoryCorruptionRecovery {
         let declaration: String
         let fields: [String]
         let primaryKey: [String]
+        let currentShadowIdentityShape: Bool
     }
 
     private static func quoteIdentifier(_ value: String) -> String {
@@ -406,13 +418,92 @@ enum HistoryCorruptionRecovery {
             }
             guard !fields.isEmpty, !primaryKey.isEmpty else { throw failed }
             let orderedKey = primaryKey.sorted { $0.order < $1.order }.map { $0.field }
+            var currentShadowIdentityShape = false
             if schema == "main" {
                 guard let shape = stageShapes[name],
-                      Set(fields) == Set(shape.fields.split(separator: " ").map(String.init)),
                       orderedKey == shape.key.split(separator: " ").map(String.init),
                       !declaration.uppercased().contains("COLLATE") else { throw failed }
+                if name == "shadow_gym_set", fields == currentShadowGymFields {
+                    try verifyCurrentEmptyShadowGymShape(handle, declaration: declaration)
+                    currentShadowIdentityShape = true
+                } else {
+                    guard Set(fields) == Set(shape.fields.split(separator: " ").map(String.init)) else {
+                        throw failed
+                    }
+                }
             }
-            tables[name] = InspectionTable(declaration: declaration, fields: fields, primaryKey: orderedKey)
+            tables[name] = InspectionTable(declaration: declaration, fields: fields, primaryKey: orderedKey,
+                                           currentShadowIdentityShape: currentShadowIdentityShape)
+        }
+    }
+
+    private static func verifyCurrentEmptyShadowGymShape(_ handle: OpaquePointer,
+                                                         declaration: String) throws {
+        let failed = AuthorityBlocked(reason: "Interrupted history rebuild has an unverified schema")
+        // The actual HistoryDatabase CREATE TABLE plus the four ordered
+        // ALTER TABLE ADD COLUMN operations. Do not accept partial schemas,
+        // different constraints, noncanonical keys or extra columns.
+        let expected = """
+            CREATE TABLE shadow_gym_set (
+                source TEXT NOT NULL, start_unix INTEGER NOT NULL,
+                exercise TEXT NOT NULL, payload BLOB NOT NULL,
+                session_id TEXT NOT NULL DEFAULT '', set_id TEXT NOT NULL DEFAULT '',
+                revision INTEGER NOT NULL DEFAULT 0, provenance TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(source, start_unix, exercise)
+            ) WITHOUT ROWID
+            """
+        func normalized(_ sql: String) -> String {
+            sql.lowercased().filter { !$0.isWhitespace }
+        }
+        guard normalized(declaration) == normalized(expected) else { throw failed }
+
+        let columns: [(name: String, type: String, defaultSQL: String?, key: Int32)] = [
+            ("source", "TEXT", nil, 1), ("start_unix", "INTEGER", nil, 2),
+            ("exercise", "TEXT", nil, 3), ("payload", "BLOB", nil, 0),
+            ("session_id", "TEXT", "''", 0), ("set_id", "TEXT", "''", 0),
+            ("revision", "INTEGER", "0", 0), ("provenance", "TEXT", "''", 0)
+        ]
+        var info: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "PRAGMA main.table_xinfo(shadow_gym_set)", -1, &info, nil) == SQLITE_OK,
+              let info else { throw failed }
+        do {
+            defer { sqlite3_finalize(info) }
+            for (offset, column) in columns.enumerated() {
+                guard sqlite3_step(info) == SQLITE_ROW,
+                      sqlite3_column_count(info) >= 7,
+                      sqlite3_column_int(info, 0) == Int32(offset),
+                      sqlite3_column_text(info, 1).map({ String(cString: $0) }) == column.name,
+                      sqlite3_column_text(info, 2).map({ String(cString: $0).uppercased() }) == column.type,
+                      sqlite3_column_int(info, 3) == 1,
+                      sqlite3_column_int(info, 5) == column.key,
+                      sqlite3_column_int(info, 6) == 0 else { throw failed }
+                let defaultSQL: String?
+                if sqlite3_column_type(info, 4) == SQLITE_NULL {
+                    defaultSQL = nil
+                } else {
+                    guard let value = sqlite3_column_text(info, 4) else { throw failed }
+                    defaultSQL = String(cString: value)
+                }
+                guard defaultSQL == column.defaultSQL else { throw failed }
+            }
+            guard sqlite3_step(info) == SQLITE_DONE else { throw failed }
+        }
+        // The current constructor also creates this one explicit identity
+        // index. The WITHOUT ROWID primary key has already been proven.
+        var index: OpaquePointer?
+        let indexSQL = "SELECT name, sql FROM main.sqlite_master WHERE type = 'index' AND tbl_name = 'shadow_gym_set' AND sql IS NOT NULL"
+        guard sqlite3_prepare_v2(handle, indexSQL, -1, &index, nil) == SQLITE_OK,
+              let index else { throw failed }
+        do {
+            defer { sqlite3_finalize(index) }
+            guard sqlite3_step(index) == SQLITE_ROW,
+                  sqlite3_column_text(index, 0).map({ String(cString: $0) }) == "shadow_gym_set_identity_idx",
+                  let sql = sqlite3_column_text(index, 1).map({ String(cString: $0) }),
+                  normalized(sql) == normalized("CREATE INDEX shadow_gym_set_identity_idx ON shadow_gym_set(source, session_id, set_id)"),
+                  sqlite3_step(index) == SQLITE_DONE else { throw failed }
+        }
+        guard try !queryHasRow(handle, "SELECT 1 FROM main.shadow_gym_set LIMIT 1") else {
+            throw AuthorityBlocked(reason: "Interrupted history rebuild contains unverified shadow set identity evidence")
         }
     }
 

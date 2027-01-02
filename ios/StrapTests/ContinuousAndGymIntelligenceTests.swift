@@ -1649,4 +1649,211 @@ final class ContinuousAndGymIntelligenceTests: XCTestCase {
         if Thread.isMainThread { try verifyIsolatedArchive() }
         else { try DispatchQueue.main.sync(execute: verifyIsolatedArchive) }
     }
+
+    @MainActor
+    func testAutomaticWalkAdmissionPreservesPersistedDailyStepEvidenceAcrossSyntheticReplay() async throws {
+        // Reuse the existing short walking replay shape from
+        // testOnsetBackscanCountsMissingSecondsWithoutLosingBriefPause.
+        // Use yesterday's fixed UTC day so evidence admission stays within
+        // the existing retention window even when this test runs at midnight.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let yesterday = try XCTUnwrap(calendar.date(byAdding: .day, value: -1,
+            to: calendar.startOfDay(for: Date())))
+        let start = Int(yesterday.timeIntervalSince1970) + 12 * 3600
+        let reference = Date(timeIntervalSince1970: Double(start + 3600))
+        func row(_ unix: Int, active: Bool = false) -> V18Sample {
+            let steps = min(358, max(0, unix - start) * 2)
+            return sample(unix, hr: active ? 120 : 62, dyn: active ? 0.14 : 0.01,
+                          steps: steps, gait: active ? 1 : 0)
+        }
+        let prefix = ((start - 54)..<(start - 40)).map { row($0) } + [row(start - 40, active: true)]
+        let quiet = prefix + ((start - 39)..<start).map { row($0) }
+        let bout = (start..<(start + 180)).map { row($0, active: true) }
+        let tail = ((start + 180)..<(start + 360)).map { row($0) }
+        let rows = quiet + bout + tail
+        XCTAssertEqual(rows.count, 414)
+        let last = try XCTUnwrap(rows.last).unix
+
+        // A single actual detector result is shared by both admission paths.
+        // It is synthetic replay evidence, not measured device activity.
+        let detected = ContinuousActivityIntelligence.detect(samples: rows)
+        XCTAssertEqual(detected.count, 1)
+        let walking = try XCTUnwrap(detected.first)
+        XCTAssertEqual(walking.sport, .walking)
+        XCTAssertEqual(walking.startUnix, start)
+        XCTAssertEqual(walking.endUnix, start + 179)
+        XCTAssertEqual(walking.durationS, 180)
+        XCTAssertGreaterThan(walking.stepDelta, 0)
+
+        let oldAdmissions = AppStore.deduplicateContinuousCandidates(
+            detected.compactMap(AppStore.userFacingActivitySession(from:)))
+        let newAdmissions = AppStore.automaticContinuousWorkoutsForAdmission(from: detected)
+        XCTAssertEqual(oldAdmissions.count, 1)
+        XCTAssertEqual(oldAdmissions.first?.kind, "walk")
+        XCTAssertEqual(oldAdmissions.first?.steps, walking.stepDelta)
+        XCTAssertTrue(newAdmissions.isEmpty)
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("strap-short-walk-steps-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = "11111111-1111-1111-1111-111111111111"
+        let absentSource = "22222222-2222-2222-2222-222222222222"
+        let sourceEpoch = 1
+        let ledgerKey = "strap.steps.counterObservations.v2.\(source).epoch\(sourceEpoch)"
+        let absentKey = "strap.steps.counterObservations.v2.\(absentSource).epoch\(sourceEpoch)"
+
+        struct StoredStepProof: Equatable {
+            let unix: Int
+            let source: String?
+            let state: Int
+            let counter: Int?
+            let selector: Int?
+        }
+        let exactEvidence = DurableStepObservation.batch(rows, source: source)
+        let expectedProof = exactEvidence.values.sorted { $0.unix < $1.unix }.map {
+            StoredStepProof(unix: $0.unix, source: $0.source, state: $0.state.rawValue,
+                            counter: $0.counter, selector: $0.selector)
+        }
+        XCTAssertEqual(expectedProof.count, rows.count)
+        XCTAssertTrue(expectedProof.allSatisfy {
+            $0.source == source && $0.state == DurableStepObservation.State.counter.rawValue && $0.counter != nil
+        })
+
+        // Inspect only the fixed, disposable fixture database's persisted proof
+        // rows, through a bounded, read-only connection. No real archive or live
+        // BandLink/AppStore is opened.
+        func proofRows(at url: URL) throws -> [StoredStepProof] {
+            var raw: OpaquePointer?
+            let opened = sqlite3_open_v2(url.path, &raw, SQLITE_OPEN_READONLY, nil)
+            defer { sqlite3_close(raw) }
+            guard opened == SQLITE_OK else {
+                throw NSError(domain: "SyntheticWalkStepFixture", code: Int(opened))
+            }
+            let connection = try XCTUnwrap(raw)
+            var st: OpaquePointer?
+            let prepared = sqlite3_prepare_v2(connection, """
+                SELECT unix, device_identifier, state, counter, selector
+                FROM durable_step_observation_v1 ORDER BY unix LIMIT ?
+                """, -1, &st, nil)
+            defer { sqlite3_finalize(st) }
+            guard prepared == SQLITE_OK else {
+                throw NSError(domain: "SyntheticWalkStepFixture", code: Int(prepared))
+            }
+            let statement = try XCTUnwrap(st)
+            guard sqlite3_bind_int(statement, 1, Int32(rows.count + 1)) == SQLITE_OK else {
+                throw NSError(domain: "SyntheticWalkStepFixture", code: 1)
+            }
+            func optionalInt(_ column: Int32) throws -> Int? {
+                let type = sqlite3_column_type(statement, column)
+                if type == SQLITE_NULL { return nil }
+                guard type == SQLITE_INTEGER,
+                      let value = Int(exactly: sqlite3_column_int64(statement, column)) else {
+                    throw NSError(domain: "SyntheticWalkStepFixture", code: 2)
+                }
+                return value
+            }
+            var result: [StoredStepProof] = []
+            while true {
+                let status = sqlite3_step(statement)
+                if status == SQLITE_DONE { break }
+                guard status == SQLITE_ROW, result.count < rows.count else {
+                    throw NSError(domain: "SyntheticWalkStepFixture", code: Int(status))
+                }
+                let sourceType = sqlite3_column_type(statement, 1)
+                let persistedSource: String?
+                if sourceType == SQLITE_NULL {
+                    persistedSource = nil
+                } else {
+                    let length = Int(sqlite3_column_bytes(statement, 1))
+                    guard sourceType == SQLITE_TEXT, length > 0, length <= 64,
+                          let text = sqlite3_column_text(statement, 1),
+                          let decoded = String(data: Data(bytes: text, count: length), encoding: .utf8) else {
+                        throw NSError(domain: "SyntheticWalkStepFixture", code: 3)
+                    }
+                    persistedSource = decoded
+                }
+                result.append(StoredStepProof(unix: try XCTUnwrap(try optionalInt(0)),
+                    source: persistedSource, state: try XCTUnwrap(try optionalInt(2)),
+                    counter: try optionalInt(3), selector: try optionalInt(4)))
+            }
+            return result
+        }
+
+        struct StepState: Equatable {
+            let durable: DailyStepLedger.TodaySnapshot
+            let ledger: DailyStepLedger.TodaySnapshot
+            let absentDurable: DailyStepLedger.TodaySnapshot
+            let absentLedger: DailyStepLedger.TodaySnapshot
+            let minimum: Int?
+            let raw: [V18Sample]
+            let proof: [StoredStepProof]
+        }
+        @MainActor
+        func persistedState(at url: URL, defaults: UserDefaults) async throws -> StepState {
+            let reader = try HistoryDatabase(url: url, readOnly: true)
+            let durable = try reader.durableStepSnapshot(source: source, now: reference, calendar: calendar)
+            let absentDurable = try reader.durableStepSnapshot(source: absentSource, now: reference, calendar: calendar)
+            let ledger = DailyStepLedger(defaults: defaults, deviceID: source, sourceEpoch: sourceEpoch)
+            let absentLedger = DailyStepLedger(defaults: defaults, deviceID: absentSource, sourceEpoch: sourceEpoch)
+            let stored = await ledger.todaySnapshot(now: reference, calendar: calendar)
+            let missing = await absentLedger.todaySnapshot(now: reference, calendar: calendar)
+            return StepState(durable: durable, ledger: stored, absentDurable: absentDurable,
+                absentLedger: missing,
+                minimum: DailyStepLedger.bestRecordedMinimum(archive: durable.steps, ledger: stored.steps),
+                raw: try reader.samples(from: start - 54, through: last), proof: try proofRows(at: url))
+        }
+
+        @MainActor
+        func runLane(_ name: String, admissions: [ActivitySession]) async throws -> StepState {
+            let url = root.appendingPathComponent(name + ".sqlite")
+            let suite = "strap.walk.steps.admission.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defaults.removePersistentDomain(forName: suite)
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let database = try HistoryDatabase(url: url)
+            _ = try database.commitReportingProgress(rows, token: nil, stepEvidence: exactEvidence)
+            // The actual step ledger only consumes the same rows after the
+            // durable step-proof commit succeeds.
+            let ledger = DailyStepLedger(defaults: defaults, deviceID: source, sourceEpoch: sourceEpoch)
+            await ledger.ingest(rows, calendar: calendar, now: reference)
+            let liveSnapshot = await ledger.todaySnapshot(now: reference, calendar: calendar)
+            let before = try await persistedState(at: url, defaults: defaults)
+            let ledgerBytes = try XCTUnwrap(defaults.data(forKey: ledgerKey))
+            XCTAssertNil(defaults.data(forKey: absentKey))
+            XCTAssertEqual(before.raw, rows)
+            XCTAssertEqual(before.proof, expectedProof)
+            XCTAssertEqual(before.ledger, liveSnapshot)
+            XCTAssertEqual(before.durable.steps, 358)
+            XCTAssertEqual(before.ledger.steps, 358)
+            XCTAssertEqual(before.minimum, 358)
+            XCTAssertEqual(before.durable.lastObservedAt, Date(timeIntervalSince1970: Double(last)))
+            XCTAssertEqual(before.ledger.lastObservedAt, before.durable.lastObservedAt)
+            XCTAssertEqual(before.durable.lastIncreaseAt, Date(timeIntervalSince1970: Double(start + 179)))
+            XCTAssertEqual(before.ledger.lastIncreaseAt, before.durable.lastIncreaseAt)
+            XCTAssertNil(before.absentDurable.steps)
+            XCTAssertNil(before.absentDurable.lastObservedAt)
+            XCTAssertNil(before.absentDurable.lastIncreaseAt)
+            XCTAssertNil(before.absentLedger.steps)
+            XCTAssertNil(before.absentLedger.lastObservedAt)
+            XCTAssertNil(before.absentLedger.lastIncreaseAt)
+
+            // The only A/B difference is the automatic workout admission
+            // batch. Exercise the actual ActivityStore persistence boundary.
+            let store = ActivityStore(defaults: defaults)
+            XCTAssertTrue(store.detectedActivities().isEmpty)
+            store.mergeDetected(admissions)
+            XCTAssertEqual(ActivityStore(defaults: defaults).detectedActivities(), admissions)
+            let after = try await persistedState(at: url, defaults: defaults)
+            XCTAssertEqual(after, before)
+            XCTAssertEqual(defaults.data(forKey: ledgerKey), ledgerBytes)
+            XCTAssertNil(defaults.data(forKey: absentKey))
+            return after
+        }
+
+        let old = try await runLane("prior", admissions: oldAdmissions)
+        let corrected = try await runLane("corrected", admissions: newAdmissions)
+        XCTAssertEqual(corrected, old, "Automatic workout admission must not alter persisted step evidence or availability")
+    }
 }

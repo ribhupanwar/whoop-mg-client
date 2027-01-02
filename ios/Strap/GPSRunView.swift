@@ -814,11 +814,13 @@ struct GPSRunView: View {
                 HeartRatePage(currentHR: heartRate, zone: zone,
                               summary: recorder.liveHeartRateSummary,
                               strain: recorder.liveActivityStrain, calories: recorder.liveCalories,
-                              samples: recorder.recentHeartRate)
+                              samples: recorder.recentHeartRate,
+                              liveStepSummary: recorder.liveStepSummary)
                     .tag(WorkoutPage.heartRate)
                 ActivityStrainPage(activity: activity, currentHR: heartRate, zone: zone, intensity: intensity,
                                    summary: recorder.liveHeartRateSummary,
-                                   strain: recorder.liveActivityStrain, calories: recorder.liveCalories)
+                                   strain: recorder.liveActivityStrain, calories: recorder.liveCalories,
+                                   liveStepSummary: recorder.liveStepSummary)
                     .tag(WorkoutPage.strain)
                 MapPage(elapsedSeconds: recorder.elapsedSeconds, distanceMeters: recorder.distanceMeters,
                         pace: currentPace, route: recorder.route, mapPosition: $liveMapPosition,

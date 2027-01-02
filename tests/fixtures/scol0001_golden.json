@@ -1,0 +1,18 @@
+{
+  "description": "Shared Python/Swift SCOL0001 golden fixture (negative zero ex patch + interleaved subsecQ15 -8,330,354 jump)",
+  "block_b64": "U0NPTDAwMDEDAAAAcQEAAHiclZJJb8IwEIX/S845OBs0SBwQBuqojsWSBVcVykKJkxhQIyB21f9eJ+2pRap69Js34zef5l3jp3yvjbS35LZLB7ama+dE1Kckb/rn6FnbC++Y8bmZxCsnCjJGyskFw4mN1zeWLMKCLkKByvMQcdpso1yi8tTi8tCgo1dvTVfQWX1RHlvpEpdLQeAWkOmNZVbIMjMsg83M6Hvg0vbVzDxyzvspGuBN5vjwAMgGO1gonYciM+tryrpa4T5NvRON5iKfe0W+CFSuTLwux2O1wq/IDNy+7RWNESPHhlHeFtTCqm0m+jg8LFPLq9aRozwHpSOAYWXjsgKqV+aRJ2nkr/Cm+wpZBAZC6UbK62611pcVIHDpYNn7TRp7MoncS1cjj6BBvKi3sQcCPgd0jQa+9N17Ub/oAsz+TVf4cOIQiJyO4g+6wpcHo5t5j25P/W+6bU/3RdcuR9bucnUbxtC1H2zXci3d0A1VuWoj4+MT2SHG0Q==",
+  "rows": [
+    {
+      "unix": 1794849393,
+      "payload_b64": "eyJncmF2aXR5WUciOjAuMDA4MSwiaGVhZGVyIjp7ImZsYWdzIjoxMjgsInJlY29yZEluZGV4IjozMjQyODY0OCwic3Vic2VjUTE1IjoxMDQ4NSwidW5peCI6MTc5NDg0OTM5MywidmVyc2lvbiI6MTh9LCJoZWFydFJhdGUiOjcyfQ=="
+    },
+    {
+      "unix": 1794849394,
+      "payload_b64": "eyJncmF2aXR5WUciOi0wLCJoZWFkZXIiOnsiZmxhZ3MiOjEyOCwicmVjb3JkSW5kZXgiOjI0MDk4Mjk0LCJzdWJzZWNRMTUiOjI3ODUyLCJ1bml4IjoxNzk0ODQ5Mzk0LCJ2ZXJzaW9uIjoxOH0sImhlYXJ0UmF0ZSI6NzN9"
+    },
+    {
+      "unix": 1794849395,
+      "payload_b64": "eyJncmF2aXR5WUciOjAuMDA0MiwiaGVhZGVyIjp7ImZsYWdzIjoxMjgsInJlY29yZEluZGV4IjoyNDA5ODI5NSwic3Vic2VjUTE1IjoyNzg1MiwidW5peCI6MTc5NDg0OTM5NSwidmVyc2lvbiI6MTh9LCJoZWFydFJhdGUiOjcxfQ=="
+    }
+  ]
+}
